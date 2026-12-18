@@ -444,6 +444,7 @@ pub(crate) use registration::{ui_geometry};
 use registration::ui_registry;
 
 mod evaluation;
+pub(super) use evaluation::validate_ui_project_entry;
 #[cfg(test)]
 pub(crate) use evaluation::{evaluate_ui_component_named_with_args};
 pub(crate) use evaluation::{UiComposition, UiProjectSources, UiPropertyEvaluator, authoring_api, check_ui_entry_project_source, check_ui_project_sources, check_ui_source, evaluate_ui_project_with_args, project_error_text, refresh_ui_property_models, ui_stdlib_source, validate_ui_source};

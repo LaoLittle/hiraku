@@ -835,8 +835,18 @@ fn register_runtime_frame(app: &mut App) {
 }
 
 fn register_runtime_capture(app: &mut App) {
-    app.add_systems(PostUpdate, (sync_scene_snapshot, scene::story_loops::capture, scene::history::capture_checkpoint)
-        .chain().in_set(RuntimePhase::Snapshot).in_set(HirakuRuntimeSystems));
+    app.add_systems(
+        PostUpdate,
+        (
+            sync_scene_snapshot,
+            scene::story_loops::capture,
+            script::entry_baseline::capture_script_entry_baseline,
+            scene::history::capture_checkpoint,
+        )
+            .chain()
+            .in_set(RuntimePhase::Snapshot)
+            .in_set(HirakuRuntimeSystems),
+    );
     app.add_systems(PostUpdate, scene::save_preview::capture_snapshots
         .in_set(RuntimePhase::Capture).in_set(HirakuRuntimeSystems));
 }
@@ -1153,7 +1163,14 @@ fn boot_runtime(
             script_runtime.replay = Some(crate::script::replay::ReplayJournal::recording(
                 startup_script.clone(),
             ));
+            let entry_script = script_runtime
+                .story()
+                .and_then(StoryRuntime::entry_path)
+                .map(str::to_owned)
+                .unwrap_or_else(|| startup_script.clone());
             script_runtime.current_script = Some(startup_script);
+            script_runtime.schedule_entry_capture(entry_script);
+            redraw.request();
         }
         Err(error) => crate::script::emit_script_diagnostic(
             &format!("failed to start HKS script `{startup_script}`:"),

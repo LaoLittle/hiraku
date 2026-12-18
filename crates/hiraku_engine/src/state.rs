@@ -104,7 +104,7 @@ pub(crate) struct AudioGainRamp {
     pub(crate) owner: Option<crate::script::story::EffectInstanceId>,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DialogueSnapshot {
     pub speaker: String,
     pub text: String,
@@ -356,6 +356,8 @@ pub(crate) struct SeekCursor {
     pub origin: bool,
     #[serde(default)]
     pub origin_armed: bool,
+    #[serde(default)]
+    pub point_id: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -400,6 +402,8 @@ pub struct SaveGameData {
     pub ui_registry: BTreeMap<String, String>,
     #[serde(default)]
     pub mounted_ui_overlays: BTreeMap<String, MountedUiOverlay>,
+    #[serde(skip)]
+    pub(crate) entry_baseline: Option<Arc<crate::script::entry_baseline::ScriptEntryBaseline>>,
 }
 
 fn default_save_version() -> u32 {
@@ -430,6 +434,7 @@ impl SaveGameData {
             pending_ui_arguments: self.pending_ui_arguments.clone(),
             ui_registry: self.ui_registry.clone(),
             mounted_ui_overlays: self.mounted_ui_overlays.clone(),
+            entry_baseline: None,
         }
     }
 }
@@ -456,6 +461,7 @@ impl Default for SaveGameData {
             pending_ui_arguments: Vec::new(),
             ui_registry: BTreeMap::new(),
             mounted_ui_overlays: BTreeMap::new(),
+            entry_baseline: None,
         }
     }
 }

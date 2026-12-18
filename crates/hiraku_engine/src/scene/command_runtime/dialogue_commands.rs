@@ -1,6 +1,6 @@
 use crate::scene::command_runtime::{AnimationState, DialogueCommand, DialogueHistoryState, DialogueRoot, DialogueState, HintText, LineText, SceneSharedState, SpeakerText, UiFonts, UiStyle, warn};
 use bevy::prelude::*;
-use crate::{scene::dialogue::{complete_dialogue_wait, set_dialogue_line_text, set_dialogue_model_reveal, PendingDialogueAdvance, append_dialogue_line_text, append_dialogue_model_reveal}, state::DialogueSnapshot};
+use crate::scene::dialogue::{complete_dialogue_wait, set_dialogue_line_text, set_dialogue_model_reveal, PendingDialogueAdvance, append_dialogue_line_text, append_dialogue_model_reveal};
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn dispatch_dialogue_command(
@@ -39,10 +39,7 @@ pub(super) fn dispatch_dialogue_command(
             }
             crate::scene::dialogue::clear_dialogue_spans(commands, dialogue_state);
             dialogue_state.utterance_start = 0;
-            if let Some(dialogue) = &mut shared_state.0.dialogue {
-                dialogue.clear();
-            }
-            shared_state.0.dialogue_page_lines = 0;
+            DialogueHistoryState::clear_dialogue_page(&mut shared_state.0);
             if let Ok(mut speaker_node) = speaker_text.single_mut() {
                 **speaker_node = String::new();
             }
@@ -64,25 +61,18 @@ pub(super) fn dispatch_dialogue_command(
             if let Ok(mut visibility) = dialogue_root.single_mut() {
                 *visibility = Visibility::Visible;
             }
-            let speaker = dialogue_history.present(&original_speaker);
+            let (speaker, start) = dialogue_history.publish_utterance(
+                &mut shared_state.0,
+                &original_speaker,
+                &original,
+                voice,
+                summary,
+                new_line,
+            );
             if let Ok(mut speaker_node) = speaker_text.single_mut() {
-                **speaker_node = speaker.clone();
+                **speaker_node = speaker;
             }
-            let text = dialogue_history.present(&original);
-            let utterance = DialogueSnapshot { speaker, text, voice, summary };
-            dialogue_history.push_presented(utterance.clone(), &original, &original_speaker);
-            let scene = &mut *shared_state.0;
-            let page = scene.dialogue.get_or_insert_with(Default::default);
-            let start = page.publish(utterance, new_line);
-            scene.dialogue_page_lines = if dialogue_history.max_entries == 0 {
-                0
-            } else if start == 0 {
-                1
-            } else if scene.dialogue_page_lines > 0 {
-                scene.dialogue_page_lines.saturating_add(1)
-            } else {
-                0
-            };
+            let page = shared_state.0.dialogue.as_ref().expect("published dialogue");
             dialogue_state.speech.line(start, reading, if voiced { &page.voice } else { "" });
             dialogue_state.auto_waiting_voice = false;
             dialogue_state.utterance_start = 0;
@@ -107,7 +97,12 @@ pub(super) fn dispatch_dialogue_command(
         }
         DialogueCommand::Continue { text: original, animation_id, keep_on_advance, .. } => {
             dialogue_state.keep_on_advance = keep_on_advance;
-            let text = dialogue_history.present(&original);
+            let previous_chars = shared_state
+                .0
+                .dialogue
+                .as_ref()
+                .map(|dialogue| hiraku_text::character_count(&dialogue.text))
+                .unwrap_or_default();
             match shared_state.0.dialogue.as_ref() {
                 Some(line) => dialogue_state.speech.line(line.text.len(), None,
                     if shared_state.0.reading.is_none_or(|p| p.voiced) { &line.voice } else { "" }),
@@ -116,7 +111,9 @@ pub(super) fn dispatch_dialogue_command(
             if let Some(waiting) = dialogue_state.waiting.take() {
                 complete_dialogue_wait(commands, animations, waiting);
             }
-            if shared_state.0.dialogue.is_none() {
+            let (text, created_buffer) =
+                dialogue_history.continue_utterance(&mut shared_state.0, &original);
+            if created_buffer {
                 warn!("dialogue continuation has no UI buffer; treating it as narration");
                 if let Ok(mut visibility) = dialogue_root.single_mut() {
                     *visibility = Visibility::Visible;
@@ -139,22 +136,7 @@ pub(super) fn dispatch_dialogue_command(
                 } else {
                     set_dialogue_model_reveal(dialogue_state, &text, 0, None);
                 }
-                shared_state.0.dialogue = Some(DialogueSnapshot {
-                    speaker: String::new(),
-                    text,
-                    voice: String::new(),
-                    summary: None,
-                });
-                shared_state.0.dialogue_page_lines = u32::from(dialogue_history.max_entries > 0);
-                dialogue_history.push_presented(shared_state.0.dialogue.clone().expect("narration buffer"), &original, "");
             } else {
-                dialogue_history.record_text(&original);
-                let previous_chars = shared_state
-                    .0
-                    .dialogue
-                    .as_ref()
-                    .map(|dialogue| hiraku_text::character_count(&dialogue.text))
-                    .unwrap_or_default();
                 if let Ok(line_root) = line_text_entity.single() {
                     append_dialogue_line_text(
                         commands,
@@ -172,12 +154,6 @@ pub(super) fn dispatch_dialogue_command(
                         hiraku_text::character_count(&text),
                         None,
                     );
-                }
-                if let Some(dialogue) = shared_state.0.dialogue.as_mut() {
-                    dialogue.text.push_str(&text);
-                }
-                if let Some(last) = dialogue_history.entries.last_mut() {
-                    last.text.push_str(&text);
                 }
             }
             dialogue_state.waiting = Some(PendingDialogueAdvance {
@@ -198,7 +174,7 @@ pub(super) fn dispatch_dialogue_command(
 mod tests {
     use super::*;
     use crate::scene::{ScriptRequestId, ScriptResponseMessage, dialogue::animate_dialogue_text_reveal};
-    use crate::{script::capabilities::StoryEffect, state::StoredValue, ui::UiModels};
+    use crate::{script::capabilities::StoryEffect, state::{DialogueSnapshot, StoredValue}, ui::UiModels};
 
     #[test]
     fn printer_reveal_wait_tracks_display_characters_cancellation_and_skip() {

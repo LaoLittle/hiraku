@@ -8,6 +8,7 @@ pub(crate) mod actor_tint;
 pub(crate) mod animation;
 pub(crate) mod capabilities;
 mod command;
+pub(crate) mod entry_baseline;
 mod execution_runtime;
 pub(crate) mod navigation;
 pub(crate) mod project;

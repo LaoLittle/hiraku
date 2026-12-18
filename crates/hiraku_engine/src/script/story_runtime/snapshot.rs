@@ -2,13 +2,185 @@
 
 use std::collections::{BTreeMap, VecDeque};
 
-use crate::script::capabilities::{StoryEffect, StoryNativeHost};
+use crate::script::capabilities::{StoryEffect, StoryNativeHost, StoryNativeHostSnapshot};
 use crate::script::execution_runtime::ExecutionRuntime;
 use crate::script::story::ScriptRequestId;
 use crate::script::story_runtime::{
-    ChoiceBuildState, NativeIo, StoryRuntime, StoryRuntimeError, StoryRuntimeEvent,
-    StoryRuntimeSnapshot,
+    ChoiceBuildState, EffectInstanceId, NativeIo, OperationState, StoryEntryImportError,
+    StoryEntrySnapshot, StoryRuntime, StoryRuntimeError, StoryRuntimeEvent, StoryRuntimeSnapshot,
 };
+use hiraku_script::Value;
+
+fn validate_host_and_operations(
+    host: &StoryNativeHostSnapshot,
+    operations: &BTreeMap<u64, OperationState>,
+) -> Result<(), StoryRuntimeError> {
+    if host
+        .suspend_slot
+        .as_deref()
+        .is_some_and(|slot| crate::storage::sanitize_slot_name(slot).is_err())
+    {
+        return Err(StoryRuntimeError::InvalidSnapshot("invalid suspend slot"));
+    }
+    if !host.valid_operation_metadata() {
+        return Err(StoryRuntimeError::InvalidSnapshot(
+            "invalid operation type metadata",
+        ));
+    }
+    if host.mounted_ui_operations().any(|id| {
+        operations
+            .get(&id)
+            .is_none_or(|operation| operation.cancelled)
+    }) {
+        return Err(StoryRuntimeError::InvalidSnapshot(
+            "mounted UI has no valid operation owner",
+        ));
+    }
+    for (operation, state) in operations {
+        if *operation == 0
+            || *operation > host.operation_limit()
+            || host.operation_kind(*operation).is_none()
+            || (state.cancelled && !state.effects.is_empty())
+            || (state.effects.is_empty() && !state.waiters.is_empty() && !state.cancelled)
+        {
+            return Err(StoryRuntimeError::InvalidSnapshot("invalid operation state"));
+        }
+    }
+    Ok(())
+}
+
+fn is_portable_operation_result(value: &Value) -> bool {
+    matches!(
+        value,
+        Value::Unit
+            | Value::Null
+            | Value::Bool(_)
+            | Value::Int(_)
+            | Value::UInt(_)
+            | Value::Number(_)
+            | Value::Duration(_)
+            | Value::String(_)
+            | Value::Handle { .. }
+            | Value::Task(_)
+    )
+}
+
+impl StoryEntrySnapshot {
+    pub(crate) fn has_empty_heap(&self) -> bool {
+        self.objects == hiraku_script::ObjectHeap::default()
+    }
+
+    pub(crate) fn strip_heap(&mut self) -> hiraku_script::ObjectHeap {
+        std::mem::take(&mut self.objects)
+    }
+
+    pub(crate) fn restore_heap(&mut self, objects: hiraku_script::ObjectHeap) {
+        self.objects = objects;
+    }
+
+    pub(crate) fn admit_resources(&self) -> Result<(), hiraku_script::VmError> {
+        let op_roots = self.operations.values().map(|state| &state.result);
+        self.objects.validate_roots(
+            self.globals
+                .object_roots()
+                .chain(op_roots.clone())
+                .chain(self.host.host_value_roots()),
+        )?;
+        let mut bytes = self.objects.value_bytes();
+        for value in self
+            .globals
+            .object_roots()
+            .chain(op_roots)
+            .chain(self.host.host_value_roots())
+        {
+            bytes = bytes.saturating_add(value.admitted_bytes()?);
+        }
+        for name in &self.globals.dormant_modules {
+            bytes = bytes.saturating_add(name.len());
+        }
+        let slots = self
+            .globals
+            .frame
+            .values
+            .len()
+            .saturating_add(self.globals.dormant_modules.len());
+        hiraku_script::Vm::admit_frame_usage(0, slots, bytes)
+    }
+
+    pub(crate) fn validate_entry_invariants(&self) -> Result<(), StoryEntryImportError> {
+        validate_host_and_operations(&self.host, &self.operations)?;
+        if self.host.has_pending_builders() {
+            return Err(StoryEntryImportError::InvalidBaseline(
+                "entry baseline cannot contain pending host builders".into(),
+            ));
+        }
+        if self.host.has_active_scopes() {
+            return Err(StoryEntryImportError::InvalidBaseline(
+                "entry baseline cannot contain active author scopes".into(),
+            ));
+        }
+        if self
+            .operations
+            .values()
+            .any(|state| !state.effects.is_empty() || !state.waiters.is_empty())
+        {
+            return Err(StoryEntryImportError::InvalidBaseline(
+                "entry baseline cannot contain active operation effects or waiters".into(),
+            ));
+        }
+        if self
+            .operations
+            .values()
+            .any(|state| !is_portable_operation_result(&state.result))
+        {
+            return Err(StoryEntryImportError::InvalidBaseline(
+                "entry baseline operation result is not portable".into(),
+            ));
+        }
+        if self.next_execution == 0
+            || self
+                .completed_groups
+                .iter()
+                .any(|id| id.is_main() || id.task_handle() >= self.next_execution)
+        {
+            return Err(StoryEntryImportError::InvalidBaseline(
+                "entry baseline execution counter is inconsistent".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_mounted_overlays(
+        &self,
+        overlays: &BTreeMap<String, crate::state::MountedUiOverlay>,
+    ) -> Result<(), StoryEntryImportError> {
+        use crate::scene::screen_ui::printer_visibility::DIALOGUE_OVERLAY;
+        let mut live: std::collections::BTreeSet<u64> =
+            self.host.mounted_ui_operations().collect();
+        for key in overlays.keys() {
+            if key == DIALOGUE_OVERLAY {
+                continue;
+            }
+            let Some(id) = crate::script::capabilities::ui_overlay::mounted_ui_id(key) else {
+                return Err(StoryEntryImportError::InvalidBaseline(format!(
+                    "saved mounted UI `{key}` has an invalid instance key"
+                )));
+            };
+            if !live.remove(&id) {
+                return Err(StoryEntryImportError::InvalidBaseline(format!(
+                    "saved mounted UI `{key}` has no live host owner"
+                )));
+            }
+        }
+        if let Some(missing) = live.into_iter().next() {
+            return Err(StoryEntryImportError::InvalidBaseline(format!(
+                "live mounted UI `{}` is missing its runtime overlay descriptor",
+                crate::script::capabilities::ui_overlay::mounted_ui_key(missing)
+            )));
+        }
+        Ok(())
+    }
+}
 
 impl StoryRuntime {
     pub(crate) fn suspend_slot(&self) -> Option<&str> {
@@ -192,28 +364,12 @@ impl StoryRuntime {
                 "invalid operation type metadata",
             ));
         }
-        if snapshot.host.mounted_ui_operations().any(|id| {
-            snapshot
-                .operations
-                .get(&id)
-                .is_none_or(|operation| operation.cancelled)
-        }) {
-            return Err(StoryRuntimeError::InvalidSnapshot(
-                "mounted UI has no valid operation owner",
-            ));
-        }
+        validate_host_and_operations(&snapshot.host, &snapshot.operations)?;
         let mut waiters = std::collections::BTreeSet::new();
         for (operation, state) in &snapshot.operations {
-            if !snapshot.host.valid_operation_metadata()
-                || *operation == 0
-                || *operation > snapshot.host.operation_limit()
-                || snapshot.host.operation_kind(*operation).is_none()
-                || (state.cancelled && !state.effects.is_empty())
-                || (state.effects.is_empty() && !state.waiters.is_empty() && !state.cancelled)
-                || state.waiters.iter().any(|waiter| {
-                    !execution.is_waiting_for_host(*waiter) || !waiters.insert(*waiter)
-                })
-            {
+            if state.waiters.iter().any(|waiter| {
+                !execution.is_waiting_for_host(*waiter) || !waiters.insert(*waiter)
+            }) {
                 return Err(StoryRuntimeError::InvalidSnapshot(
                     "invalid operation state",
                 ));
@@ -451,5 +607,134 @@ impl StoryRuntime {
         }
         self.prune_completed_state();
         cancellations
+    }
+
+    /// Exports an immutable, continuation-free session snapshot at script entry
+    /// (after startup or terminal navigation commits, before executing the first
+    /// instruction of the destination script).
+    pub(crate) fn export_entry_snapshot(&mut self) -> Result<StoryEntrySnapshot, StoryRuntimeError> {
+        if !self.at_snapshot_boundary() {
+            return Err(StoryRuntimeError::NotAtSnapshotBoundary);
+        }
+        if !self.plans.is_empty()
+            || !self.active_task_effects.is_empty()
+            || !self.effect_operations.is_empty()
+            || !self.effect_origins.is_empty()
+            || !self.effect_routes.is_empty()
+            || !self.task_requests.is_empty()
+            || !self.deferred_task_completions.is_empty()
+            || !self.task_waiters.is_empty()
+            || !self.choices.is_empty()
+            || self.boundary.is_some()
+            || self.navigation.is_some()
+            || !self.dialogue_voice_cues.is_empty()
+            || !self.execution.is_at_entry()
+        {
+            return Err(StoryRuntimeError::InvalidSnapshot(
+                "story runtime is not at a clean script entry boundary",
+            ));
+        }
+        if self.host.has_pending_commands()
+            || self.host.has_pending_builders()
+            || self.host.has_active_scopes()
+        {
+            return Err(StoryRuntimeError::InvalidSnapshot(
+                "story host has pending commands, builders, or active scopes at entry",
+            ));
+        }
+        if self
+            .operations
+            .values()
+            .any(|state| !state.effects.is_empty() || !state.waiters.is_empty())
+        {
+            return Err(StoryRuntimeError::InvalidSnapshot(
+                "story runtime has active operation effects or waiters at entry",
+            ));
+        }
+        self.prune_completed_state();
+        let op_roots: Vec<&Value> = self
+            .operations
+            .values()
+            .map(|state| &state.result)
+            .chain(self.host.host_value_roots())
+            .collect();
+        let (globals, objects) = self.execution.export_entry_globals(op_roots)?;
+        let snapshot = StoryEntrySnapshot {
+            globals,
+            objects,
+            host: self.host.snapshot(),
+            operations: self.operations.clone(),
+            completed_groups: self.completed_groups.clone(),
+            next_execution: self.execution.next_execution_handle(),
+            next_effect_instance: EffectInstanceId(self.next_effect_instance),
+            preload_calls: self.preload_calls,
+            event_count: self.event_count,
+        };
+        snapshot
+            .admit_resources()
+            .map_err(crate::script::execution_runtime::ExecutionRuntimeError::from)?;
+        Ok(snapshot)
+    }
+
+    /// Reconstructs a fresh entry-time `StoryRuntime` for `program` from a saved
+    /// `StoryEntrySnapshot`, safely migrating compatible globals and heap aliases
+    /// across modified script builds while rebinding the current program and canvas.
+    #[allow(dead_code)] // Consumed by Wave 3 local replay recovery and unit tests.
+    pub(crate) fn from_entry_snapshot(
+        program: crate::script::story::StoryProgram,
+        entry: &StoryEntrySnapshot,
+        canvas_size: [f32; 2],
+    ) -> Result<Self, StoryEntryImportError> {
+        entry
+            .admit_resources()
+            .map_err(crate::script::execution_runtime::ExecutionRuntimeError::from)
+            .map_err(StoryRuntimeError::from)?;
+        entry.validate_entry_invariants()?;
+        let execution = ExecutionRuntime::from_entry_snapshot(
+            program,
+            &entry.globals,
+            &entry.objects,
+            entry.next_execution,
+        )?;
+        let mut host = StoryNativeHost::restore(entry.host.clone());
+        host.set_symbols(execution.canonical_symbols().clone());
+        host.set_program(execution.linked_program().clone());
+        host.set_canvas_size(canvas_size);
+        host.validate_scopes(std::iter::empty())
+            .map_err(StoryRuntimeError::InvalidSnapshot)?;
+        let prunable_entries = entry
+            .operations
+            .len()
+            .saturating_add(entry.completed_groups.len());
+        Ok(Self {
+            event_count: entry.event_count,
+            native_trace: Vec::new(),
+            native_replay: None,
+            native_io: NativeIo::default(),
+            unrecordable_input: false,
+            preload_calls: entry.preload_calls,
+            plans: BTreeMap::new(),
+            operations: entry.operations.clone(),
+            effect_operations: BTreeMap::new(),
+            effect_origins: BTreeMap::new(),
+            dialogue_voice_cues: BTreeMap::new(),
+            execution,
+            host,
+            restored_events: VecDeque::new(),
+            pending: VecDeque::new(),
+            active_task_effects: BTreeMap::new(),
+            next_effect_instance: entry.next_effect_instance.0,
+            effect_routes: BTreeMap::new(),
+            task_requests: BTreeMap::new(),
+            deferred_task_completions: BTreeMap::new(),
+            completed_groups: entry.completed_groups.clone(),
+            task_waiters: BTreeMap::new(),
+            choices: Vec::new(),
+            boundary: None,
+            prepared_ui_reply: None,
+            navigation: None,
+            instruction_allowance: 0,
+            prunable_entries,
+        })
     }
 }

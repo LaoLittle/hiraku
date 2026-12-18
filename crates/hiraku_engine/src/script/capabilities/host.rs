@@ -457,6 +457,24 @@ impl StoryNativeHost {
         self.context.clock.discard_builders();
     }
 
+    pub(crate) fn has_pending_commands(&self) -> bool {
+        !self.context.commands.is_empty()
+    }
+
+    pub(crate) fn has_pending_builders(&self) -> bool {
+        !self.context.scene_visuals.pending.is_empty()
+            || !self.context.camera.pending.is_empty()
+            || self.context.actors.patches.has_pending_builders()
+            || self.context.ui_overlay.has_pending_builders()
+            || self.context.sound.has_pending_builders()
+            || self.context.movie.has_pending_builders()
+            || self.context.clock.has_pending_builders()
+    }
+
+    pub(crate) fn has_active_scopes(&self) -> bool {
+        self.context.scopes.has_active_layers()
+    }
+
     pub(crate) fn reset_presentation(&mut self) {
         self.reset_mounted_ui();
         for actor in self.context.actors.presentations.values_mut() {
@@ -560,6 +578,20 @@ impl StoryNativeHostSnapshot {
 
     pub(crate) fn host_value_roots(&self) -> impl Iterator<Item = &Value> + '_ {
         self.ui_overlay.pending_value_roots()
+    }
+
+    pub(crate) fn has_pending_builders(&self) -> bool {
+        !self.scene_visuals.pending.is_empty()
+            || !self.pending_cameras.is_empty()
+            || self.actor_patches.has_pending_builders()
+            || self.ui_overlay.has_pending_builders()
+            || self.sound.has_pending_builders()
+            || self.movie.has_pending_builders()
+            || self.clock.has_pending_builders()
+    }
+
+    pub(crate) fn has_active_scopes(&self) -> bool {
+        self.scopes.has_active_layers()
     }
 
     pub(crate) fn valid_operation_metadata(&self) -> bool {
@@ -930,6 +962,8 @@ pub(crate) enum StoryHostError {
     Native(String),
     #[error("native storage call is waiting for IO")]
     WouldBlock,
+    #[error("replay native divergence: {0}")]
+    ReplayDivergence(String),
 }
 
 #[derive(Default)]

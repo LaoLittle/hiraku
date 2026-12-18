@@ -180,9 +180,14 @@ pub(crate) fn drive_story_runtime(
         || pending_script_commands.is_preparing() {
         return;
     }
-    // Menu loads may commit after this frame's character reconciliation.
-    // Do not bind a restored placement against an actor root that does not exist yet.
-    if !shared_state.0.actor_exits.is_empty()
+    if runtime.entry_capture_pending() {
+        redraw.request();
+        return;
+    }
+    // Menu loads and baseline-seeded recovery may commit after this frame's
+    // character reconciliation. Do not dispatch residual actor commands or bind
+    // restored exits before baseline actor roots exist.
+    if (!shared_state.0.actor_exits.is_empty() || runtime.restore_batch_size > 0)
         && stage.is_some_and(|stage| !stage.pending_character_restore.is_empty()) {
         redraw.request();
         return;

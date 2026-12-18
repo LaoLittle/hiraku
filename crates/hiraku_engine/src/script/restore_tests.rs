@@ -251,6 +251,7 @@ fn mounted_restore_seeds_before_teardown_but_never_duplicates_an_active_initial_
             pending_ui_screen: None,
             pending_ui_arguments: Vec::new(),
             ui_registry: BTreeMap::new(),
+            entry_baseline: None,
         };
         let mut runtime = ScriptRuntimeState::default();
         start_checkpoint_runtime(

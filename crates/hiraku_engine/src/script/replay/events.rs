@@ -42,20 +42,18 @@ impl ReplayEvents {
         self.1
     }
 
+    pub(crate) fn prefix(&self, end: usize) -> Self {
+        debug_assert!(end <= self.0.len());
+        if end == self.0.len() {
+            return self.clone();
+        }
+        Self::from_shared(self.0[..end].to_vec())
+    }
+
     pub fn push(&mut self, event: ReplayEvent) {
         let random = usize::from(is_random(&event));
         Arc::make_mut(&mut self.0).push(Arc::new(event));
         self.1 += random; // Bounded by the vector's length.
-    }
-
-    pub(super) fn last_dialogue_mut(&mut self) -> Option<(&mut u64, &mut String)> {
-        if !matches!(self.0.last()?.as_ref(), ReplayEvent::Dialogue { .. }) {
-            return None;
-        }
-        match Arc::make_mut(&mut self.0).last_mut().map(Arc::make_mut)? {
-            ReplayEvent::Dialogue { count, digest } => Some((count, digest)),
-            ReplayEvent::Input { .. } => None,
-        }
     }
 }
 
@@ -76,7 +74,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn snapshots_share_events_and_detach_only_modified_data() {
+    fn snapshots_share_events_and_prefix_recomputes_random_count() {
         let mut events = ReplayEvents::default();
         events.push(ReplayEvent::Dialogue {
             count: 1,
@@ -84,26 +82,27 @@ mod tests {
         });
         let snapshot = events.clone();
         assert!(Arc::ptr_eq(&events.0, &snapshot.0));
-        events.push(ReplayEvent::Dialogue {
-            count: 1,
-            digest: "bob".into(),
+        events.push(ReplayEvent::Input {
+            kind: crate::script::replay::InputKind::Random,
+            point: crate::script::replay::ReplayPoint {
+                script: "memory://scene.hks".into(),
+                signature: "random:0,10".into(),
+            },
+            value: crate::state::StoredValue::Int(4),
         });
         assert_eq!(snapshot.len(), 1);
+        assert_eq!(snapshot.random_count(), 0);
+        assert_eq!(events.random_count(), 1);
         assert!(Arc::ptr_eq(&events.0[0], &snapshot.0[0]));
-        let before = events.clone();
-        let Some((count, _)) = events.last_dialogue_mut() else {
-            panic!("dialogue");
-        };
-        *count = 2;
-        assert!(matches!(
-            before.get(1),
-            Some(ReplayEvent::Dialogue { count: 1, .. })
-        ));
-        assert!(matches!(
-            events.get(1),
-            Some(ReplayEvent::Dialogue { count: 2, .. })
-        ));
-        assert!(Arc::ptr_eq(&events.0[0], &before.0[0]));
+
+        let full_prefix = events.prefix(events.len());
+        assert!(Arc::ptr_eq(&events.0, &full_prefix.0));
+        assert_eq!(full_prefix.random_count(), 1);
+
+        let trimmed = events.prefix(1);
+        assert_eq!(trimmed.len(), 1);
+        assert_eq!(trimmed.random_count(), 0);
+        assert!(Arc::ptr_eq(&events.0[0], &trimmed.0[0]));
     }
 
     #[test]

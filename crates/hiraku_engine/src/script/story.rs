@@ -24,7 +24,12 @@ pub(crate) use super::runtime::{
 };
 pub(crate) use super::stdlib::{dialogue_source, profile_source};
 pub(crate) use super::story_runtime::{
-    EffectInstanceId, ResponseDisposition, StoryRuntime, StoryRuntimeEvent,
+    EffectInstanceId, ResponseDisposition, StoryEntrySnapshot, StoryRuntime, StoryRuntimeEvent,
+};
+#[allow(unused_imports)]
+pub(crate) use super::replay_restore::{
+    DivergenceReason, PreparedHistory, RecoveredPresentation, RecoveryMode, RecoveryOutcome,
+    ReplayOrigin, SavedHistorySource,
 };
 pub use super::story_runtime::StoryRuntimeSnapshot;
 pub(crate) fn compile_story_bytecode(
@@ -389,6 +394,7 @@ pub(crate) struct ScriptBootstrap {
     pub(crate) pending_ui_arguments: Vec<UiPayload>,
     pub(crate) ui_registry: BTreeMap<String, String>,
     pub(crate) mounted_ui_overlays: BTreeMap<String, crate::state::MountedUiOverlay>,
+    pub(crate) entry_baseline: Option<std::sync::Arc<super::entry_baseline::ScriptEntryBaseline>>,
 }
 
 impl ScriptBootstrap {
@@ -402,6 +408,7 @@ impl ScriptBootstrap {
             // History checkpoints bypass the storage decoder, but must obey
             // the same presentation/execution compatibility boundary.
             data.vm_snapshot = None;
+            data.entry_baseline = None;
         }
         if data.vm_snapshot.is_none()
             && data
@@ -436,6 +443,7 @@ impl ScriptBootstrap {
             pending_ui_arguments: std::mem::take(&mut data.pending_ui_arguments),
             ui_registry: std::mem::take(&mut data.ui_registry),
             mounted_ui_overlays: std::mem::take(&mut data.mounted_ui_overlays),
+            entry_baseline: data.entry_baseline.take(),
         })
     }
 }
@@ -453,6 +461,75 @@ pub(crate) fn restore_dialogue_mount(
     Ok(())
 }
 
+/// Coherent, validated replacement produced by exact restore or replay recovery
+/// and committed atomically by `scene/runtime_menu.rs`.
+pub(crate) struct PreparedLoad {
+    pub(crate) runtime: ScriptRuntimeState,
+    pub(crate) scene: crate::state::SceneSnapshot,
+    pub(crate) history: PreparedHistory,
+    pub(crate) presentation_effects: Vec<capabilities::StoryEffect>,
+    pub(crate) outcome: RecoveryOutcome,
+}
+
+impl PreparedLoad {
+    #[cfg(test)]
+    pub(crate) fn from_exact_save(mut save: SaveGameData) -> Self {
+        let history = PreparedHistory::from_exact_save(&mut save, None);
+        Self {
+            runtime: ScriptRuntimeState::default(),
+            scene: save.scene,
+            history,
+            presentation_effects: Vec::new(),
+            outcome: RecoveryOutcome::ExactCheckpoint,
+        }
+    }
+}
+
+pub(crate) fn prepare_story_load(
+    vfs: &VfsResource,
+    mut save: SaveGameData,
+    user_settings: &crate::storage::UserSettings,
+    program: Option<StoryProgram>,
+    mode: RecoveryMode,
+) -> Result<PreparedLoad, String> {
+    let bootstrap = ScriptBootstrap::take_from_save(&mut save)?;
+    let program = program.and_then(|p| p.for_path(&bootstrap.startup_script));
+    let mut runtime = ScriptRuntimeState::default();
+    let (outcome, prepared_history) = start_story_runtime_with_recovery(
+        vfs,
+        &mut runtime,
+        bootstrap,
+        user_settings,
+        program,
+        SavedHistorySource::from_save(&save),
+        mode,
+    )?;
+    let history = prepared_history
+        .unwrap_or_else(|| PreparedHistory::from_exact_save(&mut save, runtime.entry_baseline.as_deref()));
+    let (mut scene, presentation_effects) = match runtime.recovered_presentation.take() {
+        Some(recovered) => (recovered.scene, recovered.effects),
+        None => (save.scene, Vec::new()),
+    };
+    if let Some(story) = runtime.story()
+        && scene
+            .story_loops
+            .iter()
+            .any(|(name, sound)| !story.owns_saved_loop(name, sound))
+    {
+        scene
+            .story_loops
+            .retain(|name, sound| story.owns_saved_loop(name, sound));
+    }
+    runtime.synchronize_input_mode(&scene.input_mode);
+    Ok(PreparedLoad {
+        runtime,
+        scene,
+        history,
+        presentation_effects,
+        outcome,
+    })
+}
+
 #[cfg(test)]
 pub(crate) fn start_story_runtime(
     vfs: &VfsResource,
@@ -466,61 +543,150 @@ pub(crate) fn start_story_runtime(
     start_story_runtime_with_program(vfs, runtime, bootstrap, user_settings, program)
 }
 
+#[cfg(test)]
+pub(crate) fn start_story_runtime_with_mode(
+    vfs: &VfsResource,
+    runtime: &mut ScriptRuntimeState,
+    bootstrap: ScriptBootstrap,
+    user_settings: &crate::storage::UserSettings,
+    mode: RecoveryMode,
+) -> Result<RecoveryOutcome, String> {
+    let program = runtime
+        .retained_story()
+        .and_then(|story| story.program_for_path(&bootstrap.startup_script));
+    let (outcome, _) = start_story_runtime_with_recovery(
+        vfs,
+        runtime,
+        bootstrap,
+        user_settings,
+        program,
+        SavedHistorySource::empty(),
+        mode,
+    )?;
+    Ok(outcome)
+}
+
+#[allow(dead_code)] // Used by unit tests and suspend restore tests.
 pub(crate) fn start_story_runtime_with_program(
+    vfs: &VfsResource,
+    runtime: &mut ScriptRuntimeState,
+    bootstrap: ScriptBootstrap,
+    user_settings: &crate::storage::UserSettings,
+    program: Option<StoryProgram>,
+) -> Result<(), String> {
+    start_story_runtime_with_recovery(
+        vfs,
+        runtime,
+        bootstrap,
+        user_settings,
+        program,
+        SavedHistorySource::empty(),
+        RecoveryMode::Strict,
+    )?;
+    Ok(())
+}
+
+pub(crate) fn start_story_runtime_with_recovery(
     vfs: &VfsResource,
     runtime: &mut ScriptRuntimeState,
     mut bootstrap: ScriptBootstrap,
     user_settings: &crate::storage::UserSettings,
     program: Option<StoryProgram>,
-) -> Result<(), String> {
+    saved_history: SavedHistorySource<'_>,
+    mode: RecoveryMode,
+) -> Result<(RecoveryOutcome, Option<PreparedHistory>), String> {
     runtime.recovered_presentation = None;
     runtime.restore_batch_size = 0;
-    let program = match program {
-        Some(retained) if bootstrap.snapshot.as_ref().is_none_or(|saved| saved.matches_program(&retained)) => retained,
+    let checkpoint_program = match program {
+        Some(retained)
+            if bootstrap
+                .snapshot
+                .as_ref()
+                .is_none_or(|saved| saved.matches_program(&retained)) =>
+        {
+            Some(retained)
+        }
         // The live runtime may use the wider compatibility image for this
         // same entry, while the save was created from its ordinary closure.
-        Some(retained) => compile_story_program(&vfs.0, &bootstrap.startup_script).unwrap_or(retained),
-        None => compile_story_program(&vfs.0, &bootstrap.startup_script)?,
+        Some(retained) => compile_story_program(&vfs.0, &bootstrap.startup_script)
+            .ok()
+            .or(Some(retained)),
+        None => compile_story_program(&vfs.0, &bootstrap.startup_script).ok(),
     };
     let checkpoint_error = if bootstrap.snapshot.is_some() {
-        // Replay rebuilds these fields, so move the large checkpoint instead
-        // of deep-cloning its heap and every saved caller before restoring it.
-        let snapshot = bootstrap.snapshot.take();
-        let replay = bootstrap.replay.take();
-        bootstrap.values.clear();
-        // Older checkpoints (and gotos retaining code outside an entry's
-        // closure) used full-project coordinates. Never restore PCs against a
-        // different layout, or clone the saved heap just to try another image.
-        let checkpoint_program = if snapshot.as_ref().is_some_and(|saved| !saved.matches_program(&program)) {
-            super::project::compile_full_story_program(&vfs.0, &bootstrap.startup_script)
-                .ok().filter(|full| snapshot.as_ref().is_some_and(|saved| saved.matches_program(full)))
+        if let Some(program) = checkpoint_program.clone() {
+            // Replay rebuilds these fields, so move the large checkpoint instead
+            // of deep-cloning its heap and every saved caller before restoring it.
+            let snapshot = bootstrap.snapshot.take();
+            let replay = bootstrap.replay.take();
+            bootstrap.values.clear();
+            // Older checkpoints (and gotos retaining code outside an entry's
+            // closure) used full-project coordinates. Never restore PCs against a
+            // different layout, or clone the saved heap just to try another image.
+            let widened = if snapshot
+                .as_ref()
+                .is_some_and(|saved| !saved.matches_program(&program))
+            {
+                super::project::compile_full_story_program(&vfs.0, &bootstrap.startup_script)
+                    .ok()
+                    .filter(|full| {
+                        snapshot
+                            .as_ref()
+                            .is_some_and(|saved| saved.matches_program(full))
+                    })
+            } else {
+                None
+            };
+            let checkpoint = ScriptBootstrap {
+                snapshot,
+                ..bootstrap.clone()
+            };
+            match start_checkpoint_runtime(
+                vfs,
+                runtime,
+                checkpoint,
+                user_settings,
+                widened.unwrap_or(program),
+            ) {
+                Ok(()) => {
+                    runtime.replay = replay;
+                    return Ok((RecoveryOutcome::ExactCheckpoint, None));
+                }
+                Err(error) => {
+                    bootstrap.replay = replay;
+                    error
+                }
+            }
         } else {
-            None
-        };
-        let checkpoint = ScriptBootstrap {
-            snapshot,
-            ..bootstrap.clone()
-        };
-        match start_checkpoint_runtime(vfs, runtime, checkpoint, user_settings, checkpoint_program.unwrap_or_else(|| program.clone())) {
-            Ok(()) => {
-                runtime.replay = replay;
-                return Ok(());
-            }
-            Err(error) => {
-                bootstrap.replay = replay;
-                error
-            }
+            // Even if compiling `startup_script` failed (e.g. script deleted),
+            // let replay recovery attempt local/session fallback and report a
+            // coherent diagnostic if recovery cannot proceed.
+            format!(
+                "could not compile saved script `{}`",
+                bootstrap.startup_script
+            )
         }
     } else {
         "save has no VM checkpoint".into()
     };
-    let (recovered, program, presentation) =
-        replay_restore::prepare(vfs, bootstrap, user_settings, program).map_err(|error| {
-            format!("{checkpoint_error}\ndeterministic recovery failed: {error}")
-        })?;
-    start_checkpoint_runtime(vfs, runtime, recovered, user_settings, program)?;
-    runtime.recovered_presentation = Some(presentation);
-    Ok(())
+    let recovered = replay_restore::prepare(
+        vfs,
+        bootstrap,
+        user_settings,
+        checkpoint_program,
+        saved_history,
+        mode,
+    )
+    .map_err(|error| format!("{checkpoint_error}\ndeterministic recovery failed: {error}"))?;
+    start_checkpoint_runtime(
+        vfs,
+        runtime,
+        recovered.bootstrap,
+        user_settings,
+        recovered.program,
+    )?;
+    runtime.recovered_presentation = Some(recovered.presentation);
+    Ok((recovered.outcome, Some(recovered.history)))
 }
 
 pub(crate) fn canvas_size_from_vfs(vfs: &crate::vfs::HdpVfs) -> [f32; 2] {
@@ -548,6 +714,7 @@ pub(super) fn start_checkpoint_runtime(
         pending_ui_arguments,
         ui_registry,
         mounted_ui_overlays,
+        entry_baseline,
     } = bootstrap;
     let mut story = if let Some(snapshot) = snapshot {
         StoryRuntime::restore(bytecode, snapshot).map_err(|error| error.to_string())?
@@ -600,6 +767,7 @@ pub(super) fn start_checkpoint_runtime(
         story.enqueue_event(boundary);
     }
     runtime.start_story(story);
+    runtime.entry_baseline = entry_baseline;
     runtime.replay = replay;
     runtime.replay_dialogue.clear();
     runtime.current_script = story_current_script;
@@ -694,6 +862,7 @@ fn capture_runtime_save_at(
         pending_ui_arguments: runtime.pending_ui_arguments.clone(),
         ui_registry: runtime.ui_registry.clone(),
         mounted_ui_overlays: runtime.mounted_ui_overlays.clone(),
+        entry_baseline: runtime.entry_baseline.clone(),
         ..Default::default()
     };
     Ok(data)

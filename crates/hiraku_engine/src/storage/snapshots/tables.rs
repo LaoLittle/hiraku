@@ -2,7 +2,14 @@ use crate::storage::snapshots::{Deserialize, ObjectHeap, Serialize, StorageError
 #[cfg(test)]
 use crate::storage::snapshots::PreparedSnapshots;
 use bevy::prelude::*;
-use crate::{script::replay::{ReplayEvent, ReplayEvents, ReplayJournal, ReplayPoint}, state::SaveGameData};
+use crate::{
+    script::{
+        entry_baseline::{EntryHistoryAnchor, EntrySeekAnchor, ScriptEntryBaseline},
+        replay::{ReplayAnchor, ReplayEvent, ReplayEvents, ReplayJournal, ReplayPoint},
+        story::StoryEntrySnapshot,
+    },
+    state::{MountedUiOverlay, SaveGameData, SceneSnapshot},
+};
 use hiraku_script::{ProgramFingerprint, Value, hson::{self, HsonValue}};
 use std::{collections::{BTreeMap, HashMap}, sync::Arc};
 
@@ -21,6 +28,22 @@ struct Checkpoint {
     state: SaveGameData,
     snapshot: Option<u32>,
     replay: Option<Journal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    entry_baseline: Option<u32>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(super) struct StoredEntryBaseline {
+    format: u32,
+    entry_script: String,
+    session: StoryEntrySnapshot,
+    heap: u32,
+    scene: SceneSnapshot,
+    ui_registry: BTreeMap<String, String>,
+    mounted_ui_overlays: BTreeMap<String, MountedUiOverlay>,
+    replay_start: ReplayAnchor,
+    history: EntryHistoryAnchor,
+    seek: EntrySeekAnchor,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -75,6 +98,10 @@ pub(super) struct Tables {
     pub(super) global_value_tables: Vec<Vec<Value>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) global_value_references: Vec<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) entry_baselines: Vec<StoredEntryBaseline>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) current_entry_baseline: Option<u32>,
 }
 
 fn invalid(message: impl std::fmt::Display) -> StorageError {
@@ -425,6 +452,7 @@ impl TextContextLookup {
 
 pub(super) fn prepare_borrowed(
     current: Option<&StoryRuntimeSnapshot>,
+    current_baseline: Option<&Arc<ScriptEntryBaseline>>,
     history: &[crate::state::HistoryRecord],
     points: &[Arc<SaveGameData>],
 ) -> Result<Tables, StorageError> {
@@ -448,10 +476,43 @@ pub(super) fn prepare_borrowed(
         actor_name_references: Vec::new(),
         global_value_tables: Vec::new(),
         global_value_references: Vec::new(),
+        entry_baselines: Vec::new(),
+        current_entry_baseline: None,
     };
     let mut heap_lookup = HeapLookup::default();
     let mut snapshot_lookup = SnapshotLookup::default();
-    let mut strip_snapshot = |tables: &mut Tables, snapshot: &StoryRuntimeSnapshot| -> Result<(u32, Vec<u32>), StorageError> {
+    let mut baseline_lookup: HashMap<usize, (Arc<ScriptEntryBaseline>, u32)> = HashMap::new();
+    let mut intern_baseline = |tables: &mut Tables,
+                               heap_lookup: &mut HeapLookup,
+                               baseline: &Arc<ScriptEntryBaseline>|
+     -> Result<u32, StorageError> {
+        let identity = Arc::as_ptr(baseline) as usize;
+        if let Some((_, id)) = baseline_lookup.get(&identity) {
+            return Ok(*id);
+        }
+        let mut session = baseline.session.clone();
+        let objects = session.strip_heap();
+        let heap = heap_lookup.intern(&mut tables.heaps, &objects)?;
+        let id = index(tables.entry_baselines.len())?;
+        tables.entry_baselines.push(StoredEntryBaseline {
+            format: baseline.format,
+            entry_script: baseline.entry_script.clone(),
+            session,
+            heap,
+            scene: baseline.scene.clone(),
+            ui_registry: baseline.ui_registry.clone(),
+            mounted_ui_overlays: baseline.mounted_ui_overlays.clone(),
+            replay_start: baseline.replay_start.clone(),
+            history: baseline.history.clone(),
+            seek: baseline.seek.clone(),
+        });
+        baseline_lookup.insert(identity, (baseline.clone(), id));
+        Ok(id)
+    };
+    let mut strip_snapshot = |tables: &mut Tables,
+                              heap_lookup: &mut HeapLookup,
+                              snapshot: &StoryRuntimeSnapshot|
+     -> Result<(u32, Vec<u32>), StorageError> {
         let mut stripped = snapshot.clone();
         stripped.prune_completed_state();
         let mut refs = Vec::new();
@@ -475,9 +536,13 @@ pub(super) fn prepare_borrowed(
         Ok((id, refs))
     };
     if let Some(current) = current {
-        let (id, refs) = strip_snapshot(&mut tables, current)?;
+        let (id, refs) = strip_snapshot(&mut tables, &mut heap_lookup, current)?;
         tables.references.extend(refs);
         tables.current = Some(id);
+    }
+    if let Some(baseline) = current_baseline {
+        tables.current_entry_baseline =
+            Some(intern_baseline(&mut tables, &mut heap_lookup, baseline)?);
     }
     let mut journals = ReplayLookup::default();
     // Intern checkpoints by Arc address without calling Arc::make_mut so live
@@ -497,12 +562,17 @@ pub(super) fn prepare_borrowed(
         }
         let (snapshot, refs) = match checkpoint.vm_snapshot.as_ref() {
             Some(snapshot) => {
-                let (id, refs) = strip_snapshot(tables, snapshot)?;
+                let (id, refs) = strip_snapshot(tables, &mut heap_lookup, snapshot)?;
                 tables.references.extend_from_slice(&refs);
                 (Some(id), refs)
             }
             None => (None, Vec::new()),
         };
+        let entry_baseline = checkpoint
+            .entry_baseline
+            .as_ref()
+            .map(|baseline| intern_baseline(tables, &mut heap_lookup, baseline))
+            .transpose()?;
         let replay = checkpoint
             .replay
             .as_ref()
@@ -513,6 +583,7 @@ pub(super) fn prepare_borrowed(
             state: checkpoint.clone_without_execution_tables(),
             snapshot,
             replay,
+            entry_baseline,
         });
         checkpoints.insert(identity, (checkpoint.clone(), id, refs));
         Ok(id)
@@ -568,11 +639,43 @@ pub(super) fn prepare_borrowed(
     Ok(tables)
 }
 
+fn decode_entry_baseline(
+    item: HsonValue,
+    heaps: &[ObjectHeap],
+) -> Result<ScriptEntryBaseline, String> {
+    let mut stored: StoredEntryBaseline =
+        hson::from_value(item).map_err(|error| error.to_string())?;
+    if !stored.session.has_empty_heap() {
+        return Err("unexpected inline heap in stored entry baseline".into());
+    }
+    let heap = heaps
+        .get(stored.heap as usize)
+        .ok_or_else(|| format!("unknown entry baseline heap index {}", stored.heap))?
+        .clone();
+    stored.session.restore_heap(heap);
+    crate::storage::payload::validate_scene(&stored.scene).map_err(|error| error.to_string())?;
+    stored.scene.input_mode.clamp_playback();
+    let baseline = ScriptEntryBaseline {
+        format: stored.format,
+        entry_script: stored.entry_script,
+        session: stored.session,
+        scene: stored.scene,
+        ui_registry: stored.ui_registry,
+        mounted_ui_overlays: stored.mounted_ui_overlays,
+        replay_start: stored.replay_start,
+        history: stored.history,
+        seek: stored.seek,
+    };
+    baseline.validate()?;
+    Ok(baseline)
+}
+
 pub(super) fn decode_restored(
     bytes: &[u8],
 ) -> Result<
     (
         Option<StoryRuntimeSnapshot>,
+        Option<Arc<ScriptEntryBaseline>>,
         Vec<crate::state::HistoryRecord>,
         Vec<Arc<SaveGameData>>,
     ),
@@ -581,10 +684,45 @@ pub(super) fn decode_restored(
     let mut root = bhson::parse_with_limits(bytes, crate::storage::payload::BHSON_LIMITS)
         .map_err(invalid)?;
     restore_snapshot_tables(&mut root)?;
+    // Peel optional entry baselines before deserializing `Tables` so a corrupt
+    // or future-versioned baseline disables local recovery without breaking an
+    // otherwise valid exact checkpoint.
+    let raw_entry_baselines = match &mut root {
+        HsonValue::Map(fields) => fields.shift_remove("entry_baselines"),
+        _ => None,
+    };
     let tables: Tables = hson::from_value(root).map_err(invalid)?;
     if tables.format != 2 {
         return Err(invalid("unsupported table version"));
     }
+    let decoded_baselines: Vec<Option<Arc<ScriptEntryBaseline>>> = match raw_entry_baselines {
+        None => Vec::new(),
+        Some(HsonValue::Array(items)) => items
+            .into_iter()
+            .enumerate()
+            .map(|(idx, item)| match decode_entry_baseline(item, &tables.heaps) {
+                Ok(baseline) => Some(Arc::new(baseline)),
+                Err(error) => {
+                    warn!("ignoring invalid optional entry baseline #{idx}: {error}");
+                    None
+                }
+            })
+            .collect(),
+        Some(_) => {
+            warn!("ignoring malformed optional entry_baselines table");
+            Vec::new()
+        }
+    };
+    let resolve_baseline = |id: u32| -> Option<Arc<ScriptEntryBaseline>> {
+        match decoded_baselines.get(id as usize) {
+            Some(Some(baseline)) => Some(baseline.clone()),
+            Some(None) => None,
+            None => {
+                warn!("ignoring out-of-range optional entry baseline index {id}");
+                None
+            }
+        }
+    };
     for (id, node) in tables.replay_nodes.iter().enumerate() {
         if node
             .previous
@@ -612,6 +750,7 @@ pub(super) fn decode_restored(
             return Err(invalid("unexpected inline checkpoint state"));
         }
         state.vm_snapshot = checkpoint.snapshot.map(snapshot).transpose()?;
+        state.entry_baseline = checkpoint.entry_baseline.and_then(&resolve_baseline);
         state.replay = checkpoint
             .replay
             .map(|journal| {
@@ -661,6 +800,7 @@ pub(super) fn decode_restored(
         }
     }
     let mut current = tables.current.map(snapshot).transpose()?;
+    let current_entry_baseline = tables.current_entry_baseline.and_then(&resolve_baseline);
     let mut references = tables.references.into_iter();
     let mut invalid_ref = false;
     if let Some(current) = &mut current {
@@ -766,7 +906,7 @@ pub(super) fn decode_restored(
             "excess history text context references".into(),
         ));
     }
-    Ok((current, history, points))
+    Ok((current, current_entry_baseline, history, points))
 }
 
 #[cfg(test)]
@@ -798,7 +938,7 @@ mod tests {
         }
         let inline_size = bhson::to_vec(&history).expect("baseline").len();
         let bytes = PreparedSnapshots {
-            tables: prepare_borrowed(None, &history, &[]).expect("prepare indexed tables"),
+            tables: prepare_borrowed(None, None, &history, &[]).expect("prepare indexed tables"),
         }
         .encode()
         .expect("indexed encoding");
@@ -809,7 +949,7 @@ mod tests {
             "{} vs {inline_size}",
             bytes.len()
         );
-        let (_, restored_history, _) = decode_restored(&bytes).expect("decode");
+        let (_, _, restored_history, _) = decode_restored(&bytes).expect("decode");
         let first = restored_history[0]
             .checkpoint
             .as_ref()
@@ -869,7 +1009,7 @@ mod tests {
             })
             .collect();
         let bytes = PreparedSnapshots {
-            tables: prepare_borrowed(Some(&snapshot), &history, &[]).expect("prepare tables"),
+            tables: prepare_borrowed(Some(&snapshot), None, &history, &[]).expect("prepare tables"),
         }
         .encode()
         .expect("encode");
@@ -935,7 +1075,7 @@ mod tests {
         ) {}
         let current = story.snapshot().expect("final snapshot");
 
-        let tables = prepare_borrowed(Some(&current), &history, &[]).expect("prepare tables");
+        let tables = prepare_borrowed(Some(&current), None, &history, &[]).expect("prepare tables");
         assert_eq!(tables.snapshots.len(), 129);
         assert_eq!(tables.module_tables.len(), 1);
         assert_eq!(tables.module_references.len(), 129);
@@ -966,7 +1106,7 @@ mod tests {
 
         // Both deduped and legacy v51 payloads must restore identically.
         for encoded in [&deduped_bytes, &legacy_bytes] {
-            let (restored_current, restored_history, restored_points) =
+            let (restored_current, _, restored_history, restored_points) =
                 decode_restored(encoded).expect("decode");
             assert_eq!(restored_current, Some(current.clone()));
             assert!(restored_points.is_empty());
@@ -1107,7 +1247,7 @@ mod tests {
             ..Default::default()
         };
         let clean_tables =
-            prepare_borrowed(clean.vm_snapshot.as_ref(), &clean.history_records, &clean.seek_points)
+            prepare_borrowed(clean.vm_snapshot.as_ref(), None, &clean.history_records, &clean.seek_points)
                 .expect("prepare");
         let clean_bytes = PreparedSnapshots { tables: clean_tables }.encode().expect("encode");
         let mut legacy_root =
@@ -1136,7 +1276,7 @@ mod tests {
                 .expect("encode legacy bloated tables");
 
         // Loading the legacy bloated tables must succeed and immediately compact dead ops.
-        let (loaded_current, loaded_history, loaded_points) =
+        let (loaded_current, _, loaded_history, loaded_points) =
             decode_restored(&legacy_tables_bytes).expect("decode legacy bloated tables");
         let loaded_current = loaded_current.expect("current snapshot");
         let mut current_wire = snapshot_to_hson(&loaded_current).expect("wire");
@@ -1171,7 +1311,7 @@ mod tests {
 
         // Re-encoding the loaded state must be dramatically smaller and restore cleanly.
         let resaved_bytes = PreparedSnapshots {
-            tables: prepare_borrowed(Some(&loaded_current), &loaded_history, &loaded_points)
+            tables: prepare_borrowed(Some(&loaded_current), None, &loaded_history, &loaded_points)
                 .expect("prepare resaved"),
         }
         .encode()
@@ -1268,5 +1408,216 @@ mod tests {
             err.to_string().contains("exceed decode limit"),
             "unexpected error: {err}"
         );
+    }
+
+    fn entry_baseline_fixture(entry_script: &str, value: i64) -> Arc<ScriptEntryBaseline> {
+        let source = format!("struct Stats {{ score: Int }}\nglobal var stats: Stats = .{{ score: {value} }}\n\"Ready\"");
+        let code = crate::script::story::compile_story_bytecode(entry_script, &source)
+            .expect("compile entry fixture");
+        let mut story = crate::script::story::StoryRuntime::new(code).expect("story runtime");
+        let session = story
+            .export_entry_snapshot()
+            .expect("export entry snapshot");
+        let journal = ReplayJournal::recording(entry_script.into());
+        Arc::new(ScriptEntryBaseline {
+            format: crate::script::entry_baseline::SCRIPT_ENTRY_BASELINE_FORMAT,
+            entry_script: entry_script.into(),
+            session,
+            scene: SceneSnapshot::default(),
+            ui_registry: BTreeMap::from([("dialogue".into(), "ui/dialogue.hks".into())]),
+            mounted_ui_overlays: BTreeMap::new(),
+            replay_start: journal.anchor(),
+            history: EntryHistoryAnchor::default(),
+            seek: EntrySeekAnchor::default(),
+        })
+    }
+
+    #[test]
+    fn legacy_v51_save_without_entry_baselines_decodes_cleanly() {
+        let code = crate::script::story::compile_story_bytecode("legacy.hks", "\"Hello\"")
+            .expect("compile");
+        let mut story = crate::script::story::StoryRuntime::new(code).expect("story");
+        while let Some(event) = story.step().expect("step") {
+            if matches!(event, crate::script::story::StoryRuntimeEvent::Wait(_)) {
+                break;
+            }
+        }
+        let save = SaveGameData {
+            resume_script: "legacy.hks".into(),
+            vm_snapshot: Some(story.snapshot().expect("snapshot")),
+            entry_baseline: None,
+            ..Default::default()
+        };
+        let encoded = crate::storage::encode_save_data(&save);
+        let decoded = crate::storage::decode_save_data(&encoded).expect("legacy v51 decode");
+        assert!(decoded.vm_snapshot.is_some());
+        assert!(decoded.entry_baseline.is_none());
+    }
+
+    #[test]
+    fn shared_entry_baseline_deduplicates_across_128_checkpoints_chapters_and_eviction() {
+        let chapter1 = entry_baseline_fixture("chapter01.hks", 11);
+        let chapter2 = entry_baseline_fixture("chapter02.hks", 22);
+
+        // 128 history checkpoints + seek point + current save sharing 1 baseline -> 1 table entry.
+        let mut history: Vec<crate::state::HistoryRecord> = (1..=128)
+            .map(|id| crate::state::HistoryRecord {
+                id,
+                speaker: None,
+                checkpoint: Some(Arc::new(SaveGameData {
+                    resume_script: "chapter01.hks".into(),
+                    entry_baseline: Some(chapter1.clone()),
+                    ..Default::default()
+                })),
+                text: Vec::new(),
+            })
+            .collect();
+        let seek_point = Arc::new(SaveGameData {
+            resume_script: "chapter01.hks".into(),
+            entry_baseline: Some(chapter1.clone()),
+            seek_cursor: crate::state::SeekCursor {
+                count: 1,
+                scene: true,
+                point_id: 1,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let tables = prepare_borrowed(None, Some(&chapter1), &history, &[seek_point.clone()])
+            .expect("prepare 128 shared checkpoints");
+        assert_eq!(tables.entry_baselines.len(), 1);
+        assert_eq!(tables.current_entry_baseline, Some(0));
+
+        let bytes = PreparedSnapshots { tables }.encode().expect("encode");
+        let (_, restored_current, restored_history, restored_points) =
+            decode_restored(&bytes).expect("decode 128 shared checkpoints");
+        let current_arc = restored_current.expect("current baseline");
+        assert_eq!(current_arc.entry_script, "chapter01.hks");
+        assert_eq!(restored_history.len(), 128);
+        for record in &restored_history {
+            let cp_baseline = record
+                .checkpoint
+                .as_ref()
+                .unwrap()
+                .entry_baseline
+                .as_ref()
+                .expect("checkpoint baseline");
+            assert!(
+                Arc::ptr_eq(&current_arc, cp_baseline),
+                "decoded checkpoints must share a single Arc<ScriptEntryBaseline>"
+            );
+        }
+        assert!(Arc::ptr_eq(
+            &current_arc,
+            restored_points[0]
+                .entry_baseline
+                .as_ref()
+                .expect("seek point baseline")
+        ));
+
+        // Multiple chapters produce 1 entry per distinct retained baseline.
+        for record in history.iter_mut().skip(64) {
+            record.checkpoint = Some(Arc::new(SaveGameData {
+                resume_script: "chapter02.hks".into(),
+                entry_baseline: Some(chapter2.clone()),
+                ..Default::default()
+            }));
+        }
+        let multi = prepare_borrowed(None, Some(&chapter2), &history, &[]).expect("multi chapter");
+        assert_eq!(multi.entry_baselines.len(), 2);
+
+        // Evicting chapter 1 checkpoints drops the unreferenced chapter 1 baseline.
+        history.drain(..64);
+        let evicted =
+            prepare_borrowed(None, Some(&chapter2), &history, &[]).expect("after eviction");
+        assert_eq!(evicted.entry_baselines.len(), 1);
+        assert_eq!(evicted.entry_baselines[0].entry_script, "chapter02.hks");
+    }
+
+    #[test]
+    fn corrupt_or_out_of_range_entry_baselines_degrade_cleanly_without_breaking_exact_checkpoint() {
+        let code = crate::script::story::compile_story_bytecode("chapter.hks", "\"Ready\"")
+            .expect("compile");
+        let mut story = crate::script::story::StoryRuntime::new(code).expect("story");
+        while let Some(event) = story.step().expect("step") {
+            if matches!(event, crate::script::story::StoryRuntimeEvent::Wait(_)) {
+                break;
+            }
+        }
+        let current_snap = story.snapshot().expect("snapshot");
+        let baseline = entry_baseline_fixture("chapter.hks", 42);
+        let history = vec![crate::state::HistoryRecord {
+            id: 1,
+            speaker: None,
+            checkpoint: Some(Arc::new(SaveGameData {
+                resume_script: "chapter.hks".into(),
+                vm_snapshot: Some(current_snap.clone()),
+                entry_baseline: Some(baseline.clone()),
+                ..Default::default()
+            })),
+            text: Vec::new(),
+        }];
+        let base_bytes = PreparedSnapshots {
+            tables: prepare_borrowed(Some(&current_snap), Some(&baseline), &history, &[])
+                .expect("prepare valid tables"),
+        }
+        .encode()
+        .expect("encode valid tables");
+
+        // Case 1: Out-of-range baseline indices on current & checkpoint.
+        {
+            let mut root =
+                bhson::parse_with_limits(&base_bytes, crate::storage::payload::BHSON_LIMITS)
+                    .expect("parse");
+            if let HsonValue::Map(fields) = &mut root {
+                fields.insert("current_entry_baseline".into(), HsonValue::Unsigned(99));
+                if let Some(HsonValue::Array(cps)) = fields.get_mut("checkpoints")
+                    && let HsonValue::Map(cp) = &mut cps[0]
+                {
+                    cp.insert("entry_baseline".into(), HsonValue::Unsigned(99));
+                }
+            }
+            let bytes =
+                bhson::encode_with_limits(&root, crate::storage::payload::BHSON_LIMITS).unwrap();
+            let (restored_snap, restored_baseline, restored_history, _) =
+                decode_restored(&bytes).expect("out-of-range baseline must not fail decode");
+            assert_eq!(restored_snap, Some(current_snap.clone()));
+            assert!(restored_baseline.is_none());
+            assert!(restored_history[0].checkpoint.as_ref().unwrap().vm_snapshot.is_some());
+            assert!(restored_history[0].checkpoint.as_ref().unwrap().entry_baseline.is_none());
+        }
+
+        // Case 2: Unsupported baseline format version + invalid heap index.
+        for mutation in ["bad_format", "bad_heap", "malformed_entry"] {
+            let mut root =
+                bhson::parse_with_limits(&base_bytes, crate::storage::payload::BHSON_LIMITS)
+                    .expect("parse");
+            if let HsonValue::Map(fields) = &mut root
+                && let Some(HsonValue::Array(entries)) = fields.get_mut("entry_baselines")
+            {
+                match mutation {
+                    "bad_format" => {
+                        if let HsonValue::Map(entry) = &mut entries[0] {
+                            entry.insert("format".into(), HsonValue::Unsigned(999));
+                        }
+                    }
+                    "bad_heap" => {
+                        if let HsonValue::Map(entry) = &mut entries[0] {
+                            entry.insert("heap".into(), HsonValue::Unsigned(999));
+                        }
+                    }
+                    _ => {
+                        entries[0] = HsonValue::String("not-a-baseline".into());
+                    }
+                }
+            }
+            let bytes =
+                bhson::encode_with_limits(&root, crate::storage::payload::BHSON_LIMITS).unwrap();
+            let (restored_snap, restored_baseline, restored_history, _) =
+                decode_restored(&bytes).expect("corrupt baseline must degrade cleanly");
+            assert_eq!(restored_snap, Some(current_snap.clone()));
+            assert!(restored_baseline.is_none());
+            assert!(restored_history[0].checkpoint.as_ref().unwrap().entry_baseline.is_none());
+        }
     }
 }

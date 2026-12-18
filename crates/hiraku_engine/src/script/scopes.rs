@@ -45,6 +45,10 @@ pub(super) struct Changes {
 }
 
 impl AuthorScopes {
+    pub(super) fn has_active_layers(&self) -> bool {
+        !self.layers.is_empty()
+    }
+
     pub(super) fn role(&self, role: UiRole) -> Option<&Arc<String>> {
         self.layers.iter().rev().find_map(|layer| match &layer.value {
             Override::Role { role: candidate, component } if *candidate == role => Some(component),

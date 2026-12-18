@@ -56,18 +56,51 @@ impl StoryRuntime {
     }
 
     pub(crate) fn accepts_choice_response(&self, value: &Value) -> bool {
+        if self.navigation.is_some() {
+            return false;
+        }
+        if !matches!(
+            self.boundary.as_ref().map(|boundary| &boundary.kind),
+            Some(BoundaryKind::Choice)
+        ) {
+            return false;
+        }
         let Some(ChoiceBuildState::AwaitingSelection { options, .. }) =
             self.choices.last().map(|frame| &frame.state)
         else {
-            return true;
+            return false;
         };
         let Value::Int(index) = value else {
             return false;
         };
-        *index >= 0
-            && options
-                .get(*index as usize)
-                .is_some_and(|option| option.enabled)
+        usize::try_from(*index)
+            .ok()
+            .and_then(|idx| options.get(idx))
+            .is_some_and(|option| option.enabled)
+    }
+
+    /// Validates a response against the active boundary without mutating VM state.
+    pub(crate) fn accepts_boundary_response(&self, value: &Value) -> bool {
+        if self.navigation.is_some() {
+            return false;
+        }
+        let Some(boundary) = self.boundary.as_ref() else {
+            return false;
+        };
+        match &boundary.kind {
+            BoundaryKind::Choice => self.accepts_choice_response(value),
+            BoundaryKind::Wait(_) => matches!(value, Value::Unit),
+            BoundaryKind::RandomInt { min, max } => {
+                matches!(value, Value::Int(value) if value >= min && value < max)
+            }
+            BoundaryKind::OpenUi { target, .. } => match boundary.continuation {
+                BoundaryContinuation::Resume(execution) => {
+                    self.execution
+                        .ui_result_matches(execution, target.literal(), value)
+                }
+                _ => false,
+            },
+        }
     }
 
     /// Deterministic replay/random path. Host transport must use consume_response.
@@ -75,25 +108,10 @@ impl StoryRuntime {
         if self.navigation.is_some() {
             return Err(StoryRuntimeError::NavigationPending);
         }
-        let boundary = self
-            .boundary
-            .as_ref()
-            .ok_or(StoryRuntimeError::NotBlocked)?;
-        let valid = match &boundary.kind {
-            BoundaryKind::Choice => self.accepts_choice_response(&value),
-            BoundaryKind::Wait(_) => matches!(value, Value::Unit),
-            BoundaryKind::RandomInt { min, max } => {
-                matches!(&value, Value::Int(value) if value >= min && value <= max)
-            }
-            BoundaryKind::OpenUi { target, .. } => match boundary.continuation {
-                BoundaryContinuation::Resume(execution) => {
-                    self.execution
-                        .ui_result_matches(execution, target.literal(), &value)
-                }
-                _ => false,
-            },
-        };
-        if !valid {
+        if self.boundary.is_none() {
+            return Err(StoryRuntimeError::NotBlocked);
+        }
+        if !self.accepts_boundary_response(&value) {
             return Err(StoryRuntimeError::InvalidResponse);
         }
         self.resume_boundary(value)
@@ -118,7 +136,8 @@ impl StoryRuntime {
                 let ChoiceBuildState::AwaitingSelection { options, .. } = &frame.state else {
                     return Err(StoryRuntimeError::InvalidChoice);
                 };
-                let selected = selected as usize;
+                let selected =
+                    usize::try_from(selected).map_err(|_| StoryRuntimeError::InvalidChoice)?;
                 let body = options
                     .get(selected)
                     .ok_or(StoryRuntimeError::InvalidChoice)?
@@ -559,5 +578,120 @@ impl StoryRuntime {
         self.mark_host_boundary(&event, execution)?;
         self.suspend_navigation_for(&event, execution);
         Ok(Some(event))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::script::capabilities::compile_story_bytecode;
+
+    #[test]
+    fn random_int_enforces_exclusive_upper_bound_without_consuming_boundary() {
+        let code = compile_story_bytecode(
+            "random_bounds.hks",
+            r#"
+                let roll = randomInt(2, 5)
+                log("roll:" + roll.toString())
+            "#,
+        )
+        .expect("compile randomInt script");
+        let mut story = StoryRuntime::new(code).expect("start runtime");
+        assert!(!story.accepts_boundary_response(&Value::Int(2)));
+
+        assert_eq!(
+            story.step().expect("reach randomInt"),
+            Some(StoryRuntimeEvent::RandomInt { min: 2, max: 5 })
+        );
+
+        assert!(!story.accepts_boundary_response(&Value::Int(1)));
+        assert!(!story.accepts_boundary_response(&Value::Int(5)));
+        assert!(!story.accepts_boundary_response(&Value::Unit));
+        assert!(story.accepts_boundary_response(&Value::Int(2)));
+        assert!(story.accepts_boundary_response(&Value::Int(4)));
+
+        assert!(matches!(
+            story.resume(Value::Int(5)),
+            Err(StoryRuntimeError::InvalidResponse)
+        ));
+        assert!(matches!(
+            story.resume(Value::Int(1)),
+            Err(StoryRuntimeError::InvalidResponse)
+        ));
+        assert!(story.is_waiting_for_host_response());
+
+        story
+            .resume(Value::Int(4))
+            .expect("exclusive max - 1 must be accepted");
+        assert_eq!(
+            story.step().expect("resume after valid randomInt"),
+            Some(StoryRuntimeEvent::Effect(StoryEffect::Log("roll:4".into())))
+        );
+    }
+
+    #[test]
+    fn choice_response_validation_checks_boundary_state_and_enabled_options() {
+        let code = compile_story_bytecode(
+            "choice_bounds.hks",
+            r#"
+                choice("Pick") {
+                    option("Locked") { log("locked") }.enable(false)
+                    option("Open") { log("open") }
+                }
+                log("done")
+            "#,
+        )
+        .expect("compile choice script");
+        let mut story = StoryRuntime::new(code).expect("start runtime");
+
+        assert!(!story.accepts_choice_response(&Value::Int(0)));
+        assert!(!story.accepts_choice_response(&Value::Int(1)));
+
+        assert!(matches!(
+            story.step().expect("reach choice"),
+            Some(StoryRuntimeEvent::Choice { .. })
+        ));
+
+        assert!(!story.accepts_choice_response(&Value::Int(-1)));
+        assert!(!story.accepts_choice_response(&Value::Int(0)));
+        assert!(story.accepts_choice_response(&Value::Int(1)));
+        assert!(!story.accepts_choice_response(&Value::Int(2)));
+        assert!(!story.accepts_choice_response(&Value::String("1".into())));
+
+        assert!(!story.accepts_boundary_response(&Value::Int(0)));
+        assert!(story.accepts_boundary_response(&Value::Int(1)));
+
+        assert!(matches!(
+            story.resume(Value::Int(0)),
+            Err(StoryRuntimeError::InvalidResponse)
+        ));
+        assert!(story.is_waiting_for_host_response());
+
+        story
+            .resume(Value::Int(1))
+            .expect("enabled option must be accepted");
+        assert!(!story.accepts_choice_response(&Value::Int(1)));
+        assert_eq!(
+            story.step().expect("branch executes"),
+            Some(StoryRuntimeEvent::Effect(StoryEffect::Log("open".into())))
+        );
+    }
+
+    #[test]
+    fn wait_boundary_validation_accepts_only_unit() {
+        let code = compile_story_bytecode("dialogue_wait.hks", "\"hello\"")
+            .expect("compile dialogue script");
+        let mut story = StoryRuntime::new(code).expect("start runtime");
+        loop {
+            if matches!(
+                story.step().expect("step to wait"),
+                Some(StoryRuntimeEvent::Wait(_))
+            ) {
+                break;
+            }
+        }
+        assert!(story.accepts_boundary_response(&Value::Unit));
+        assert!(!story.accepts_boundary_response(&Value::Int(0)));
+        assert!(!story.accepts_choice_response(&Value::Int(0)));
     }
 }

@@ -1,12 +1,14 @@
+use std::sync::Arc;
 use hiraku_script::{ObjectHeap, bhson};
 use serde::{Deserialize, Serialize};
 
 use super::StorageError;
+use crate::script::entry_baseline::ScriptEntryBaseline;
 use crate::script::story::StoryRuntimeSnapshot;
 
 mod tables;
 
-type SeekPoints = Vec<std::sync::Arc<crate::state::SaveGameData>>;
+type SeekPoints = Vec<Arc<crate::state::SaveGameData>>;
 
 #[derive(Serialize, Deserialize)]
 pub(crate) struct PreparedSnapshots {
@@ -23,8 +25,9 @@ impl PreparedSnapshots {
 
 fn admit_snapshots(
     current: &Option<StoryRuntimeSnapshot>,
+    current_baseline: Option<&Arc<ScriptEntryBaseline>>,
     history: &[crate::state::HistoryRecord],
-    points: &[std::sync::Arc<crate::state::SaveGameData>],
+    points: &[Arc<crate::state::SaveGameData>],
 ) -> Result<(), StorageError> {
     let checkpoints = history.iter().filter_map(|r| r.checkpoint.as_ref()).chain(points);
     for snapshot in current.iter().chain(checkpoints.filter_map(|c| c.vm_snapshot.as_ref())) {
@@ -32,17 +35,33 @@ fn admit_snapshots(
             StorageError::InvalidSave(format!("invalid execution snapshot resources: {error}"))
         })?;
     }
+    let mut seen_baselines = std::collections::HashSet::<usize>::new();
+    let baselines = current_baseline.into_iter().chain(
+        history
+            .iter()
+            .filter_map(|r| r.checkpoint.as_ref())
+            .chain(points)
+            .filter_map(|c| c.entry_baseline.as_ref()),
+    );
+    for baseline in baselines {
+        if seen_baselines.insert(Arc::as_ptr(baseline) as usize) {
+            baseline.session.admit_resources().map_err(|error| {
+                StorageError::InvalidSave(format!("invalid entry baseline resources: {error}"))
+            })?;
+        }
+    }
     Ok(())
 }
 
 pub(super) fn encode(
     current: &Option<StoryRuntimeSnapshot>,
+    current_baseline: Option<&Arc<ScriptEntryBaseline>>,
     history: &[crate::state::HistoryRecord],
-    points: &[std::sync::Arc<crate::state::SaveGameData>],
+    points: &[Arc<crate::state::SaveGameData>],
 ) -> Result<Vec<u8>, StorageError> {
-    admit_snapshots(current, history, points)?;
+    admit_snapshots(current, current_baseline, history, points)?;
     PreparedSnapshots {
-        tables: tables::prepare_borrowed(current.as_ref(), history, points)?,
+        tables: tables::prepare_borrowed(current.as_ref(), current_baseline, history, points)?,
     }
     .encode()
 }
@@ -50,12 +69,18 @@ pub(super) fn encode(
 #[cfg(target_arch = "wasm32")]
 pub(crate) fn prepare(
     current: Option<StoryRuntimeSnapshot>,
+    current_baseline: Option<Arc<ScriptEntryBaseline>>,
     history: Vec<crate::state::HistoryRecord>,
     points: SeekPoints,
 ) -> Result<PreparedSnapshots, StorageError> {
-    admit_snapshots(&current, &history, &points)?;
+    admit_snapshots(&current, current_baseline.as_ref(), &history, &points)?;
     Ok(PreparedSnapshots {
-        tables: tables::prepare_borrowed(current.as_ref(), &history, &points)?,
+        tables: tables::prepare_borrowed(
+            current.as_ref(),
+            current_baseline.as_ref(),
+            &history,
+            &points,
+        )?,
     })
 }
 
@@ -64,14 +89,15 @@ pub(super) fn decode(
 ) -> Result<
     (
         Option<StoryRuntimeSnapshot>,
+        Option<Arc<ScriptEntryBaseline>>,
         Vec<crate::state::HistoryRecord>,
         SeekPoints,
     ),
     StorageError,
 > {
-    let (current, history, points) = tables::decode_restored(bytes)?;
-    admit_snapshots(&current, &history, &points)?;
-    Ok((current, history, points))
+    let (current, current_baseline, history, points) = tables::decode_restored(bytes)?;
+    admit_snapshots(&current, current_baseline.as_ref(), &history, &points)?;
+    Ok((current, current_baseline, history, points))
 }
 
 #[cfg(test)]
@@ -126,7 +152,7 @@ mod tests {
                 }),
             }],
         }];
-        let error = encode(&None, &records, &[]).expect_err("non-finite values are invalid");
+        let error = encode(&None, None, &records, &[]).expect_err("non-finite values are invalid");
         assert!(
             error
                 .to_string()
@@ -152,7 +178,7 @@ mod tests {
             })),
             text: Vec::new(),
         }).collect::<Vec<_>>();
-        let bytes = encode(&Some(snapshot.clone()), &records, &[]).expect("encode snapshots");
+        let bytes = encode(&Some(snapshot.clone()), None, &records, &[]).expect("encode snapshots");
         let saved: tables::Tables = bhson::from_slice(&bytes).expect("shared snapshot encoding");
         assert_eq!(
             saved
@@ -163,7 +189,7 @@ mod tests {
             1
         );
         assert!(saved.references.len() > saved.heaps.len());
-        let (mut current, mut history, mut points) = decode(&bytes).expect("decode");
+        let (mut current, _, mut history, mut points) = decode(&bytes).expect("decode");
         assert_eq!(current, Some(snapshot));
         assert_eq!(history.len(), records.len());
         let mut generations = Vec::new();
@@ -211,10 +237,10 @@ mod tests {
                 }],
             })
             .collect::<Vec<_>>();
-        let bytes = encode(&Some(snapshot.clone()), &records, &[]).expect("encode history");
+        let bytes = encode(&Some(snapshot.clone()), None, &records, &[]).expect("encode history");
         let saved: tables::Tables = bhson::from_slice(&bytes).expect("wire format");
         assert_eq!(saved.text_contexts.len(), 1);
-        let (current, restored, _) = decode(&bytes).expect("history roundtrip");
+        let (current, _, restored, _) = decode(&bytes).expect("history roundtrip");
         assert_eq!(current, Some(snapshot.clone()));
         assert_eq!(restored.len(), 2);
         for record in &restored {
@@ -230,7 +256,7 @@ mod tests {
 
     #[test]
     fn corrupt_reference_tables_are_rejected() {
-        let bytes = encode(&Some(fixture()), &[], &[]).expect("encode fixture");
+        let bytes = encode(&Some(fixture()), None, &[], &[]).expect("encode fixture");
         for corruption in 0..3 {
             let mut wire: tables::Tables = bhson::from_slice(&bytes).expect("fixture");
             match corruption {
@@ -267,9 +293,9 @@ mod tests {
             text: Vec::new(),
         }];
         let points = vec![shared.clone()];
-        let bytes = encode(&Some(snapshot), &records, &points).expect("encode shared");
+        let bytes = encode(&Some(snapshot), None, &records, &points).expect("encode shared");
         assert_eq!(std::sync::Arc::strong_count(&shared), 3);
-        let (_, restored_history, restored_points) = decode(&bytes).expect("decode shared");
+        let (_, _, restored_history, restored_points) = decode(&bytes).expect("decode shared");
         assert!(std::sync::Arc::ptr_eq(
             restored_history[0].checkpoint.as_ref().expect("history checkpoint"),
             &restored_points[0],

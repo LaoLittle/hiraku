@@ -1,16 +1,17 @@
-use crate::scene::{AnimationState, BTreeMap, ChoiceUi, DialogueCharSpan, DialogueHistoryState, DialogueRoot, DialogueState, FrontendState, HintText, LineText, OverlayUiState, PendingCharacterShows, PendingScriptCommands, PendingWaits, PickingInteraction, PointerButton, RuntimeCommand, SceneChoiceState, SceneSharedState, SceneSnapshot, ScreenUiButton, ScreenUiImageButton, ScreenUiState, ScriptBootstrap, ScriptCommand, ScriptRequestId, ScriptResponseMessage, ScriptRuntimeState, SettingsCommand, SpeakerText, StageState, SystemParam, TermCatalog, TextureCatalog, UiStyle, UserSettings, VfsResource, VoiceState, advance_dialogue, clear_choice_ui, clear_overlay_ui, clear_screen_ui, find_component_ancestor, finish_all_voices, info, load_save_data, restore_scene_snapshot};
+use crate::scene::{AnimationState, BTreeMap, ChoiceUi, DialogueCharSpan, DialogueHistoryState, DialogueRoot, DialogueState, FrontendState, HintText, LineText, OverlayUiState, PendingCharacterShows, PendingScriptCommands, PendingWaits, PickingInteraction, PointerButton, RuntimeCommand, SceneChoiceState, SceneSharedState, SceneSnapshot, ScreenUiButton, ScreenUiImageButton, ScreenUiState, ScriptCommand, ScriptRequestId, ScriptResponseMessage, ScriptRuntimeState, SettingsCommand, SpeakerText, StageState, SystemParam, TermCatalog, TextureCatalog, UiStyle, UserSettings, VfsResource, VoiceState, advance_dialogue, clear_choice_ui, clear_overlay_ui, clear_screen_ui, find_component_ancestor, finish_all_voices, info, load_save_data, restore_scene_snapshot};
 #[cfg(test)]
 use crate::scene::{ScriptResponse, StoredValue, StoryRuntime};
 use bevy::prelude::*;
 
+use crate::script::story::{PreparedLoad, RecoveryMode, prepare_story_load};
 use crate::storage::StorageTask;
 
-type PreparedLoad = Result<(crate::state::SaveGameData, ScriptRuntimeState), String>;
+type PreparedLoadResult = Result<PreparedLoad, String>;
 
 #[derive(Default)]
 pub(crate) struct PendingSaveLoad {
     request: Option<SaveLoadRequest>,
-    task: Option<StorageTask<(crate::state::SaveGameData, ScriptRuntimeState)>>,
+    task: Option<StorageTask<PreparedLoad>>,
     slot: String,
     story_request: Option<ScriptRequestId>,
     generation: Option<crate::script::story::RuntimeGeneration>,
@@ -22,6 +23,7 @@ struct SaveLoadRequest {
     vfs: VfsResource,
     settings: UserSettings,
     program: Option<crate::script::story::StoryProgram>,
+    mode: RecoveryMode,
 }
 
 pub(crate) struct DeferredUiEffects {
@@ -70,45 +72,51 @@ fn commit_callback_globals(
     }
 }
 
-fn prepare_load(request: SaveLoadRequest) -> PreparedLoad {
-    let mut save = match request.history {
+fn prepare_load(request: SaveLoadRequest) -> PreparedLoadResult {
+    let save = match request.history {
         Some(result) => result?,
         None => load_save_data(&request.slot).map_err(|e| e.to_string())?,
     };
-    let bootstrap = ScriptBootstrap::take_from_save(&mut save)?;
-    let program = request
-        .program
-        .and_then(|p| p.for_path(&bootstrap.startup_script));
-    let mut runtime = ScriptRuntimeState::default();
-    crate::script::story::start_story_runtime_with_program(
+    prepare_story_load(
         &request.vfs,
-        &mut runtime,
-        bootstrap,
+        save,
         &request.settings,
-        program,
-    )?;
-    Ok((save, runtime))
+        request.program,
+        request.mode,
+    )
 }
 
-async fn prepare_load_after_writes(request: SaveLoadRequest) -> PreparedLoad {
+async fn prepare_load_after_writes(request: SaveLoadRequest) -> PreparedLoadResult {
     hiraku_storage::wait_for_durability().await.map_err(|error| error.to_string())?;
     prepare_load(request)
+}
+
+struct CommittedLoad {
+    scene: SceneSnapshot,
+    history: crate::script::story::PreparedHistory,
+    presentation_effects: Vec<crate::script::capabilities::StoryEffect>,
+    outcome: crate::script::story::RecoveryOutcome,
 }
 
 fn finish_prepared_load(
     runtime: &mut ScriptRuntimeState,
     generation: crate::script::story::RuntimeGeneration,
     owner: Option<ScriptRequestId>,
-    result: PreparedLoad,
-) -> Result<Option<crate::state::SaveGameData>, String> {
+    result: PreparedLoadResult,
+) -> Result<Option<CommittedLoad>, String> {
     if runtime.generation() != generation || owner.is_some_and(|request| !runtime.owns_request(request)) {
         return Ok(None);
     }
     runtime.restore_pending = false;
     match result {
-        Ok((save, prepared)) => {
-            runtime.apply_restored(prepared);
-            Ok(Some(save))
+        Ok(prepared) => {
+            runtime.apply_restored(prepared.runtime);
+            Ok(Some(CommittedLoad {
+                scene: prepared.scene,
+                history: prepared.history,
+                presentation_effects: prepared.presentation_effects,
+                outcome: prepared.outcome,
+            }))
         }
         Err(error) => {
             if owner.is_some() { runtime.fail(format!("storage.load failed: {error}")); }
@@ -426,8 +434,8 @@ pub(crate) fn handle_runtime_menu_buttons(
             let story_request = pending_load.story_request.take();
             let generation = pending_load.generation.take().expect("queued load generation");
             match finish_prepared_load(&mut ctx.script_runtime, generation, story_request, result) {
-                Ok(Some(save)) => {
-                    finish_load(&mut ctx, save);
+                Ok(Some(committed)) => {
+                    finish_load(&mut ctx, committed);
                     // Wake the next story dispatch even if this storage wake was
                     // the reactive runner's last frame. It mounts the saved UI.
                     redraw.request();
@@ -692,8 +700,7 @@ pub(crate) fn handle_runtime_menu_buttons(
     }
 }
 
-fn finish_load(ctx: &mut RuntimeMenuContext, mut save: crate::state::SaveGameData) {
-    ctx.script_runtime.restore_presentation(&mut save.scene);
+fn finish_load(ctx: &mut RuntimeMenuContext, mut committed: CommittedLoad) {
     abort_runtime_waiters(
         &mut ctx.commands,
         &mut ctx.waits,
@@ -706,8 +713,19 @@ fn finish_load(ctx: &mut RuntimeMenuContext, mut save: crate::state::SaveGameDat
         &mut ctx.voice_state,
         &ctx.choice_ui_roots,
     );
-    ctx.dialogue_history.restore(save.dialogue_history);
-    ctx.dialogue_history.restore_records(save.history_records);
+    clear_overlay_ui(&mut ctx.commands, &mut ctx.overlay_state);
+    clear_screen_ui(&mut ctx.commands, &mut ctx.screen_state);
+    if committed.history.reconstructed {
+        ctx.dialogue_history.install_aligned(
+            committed.history.entries,
+            committed.history.records,
+        );
+    } else {
+        ctx.dialogue_history.restore(committed.history.entries);
+        ctx.dialogue_history.restore_records(committed.history.records);
+    }
+    ctx.dialogue_history
+        .set_next_id_at_least(committed.history.min_next_id);
     let localization = ctx.models.localization.clone();
     ctx.dialogue_history.localization = localization.clone();
     let previous = ctx
@@ -715,13 +733,12 @@ fn finish_load(ctx: &mut RuntimeMenuContext, mut save: crate::state::SaveGameDat
         .rerender(&localization)
         .map(|(previous, _)| previous);
     ctx.dialogue_history.sync_dialogue_page(
-        &mut save.scene,
+        &mut committed.scene,
         previous.as_deref(),
-        save.seek_cursor.history_end,
+        committed.history.seek_cursor.history_end,
     );
-    ctx.dialogue_history.restore_seek(save.seek_points, save.seek_cursor);
-    clear_overlay_ui(&mut ctx.commands, &mut ctx.overlay_state);
-    clear_screen_ui(&mut ctx.commands, &mut ctx.screen_state);
+    ctx.dialogue_history
+        .restore_seek(committed.history.seek_points, committed.history.seek_cursor);
     restore_frontend_scene(
         &mut ctx.commands,
         &ctx.asset_server,
@@ -735,9 +752,15 @@ fn finish_load(ctx: &mut RuntimeMenuContext, mut save: crate::state::SaveGameDat
         &mut ctx.line_text,
         &ctx.user_settings,
         &mut ctx.frontend,
-        save.scene,
+        committed.scene,
     );
-    ctx.script_runtime.synchronize_input_mode(&ctx.shared_state.0.input_mode);
+    ctx.script_runtime
+        .install_presentation_effects(committed.presentation_effects);
+    ctx.script_runtime
+        .synchronize_input_mode(&ctx.shared_state.0.input_mode);
+    if let Some(notice) = committed.outcome.user_notice() {
+        ctx.frontend.notice = Some(notice);
+    }
 }
 
 fn queue_load(
@@ -749,6 +772,11 @@ fn queue_load(
 ) {
     ctx.script_runtime.synchronize_input_mode(&ctx.shared_state.0.input_mode);
     let program = ctx.script_runtime.retained_story().map(|story| story.entry_program());
+    let mode = if history.is_some() {
+        RecoveryMode::Strict
+    } else {
+        RecoveryMode::Soft
+    };
     pending_load.slot = slot.clone();
     pending_load.story_request = story_request;
     pending_load.generation = Some(ctx.script_runtime.generation());
@@ -757,6 +785,7 @@ fn queue_load(
         slot, history, program,
         vfs: ctx.vfs.clone(),
         settings: ctx.user_settings.clone(),
+        mode,
     });
 }
 
@@ -1225,6 +1254,7 @@ mod tests {
         let prepare = || prepare_load(SaveLoadRequest {
             slot: slot.clone(), history: None, vfs: synthetic_vfs(),
             settings: UserSettings::default(), program: Some(program.clone()),
+            mode: RecoveryMode::Soft,
         });
         let (mut live, owner) = loading_runtime(&slot);
         let generation = live.generation();
@@ -1267,6 +1297,7 @@ mod tests {
         let prepare = || prepare_load(SaveLoadRequest {
             slot: slot.clone(), history: None, vfs: synthetic_vfs(),
             settings: UserSettings::default(), program: None,
+            mode: RecoveryMode::Soft,
         });
         let (mut story, owner) = loading_runtime(&slot);
         let generation = story.generation();
@@ -1371,6 +1402,7 @@ mod tests {
         let mut load = Box::pin(prepare_load_after_writes(SaveLoadRequest {
             slot: "ordered".into(), history: None, vfs: synthetic_vfs(),
             settings: UserSettings::default(), program: Some(program),
+            mode: RecoveryMode::Soft,
         }));
         assert!(futures_lite::future::block_on(futures_lite::future::poll_once(&mut load)).is_none(),
             "the load must not read the still-missing slot before accepted preparation publishes it");
@@ -1467,7 +1499,16 @@ mod tests {
         let save_hk = make_saved_tw();
         app.world_mut()
             .run_system_once(move |mut ctx: RuntimeMenuContext| {
-                finish_load(&mut ctx, save_hk.clone());
+                let prepared = PreparedLoad::from_exact_save(save_hk.clone());
+                finish_load(
+                    &mut ctx,
+                    CommittedLoad {
+                        scene: prepared.scene,
+                        history: prepared.history,
+                        presentation_effects: prepared.presentation_effects,
+                        outcome: prepared.outcome,
+                    },
+                );
             })
             .unwrap();
         let dialogue = app
@@ -1492,7 +1533,16 @@ mod tests {
         let save_cn = make_saved_tw();
         app.world_mut()
             .run_system_once(move |mut ctx: RuntimeMenuContext| {
-                finish_load(&mut ctx, save_cn.clone());
+                let prepared = PreparedLoad::from_exact_save(save_cn.clone());
+                finish_load(
+                    &mut ctx,
+                    CommittedLoad {
+                        scene: prepared.scene,
+                        history: prepared.history,
+                        presentation_effects: prepared.presentation_effects,
+                        outcome: prepared.outcome,
+                    },
+                );
             })
             .unwrap();
         let dialogue = app
@@ -1663,7 +1713,16 @@ mod tests {
         let load_and_read = |app: &mut App, save: crate::state::SaveGameData| -> (String, String) {
             app.world_mut()
                 .run_system_once(move |mut ctx: RuntimeMenuContext| {
-                    finish_load(&mut ctx, save.clone());
+                    let prepared = PreparedLoad::from_exact_save(save.clone());
+                    finish_load(
+                        &mut ctx,
+                        CommittedLoad {
+                            scene: prepared.scene,
+                            history: prepared.history,
+                            presentation_effects: prepared.presentation_effects,
+                            outcome: prepared.outcome,
+                        },
+                    );
                 })
                 .unwrap();
             let d = app

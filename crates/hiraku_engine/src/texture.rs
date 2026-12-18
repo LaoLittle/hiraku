@@ -44,6 +44,10 @@ pub(crate) struct TextureDefinition {
 }
 
 impl TextureCatalog {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_none()
+    }
+
     pub(crate) fn resolve(&self, name: &str) -> Option<&TextureDefinition> {
         let data = self.0.as_ref()?;
         crate::localization::variant(&data.variants, &self.1, name)

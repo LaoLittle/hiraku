@@ -34,6 +34,12 @@ pub enum CameraProjectionMode {
     Perspective,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PendingEntryCapture {
+    pub(crate) generation: RuntimeGeneration,
+    pub(crate) entry_script: String,
+}
+
 #[derive(Default)]
 enum SessionState {
     #[default]
@@ -48,7 +54,7 @@ pub(crate) struct ScriptRuntimeState {
     session: SessionState,
     generation: RuntimeGeneration,
     pub(crate) composition: crate::scene::composition::CompositionState,
-    pub(crate) recovered_presentation: Option<super::replay_restore::Presentation>,
+    pub(crate) recovered_presentation: Option<super::replay_restore::RecoveredPresentation>,
     pub(crate) restore_batch_size: usize,
     /// Preparation runs separately; the live session remains intact until it succeeds.
     pub(crate) restore_pending: bool,
@@ -66,6 +72,8 @@ pub(crate) struct ScriptRuntimeState {
     pub(crate) pending_ui_arguments: Vec<crate::script::ui::UiPayload>,
     pub(crate) ui_registry: BTreeMap<String, String>,
     pub(crate) mounted_ui_overlays: BTreeMap<String, crate::state::MountedUiOverlay>,
+    pub(crate) entry_baseline: Option<std::sync::Arc<super::entry_baseline::ScriptEntryBaseline>>,
+    pub(crate) pending_entry_capture: Option<PendingEntryCapture>,
     pub(crate) response_inbox: BTreeMap<ScriptRequestId, ScriptResponse>,
     next_request_id: u64,
     failure_cleanup_pending: bool,
@@ -73,6 +81,18 @@ pub(crate) struct ScriptRuntimeState {
 
 impl ScriptRuntimeState {
     pub(crate) fn generation(&self) -> RuntimeGeneration { self.generation }
+
+    pub(crate) fn schedule_entry_capture(&mut self, entry_script: String) {
+        self.entry_baseline = None;
+        self.pending_entry_capture = Some(PendingEntryCapture {
+            generation: self.generation,
+            entry_script,
+        });
+    }
+
+    pub(crate) fn entry_capture_pending(&self) -> bool {
+        self.pending_entry_capture.is_some()
+    }
 
     pub(crate) fn story(&self) -> Option<&StoryRuntime> {
         match &self.session { SessionState::Running(story) => Some(story), _ => None }
@@ -148,6 +168,8 @@ impl ScriptRuntimeState {
         self.storage_write_pending.clear();
         self.pending_ui_screen = None;
         self.pending_ui_arguments.clear();
+        self.entry_baseline = None;
+        self.pending_entry_capture = None;
         self.session = SessionState::Running(story);
         self.prune_removed_overlays();
         let inbox = std::mem::take(&mut self.response_inbox);
@@ -173,6 +195,7 @@ impl ScriptRuntimeState {
         self.storage_write_pending.clear();
         self.recovered_presentation = None;
         self.restore_batch_size = 0;
+        self.pending_entry_capture = None;
         crate::script::emit_script_diagnostic("HKS session failed", &diagnostic);
         self.session = SessionState::Failed { story, diagnostic };
         self.failure_cleanup_pending = true;
@@ -286,6 +309,7 @@ impl ScriptRuntimeState {
         self.pending_ui_arguments.clear();
         self.response_inbox.clear();
         self.restore_pending = false;
+        self.pending_entry_capture = None;
         self.storage_load_pending = None;
         self.storage_write_pending.clear();
         if let Some(story) = self.story_mut() {
@@ -294,29 +318,17 @@ impl ScriptRuntimeState {
         Ok(())
     }
 
-    pub(crate) fn restore_presentation(&mut self, scene: &mut crate::state::SceneSnapshot) {
-        if let Some(presentation) = self.recovered_presentation.take() {
-            *scene = crate::state::SceneSnapshot::from(crate::state::SceneSnapshotData {
-                input_mode: scene.input_mode.clone(),
-                printer_visible: presentation.printer_visible.unwrap_or(scene.printer_visible),
-                dialogue: presentation.dialogue,
-                reading: scene.reading,
-                reading_identity: scene.reading_identity.clone(),
-                choice_playback: scene.choice_playback,
-                actor_blurs: presentation.actor_blurs,
-                actor_tints: presentation.actor_tints,
-                actor_color_grades: presentation.actor_color_grades,
-                story_loops: presentation.story_loops,
-                ..Default::default()
-            });
-            self.restore_batch_size = presentation.effects.len();
-            if let Some(story) = self.story_mut() { story.prepend_effects(presentation.effects); }
+    pub(crate) fn install_presentation_effects(
+        &mut self,
+        effects: Vec<super::capabilities::StoryEffect>,
+    ) {
+        if effects.is_empty() {
+            return;
         }
-        if let Some(story) = self.story()
-            && scene.story_loops.iter().any(|(name, sound)| !story.owns_saved_loop(name, sound)) {
-            scene.story_loops.retain(|name, sound| story.owns_saved_loop(name, sound));
+        self.restore_batch_size = self.restore_batch_size.saturating_add(effects.len());
+        if let Some(story) = self.story_mut() {
+            story.prepend_effects(effects);
         }
-        self.synchronize_input_mode(&scene.input_mode);
     }
 
     pub(crate) fn apply_restored(&mut self, mut prepared: Self) {

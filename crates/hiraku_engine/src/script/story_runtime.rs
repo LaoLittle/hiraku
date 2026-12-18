@@ -11,8 +11,8 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::script::execution_runtime::{
-    ExecutionEvent, ExecutionId, ExecutionRuntime, ExecutionRuntimeError,
-    ExecutionRuntimeSnapshot,
+    ExecutionEntryImportError, ExecutionEvent, ExecutionId, ExecutionRuntime,
+    ExecutionRuntimeError, ExecutionRuntimeSnapshot,
 };
 use crate::script::capabilities::{
     StoryHostError, NativeSubmission, StoryControl, StoryEffect,
@@ -366,6 +366,29 @@ pub(crate) enum StoryRuntimeEvent {
     },
 }
 
+fn is_empty_heap(heap: &hiraku_script::ObjectHeap) -> bool {
+    *heap == hiraku_script::ObjectHeap::default()
+}
+
+/// Durable entry-time session state captured after navigation commits and before
+/// the destination script executes its first instruction. Contains no VM frames,
+/// active plans, or pending continuations.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct StoryEntrySnapshot {
+    pub(crate) globals: hiraku_script::EntryGlobals,
+    #[serde(default, skip_serializing_if = "is_empty_heap")]
+    pub(crate) objects: hiraku_script::ObjectHeap,
+    pub(crate) host: StoryNativeHostSnapshot,
+    operations: BTreeMap<u64, OperationState>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    completed_groups: std::collections::BTreeSet<ExecutionId>,
+    next_execution: u64,
+    next_effect_instance: EffectInstanceId,
+    preload_calls: bool,
+    #[serde(default)]
+    event_count: u64,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StoryRuntimeSnapshot {
     #[serde(default)]
@@ -665,6 +688,10 @@ impl StoryRuntime {
             NativeSubmission::Effect(effect) => effect,
             _ => unreachable!("only scope restoration effects may remain after cancellation"),
         })
+    }
+
+    pub(crate) fn has_pending_host_commands(&self) -> bool {
+        self.host.has_pending_commands()
     }
 
 
@@ -1359,11 +1386,53 @@ pub(crate) enum StoryRuntimeError {
     OperationCancelled(u64),
     #[error("task {0} is not registered in this session")]
     UnknownTask(ExecutionId),
+    #[error("replay divergence: {0}")]
+    ReplayDivergence(String),
 }
 
 impl StoryRuntimeError {
     pub(crate) fn needs_wider_program(&self) -> bool {
         matches!(self, Self::Bytecode(ExecutionRuntimeError::Vm(hiraku_script::VmError::ProgramFingerprintMismatch)))
+    }
+
+    pub(crate) fn is_replay_divergence(&self) -> bool {
+        matches!(
+            self,
+            Self::ReplayDivergence(_)
+                | Self::Capability(StoryHostError::ReplayDivergence(_))
+        )
+    }
+}
+
+#[derive(Debug, Error)]
+pub(crate) enum StoryEntryImportError {
+    #[error(transparent)]
+    Globals(#[from] hiraku_script::EntryGlobalsError),
+    #[error(transparent)]
+    Runtime(#[from] StoryRuntimeError),
+    #[error("invalid entry baseline: {0}")]
+    InvalidBaseline(String),
+}
+
+impl StoryEntryImportError {
+    #[allow(dead_code)] // Consumed by Wave 3 widening retries.
+    pub(crate) fn needs_wider_program(&self) -> bool {
+        match self {
+            Self::Globals(error) => error.needs_wider_program(),
+            Self::Runtime(error) => error.needs_wider_program(),
+            Self::InvalidBaseline(_) => false,
+        }
+    }
+}
+
+impl From<ExecutionEntryImportError> for StoryEntryImportError {
+    fn from(error: ExecutionEntryImportError) -> Self {
+        match error {
+            ExecutionEntryImportError::Globals(error) => Self::Globals(error),
+            ExecutionEntryImportError::Runtime(error) => {
+                Self::Runtime(StoryRuntimeError::Bytecode(error))
+            }
+        }
     }
 }
 

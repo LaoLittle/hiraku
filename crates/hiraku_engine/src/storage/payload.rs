@@ -56,11 +56,11 @@ impl PreparedExecution {
             seek_cursor, seek_points,
             resume_script: _, random_seed, rng_state, time_seed, checkpoint, input_log,
             scene, vm_snapshot, pending_ui_screen, pending_ui_arguments, ui_registry,
-            mounted_ui_overlays,
+            mounted_ui_overlays, entry_baseline,
         } = data;
         Ok(Self {
             replay,
-            snapshots: snapshots::prepare(vm_snapshot, history_records, seek_points)?,
+            snapshots: snapshots::prepare(vm_snapshot, entry_baseline, history_records, seek_points)?,
             state: Presentation {
                 dialogue_history: Cow::Owned(dialogue_history),
                 seek_cursor,
@@ -107,7 +107,12 @@ pub(super) fn encode(data: &SaveGameData) -> Result<Vec<u8>, StorageError> {
         ui_registry: Cow::Borrowed(&data.ui_registry),
         mounted_ui_overlays: Cow::Borrowed(&data.mounted_ui_overlays),
     }, BHSON_LIMITS).map_err(invalid)?;
-    let snapshots = snapshots::encode(&data.vm_snapshot, &data.history_records, &data.seek_points)?;
+    let snapshots = snapshots::encode(
+        &data.vm_snapshot,
+        data.entry_baseline.as_ref(),
+        &data.history_records,
+        &data.seek_points,
+    )?;
     frame([replay, state, snapshots], !data.scene.actor_exits.is_empty())
 }
 
@@ -182,7 +187,7 @@ pub(super) fn decode(
     if checkpoint_required && state.scene.actor_exits.is_empty() {
         return Err(invalid("saved actor exit is missing from its checkpoint presentation"));
     }
-    let (vm_snapshot, history_records, seek_points) = if compatible {
+    let (vm_snapshot, entry_baseline, history_records, seek_points) = if compatible {
         match snapshots::decode(snapshots) {
             Ok(saved) => saved,
             Err(_) if replayable => Default::default(),
@@ -211,6 +216,7 @@ pub(super) fn decode(
         seek_points,
         seek_cursor,
         vm_snapshot,
+        entry_baseline,
         dialogue_history: state.dialogue_history.into_owned(),
         random_seed: state.random_seed,
         rng_state: state.rng_state.into_owned(),
@@ -238,7 +244,7 @@ fn validate_picture_shader(
     Ok(())
 }
 
-fn validate_scene(scene: &SceneSnapshot) -> Result<(), StorageError> {
+pub(super) fn validate_scene(scene: &SceneSnapshot) -> Result<(), StorageError> {
     scene.post_process.validate().map_err(invalid)?;
     scene.layer_shaders.validate().map_err(invalid)?;
     for picture in scene.pictures.values() {

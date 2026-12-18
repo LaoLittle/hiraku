@@ -35,6 +35,7 @@ pub(crate) struct ClockState {
 }
 impl ClockState {
     pub(crate) fn discard_builders(&mut self) { self.pending.clear(); }
+    pub(crate) fn has_pending_builders(&self) -> bool { !self.pending.is_empty() }
     pub(crate) fn advance(&mut self, delta: Duration) -> bool {
         let mut active = false;
         for timer in self.timers.values_mut().filter(|timer| timer.running) {

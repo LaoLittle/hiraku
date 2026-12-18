@@ -103,6 +103,7 @@ pub(crate) struct SoundState {
 }
 impl SoundState {
     pub(crate) fn discard_builders(&mut self) { self.pending.clear(); }
+    pub(crate) fn has_pending_builders(&self) -> bool { !self.pending.is_empty() }
     fn insert(&mut self, pending: PendingAudio) -> Result<u64, NativeError> {
         let id = self.next.checked_add(1).ok_or_else(|| NativeError::message("audio handles exhausted"))?;
         self.next = id;

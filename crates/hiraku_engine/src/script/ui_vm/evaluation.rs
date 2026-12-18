@@ -82,6 +82,15 @@ fn project_ui_document(
     Ok((project.entry_path.clone(), doc))
 }
 
+/// Check the same entrypoint as a live mount without evaluating the UI.
+pub(in crate::script) fn validate_ui_project_entry(
+    vfs: &crate::vfs::HdpVfs,
+    component: &str,
+    values: &UiContext,
+) -> Result<(), UiVmError> {
+    project_ui_document(vfs, component, values).map(|_| ())
+}
+
 pub(crate) fn evaluate_ui_project_with_args(
     vfs: &crate::vfs::HdpVfs,
     path: &str,

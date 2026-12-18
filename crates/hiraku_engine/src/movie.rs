@@ -23,6 +23,10 @@ pub(crate) struct MovieDefinition {
 }
 
 impl MovieCatalog {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.movies.is_empty()
+    }
+
     pub(crate) fn resolve(&self, name: &str) -> Option<&MovieDefinition> {
         crate::localization::variant(&self.variants, &self.languages, name)
             .and_then(|variant| self.movies.get(variant))

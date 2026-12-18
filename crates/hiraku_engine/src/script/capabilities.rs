@@ -33,7 +33,7 @@ mod scene_visuals;
 mod sound;
 mod storage;
 mod spatial_stage;
-mod ui_overlay;
+pub(crate) mod ui_overlay;
 pub(crate) mod ui_roles;
 mod scoped_api;
 use scoped_api::ScopeEntry;

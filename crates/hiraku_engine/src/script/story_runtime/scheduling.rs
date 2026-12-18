@@ -314,9 +314,9 @@ impl StoryRuntime {
         &mut self,
     ) -> Result<Option<crate::script::navigation::NavigationRequest>, StoryRuntimeError> {
         let invalid = || {
-            StoryRuntimeError::Capability(StoryHostError::Native(
+            StoryRuntimeError::ReplayDivergence(
                 "recorded deadline does not match this story execution".into(),
-            ))
+            )
         };
         let id = if let Some(inputs) = &self.native_replay {
             let Some((signature, value)) = inputs

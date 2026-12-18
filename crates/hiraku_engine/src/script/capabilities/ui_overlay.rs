@@ -8,8 +8,11 @@ use std::{collections::{BTreeMap, BTreeSet}, time::Duration};
 const MOUNTED_UI: u32 = 181;
 const INSTANCE_PREFIX: &str = "__mounted.";
 
-fn instance_key(id: u64) -> String { format!("{INSTANCE_PREFIX}{id}") }
-fn instance_id(key: &str) -> Option<u64> { key.strip_prefix(INSTANCE_PREFIX)?.parse().ok() }
+pub(crate) fn mounted_ui_key(id: u64) -> String { format!("{INSTANCE_PREFIX}{id}") }
+pub(crate) fn mounted_ui_id(key: &str) -> Option<u64> { key.strip_prefix(INSTANCE_PREFIX)?.parse().ok() }
+
+fn instance_key(id: u64) -> String { mounted_ui_key(id) }
+fn instance_id(key: &str) -> Option<u64> { mounted_ui_id(key) }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 enum UiKind { Mount, Unmount, PrinterHide }
@@ -35,6 +38,7 @@ pub(crate) struct UiOverlayState {
 }
 impl UiOverlayState {
     pub(crate) fn discard_builders(&mut self) { self.pending.clear(); }
+    pub(crate) fn has_pending_builders(&self) -> bool { !self.pending.is_empty() }
 
     pub(crate) fn referenced_operations(&self) -> impl Iterator<Item = u64> + '_ {
         self.live.iter().copied().chain(

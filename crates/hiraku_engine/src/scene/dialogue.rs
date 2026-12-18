@@ -344,6 +344,7 @@ impl DialogueHistoryState {
         }
     }
     pub(super) fn restore_records(&mut self, records: Vec<crate::state::HistoryRecord>) {
+        const MAX_SAFE_ID: u64 = u64::MAX - 1_000_000;
         if records.len() >= self.entries.len() {
             self.records = records
                 .into_iter()
@@ -351,14 +352,21 @@ impl DialogueHistoryState {
                 .take(self.entries.len())
                 .collect::<Vec<_>>();
             self.records.reverse();
-            self.next_id = self
-                .records
-                .iter()
-                .map(|record| record.id)
-                .max()
-                .unwrap_or(0)
-                .saturating_add(1)
-                .max(self.next_id);
+            if self.records.iter().any(|record| record.id >= MAX_SAFE_ID) {
+                for (index, record) in self.records.iter_mut().enumerate() {
+                    record.id = (index as u64) + 1;
+                }
+                self.next_id = (self.records.len() as u64) + 1;
+            } else {
+                self.next_id = self
+                    .records
+                    .iter()
+                    .map(|record| record.id)
+                    .max()
+                    .unwrap_or(0)
+                    .saturating_add(1)
+                    .max(self.next_id);
+            }
         }
     }
     pub(super) fn rollback_save(
@@ -418,6 +426,134 @@ impl DialogueHistoryState {
             record.speaker = speaker;
         }
         self.record_text(original);
+    }
+
+    pub(crate) fn push_pending_sources(
+        &mut self,
+        sources: impl IntoIterator<Item = crate::script::text::RecordedText>,
+    ) {
+        self.pending_sources.extend(sources);
+        let discard = self.pending_sources.len().saturating_sub(64);
+        self.pending_sources.drain(..discard);
+    }
+
+    /// Logical utterance publication shared by live ECS dispatch and replay recovery.
+    /// Returns `(presented_speaker, byte_offset_in_page)`.
+    pub(crate) fn publish_utterance(
+        &mut self,
+        scene: &mut crate::state::SceneSnapshotData,
+        original_speaker: &str,
+        original_text: &str,
+        voice: String,
+        summary: Option<String>,
+        new_line: bool,
+    ) -> (String, usize) {
+        let speaker = self.present(original_speaker);
+        let text = self.present(original_text);
+        let utterance = DialogueSnapshot {
+            speaker: speaker.clone(),
+            text,
+            voice,
+            summary,
+        };
+        self.push_presented(utterance.clone(), original_text, original_speaker);
+        let page = scene.dialogue.get_or_insert_with(Default::default);
+        let start = page.publish(utterance, new_line);
+        scene.dialogue_page_lines = if self.max_entries == 0 {
+            0
+        } else if start == 0 {
+            1
+        } else if scene.dialogue_page_lines > 0 {
+            scene.dialogue_page_lines.saturating_add(1)
+        } else {
+            0
+        };
+        (speaker, start)
+    }
+
+    /// Logical dialogue continuation shared by live ECS dispatch and replay recovery.
+    /// Returns `(presented_text, started_new_buffer)`.
+    pub(crate) fn continue_utterance(
+        &mut self,
+        scene: &mut crate::state::SceneSnapshotData,
+        original_text: &str,
+    ) -> (String, bool) {
+        let text = self.present(original_text);
+        if scene.dialogue.is_none() {
+            let snapshot = DialogueSnapshot {
+                speaker: String::new(),
+                text: text.clone(),
+                voice: String::new(),
+                summary: None,
+            };
+            scene.dialogue = Some(snapshot.clone());
+            scene.dialogue_page_lines = u32::from(self.max_entries > 0);
+            self.push_presented(snapshot, original_text, "");
+            (text, true)
+        } else {
+            self.record_text(original_text);
+            if let Some(dialogue) = scene.dialogue.as_mut() {
+                dialogue.text.push_str(&text);
+            }
+            if let Some(last) = self.entries.last_mut() {
+                last.text.push_str(&text);
+            }
+            (text, false)
+        }
+    }
+
+    pub(crate) fn clear_dialogue_page(scene: &mut crate::state::SceneSnapshotData) {
+        if let Some(dialogue) = scene.dialogue.as_mut() {
+            dialogue.clear();
+        }
+        scene.dialogue_page_lines = 0;
+    }
+
+    /// Re-initializes the history tables from already-aligned `(entries, records)`
+    /// respecting `self.max_entries` and advancing `next_id` past every retained ID.
+    pub(crate) fn install_aligned(
+        &mut self,
+        mut entries: Vec<DialogueSnapshot>,
+        mut records: Vec<crate::state::HistoryRecord>,
+    ) {
+        const MAX_SAFE_ID: u64 = u64::MAX - 1_000_000;
+        if records.len() != entries.len() {
+            self.restore(entries);
+            self.restore_records(records);
+            return;
+        }
+        let discard = entries.len().saturating_sub(self.max_entries);
+        entries.drain(..discard);
+        records.drain(..discard);
+        let renumbered = records.iter().any(|record| record.id >= MAX_SAFE_ID);
+        if renumbered {
+            for (index, record) in records.iter_mut().enumerate() {
+                record.id = (index as u64) + 1;
+            }
+        }
+        self.entries = entries;
+        self.records = records;
+        self.seek = Default::default();
+        self.pending_sources.clear();
+        let next = self
+            .records
+            .iter()
+            .map(|record| record.id)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
+        self.next_id = if renumbered || self.next_id >= MAX_SAFE_ID {
+            next
+        } else {
+            next.max(self.next_id)
+        };
+    }
+
+    pub(crate) fn set_next_id_at_least(&mut self, min_next_id: u64) {
+        const MAX_SAFE_ID: u64 = u64::MAX - 1_000_000;
+        if min_next_id < MAX_SAFE_ID {
+            self.next_id = self.next_id.max(min_next_id.max(1));
+        }
     }
 
     /// The active-language form of story text rendered in the original

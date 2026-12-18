@@ -106,32 +106,32 @@ impl StoryRuntime {
             });
         if let Some(inputs) = self.native_replay.as_mut() {
             let Some((expected, value)) = inputs.pop_front() else {
-                return Err(StoryHostError::InvalidArguments(
-                    "replay has no recorded native input",
+                return Err(StoryHostError::ReplayDivergence(
+                    "replay has no recorded native input".into(),
                 ));
             };
             if signature.as_ref() != Some(&expected) {
-                return Err(StoryHostError::InvalidArguments(
-                    "replay native input signature changed",
+                return Err(StoryHostError::ReplayDivergence(
+                    "replay native input signature changed".into(),
                 ));
             }
             self.native_trace.push((expected, value.clone()));
             let crate::state::StoredValue::String(encoded) = value else {
-                return Err(StoryHostError::InvalidArguments(
-                    "invalid recorded native input",
+                return Err(StoryHostError::ReplayDivergence(
+                    "invalid recorded native input".into(),
                 ));
             };
             let value = hiraku_script::hson::parse(&encoded)
-                .map_err(|error| StoryHostError::Native(error.to_string()))?;
+                .map_err(|error| StoryHostError::ReplayDivergence(error.to_string()))?;
             let value = hiraku_script::persistence::from_value(value, symbols)
-                .map_err(StoryHostError::Native)?;
+                .map_err(StoryHostError::ReplayDivergence)?;
             if ["Countdown.remaining", "Countdown.elapsed"]
                 .iter()
                 .any(|name| call.builtin == hiraku_script::native::stable_builtin_id(name))
             {
                 self.host
                     .restore_clock_observation(call, &value)
-                    .map_err(|error| StoryHostError::Native(error.to_string()))?;
+                    .map_err(|error| StoryHostError::ReplayDivergence(error.to_string()))?;
             }
             return Ok(StoryCallOutcome::Return(value));
         }

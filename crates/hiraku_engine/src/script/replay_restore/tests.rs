@@ -1,10 +1,23 @@
 
 use super::*;
 use crate::{
-    script::story::{ScriptRuntimeState, start_story_runtime},
+    script::{
+        capabilities::{StoryEffect, StoryWait},
+        replay::{InputKind, boundary},
+        story::{
+            ScriptBootstrap, ScriptRuntimeState, StoryRuntime, StoryRuntimeEvent,
+            compile_story_program, start_story_runtime,
+        },
+    },
     state::{SaveGameData, StoredValue},
 };
+use hiraku_script::Value;
 use std::{path::PathBuf, sync::Arc};
+
+fn create(vfs: &VfsResource, path: &str) -> Result<StoryRuntime, String> {
+    let program = compile_story_program(&vfs.0, path)?;
+    StoryRuntime::new(program).map_err(|e| e.to_string())
+}
 
 fn fixture(files: &[(&str, &str)]) -> VfsResource {
     fixture_with_settings(files, "settings.hson")
@@ -96,8 +109,16 @@ fn replay_fast_forwards_a_finished_exit_but_never_drops_a_saved_partial_exit() {
     let mut save = record(&files, 0);
     let program = crate::script::story::compile_story_program(&vfs.0, &save.resume_script).unwrap();
     let bootstrap = ScriptBootstrap::from_save(&save).unwrap();
-    let (_, _, presentation) = prepare(&vfs, bootstrap, &UserSettings::default(), program).unwrap();
-    assert!(presentation.effects.iter().any(|effect| matches!(effect,
+    let recovered = prepare(
+        &vfs,
+        bootstrap,
+        &UserSettings::default(),
+        Some(program),
+        SavedHistorySource::empty(),
+        RecoveryMode::Strict,
+    )
+    .unwrap();
+    assert!(recovered.presentation.effects.iter().any(|effect| matches!(effect,
         StoryEffect::HideCharacter { actor_id: Some(actor), duration, .. } if actor == "alice" && duration.is_zero()
     )));
 
@@ -167,26 +188,31 @@ fn recovered_pictures_load_only_the_final_image_and_do_not_replay_sound() {
         .recovered_presentation
         .as_ref()
         .expect("reconstruction");
-    let pictures = presentation
-        .effects
-        .iter()
-        .filter_map(|effect| match effect {
-            StoryEffect::Picture(crate::scene::pictures::PictureCommand::Show {
-                path,
-                position,
-                scale,
-                seconds,
-                ..
-            }) => Some((path, position, seconds, scale)),
-            _ => None,
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(pictures.len(), 1);
-    assert_eq!(pictures[0].0, "room/current");
-    assert_eq!(*pictures[0].1, [75.0, 50.0]);
-    assert_eq!(*pictures[0].2, 0.0);
-    assert_eq!(*pictures[0].3, [-1.0, 0.0]);
-    assert_eq!(presentation.dialogue.as_ref().expect("destination line").voice, "voice/alice");
+    assert_eq!(presentation.scene.pictures.len(), 1);
+    let bg = presentation
+        .scene
+        .pictures
+        .get("background")
+        .expect("surviving background picture");
+    assert_eq!(bg.path, "room/current");
+    assert_eq!(bg.position, [75.0, 50.0]);
+    assert_eq!(bg.scale, [-1.0, 0.0]);
+    assert!(
+        !presentation
+            .effects
+            .iter()
+            .any(|effect| matches!(effect, StoryEffect::Picture(_))),
+        "pictures folded into recovered scene must not also emit synthetic Show effects"
+    );
+    assert_eq!(
+        presentation
+            .scene
+            .dialogue
+            .as_ref()
+            .expect("destination line")
+            .voice,
+        "voice/alice"
+    );
     assert!(!presentation.effects.iter().any(|effect| matches!(
         effect,
         StoryEffect::PlaySfx { .. } | StoryEffect::PlayVoice { .. } | StoryEffect::WaitPictureReady(_)
@@ -315,8 +341,6 @@ fn replay_rebuilds_changed_script_call_stack() {
 
 #[test]
 fn replay_restore_strips_stale_picture_clips_across_clear_and_hide() {
-    use crate::scene::clipping::ClipCommand;
-
     let mut save = record(&[("alice.hks", "\"done\"")], 0);
     let source = r#"
         scene.clipRect("win", 640, 360)
@@ -346,20 +370,14 @@ fn replay_restore_strips_stale_picture_clips_across_clear_and_hide() {
         .recovered_presentation
         .as_ref()
         .expect("reconstruction");
-    let clipped_picture_ids: Vec<&str> = presentation
-        .effects
-        .iter()
-        .filter_map(|effect| match effect {
-            StoryEffect::Clip(ClipCommand::Picture {
-                id,
-                region: Some(_),
-            }) => Some(id.as_str()),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(clipped_picture_ids, vec!["kept"]);
-    assert!(presentation.effects.iter().any(|effect| matches!(
-        effect,
-        StoryEffect::Clip(ClipCommand::Define { name, .. }) if name == "win"
-    )));
+    assert!(presentation.scene.clips.picture_region("kept").is_some());
+    assert!(presentation.scene.clips.picture_region("stale_clear").is_none());
+    assert!(presentation.scene.clips.picture_region("stale_hide").is_none());
+    assert!(
+        !presentation
+            .effects
+            .iter()
+            .any(|effect| matches!(effect, StoryEffect::Clip(_))),
+        "clips folded into recovered scene must not also emit residual Clip effects"
+    );
 }

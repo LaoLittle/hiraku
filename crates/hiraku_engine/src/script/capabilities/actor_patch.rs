@@ -50,6 +50,9 @@ impl ActorPatchState {
     pub(crate) fn discard_builders(&mut self) {
         self.pending.clear();
     }
+    pub(crate) fn has_pending_builders(&self) -> bool {
+        !self.pending.is_empty()
+    }
 }
 fn patch(context: &mut StoryHostContext, builder: ActorBuilder) -> Result<&mut ActorPatch, NativeError> {
     context.actors.patches.pending.get_mut(&builder.0).map(|(_, _, p)| p).ok_or_else(|| NativeError::message("actor builder already committed"))

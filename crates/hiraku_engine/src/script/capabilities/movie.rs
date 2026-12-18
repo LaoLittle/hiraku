@@ -26,6 +26,7 @@ pub(crate) struct MovieState {
 }
 impl MovieState {
     pub(crate) fn discard_builders(&mut self) { self.pending.clear(); }
+    pub(crate) fn has_pending_builders(&self) -> bool { !self.pending.is_empty() }
     pub(crate) fn referenced_operations(&self) -> impl Iterator<Item = u64> + '_ {
         self.pending.values().filter_map(|pending| match pending {
             PendingMovie::Stop { target, .. } => *target,

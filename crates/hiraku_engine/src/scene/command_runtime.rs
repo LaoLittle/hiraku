@@ -1362,6 +1362,32 @@ pub(crate) fn process_script_commands(mut redraw: crate::redraw::Redraw, mut ctx
                 }
 
                 script_runtime.start_story(next_story);
+                // Drain and apply scope-restoration effects produced by `adopt_session`
+                // before freezing the entry baseline (StoryNativeHostSnapshot does not
+                // serialize pending host commands).
+                for effect in script_runtime.take_scope_restorations() {
+                    match effect {
+                        crate::script::capabilities::StoryEffect::InputMode(mut mode) => {
+                            if navigation.reset == NavigationReset::None {
+                                mode.clamp_playback();
+                                dialogue_state.apply_input_mode(&mode);
+                                script_runtime.acknowledge_input_mode(&mode);
+                                if !mode.fast_forward && !dialogue_state.fast_forward_held
+                                    && let Some(pacing) = pacing.as_mut()
+                                {
+                                    pacing.stop();
+                                }
+                                shared_state.0.input_mode = mode;
+                            }
+                        }
+                        crate::script::capabilities::StoryEffect::SetUiRole { role, component } => {
+                            if !(host_restart && target == frontend.startup_script) {
+                                script_runtime.apply_role_update(role, component);
+                            }
+                        }
+                        _ => unreachable!("scope restoration contains only policy or binding changes"),
+                    }
+                }
                 if navigation.reset == NavigationReset::None {
                     script_runtime.synchronize_input_mode(&shared_state.0.input_mode);
                 } else {
@@ -1378,7 +1404,14 @@ pub(crate) fn process_script_commands(mut redraw: crate::redraw::Redraw, mut ctx
                     dependencies.error = None;
                     host_control.restart = crate::runtime_control::RestartState::Restarted;
                 }
+                let entry_script = script_runtime
+                    .story()
+                    .and_then(StoryRuntime::entry_path)
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| target.clone());
                 script_runtime.current_script = Some(target);
+                script_runtime.schedule_entry_capture(entry_script);
+                redraw.request();
                 frontend.runtime_started = true;
                 frontend.notice = None;
             }

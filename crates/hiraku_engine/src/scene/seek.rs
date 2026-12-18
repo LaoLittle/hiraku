@@ -12,7 +12,7 @@ pub(crate) const MAX_SEEK_POINTS: usize = 64;
 pub(crate) struct SeekState {
     pub(crate) points: Vec<Arc<SaveGameData>>,
     pub(crate) armed: bool,
-    pub(super) origin_armed: bool,
+    pub(crate) origin_armed: bool,
     pub(crate) forward: Option<SeekKind>,
     /// IDs are fresh even after loading the exact same VM boundary.
     pub(super) settled: Option<ScriptRequestId>,
@@ -22,19 +22,40 @@ pub(crate) struct SeekState {
     /// Latest eligible past point for each kind. UI availability is queried every frame.
     previous_scene: Option<usize>,
     previous_choice: Option<usize>,
+    next_point_id: u64,
 }
 
 impl SeekState {
     #[cfg(test)]
-    pub(super) fn restore(&mut self, points: Vec<Arc<SaveGameData>>, cursor: SeekCursor) {
+    pub(crate) fn restore(&mut self, points: Vec<Arc<SaveGameData>>, cursor: SeekCursor) {
         self.restore_raw(points, cursor);
         self.trim_to_cap(MAX_SEEK_POINTS);
     }
 
-    fn restore_raw(&mut self, points: Vec<Arc<SaveGameData>>, cursor: SeekCursor) {
+    fn restore_raw(&mut self, mut points: Vec<Arc<SaveGameData>>, mut cursor: SeekCursor) {
+        const MAX_SAFE_ID: u64 = u64::MAX - 1_000_000;
+        if points
+            .iter()
+            .any(|p| p.seek_cursor.point_id >= MAX_SAFE_ID)
+            || cursor.point_id >= MAX_SAFE_ID
+        {
+            for (index, point) in points.iter_mut().enumerate() {
+                Arc::make_mut(point).seek_cursor.point_id = (index as u64) + 1;
+            }
+            cursor.point_id = points.last().map_or(0, |p| p.seek_cursor.point_id);
+        }
+        let next_point_id = points
+            .iter()
+            .map(|p| p.seek_cursor.point_id)
+            .max()
+            .unwrap_or(0)
+            .max(cursor.point_id)
+            .saturating_add(1)
+            .max(1);
         *self = Self { rebuilt_prefix: points.len(), points, armed: cursor.armed, position: cursor,
             origin_armed: cursor.origin_armed,
-            rebind: cursor.scene || cursor.choice || cursor.origin, ..Default::default() };
+            rebind: cursor.scene || cursor.choice || cursor.origin,
+            next_point_id, ..Default::default() };
         let past = self.points.len().saturating_sub(usize::from(self.rebind));
         self.previous_scene = self.points[..past].iter().rposition(|p| p.seek_cursor.scene || p.seek_cursor.origin);
         self.previous_choice = self.points[..past].iter().rposition(|p| p.seek_cursor.choice || p.seek_cursor.origin);
@@ -42,10 +63,15 @@ impl SeekState {
 
     pub(crate) fn cursor(&self, request: Option<ScriptRequestId>) -> SeekCursor {
         let at_point = self.rebind || (request.is_some() && request == self.settled);
+        let point_id = if at_point {
+            self.position.point_id
+        } else {
+            self.points.last().map_or(0, |p| p.seek_cursor.point_id)
+        };
         SeekCursor { count: self.points.len(), armed: self.armed,
             scene: at_point && self.position.scene, choice: at_point && self.position.choice,
             origin: at_point && self.position.origin, origin_armed: self.origin_armed,
-            history_end: self.position.history_end }
+            history_end: self.position.history_end, point_id }
     }
 
     pub(super) fn prefix(&self, count: usize) -> &[Arc<SaveGameData>] {
@@ -53,7 +79,7 @@ impl SeekState {
     }
 
     /// Assign a new position before sharing a single VM capture with the dialogue log.
-    pub(super) fn settle(&mut self, request: ScriptRequestId, choice: bool, history_end: u64) -> bool {
+    pub(crate) fn settle(&mut self, request: ScriptRequestId, choice: bool, history_end: u64) -> bool {
         self.settled = Some(request);
         if std::mem::take(&mut self.rebind) {
             // The loader reissued the saved request. Its point is already in the trail.
@@ -63,17 +89,24 @@ impl SeekState {
         let scene = std::mem::take(&mut self.armed);
         let origin = std::mem::take(&mut self.origin_armed);
         let point = scene || choice || origin;
+        let point_id = if point {
+            let id = self.next_point_id.max(1);
+            self.next_point_id = id.checked_add(1).expect("seek point identifiers exhausted");
+            id
+        } else {
+            self.points.last().map_or(0, |p| p.seek_cursor.point_id)
+        };
         self.position = SeekCursor { count: self.points.len() + usize::from(point), scene, choice,
-            history_end, origin, ..Default::default() };
+            history_end, origin, point_id, ..Default::default() };
         if choice || (scene && self.forward == Some(SeekKind::Scene)) {
             self.forward = None;
         }
         point
     }
 
-    pub(super) fn capture_cursor(&self) -> SeekCursor { self.position }
+    pub(crate) fn capture_cursor(&self) -> SeekCursor { self.position }
 
-    pub(super) fn answered(&mut self, request: ScriptRequestId) {
+    pub(crate) fn answered(&mut self, request: ScriptRequestId) {
         if self.settled == Some(request) && self.position.choice {
             self.leave_point();
             self.settled = None;
@@ -160,7 +193,7 @@ impl DialogueHistoryState {
         self.trim_seek_points();
     }
 
-    pub(super) fn push_seek_point(&mut self, save: Arc<SaveGameData>) {
+    pub(crate) fn push_seek_point(&mut self, save: Arc<SaveGameData>) {
         self.seek.points.push(save);
         self.trim_seek_points();
     }

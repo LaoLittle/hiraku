@@ -647,6 +647,108 @@ impl ExecutionRuntime {
         hiraku_script::vm::exported_value_matches(value, &expected).unwrap_or(false)
     }
 
+    pub(crate) fn is_at_entry(&self) -> bool {
+        if self.executions.len() != 1 {
+            return false;
+        }
+        let Some(main) = self.executions.get(&ExecutionId::MAIN) else {
+            return false;
+        };
+        if main.module != self.entry
+            || !main.callers.is_empty()
+            || main.initializer.is_some()
+            || main.initialization_complete
+            || main.mode != ExecutionMode::Main
+            || main.paused
+            || !main.scope_returns.is_empty()
+            || main.scoped_native.is_some()
+            || main.scope_exit.is_some()
+        {
+            return false;
+        }
+        let snap = main.vm.snapshot();
+        snap.pc == 0
+            && snap.call_stack.is_empty()
+            && snap.status == VmStatus::Ready
+            && snap.location == hiraku_script::vm::CodeLocation::Entry
+            && snap.waiting_destination.is_none()
+    }
+
+    pub(crate) fn export_entry_globals<'a>(
+        &self,
+        host_roots: impl IntoIterator<Item = &'a Value>,
+    ) -> Result<(hiraku_script::EntryGlobals, hiraku_script::ObjectHeap), ExecutionRuntimeError> {
+        let globals = self
+            .globals
+            .export_entry(&self.program, self.dormant_modules.clone())
+            .map_err(|error| VmError::InvalidSnapshot(error.to_string()))?;
+        let mut objects = self.objects.clone();
+        let frame = &self.globals;
+        objects.collect_with_roots(|visit| {
+            frame.visit_object_roots(visit);
+            for value in host_roots {
+                value.visit_object_roots(visit)?;
+            }
+            Ok(())
+        })?;
+        Ok((globals, objects))
+    }
+
+    pub(crate) fn from_entry_snapshot(
+        code: impl Into<crate::script::story::StoryProgram>,
+        entry: &hiraku_script::EntryGlobals,
+        objects: &hiraku_script::ObjectHeap,
+        next_execution: u64,
+    ) -> Result<Self, ExecutionEntryImportError> {
+        if next_execution == 0 {
+            return Err(ExecutionRuntimeError::Vm(VmError::InvalidSnapshot(
+                "entry execution counter must be at least 1".into(),
+            ))
+            .into());
+        }
+        let (program, entry_module) = code
+            .into()
+            .link()
+            .map_err(ExecutionRuntimeError::from)?;
+        let linked = program.modules[entry_module.0 as usize].clone();
+        let imported = GlobalFrame::import_entry(entry, objects, &program)?;
+        let vm = Vm::new(linked.execution_bytecode().clone())
+            .map_err(ExecutionRuntimeError::from)?;
+        let usage = ExecutionUsage::vm(&vm);
+        usage
+            .validate(ExecutionUsage::shared(&imported.objects, &imported.frame))
+            .map_err(ExecutionRuntimeError::from)?;
+        let executions = BTreeMap::from([(
+            ExecutionId::MAIN,
+            ExecutionState {
+                vm,
+                module: entry_module,
+                callers: Vec::new(),
+                initializer: None,
+                initialization_complete: false,
+                mode: ExecutionMode::Main,
+                paused: false,
+                story_origin: None,
+                scope_returns: BTreeMap::new(),
+                scoped_native: None,
+                scope_exit: None,
+                scope_exit_bytes: 0,
+            },
+        )]);
+        Ok(Self {
+            objects: imported.objects,
+            text_records: Vec::new(),
+            linked,
+            globals: imported.frame,
+            dormant_modules: imported.dormant_modules,
+            program,
+            entry: entry_module,
+            executions,
+            next_execution,
+            usage,
+        })
+    }
+
     pub(crate) fn inherit_execution_counter(&mut self, previous: &Self) {
         self.next_execution = self.next_execution.max(previous.next_execution);
     }
@@ -855,6 +957,14 @@ impl From<VmError> for ExecutionRuntimeError {
     fn from(error: VmError) -> Self {
         Self::Vm(error)
     }
+}
+
+#[derive(Debug, Error)]
+pub(crate) enum ExecutionEntryImportError {
+    #[error(transparent)]
+    Globals(#[from] hiraku_script::EntryGlobalsError),
+    #[error(transparent)]
+    Runtime(#[from] ExecutionRuntimeError),
 }
 
 
