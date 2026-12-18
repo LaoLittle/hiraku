@@ -450,21 +450,12 @@ pub(crate) fn process_script_commands(mut redraw: crate::redraw::Redraw, mut ctx
                     *path = definition.path.clone();
                     video.layout = definition.layout;
                 }
-                let shown = match &picture {
-                    pictures::PictureCommand::Show { id, .. } => Some(id.clone()),
-                    _ => None,
-                };
+                let crate::state::SceneSnapshotData { pictures, clips, .. } = &mut *shared_state.0;
                 if let Err(error) =
-                    pictures::apply_picture_command(&mut shared_state.0.pictures, picture)
+                    pictures::apply_picture_command_with_clips(pictures, clips, picture)
                 {
                     fail_runtime(&mut script_runtime, &mut pending_script_commands, "picture command failed", &error);
                     return;
-                }
-                if let Some(id) = shown {
-                    let clip = shared_state.0.clips.picture_region(&id).cloned();
-                    if let Some(picture) = shared_state.0.pictures.get_mut(&id) {
-                        picture.resolved_clip = clip;
-                    }
                 }
             }
             ScriptCommand::Runtime(RuntimeCommand::InputMode(mut mode)) => {

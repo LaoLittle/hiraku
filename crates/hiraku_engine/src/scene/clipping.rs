@@ -115,6 +115,14 @@ impl ClipState {
     pub(crate) fn picture_region(&self, id: &str) -> Option<&ClipRegion> {
         self.regions.get(self.pictures.get(id)?)
     }
+
+    pub(crate) fn clear_pictures(&mut self) {
+        self.pictures.clear();
+    }
+
+    pub(crate) fn detach_picture(&mut self, id: &str) {
+        self.pictures.remove(id);
+    }
 }
 
 #[cfg(test)]

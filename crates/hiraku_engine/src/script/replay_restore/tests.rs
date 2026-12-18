@@ -312,3 +312,54 @@ fn replay_rebuilds_changed_script_call_stack() {
         Some(Value::Int(7))
     );
 }
+
+#[test]
+fn replay_restore_strips_stale_picture_clips_across_clear_and_hide() {
+    use crate::scene::clipping::ClipCommand;
+
+    let mut save = record(&[("alice.hks", "\"done\"")], 0);
+    let source = r#"
+        scene.clipRect("win", 640, 360)
+        scene.picture("stale_clear", "room/a")
+        scene.clipPicture("stale_clear", "win")
+        scene.clearPictures()
+        scene.picture("stale_clear", "room/b")
+
+        scene.picture("stale_hide", "room/a")
+        scene.clipPicture("stale_hide", "win")
+        scene.picture("kept", "room/a")
+        scene.clipPicture("kept", "win")
+        scene.hidePicture("stale_hide").time(200ms)
+        scene.picture("stale_hide", "room/c")
+        "done"
+    "#;
+    let vfs = fixture(&[("alice.hks", source)]);
+    let mut runtime = ScriptRuntimeState::default();
+    start_story_runtime(
+        &vfs,
+        &mut runtime,
+        ScriptBootstrap::take_from_save(&mut save).expect("bootstrap"),
+        &UserSettings::default(),
+    )
+    .expect("recover");
+    let presentation = runtime
+        .recovered_presentation
+        .as_ref()
+        .expect("reconstruction");
+    let clipped_picture_ids: Vec<&str> = presentation
+        .effects
+        .iter()
+        .filter_map(|effect| match effect {
+            StoryEffect::Clip(ClipCommand::Picture {
+                id,
+                region: Some(_),
+            }) => Some(id.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(clipped_picture_ids, vec!["kept"]);
+    assert!(presentation.effects.iter().any(|effect| matches!(
+        effect,
+        StoryEffect::Clip(ClipCommand::Define { name, .. }) if name == "win"
+    )));
+}

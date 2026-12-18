@@ -366,6 +366,44 @@ fn picture_dissolve_mask(
         })
 }
 
+pub(crate) fn apply_picture_command_with_clips(
+    pictures: &mut BTreeMap<String, PictureState>,
+    clips: &mut super::clipping::ClipState,
+    command: PictureCommand,
+) -> Result<(), String> {
+    enum ClipSync {
+        None,
+        Attach(String),
+        DetachIfAbsent(String),
+        ClearAll,
+    }
+    let clip_sync = match &command {
+        PictureCommand::Show { id, .. } => ClipSync::Attach(id.clone()),
+        PictureCommand::Hide { id, .. } | PictureCommand::Exit { id, .. } => {
+            ClipSync::DetachIfAbsent(id.clone())
+        }
+        PictureCommand::Clear => ClipSync::ClearAll,
+        _ => ClipSync::None,
+    };
+    apply_picture_command(pictures, command)?;
+    match clip_sync {
+        ClipSync::None => {}
+        ClipSync::Attach(id) => {
+            let clip = clips.picture_region(&id).cloned();
+            if let Some(picture) = pictures.get_mut(&id) {
+                picture.resolved_clip = clip;
+            }
+        }
+        ClipSync::DetachIfAbsent(id) => {
+            if !pictures.contains_key(&id) {
+                clips.detach_picture(&id);
+            }
+        }
+        ClipSync::ClearAll => clips.clear_pictures(),
+    }
+    Ok(())
+}
+
 pub(crate) fn apply_picture_command(
     pictures: &mut BTreeMap<String, PictureState>,
     command: PictureCommand,
@@ -733,7 +771,7 @@ pub(crate) fn apply_picture_command(
             }
         }
         PictureCommand::Hide { id, seconds, ease } => {
-            if seconds == 0.0 {
+            if seconds <= 0.0 {
                 pictures.remove(&id);
             } else if let Some(picture) = pictures.get_mut(&id) {
                 // A fade-out is independent of placement: a moving background
@@ -923,9 +961,15 @@ pub(crate) fn sync_pictures(
                 picture.resolved_clip = clips.picture_region(id).cloned();
             }
         }
-        pictures.retain(|id, picture| tick_ready_picture(
-            picture, ready.contains(id), entrances_pending, delta,
-        ));
+        pictures.retain(|id, picture| {
+            let keep = tick_ready_picture(
+                picture, ready.contains(id), entrances_pending, delta,
+            );
+            if !keep {
+                clips.detach_picture(id);
+            }
+            keep
+        });
     }
     let spatial_stage = shared.0.spatial_stage.is_some();
     let pictures = &shared.0.pictures;
@@ -992,14 +1036,12 @@ pub(crate) fn sync_pictures(
             .resolved_clip
             .as_ref()
             .and_then(|region| region.mask.as_deref());
-        if sprite
+        let current_mask = sprite
             .clip_mask
             .as_ref()
             .and_then(|h| h.path())
-            .map(ToString::to_string)
-            .as_deref()
-            != mask
-        {
+            .map(ToString::to_string);
+        if (sprite.clip_mask.is_some() != mask.is_some()) || current_mask.as_deref() != mask {
             sprite.clip_mask = mask.map(|path| crate::texture::load_static_image(&assets, path));
         }
         if !sprite
@@ -1563,5 +1605,458 @@ mod tests {
         assert_eq!(picture.alpha, 0.0);
         assert_eq!(picture.previous.len(), 1);
         assert_ne!(picture.previous[0].position, picture.position);
+    }
+
+    fn show_command(id: &str, path: &str, seconds: f64, replace: bool) -> PictureCommand {
+        PictureCommand::Show {
+            ease: Default::default(),
+            id: id.into(),
+            dissolve: None,
+            video: None,
+            post_process: None,
+            blend_mode: Default::default(),
+            shader: None,
+            replace,
+            screen_space: false,
+            view: crate::scene::pictures::PictureView::Scene,
+            path: path.into(),
+            size: None,
+            slice: None,
+            color: None,
+            rect: None,
+            position: [50.0, 50.0],
+            scale: [1.0; 2],
+            rotation: 0.0,
+            layer: 5.0,
+            seconds,
+        }
+    }
+
+    fn mask_region() -> crate::scene::clipping::ClipRegion {
+        crate::scene::clipping::ClipRegion {
+            mask: Some("masks/window.png".into()),
+            center: [10.0, -20.0],
+            size: [640.0, 360.0],
+            rotation: 0.0,
+        }
+    }
+
+    #[test]
+    fn clear_pictures_detaches_picture_clips_and_keeps_shared_regions_and_actor_clips() {
+        use crate::scene::clipping::{ClipCommand, ClipState};
+
+        let mut pictures = BTreeMap::new();
+        let mut clips = ClipState::default();
+        clips
+            .apply(ClipCommand::Define {
+                name: "window".into(),
+                region: mask_region(),
+            })
+            .expect("define region");
+        clips
+            .apply(ClipCommand::Actor {
+                id: "alice".into(),
+                region: Some("window".into()),
+            })
+            .expect("clip actor");
+        clips
+            .apply(ClipCommand::Picture {
+                id: "overlay".into(),
+                region: Some("window".into()),
+            })
+            .expect("clip picture");
+
+        apply_picture_command_with_clips(
+            &mut pictures,
+            &mut clips,
+            show_command("overlay", "images/a.png", 0.0, false),
+        )
+        .expect("show clipped picture");
+        assert_eq!(pictures["overlay"].resolved_clip, Some(mask_region()));
+
+        apply_picture_command_with_clips(&mut pictures, &mut clips, PictureCommand::Clear)
+            .expect("clear pictures");
+        assert!(pictures.is_empty());
+        assert_eq!(clips.picture_region("overlay"), None);
+        assert_eq!(clips.actor_mask("alice"), Some("masks/window.png"));
+
+        // Reusing the same picture ID must NOT inherit the old mask.
+        apply_picture_command_with_clips(
+            &mut pictures,
+            &mut clips,
+            show_command("overlay", "images/b.png", 0.0, false),
+        )
+        .expect("show reused picture id");
+        assert_eq!(pictures["overlay"].resolved_clip, None);
+
+        // Shared region definition itself remains usable for explicit new attachments.
+        clips
+            .apply(ClipCommand::Picture {
+                id: "fresh".into(),
+                region: Some("window".into()),
+            })
+            .expect("region remains defined");
+        assert_eq!(clips.picture_mask("fresh"), Some("masks/window.png"));
+    }
+
+    #[test]
+    fn immediate_hide_and_exit_detach_picture_clips_for_reused_id() {
+        use crate::scene::clipping::{ClipCommand, ClipState};
+
+        let mut pictures = BTreeMap::new();
+        let mut clips = ClipState::default();
+        clips
+            .apply(ClipCommand::Define {
+                name: "window".into(),
+                region: mask_region(),
+            })
+            .expect("define region");
+
+        apply_picture_command_with_clips(
+            &mut pictures,
+            &mut clips,
+            show_command("overlay", "images/a.png", 0.0, false),
+        )
+        .expect("show");
+        clips
+            .apply(ClipCommand::Picture {
+                id: "overlay".into(),
+                region: Some("window".into()),
+            })
+            .expect("clip");
+
+        apply_picture_command_with_clips(
+            &mut pictures,
+            &mut clips,
+            PictureCommand::Hide {
+                ease: Default::default(),
+                id: "overlay".into(),
+                seconds: 0.0,
+            },
+        )
+        .expect("immediate hide");
+        assert!(!pictures.contains_key("overlay"));
+        assert_eq!(clips.picture_region("overlay"), None);
+
+        apply_picture_command_with_clips(
+            &mut pictures,
+            &mut clips,
+            show_command("overlay", "images/b.png", 0.0, false),
+        )
+        .expect("show after hide");
+        assert_eq!(pictures["overlay"].resolved_clip, None);
+
+        // Immediate Exit also detaches the clip.
+        clips
+            .apply(ClipCommand::Picture {
+                id: "overlay".into(),
+                region: Some("window".into()),
+            })
+            .expect("re-clip");
+        apply_picture_command_with_clips(
+            &mut pictures,
+            &mut clips,
+            PictureCommand::Exit {
+                id: "overlay".into(),
+                position: [0.0, 0.0],
+                seconds: 0.0,
+                ease: Default::default(),
+            },
+        )
+        .expect("immediate exit");
+        assert_eq!(clips.picture_region("overlay"), None);
+
+        // Hiding an already-absent picture also clears any dangling pre-attached clip.
+        clips
+            .apply(ClipCommand::Picture {
+                id: "overlay".into(),
+                region: Some("window".into()),
+            })
+            .expect("pre-attach");
+        apply_picture_command_with_clips(
+            &mut pictures,
+            &mut clips,
+            PictureCommand::Hide {
+                ease: Default::default(),
+                id: "overlay".into(),
+                seconds: 0.5,
+            },
+        )
+        .expect("hide absent");
+        assert_eq!(clips.picture_region("overlay"), None);
+    }
+
+    #[test]
+    fn pre_attached_clip_and_live_replacement_retain_clip() {
+        use crate::scene::clipping::{ClipCommand, ClipState};
+
+        let mut pictures = BTreeMap::new();
+        let mut clips = ClipState::default();
+        clips
+            .apply(ClipCommand::Define {
+                name: "window".into(),
+                region: mask_region(),
+            })
+            .expect("define region");
+        // Valid pattern: clipPicture before Show.
+        clips
+            .apply(ClipCommand::Picture {
+                id: "overlay".into(),
+                region: Some("window".into()),
+            })
+            .expect("pre-attach clip");
+
+        apply_picture_command_with_clips(
+            &mut pictures,
+            &mut clips,
+            show_command("overlay", "images/a.png", 0.0, false),
+        )
+        .expect("show");
+        assert_eq!(pictures["overlay"].resolved_clip, Some(mask_region()));
+
+        // Replacing texture on an already-visible clipped picture retains the clip.
+        apply_picture_command_with_clips(
+            &mut pictures,
+            &mut clips,
+            show_command("overlay", "images/b.png", 0.5, true),
+        )
+        .expect("replace");
+        assert_eq!(pictures["overlay"].resolved_clip, Some(mask_region()));
+        assert_eq!(pictures["overlay"].previous.len(), 1);
+        assert_eq!(
+            pictures["overlay"].previous[0].resolved_clip,
+            Some(mask_region())
+        );
+    }
+
+    fn clip_sync_app() -> App {
+        use bevy::asset::AssetPlugin;
+
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, AssetPlugin::default()))
+            .init_asset::<Image>()
+            .init_asset::<Mesh>()
+            .init_asset::<crate::render::world_sprite::WorldSpriteMaterial>()
+            .init_asset::<hiraku_video::VideoAsset>()
+            .init_resource::<hiraku_video::VideoPlayer>()
+            .init_resource::<Time<crate::scene::clock::SceneClock>>()
+            .init_resource::<SceneSharedState>()
+            .insert_resource(crate::HirakuCanvas {
+                image: Handle::default(),
+                size: UVec2::new(640, 360),
+            })
+            .add_systems(
+                Update,
+                (
+                    sync_pictures,
+                    crate::render::world_sprite::sync_world_sprites,
+                )
+                    .chain(),
+            );
+        app
+    }
+
+    #[test]
+    fn timed_hide_and_live_unclip_sync_and_detach_picture_clips_cleanly() {
+        use crate::render::world_sprite::WorldSpriteMaterial;
+        use crate::scene::clipping::ClipCommand;
+        use std::time::Duration;
+
+        let mut app = clip_sync_app();
+        {
+            let mut shared = app.world_mut().resource_mut::<SceneSharedState>();
+            let crate::state::SceneSnapshotData { pictures, clips, .. } = &mut *shared.0;
+            clips
+                .apply(ClipCommand::Define {
+                    name: "window".into(),
+                    region: mask_region(),
+                })
+                .expect("define");
+            apply_picture_command_with_clips(
+                pictures,
+                clips,
+                show_command("overlay", "images/a.png", 0.0, false),
+            )
+            .expect("show");
+            clips
+                .apply(ClipCommand::Picture {
+                    id: "overlay".into(),
+                    region: Some("window".into()),
+                })
+                .expect("attach");
+        }
+
+        app.update();
+        {
+            let mut query = app
+                .world_mut()
+                .query::<(&PictureEntity, &WorldSprite, &MeshMaterial3d<WorldSpriteMaterial>)>();
+            let (marker, sprite, material_handle) = query.single(app.world()).expect("live sprite");
+            assert_eq!(marker.0, "overlay");
+            assert!(sprite.clip.is_some());
+            assert!(sprite.clip_mask.is_some());
+            let materials = app.world().resource::<Assets<WorldSpriteMaterial>>();
+            let material = materials.get(&material_handle.0).expect("material");
+            assert!(material.clip_mask.is_some());
+            assert_ne!(material.clip_bounds, Vec4::ZERO);
+            assert_eq!(material.clip_axes.w, 1.0);
+        }
+
+        // Live unclip detaches clip and mask on both WorldSprite and WorldSpriteMaterial.
+        app.world_mut()
+            .resource_mut::<SceneSharedState>()
+            .0
+            .clips
+            .apply(ClipCommand::Picture {
+                id: "overlay".into(),
+                region: None,
+            })
+            .expect("unclip");
+        app.update();
+        {
+            let mut query = app
+                .world_mut()
+                .query::<(&WorldSprite, &MeshMaterial3d<WorldSpriteMaterial>)>();
+            let (sprite, material_handle) = query.single(app.world()).expect("live sprite");
+            assert!(sprite.clip.is_none());
+            assert!(sprite.clip_mask.is_none());
+            let materials = app.world().resource::<Assets<WorldSpriteMaterial>>();
+            let material = materials.get(&material_handle.0).expect("material");
+            assert!(material.clip_mask.is_none());
+            assert_eq!(material.clip_bounds, Vec4::ZERO);
+            assert_eq!(material.clip_axes, Vec4::ZERO);
+        }
+
+        // Re-clip and issue a timed Hide: clip stays active during fade-out, then detaches on removal.
+        {
+            let mut shared = app.world_mut().resource_mut::<SceneSharedState>();
+            let crate::state::SceneSnapshotData { pictures, clips, .. } = &mut *shared.0;
+            clips
+                .apply(ClipCommand::Picture {
+                    id: "overlay".into(),
+                    region: Some("window".into()),
+                })
+                .expect("re-clip");
+            apply_picture_command_with_clips(
+                pictures,
+                clips,
+                PictureCommand::Hide {
+                    ease: Default::default(),
+                    id: "overlay".into(),
+                    seconds: 0.5,
+                },
+            )
+            .expect("timed hide");
+        }
+
+        // Mid-fade (0.25s): picture is still present and still clipped.
+        app.world_mut()
+            .resource_mut::<Time<crate::scene::clock::SceneClock>>()
+            .advance_by(Duration::from_millis(250));
+        app.update();
+        {
+            let shared = app.world().resource::<SceneSharedState>();
+            assert!(shared.0.pictures.contains_key("overlay"));
+            assert_eq!(shared.0.clips.picture_region("overlay"), Some(&mask_region()));
+            let mut query = app.world_mut().query::<&WorldSprite>();
+            let sprite = query.single(app.world()).expect("fading sprite");
+            assert!(sprite.clip.is_some());
+            assert!(sprite.clip_mask.is_some());
+        }
+
+        // Completion (+0.30s): picture is removed AND clip binding is detached.
+        app.world_mut()
+            .resource_mut::<Time<crate::scene::clock::SceneClock>>()
+            .advance_by(Duration::from_millis(300));
+        app.update();
+        {
+            let shared = app.world().resource::<SceneSharedState>();
+            assert!(!shared.0.pictures.contains_key("overlay"));
+            assert_eq!(shared.0.clips.picture_region("overlay"), None);
+            let mut query = app.world_mut().query::<&PictureEntity>();
+            assert_eq!(query.iter(app.world()).count(), 0);
+        }
+
+        // Showing a new picture with the same ID must spawn completely unclipped.
+        {
+            let mut shared = app.world_mut().resource_mut::<SceneSharedState>();
+            let crate::state::SceneSnapshotData { pictures, clips, .. } = &mut *shared.0;
+            apply_picture_command_with_clips(
+                pictures,
+                clips,
+                show_command("overlay", "images/b.png", 0.0, false),
+            )
+            .expect("re-show");
+            assert_eq!(pictures["overlay"].resolved_clip, None);
+        }
+        app.update();
+        {
+            let mut query = app.world_mut().query::<&WorldSprite>();
+            let sprite = query.single(app.world()).expect("fresh sprite");
+            assert!(sprite.clip.is_none());
+            assert!(sprite.clip_mask.is_none());
+        }
+    }
+
+    #[test]
+    fn timed_exit_keeps_clip_during_exit_and_detaches_on_completion() {
+        use crate::scene::clipping::ClipCommand;
+        use std::time::Duration;
+
+        let mut app = clip_sync_app();
+        {
+            let mut shared = app.world_mut().resource_mut::<SceneSharedState>();
+            let crate::state::SceneSnapshotData { pictures, clips, .. } = &mut *shared.0;
+            clips
+                .apply(ClipCommand::Define {
+                    name: "window".into(),
+                    region: mask_region(),
+                })
+                .expect("define");
+            apply_picture_command_with_clips(
+                pictures,
+                clips,
+                show_command("overlay", "images/a.png", 0.0, false),
+            )
+            .expect("show");
+            clips
+                .apply(ClipCommand::Picture {
+                    id: "overlay".into(),
+                    region: Some("window".into()),
+                })
+                .expect("attach");
+            apply_picture_command_with_clips(
+                pictures,
+                clips,
+                PictureCommand::Exit {
+                    id: "overlay".into(),
+                    position: [120.0, 50.0],
+                    seconds: 0.4,
+                    ease: Default::default(),
+                },
+            )
+            .expect("timed exit");
+        }
+
+        app.world_mut()
+            .resource_mut::<Time<crate::scene::clock::SceneClock>>()
+            .advance_by(Duration::from_millis(200));
+        app.update();
+        assert_eq!(
+            app.world()
+                .resource::<SceneSharedState>()
+                .0
+                .clips
+                .picture_region("overlay"),
+            Some(&mask_region())
+        );
+
+        app.world_mut()
+            .resource_mut::<Time<crate::scene::clock::SceneClock>>()
+            .advance_by(Duration::from_millis(250));
+        app.update();
+        let shared = app.world().resource::<SceneSharedState>();
+        assert!(!shared.0.pictures.contains_key("overlay"));
+        assert_eq!(shared.0.clips.picture_region("overlay"), None);
     }
 }

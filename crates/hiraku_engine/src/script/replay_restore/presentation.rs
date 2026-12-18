@@ -244,7 +244,23 @@ impl Presentation {
             | SetPreference(_) => return Ok(()),
         }
         if let Picture(command) = effect {
-            return crate::scene::pictures::apply_picture_command(&mut self.pictures, command);
+            use crate::scene::clipping::ClipCommand;
+            let clear_clips = match &command {
+                Picture::Clear => Some(None),
+                Picture::Hide { id, .. } | Picture::Exit { id, .. } => Some(Some(id.clone())),
+                _ => None,
+            };
+            crate::scene::pictures::apply_picture_command(&mut self.pictures, command)?;
+            if let Some(target) = clear_clips {
+                self.effects.retain(|e| {
+                    !matches!(
+                        e,
+                        Clip(ClipCommand::Picture { id, .. })
+                            if target.as_deref().is_none_or(|target| target == id)
+                    )
+                });
+            }
+            return Ok(());
         }
         // Only the final music selection is relevant. Never start all earlier tracks.
         if let PlayBgm { channel, .. } = &effect {
