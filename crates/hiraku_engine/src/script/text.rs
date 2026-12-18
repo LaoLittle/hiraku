@@ -88,7 +88,7 @@ pub(crate) fn render(
 }
 
 /// A broken translation falls back to the compiler-checked original text
-/// instead of stopping the story; `hiraku i18n check` reports it ahead of time.
+/// instead of stopping the story; `hiraku-cli i18n check` reports it ahead of time.
 pub(crate) fn render_text(
     text: &LocalizableText,
     localization: &crate::localization::Localization,

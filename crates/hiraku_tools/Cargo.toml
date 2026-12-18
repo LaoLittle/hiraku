@@ -10,8 +10,10 @@ blake3.workspace = true
 hiraku-uastc-build = { workspace = true, optional = true }
 hiraku-script.workspace = true
 hiraku-hdp.workspace = true
+hiraku-text.workspace = true
 
 [dev-dependencies]
+hiraku-engine.workspace = true
 tempfile = "3.27.0"
 
 [features]

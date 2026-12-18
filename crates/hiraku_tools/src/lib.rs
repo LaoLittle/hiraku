@@ -1,5 +1,8 @@
-//! Build-only asset tooling. Never depend on this crate from a runtime.
+//! Build-time helper library behind `hiraku-cli` and Hiraku Editor. Never depend on this crate from a runtime.
 mod analysis;
+pub mod fmt;
+pub mod hdp;
+pub mod i18n;
 pub mod pack;
 pub use analysis::analyze;
 use hiraku_hdp::dependencies::DEPENDENCY_MANIFEST;
@@ -150,15 +153,6 @@ pub fn pack_directory(
     let dedup = deduplicate_textures(&source, &paths, &documents)?;
     if !dedup.remapping.is_empty() {
         remap_dependencies(&mut manifest, &dedup.remapping);
-    }
-    if !dedup.omitted_files.is_empty() {
-        eprintln!(
-            "[HDP] Deduplicated {} texture file(s) by content hash",
-            dedup.omitted_files.len()
-        );
-    }
-    for (script, expressions) in &manifest.conservative {
-        eprintln!("[HDP dependencies] {script}: unresolved references {expressions:?} (on-demand)");
     }
     let encoded = hiraku_script::bhson::to_vec_with_limits(&manifest, hiraku_script::bhson::Limits {
         max_bytes: hiraku_hdp::dependencies::DEPENDENCY_MAX_BYTES,

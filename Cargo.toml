@@ -143,5 +143,15 @@ opt-level = 3
 [profile.release.package.basis-universal-sys]
 opt-level = 3
 
+# Keep the CLI and tools test binaries below the macOS linker's 16 MiB
+# compact-unwind offset limit without optimizing the entire dependency graph.
+[profile.test.package]
+hiraku-engine = { opt-level = 1 }
+hiraku-script = { opt-level = 1 }
+typst-library = { opt-level = 1 }
+bevy_ui = { opt-level = 1 }
+bevy_ui_widgets = { opt-level = 1 }
+clap_builder = { opt-level = 1 }
+
 [patch.crates-io]
 wgpu-hal = { path = "patches/wgpu-hal" }

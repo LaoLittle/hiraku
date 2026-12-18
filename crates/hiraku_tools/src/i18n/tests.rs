@@ -233,7 +233,7 @@ fn end_to_end_base_csv_sync_workflow_with_dedup_pinned_edit_unpinned_edit_and_de
     assert_eq!(find_row(&hello_id).translations, ["妳好", "Hello"]);
     assert_eq!(find_row("ui.ok").translations, ["確定", "OK"]);
 
-    // `hiraku i18n check` after sync must produce zero Errors (only Warnings for unused preserved rows & untranslated new row).
+    // `hiraku-cli i18n check` after sync must produce zero Errors (only Warnings for unused preserved rows & untranslated new row).
     let issues = check(Some(&reparsed_v2), &texts_v2, &langs);
     let errors: Vec<_> = issues.iter().filter(|i| i.severity == Severity::Error).collect();
     assert!(errors.is_empty(), "expected no errors after sync, got: {errors:?}");

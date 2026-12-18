@@ -1,8 +1,5 @@
-fn main() -> Result<(), hiraku_tools::ToolError> {
-    let path = std::env::args_os()
-        .nth(1)
-        .ok_or("usage: dependencies ASSET_ROOT")?;
-    let manifest = hiraku_tools::analyze_directory(std::path::Path::new(&path))?;
+pub fn run(path: &std::path::Path) -> Result<(), hiraku_tools::ToolError> {
+    let manifest = hiraku_tools::analyze_directory(path)?;
     println!(
         "{} scripts, {} resident images",
         manifest.scripts.len(),
@@ -20,7 +17,7 @@ fn main() -> Result<(), hiraku_tools::ToolError> {
         );
     }
     for (script, queries) in &manifest.conservative {
-        println!("{script}: {queries:?}");
+        println!("{script}: unresolved references {queries:?}");
     }
     Ok(())
 }
