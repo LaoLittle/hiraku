@@ -52,6 +52,9 @@ pub struct Pack {
     /// Encode referenced textures as UASTC KTX2.
     #[arg(long)]
     uastc: bool,
+    /// Precompile .hks scripts into bytecode and omit source files from the archive.
+    #[arg(long)]
+    bytecode: bool,
     /// Store encoded textures in this directory outside the source.
     #[arg(
         long,
@@ -103,9 +106,16 @@ impl Pack {
                 Compression::None => CompressionMethod::STORED,
             };
         }
+        let bytecode_bundle = if self.bytecode {
+            let bytes = hiraku_engine::compile_project_bytecode_bundle(&self.source)?;
+            Some((hiraku_engine::BYTECODE_BUNDLE_PATH.to_string(), bytes))
+        } else {
+            None
+        };
         let options = Options {
             archive,
             uastc: self.uastc,
+            bytecode_bundle,
         };
         #[cfg(feature = "uastc")]
         let package = if !options.uastc {
@@ -131,11 +141,22 @@ impl Pack {
             .values()
             .map(|file| file.decoded_size)
             .sum::<u64>();
+        let mut tags = Vec::new();
+        if self.bytecode {
+            tags.push("bytecode");
+        }
+        if package.index.encrypted {
+            tags.push("encrypted");
+        }
+        let suffix = if tags.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", tags.join(", "))
+        };
         println!(
-            "packed {} files into {} volume(s){}: {decoded} -> {} bytes",
+            "packed {} files into {} volume(s){suffix}: {decoded} -> {} bytes",
             package.index.files.len(),
             package.volume_count(),
-            if package.index.encrypted { " (encrypted)" } else { "" },
             package.stored_size()
         );
         Ok(())

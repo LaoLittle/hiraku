@@ -135,6 +135,17 @@ pub fn pack_directory(
     output: &Path,
     options: PackOptions,
 ) -> Result<WrittenPackage, ToolError> {
+    pack_directory_with_bytecode(source, output, options, None)
+}
+
+/// Like [`pack_directory`], optionally embedding a precompiled bytecode bundle
+/// `(archive_path, bytes)` and omitting `.hks` source files from the archive.
+pub fn pack_directory_with_bytecode(
+    source: &Path,
+    output: &Path,
+    options: PackOptions,
+    bytecode_bundle: Option<(&str, &[u8])>,
+) -> Result<WrittenPackage, ToolError> {
     let source = source.canonicalize()?;
     let mut paths = Vec::new();
     collect(&source, &source, &mut paths)?;
@@ -168,8 +179,22 @@ pub fn pack_directory(
             ..Default::default()
         },
     )?;
+    if let Some((bundle_path, bundle_bytes)) = bytecode_bundle {
+        builder.add_reader(
+            bundle_path,
+            bundle_bytes,
+            FileOptions {
+                bootstrap: true,
+                ..Default::default()
+            },
+        )?;
+    }
+    let omit_hks = bytecode_bundle.is_some();
     let settings_icon = settings_icon_path(&source);
     for path in paths {
+        if omit_hks && path.ends_with(".hks") {
+            continue;
+        }
         let is_icon = settings_icon.as_deref() == Some(path.as_str());
         if !is_icon && dedup.omitted_files.contains(&path) {
             continue;

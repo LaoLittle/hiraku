@@ -2,9 +2,10 @@ use hiraku_script::{
     BuiltinManifest, CompileError, HirArena, HirArgument, HirBlock, HirExpr, HirExprKind as E,
     HirFunction, HirProgram, HirStmt, HirStmtKind as S, NativeEffect, ResolvedFunction, ScriptType, Span,
 };
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RegionKind {
     Property,
     Conditional,
@@ -12,14 +13,14 @@ pub enum RegionKind {
 }
 
 /// Compilation-owned identity, independent of optional debug tables.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RegionSite {
     pub id: u32,
     pub kind: RegionKind,
     pub span: Span,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct CompositionPlan {
     pub native_calls: BTreeSet<String>,
     /// Includes initial property evaluation, but excludes deferred handler bodies.

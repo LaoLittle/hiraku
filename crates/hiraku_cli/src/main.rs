@@ -68,7 +68,13 @@ mod tests {
         let parse = |args: &str| {
             Cli::try_parse_from(std::iter::once("hiraku-cli").chain(args.split_whitespace()))
         };
-        for cmd in ["hdp pack src out", "hdp list out", "hdp verify out"] {
+        for cmd in [
+            "hdp pack src out",
+            "hdp pack src out --bytecode",
+            "hdp pack src out --uastc --bytecode",
+            "hdp list out",
+            "hdp verify out",
+        ] {
             assert!(parse(cmd).is_ok());
             assert!(parse(&format!("{cmd} --passphrase abc --key def")).is_err());
             assert!(parse(&format!("{cmd} --unknown")).is_err());

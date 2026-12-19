@@ -91,6 +91,144 @@ pub struct LinkedProgram {
     pub native_manifest: Arc<BuiltinManifest>,
 }
 
+/// Serializable representation of a [`LinkedModule`] for precompiled bytecode bundles.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SerializedLinkedModule {
+    pub fingerprint: crate::ProgramFingerprint,
+    pub id: ModuleId,
+    pub bytecode: Bytecode,
+    /// `None` when `execution_bytecode` is identical to `bytecode`.
+    #[serde(default)]
+    pub execution_bytecode: Option<Bytecode>,
+    #[serde(default)]
+    pub execution_calls: Option<Vec<(SymbolId, LinkedFunction)>>,
+    #[serde(default)]
+    pub private_nominals: Vec<(SymbolId, SymbolId)>,
+    pub execution_fingerprint: crate::ProgramFingerprint,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub initialization_order: Vec<ModuleId>,
+    pub neutral: bool,
+    pub calls: Vec<(SymbolId, LinkedFunction)>,
+}
+
+/// Serializable representation of a [`LinkedProgram`] without host-owned [`BuiltinManifest`].
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SerializedLinkedProgram {
+    pub modules: Vec<SerializedLinkedModule>,
+    pub globals: crate::GlobalLayout,
+}
+
+fn strip_bytecode_source(mut code: Bytecode) -> Bytecode {
+    if let Some(source) = &mut Arc::make_mut(&mut code.debug).source {
+        source.text.clear();
+    }
+    code
+}
+
+impl LinkedProgram {
+    /// Converts this linked program into a serializable representation.
+    /// When `strip_source_text` is true, raw `.hks` source text is removed while
+    /// preserving module paths and precomputed fingerprints.
+    pub fn to_serializable(&self, strip_source_text: bool) -> SerializedLinkedProgram {
+        let modules = self
+            .modules
+            .iter()
+            .map(|module| {
+                let same_exec = Arc::ptr_eq(&module.bytecode, &module.execution_bytecode)
+                    || module.bytecode == module.execution_bytecode;
+                let bytecode = if strip_source_text {
+                    strip_bytecode_source((*module.bytecode).clone())
+                } else {
+                    (*module.bytecode).clone()
+                };
+                let execution_bytecode = if same_exec {
+                    None
+                } else {
+                    let exec = (*module.execution_bytecode).clone();
+                    Some(if strip_source_text {
+                        strip_bytecode_source(exec)
+                    } else {
+                        exec
+                    })
+                };
+                SerializedLinkedModule {
+                    fingerprint: module.fingerprint.clone(),
+                    id: module.id,
+                    bytecode,
+                    execution_bytecode,
+                    execution_calls: module
+                        .execution_calls
+                        .as_ref()
+                        .map(|map| map.iter().map(|(&k, &v)| (k, v)).collect()),
+                    private_nominals: module.private_nominals.to_vec(),
+                    execution_fingerprint: module.execution_fingerprint.clone(),
+                    name: module.name.clone(),
+                    initialization_order: module.initialization_order.to_vec(),
+                    neutral: module.neutral,
+                    calls: module.calls.iter().map(|(&k, &v)| (k, v)).collect(),
+                }
+            })
+            .collect();
+        SerializedLinkedProgram {
+            modules,
+            globals: (*self.globals).clone(),
+        }
+    }
+
+    /// Hydrates a precompiled [`SerializedLinkedProgram`] against the host's live [`BuiltinManifest`].
+    pub fn from_serializable(
+        data: SerializedLinkedProgram,
+        native_manifest: Arc<BuiltinManifest>,
+    ) -> Result<Self, String> {
+        let mut modules = Vec::with_capacity(data.modules.len());
+        for module in data.modules {
+            if module.bytecode.version != crate::BYTECODE_VERSION {
+                return Err(format!(
+                    "bytecode version mismatch: archive has v{}, runtime expects v{}",
+                    module.bytecode.version,
+                    crate::BYTECODE_VERSION
+                ));
+            }
+            if let Some(exec) = &module.execution_bytecode
+                && exec.version != crate::BYTECODE_VERSION
+            {
+                return Err(format!(
+                    "execution bytecode version mismatch: archive has v{}, runtime expects v{}",
+                    exec.version,
+                    crate::BYTECODE_VERSION
+                ));
+            }
+            let bytecode = Arc::new(module.bytecode);
+            let execution_bytecode = match module.execution_bytecode {
+                Some(exec) => Arc::new(exec),
+                None => Arc::clone(&bytecode),
+            };
+            modules.push(LinkedModule {
+                fingerprint: module.fingerprint,
+                id: module.id,
+                bytecode,
+                execution_bytecode,
+                execution_calls: module
+                    .execution_calls
+                    .map(|entries| entries.into_iter().collect()),
+                private_nominals: module.private_nominals.into(),
+                execution_fingerprint: module.execution_fingerprint,
+                name: module.name,
+                initialization_order: module.initialization_order.into(),
+                neutral: module.neutral,
+                calls: module.calls.into_iter().collect(),
+            });
+        }
+        Ok(Self {
+            modules: modules.into(),
+            globals: Arc::new(data.globals),
+            native_manifest,
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LinkError {
     pub module: ModuleId,

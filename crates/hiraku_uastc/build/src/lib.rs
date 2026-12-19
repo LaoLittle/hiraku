@@ -109,8 +109,30 @@ pub fn pack_directory_cached_with_progress(
     root: impl AsRef<Path>,
     output: impl AsRef<Path>,
     options: PackOptions,
+    dependencies: hiraku_hdp::dependencies::DependencyManifest,
+    cache_dir: Option<&Path>,
+    report: impl FnMut(progress::PackProgress),
+) -> Result<WrittenPackage> {
+    pack_directory_cached_with_bytecode_and_progress(
+        root,
+        output,
+        options,
+        dependencies,
+        cache_dir,
+        None,
+        report,
+    )
+}
+
+/// Pack a directory with optional content-addressed UASTC caching and an optional
+/// precompiled bytecode bundle `(archive_path, bytes)` that replaces `.hks` source files.
+pub fn pack_directory_cached_with_bytecode_and_progress(
+    root: impl AsRef<Path>,
+    output: impl AsRef<Path>,
+    options: PackOptions,
     mut dependencies: hiraku_hdp::dependencies::DependencyManifest,
     cache_dir: Option<&Path>,
+    bytecode_bundle: Option<(&str, &[u8])>,
     mut report: impl FnMut(progress::PackProgress),
 ) -> Result<WrittenPackage> {
     enum PreparedTexture {
@@ -250,9 +272,23 @@ pub fn pack_directory_cached_with_progress(
             ..Default::default()
         },
     )?;
+    if let Some((bundle_path, bundle_bytes)) = bytecode_bundle {
+        writer.add_reader(
+            bundle_path,
+            bundle_bytes,
+            FileOptions {
+                bootstrap: true,
+                ..Default::default()
+            },
+        )?;
+    }
+    let omit_hks = bytecode_bundle.is_some();
     let settings_icon = settings_icon_path(&root);
     for (index, path) in paths.iter().enumerate() {
         let name = path.to_string_lossy().replace('\\', "/");
+        if omit_hks && name.ends_with(".hks") {
+            continue;
+        }
         let is_icon = settings_icon.as_deref() == Some(name.as_str());
         let options = FileOptions {
             bootstrap: name.ends_with(".hks") || name.ends_with(".hson") || is_icon,

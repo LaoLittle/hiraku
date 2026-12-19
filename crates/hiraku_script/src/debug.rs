@@ -64,6 +64,9 @@ impl StackTraceFrame {
         let Some(span) = self.span else {
             return format!("{}({}:pc {})", self.function, source.path, self.pc);
         };
+        if source.text.is_empty() {
+            return format!("{}({}:pc {})", self.function, source.path, self.pc);
+        }
         let mut offset = span.start.min(source.text.len());
         while !source.text.is_char_boundary(offset) {
             offset -= 1;

@@ -30,6 +30,10 @@ pub enum SurfaceToken {
     Overlay,
     Dialog,
     Backdrop,
+    SwitchOn,
+    SwitchOff,
+    SwitchKnobOn,
+    SwitchKnobOff,
 }
 impl SurfaceToken {
     pub fn resolve(self, p: &EditorPalette) -> Color {
@@ -51,6 +55,10 @@ impl SurfaceToken {
             Self::Error => p.code_bracket_mismatch_bg,
             Self::Overlay | Self::Dialog => p.hub_modal_bg,
             Self::Backdrop => p.workspace_bg.with_alpha(0.72),
+            Self::SwitchOn => Color::srgb(0.24, 0.52, 0.94),
+            Self::SwitchOff => p.graph_port_bg,
+            Self::SwitchKnobOn => Color::WHITE,
+            Self::SwitchKnobOff => p.text_muted,
         }
     }
 }
@@ -70,6 +78,7 @@ pub enum BorderToken {
     Error,
     Overlay,
     Dialog,
+    SwitchOn,
 }
 impl BorderToken {
     pub fn resolve(self, p: &EditorPalette) -> Color {
@@ -85,6 +94,7 @@ impl BorderToken {
             Self::Warning => p.row_playing_border,
             Self::Error => p.code_bracket_mismatch_border,
             Self::Overlay | Self::Dialog => p.hub_modal_border,
+            Self::SwitchOn => Color::srgb(0.24, 0.52, 0.94),
         }
     }
 }

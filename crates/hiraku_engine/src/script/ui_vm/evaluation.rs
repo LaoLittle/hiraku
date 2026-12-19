@@ -70,6 +70,12 @@ fn project_ui_document(
     component_ref: &str,
     values: &UiContext,
 ) -> Result<(String, std::sync::Arc<hiraku_ui::UiDocument>), UiVmError> {
+    if let Some(precompiled) =
+        crate::script::project::precompiled_ui_document(vfs, component_ref, values)
+            .map_err(UiVmError::Invalid)?
+    {
+        return Ok(precompiled);
+    }
     let project = crate::script::project::ui_project_sources(vfs, component_ref)
         .map_err(UiVmError::Invalid)?;
     let manifest = project.registry(values).manifest();
@@ -775,7 +781,159 @@ pub(crate) fn ui_project_sources(
 }
 
 #[derive(Default)]
-struct StoryModelTypes(BTreeMap<String, ScriptType>);
+pub(crate) struct StoryModelTypes(pub(crate) BTreeMap<String, ScriptType>);
+
+pub(crate) fn base_ui_manifest_hash() -> u64 {
+    super::registration::ui_registry(&UiContext::default())
+        .manifest()
+        .hash()
+}
+
+pub(crate) fn ui_manifest_for_bundle(
+    values: &UiContext,
+    namespaces: &std::collections::BTreeSet<std::sync::Arc<str>>,
+) -> hiraku_script::BuiltinManifest {
+    super::registration::registry_with_models(values, |name| {
+        name.rsplit_once('.')
+            .is_none_or(|(owner, _)| !namespaces.contains(owner))
+    })
+    .manifest()
+}
+
+pub(crate) fn compile_project_ui_documents(
+    sources: &[hiraku_script::ScriptSource],
+    story_models: StoryModelTypes,
+) -> Result<BTreeMap<String, crate::script::bytecode_bundle::SerializedUiBundleEntry>, String> {
+    let values = UiContext::default();
+    let mut ui_entries: Vec<(String, Option<String>, Option<String>)> = Vec::new();
+    let mut compiled_sources = vec![
+        ui_stdlib_source(),
+        crate::script::stdlib::profile_source(crate::authoring::ScriptDomain::Ui),
+    ];
+    let mut namespaces = std::collections::BTreeSet::new();
+    let mut ui_module_paths = std::collections::BTreeSet::new();
+    for src in sources {
+        let mod_name = hiraku_script::project::canonical_module_name(&src.path).ok();
+        if let Some(mod_name) = &mod_name {
+            namespaces.insert(std::sync::Arc::<str>::from(mod_name.as_str()));
+        }
+        if let Ok(parsed) = hiraku_script::parse_program(&src.source) {
+            let ui_fns = hiraku_ui::exported_ui_functions(&parsed);
+            if !ui_fns.is_empty() {
+                ui_module_paths.insert(src.path.clone());
+                compiled_sources.push(src.clone());
+                let single_default = ui_fns.len() == 1;
+                for func in ui_fns {
+                    let ref_key = mod_name
+                        .as_deref()
+                        .map(|m| hiraku_ui::format_component_ref(m, &func));
+                    ui_entries.push((src.path.clone(), Some(func.clone()), ref_key));
+                    if single_default {
+                        ui_entries.push((src.path.clone(), Some(func), Some(src.path.clone())));
+                    }
+                }
+                continue;
+            }
+        }
+        if crate::script::ui_contracts::is_ui_module_source(&src.source) {
+            ui_module_paths.insert(src.path.clone());
+            compiled_sources.push(src.clone());
+            ui_entries.push((src.path.clone(), None, Some(src.path.clone())));
+        } else if crate::script::ui_contracts::is_ui_compatible_declaration_module(&src.source) {
+            compiled_sources.push(src.clone());
+        } else {
+            compiled_sources.push(crate::script::ui_contracts::ui_stub_for_story_module(src));
+        }
+    }
+
+    let base_manifest = super::registration::registry_with_models(&values, |name| {
+        name.rsplit_once('.')
+            .is_none_or(|(owner, _)| !namespaces.contains(owner))
+    })
+    .manifest();
+    let mut globals: BTreeMap<String, ScriptType> = story_models
+        .0
+        .into_iter()
+        .filter(|(name, _)| {
+            name.rsplit_once('.')
+                .is_none_or(|(owner, _)| !namespaces.contains(owner))
+        })
+        .collect();
+    globals.extend(base_manifest.globals().clone());
+    let manifest = base_manifest.with_globals(globals);
+
+    let index = crate::script::project::index::StoryIndex::new(sources)?;
+    let prepared_by_path: BTreeMap<String, hiraku_script::ScriptSource> = compiled_sources
+        .iter()
+        .skip(2)
+        .map(|src| (src.path.clone(), src.clone()))
+        .collect();
+    let ui_stubs: BTreeMap<String, hiraku_script::ScriptSource> = compiled_sources
+        .iter()
+        .filter(|src| ui_module_paths.contains(&src.path))
+        .map(|src| {
+            (
+                src.path.clone(),
+                crate::script::ui_contracts::story_stub_for_ui_module(src),
+            )
+        })
+        .collect();
+
+    let mut out = BTreeMap::new();
+    let mut compiled_cache: BTreeMap<(String, Option<String>), crate::script::bytecode_bundle::SerializedUiBundleEntry> =
+        BTreeMap::new();
+    for (entry_path, entry_fn, key) in ui_entries {
+        let Some(key) = key else {
+            continue;
+        };
+        let cache_key = (entry_path.clone(), entry_fn.clone());
+        if let Some(existing) = compiled_cache.get(&cache_key) {
+            out.insert(key, existing.clone());
+            continue;
+        }
+        let selected = index.ui_sources_for(sources, &entry_path)?;
+        let mut entry_sources = vec![
+            ui_stdlib_source(),
+            crate::script::stdlib::profile_source(crate::authoring::ScriptDomain::Ui),
+        ];
+        let mut entry_namespaces = Vec::new();
+        for (id, stub_only) in selected {
+            let src = &sources[id];
+            if let Ok(mod_name) = hiraku_script::project::canonical_module_name(&src.path) {
+                entry_namespaces.push(mod_name);
+            }
+            if stub_only {
+                if let Some(stub) = ui_stubs.get(&src.path) {
+                    entry_sources.push(stub.clone());
+                } else {
+                    entry_sources.push(crate::script::ui_contracts::ui_stub_for_story_module(src));
+                }
+            } else if src.path == entry_path {
+                entry_sources.push(src.clone());
+            } else if let Some(prepared) = prepared_by_path.get(&src.path) {
+                entry_sources.push(prepared.clone());
+            }
+        }
+        let policy = ui_project_policy(&entry_path, &entry_sources);
+        let document = hiraku_ui::UiDocument::compile_function_with_policy(
+            &entry_path,
+            entry_fn.as_deref(),
+            entry_sources,
+            &manifest,
+            RenderOptions::plain(),
+            &policy,
+        )
+        .map_err(|err| format!("failed to compile UI `{key}`: {err}"))?;
+        let bundle_entry = crate::script::bytecode_bundle::SerializedUiBundleEntry {
+            entry_path: entry_path.clone(),
+            namespaces: entry_namespaces,
+            document: document.to_serializable(true),
+        };
+        compiled_cache.insert(cache_key, bundle_entry.clone());
+        out.insert(key, bundle_entry);
+    }
+    Ok(out)
+}
 
 impl hiraku_script::hir::HirPass for StoryModelTypes {
     fn run<'hir>(

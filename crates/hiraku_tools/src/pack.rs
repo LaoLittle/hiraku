@@ -13,6 +13,8 @@ pub struct Options {
     pub archive: PackOptions,
     /// Encode referenced textures as level-3 UASTC and rewrite packaged descriptors.
     pub uastc: bool,
+    /// Optional precompiled bytecode bundle `(archive_path, bytes)` replacing `.hks` files.
+    pub bytecode_bundle: Option<(String, Vec<u8>)>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -51,7 +53,11 @@ pub fn directory_with_cache(
         if options.uastc {
             return Err("UASTC requires building hiraku-tools with --features uastc".into());
         }
-        crate::pack_directory(&source, output, options.archive)
+        let bundle_ref = options
+            .bytecode_bundle
+            .as_ref()
+            .map(|(path, bytes)| (path.as_str(), bytes.as_slice()));
+        crate::pack_directory_with_bytecode(&source, output, options.archive, bundle_ref)
     }
 }
 
@@ -65,8 +71,12 @@ pub fn directory_with_progress(
     report: impl FnMut(Progress),
 ) -> Result<WrittenPackage, ToolError> {
     let source = checked_source(source, output)?;
+    let bundle_ref = options
+        .bytecode_bundle
+        .as_ref()
+        .map(|(path, bytes)| (path.as_str(), bytes.as_slice()));
     if !options.uastc {
-        return crate::pack_directory(&source, output, options.archive);
+        return crate::pack_directory_with_bytecode(&source, output, options.archive, bundle_ref);
     }
     let cache_dir = match cache {
         CacheMode::Auto => Some(hiraku_uastc_build::default_uastc_cache_dir(&source)),
@@ -74,12 +84,13 @@ pub fn directory_with_progress(
         CacheMode::Disabled => None,
     };
     let manifest = crate::analyze_directory(&source)?;
-    hiraku_uastc_build::pack_directory_cached_with_progress(
+    hiraku_uastc_build::pack_directory_cached_with_bytecode_and_progress(
         &source,
         output,
         options.archive,
         manifest,
         cache_dir.as_deref(),
+        bundle_ref,
         report,
     )
 }

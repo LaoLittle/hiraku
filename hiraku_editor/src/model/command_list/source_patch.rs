@@ -48,6 +48,15 @@ pub fn escape_hks_string(s: &str) -> String {
     s.replace('\\', "\\\\")
         .replace('"', "\\\"")
         .replace('\n', "\\n")
+        .replace('\r', "\\r")
+        .replace('\t', "\\t")
+}
+
+/// Quote literal data such as catalog IDs. HKS interpolates `${...}` even
+/// after unescaping a string, so separate the two characters in that case.
+pub(crate) fn quote_hks_string(value: &str) -> String {
+    let escaped = escape_hks_string(value).replace("${", "$\" + \"{");
+    format!("\"{escaped}\"")
 }
 
 pub(super) fn slice(source: &str, range: Range<usize>) -> String {

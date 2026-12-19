@@ -1,4 +1,6 @@
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use hiraku_script::{
     BuiltinManifest, Expr, ExprKind, LinkedProgram, LinkedVm, LinkedVmError, ModuleId, Program,
@@ -51,7 +53,7 @@ pub fn has_ui_component_exports(program: &Program) -> bool {
 }
 
 /// Calling convention of a compiled UI entry function.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum UiEntryMode {
     /// Top-level script body (no explicit entry function).
     TopLevel,
@@ -129,11 +131,56 @@ pub struct UiDocument {
     wire_symbols: hiraku_script::SymbolManifest,
 }
 
+/// Serializable representation of a compiled [`UiDocument`] for bytecode HDP bundles.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SerializedUiDocument {
+    pub program: hiraku_script::SerializedLinkedProgram,
+    pub entry: ModuleId,
+    pub entry_symbol: Option<SymbolId>,
+    pub execution_entry_symbol: Option<SymbolId>,
+    pub entry_mode: UiEntryMode,
+    pub owned_globals: BTreeSet<String>,
+    pub library_globals: BTreeSet<String>,
+    pub plan: CompositionPlan,
+    pub wire_symbols: hiraku_script::SymbolManifest,
+}
+
 #[derive(Clone, Debug, thiserror::Error)]
 #[error("{0}")]
 pub struct UiCompileError(pub String);
 
 impl UiDocument {
+    pub fn to_serializable(&self, strip_source_text: bool) -> SerializedUiDocument {
+        SerializedUiDocument {
+            program: self.program.to_serializable(strip_source_text),
+            entry: self.entry,
+            entry_symbol: self.entry_symbol,
+            execution_entry_symbol: self.execution_entry_symbol,
+            entry_mode: self.entry_mode,
+            owned_globals: self.owned_globals.clone(),
+            library_globals: self.library_globals.clone(),
+            plan: self.plan.clone(),
+            wire_symbols: self.wire_symbols.clone(),
+        }
+    }
+
+    pub fn from_serializable(
+        data: SerializedUiDocument,
+        native_manifest: Arc<BuiltinManifest>,
+    ) -> Result<Self, String> {
+        let program = LinkedProgram::from_serializable(data.program, native_manifest)?;
+        Ok(Self {
+            program,
+            entry: data.entry,
+            entry_symbol: data.entry_symbol,
+            execution_entry_symbol: data.execution_entry_symbol,
+            entry_mode: data.entry_mode,
+            owned_globals: data.owned_globals,
+            library_globals: data.library_globals,
+            plan: data.plan,
+            wire_symbols: data.wire_symbols,
+        })
+    }
     /// Canonical wire names retaining the compiled entry's local symbol indices.
     /// The manifest is Arc-backed and cached once per compiled document.
     pub fn wire_symbols(&self) -> &hiraku_script::SymbolManifest {

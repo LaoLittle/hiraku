@@ -111,12 +111,36 @@ pub(super) fn default_expr_for_kind(
         FluentParamKind::Int => "0".to_string(),
         FluentParamKind::Float => "1.0".to_string(),
         FluentParamKind::Duration => "0.5s".to_string(),
-        FluentParamKind::Enum { enum_names } => enum_names
-            .first()
-            .and_then(|en| story_fluent_schema().enum_schema(en))
-            .and_then(|es| es.variants.first())
-            .map(|v| format!(".{}", v.name))
-            .unwrap_or_else(|| ".default".to_string()),
+        FluentParamKind::Enum { enum_names } => {
+            let schema = story_fluent_schema();
+            let chosen = enum_names
+                .iter()
+                .filter_map(|en| schema.enum_schema(en))
+                .flat_map(|es| es.variants.iter().map(move |v| (es.name.as_str(), v)))
+                .find(|(_, v)| v.params.is_empty())
+                .or_else(|| {
+                    enum_names
+                        .iter()
+                        .filter_map(|en| schema.enum_schema(en))
+                        .flat_map(|es| es.variants.iter().map(move |v| (es.name.as_str(), v)))
+                        .next()
+                });
+            match chosen {
+                Some((_, v)) if v.params.is_empty() => format!(".{}", v.name),
+                Some(("Point", v)) if v.name == "pos" => ".pos(0.0, 0.0)".to_string(),
+                Some(("Point", v)) if v.name == "rel" => ".rel(50.0, 50.0)".to_string(),
+                Some((_, v)) => {
+                    let args = v
+                        .params
+                        .iter()
+                        .map(|p| default_expr_for_kind(p, project, actor_hint))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    format!(".{}({args})", v.name)
+                }
+                None => ".default".to_string(),
+            }
+        }
         FluentParamKind::Handle { type_name } => project
             .active_doc()
             .and_then(|d| {

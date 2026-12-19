@@ -49,6 +49,7 @@ pub use semantic::{
     profile_kind_hks, render_fallback, semantic_statement_at, with_profile_type,
 };
 pub use source_patch::{apply_command_edit, escape_hks_string};
+pub(crate) use source_patch::quote_hks_string;
 pub use structure::{
     command_subtree_end, delete_command, insert_command_after, insert_command_into_block,
     insert_else_into_if, insert_option_into_choice, movable_sibling_indices,

@@ -14,6 +14,9 @@ pub mod settings_doc;
 pub mod ui_document;
 pub mod workspace;
 
+#[cfg(test)]
+pub(crate) mod snippet_tests;
+
 pub use asset_import::{
     AssetImportKind, AudioCategory, AudioImportOptions, ImportReport, ProjectAssetDirs,
     TextureCategory, TextureImportOptions, build_audio_id, build_texture_id,

@@ -162,23 +162,24 @@ const HKS_CODE_SNIPPETS: &[(&str, &str, &str, usize)] = &[
     ("storage.exists", "storage.exists(\"\")", "Check whether save slot exists", 2),
     ("ui.open", "ui.open(@)", "Open UI modal screen or role", 1),
     ("ui.set", "ui.set(.dialogue, @)", "Bind UI screen to built-in role", 1),
-    ("scene.background", "scene.background(\"\")", "Set background CG", 2),
-    ("scene.clear", "scene.clear()", "Clear active scene", 0),
-    ("character.show", "character.show(\"\", \"\")", "Show character sprite", 6),
-    ("character.hide", "character.hide(\"\")", "Hide character sprite", 2),
+    ("bg", "bg(\"\")", "Set background texture", 2),
+    ("cg", "cg(\"\")", "Set CG texture", 2),
+    ("scene.clearPictures", "scene.clearPictures()", "Clear active pictures", 0),
+    ("char.show", "char(\"\").pose(\"\").show()", "Show character with pose", 17),
+    ("char.hide", "char(\"\").hide()", "Hide character sprite", 9),
     ("char", "char(\"\").motion(\"\").show()", "Stage character with motion", 19),
     (".motion", ".motion(\"\")", "Looping actor motion", 2),
     (".play", ".play(\"\").await()", "One-shot actor motion clip", 10),
     (".stopMotion", ".stopMotion()", "Stop active actor motion", 0),
-    ("audio.play", "audio.play(\"\")", "Play BGM / SFX / Voice", 2),
-    ("audio.stop", "audio.stop(\"\")", "Stop audio channel", 2),
-    ("audio.wait", "audio.wait(\"\")", "Await audio finish", 2),
+    ("bgm", "bgm(\"\")", "Play background music", 2),
+    ("audio.stop", "audio.stop(.bgm)", "Stop audio channel", 1),
+    ("audio.volume", "audio.volume(.bgm, 0.5)", "Adjust audio channel volume", 1),
     ("sfx", "sfx(\"\")", "Play sound effect", 2),
-    ("time.delay", "time.delay(1.0).await()", "Wait duration (s)", 9),
+    ("delay", "delay().time(1s).await()", "Wait duration", 11),
     ("choice", "choice {\n    option(\"\") {\n    }\n}", "Player choice block", 10),
     ("if", "if () {\n}", "Conditional branch", 4),
     ("while", "while () {\n}", "Loop block", 4),
-    ("env.", "env.", "Runtime state variable", 0),
+    ("@root.", "@root.", "Root module path", 0),
     ("global", "global ", "Declare global variable", 0),
 ];
 
@@ -1216,6 +1217,34 @@ fn on_autocomplete_row_press(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compile_hks_code_completions() {
+        let mut errors = Vec::new();
+        for &(label, insert, _, caret_back) in HKS_CODE_SNIPPETS {
+            let source = match label {
+                "story.goto" | "story.call" => insert.replace("(@)", "(@root.route)"),
+                "ui.open" => insert.replace("(@)", "(@ui.title.view)"),
+                "ui.set" => insert.replace("(.dialogue, @)", "(.dialogue, @ui.dialogue.view)"),
+                "if" | "while" => insert.replace("()", "(true)"),
+                "@root." => "let x = @root.route\n".to_string(),
+                "global" => "global var flag = false\n".to_string(),
+                _ if label.starts_with('.') => format!("char(\"Hero\"){insert}"),
+                _ => {
+                    assert!(
+                        caret_back <= insert.chars().count(),
+                        "{label}: caret_back {caret_back} exceeds snippet length"
+                    );
+                    insert.to_string()
+                }
+            };
+            let diags = crate::model::snippet_tests::check_story("startup.hks", &source);
+            if !diags.is_empty() {
+                errors.push(format!("{label} {insert}: {diags:?}"));
+            }
+        }
+        assert!(errors.is_empty(), "{}", errors.join("\n"));
+    }
 
     #[test]
     fn hash_triggers_hiraku_rich_text_directives_and_env_subcompletion() {

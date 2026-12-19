@@ -389,8 +389,8 @@ pub const UI_MODIFIER_CATALOG: &[UiModifierSpec] = &[
         category: UiModifierCategory::Style,
         is_block: false,
         is_zero_arg: false,
-        default_syntax: "(\"ui/mask\")",
-        description: "Hit-test alpha mask texture ID",
+        default_syntax: "([.rect(0, 0, 100, 100)])",
+        description: "Hit-test rectangle list (.rect(x, y, w, h))",
     },
     UiModifierSpec {
         method: "hoverBrightness",
@@ -437,24 +437,24 @@ pub const UI_MODIFIER_CATALOG: &[UiModifierSpec] = &[
         category: UiModifierCategory::Style,
         is_block: false,
         is_zero_arg: false,
-        default_syntax: "(.normal)",
-        description: "Color blend mode",
+        default_syntax: "(\"alpha\")",
+        description: "Color blend mode (alpha, multiply, additive)",
     },
     UiModifierSpec {
         method: "alphaBlend",
         category: UiModifierCategory::Style,
         is_block: false,
         is_zero_arg: false,
-        default_syntax: "(.normal)",
-        description: "Alpha channel blend mode",
+        default_syntax: "(\"inherit\")",
+        description: "Alpha channel blend mode (inherit, over, replace, preserve, additive)",
     },
     UiModifierSpec {
         method: "shader",
         category: UiModifierCategory::Style,
         is_block: false,
         is_zero_arg: false,
-        default_syntax: "(\"effect\")",
-        description: "Custom shader effect",
+        default_syntax: "(\"shaders/effect.wgsl\", [], [])",
+        description: "Custom shader effect (path, auxiliary textures, keyframes)",
     },
     UiModifierSpec {
         method: "panel",
@@ -536,14 +536,6 @@ pub const UI_MODIFIER_CATALOG: &[UiModifierSpec] = &[
         is_zero_arg: false,
         default_syntax: "(\"Enter text...\")",
         description: "Placeholder text for textInput or fallback image",
-    },
-    UiModifierSpec {
-        method: "prefix",
-        category: UiModifierCategory::Typography,
-        is_block: false,
-        is_zero_arg: false,
-        default_syntax: "(0)",
-        description: "String prefix count",
     },
     // State
     UiModifierSpec {
@@ -640,7 +632,7 @@ pub const UI_MODIFIER_CATALOG: &[UiModifierSpec] = &[
         category: UiModifierCategory::Events,
         is_block: true,
         is_zero_arg: false,
-        default_syntax: "{ close() }",
+        default_syntax: "{ () }",
         description: "Screen back/cancel handler (Escape / right-click / B)",
     },
     UiModifierSpec {
@@ -648,7 +640,7 @@ pub const UI_MODIFIER_CATALOG: &[UiModifierSpec] = &[
         category: UiModifierCategory::Events,
         is_block: true,
         is_zero_arg: false,
-        default_syntax: "(\"Escape\") { close() }",
+        default_syntax: "(\"Escape\") { () }",
         description: "Bind keyboard, mouse, wheel, or gamepad shortcut on screen",
     },
     UiModifierSpec {
@@ -768,8 +760,8 @@ pub const UI_MODIFIER_CATALOG: &[UiModifierSpec] = &[
         method: "repeatKeyframes",
         category: UiModifierCategory::Animation,
         is_block: false,
-        is_zero_arg: false,
-        default_syntax: "(true)",
+        is_zero_arg: true,
+        default_syntax: "()",
         description: "Loop keyframe playback",
     },
     UiModifierSpec {
@@ -785,7 +777,7 @@ pub const UI_MODIFIER_CATALOG: &[UiModifierSpec] = &[
         category: UiModifierCategory::Animation,
         is_block: false,
         is_zero_arg: false,
-        default_syntax: "([0.0, 1.0])",
+        default_syntax: "([.scale(1.0), .scale(1.05)])",
         description: "Multi-phase animation sequence",
     },
     UiModifierSpec {
@@ -817,8 +809,8 @@ pub const UI_MODIFIER_CATALOG: &[UiModifierSpec] = &[
         category: UiModifierCategory::Animation,
         is_block: false,
         is_zero_arg: false,
-        default_syntax: "(\"track\")",
-        description: "Bind animation to named track",
+        default_syntax: "(\"ui/anim.hson\", \"main\")",
+        description: "Bind animation to named track (asset path, track name)",
     },
     // Screen
     UiModifierSpec {
@@ -842,7 +834,7 @@ pub const UI_MODIFIER_CATALOG: &[UiModifierSpec] = &[
         category: UiModifierCategory::Screen,
         is_block: false,
         is_zero_arg: false,
-        default_syntax: "(true)",
+        default_syntax: "(\"ui/hud.hks\")",
         description: "Allow mounted overlay screens above this screen",
     },
     UiModifierSpec {
@@ -3990,6 +3982,20 @@ global fn view() -> UiNode {
         assert!(!s7.contains(".onHoverChange"));
         let diags7 = hiraku_engine::authoring::check_ui_source("ui/confirm.hks", &s7);
         assert!(diags7.is_empty(), "after removing modifier must compile: {diags7:?}");
+    }
+
+    #[test]
+    fn compile_default_ui_modifiers() {
+        let mut errors = Vec::new();
+        for spec in ui_modifier_catalog() {
+            let call = format_modifier_call(spec.method, spec.default_syntax);
+            let source = format!("global fn view() -> UiNode {{ canvas {{ spacer(){call} }} }}");
+            let diags = hiraku_engine::authoring::check_ui_source("ui/modified.hks", &source);
+            if !diags.is_empty() {
+                errors.push(format!("{call}: {}", diags[0].message));
+            }
+        }
+        assert!(errors.is_empty(), "{}", errors.join("\n"));
     }
 
     #[test]

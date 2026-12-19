@@ -47,6 +47,7 @@ mod ui;
 mod vfs;
 
 pub use audio::{EngineAudioLoader, EngineAudioSource};
+pub use script::bytecode_bundle::{BYTECODE_BUNDLE_PATH, compile_project_bytecode_bundle};
 pub use script::{ui::{UiContext, UiIntent, UiPayload}};
 pub use state::{ClipState, InputMode, MovieSnapshot, PictureState, StoredValue, StoryRuntimeSnapshot};
 pub use ui::UiModels;

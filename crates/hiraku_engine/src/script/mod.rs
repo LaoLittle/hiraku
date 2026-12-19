@@ -6,6 +6,7 @@ pub(crate) mod actor_color_grade;
 pub(crate) mod actor_motion;
 pub(crate) mod actor_tint;
 pub(crate) mod animation;
+pub(crate) mod bytecode_bundle;
 pub(crate) mod capabilities;
 mod command;
 pub(crate) mod entry_baseline;

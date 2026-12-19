@@ -447,7 +447,13 @@ mod evaluation;
 pub(super) use evaluation::validate_ui_project_entry;
 #[cfg(test)]
 pub(crate) use evaluation::{evaluate_ui_component_named_with_args};
-pub(crate) use evaluation::{UiComposition, UiProjectSources, UiPropertyEvaluator, authoring_api, check_ui_entry_project_source, check_ui_project_sources, check_ui_source, evaluate_ui_project_with_args, project_error_text, refresh_ui_property_models, ui_stdlib_source, validate_ui_source};
+pub(crate) use evaluation::{
+    StoryModelTypes, UiComposition, UiProjectSources, UiPropertyEvaluator, authoring_api,
+    base_ui_manifest_hash, check_ui_entry_project_source, check_ui_project_sources,
+    check_ui_source, compile_project_ui_documents, evaluate_ui_project_with_args,
+    project_error_text, refresh_ui_property_models, ui_manifest_for_bundle,
+    ui_stdlib_source, validate_ui_source,
+};
 pub(crate) use evaluation::{collect_ui_texts, prepare_ui_project_with_args};
 #[cfg(test)]
 pub(crate) use evaluation::{evaluate_ui_sources_with_args, ui_project_sources};

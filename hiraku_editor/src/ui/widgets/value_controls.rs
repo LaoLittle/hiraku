@@ -90,6 +90,14 @@ pub(super) enum Part {
         action: Action,
         pill: bool,
     },
+    Switch {
+        checked: bool,
+        action: Action,
+    },
+    Checkbox {
+        checked: bool,
+        action: Action,
+    },
     Segments {
         selected: String,
         options: Vec<SegmentOption>,
@@ -178,18 +186,16 @@ pub(super) fn parts(control: &PropertyControl, out: &mut Vec<Part>) {
                 step: *step,
             }),
         }),
-        BoolToggle { checked, style } => out.push(Part::Button {
-            caption: match (style, checked) {
-                (BoolToggleStyle::Checkbox, true) => "[x]",
-                (BoolToggleStyle::Checkbox, false) => "[ ]",
-                (_, true) => "On",
-                (_, false) => "Off",
-            }
-            .into(),
-            active: *checked,
-            action: Action::Edit(PropertyEdit::Bool(!checked)),
-            pill: *style == BoolToggleStyle::PillSwitch,
-        }),
+        BoolToggle { checked, style } => match style {
+            BoolToggleStyle::PillSwitch => out.push(Part::Switch {
+                checked: *checked,
+                action: Action::Edit(PropertyEdit::Bool(!checked)),
+            }),
+            BoolToggleStyle::Checkbox => out.push(Part::Checkbox {
+                checked: *checked,
+                action: Action::Edit(PropertyEdit::Bool(!checked)),
+            }),
+        },
         Picker {
             current,
             placeholder,

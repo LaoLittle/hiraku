@@ -33,6 +33,8 @@ pub struct HdpBuildOptions {
     pub uastc: bool,
     /// Reuse on-disk content-addressed UASTC cache under `<temp_dir>/uastc_cache/`.
     pub uastc_cache: bool,
+    /// Precompile `.hks` scripts into `.hiraku/bytecode.bhson` and omit source files.
+    pub bytecode: bool,
 }
 
 impl Default for HdpBuildOptions {
@@ -45,6 +47,7 @@ impl Default for HdpBuildOptions {
             pack: PackOptions::default(),
             uastc: false,
             uastc_cache: true,
+            bytecode: false,
         }
     }
 }
@@ -56,6 +59,7 @@ pub struct HdpBuildReport {
     pub archive_bytes: u64,
     pub volume_count: usize,
     pub uastc_enabled: bool,
+    pub bytecode_enabled: bool,
     pub excluded_psd_files: Vec<String>,
     pub included_psd_outputs: usize,
     pub transcoded_videos: Vec<(String, String)>,
@@ -233,6 +237,13 @@ pub fn build_hdp_package(
             (project_root.to_path_buf(), StageCleanup(None))
         };
 
+        let bytecode_bundle = if options.bytecode {
+            let bytes = hiraku_engine::compile_project_bytecode_bundle(&pack_root)
+                .map_err(|e| format!("Bytecode compilation failed:\n{e}"))?;
+            Some((hiraku_engine::BYTECODE_BUNDLE_PATH.to_string(), bytes))
+        } else {
+            None
+        };
         let cache_mode = if options.uastc_cache {
             hiraku_tools::pack::CacheMode::Dir(temp_dir.join("uastc_cache"))
         } else {
@@ -244,6 +255,7 @@ pub fn build_hdp_package(
             hiraku_tools::pack::Options {
                 archive: options.pack.clone(),
                 uastc: options.uastc,
+                bytecode_bundle,
             },
             cache_mode,
         )
@@ -255,6 +267,7 @@ pub fn build_hdp_package(
             archive_bytes: written.stored_size(),
             volume_count: written.volume_count(),
             uastc_enabled: options.uastc,
+            bytecode_enabled: options.bytecode,
             excluded_psd_files,
             included_psd_outputs,
             transcoded_videos,
@@ -314,6 +327,7 @@ pub fn build_hdp_package(
             archive_bytes,
             volume_count,
             uastc_enabled: false,
+            bytecode_enabled: false,
             excluded_psd_files,
             included_psd_outputs,
             transcoded_videos,

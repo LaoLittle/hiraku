@@ -267,13 +267,13 @@ pub fn format_character_hks_chain_with_motion(
 ) -> String {
     let mut out = match bound_var {
         Some(var) if !var.is_empty() => var.to_string(),
-        _ => format!("char(\"{}\")", escape_hks_string(character_id)),
+        _ => format!("char({})", crate::model::command_list::quote_hks_string(character_id)),
     };
     for pose in poses {
-        out.push_str(&format!(".pose(\"{}\")", escape_hks_string(pose)));
+        out.push_str(&format!(".pose({})", crate::model::command_list::quote_hks_string(pose)));
     }
     if let Some(m) = motion.filter(|m| !m.trim().is_empty()) {
-        out.push_str(&format!(".motion(\"{}\")", escape_hks_string(m)));
+        out.push_str(&format!(".motion({})", crate::model::command_list::quote_hks_string(m)));
     }
     if let Some(slot) = opts.placement.hks_arg() {
         out.push_str(&format!(".at({slot})"));
@@ -294,11 +294,11 @@ pub fn format_character_hks_chain_with_motion(
 
 /// Generates a clean HKS statement for showing a texture/background/CG asset.
 pub fn format_texture_hks_snippet(texture_id: &str) -> String {
-    let escaped = escape_hks_string(texture_id);
+    let quoted = crate::model::command_list::quote_hks_string(texture_id);
     if texture_id.starts_with("cg/") {
-        format!("cg(\"{escaped}\").show()")
+        format!("cg({quoted})")
     } else {
-        format!("bg(\"{escaped}\").show()")
+        format!("bg({quoted})")
     }
 }
 

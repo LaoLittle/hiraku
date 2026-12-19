@@ -15,6 +15,55 @@ use bevy::text::{EditableText, FontCx, LayoutCx, TextEdit, apply_text_edits};
 use bevy::window::RequestRedraw;
 
 #[test]
+fn compile_schema_defaults() {
+    let schema = story_fluent_schema();
+    let project = EditorProject::load_embedded_demo();
+    let sample_receivers: &[(&str, &str)] = &[
+        ("Actor", "let actor = char(\"Hero\")\nactor"),
+        ("ActorBuilder", "char(\"Hero\").pose(\"neutral\")"),
+        ("AudioStopBuilder", "audio.stop(.bgm)"),
+        ("AudioVolumeBuilder", "audio.volume(.bgm, 0.5)"),
+        ("CameraBuilder", "camera(.canvas)"),
+        ("CompositionRevealBuilder", "scene.revealComposition()"),
+        ("CountdownBuilder", "let t = clock.countdown()"),
+        ("CurtainBuilder", "scene.curtain(1.0)"),
+        ("DelayBuilder", "delay()"),
+        ("MovieStopBuilder", "movie.stop()"),
+        ("MusicBuilder", "bgm(\"theme\")"),
+        ("PictureHideBuilder", "scene.hidePicture(\"p1\")"),
+        ("PictureShowBuilder", "bg(\"bg/default\")"),
+        ("PictureTintBuilder", "scene.tintPicture(\"p1\", 255, 255, 255, 255)"),
+        ("PictureTransformBuilder", "scene.transformPicture(\"p1\")"),
+        ("PrinterHideBuilder", "printer.hide()"),
+        ("SceneClipBuilder", "scene.clipRect(\"c1\", 640, 360)"),
+        ("SceneFadeBuilder", "scene.hideCharacters()"),
+        ("SceneTimedBuilder", "scene.shake(8, 8, 50ms)"),
+        ("SfxBuilder", "sfx(\"click\")"),
+        ("UiMountBuilder", "let h = ui.mount(@ui.hud.view)"),
+        ("VoiceBuilder", "voice(\"v001\")"),
+    ];
+    let mut errors = Vec::new();
+    for &(builder_name, receiver_prefix) in sample_receivers {
+        let Some(builder) = schema.builder(builder_name) else {
+            continue;
+        };
+        for method in &builder.methods {
+            if matches!(method.name.as_str(), "commit" | "await") {
+                continue;
+            }
+            let args = default_fluent_method_args(method, &project, None);
+            let call = format!(".{}({})", method.name, args.join(", "));
+            let source = format!("{receiver_prefix}{call}\n");
+            let diags = crate::model::snippet_tests::check_story("startup.hks", &source);
+            if !diags.is_empty() {
+                errors.push(format!("{builder_name}{call}: {}", diags[0].message));
+            }
+        }
+    }
+    assert!(errors.is_empty(), "{}", errors.join("\n"));
+}
+
+#[test]
 fn dropdown_popup_flips_upward_and_filters_methods_preserving_indices() {
     let items: Vec<DropdownOption> = [
         ".at(Position)",

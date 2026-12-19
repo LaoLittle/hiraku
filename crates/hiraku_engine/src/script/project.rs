@@ -9,8 +9,8 @@ mod catalog;
 pub(crate) mod index;
 pub(crate) use catalog::{
     ProjectCatalogs, compile_full_story_program, compile_story_program,
-    compile_story_program_beside, compile_story_program_detailed, project_sources,
-    ui_project_sources, validate_full_story_project,
+    compile_story_program_beside, compile_story_program_detailed, precompiled_ui_document,
+    project_sources, ui_project_sources, validate_full_story_project,
 };
 
 #[derive(Clone, Debug)]

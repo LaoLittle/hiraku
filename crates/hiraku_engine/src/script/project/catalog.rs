@@ -3,6 +3,8 @@
 use super::{StoryProgram, index::StoryIndex, story_entry};
 use crate::{
     script::{
+        bytecode_bundle::{BYTECODE_BUNDLE_PATH, LoadedBytecodeBundle, load_bytecode_bundle},
+        ui::UiContext,
         ui_contracts::{is_ui_module_source, ui_stub_for_story_module},
         ui_vm::UiProjectSources,
     },
@@ -26,6 +28,7 @@ impl std::fmt::Debug for ProjectCatalogs {
 struct ProjectCatalog {
     sources: Vec<ScriptSource>,
     story: StoryIndex,
+    precompiled: Option<Arc<LoadedBytecodeBundle>>,
     entries: Mutex<VecDeque<(String, EntrySlot)>>,
     ui_entries: Mutex<BTreeMap<String, Arc<UiProjectSources>>>,
     full: OnceLock<Result<CompiledProject, String>>,
@@ -68,7 +71,8 @@ fn catalog(vfs: &HdpVfs, path: &str) -> Result<Arc<ProjectCatalog>, String> {
         if let Ok(startup) = vfs.load_startup_script_path() {
             let startup_root = root(&startup);
             if !startup_root.is_empty()
-                && vfs.list_files_with_suffix(startup_root, ".hks").is_ok()
+                && (vfs.exists(&format!("{startup_root}{BYTECODE_BUNDLE_PATH}"))
+                    || vfs.list_files_with_suffix(startup_root, ".hks").is_ok())
             {
                 fallback_root = startup_root.to_owned();
                 fallback_root.as_str()
@@ -91,11 +95,26 @@ fn catalog(vfs: &HdpVfs, path: &str) -> Result<Arc<ProjectCatalog>, String> {
 }
 
 fn read_catalog(vfs: &HdpVfs, root: &str) -> Result<Arc<ProjectCatalog>, String> {
+    let bundle_path = format!("{root}{BYTECODE_BUNDLE_PATH}");
+    if vfs.exists(&bundle_path) {
+        let bytes = vfs.read_bytes(&bundle_path).map_err(|error| error.to_string())?;
+        let precompiled = Arc::new(load_bytecode_bundle(&bytes, root)?);
+        let story = StoryIndex::new(&[])?;
+        return Ok(Arc::new(ProjectCatalog {
+            sources: Vec::new(),
+            story,
+            precompiled: Some(precompiled),
+            entries: Default::default(),
+            ui_entries: Default::default(),
+            full: OnceLock::new(),
+        }));
+    }
     let sources = read_sources(vfs, root)?;
     let story = StoryIndex::new(&sources)?;
     Ok(Arc::new(ProjectCatalog {
         sources,
         story,
+        precompiled: None,
         entries: Default::default(),
         ui_entries: Default::default(),
         full: OnceLock::new(),
@@ -160,6 +179,9 @@ impl ProjectCatalog {
         entry: &str,
         libraries: &[String],
     ) -> Result<StoryProgram, String> {
+        if let Some(bundle) = &self.precompiled {
+            return bundle.story_entry(entry);
+        }
         let selected = self.story.sources_for(&self.sources, entry, libraries)?;
         let sources = selected
             .into_iter()
@@ -181,6 +203,18 @@ impl ProjectCatalog {
         _vfs: &HdpVfs,
         entry: &str,
     ) -> Result<StoryProgram, (String, Vec<crate::runtime_control::RuntimeDiagnostic>)> {
+        if let Some(bundle) = &self.precompiled {
+            return bundle.story_entry(entry).map_err(|err| {
+                let diag = crate::runtime_control::RuntimeDiagnostic {
+                    path: entry.to_string(),
+                    span: None,
+                    line: None,
+                    column: None,
+                    message: err.clone(),
+                };
+                (err, vec![diag])
+            });
+        }
         let selected = self
             .story
             .sources_for(&self.sources, entry, &[])
@@ -405,11 +439,26 @@ pub(crate) fn ui_project_sources(
     Ok(built)
 }
 
+pub(crate) fn precompiled_ui_document(
+    vfs: &HdpVfs,
+    component_ref: &str,
+    values: &UiContext,
+) -> Result<Option<(String, Arc<hiraku_ui::UiDocument>)>, String> {
+    let project = catalog(vfs, component_ref)?;
+    let Some(bundle) = &project.precompiled else {
+        return Ok(None);
+    };
+    bundle.hydrate_ui_document(component_ref, values).map(Some)
+}
+
 pub(crate) fn compile_full_story_program(
     vfs: &HdpVfs,
     entry: &str,
 ) -> Result<StoryProgram, String> {
     let project = catalog(vfs, entry)?;
+    if let Some(bundle) = &project.precompiled {
+        return bundle.story_entry(entry);
+    }
     let full = project.full.get_or_init(|| {
         super::compile_library_project_checked(project.sources.clone())
             .map_err(|errors| project.diagnostics(errors))

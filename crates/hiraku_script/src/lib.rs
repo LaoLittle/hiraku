@@ -145,7 +145,8 @@ pub use linked_vm::{
 };
 pub use linker::{
     LinkError, LinkPolicy, LinkedBytecode, LinkedFunction, LinkedModule, LinkedProgram, ModuleId,
-    link_bytecode, link_named_modules, link_named_modules_with_policy, link_register_modules,
+    SerializedLinkedModule, SerializedLinkedProgram, link_bytecode, link_named_modules,
+    link_named_modules_with_policy, link_register_modules,
 };
 pub use mir::{
     MirBasicBlock, MirBlockId, MirConstant, MirFunction, MirInstruction, MirLoweringError,

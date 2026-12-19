@@ -138,7 +138,7 @@ use super::composite::make_bevy_ui_image;
     fn hks_snippet_generation_and_actor_var_detection() {
         let script = r#"
 let speaker = char("actor_a")
-bg("bg/room").show()
+bg("bg/room")
 "#;
         assert_eq!(
             find_bound_actor_var(script, "actor_a").as_deref(),
@@ -183,11 +183,11 @@ bg("bg/room").show()
         );
         assert_eq!(
             format_texture_hks_snippet("bg/courtyard"),
-            r#"bg("bg/courtyard").show()"#
+            r#"bg("bg/courtyard")"#
         );
         assert_eq!(
             format_texture_hks_snippet("cg/ending_01"),
-            r#"cg("cg/ending_01").show()"#
+            r#"cg("cg/ending_01")"#
         );
     }
 
@@ -204,7 +204,7 @@ let private_npc = char("actor_c")
         let active_destructure = r#"
 let .{ protagonist, sidekick } = @cast
 
-bg("bg/room").show()
+bg("bg/room")
 "#;
         let active_alias = r#"
 let cast = @scripts.cast
@@ -214,7 +214,7 @@ let .{ protagonist } = @cast
 let custom_ref = char("actor_a")
 "#;
         let active_no_binding = r#"
-bg("bg/room").show()
+bg("bg/room")
 "#;
 
         let project_docs = [

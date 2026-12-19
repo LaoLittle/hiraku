@@ -39,6 +39,7 @@ fn uastc_cache_reuse() {
             pack::Options {
                 archive: Default::default(),
                 uastc: true,
+                bytecode_bundle: None,
             },
             mode,
         )
@@ -64,4 +65,23 @@ fn uastc_cache_reuse() {
         first.read_file(&key).expect("first ktx2"),
         second.read_file(&key).expect("second ktx2")
     );
+
+    let bundle =
+        hiraku_engine::compile_project_bytecode_bundle(&source).expect("compile bytecode bundle");
+    let bytecode_pkg = dir.path().join("bytecode.hdp");
+    pack::directory_with_cache(
+        &source,
+        &bytecode_pkg,
+        pack::Options {
+            archive: Default::default(),
+            uastc: true,
+            bytecode_bundle: Some((hiraku_engine::BYTECODE_BUNDLE_PATH.to_string(), bundle)),
+        },
+        pack::CacheMode::Disabled,
+    )
+    .expect("pack bytecode + uastc");
+    let archive = hiraku_hdp::Archive::open(&bytecode_pkg).expect("open bytecode archive");
+    assert!(archive.contains(hiraku_engine::BYTECODE_BUNDLE_PATH));
+    assert!(archive.files().all(|p| !p.ends_with(".hks")));
+    assert!(archive.files().any(|p| p.ends_with(".uastc.ktx2")));
 }

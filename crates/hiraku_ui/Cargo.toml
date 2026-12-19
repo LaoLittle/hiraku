@@ -7,4 +7,5 @@ license.workspace = true
 
 [dependencies]
 hiraku-script.workspace = true
+serde.workspace = true
 thiserror.workspace = true
