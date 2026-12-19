@@ -1,5 +1,6 @@
 use super::value_controls::{Action, Part, TextRole, parts};
 use super::*;
+use bevy::ui::InteractionDisabled;
 use bevy::{
     input_focus::InputFocus,
     text::{EditableText, TextReadWriteMode},

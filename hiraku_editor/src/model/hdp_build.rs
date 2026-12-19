@@ -17,6 +17,25 @@ use hiraku_video::container::MediaBytes;
 use crate::model::asset_import::normalize_asset_slug;
 use crate::model::psd::sync_project_psd_caches;
 
+/// UASTC quality level preset exposed by the editor's Build HDP popover.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum UastcQualityPreset {
+    Fast,
+    Balanced,
+    #[default]
+    Quality,
+}
+
+impl UastcQualityPreset {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Fast => "Fast",
+            Self::Balanced => "Balanced",
+            Self::Quality => "Quality",
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct HdpBuildOptions {
     /// Optional explicit path to the `ffmpeg` binary; defaults to `"ffmpeg"` on `PATH`.
@@ -31,6 +50,10 @@ pub struct HdpBuildOptions {
     pub pack: PackOptions,
     /// Encode referenced textures into UASTC KTX2 and rewrite packaged descriptors.
     pub uastc: bool,
+    /// UASTC encoding quality preset (`Fast`, `Balanced`, `Quality`).
+    pub uastc_quality: UastcQualityPreset,
+    /// Enable UASTC RDO post-processing for smaller compressed archives.
+    pub uastc_rdo: bool,
     /// Reuse on-disk content-addressed UASTC cache under `<temp_dir>/uastc_cache/`.
     pub uastc_cache: bool,
     /// Precompile `.hks` scripts into `.hiraku/bytecode.bhson` and omit source files.
@@ -46,6 +69,8 @@ impl Default for HdpBuildOptions {
             output_path: None,
             pack: PackOptions::default(),
             uastc: false,
+            uastc_quality: UastcQualityPreset::default(),
+            uastc_rdo: false,
             uastc_cache: true,
             bytecode: false,
         }
@@ -249,12 +274,19 @@ pub fn build_hdp_package(
         } else {
             hiraku_tools::pack::CacheMode::Disabled
         };
+        let uastc_quality = match options.uastc_quality {
+            UastcQualityPreset::Fast => hiraku_tools::pack::UastcQualityPreset::Fast,
+            UastcQualityPreset::Balanced => hiraku_tools::pack::UastcQualityPreset::Balanced,
+            UastcQualityPreset::Quality => hiraku_tools::pack::UastcQualityPreset::Quality,
+        };
         let written = hiraku_tools::pack::directory_with_cache(
             &pack_root,
             &output_path,
             hiraku_tools::pack::Options {
                 archive: options.pack.clone(),
                 uastc: options.uastc,
+                uastc_quality,
+                uastc_rdo: options.uastc_rdo,
                 bytecode_bundle,
             },
             cache_mode,

@@ -5,12 +5,13 @@
 //! so buttons inherit Bevy Feathers text colors without overwriting the icon font.
 
 use bevy::{
-    app::PropagateOver,
-    feathers::theme::ThemedText,
     prelude::*,
     text::{FontSize, FontSourceTemplate},
 };
-pub use hiraku_petals::icons::{Icon, LucideIconGlyph};
+pub use hiraku_petals::icons::{
+    Icon, LucideIconGlyph, petals_button_icon as button_icon,
+    petals_button_icon_colored as button_icon_colored,
+};
 
 use crate::model::CommandKind;
 
@@ -26,41 +27,6 @@ pub fn icon(glyph: Icon, size: f32, color: Color) -> impl Scene {
             font: FontSourceTemplate::Handle(LUCIDE_FONT),
             font_size: FontSize::Px(size),
         }
-        TextColor(color)
-        LucideIconGlyph
-        Pickable::IGNORE
-    }
-}
-
-/// Renders a Lucide icon glyph inside a `FeathersButton` / `FeathersToolButton` caption.
-///
-/// Uses `PropagateOver::<TextFont>` so the button's `InheritableFont` does not override
-/// the Lucide font, while `ThemedText` keeps hover/active button colors consistent.
-pub fn button_icon(glyph: Icon, size: f32) -> impl Scene {
-    let text = String::from(glyph.unicode());
-    bsn! {
-        Text(text)
-        TextFont {
-            font: FontSourceTemplate::Handle(LUCIDE_FONT),
-            font_size: FontSize::Px(size),
-        }
-        ~{PropagateOver::<TextFont>::default()}
-        ThemedText
-        LucideIconGlyph
-        Pickable::IGNORE
-    }
-}
-
-/// Renders a colored Lucide icon glyph inside a `FeathersButton` / `FeathersToolButton` caption.
-pub fn button_icon_colored(glyph: Icon, size: f32, color: Color) -> impl Scene {
-    let text = String::from(glyph.unicode());
-    bsn! {
-        Text(text)
-        TextFont {
-            font: FontSourceTemplate::Handle(LUCIDE_FONT),
-            font_size: FontSize::Px(size),
-        }
-        ~{PropagateOver::<TextFont>::default()}
         TextColor(color)
         LucideIconGlyph
         Pickable::IGNORE

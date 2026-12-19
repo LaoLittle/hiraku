@@ -3,7 +3,7 @@ use crate::ui::multi_window::{DetachablePanel, DetachedWindowInfo, MultiWindowMa
 use bevy::{
     camera::NormalizedRenderTarget,
     input::{mouse::MouseScrollUnit, touch::TouchPhase},
-    input_focus::FocusCause,
+    input_focus::{FocusCause, InputFocus},
     picking::{
         backend::HitData,
         events::{Pointer, PointerScroll},

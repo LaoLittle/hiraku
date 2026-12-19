@@ -79,16 +79,16 @@ pub fn texture_preview_lightbox_scene() -> impl Scene {
                         column_gap: px(4),
                     }
                     Children [
-                        @FeathersToolButton {
+                        @PetalsToolButton {
                             @caption: bsn! { @{icons::button_icon(Icon::LayoutGrid, 12.5)} },
-                            @variant: ButtonVariant::Plain,
+                            @variant: PetalsButtonVariant::Plain,
                         }
                         Tooltip("Cycle Backdrop (Checker / Dark / Light)")
                         on(on_cycle_backdrop)
                         --
-                        @FeathersToolButton {
+                        @PetalsToolButton {
                             @caption: bsn! { @{icons::button_icon(Icon::X, 13.5)} },
-                            @variant: ButtonVariant::Plain,
+                            @variant: PetalsButtonVariant::Plain,
                         }
                         Tooltip("Close Texture Preview (Esc)")
                         on(on_close_lightbox)
@@ -178,26 +178,26 @@ pub fn texture_preview_lightbox_scene() -> impl Scene {
                             TextColor({colors::CALL_CYAN})
                         ]
                         --
-                        @FeathersButton {
+                        @PetalsButton {
                             @caption: bsn_list! {
                                 @{icons::button_icon(Icon::Copy, 12.5)}
                                 --
                                 Node { margin: UiRect::left(px(5)) }
-                                @caption("Copy HKS")
+                                @petals_caption("Copy HKS")
                                 LightboxCopyBtnLabel
                             },
-                            @variant: ButtonVariant::Normal,
+                            @variant: PetalsButtonVariant::Normal,
                         }
                         on(on_copy_lightbox_snippet)
                         --
-                        @FeathersButton {
+                        @PetalsButton {
                             @caption: bsn_list! {
                                 @{icons::button_icon(Icon::Plus, 12.5)}
                                 --
                                 Node { margin: UiRect::left(px(5)) }
-                                @caption("Insert")
+                                @petals_caption("Insert")
                             },
-                            @variant: ButtonVariant::Primary,
+                            @variant: PetalsButtonVariant::Primary,
                         }
                         on(on_insert_lightbox_snippet)
                     ]

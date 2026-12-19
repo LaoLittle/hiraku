@@ -9,16 +9,16 @@
 
 use bevy::{
     input_focus::tab_navigation::TabIndex,
-    picking::{PickingSystems, cursor::EntityCursor, hover::Hovered},
+    picking::{cursor::EntityCursor, hover::Hovered},
     prelude::*,
-    ui::{Checked, InteractionDisabled, Pressed},
+    ui::{Checked, InteractionDisabled, Pressed, UiSystems},
     ui_widgets::Checkbox,
     window::SystemCursorIcon,
 };
 
 use crate::{
     icons::{Icon, petals_icon},
-    theme::{PetalsPalette, PetalsThemeManaged},
+    theme::{PetalsPalette, PetalsThemeManaged, PetalsThemeSystems},
 };
 
 /// Compact desktop checkbox `SceneComponent`.
@@ -128,8 +128,10 @@ pub(super) struct PetalsCheckboxPlugin;
 impl Plugin for PetalsCheckboxPlugin {
     fn build(&self, app: &mut App) {
         app.add_systems(
-            PreUpdate,
-            update_checkbox_styles.in_set(PickingSystems::Last),
+            PostUpdate,
+            update_checkbox_styles
+                .in_set(PetalsThemeSystems::ApplyWidgetStyles)
+                .before(UiSystems::Prepare),
         );
     }
 }

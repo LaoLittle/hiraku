@@ -98,9 +98,9 @@ pub(super) fn build_general_tab(
     );
     let browse_btn = commands
         .spawn_scene(bsn! {
-            @FeathersButton {
-                @caption: bsn! { @caption("Import Icon...") },
-                @variant: ButtonVariant::Normal,
+            @PetalsButton {
+                @caption: bsn! { @petals_caption("Import Icon...") },
+                @variant: PetalsButtonVariant::Normal,
             }
             on(on_browse_icon_clicked)
         })
@@ -646,9 +646,9 @@ pub(super) fn build_preferences_tab(
             );
             let rm_btn = commands
                 .spawn_scene(bsn! {
-                    @FeathersToolButton {
+                    @PetalsToolButton {
                         @caption: bsn! { @{icons::button_icon(Icon::Trash2, 12.0)} },
-                        @variant: ButtonVariant::Plain,
+                        @variant: PetalsButtonVariant::Plain,
                     }
                     Tooltip("Remove Character Volume Override")
                 })
@@ -685,9 +685,9 @@ pub(super) fn build_preferences_tab(
     );
     let add_cv_btn = commands
         .spawn_scene(bsn! {
-            @FeathersButton {
-                @caption: bsn! { @caption("+ Add") },
-                @variant: ButtonVariant::Normal,
+            @PetalsButton {
+                @caption: bsn! { @petals_caption("+ Add") },
+                @variant: PetalsButtonVariant::Normal,
             }
             on(on_add_char_voice_vol_clicked)
         })

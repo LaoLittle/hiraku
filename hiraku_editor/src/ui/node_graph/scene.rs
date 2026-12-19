@@ -1,5 +1,5 @@
 use bevy::feathers::constants::{fonts, size};
-use bevy::feathers::controls::{ButtonVariant, FeathersToolButton};
+use hiraku_petals::{PetalsButtonVariant, PetalsToolButton};
 use bevy::picking::cursor::EntityCursor;
 use bevy::prelude::*;
 use bevy::text::FontSourceTemplate;
@@ -84,60 +84,60 @@ pub fn node_graph_panel_scene() -> impl Scene {
                 }
                 Pickable::IGNORE
                 Children [
-                    @FeathersToolButton {
+                    @PetalsToolButton {
                         @caption: bsn! { @{icons::button_icon_colored(Icon::Crosshair, 13.5, colors::PLAY_GREEN)} },
-                        @variant: ButtonVariant::Plain,
+                        @variant: PetalsButtonVariant::Plain,
                     }
                     Tooltip("Locate")
                     on(on_locate_playing)
                     --
-                    @FeathersToolButton {
+                    @PetalsToolButton {
                         @caption: bsn! {
                             @{icons::button_icon_colored(Icon::GitFork, 13.5, colors::TEXT_MUTED)}
                             ExpandIfsToggleIcon
                         },
-                        @variant: ButtonVariant::Plain,
+                        @variant: PetalsButtonVariant::Plain,
                     }
                     Tooltip("Expand / Fold Micro If Blocks")
                     on(on_toggle_expand_ifs)
                     --
-                    @FeathersToolButton {
+                    @PetalsToolButton {
                         @caption: bsn! {
                             @{icons::button_icon_colored(Icon::Cable, 13.5, colors::TEXT_MUTED)}
                             ShowCallWiresIcon
                         },
-                        @variant: ButtonVariant::Plain,
+                        @variant: PetalsButtonVariant::Plain,
                     }
                     Tooltip("Show / Hide Call Wires")
                     on(on_toggle_call_wires)
                     --
-                    @FeathersToolButton {
+                    @PetalsToolButton {
                         @caption: bsn! { @{icons::button_icon(Icon::FilePlus, 13.5)} },
-                        @variant: ButtonVariant::Normal,
+                        @variant: PetalsButtonVariant::Normal,
                     }
                     Tooltip("New Script Node")
                     on(on_new_script_node)
                     --
-                    @FeathersToolButton {
+                    @PetalsToolButton {
                         @caption: bsn! { @{icons::button_icon(Icon::FolderPlus, 13.5)} },
-                        @variant: ButtonVariant::Normal,
+                        @variant: PetalsButtonVariant::Normal,
                     }
                     Tooltip("New Folder Node")
                     on(on_new_folder_node)
                     --
-                    @FeathersToolButton {
+                    @PetalsToolButton {
                         @caption: bsn! { @{icons::button_icon(Icon::LayoutGrid, 13.5)} },
-                        @variant: ButtonVariant::Plain,
+                        @variant: PetalsButtonVariant::Plain,
                     }
                     Tooltip("Auto-Arrange Graph Layout")
                     on(on_auto_layout_clicked)
                     --
-                    @FeathersToolButton {
+                    @PetalsToolButton {
                         @caption: bsn! {
                             @{icons::button_icon(Icon::ExternalLink, 13.0)}
                             DetachPanelIcon(DetachablePanel::NodeGraph)
                         },
-                        @variant: ButtonVariant::Plain,
+                        @variant: PetalsButtonVariant::Plain,
                     }
                     DetachPanelButton(DetachablePanel::NodeGraph)
                     Tooltip("Pop Out to Separate OS Window")
@@ -262,30 +262,30 @@ pub fn node_graph_panel_scene() -> impl Scene {
                 BackgroundColor({colors::PANEL_HEADER_BG.with_alpha(0.92)})
                 BorderColor::all(colors::PANEL_BORDER)
                 Children [
-                    @FeathersToolButton {
+                    @PetalsToolButton {
                         @caption: bsn! { @{icons::button_icon(Icon::ZoomIn, 13.5)} },
-                        @variant: ButtonVariant::Plain,
+                        @variant: PetalsButtonVariant::Plain,
                     }
                     Tooltip("Zoom In")
                     on(on_zoom_in)
                     --
-                    @FeathersToolButton {
+                    @PetalsToolButton {
                         @caption: bsn! { @{icons::button_icon(Icon::RotateCcw, 13.0)} },
-                        @variant: ButtonVariant::Plain,
+                        @variant: PetalsButtonVariant::Plain,
                     }
                     Tooltip("Reset View (1:1)")
                     on(on_zoom_reset)
                     --
-                    @FeathersToolButton {
+                    @PetalsToolButton {
                         @caption: bsn! { @{icons::button_icon(Icon::ZoomOut, 13.5)} },
-                        @variant: ButtonVariant::Plain,
+                        @variant: PetalsButtonVariant::Plain,
                     }
                     Tooltip("Zoom Out")
                     on(on_zoom_out)
                     --
-                    @FeathersToolButton {
+                    @PetalsToolButton {
                         @caption: bsn! { @{icons::button_icon(Icon::Maximize, 13.0)} },
-                        @variant: ButtonVariant::Plain,
+                        @variant: PetalsButtonVariant::Plain,
                     }
                     Tooltip("Fit Graph to View")
                     on(on_fit_graph)

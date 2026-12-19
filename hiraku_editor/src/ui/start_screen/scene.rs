@@ -151,7 +151,7 @@ pub fn start_screen_scene() -> impl Scene {
                                 column_gap: px(8),
                             }
                             Children [
-                                @FeathersTextInputContainer
+                                @PetalsTextInputContainer
                                 Node {
                                     width: px(196),
                                     height: px(32),
@@ -163,7 +163,7 @@ pub fn start_screen_scene() -> impl Scene {
                                 Children [
                                     @{icons::icon(Icon::Search, 13.0, colors::TEXT_MUTED)}
                                     --
-                                    @FeathersTextInput
+                                    @PetalsTextInput
                                     HubSearchInput
                                     InheritableFont {
                                         font: fonts::REGULAR,
@@ -172,26 +172,26 @@ pub fn start_screen_scene() -> impl Scene {
                                     on(on_hub_search_changed)
                                 ]
                                 --
-                                @FeathersButton {
+                                @PetalsButton {
                                     @caption: bsn_list! {
                                         @{icons::button_icon(Icon::FolderOpen, 13.5)}
                                         --
                                         Node { margin: UiRect::left(px(6)) }
-                                        @caption("Import")
+                                        @petals_caption("Import")
                                     },
-                                    @variant: ButtonVariant::Normal,
+                                    @variant: PetalsButtonVariant::Normal,
                                 }
                                 Tooltip("Import existing Hiraku project from disk")
                                 on(on_import_project_clicked)
                                 --
-                                @FeathersButton {
+                                @PetalsButton {
                                     @caption: bsn_list! {
                                         @{icons::button_icon(Icon::Plus, 14.0)}
                                         --
                                         Node { margin: UiRect::left(px(5)) }
-                                        @caption("New project")
+                                        @petals_caption("New project")
                                     },
-                                    @variant: ButtonVariant::Primary,
+                                    @variant: PetalsButtonVariant::Primary,
                                 }
                                 Tooltip("Create a new Hiraku workspace project")
                                 on(on_open_new_modal_clicked)

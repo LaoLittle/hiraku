@@ -1,4 +1,5 @@
 use super::*;
+use crate::theme::ThemeLockedColor;
 use super::new_project_modal::{next_available_project_name, preview_slug};
 use super::state::{
     HubNewProjectModal, HubProjectsScrollArea, HubSettingsContainer, HubSettingsView,

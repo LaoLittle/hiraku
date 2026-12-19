@@ -16,11 +16,6 @@ use std::sync::{
 use bevy::{
     feathers::{
         constants::{fonts, size},
-        controls::{
-            ButtonVariant, FeathersButton, FeathersTextInput, FeathersTextInputContainer,
-            FeathersToolButton,
-        },
-        display::caption,
         font_styles::InheritableFont,
     },
     picking::cursor::EntityCursor,
@@ -28,6 +23,10 @@ use bevy::{
     text::{EditableText, FontSourceTemplate, TextEditChange},
     ui_widgets::Activate,
     window::{RequestRedraw, SystemCursorIcon},
+};
+use hiraku_petals::{
+    PetalsButton, PetalsButtonVariant, PetalsTextInput, PetalsTextInputContainer, PetalsToolButton,
+    petals_caption,
 };
 
 use crate::icons::{self, Icon};
@@ -311,9 +310,9 @@ pub fn asset_browser_panel_scene() -> impl Scene {
                     flex_shrink: 0.0,
                 }
                 Children [
-                    @FeathersToolButton {
+                    @PetalsToolButton {
                         @caption: bsn! { @{icons::button_icon(Icon::RefreshCw, 12.0)} },
-                        @variant: ButtonVariant::Plain,
+                        @variant: PetalsButtonVariant::Plain,
                     }
                     Tooltip("Refresh Asset Catalog")
                     on(on_refresh_assets_clicked)
@@ -336,65 +335,65 @@ pub fn asset_browser_panel_scene() -> impl Scene {
             BackgroundColor({colors::PANEL_HEADER_BG.with_alpha(0.65)})
             BorderColor::all(colors::PANEL_BORDER)
             Children [
-                @FeathersToolButton {
+                @PetalsToolButton {
                     @caption: bsn! { @{icons::button_icon(Icon::User, 12.5)} },
-                    @variant: ButtonVariant::Plain,
+                    @variant: PetalsButtonVariant::Plain,
                 }
                 Tooltip("Import Character (.char.hson or .psd)")
                 on(on_import_character_clicked)
                 --
-                @FeathersToolButton {
+                @PetalsToolButton {
                     @caption: bsn! { @{icons::button_icon(Icon::Image, 12.5)} },
-                    @variant: ButtonVariant::Plain,
+                    @variant: PetalsButtonVariant::Plain,
                 }
                 Tooltip("Import Texture (.texture.hson, Image, or .psd)")
                 on(on_import_texture_clicked)
                 --
-                @FeathersToolButton {
+                @PetalsToolButton {
                     @caption: bsn! { @{icons::button_icon(Icon::Music, 12.5)} },
-                    @variant: ButtonVariant::Plain,
+                    @variant: PetalsButtonVariant::Plain,
                 }
                 Tooltip("Import Music / BGM")
                 on(on_import_music_clicked)
                 --
-                @FeathersToolButton {
+                @PetalsToolButton {
                     @caption: bsn! { @{icons::button_icon(Icon::Sparkles, 12.5)} },
-                    @variant: ButtonVariant::Plain,
+                    @variant: PetalsButtonVariant::Plain,
                 }
                 Tooltip("Import SFX")
                 on(on_import_sfx_clicked)
                 --
-                @FeathersToolButton {
+                @PetalsToolButton {
                     @caption: bsn! { @{icons::button_icon(Icon::Mic, 12.5)} },
-                    @variant: ButtonVariant::Plain,
+                    @variant: PetalsButtonVariant::Plain,
                 }
                 Tooltip("+ Voice (.voice.hson, .voices.hson, or Audio)")
                 on(on_import_voice_clicked)
                 --
-                @FeathersToolButton {
+                @PetalsToolButton {
                     @caption: bsn! { @{icons::button_icon(Icon::Film, 12.5)} },
-                    @variant: ButtonVariant::Plain,
+                    @variant: PetalsButtonVariant::Plain,
                 }
                 Tooltip("Import Movie (.movie.hson or Video)")
                 on(on_import_movie_clicked)
                 --
-                @FeathersToolButton {
+                @PetalsToolButton {
                     @caption: bsn! { @{icons::button_icon(Icon::FileText, 12.5)} },
-                    @variant: ButtonVariant::Plain,
+                    @variant: PetalsButtonVariant::Plain,
                 }
                 Tooltip("Import Font (.font.hson, .ttf, .otf)")
                 on(on_import_font_clicked)
                 --
-                @FeathersToolButton {
+                @PetalsToolButton {
                     @caption: bsn! { @{icons::button_icon(Icon::Languages, 12.5)} },
-                    @variant: ButtonVariant::Plain,
+                    @variant: PetalsButtonVariant::Plain,
                 }
                 Tooltip("+ Localization (localization.csv)")
                 on(on_import_localization_clicked)
                 --
-                @FeathersToolButton {
+                @PetalsToolButton {
                     @caption: bsn! { @{icons::button_icon(Icon::Star, 12.5)} },
-                    @variant: ButtonVariant::Plain,
+                    @variant: PetalsButtonVariant::Plain,
                 }
                 Tooltip("+ Icon (Project Icon Image)")
                 on(on_import_icon_clicked)
@@ -424,7 +423,7 @@ pub fn asset_browser_panel_scene() -> impl Scene {
                 }
                 AssetBrowserTabsBar
                 --
-                @FeathersTextInputContainer
+                @PetalsTextInputContainer
                 Node {
                     width: percent(100),
                     height: px(22),
@@ -434,7 +433,7 @@ pub fn asset_browser_panel_scene() -> impl Scene {
                 Children [
                     @{icons::icon(Icon::Search, 11.0, colors::TEXT_MUTED)}
                     --
-                    @FeathersTextInput
+                    @PetalsTextInput
                     AssetBrowserFilterInput
                     InheritableFont {
                         font: fonts::REGULAR,
@@ -1508,9 +1507,9 @@ fn sync_asset_browser_ui(
                             margin: UiRect::bottom(px(1)),
                         }
                         Children [
-                            @FeathersButton {
-                                @caption: bsn! { @caption({toggle_label}) },
-                                @variant: ButtonVariant::Plain,
+                            @PetalsButton {
+                                @caption: bsn! { @petals_caption({toggle_label}) },
+                                @variant: PetalsButtonVariant::Plain,
                             }
                             on(on_toggle_atlas_parts_clicked)
                         ]
@@ -1747,15 +1746,15 @@ fn sync_asset_browser_ui(
                         margin: UiRect::top(px(4)),
                     }
                     Children [
-                        @FeathersButton {
-                            @caption: bsn! { @caption("+ Localization") },
-                            @variant: ButtonVariant::Normal,
+                        @PetalsButton {
+                            @caption: bsn! { @petals_caption("+ Localization") },
+                            @variant: PetalsButtonVariant::Normal,
                         }
                         on(on_import_localization_clicked)
                         --
-                        @FeathersButton {
-                            @caption: bsn! { @caption("+ Icon") },
-                            @variant: ButtonVariant::Normal,
+                        @PetalsButton {
+                            @caption: bsn! { @petals_caption("+ Icon") },
+                            @variant: PetalsButtonVariant::Normal,
                         }
                         on(on_import_icon_clicked)
                     ]

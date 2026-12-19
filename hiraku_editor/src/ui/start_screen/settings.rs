@@ -300,28 +300,7 @@ fn segment_chips(world: &World, root: Entity) -> Vec<(Entity, Entity, String)> {
 /// Resolves `WidgetStyle` tokens against `palette` right away so freshly spawned cards are
 /// correct on their first frame; the theme system keeps them in sync afterwards.
 fn paint_widget_styles(world: &mut World, root: Entity, palette: &EditorPalette) {
-    let mut stack = vec![root];
-    while let Some(entity) = stack.pop() {
-        if let Some(children) = world.get::<Children>(entity) {
-            stack.extend(children.iter());
-        }
-        if world.get::<ThemeLockedColor>(entity).is_some() {
-            continue;
-        }
-        let Some(style) = world.get::<WidgetStyle>(entity).copied() else {
-            continue;
-        };
-        let mut target = world.entity_mut(entity);
-        if let Some(token) = style.surface {
-            target.insert(BackgroundColor(token.resolve(palette)));
-        }
-        if let Some(token) = style.border {
-            target.insert(BorderColor::all(token.resolve(palette)));
-        }
-        if let Some(token) = style.text {
-            target.insert(TextColor(token.resolve(palette)));
-        }
-    }
+    hiraku_petals::paint_widget_styles(world, root, &palette.to_petals_palette());
 }
 
 fn hub_font(world: &World, path: &'static str, size: f32) -> TextFont {

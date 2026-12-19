@@ -97,9 +97,9 @@ pub fn project_settings_overlay_scene() -> impl Scene {
                         TextColor({colors::TEXT_PRIMARY})
                     ]
                     --
-                    @FeathersToolButton {
+                    @PetalsToolButton {
                         @caption: bsn! { @{icons::button_icon(Icon::X, 14.0)} },
-                        @variant: ButtonVariant::Plain,
+                        @variant: PetalsButtonVariant::Plain,
                     }
                     Tooltip("Close (Esc)")
                     on(on_settings_close_clicked)
@@ -229,7 +229,7 @@ pub fn project_settings_overlay_scene() -> impl Scene {
                                 flex_shrink: 0.0,
                             }
                             Children [
-                                @FeathersButton {
+                                @PetalsButton {
                                     @caption: bsn! {
                                         Text("Reload")
                                         LocalizedText("preferences.reload")
@@ -241,11 +241,11 @@ pub fn project_settings_overlay_scene() -> impl Scene {
                                         ThemedText
                                         Pickable::IGNORE
                                     },
-                                    @variant: ButtonVariant::Plain,
+                                    @variant: PetalsButtonVariant::Plain,
                                 }
                                 on(on_settings_reload_clicked)
                                 --
-                                @FeathersButton {
+                                @PetalsButton {
                                     @caption: bsn! {
                                         Text("Close")
                                         LocalizedText("preferences.close")
@@ -257,11 +257,11 @@ pub fn project_settings_overlay_scene() -> impl Scene {
                                         ThemedText
                                         Pickable::IGNORE
                                     },
-                                    @variant: ButtonVariant::Normal,
+                                    @variant: PetalsButtonVariant::Normal,
                                 }
                                 on(on_settings_close_clicked)
                                 --
-                                @FeathersButton {
+                                @PetalsButton {
                                     @caption: bsn! {
                                         Text("Save Settings")
                                         LocalizedText("preferences.save_project_settings")
@@ -273,7 +273,7 @@ pub fn project_settings_overlay_scene() -> impl Scene {
                                         ThemedText
                                         Pickable::IGNORE
                                     },
-                                    @variant: ButtonVariant::Primary,
+                                    @variant: PetalsButtonVariant::Primary,
                                 }
                                 on(on_settings_save_clicked)
                             ]
@@ -714,31 +714,7 @@ pub(super) fn mount_editor_preferences(world: &mut World, body: Entity) {
 }
 
 fn paint_widget_styles_in_subtree(world: &mut World, root: Entity, palette: &EditorPalette) {
-    use crate::theme::ThemeLockedColor;
-    use crate::ui::widgets::WidgetStyle;
-
-    let mut stack = vec![root];
-    while let Some(entity) = stack.pop() {
-        if let Some(children) = world.get::<Children>(entity) {
-            stack.extend(children.iter());
-        }
-        if world.get::<ThemeLockedColor>(entity).is_some() {
-            continue;
-        }
-        let Some(style) = world.get::<WidgetStyle>(entity).copied() else {
-            continue;
-        };
-        let mut target = world.entity_mut(entity);
-        if let Some(token) = style.surface {
-            target.insert(BackgroundColor(token.resolve(palette)));
-        }
-        if let Some(token) = style.border {
-            target.insert(BorderColor::all(token.resolve(palette)));
-        }
-        if let Some(token) = style.text {
-            target.insert(TextColor(token.resolve(palette)));
-        }
-    }
+    hiraku_petals::paint_widget_styles(world, root, &palette.to_petals_palette());
 }
 
 /// Spawns a shared `SectionCard` under `parent` and returns a column that is reparented into the

@@ -640,3 +640,88 @@ fn uastc_pack_preserves_settings_icon_verbatim() {
         expected_icon
     );
 }
+
+#[test]
+fn uastc_options_support_levels_rdo_and_distinct_cache_keys() {
+    let mut rgba = Vec::with_capacity(8 * 8 * 4);
+    for y in 0..8u8 {
+        for x in 0..8u8 {
+            rgba.extend_from_slice(&[x * 32, y * 32, 128, 255]);
+        }
+    }
+    let fast = encode_rgba_with_options(
+        &rgba,
+        8,
+        8,
+        1,
+        UastcEncodeOptions {
+            level: 1,
+            rdo: false,
+        },
+    )
+    .expect("fast level 1 encode");
+    let balanced = encode_rgba_with_options(
+        &rgba,
+        8,
+        8,
+        1,
+        UastcEncodeOptions {
+            level: 2,
+            rdo: false,
+        },
+    )
+    .expect("balanced level 2 encode");
+    let quality_rdo = encode_rgba_with_options(
+        &rgba,
+        8,
+        8,
+        1,
+        UastcEncodeOptions {
+            level: 3,
+            rdo: true,
+        },
+    )
+    .expect("quality level 3 + RDO encode");
+
+    for ktx in [&fast, &balanced, &quality_rdo] {
+        assert_eq!(&ktx[..12], b"\xabKTX 20\xbb\r\n\x1a\n");
+        assert_eq!(ktx.len(), 160 + 2 * 2 * 16);
+    }
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let src = temp.path().join("src");
+    fs::create_dir_all(&src).unwrap();
+    let cache = cache::UastcCache::open(&temp.path().join("cache"), &src).unwrap();
+    let k_fast = cache.key_for_content_hash_with_options(
+        "abc",
+        UastcEncodeOptions {
+            level: 1,
+            rdo: false,
+        },
+    );
+    let k_balanced = cache.key_for_content_hash_with_options(
+        "abc",
+        UastcEncodeOptions {
+            level: 2,
+            rdo: false,
+        },
+    );
+    let k_quality = cache.key_for_content_hash_with_options(
+        "abc",
+        UastcEncodeOptions {
+            level: 3,
+            rdo: false,
+        },
+    );
+    let k_quality_rdo = cache.key_for_content_hash_with_options(
+        "abc",
+        UastcEncodeOptions {
+            level: 3,
+            rdo: true,
+        },
+    );
+    assert_eq!(k_quality, cache.key_for_content_hash("abc"));
+    assert_ne!(k_fast, k_balanced);
+    assert_ne!(k_balanced, k_quality);
+    assert_ne!(k_quality, k_quality_rdo);
+}

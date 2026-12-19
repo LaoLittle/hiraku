@@ -22,7 +22,7 @@ use crate::ui::widgets::{
     ValidationState, spawn_form_row, spawn_inline_notice, spawn_quick_pick_chips,
 };
 use bevy::feathers::constants::fonts;
-use bevy::feathers::controls::{FeathersTextInput, FeathersTextInputContainer};
+use hiraku_petals::{PetalsTextInput, PetalsTextInputContainer};
 use bevy::prelude::*;
 use bevy::text::{EditableText, FontSourceTemplate};
 
@@ -451,14 +451,14 @@ pub(super) fn spawn_quick_texture_picker(
     let filter_seed = state.texture_filter.clone();
     let filter_box = commands
         .spawn_scene(bsn! {
-            @FeathersTextInputContainer
+            @PetalsTextInputContainer
             Node {
                 width: percent(100),
                 height: px(22),
                 align_items: AlignItems::Center,
             }
             Children [
-                @FeathersTextInput
+                @PetalsTextInput
                 UiDraftInput(UiDraftField::TextureFilter)
                 on(on_ui_draft_input_changed)
             ]
@@ -537,7 +537,7 @@ fn autocomplete_for_ui_field(kind: UiFieldKind) -> Option<AutocompleteContext> {
 }
 
 /// Synchronously initializes the `EditableText` buffer and attaches `FieldSync` on a newly
-/// spawned `@FeathersTextInputContainer`'s inner input child, avoiding next-frame `SelectAll+Insert`
+/// spawned `@PetalsTextInputContainer`'s inner input child, avoiding next-frame `SelectAll+Insert`
 /// flashes and zeroing out spurious seed/caret `TextEditChange` notifications.
 pub(super) fn init_seeded_input(commands: &mut Commands, container: Entity, seed: String) {
     commands.queue(move |world: &mut World| {
@@ -585,14 +585,14 @@ pub(super) fn spawn_validated_field_row(
         .id();
     let input_container = commands
         .spawn_scene(bsn! {
-            @FeathersTextInputContainer
+            @PetalsTextInputContainer
             Node {
                 width: percent(100),
                 height: px(25),
                 align_items: AlignItems::Center,
             }
             Children [
-                @FeathersTextInput
+                @PetalsTextInput
                 UiFieldInput({kind})
                 on(on_ui_field_changed)
             ]

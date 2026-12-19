@@ -19,16 +19,11 @@ use bevy::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 use bevy::{
-    feathers::controls::FeathersButton,
     platform::time::Instant as BevyInstant,
     winit::{EventLoopProxyWrapper, WinitUserEvent},
 };
 use bevy::{
-    feathers::{
-        constants::{fonts, size},
-        controls::{ButtonVariant, FeathersToolButton},
-        display::label_dim,
-    },
+    feathers::constants::{fonts, size},
     input::mouse::MouseScrollUnit,
     input_focus::InputFocus,
     picking::{cursor::EntityCursor, pointer::PointerId},
@@ -38,6 +33,9 @@ use bevy::{
     ui_widgets::Activate,
     window::{RequestRedraw, SystemCursorIcon},
 };
+#[cfg(not(target_arch = "wasm32"))]
+use hiraku_petals::PetalsButton;
+use hiraku_petals::{PetalsButtonVariant, PetalsToolButton, petals_label_dim};
 #[cfg(not(target_arch = "wasm32"))]
 use hiraku_engine::RuntimeRedrawDeadline;
 use hiraku_engine::{
@@ -434,7 +432,7 @@ pub fn viewport_panel_scene() -> impl Scene {
                     Tooltip("Jump to Current Line")
                     on(on_viewport_location_press)
                     Children [
-                        @label_dim("Booting...")
+                        @petals_label_dim("Booting...")
                         ViewportScriptBadge
                     ]
                 ]
@@ -447,23 +445,23 @@ pub fn viewport_panel_scene() -> impl Scene {
                 }
                 Pickable::IGNORE
                 Children [
-                    @FeathersToolButton {
+                    @PetalsToolButton {
                         @caption: bsn! {
                             @{icons::button_icon(Icon::ExternalLink, 13.0)}
                             DetachPanelIcon(DetachablePanel::GameViewport)
                         },
-                        @variant: ButtonVariant::Plain,
+                        @variant: PetalsButtonVariant::Plain,
                     }
                     DetachPanelButton(DetachablePanel::GameViewport)
                     Tooltip("Pop Out to Separate OS Window")
                     on(on_toggle_detach_panel_clicked)
                     --
-                    @FeathersToolButton {
+                    @PetalsToolButton {
                         @caption: bsn! {
                             @{icons::button_icon(Icon::Maximize2, 13.5)}
                             ViewportExpandIcon
                         },
-                        @variant: ButtonVariant::Plain,
+                        @variant: PetalsButtonVariant::Plain,
                     }
                     ViewportExpandButton
                     Tooltip("Expand / Restore Viewport")
@@ -953,7 +951,7 @@ fn crash_recovery_banner_scene() -> impl Scene {
             TextLayout::new(Justify::Center, LineBreak::WordBoundary)
             Pickable::IGNORE
             --
-            @FeathersButton {
+            @PetalsButton {
                 @caption: bsn_list! {
                     @{icons::button_icon(Icon::RotateCcw, 13.0)}
                     --
@@ -966,7 +964,7 @@ fn crash_recovery_banner_scene() -> impl Scene {
                     TextColor({colors::TEXT_PRIMARY})
                     Pickable::IGNORE
                 },
-                @variant: ButtonVariant::Primary,
+                @variant: PetalsButtonVariant::Primary,
             }
             on(on_restart_engine_clicked)
         ]

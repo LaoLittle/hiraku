@@ -24,12 +24,11 @@ use crate::model::character_doc::ActorKind;
 use crate::theme::colors;
 use crate::ui::widgets::WidgetStyle;
 use bevy::feathers::constants::{fonts, size};
-use bevy::feathers::controls::{
-    ButtonVariant, FeathersButton, FeathersTextInput, FeathersTextInputContainer,
-    FeathersToolButton,
-};
-use bevy::feathers::display::caption;
 use bevy::feathers::font_styles::InheritableFont;
+use hiraku_petals::{
+    PetalsButton, PetalsButtonVariant, PetalsTextInput, PetalsTextInputContainer, PetalsToolButton,
+    petals_caption,
+};
 use bevy::picking::cursor::EntityCursor;
 use bevy::prelude::*;
 use bevy::text::FontSourceTemplate;
@@ -45,7 +44,7 @@ pub(super) fn compact_input_scene(kind: ComposerInputKind, width: Option<f32>) -
         None => (Val::Auto, 1.0_f32, px(0), 1.0_f32),
     };
     bsn! {
-        @FeathersTextInputContainer
+        @PetalsTextInputContainer
         Node {
             width: w,
             flex_grow: grow,
@@ -56,10 +55,9 @@ pub(super) fn compact_input_scene(kind: ComposerInputKind, width: Option<f32>) -
             border: UiRect::all(px(1)),
             border_radius: BorderRadius::all(px(4)),
         }
-        BorderColor::all(colors::PANEL_BORDER)
         WidgetStyle::input_field(true)
         Children [
-            @FeathersTextInput
+            @PetalsTextInput
             ComposerInput(kind)
             InheritableFont {
                 font: fonts::MONO,
@@ -88,14 +86,14 @@ pub(super) fn mini_label(text: &'static str) -> impl Scene {
 /// Compact `+ New` button placed beside `+ Import` in the Characters left pane header.
 pub fn char_new_button_scene() -> impl Scene {
     bsn! {
-        @FeathersToolButton {
+        @PetalsToolButton {
             @caption: bsn_list! {
                 @{icons::button_icon(Icon::FilePlus, 12.5)}
                 --
                 Node { margin: UiRect::left(px(4)) }
-                @caption("New")
+                @petals_caption("New")
             },
-            @variant: ButtonVariant::Normal,
+            @variant: PetalsButtonVariant::Normal,
         }
         Tooltip("New Character")
         on(on_toggle_new_char_clicked)
@@ -152,9 +150,9 @@ pub fn char_new_bar_scene() -> impl Scene {
             Children [
                 @{compact_input_scene(ComposerInputKind::NewCharName, None)}
                 --
-                @FeathersButton {
-                    @caption: bsn! { @caption("Create") },
-                    @variant: ButtonVariant::Primary,
+                @PetalsButton {
+                    @caption: bsn! { @petals_caption("Create") },
+                    @variant: PetalsButtonVariant::Primary,
                 }
                 on(on_create_char_clicked)
             ]
@@ -477,9 +475,9 @@ pub fn char_composer_panel_scene() -> impl Scene {
                                 }
                                 TextColor({colors::TEXT_MUTED})
                                 --
-                                @FeathersToolButton {
-                                    @caption: bsn! { @caption("Bulk Clear Slots") },
-                                    @variant: ButtonVariant::Plain,
+                                @PetalsToolButton {
+                                    @caption: bsn! { @petals_caption("Bulk Clear Slots") },
+                                    @variant: PetalsButtonVariant::Plain,
                                 }
                                 Tooltip("Generate clear/<slot> expressions for all declared slots")
                                 on(on_bulk_clear_slots_clicked)
@@ -505,9 +503,9 @@ pub fn char_composer_panel_scene() -> impl Scene {
                             Children [
                                 @{compact_input_scene(ComposerInputKind::SlotName, None)}
                                 --
-                                @FeathersButton {
-                                    @caption: bsn! { @caption("+ Slot") },
-                                    @variant: ButtonVariant::Normal,
+                                @PetalsButton {
+                                    @caption: bsn! { @petals_caption("+ Slot") },
+                                    @variant: PetalsButtonVariant::Normal,
                                 }
                                 on(on_add_slot_clicked)
                             ]
@@ -549,16 +547,16 @@ pub fn char_composer_panel_scene() -> impl Scene {
                                 }
                                 ComposerConditionalSection::PartEditActionsRow
                                 Children [
-                                    @FeathersToolButton {
-                                        @caption: bsn! { @caption("Rename") },
-                                        @variant: ButtonVariant::Normal,
+                                    @PetalsToolButton {
+                                        @caption: bsn! { @petals_caption("Rename") },
+                                        @variant: PetalsButtonVariant::Normal,
                                     }
                                     Tooltip("Rename selected part to current Part ID and update expressions")
                                     on(on_rename_part_clicked)
                                     --
-                                    @FeathersToolButton {
-                                        @caption: bsn! { @caption("Dup") },
-                                        @variant: ButtonVariant::Normal,
+                                    @PetalsToolButton {
+                                        @caption: bsn! { @petals_caption("Dup") },
+                                        @variant: PetalsButtonVariant::Normal,
                                     }
                                     Tooltip("Duplicate currently selected part")
                                     on(on_duplicate_editing_part_clicked)
@@ -651,9 +649,9 @@ pub fn char_composer_panel_scene() -> impl Scene {
                                     justify_content: JustifyContent::FlexEnd,
                                 }
                                 Children [
-                                    @FeathersToolButton {
-                                        @caption: bsn! { @caption("+ Bulk Add Matching Textures") },
-                                        @variant: ButtonVariant::Plain,
+                                    @PetalsToolButton {
+                                        @caption: bsn! { @petals_caption("+ Bulk Add Matching Textures") },
+                                        @variant: PetalsButtonVariant::Plain,
                                     }
                                     Tooltip("Add up to 24 textures matching current filter as parts in selected slot")
                                     on(on_bulk_add_matching_textures_clicked)
@@ -907,9 +905,9 @@ pub fn char_composer_panel_scene() -> impl Scene {
                                     Pickable::IGNORE
                                 ]
                                 --
-                                @FeathersButton {
-                                    @caption: bsn! { @caption("Save Part") },
-                                    @variant: ButtonVariant::Primary,
+                                @PetalsButton {
+                                    @caption: bsn! { @petals_caption("Save Part") },
+                                    @variant: PetalsButtonVariant::Primary,
                                 }
                                 on(on_upsert_part_clicked)
                             ]
@@ -979,9 +977,9 @@ pub fn char_composer_panel_scene() -> impl Scene {
                         Children [
                             @{compact_input_scene(ComposerInputKind::ExprName, None)}
                             --
-                            @FeathersButton {
-                                @caption: bsn! { @caption("+ Expression") },
-                                @variant: ButtonVariant::Primary,
+                            @PetalsButton {
+                                @caption: bsn! { @petals_caption("+ Expression") },
+                                @variant: PetalsButtonVariant::Primary,
                             }
                             on(on_add_expr_clicked)
                         ]
@@ -997,26 +995,26 @@ pub fn char_composer_panel_scene() -> impl Scene {
                             row_gap: px(4),
                         }
                         Children [
-                            @FeathersToolButton {
+                            @PetalsToolButton {
                                 @caption: bsn_list! {
                                     @{icons::button_icon(Icon::Sparkles, 11.5)}
                                     --
                                     Node { margin: UiRect::left(px(4)) }
-                                    @caption("Bulk Clear Slots")
+                                    @petals_caption("Bulk Clear Slots")
                                 },
-                                @variant: ButtonVariant::Normal,
+                                @variant: PetalsButtonVariant::Normal,
                             }
                             Tooltip("Generate clear/<slot> expressions for all declared slots")
                             on(on_bulk_clear_slots_clicked)
                             --
-                            @FeathersToolButton {
+                            @PetalsToolButton {
                                 @caption: bsn_list! {
                                     @{icons::button_icon(Icon::Save, 11.5)}
                                     --
                                     Node { margin: UiRect::left(px(4)) }
-                                    @caption("Save Stack as Expression")
+                                    @petals_caption("Save Stack as Expression")
                                 },
-                                @variant: ButtonVariant::Normal,
+                                @variant: PetalsButtonVariant::Normal,
                             }
                             Tooltip("Create a new expression from the Active Pose Stack")
                             on(on_save_stack_as_expr_composer_clicked)
@@ -1065,16 +1063,16 @@ pub fn char_composer_panel_scene() -> impl Scene {
                             Children [
                                 @{compact_input_scene(ComposerInputKind::ExprRename, None)}
                                 --
-                                @FeathersToolButton {
-                                    @caption: bsn! { @caption("Rename") },
-                                    @variant: ButtonVariant::Normal,
+                                @PetalsToolButton {
+                                    @caption: bsn! { @petals_caption("Rename") },
+                                    @variant: PetalsButtonVariant::Normal,
                                 }
                                 Tooltip("Rename selected expression and update all references")
                                 on(on_rename_expr_clicked)
                                 --
-                                @FeathersToolButton {
-                                    @caption: bsn! { @caption("Dup") },
-                                    @variant: ButtonVariant::Normal,
+                                @PetalsToolButton {
+                                    @caption: bsn! { @petals_caption("Dup") },
+                                    @variant: PetalsButtonVariant::Normal,
                                 }
                                 Tooltip("Duplicate selected expression")
                                 on(on_duplicate_expr_clicked)

@@ -8,11 +8,42 @@ use std::path::{Path, PathBuf};
 #[cfg(feature = "uastc")]
 pub use hiraku_uastc_build::progress::{PackProgress as Progress, TerminalProgress};
 
+/// UASTC quality level presets shared across host tooling and the editor.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum UastcQualityPreset {
+    Fast,
+    Balanced,
+    #[default]
+    Quality,
+}
+
+impl UastcQualityPreset {
+    pub const fn level(self) -> u32 {
+        match self {
+            Self::Fast => 1,
+            Self::Balanced => 2,
+            Self::Quality => 3,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Fast => "Fast",
+            Self::Balanced => "Balanced",
+            Self::Quality => "Quality",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Options {
     pub archive: PackOptions,
-    /// Encode referenced textures as level-3 UASTC and rewrite packaged descriptors.
+    /// Encode referenced textures as UASTC and rewrite packaged descriptors.
     pub uastc: bool,
+    /// UASTC encoding quality preset (`Fast` = level 1, `Balanced` = level 2, `Quality` = level 3).
+    pub uastc_quality: UastcQualityPreset,
+    /// Enable UASTC rate-distortion optimization (RDO) for smaller Zstd-compressed archives.
+    pub uastc_rdo: bool,
     /// Optional precompiled bytecode bundle `(archive_path, bytes)` replacing `.hks` files.
     pub bytecode_bundle: Option<(String, Vec<u8>)>,
 }
@@ -84,10 +115,14 @@ pub fn directory_with_progress(
         CacheMode::Disabled => None,
     };
     let manifest = crate::analyze_directory(&source)?;
-    hiraku_uastc_build::pack_directory_cached_with_bytecode_and_progress(
+    hiraku_uastc_build::pack_directory_with_uastc_options(
         &source,
         output,
         options.archive,
+        hiraku_uastc_build::UastcEncodeOptions {
+            level: options.uastc_quality.level(),
+            rdo: options.uastc_rdo,
+        },
         manifest,
         cache_dir.as_deref(),
         bundle_ref,

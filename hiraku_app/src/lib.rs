@@ -444,6 +444,7 @@ fn present_hiraku_canvas(
     mut cameras: Query<&mut Projection, With<PresentationCamera>>,
     meshes: Option<ResMut<Assets<Mesh>>>,
     materials: Option<ResMut<Assets<ColorMaterial>>>,
+    mut redraw: Option<MessageWriter<bevy::window::RequestRedraw>>,
 ) {
     let Some(canvas) = canvas else { return };
     if !presentation.is_empty() {
@@ -458,6 +459,9 @@ fn present_hiraku_canvas(
             }
             if let Ok(mut transform) = backdrops.single_mut() {
                 *transform = backdrop_transform(canvas.size);
+            }
+            if let Some(redraw) = redraw.as_mut() {
+                redraw.write(bevy::window::RequestRedraw);
             }
         }
         return;
@@ -520,6 +524,9 @@ fn present_hiraku_canvas(
         }),
         layer,
     ));
+    if let Some(redraw) = redraw.as_mut() {
+        redraw.write(bevy::window::RequestRedraw);
+    }
 }
 
 #[cfg(target_os = "android")]

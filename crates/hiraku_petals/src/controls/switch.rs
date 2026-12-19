@@ -9,14 +9,14 @@
 
 use bevy::{
     input_focus::tab_navigation::TabIndex,
-    picking::{PickingSystems, cursor::EntityCursor, hover::Hovered},
+    picking::{cursor::EntityCursor, hover::Hovered},
     prelude::*,
-    ui::{Checked, InteractionDisabled, Pressed},
+    ui::{Checked, InteractionDisabled, Pressed, UiSystems},
     ui_widgets::Checkbox,
     window::SystemCursorIcon,
 };
 
-use crate::theme::{PetalsPalette, PetalsThemeManaged};
+use crate::theme::{PetalsPalette, PetalsThemeManaged, PetalsThemeSystems};
 
 /// Compact desktop sliding pill toggle switch `SceneComponent`.
 #[derive(SceneComponent, Default, Clone, Reflect)]
@@ -122,8 +122,10 @@ pub(super) struct PetalsSwitchPlugin;
 impl Plugin for PetalsSwitchPlugin {
     fn build(&self, app: &mut App) {
         app.add_systems(
-            PreUpdate,
-            update_switch_styles.in_set(PickingSystems::Last),
+            PostUpdate,
+            update_switch_styles
+                .in_set(PetalsThemeSystems::ApplyWidgetStyles)
+                .before(UiSystems::Prepare),
         );
     }
 }

@@ -1,5 +1,5 @@
 //! Content-addressed on-disk cache for encoded UASTC KTX2 textures.
-use crate::{Result, UASTC_LEVEL};
+use crate::{Result, UastcEncodeOptions};
 use std::{
     fs,
     io::Read,
@@ -137,10 +137,22 @@ impl UastcCache {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn key_for_content_hash(&self, content_hash: &str) -> String {
+        self.key_for_content_hash_with_options(content_hash, UastcEncodeOptions::default())
+    }
+
+    pub(crate) fn key_for_content_hash_with_options(
+        &self,
+        content_hash: &str,
+        options: UastcEncodeOptions,
+    ) -> String {
         let mut hasher = blake3::Hasher::new();
         hasher.update(CACHE_KEY_DOMAIN);
-        hasher.update(&UASTC_LEVEL.to_le_bytes());
+        hasher.update(&options.level.to_le_bytes());
+        if options.rdo {
+            hasher.update(b"\0rdo=1.0");
+        }
         hasher.update(content_hash.as_bytes());
         hasher.finalize().to_hex().to_string()
     }

@@ -116,6 +116,7 @@ impl Pack {
             archive,
             uastc: self.uastc,
             bytecode_bundle,
+            ..Options::default()
         };
         #[cfg(feature = "uastc")]
         let package = if !options.uastc {

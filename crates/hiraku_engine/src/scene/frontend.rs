@@ -86,8 +86,11 @@ fn prepare(vfs: VfsResource) -> PreparedFrontend {
 }
 
 pub(crate) fn install(app: &mut App) {
-    app.init_resource::<FrontendPreparation>().add_systems(Update,
-        prepare_frontend.before(setup_frontend)
+    app.init_resource::<FrontendPreparation>().add_systems(
+        Update,
+        prepare_frontend
+            .after(crate::prepare_project_canvas)
+            .before(setup_frontend)
             .run_if(crate::runtime_content_ready)
             .run_if(crate::project_canvas_ready)
             .run_if(crate::storage::storage_ready)
@@ -134,6 +137,7 @@ fn prepare_frontend(
                         FrontendPreparation::Failed
                     }
                 };
+                redraw.request();
             } else if !hiraku_storage::has_runtime_waker() {
                 redraw.request();
             }
@@ -148,6 +152,7 @@ pub(crate) fn setup_frontend(
     mut shaders: ResMut<Assets<Shader>>,
     mut models: ResMut<crate::ui::UiModels>,
     mut preparation: ResMut<FrontendPreparation>,
+    mut redraw: crate::redraw::Redraw,
 ) {
     let FrontendPreparation::Ready(mut prepared) = std::mem::replace(&mut *preparation, FrontendPreparation::Consumed) else {
         unreachable!("frontend setup requires completed preparation");
@@ -182,5 +187,6 @@ pub(crate) fn setup_frontend(
     commands.insert_resource(prepared.settings);
     commands.insert_resource(prepared.printer);
     commands.insert_resource(frontend);
+    redraw.request();
 }
 

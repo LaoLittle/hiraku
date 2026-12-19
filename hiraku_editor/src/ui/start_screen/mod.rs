@@ -30,11 +30,6 @@ use bevy::{
     ecs::system::SystemParam,
     feathers::{
         constants::fonts,
-        controls::{
-            ButtonVariant, FeathersButton, FeathersTextInput, FeathersTextInputContainer,
-            FeathersToolButton,
-        },
-        display::caption,
         font_styles::InheritableFont,
         theme::ThemedText,
     },
@@ -46,6 +41,10 @@ use bevy::{
     ui_widgets::{Activate, ScrollArea},
     window::{PrimaryWindow, RequestRedraw, SystemCursorIcon},
 };
+use hiraku_petals::{
+    PetalsButton, PetalsButtonVariant, PetalsTextInput, PetalsTextInputContainer, PetalsToolButton,
+    petals_caption,
+};
 use hiraku_engine::runtime_control::RuntimeControl;
 
 use crate::i18n::{EditorLanguage, LanguageState, LocalizedText, tr};
@@ -55,7 +54,7 @@ use crate::model::{
     EditorProject, HubConfig, HubProjectSummary, ProjectStructure, ensure_silent_standby_project,
     format_relative_time, scaffold_new_project,
 };
-use crate::theme::{EditorPalette, ThemeLockedColor, ThemeManager, ThemePreference, colors};
+use crate::theme::{EditorPalette, ThemeManager, ThemePreference, colors};
 use crate::ui::file_dialog::{
     FileDialogMode, FileDialogPurpose, FileDialogResult, FileDialogState, OpenFileDialogRequest,
 };

@@ -30,7 +30,7 @@ use crate::ui::widgets::{
     spawn_quick_pick_chips, spawn_segmented_chips,
 };
 use bevy::feathers::constants::fonts;
-use bevy::feathers::controls::{FeathersTextInput, FeathersTextInputContainer};
+use hiraku_petals::{PetalsTextInput, PetalsTextInputContainer};
 use bevy::input_focus::InputFocus;
 use bevy::picking::cursor::EntityCursor;
 use bevy::prelude::*;
@@ -2489,14 +2489,14 @@ fn spawn_project_fn_controls(
             commands.entity(oc_card).add_child(param_host);
             let input_container = commands
                 .spawn_scene(bsn! {
-                    @FeathersTextInputContainer
+                    @PetalsTextInputContainer
                     Node {
                         width: percent(100),
                         height: px(25),
                         align_items: AlignItems::Center,
                     }
                     Children [
-                        @FeathersTextInput
+                        @PetalsTextInput
                         UiCallbackParamInput({idx})
                         on(on_project_fn_param_changed)
                     ]

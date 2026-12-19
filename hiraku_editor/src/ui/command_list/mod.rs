@@ -7,9 +7,6 @@ use std::collections::BTreeSet;
 use bevy::{
     feathers::{
         constants::{fonts, size},
-        controls::{
-            ButtonVariant, FeathersTextInput, FeathersTextInputContainer, FeathersToolButton,
-        },
         font_styles::InheritableFont,
     },
     input::mouse::{MouseScrollUnit, MouseWheel},
@@ -19,6 +16,9 @@ use bevy::{
     text::{EditableText, FontSourceTemplate, TextEditChange},
     ui_widgets::Activate,
     window::{PrimaryWindow, RequestRedraw, SystemCursorIcon},
+};
+use hiraku_petals::{
+    PetalsButtonVariant, PetalsTextInput, PetalsTextInputContainer, PetalsToolButton,
 };
 
 use hiraku_engine::runtime_control::RuntimeControlStatus;

@@ -40,6 +40,7 @@ fn uastc_cache_reuse() {
                 archive: Default::default(),
                 uastc: true,
                 bytecode_bundle: None,
+                ..Default::default()
             },
             mode,
         )
@@ -76,6 +77,7 @@ fn uastc_cache_reuse() {
             archive: Default::default(),
             uastc: true,
             bytecode_bundle: Some((hiraku_engine::BYTECODE_BUNDLE_PATH.to_string(), bundle)),
+            ..Default::default()
         },
         pack::CacheMode::Disabled,
     )

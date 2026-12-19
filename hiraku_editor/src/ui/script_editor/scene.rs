@@ -37,7 +37,7 @@ use crate::icons::Icon;
 use crate::layout::Tooltip;
 use crate::theme::{ThemeLockedColor, colors};
 use bevy::feathers::constants::{fonts, size};
-use bevy::feathers::controls::{FeathersTextInput, FeathersTextInputContainer, FeathersToolButton};
+use hiraku_petals::{PetalsTextInput, PetalsTextInputContainer, PetalsToolButton};
 use bevy::input_focus::tab_navigation::TabIndex;
 use bevy::picking::cursor::EntityCursor;
 use bevy::prelude::{
@@ -122,7 +122,7 @@ pub fn script_workspace_scene() -> impl Scene {
                         column_gap: px(2),
                     }
                     Children [
-                        @FeathersToolButton
+                        @PetalsToolButton
                         FileExplorerNewFileBtn
                         Node { width: px(22), height: px(22), justify_content: JustifyContent::Center, align_items: AlignItems::Center }
                         EntityCursor::System(SystemCursorIcon::Pointer)
@@ -130,7 +130,7 @@ pub fn script_workspace_scene() -> impl Scene {
                         on(on_explorer_new_file_clicked)
                         Children [ @{icons::button_icon(Icon::FilePlus, 13.0)} ]
                         --
-                        @FeathersToolButton
+                        @PetalsToolButton
                         FileExplorerNewFolderBtn
                         Node { width: px(22), height: px(22), justify_content: JustifyContent::Center, align_items: AlignItems::Center }
                         EntityCursor::System(SystemCursorIcon::Pointer)
@@ -138,7 +138,7 @@ pub fn script_workspace_scene() -> impl Scene {
                         on(on_explorer_new_folder_clicked)
                         Children [ @{icons::button_icon(Icon::FolderPlus, 13.0)} ]
                         --
-                        @FeathersToolButton
+                        @PetalsToolButton
                         FileExplorerRefreshBtn
                         Node { width: px(22), height: px(22), justify_content: JustifyContent::Center, align_items: AlignItems::Center }
                         EntityCursor::System(SystemCursorIcon::Pointer)
@@ -157,7 +157,7 @@ pub fn script_workspace_scene() -> impl Scene {
                 }
                 BorderColor::all(colors::PANEL_BORDER)
                 Children [
-                    @FeathersTextInputContainer
+                    @PetalsTextInputContainer
                     Node {
                         width: percent(100),
                         height: px(24),
@@ -167,11 +167,10 @@ pub fn script_workspace_scene() -> impl Scene {
                         border: UiRect::all(px(1)),
                         border_radius: BorderRadius::all(px(4)),
                     }
-                    BorderColor::all(colors::PANEL_BORDER)
                     Children [
                         @{icons::icon(Icon::Search, 11.5, colors::TEXT_MUTED)}
                         --
-                        @FeathersTextInput
+                        @PetalsTextInput
                         FileExplorerSearchInput
                         TextFont {
                             font: FontSourceTemplate::Handle(fonts::REGULAR),

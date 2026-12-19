@@ -21,10 +21,10 @@ use crate::ui::multi_window::{
     DetachPanelButton, DetachPanelIcon, DetachablePanel, on_toggle_detach_panel_clicked,
 };
 use bevy::feathers::constants::{fonts, size};
-use bevy::feathers::controls::{
-    ButtonVariant, FeathersTextInput, FeathersTextInputContainer, FeathersToolButton,
+use hiraku_petals::{
+    PetalsButtonVariant, PetalsTextInput, PetalsTextInputContainer, PetalsToolButton,
+    petals_caption,
 };
-use bevy::feathers::display::caption;
 use bevy::picking::cursor::EntityCursor;
 use bevy::prelude::*;
 use bevy::text::FontSourceTemplate;
@@ -99,30 +99,30 @@ pub fn ui_editor_workspace_scene() -> impl Scene {
                         column_gap: px(2),
                     }
                     Children [
-                        @FeathersToolButton {
+                        @PetalsToolButton {
                             @caption: bsn! { @{icons::button_icon(Icon::Link2, 12.5)} },
-                            @variant: ButtonVariant::Plain,
+                            @variant: PetalsButtonVariant::Plain,
                         }
                         Tooltip("Bind Active UI Screen in startup.hks")
                         on(on_bind_ui_screen_to_startup)
                         --
-                        @FeathersToolButton {
+                        @PetalsToolButton {
                             @caption: bsn! { @{icons::button_icon(Icon::ArrowUp, 12.5)} },
-                            @variant: ButtonVariant::Plain,
+                            @variant: PetalsButtonVariant::Plain,
                         }
                         Tooltip("Move Selected Widget Backward (Draw Earlier)")
                         on(on_move_widget_up)
                         --
-                        @FeathersToolButton {
+                        @PetalsToolButton {
                             @caption: bsn! { @{icons::button_icon(Icon::ArrowDown, 12.5)} },
-                            @variant: ButtonVariant::Plain,
+                            @variant: PetalsButtonVariant::Plain,
                         }
                         Tooltip("Move Selected Widget Forward (Draw Later)")
                         on(on_move_widget_down)
                         --
-                        @FeathersToolButton {
+                        @PetalsToolButton {
                             @caption: bsn! { @{icons::button_icon(Icon::Trash2, 12.5)} },
-                            @variant: ButtonVariant::Plain,
+                            @variant: PetalsButtonVariant::Plain,
                         }
                         Tooltip("Delete Selected Widget")
                         on(on_delete_selected_widget)
@@ -169,129 +169,129 @@ pub fn ui_editor_workspace_scene() -> impl Scene {
                 BackgroundColor({colors::TOOLBAR_BG})
                 BorderColor::all(colors::PANEL_BORDER)
                 Children [
-                    @FeathersToolButton {
-                        @caption: bsn! { @caption("+ Img") },
-                        @variant: ButtonVariant::Normal,
+                    @PetalsToolButton {
+                        @caption: bsn! { @petals_caption("+ Img") },
+                        @variant: PetalsButtonVariant::Normal,
                     }
                     InsertUiWidgetBtn(UiInsertWidgetKind::Image)
                     Tooltip("Insert Image Widget")
                     on(on_insert_widget_clicked)
                     --
-                    @FeathersToolButton {
-                        @caption: bsn! { @caption("+ Text") },
-                        @variant: ButtonVariant::Normal,
+                    @PetalsToolButton {
+                        @caption: bsn! { @petals_caption("+ Text") },
+                        @variant: PetalsButtonVariant::Normal,
                     }
                     InsertUiWidgetBtn(UiInsertWidgetKind::Text)
                     Tooltip("Insert Text Widget")
                     on(on_insert_widget_clicked)
                     --
-                    @FeathersToolButton {
-                        @caption: bsn! { @caption("+ Btn") },
-                        @variant: ButtonVariant::Normal,
+                    @PetalsToolButton {
+                        @caption: bsn! { @petals_caption("+ Btn") },
+                        @variant: PetalsButtonVariant::Normal,
                     }
                     InsertUiWidgetBtn(UiInsertWidgetKind::Button)
                     Tooltip("Insert Button Widget")
                     on(on_insert_widget_clicked)
                     --
-                    @FeathersToolButton {
-                        @caption: bsn! { @caption("+ ImgBtn") },
-                        @variant: ButtonVariant::Normal,
+                    @PetalsToolButton {
+                        @caption: bsn! { @petals_caption("+ ImgBtn") },
+                        @variant: PetalsButtonVariant::Normal,
                     }
                     InsertUiWidgetBtn(UiInsertWidgetKind::ImageButton)
                     Tooltip("Insert Image Button Widget")
                     on(on_insert_widget_clicked)
                     --
-                    @FeathersToolButton {
-                        @caption: bsn! { @caption("+ Col") },
-                        @variant: ButtonVariant::Normal,
+                    @PetalsToolButton {
+                        @caption: bsn! { @petals_caption("+ Col") },
+                        @variant: PetalsButtonVariant::Normal,
                     }
                     InsertUiWidgetBtn(UiInsertWidgetKind::Column)
                     Tooltip("Insert Column Container")
                     on(on_insert_widget_clicked)
                     --
-                    @FeathersToolButton {
-                        @caption: bsn! { @caption("+ Row") },
-                        @variant: ButtonVariant::Normal,
+                    @PetalsToolButton {
+                        @caption: bsn! { @petals_caption("+ Row") },
+                        @variant: PetalsButtonVariant::Normal,
                     }
                     InsertUiWidgetBtn(UiInsertWidgetKind::Row)
                     Tooltip("Insert Row Container")
                     on(on_insert_widget_clicked)
                     --
-                    @FeathersToolButton {
-                        @caption: bsn! { @caption("+ Slider") },
-                        @variant: ButtonVariant::Normal,
+                    @PetalsToolButton {
+                        @caption: bsn! { @petals_caption("+ Slider") },
+                        @variant: PetalsButtonVariant::Normal,
                     }
                     InsertUiWidgetBtn(UiInsertWidgetKind::Slider)
                     Tooltip("Insert Slider Control")
                     on(on_insert_widget_clicked)
                     --
-                    @FeathersToolButton {
-                        @caption: bsn! { @caption("+ Toggle") },
-                        @variant: ButtonVariant::Normal,
+                    @PetalsToolButton {
+                        @caption: bsn! { @petals_caption("+ Toggle") },
+                        @variant: PetalsButtonVariant::Normal,
                     }
                     InsertUiWidgetBtn(UiInsertWidgetKind::Toggle)
                     Tooltip("Insert Toggle Switch")
                     on(on_insert_widget_clicked)
                     --
-                    @FeathersToolButton {
-                        @caption: bsn! { @caption("+ Check") },
-                        @variant: ButtonVariant::Normal,
+                    @PetalsToolButton {
+                        @caption: bsn! { @petals_caption("+ Check") },
+                        @variant: PetalsButtonVariant::Normal,
                     }
                     InsertUiWidgetBtn(UiInsertWidgetKind::Checkbox)
                     Tooltip("Insert Checkbox Control")
                     on(on_insert_widget_clicked)
                     --
-                    @FeathersToolButton {
-                        @caption: bsn! { @caption("+ Scroll") },
-                        @variant: ButtonVariant::Normal,
+                    @PetalsToolButton {
+                        @caption: bsn! { @petals_caption("+ Scroll") },
+                        @variant: PetalsButtonVariant::Normal,
                     }
                     InsertUiWidgetBtn(UiInsertWidgetKind::Scrollable)
                     Tooltip("Insert Scrollable Container")
                     on(on_insert_widget_clicked)
                     --
-                    @FeathersToolButton {
-                        @caption: bsn! { @caption("+ Prog") },
-                        @variant: ButtonVariant::Normal,
+                    @PetalsToolButton {
+                        @caption: bsn! { @petals_caption("+ Prog") },
+                        @variant: PetalsButtonVariant::Normal,
                     }
                     InsertUiWidgetBtn(UiInsertWidgetKind::Progress)
                     Tooltip("Insert Progress Bar")
                     on(on_insert_widget_clicked)
                     --
-                    @FeathersToolButton {
-                        @caption: bsn! { @caption("+ Input") },
-                        @variant: ButtonVariant::Normal,
+                    @PetalsToolButton {
+                        @caption: bsn! { @petals_caption("+ Input") },
+                        @variant: PetalsButtonVariant::Normal,
                     }
                     InsertUiWidgetBtn(UiInsertWidgetKind::TextInput)
                     Tooltip("Insert TextInput Field")
                     on(on_insert_widget_clicked)
                     --
-                    @FeathersToolButton {
-                        @caption: bsn! { @caption("+ Space") },
-                        @variant: ButtonVariant::Normal,
+                    @PetalsToolButton {
+                        @caption: bsn! { @petals_caption("+ Space") },
+                        @variant: PetalsButtonVariant::Normal,
                     }
                     InsertUiWidgetBtn(UiInsertWidgetKind::Spacer)
                     Tooltip("Insert Spacer")
                     on(on_insert_widget_clicked)
                     --
-                    @FeathersToolButton {
-                        @caption: bsn! { @caption("+ Choice") },
-                        @variant: ButtonVariant::Normal,
+                    @PetalsToolButton {
+                        @caption: bsn! { @petals_caption("+ Choice") },
+                        @variant: PetalsButtonVariant::Normal,
                     }
                     InsertUiWidgetBtn(UiInsertWidgetKind::ChoiceOptions)
                     Tooltip("Insert ChoiceOptions Block")
                     on(on_insert_widget_clicked)
                     --
-                    @FeathersToolButton {
-                        @caption: bsn! { @caption("+ If") },
-                        @variant: ButtonVariant::Normal,
+                    @PetalsToolButton {
+                        @caption: bsn! { @petals_caption("+ If") },
+                        @variant: PetalsButtonVariant::Normal,
                     }
                     InsertUiWidgetBtn(UiInsertWidgetKind::IfBlock)
                     Tooltip("Insert Conditional If Block")
                     on(on_insert_widget_clicked)
                     --
-                    @FeathersToolButton {
-                        @caption: bsn! { @caption("+ Loop") },
-                        @variant: ButtonVariant::Normal,
+                    @PetalsToolButton {
+                        @caption: bsn! { @petals_caption("+ Loop") },
+                        @variant: PetalsButtonVariant::Normal,
                     }
                     InsertUiWidgetBtn(UiInsertWidgetKind::WhileLoop)
                     Tooltip("Insert While Loop Block")
@@ -369,53 +369,53 @@ pub fn ui_editor_workspace_scene() -> impl Scene {
                             @{preview_state_pill(UiPreviewState::Disabled, "Preview Disabled State")}
                         ]
                         --
-                        @FeathersToolButton {
+                        @PetalsToolButton {
                             @caption: bsn! { @{icons::button_icon(Icon::Grid3x3, 12.5)} },
-                            @variant: ButtonVariant::Plain,
+                            @variant: PetalsButtonVariant::Plain,
                         }
                         Tooltip("Toggle Layout Grid")
                         on(on_toggle_grid_clicked)
                         --
-                        @FeathersToolButton {
+                        @PetalsToolButton {
                             @caption: bsn! { @{icons::button_icon(Icon::ZoomOut, 12.5)} },
-                            @variant: ButtonVariant::Plain,
+                            @variant: PetalsButtonVariant::Plain,
                         }
                         Tooltip("Zoom Out")
                         on(on_zoom_out_clicked)
                         --
-                        @FeathersToolButton {
+                        @PetalsToolButton {
                             @caption: bsn! {
-                                @caption("Fit")
+                                @petals_caption("Fit")
                                 UiZoomLabel
                             },
-                            @variant: ButtonVariant::Plain,
+                            @variant: PetalsButtonVariant::Plain,
                         }
                         Tooltip("Reset Canvas Zoom")
                         on(on_zoom_reset_clicked)
                         --
-                        @FeathersToolButton {
+                        @PetalsToolButton {
                             @caption: bsn! { @{icons::button_icon(Icon::ZoomIn, 12.5)} },
-                            @variant: ButtonVariant::Plain,
+                            @variant: PetalsButtonVariant::Plain,
                         }
                         Tooltip("Zoom In")
                         on(on_zoom_in_clicked)
                         --
-                        @FeathersToolButton {
+                        @PetalsToolButton {
                             @caption: bsn! {
-                                @caption("Code")
+                                @petals_caption("Code")
                                 UiModeToggleLabel
                             },
-                            @variant: ButtonVariant::Normal,
+                            @variant: PetalsButtonVariant::Normal,
                         }
                         Tooltip("Toggle Visual Canvas / Raw HKS Code")
                         on(on_toggle_code_mode_clicked)
                         --
-                        @FeathersToolButton {
+                        @PetalsToolButton {
                             @caption: bsn! {
                                 @{icons::button_icon(Icon::ExternalLink, 12.5)}
                                 DetachPanelIcon(DetachablePanel::UiEditor)
                             },
-                            @variant: ButtonVariant::Plain,
+                            @variant: PetalsButtonVariant::Plain,
                         }
                         DetachPanelButton(DetachablePanel::UiEditor)
                         Tooltip("Pop Out to Separate OS Window")
@@ -464,7 +464,7 @@ pub fn ui_editor_workspace_scene() -> impl Scene {
                 UiCodePane
                 BackgroundColor({colors::WORKSPACE_BG})
                 Children [
-                    @FeathersTextInputContainer
+                    @PetalsTextInputContainer
                     Node {
                         width: percent(100),
                         height: percent(100),
@@ -472,7 +472,7 @@ pub fn ui_editor_workspace_scene() -> impl Scene {
                         padding: UiRect::all(px(8)),
                     }
                     Children [
-                        @FeathersTextInput
+                        @PetalsTextInput
                         UiCodeEditorInput
                         TextFont {
                             font: FontSourceTemplate::Handle(fonts::MONO),

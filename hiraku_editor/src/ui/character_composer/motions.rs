@@ -16,8 +16,7 @@ use crate::ui::file_dialog::{
     FileDialogFilter, FileDialogMode, FileDialogPurpose, OpenFileDialogRequest,
 };
 use bevy::feathers::constants::fonts;
-use bevy::feathers::controls::{ButtonVariant, FeathersButton, FeathersToolButton};
-use bevy::feathers::display::caption;
+use hiraku_petals::{PetalsButton, PetalsButtonVariant, PetalsToolButton, petals_caption};
 use bevy::picking::cursor::EntityCursor;
 use bevy::prelude::*;
 use bevy::text::FontSourceTemplate;
@@ -47,9 +46,9 @@ pub(super) fn motions_pane_scene() -> impl Scene {
                 --
                 @{compact_input_scene(ComposerInputKind::DefaultFadeMs, Some(64.0))}
                 --
-                @FeathersButton {
-                    @caption: bsn! { @caption("Apply") },
-                    @variant: ButtonVariant::Normal,
+                @PetalsButton {
+                    @caption: bsn! { @petals_caption("Apply") },
+                    @variant: PetalsButtonVariant::Normal,
                 }
                 on(on_apply_default_fade_clicked)
             ]
@@ -89,9 +88,9 @@ pub(super) fn motions_pane_scene() -> impl Scene {
                     }
                     ComposerConditionalSection::VideoMotionImportRow
                     Children [
-                        @FeathersToolButton {
-                            @caption: bsn! { @caption("+ Import Video Clip") },
-                            @variant: ButtonVariant::Normal,
+                        @PetalsToolButton {
+                            @caption: bsn! { @petals_caption("+ Import Video Clip") },
+                            @variant: PetalsButtonVariant::Normal,
                         }
                         Tooltip("Import a .webm or .mp4 clip into movies/actors/")
                         on(on_import_video_motion_clip_clicked)
@@ -185,9 +184,9 @@ pub(super) fn motions_pane_scene() -> impl Scene {
                         Pickable::IGNORE
                     ]
                     --
-                    @FeathersButton {
-                        @caption: bsn! { @caption("Save") },
-                        @variant: ButtonVariant::Primary,
+                    @PetalsButton {
+                        @caption: bsn! { @petals_caption("Save") },
+                        @variant: PetalsButtonVariant::Primary,
                     }
                     on(on_save_motion_clicked)
                 ]
@@ -237,9 +236,9 @@ pub(super) fn motions_pane_scene() -> impl Scene {
                     }
                     ComposerConditionalSection::VideoTransImportRow
                     Children [
-                        @FeathersToolButton {
-                            @caption: bsn! { @caption("+ Import Clip") },
-                            @variant: ButtonVariant::Normal,
+                        @PetalsToolButton {
+                            @caption: bsn! { @petals_caption("+ Import Clip") },
+                            @variant: PetalsButtonVariant::Normal,
                         }
                         Tooltip("Import a transition video clip into movies/actors/")
                         on(on_import_transition_video_clip_clicked)
@@ -322,9 +321,9 @@ pub(super) fn motions_pane_scene() -> impl Scene {
                     --
                     @{compact_input_scene(ComposerInputKind::TransExitFade, Some(48.0))}
                     --
-                    @FeathersButton {
-                        @caption: bsn! { @caption("+ Rule") },
-                        @variant: ButtonVariant::Primary,
+                    @PetalsButton {
+                        @caption: bsn! { @petals_caption("+ Rule") },
+                        @variant: PetalsButtonVariant::Primary,
                     }
                     on(on_add_transition_clicked)
                 ]

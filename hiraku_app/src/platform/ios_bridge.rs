@@ -3,7 +3,13 @@
 //! Kept outside `#[cfg(target_os = "ios")]` so its event routing, window resizing,
 //! redraw latching, and launch-path resolution are unit-tested on desktop hosts.
 #![cfg_attr(not(target_os = "ios"), allow(dead_code))]
-use std::path::Path;
+use std::{
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 use bevy::{
     input::touch::{TouchInput, TouchPhase},
@@ -26,6 +32,7 @@ const RESUME_WARMUP_FRAMES: u8 = 3;
 pub(crate) struct IosRedrawLatch {
     redraw_requested: bool,
     warmup_frames: u8,
+    external_wake: Arc<AtomicBool>,
 }
 
 impl Default for IosRedrawLatch {
@@ -33,11 +40,18 @@ impl Default for IosRedrawLatch {
         Self {
             redraw_requested: true,
             warmup_frames: STARTUP_WARMUP_FRAMES,
+            external_wake: Arc::new(AtomicBool::new(false)),
         }
     }
 }
 
 impl IosRedrawLatch {
+    /// Returns a thread-safe flag that background wakers (storage, render pipeline,
+    /// timers) set before notifying Swift so wakes fired mid-frame are never lost.
+    pub(crate) fn external_wake_flag(&self) -> Arc<AtomicBool> {
+        self.external_wake.clone()
+    }
+
     pub(crate) fn request_redraw(&mut self) {
         self.redraw_requested = true;
     }
@@ -51,11 +65,12 @@ impl IosRedrawLatch {
     /// should remain active for the next vsync.
     pub(crate) fn consume_should_continue(&mut self) -> bool {
         let requested = std::mem::take(&mut self.redraw_requested);
+        let woken = self.external_wake.swap(false, Ordering::AcqRel);
         if self.warmup_frames > 0 {
             self.warmup_frames -= 1;
             return true;
         }
-        requested
+        requested || woken
     }
 }
 
@@ -348,5 +363,31 @@ mod tests {
             WindowEvent::TouchInput(t) if t.id == 7 && t.phase == TouchPhase::Started
         )));
         assert!(app.world_mut().resource_mut::<IosRedrawLatch>().consume_should_continue());
+    }
+
+    #[test]
+    fn external_wake_flag_keeps_display_link_alive_across_mid_frame_wakeup() {
+        let mut app = test_app();
+        // Drain warmup frames until the display link would pause.
+        for _ in 0..STARTUP_WARMUP_FRAMES {
+            app.update();
+            assert!(app.world_mut().resource_mut::<IosRedrawLatch>().consume_should_continue());
+        }
+        app.update();
+        assert!(!app.world_mut().resource_mut::<IosRedrawLatch>().consume_should_continue());
+
+        // Simulate a background storage/render worker firing HostWaker mid-frame.
+        let flag = app.world().resource::<IosRedrawLatch>().external_wake_flag();
+        flag.store(true, Ordering::Release);
+        app.update();
+        assert!(
+            app.world_mut()
+                .resource_mut::<IosRedrawLatch>()
+                .consume_should_continue(),
+            "mid-frame background wake must keep CADisplayLink alive for the next frame"
+        );
+        // Once consumed, an idle frame with no further wakes pauses cleanly again.
+        app.update();
+        assert!(!app.world_mut().resource_mut::<IosRedrawLatch>().consume_should_continue());
     }
 }

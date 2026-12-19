@@ -10,11 +10,6 @@ use bevy::{
     ecs::system::SystemParam,
     feathers::{
         constants::{fonts, size},
-        controls::{
-            ButtonVariant, FeathersButton, FeathersTextInput, FeathersTextInputContainer,
-            FeathersToolButton,
-        },
-        display::caption,
         font_styles::InheritableFont,
     },
     input_focus::InputFocus,
@@ -25,7 +20,10 @@ use bevy::{
     ui_widgets::{Activate, ValueChange},
     window::{RequestRedraw, SystemCursorIcon},
 };
-use hiraku_petals::controls::PetalsCheckbox;
+use hiraku_petals::{
+    PetalsButton, PetalsButtonVariant, PetalsCheckbox, PetalsCollapsible, PetalsTextInput,
+    PetalsTextInputContainer, PetalsToolButton, petals_caption,
+};
 use hiraku_engine::{
     HirakuCanvas,
     input::{HirakuAction, HirakuActionInput},
@@ -41,7 +39,7 @@ use crate::icons::{self, Icon};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::ipc_host::{EngineProcessState, EngineRestartRequest, EngineStepFrameRequest};
 use crate::layout::{EditorLayoutState, Tooltip, UnsavedLeaveGuard, WorkbenchWorkspaceTab};
-use crate::model::EditorProject;
+use crate::model::{EditorProject, UastcQualityPreset};
 use crate::theme::colors;
 use crate::ui::about_window::OpenAboutWindowRequest;
 use crate::ui::file_dialog::{FileDialogMode, FileDialogPurpose, FileDialogResult, OpenFileDialogRequest};
@@ -175,6 +173,8 @@ struct BuildPopoverState {
     output_filename: String,
     compression: BuildCompressionPreset,
     enable_uastc: bool,
+    uastc_quality: UastcQualityPreset,
+    uastc_rdo: bool,
     compile_bytecode: bool,
     volume_split: BuildVolumePreset,
     custom_volume_mib: String,
@@ -196,6 +196,8 @@ impl Default for BuildPopoverState {
             output_filename: String::new(),
             compression: BuildCompressionPreset::default(),
             enable_uastc: false,
+            uastc_quality: UastcQualityPreset::default(),
+            uastc_rdo: false,
             compile_bytecode: false,
             volume_split: BuildVolumePreset::default(),
             custom_volume_mib: "64".to_string(),
@@ -225,6 +227,15 @@ struct BuildCompressionPill(BuildCompressionPreset);
 
 #[derive(Component, Default, Clone, Copy)]
 struct BuildUastcCheckbox;
+
+#[derive(Component, Default, Clone, Copy, PartialEq, Eq)]
+struct BuildUastcLevelPill(UastcQualityPreset);
+
+#[derive(Component, Default, Clone, Copy)]
+struct BuildUastcRdoCheckbox;
+
+#[derive(Component, Default, Clone, Copy)]
+struct BuildUastcSummaryLabel;
 
 #[derive(Component, Default, Clone, Copy)]
 struct BuildBytecodeCheckbox;
@@ -422,9 +433,9 @@ pub fn build_popover_overlay_scene() -> impl Scene {
                     Pickable::IGNORE
                 ]
                 --
-                @FeathersToolButton {
+                @PetalsToolButton {
                     @caption: bsn! { @{icons::button_icon(Icon::X, 13.5)} },
-                    @variant: ButtonVariant::Plain,
+                    @variant: PetalsButtonVariant::Plain,
                 }
                 Tooltip("Close (Esc)")
                 on(on_build_popover_close_clicked)
@@ -454,16 +465,15 @@ pub fn build_popover_overlay_scene() -> impl Scene {
                     }
                     TextColor({colors::TEXT_MUTED})
                     --
-                    @FeathersTextInputContainer
+                    @PetalsTextInputContainer
                     Node {
                         width: percent(100),
                         min_height: px(26),
                         border: UiRect::all(px(1)),
                         border_radius: BorderRadius::all(px(4)),
                     }
-                    BorderColor::all(colors::PANEL_BORDER)
                     Children [
-                        @FeathersTextInput
+                        @PetalsTextInput
                         BuildOutputNameInput
                         InheritableFont {
                             font: fonts::MONO,
@@ -533,6 +543,73 @@ pub fn build_popover_overlay_scene() -> impl Scene {
                 }
                 BuildUastcCheckbox
                 on(on_build_uastc_toggle_changed)
+                --
+                // UASTC Options collapsible disclosure (animated expand + inset visual group)
+                @PetalsCollapsible {
+                    @title: "UASTC Options",
+                    @expanded: false,
+                    @trailing: bsn_list! {
+                        Text("Quality")
+                        BuildUastcSummaryLabel
+                        TextFont {
+                            font: FontSourceTemplate::Handle(fonts::REGULAR),
+                            font_size: FontSize::Px(10.5),
+                        }
+                        TextColor({colors::TEXT_MUTED})
+                        Pickable::IGNORE
+                    },
+                    @body: bsn_list! {
+                        Node {
+                            width: percent(100),
+                            display: Display::Flex,
+                            flex_direction: FlexDirection::Column,
+                            row_gap: px(4),
+                        }
+                        Children [
+                            Text("UASTC Level")
+                            TextFont {
+                                font: FontSourceTemplate::Handle(fonts::BOLD),
+                                font_size: FontSize::Px(10.5),
+                            }
+                            TextColor({colors::TEXT_MUTED})
+                            --
+                            Node {
+                                width: percent(100),
+                                display: Display::Flex,
+                                flex_direction: FlexDirection::Row,
+                                column_gap: px(4),
+                            }
+                            Children [
+                                @build_option_pill("Fast")
+                                BuildUastcLevelPill(UastcQualityPreset::Fast)
+                                on(on_build_uastc_level_press)
+                                --
+                                @build_option_pill("Balanced")
+                                BuildUastcLevelPill(UastcQualityPreset::Balanced)
+                                on(on_build_uastc_level_press)
+                                --
+                                @build_option_pill("Quality")
+                                BuildUastcLevelPill(UastcQualityPreset::Quality)
+                                on(on_build_uastc_level_press)
+                            ]
+                        ]
+                        --
+                        @PetalsCheckbox {
+                            @align_trailing: true,
+                            @caption: bsn! {
+                                Text("RDO")
+                                TextFont {
+                                    font: FontSourceTemplate::Handle(fonts::BOLD),
+                                    font_size: FontSize::Px(11.0),
+                                }
+                                TextColor({colors::TEXT_PRIMARY})
+                                Pickable::IGNORE
+                            },
+                        }
+                        BuildUastcRdoCheckbox
+                        on(on_build_uastc_rdo_toggle_changed)
+                    },
+                }
                 --
                 // Compile Bytecode (PetalsCheckbox, right-aligned)
                 @PetalsCheckbox {
@@ -660,7 +737,7 @@ pub fn build_popover_overlay_scene() -> impl Scene {
                         }
                         BuildCustomVolumeWrapper
                         Children [
-                            @FeathersTextInputContainer
+                            @PetalsTextInputContainer
                             Node {
                                 flex_grow: 1.0,
                                 flex_basis: px(0),
@@ -669,9 +746,8 @@ pub fn build_popover_overlay_scene() -> impl Scene {
                                 border: UiRect::all(px(1)),
                                 border_radius: BorderRadius::all(px(4)),
                             }
-                            BorderColor::all(colors::PANEL_BORDER)
                             Children [
-                                @FeathersTextInput
+                                @PetalsTextInput
                                 BuildCustomVolumeInput
                                 InheritableFont {
                                     font: fonts::MONO,
@@ -743,16 +819,15 @@ pub fn build_popover_overlay_scene() -> impl Scene {
                     }
                     TextColor({colors::TEXT_MUTED})
                     --
-                    @FeathersTextInputContainer
+                    @PetalsTextInputContainer
                     Node {
                         width: percent(100),
                         min_height: px(26),
                         border: UiRect::all(px(1)),
                         border_radius: BorderRadius::all(px(4)),
                     }
-                    BorderColor::all(colors::PANEL_BORDER)
                     Children [
-                        @FeathersTextInput
+                        @PetalsTextInput
                         BuildEncryptionPassphraseInput
                         InheritableFont {
                             font: fonts::MONO,
@@ -779,13 +854,13 @@ pub fn build_popover_overlay_scene() -> impl Scene {
             BackgroundColor({colors::PANEL_HEADER_BG})
             BorderColor::all(colors::PANEL_BORDER)
             Children [
-                @FeathersButton {
-                    @caption: bsn! { @caption("Cancel") },
-                    @variant: ButtonVariant::Plain,
+                @PetalsButton {
+                    @caption: bsn! { @petals_caption("Cancel") },
+                    @variant: PetalsButtonVariant::Plain,
                 }
                 on(on_build_popover_close_clicked)
                 --
-                @FeathersButton {
+                @PetalsButton {
                     @caption: bsn! {
                         Text("Build")
                         BuildConfirmLabel
@@ -796,7 +871,7 @@ pub fn build_popover_overlay_scene() -> impl Scene {
                         TextColor({colors::TEXT_PRIMARY})
                         Pickable::IGNORE
                     },
-                    @variant: ButtonVariant::Primary,
+                    @variant: PetalsButtonVariant::Primary,
                 }
                 BuildConfirmButton
                 on(on_build_confirm_clicked)
@@ -899,27 +974,27 @@ pub fn toolbar_scene() -> impl Scene {
             WindowDragRegion
             on(on_titlebar_drag_press)
             Children [
-                @FeathersToolButton {
+                @PetalsToolButton {
                     @caption: bsn! { @{icons::button_icon(Icon::House, 14.0)} },
-                    @variant: ButtonVariant::Plain,
+                    @variant: PetalsButtonVariant::Plain,
                 }
                 Tooltip("Back to Projects")
                 on(on_back_to_hub_clicked)
                 --
-                @FeathersToolButton {
+                @PetalsToolButton {
                     @caption: bsn_list! {
                         @{icons::button_icon(Icon::FolderOpen, 13.5)}
                         --
                         Node { margin: UiRect::left(px(5)) }
-                        @caption("Hiraku Project")
+                        @petals_caption("Hiraku Project")
                         ProjectTitleLabel
                     },
-                    @variant: ButtonVariant::Plain,
+                    @variant: PetalsButtonVariant::Plain,
                 }
                 Tooltip("Open Project Directory")
                 on(on_open_project_clicked)
                 --
-                @FeathersToolButton {
+                @PetalsToolButton {
                     @caption: bsn_list! {
                         @{icons::button_icon(Icon::SlidersHorizontal, 13.0)}
                         --
@@ -932,12 +1007,12 @@ pub fn toolbar_scene() -> impl Scene {
                         }
                         Pickable::IGNORE
                     },
-                    @variant: ButtonVariant::Plain,
+                    @variant: PetalsButtonVariant::Plain,
                 }
                 Tooltip("Editor & Project Preferences")
                 on(on_open_preferences_clicked)
                 --
-                @FeathersToolButton {
+                @PetalsToolButton {
                     @caption: bsn_list! {
                         Text("Help")
                         LocalizedText("toolbar.help")
@@ -950,7 +1025,7 @@ pub fn toolbar_scene() -> impl Scene {
                         Node { margin: UiRect::left(px(3)) }
                         @{icons::button_icon(Icon::ChevronDown, 11.5)}
                     },
-                    @variant: ButtonVariant::Plain,
+                    @variant: PetalsButtonVariant::Plain,
                 }
                 HelpToolbarButton
                 Tooltip("Help")
@@ -1101,7 +1176,7 @@ pub fn toolbar_scene() -> impl Scene {
                     ]
                 ]
                 --
-                @FeathersTextInputContainer
+                @PetalsTextInputContainer
                 Node {
                     width: px(164),
                     height: px(24),
@@ -1113,7 +1188,7 @@ pub fn toolbar_scene() -> impl Scene {
                 Children [
                     @{icons::icon(Icon::Search, 12.0, colors::TEXT_MUTED)}
                     --
-                    @FeathersTextInput
+                    @PetalsTextInput
                     SearchInputField
                     InheritableFont {
                         font: fonts::REGULAR,
@@ -1150,35 +1225,35 @@ pub fn toolbar_scene() -> impl Scene {
                 BackgroundColor({colors::PANEL_HEADER_BG})
                 BorderColor::all(colors::PANEL_BORDER)
                 Children [
-                    @FeathersToolButton {
+                    @PetalsToolButton {
                         @caption: bsn! {
                             @{icons::button_icon(Icon::Pause, 13.5)}
                             PlayPauseIcon
                         },
-                        @variant: ButtonVariant::Primary,
+                        @variant: PetalsButtonVariant::Primary,
                     }
                     PlayPauseButton
                     Tooltip("Pause Preview")
                     on(on_play_pause_clicked)
                     --
-                    @FeathersToolButton {
+                    @PetalsToolButton {
                         @caption: bsn! { @{icons::button_icon(Icon::StepForward, 13.5)} },
-                        @variant: ButtonVariant::Normal,
+                        @variant: PetalsButtonVariant::Normal,
                     }
                     StepPlaybackButton
                     Tooltip("Step Next Dialogue")
                     on(on_step_clicked)
                     --
-                    @FeathersToolButton {
+                    @PetalsToolButton {
                         @caption: bsn! { @{icons::button_icon(Icon::FilePlay, 13.5)} },
-                        @variant: ButtonVariant::Normal,
+                        @variant: PetalsButtonVariant::Normal,
                     }
                     Tooltip("Run Active Script")
                     on(on_run_active_script_clicked)
                     --
-                    @FeathersToolButton {
+                    @PetalsToolButton {
                         @caption: bsn! { @{icons::button_icon(Icon::RotateCcw, 13.0)} },
-                        @variant: ButtonVariant::Normal,
+                        @variant: PetalsButtonVariant::Normal,
                     }
                     Tooltip("Restart Project (F5)")
                     on(on_restart_clicked)
@@ -1194,31 +1269,31 @@ pub fn toolbar_scene() -> impl Scene {
                 BackgroundColor({colors::PANEL_BORDER})
                 Pickable::IGNORE
                 --
-                @FeathersToolButton {
+                @PetalsToolButton {
                     @caption: bsn! {
                         @{icons::button_icon_colored(Icon::Undo2, 14.0, colors::TEXT_MUTED.with_alpha(0.35))}
                         UndoButtonIcon
                     },
-                    @variant: ButtonVariant::Plain,
+                    @variant: PetalsButtonVariant::Plain,
                 }
                 UndoButton
                 InteractionDisabled
                 Tooltip("Undo (Cmd+Z)")
                 on(on_undo_clicked)
                 --
-                @FeathersToolButton {
+                @PetalsToolButton {
                     @caption: bsn! {
                         @{icons::button_icon_colored(Icon::Redo2, 14.0, colors::TEXT_MUTED.with_alpha(0.35))}
                         RedoButtonIcon
                     },
-                    @variant: ButtonVariant::Plain,
+                    @variant: PetalsButtonVariant::Plain,
                 }
                 RedoButton
                 InteractionDisabled
                 Tooltip("Redo (Cmd+Shift+Z)")
                 on(on_redo_clicked)
                 --
-                @FeathersToolButton {
+                @PetalsToolButton {
                     @caption: bsn_list! {
                         @{icons::button_icon(Icon::Save, 14.0)}
                         --
@@ -1232,21 +1307,21 @@ pub fn toolbar_scene() -> impl Scene {
                         BackgroundColor({Color::NONE})
                         Pickable::IGNORE
                     },
-                    @variant: ButtonVariant::Normal,
+                    @variant: PetalsButtonVariant::Normal,
                 }
                 Tooltip("Save All Scripts (Cmd+S)")
                 on(on_save_clicked)
                 --
-                @FeathersToolButton {
+                @PetalsToolButton {
                     @caption: bsn! { @{icons::button_icon(Icon::CircleCheck, 14.0)} },
-                    @variant: ButtonVariant::Normal,
+                    @variant: PetalsButtonVariant::Normal,
                 }
                 Tooltip("Check Project Diagnostics")
                 on(on_check_clicked)
                 --
-                @FeathersToolButton {
+                @PetalsToolButton {
                     @caption: bsn! { @{icons::button_icon(Icon::Package, 14.0)} },
-                    @variant: ButtonVariant::Normal,
+                    @variant: PetalsButtonVariant::Normal,
                 }
                 BuildToolbarButton
                 Tooltip("Build")
@@ -1659,6 +1734,33 @@ fn on_build_uastc_toggle_changed(
     redraw.write(RequestRedraw);
 }
 
+fn on_build_uastc_level_press(
+    mut press: On<PointerPress>,
+    q_pills: Query<&BuildUastcLevelPill>,
+    mut popover: ResMut<BuildPopoverState>,
+    mut redraw: MessageWriter<RequestRedraw>,
+) {
+    if press.button != PointerButton::Primary {
+        return;
+    }
+    if let Ok(pill) = q_pills.get(press.event_target()) {
+        popover.uastc_quality = pill.0;
+        popover.volume_dropdown_open = false;
+        press.propagate(false);
+        redraw.write(RequestRedraw);
+    }
+}
+
+fn on_build_uastc_rdo_toggle_changed(
+    ev: On<ValueChange<bool>>,
+    mut popover: ResMut<BuildPopoverState>,
+    mut redraw: MessageWriter<RequestRedraw>,
+) {
+    popover.uastc_rdo = ev.value;
+    popover.volume_dropdown_open = false;
+    redraw.write(RequestRedraw);
+}
+
 fn on_build_bytecode_toggle_changed(
     ev: On<ValueChange<bool>>,
     mut popover: ResMut<BuildPopoverState>,
@@ -1820,6 +1922,8 @@ fn on_build_confirm_clicked(
             }
         };
         let uastc = popover.enable_uastc;
+        let uastc_quality = popover.uastc_quality;
+        let uastc_rdo = popover.uastc_rdo;
         let uastc_cache = true;
         let bytecode = popover.compile_bytecode;
         let av1_crf = match popover.video_quality {
@@ -1844,6 +1948,8 @@ fn on_build_confirm_clicked(
                 ..Default::default()
             },
             uastc,
+            uastc_quality,
+            uastc_rdo,
             uastc_cache,
             bytecode,
             ..Default::default()
@@ -2122,6 +2228,7 @@ struct BuildPopoverQueries<'w, 's> {
             With<BuildOutputDirLabel>,
             Without<BuildConfirmLabel>,
             Without<BuildVolumeDropdownLabel>,
+            Without<BuildUastcSummaryLabel>,
         ),
     >,
     vol_label: Query<
@@ -2131,6 +2238,18 @@ struct BuildPopoverQueries<'w, 's> {
         (
             With<BuildVolumeDropdownLabel>,
             Without<BuildOutputDirLabel>,
+            Without<BuildConfirmLabel>,
+            Without<BuildUastcSummaryLabel>,
+        ),
+    >,
+    uastc_summary_label: Query<
+        'w,
+        's,
+        &'static mut Text,
+        (
+            With<BuildUastcSummaryLabel>,
+            Without<BuildOutputDirLabel>,
+            Without<BuildVolumeDropdownLabel>,
             Without<BuildConfirmLabel>,
         ),
     >,
@@ -2143,11 +2262,27 @@ struct BuildPopoverQueries<'w, 's> {
             &'static mut BorderColor,
         ),
         (
+            Without<BuildUastcLevelPill>,
+            Without<BuildVideoPill>,
+            Without<BuildVolumeOption>,
+        ),
+    >,
+    uastc_level_pills: Query<
+        'w,
+        's,
+        (
+            &'static BuildUastcLevelPill,
+            &'static mut BackgroundColor,
+            &'static mut BorderColor,
+        ),
+        (
+            Without<BuildCompressionPill>,
             Without<BuildVideoPill>,
             Without<BuildVolumeOption>,
         ),
     >,
     uastc_checkbox: Query<'w, 's, (Entity, Has<Checked>), With<BuildUastcCheckbox>>,
+    uastc_rdo_checkbox: Query<'w, 's, (Entity, Has<Checked>), With<BuildUastcRdoCheckbox>>,
     bytecode_checkbox: Query<'w, 's, (Entity, Has<Checked>), With<BuildBytecodeCheckbox>>,
     vol_opts: Query<
         'w,
@@ -2155,6 +2290,7 @@ struct BuildPopoverQueries<'w, 's> {
         (&'static BuildVolumeOption, &'static mut BackgroundColor),
         (
             Without<BuildCompressionPill>,
+            Without<BuildUastcLevelPill>,
             Without<BuildVideoPill>,
         ),
     >,
@@ -2168,6 +2304,7 @@ struct BuildPopoverQueries<'w, 's> {
         ),
         (
             Without<BuildCompressionPill>,
+            Without<BuildUastcLevelPill>,
             Without<BuildVolumeOption>,
         ),
     >,
@@ -2180,6 +2317,7 @@ struct BuildPopoverQueries<'w, 's> {
             With<BuildConfirmLabel>,
             Without<BuildOutputDirLabel>,
             Without<BuildVolumeDropdownLabel>,
+            Without<BuildUastcSummaryLabel>,
         ),
     >,
 }
@@ -2321,6 +2459,26 @@ fn sync_build_popover_ui(
             commands.entity(ent).insert(Checked);
         } else if !popover.enable_uastc && is_checked {
             commands.entity(ent).remove::<Checked>();
+        }
+    }
+    for (pill, mut bg, mut border) in &mut ui.uastc_level_pills {
+        style_pill(pill.0 == popover.uastc_quality, &mut bg, &mut border);
+    }
+    if let Ok((ent, is_checked)) = ui.uastc_rdo_checkbox.single() {
+        if popover.uastc_rdo && !is_checked {
+            commands.entity(ent).insert(Checked);
+        } else if !popover.uastc_rdo && is_checked {
+            commands.entity(ent).remove::<Checked>();
+        }
+    }
+    if let Ok(mut summary) = ui.uastc_summary_label.single_mut() {
+        let desired = if popover.uastc_rdo {
+            format!("{} · RDO", popover.uastc_quality.label())
+        } else {
+            popover.uastc_quality.label().to_string()
+        };
+        if summary.0 != desired {
+            summary.0 = desired;
         }
     }
     if let Ok((ent, is_checked)) = ui.bytecode_checkbox.single() {

@@ -29,6 +29,7 @@ final class GameViewController: UIViewController, UIDocumentPickerDelegate {
     private var displayLink: CADisplayLink?
     private var rustApp: OpaquePointer?
     private var isBackgrounded = false
+    private var pendingWake = false
     private var pendingIncomingURL: URL?
     private var activeSecurityScopedURL: URL?
     private var activePickerStep: PickerStep?
@@ -350,6 +351,7 @@ final class GameViewController: UIViewController, UIDocumentPickerDelegate {
 
     func wakeDisplayLink() {
         guard !isBackgrounded, rustApp != nil else { return }
+        pendingWake = true
         if displayLink?.isPaused == true {
             displayLink?.isPaused = false
         }
@@ -357,11 +359,13 @@ final class GameViewController: UIViewController, UIDocumentPickerDelegate {
 
     @objc private func tick() {
         guard !isBackgrounded, let app = rustApp else {
+            pendingWake = false
             displayLink?.isPaused = true
             return
         }
+        pendingWake = false
         let keepRunning = hiraku_ios_tick(app)
-        if !keepRunning {
+        if !keepRunning && !pendingWake {
             displayLink?.isPaused = true
         }
     }

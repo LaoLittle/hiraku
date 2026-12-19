@@ -522,6 +522,135 @@ impl EditorPalette {
 
         props
     }
+
+    /// Projects this editor palette onto the domain-free [`hiraku_petals::PetalsPalette`]
+    /// consumed by all `Petals*` controls and semantic [`WidgetStyle`] tokens.
+    pub fn to_petals_palette(&self) -> hiraku_petals::PetalsPalette {
+        let (
+            accent,
+            accent_hover,
+            accent_pressed,
+            button_bg,
+            button_bg_hover,
+            button_bg_pressed,
+            button_bg_disabled,
+            button_primary_disabled,
+            button_plain_hover,
+            button_plain_pressed,
+            input_bg,
+        ) = if self.is_dark {
+            (
+                Color::srgb(0.24, 0.52, 0.94),
+                Color::srgb(0.30, 0.58, 0.98),
+                Color::srgb(0.19, 0.44, 0.84),
+                Color::srgb(0.24, 0.255, 0.285),
+                Color::srgb(0.295, 0.315, 0.35),
+                Color::srgb(0.20, 0.215, 0.24),
+                Color::srgba(0.22, 0.235, 0.26, 0.55),
+                Color::srgba(0.24, 0.52, 0.94, 0.40),
+                Color::srgba(0.32, 0.35, 0.42, 0.40),
+                Color::srgba(0.26, 0.29, 0.36, 0.55),
+                self.code_bg,
+            )
+        } else {
+            let solid = Color::srgb(0.895, 0.910, 0.935);
+            (
+                Color::srgb(0.18, 0.48, 0.90),
+                Color::srgb(0.14, 0.42, 0.84),
+                Color::srgb(0.10, 0.36, 0.78),
+                solid,
+                Color::srgb(0.845, 0.868, 0.905),
+                Color::srgb(0.795, 0.825, 0.870),
+                solid.with_alpha(0.55),
+                solid.with_alpha(0.65),
+                Color::srgb(0.905, 0.922, 0.950),
+                Color::srgb(0.855, 0.882, 0.925),
+                Color::srgb(0.995, 0.996, 1.0),
+            )
+        };
+
+        hiraku_petals::PetalsPalette {
+            is_dark: self.is_dark,
+
+            accent,
+            accent_hover,
+            accent_pressed,
+            track_off: self.graph_port_bg,
+            track_off_hover: self.row_hover,
+            border_off: self.panel_border,
+            border_off_hover: self.tab_active_border,
+            knob_on: Color::WHITE,
+            knob_off: self.text_muted,
+            checkmark: Color::WHITE,
+
+            button_bg,
+            button_bg_hover,
+            button_bg_pressed,
+            button_bg_disabled,
+            button_primary_disabled,
+            button_plain_hover,
+            button_plain_pressed,
+            button_text: self.text_primary,
+            button_text_disabled: self.text_primary.with_alpha(0.38),
+            button_primary_text: Color::WHITE,
+            button_primary_text_disabled: Color::srgba(1.0, 1.0, 1.0, 0.48),
+            input_bg,
+            input_text: self.text_primary,
+            input_text_disabled: self.text_primary.with_alpha(0.38),
+            input_cursor: self.code_caret,
+            input_selection: self.code_selection_bg,
+            input_selection_unfocused: self.code_selection_bg.with_alpha(0.24),
+
+            workbench: self.workspace_bg,
+            toolbar: self.toolbar_bg,
+            panel: self.panel_bg,
+            header: self.panel_header_bg,
+            card: self.hub_card_bg,
+            field: self.code_bg,
+            hover: self.row_hover,
+            selected: self.row_selected_bg,
+            chip: self.tab_inactive_bg,
+            pill: self.hub_sidebar_active,
+            notice: self.code_highlight_fn_bg,
+            tip: self.code_highlight_module_bg,
+            warning: self.row_playing_bg,
+            error: self.code_bracket_mismatch_bg,
+            overlay: self.hub_modal_bg,
+            dialog: self.hub_modal_bg,
+            backdrop: self.workspace_bg.with_alpha(0.72),
+            context_menu_bg: if self.is_dark {
+                hiraku_petals::controls::CONTEXT_MENU_DARK_BG
+            } else {
+                self.panel_bg
+            },
+
+            border_workbench: self.panel_border,
+            border_card: self.hub_card_border,
+            border_field_assigned: self.field_assigned_border,
+            border_field_unassigned: self.field_unassigned_border,
+            border_selected: self.row_selected_border,
+            border_notice: self.code_highlight_fn_border,
+            border_tip: self.code_highlight_module_border,
+            border_warning: self.row_playing_border,
+            border_error: self.code_bracket_mismatch_border,
+            border_overlay: self.hub_modal_border,
+            border_dialog: self.hub_modal_border,
+
+            text_primary: self.text_primary,
+            text_muted: self.text_muted,
+            text_comment: self.text_comment,
+            text_placeholder: self.field_unassigned_text,
+            text_accent: self.syn_function,
+            text_success: self.syn_module,
+            text_warning: self.syn_interpolation,
+            text_error: self.syn_error,
+            text_danger: if self.is_dark {
+                colors::ERROR_RED
+            } else {
+                self.syn_error
+            },
+        }
+    }
 }
 
 /// Central theme manager & extensible registry resource.
@@ -667,37 +796,13 @@ pub fn color_to_linear_vec4(color: Color) -> Vec4 {
 /// Used on visual theme thumbnail preview swatches and fixed-contrast badges so Dark/Bright
 /// miniature previews stay faithful regardless of which editor theme is currently active.
 #[derive(Component, Default, Clone, Copy, Debug)]
+#[require(hiraku_petals::PetalsThemeLocked)]
 pub struct ThemeLockedColor;
 
 /// Colors are resolved from explicit semantic slots, independent of their previous RGB.
-#[derive(Component, Clone, Copy, Debug, Default)]
-pub struct ThemeTokenManaged;
+pub type ThemeTokenManaged = hiraku_petals::PetalsThemeManaged;
 
 pub use crate::ui::widgets::tokens::{BorderToken, SurfaceToken, TextToken, WidgetStyle};
-
-fn sync_widget_styles(
-    mut commands: Commands,
-    theme: Res<ThemeManager>,
-    mut revision: Local<Option<u64>>,
-    styles: Query<(Entity, Ref<WidgetStyle>), Without<ThemeLockedColor>>,
-) {
-    let switched = revision.replace(theme.revision) != Some(theme.revision);
-    for (entity, style) in &styles {
-        if !switched && !style.is_changed() {
-            continue;
-        }
-        let mut target = commands.entity(entity);
-        if let Some(token) = style.surface {
-            target.insert(BackgroundColor(token.resolve(&theme.active)));
-        }
-        if let Some(token) = style.border {
-            target.insert(BorderColor::all(token.resolve(&theme.active)));
-        }
-        if let Some(token) = style.text {
-            target.insert(TextColor(token.resolve(&theme.active)));
-        }
-    }
-}
 
 #[derive(Resource)]
 struct ThemeSyncTracker {
@@ -720,11 +825,16 @@ pub struct EditorThemePlugin;
 
 impl Plugin for EditorThemePlugin {
     fn build(&self, app: &mut App) {
+        if !app.is_plugin_added::<hiraku_petals::PetalsThemePlugin>() {
+            app.add_plugins(hiraku_petals::PetalsThemePlugin);
+        }
         app.init_resource::<ThemeSyncTracker>()
             .add_systems(Update, track_system_window_theme)
             .add_systems(
                 PostUpdate,
-                (sync_editor_theme_colors, sync_widget_styles).before(UiSystems::Prepare),
+                sync_editor_theme_colors
+                    .before(hiraku_petals::PetalsThemeSystems::ApplyWidgetStyles)
+                    .before(UiSystems::Prepare),
             );
     }
 }
@@ -820,7 +930,6 @@ fn sync_editor_theme_colors(
                 Without<ThemeBackgroundColor>,
                 Without<ThemeLockedColor>,
                 Without<ThemeTokenManaged>,
-                Without<hiraku_petals::PetalsThemeManaged>,
             ),
         >,
         Query<
@@ -830,7 +939,6 @@ fn sync_editor_theme_colors(
                 Without<ThemeBackgroundColor>,
                 Without<ThemeLockedColor>,
                 Without<ThemeTokenManaged>,
-                Without<hiraku_petals::PetalsThemeManaged>,
             ),
         >,
     )>,
@@ -841,7 +949,6 @@ fn sync_editor_theme_colors(
                 Without<ThemeBorderColor>,
                 Without<ThemeLockedColor>,
                 Without<ThemeTokenManaged>,
-                Without<hiraku_petals::PetalsThemeManaged>,
             ),
         >,
         Query<
@@ -851,7 +958,6 @@ fn sync_editor_theme_colors(
                 Without<ThemeBorderColor>,
                 Without<ThemeLockedColor>,
                 Without<ThemeTokenManaged>,
-                Without<hiraku_petals::PetalsThemeManaged>,
             ),
         >,
     )>,
@@ -863,7 +969,6 @@ fn sync_editor_theme_colors(
                 Without<ThemedText>,
                 Without<ThemeLockedColor>,
                 Without<ThemeTokenManaged>,
-                Without<hiraku_petals::PetalsThemeManaged>,
             ),
         >,
         Query<
@@ -874,7 +979,6 @@ fn sync_editor_theme_colors(
                 Without<ThemedText>,
                 Without<ThemeLockedColor>,
                 Without<ThemeTokenManaged>,
-                Without<hiraku_petals::PetalsThemeManaged>,
             ),
         >,
     )>,
@@ -886,14 +990,7 @@ fn sync_editor_theme_colors(
         ui_theme.0 = theme.active.to_feathers_theme();
         clear_color.0 = theme.active.workspace_bg;
         if let Some(petals) = petals_palette.as_deref_mut() {
-            let p = &theme.active;
-            petals.track_off = p.graph_port_bg;
-            petals.track_off_hover = p.row_hover;
-            petals.border_off = p.panel_border;
-            petals.border_off_hover = p.tab_active_border;
-            petals.knob_off = p.text_muted;
-            petals.text_primary = p.text_primary;
-            petals.text_muted = p.text_muted;
+            *petals = theme.active.to_petals_palette();
         }
 
         // `bevy_feathers::theme::update_theme` refreshes `ThemeBackgroundColor`,

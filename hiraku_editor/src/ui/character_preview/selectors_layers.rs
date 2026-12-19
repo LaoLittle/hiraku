@@ -228,26 +228,26 @@ pub(super) fn rebuild_character_selector_ui(
                     column_gap: px(4),
                 }
                 Children [
-                    @FeathersToolButton {
+                    @PetalsToolButton {
                         @caption: bsn_list! {
                             @{icons::button_icon(Icon::Save, 11.0)}
                             --
                             Node { margin: UiRect::left(px(3)) }
-                            @caption("Save Stack as Expr")
+                            @petals_caption("Save Stack as Expr")
                         },
-                        @variant: ButtonVariant::Plain,
+                        @variant: PetalsButtonVariant::Plain,
                     }
                     Tooltip("Save active pose stack as a reusable expression in Composer")
                     on(on_save_stack_as_expr_clicked)
                     --
-                    @FeathersToolButton {
+                    @PetalsToolButton {
                         @caption: bsn_list! {
                             @{icons::button_icon(Icon::RotateCcw, 11.5)}
                             --
                             Node { margin: UiRect::left(px(4)) }
-                            @caption("Reset")
+                            @petals_caption("Reset")
                         },
-                        @variant: ButtonVariant::Plain,
+                        @variant: PetalsButtonVariant::Plain,
                     }
                     Tooltip("Clear pose stack and reset to character basis")
                     on(on_reset_poses)

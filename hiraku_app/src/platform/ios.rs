@@ -153,15 +153,21 @@ pub extern "C" fn hiraku_ios_create(
             }),
     );
 
+    app.add_plugins(IosWindowBridgePlugin);
+
     if let Some(wake_fn) = wake_fn {
         let ctx = SendWakeContext(wake_ctx);
+        let wake_flag = app
+            .world()
+            .resource::<IosRedrawLatch>()
+            .external_wake_flag();
         app.insert_resource(HostWaker(Arc::new(move || {
+            wake_flag.store(true, std::sync::atomic::Ordering::Release);
             let ctx = &ctx;
             wake_fn(ctx.0);
         })));
     }
 
-    app.add_plugins(IosWindowBridgePlugin);
     app.add_plugins(HirakuPluginGroup);
     app.add_plugins(crate::HirakuPresentationPlugin);
 

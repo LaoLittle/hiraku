@@ -440,7 +440,7 @@ pub(super) fn sync_command_context_menu_ui(
             let init_filter = menu.filter.clone();
             let filter_input = commands
                 .spawn_scene(bsn! {
-                    @FeathersTextInput
+                    @PetalsTextInput
                     CommandPickerFilterInput
                     InheritableFont {
                         font: fonts::REGULAR,
@@ -458,7 +458,7 @@ pub(super) fn sync_command_context_menu_ui(
                 .id();
             let filter_bar = commands
                 .spawn_scene(bsn! {
-                    @FeathersTextInputContainer
+                    @PetalsTextInputContainer
                     Node {
                         width: px(290),
                         height: px(26),
@@ -470,7 +470,6 @@ pub(super) fn sync_command_context_menu_ui(
                         border: UiRect::all(px(1)),
                         border_radius: BorderRadius::all(px(5)),
                     }
-                    BorderColor::all(colors::PANEL_BORDER)
                     Children [
                         @{icons::icon(Icon::Search, 12.0, colors::TEXT_MUTED)}
                     ]

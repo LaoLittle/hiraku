@@ -21,7 +21,7 @@ use crate::model::ui_document::{
 use crate::theme::colors;
 use crate::ui::multi_window::{DetachablePanel, PanelWindowQuery};
 use bevy::feathers::constants::fonts;
-use bevy::feathers::controls::{FeathersTextInput, FeathersTextInputContainer};
+use hiraku_petals::{PetalsTextInput, PetalsTextInputContainer};
 use bevy::picking::cursor::EntityCursor;
 use bevy::prelude::*;
 use bevy::text::FontSourceTemplate;
@@ -547,7 +547,7 @@ pub(super) fn rebuild_left_pane(
     let custom_name_seed = state.custom_screen_name.clone();
     let name_input_box = commands
         .spawn_scene(bsn! {
-            @FeathersTextInputContainer
+            @PetalsTextInputContainer
             Node {
                 flex_grow: 1.0,
                 flex_basis: px(0),
@@ -556,7 +556,7 @@ pub(super) fn rebuild_left_pane(
                 align_items: AlignItems::Center,
             }
             Children [
-                @FeathersTextInput
+                @PetalsTextInput
                 UiDraftInput(UiDraftField::CustomScreenName)
                 on(on_ui_draft_input_changed)
             ]

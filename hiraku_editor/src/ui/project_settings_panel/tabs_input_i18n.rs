@@ -208,9 +208,9 @@ pub(super) fn build_localization_tab(
             );
             let rm_btn = commands
                 .spawn_scene(bsn! {
-                    @FeathersToolButton {
+                    @PetalsToolButton {
                         @caption: bsn! { @{icons::button_icon(Icon::Trash2, 12.0)} },
-                        @variant: ButtonVariant::Plain,
+                        @variant: PetalsButtonVariant::Plain,
                     }
                     Tooltip("Remove Language")
                 })
@@ -260,9 +260,9 @@ pub(super) fn build_localization_tab(
         );
         let add_btn = commands
             .spawn_scene(bsn! {
-                @FeathersButton {
-                    @caption: bsn! { @caption("+ Add") },
-                    @variant: ButtonVariant::Normal,
+                @PetalsButton {
+                    @caption: bsn! { @petals_caption("+ Add") },
+                    @variant: PetalsButtonVariant::Normal,
                 }
                 on(on_add_lang_clicked)
             })

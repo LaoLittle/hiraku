@@ -382,25 +382,25 @@ fn spawn_empty_projects_state(commands: &mut Commands, parent: Entity, palette: 
                     margin: UiRect::top(px(10)),
                 }
                 Children [
-                    @FeathersButton {
+                    @PetalsButton {
                         @caption: bsn_list! {
                             @{icons::button_icon(Icon::FolderOpen, 14.0)}
                             --
                             Node { margin: UiRect::left(px(6)) }
-                            @caption("Import project")
+                            @petals_caption("Import project")
                         },
-                        @variant: ButtonVariant::Normal,
+                        @variant: PetalsButtonVariant::Normal,
                     }
                     on(on_import_project_clicked)
                     --
-                    @FeathersButton {
+                    @PetalsButton {
                         @caption: bsn_list! {
                             @{icons::button_icon(Icon::Plus, 14.0)}
                             --
                             Node { margin: UiRect::left(px(5)) }
-                            @caption("New project")
+                            @petals_caption("New project")
                         },
-                        @variant: ButtonVariant::Primary,
+                        @variant: PetalsButtonVariant::Primary,
                     }
                     on(on_open_new_modal_clicked)
                 ]

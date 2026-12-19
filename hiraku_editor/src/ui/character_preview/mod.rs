@@ -37,11 +37,6 @@ use bevy::{
     ecs::system::SystemParam,
     feathers::{
         constants::{fonts, size},
-        controls::{
-            ButtonVariant, FeathersButton, FeathersTextInput, FeathersTextInputContainer,
-            FeathersToolButton,
-        },
-        display::caption,
         font_styles::InheritableFont,
     },
     image::{CompressedImageFormats, ImageSampler, ImageType},
@@ -53,6 +48,10 @@ use bevy::{
     text::{EditableText, FontSourceTemplate, TextEditChange},
     ui_widgets::Activate,
     window::{RequestRedraw, SystemCursorIcon},
+};
+use hiraku_petals::{
+    PetalsButton, PetalsButtonVariant, PetalsTextInput, PetalsTextInputContainer, PetalsToolButton,
+    petals_caption,
 };
 use hiraku_engine::authoring::{
     AuthoringPreviewCatalog, CharacterPoseGroup, CharacterPreviewLayer, CharacterPreviewMask,

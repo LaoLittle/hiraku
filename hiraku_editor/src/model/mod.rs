@@ -24,7 +24,7 @@ pub use asset_import::{
     import_movie, import_psd, import_texture, normalize_asset_slug, refresh_project_after_import,
     resolve_project_asset_dirs, toggle_movie_alpha_layout,
 };
-pub use hdp_build::{HdpBuildOptions, HdpBuildReport, build_hdp_package};
+pub use hdp_build::{HdpBuildOptions, HdpBuildReport, UastcQualityPreset, build_hdp_package};
 pub use psd::{PsdCacheSyncResult, sync_project_psd_caches};
 pub use async_tasks::{
     ActiveTaskCandidate, ProjectFunctionSig, ProjectParamSig, TaskBindingAnalysis, TaskHandleInfo,

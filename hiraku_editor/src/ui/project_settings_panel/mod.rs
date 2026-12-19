@@ -27,8 +27,6 @@ use bevy::{
     app::PropagateOver,
     feathers::{
         constants::{fonts, size},
-        controls::{ButtonVariant, FeathersButton, FeathersToolButton},
-        display::caption,
         theme::ThemedText,
     },
     picking::cursor::EntityCursor,
@@ -37,6 +35,7 @@ use bevy::{
     ui_widgets::{Activate, ScrollArea},
     window::{RequestRedraw, SystemCursorIcon},
 };
+use hiraku_petals::{PetalsButton, PetalsButtonVariant, PetalsToolButton, petals_caption};
 
 use crate::i18n::{LanguageState, LocalizedText, tr};
 use crate::icons::{self, Icon};

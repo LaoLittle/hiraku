@@ -16,10 +16,7 @@ use std::collections::HashMap;
 use bevy::{
     camera::{ComputedCameraValues, RenderTarget, RenderTargetInfo, visibility::RenderLayers},
     ecs::system::SystemParam,
-    feathers::{
-        constants::fonts,
-        controls::{ButtonVariant, FeathersToolButton},
-    },
+    feathers::constants::fonts,
     picking::cursor::EntityCursor,
     prelude::*,
     text::{EditableText, FontSourceTemplate, TextLayoutInfo},
@@ -30,6 +27,7 @@ use bevy::{
         WindowCreated, WindowRef, WindowScaleFactorChanged,
     },
 };
+use hiraku_petals::{PetalsButtonVariant, PetalsToolButton};
 
 use crate::i18n::tr;
 use crate::icons::{self, Icon};
@@ -264,7 +262,7 @@ impl<'w, 's> PanelWindowQuery<'w, 's> {
     }
 }
 
-/// Observer helper wired to any `@FeathersToolButton` carrying `DetachPanelButton(panel)`.
+/// Observer helper wired to any `@PetalsToolButton` carrying `DetachPanelButton(panel)`.
 pub fn on_toggle_detach_panel_clicked(
     activate: On<Activate>,
     q_btns: Query<&DetachPanelButton>,
@@ -537,9 +535,9 @@ fn spawn_secondary_window_shell(
                             align_items: AlignItems::Center,
                         }
                         Children [
-                            @FeathersToolButton {
+                            @PetalsToolButton {
                                 @caption: bsn! { @{icons::button_icon(Icon::ArrowDownLeft, 13.0)} },
-                                @variant: ButtonVariant::Plain,
+                                @variant: PetalsButtonVariant::Plain,
                             }
                             DetachPanelButton(panel)
                             Tooltip("Dock Back to Main Window")

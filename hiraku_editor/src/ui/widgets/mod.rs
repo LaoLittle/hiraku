@@ -1,4 +1,5 @@
-//! Composite controls. Spawn directly in exclusive systems or queue a World closure.
+//! Editor widgets and domain-coupled form controls layered on top of `hiraku_petals`.
+
 pub mod collapsible_section;
 pub mod context_menu;
 pub mod dialog_shell;
@@ -68,144 +69,42 @@ pub use tokens::{
 };
 pub use value_controls::{NumberConstraints, validate_number_raw};
 
-use crate::{
-    icons::{Icon, LUCIDE_FONT, LucideIconGlyph},
-    ui::multi_window::DialogOpenUpdateSet,
+use crate::ui::multi_window::DialogOpenUpdateSet;
+use bevy::prelude::*;
+use hiraku_petals::{
+    OverlayViewportResolver, PetalsControlsPlugin, PetalsOverlaySystems, PetalsThemePlugin,
 };
-use bevy::{
-    feathers::constants::fonts,
-    input::mouse::MouseScrollPixelsPerLine,
-    input_focus::{InputFocus, tab_navigation::TabIndex},
-    prelude::*,
-    text::{FontSize, FontSource},
-    ui::{InteractionDisabled, UiSystems},
+
+#[allow(unused_imports)]
+pub(crate) use crate::icons::Icon;
+#[allow(unused_imports)]
+pub(crate) use hiraku_petals::controls::helpers::{
+    button, column, font_from, frame, glyph, horizontal, is_within, label, set_disabled, visible,
+    widget_font,
 };
 
 pub struct EditorWidgetsPlugin;
+
 impl Plugin for EditorWidgetsPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<InputFocus>()
-            .init_resource::<MouseScrollPixelsPerLine>()
-            .init_resource::<OverlayStack>()
-            .add_observer(on_scroll_container_pointer_scroll)
+        if !app.is_plugin_added::<PetalsThemePlugin>() {
+            app.add_plugins(PetalsThemePlugin);
+        }
+        if !app.is_plugin_added::<PetalsControlsPlugin>() {
+            app.add_plugins(PetalsControlsPlugin);
+        }
+        app.insert_resource(OverlayViewportResolver(overlay::overlay_viewport))
+            .configure_sets(
+                Update,
+                PetalsOverlaySystems::Escape.in_set(DialogOpenUpdateSet),
+            )
             .add_systems(
                 Update,
-                (
-                    overlay::escape_overlays,
-                    dialog_shell::escape_dialogs,
-                    sync_dialog_shells,
-                )
+                (dialog_shell::escape_dialogs, sync_dialog_shells)
                     .chain()
+                    .after(PetalsOverlaySystems::Escape)
                     .in_set(DialogOpenUpdateSet),
             )
-            .add_systems(Update, property_form::retry_after_blur)
-            .add_systems(
-                PostUpdate,
-                text_field::sync_placeholders.before(UiSystems::Prepare),
-            );
+            .add_systems(Update, property_form::retry_after_blur);
     }
-}
-
-fn visible(show: bool) -> Display {
-    if show { Display::Flex } else { Display::None }
-}
-fn column() -> Node {
-    Node {
-        flex_direction: FlexDirection::Column,
-        row_gap: px(GAP),
-        ..default()
-    }
-}
-fn horizontal() -> Node {
-    Node {
-        column_gap: px(GAP),
-        row_gap: px(GAP),
-        align_items: AlignItems::Center,
-        ..default()
-    }
-}
-fn frame() -> Node {
-    Node {
-        column_gap: px(GAP),
-        row_gap: px(GAP),
-        padding: UiRect::axes(px(GAP), px(4)),
-        border: UiRect::all(px(1)),
-        border_radius: BorderRadius::all(px(RADIUS)),
-        ..default()
-    }
-}
-fn button(world: &mut World, parent: Entity, active: bool, disabled: bool) -> Entity {
-    let e = world
-        .spawn((
-            ChildOf(parent),
-            bevy::ui_widgets::Button,
-            TabIndex(0),
-            Node {
-                align_items: AlignItems::Center,
-                justify_content: JustifyContent::Center,
-                min_height: px(26),
-                flex_shrink: 0.,
-                ..frame()
-            },
-            WidgetStyle::chip(active),
-        ))
-        .id();
-    set_disabled(world, e, disabled);
-    e
-}
-fn set_disabled(world: &mut World, entity: Entity, disabled: bool) {
-    if disabled {
-        world.entity_mut(entity).insert(InteractionDisabled);
-    } else {
-        world.entity_mut(entity).remove::<InteractionDisabled>();
-    }
-}
-fn is_within(world: &World, mut node: Entity, ancestor: Entity) -> bool {
-    while node != ancestor {
-        let Some(parent) = world.get::<ChildOf>(node) else {
-            return false;
-        };
-        node = parent.parent();
-    }
-    true
-}
-
-fn font_from(world: &World, path: &'static str, size: f32) -> TextFont {
-    let font = world
-        .get_resource::<AssetServer>()
-        .map(|assets| FontSource::Handle(assets.load(path)))
-        .unwrap_or_default();
-    TextFont {
-        font,
-        font_size: FontSize::Px(size),
-        ..default()
-    }
-}
-fn widget_font(world: &World, mono: bool, size: f32) -> TextFont {
-    font_from(world, if mono { fonts::MONO } else { fonts::REGULAR }, size)
-}
-fn label(world: &mut World, parent: Entity, text: &str, ink: TextToken) -> Entity {
-    let font = widget_font(world, false, BODY_SIZE);
-    world
-        .spawn((
-            ChildOf(parent),
-            Text::new(text),
-            font,
-            WidgetStyle::ink(ink),
-            Pickable::IGNORE,
-        ))
-        .id()
-}
-fn glyph(world: &mut World, parent: Entity, icon: Icon, ink: TextToken) -> Entity {
-    let font = font_from(world, LUCIDE_FONT, TITLE_SIZE);
-    world
-        .spawn((
-            ChildOf(parent),
-            Text::new(String::from(icon.unicode())),
-            font,
-            LucideIconGlyph,
-            WidgetStyle::ink(ink),
-            Pickable::IGNORE,
-        ))
-        .id()
 }

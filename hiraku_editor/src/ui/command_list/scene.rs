@@ -73,9 +73,9 @@ pub fn command_list_panel_scene() -> impl Scene {
                     ]
                 ]
                 --
-                @FeathersToolButton {
+                @PetalsToolButton {
                     @caption: bsn! { @{icons::button_icon(Icon::Plus, 14.0)} },
-                    @variant: ButtonVariant::Plain,
+                    @variant: PetalsButtonVariant::Plain,
                 }
                 Tooltip("New Script")
                 on(on_new_script_clicked)

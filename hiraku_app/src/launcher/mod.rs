@@ -521,6 +521,9 @@ fn execute_pending_launch(world: &mut World) {
             ui::teardown_launcher(world);
             world.insert_resource(AppStage::Game);
             world.write_message(RequestRedraw);
+            if let Some(mut latch) = world.get_resource_mut::<crate::platform::ios_bridge::IosRedrawLatch>() {
+                latch.arm_warmup(3);
+            }
         }
         Err(error) => {
             if let Some(mut state) = world.get_resource_mut::<ui::LauncherState>() {

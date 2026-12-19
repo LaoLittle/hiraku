@@ -78,14 +78,14 @@ pub fn characters_workspace_scene() -> impl Scene {
                     Children [
                         @crate::ui::character_composer::char_new_button_scene()
                         --
-                        @FeathersToolButton {
+                        @PetalsToolButton {
                             @caption: bsn_list! {
                                 @{icons::button_icon(Icon::Plus, 12.5)}
                                 --
                                 Node { margin: UiRect::left(px(4)) }
-                                @caption("Import")
+                                @petals_caption("Import")
                             },
-                            @variant: ButtonVariant::Normal,
+                            @variant: PetalsButtonVariant::Normal,
                         }
                         Tooltip("Import .char.hson character bundle")
                         on(on_import_character_clicked)
@@ -126,7 +126,7 @@ pub fn characters_workspace_scene() -> impl Scene {
                         }
                         TextColor({colors::TEXT_MUTED})
                         --
-                        @FeathersTextInputContainer
+                        @PetalsTextInputContainer
                         Node {
                             flex_grow: 1.0,
                             flex_basis: px(0),
@@ -135,9 +135,8 @@ pub fn characters_workspace_scene() -> impl Scene {
                             border: UiRect::all(px(1)),
                             border_radius: BorderRadius::all(px(4)),
                         }
-                        BorderColor::all(colors::PANEL_BORDER)
                         Children [
-                            @FeathersTextInput
+                            @PetalsTextInput
                             CharRosterSearchInput
                             InheritableFont {
                                 font: fonts::MONO,
@@ -164,7 +163,7 @@ pub fn characters_workspace_scene() -> impl Scene {
                         }
                         TextColor({colors::TEXT_MUTED})
                         --
-                        @FeathersTextInputContainer
+                        @PetalsTextInputContainer
                         Node {
                             flex_grow: 1.0,
                             flex_basis: px(0),
@@ -173,9 +172,8 @@ pub fn characters_workspace_scene() -> impl Scene {
                             border: UiRect::all(px(1)),
                             border_radius: BorderRadius::all(px(4)),
                         }
-                        BorderColor::all(colors::PANEL_BORDER)
                         Children [
-                            @FeathersTextInput
+                            @PetalsTextInput
                             CharPoseSearchInput
                             InheritableFont {
                                 font: fonts::MONO,
@@ -285,74 +283,74 @@ pub fn characters_workspace_scene() -> impl Scene {
                         }
                         CharAnimControlsRow
                         Children [
-                            @FeathersToolButton {
+                            @PetalsToolButton {
                                 @caption: bsn! {
                                     @{icons::button_icon(Icon::Pause, 12.5)}
                                     CharPlayPauseIcon
                                 },
-                                @variant: ButtonVariant::Plain,
+                                @variant: PetalsButtonVariant::Plain,
                             }
                             Tooltip("Play / Pause Character Animation")
                             on(on_toggle_preview_paused)
                             --
-                            @FeathersToolButton {
+                            @PetalsToolButton {
                                 @caption: bsn! { @{icons::button_icon(Icon::RotateCcw, 12.5)} },
-                                @variant: ButtonVariant::Plain,
+                                @variant: PetalsButtonVariant::Plain,
                             }
                             Tooltip("Replay Active Motion from Start")
                             on(on_replay_preview_motion)
                         ]
                         --
-                        @FeathersToolButton {
+                        @PetalsToolButton {
                             @caption: bsn_list! {
                                 @{icons::button_icon(Icon::LayoutGrid, 12.5)}
                                 --
                                 Node { margin: UiRect::left(px(4)) }
-                                @caption("Checker")
+                                @petals_caption("Checker")
                                 CharBackdropLabel
                             },
-                            @variant: ButtonVariant::Plain,
+                            @variant: PetalsButtonVariant::Plain,
                         }
                         Tooltip("Cycle Backdrop (Checker / Dark / Light)")
                         on(on_cycle_backdrop)
                         --
-                        @FeathersToolButton {
+                        @PetalsToolButton {
                             @caption: bsn! { @{icons::button_icon(Icon::ZoomOut, 12.5)} },
-                            @variant: ButtonVariant::Plain,
+                            @variant: PetalsButtonVariant::Plain,
                         }
                         Tooltip("Zoom Out")
                         on(on_zoom_out)
                         --
-                        @FeathersToolButton {
+                        @PetalsToolButton {
                             @caption: bsn! {
-                                @caption("Fit")
+                                @petals_caption("Fit")
                                 CharZoomLabel
                             },
-                            @variant: ButtonVariant::Plain,
+                            @variant: PetalsButtonVariant::Plain,
                         }
                         Tooltip("Reset View (Fit, Pan & 3D Orbit)")
                         on(on_zoom_fit)
                         --
-                        @FeathersToolButton {
+                        @PetalsToolButton {
                             @caption: bsn! { @{icons::button_icon(Icon::ZoomIn, 12.5)} },
-                            @variant: ButtonVariant::Plain,
+                            @variant: PetalsButtonVariant::Plain,
                         }
                         Tooltip("Zoom In")
                         on(on_zoom_in)
                         --
-                        @FeathersToolButton {
+                        @PetalsToolButton {
                             @caption: bsn! { @{icons::button_icon(Icon::RefreshCw, 12.5)} },
-                            @variant: ButtonVariant::Plain,
+                            @variant: PetalsButtonVariant::Plain,
                         }
                         Tooltip("Reload Character Assets from Disk")
                         on(on_reload_catalog)
                         --
-                        @FeathersToolButton {
+                        @PetalsToolButton {
                             @caption: bsn! {
                                 @{icons::button_icon(Icon::ExternalLink, 12.5)}
                                 DetachPanelIcon(DetachablePanel::Characters)
                             },
-                            @variant: ButtonVariant::Plain,
+                            @variant: PetalsButtonVariant::Plain,
                         }
                         DetachPanelButton(DetachablePanel::Characters)
                         Tooltip("Pop Out to Separate OS Window")
@@ -550,14 +548,14 @@ pub fn characters_workspace_scene() -> impl Scene {
                             Pickable::IGNORE
                         ]
                         --
-                        @FeathersButton {
+                        @PetalsButton {
                             @caption: bsn_list! {
                                 @{icons::button_icon(Icon::Plus, 12.5)}
                                 --
                                 Node { margin: UiRect::left(px(5)) }
-                                @caption("Insert to Script")
+                                @petals_caption("Insert to Script")
                             },
-                            @variant: ButtonVariant::Primary,
+                            @variant: PetalsButtonVariant::Primary,
                         }
                         Tooltip("Insert into Script")
                         on(on_insert_char_snippet)
@@ -582,32 +580,32 @@ pub fn characters_workspace_scene() -> impl Scene {
                             row_gap: px(5),
                         }
                         Children [
-                            @FeathersToolButton {
+                            @PetalsToolButton {
                                 @caption: bsn! {
-                                    @caption(".show(): On")
+                                    @petals_caption(".show(): On")
                                     CharOptShowLabel
                                 },
-                                @variant: ButtonVariant::Normal,
+                                @variant: PetalsButtonVariant::Normal,
                             }
                             Tooltip("Toggle appending .show() to the HKS snippet")
                             on(on_toggle_opt_show)
                             --
-                            @FeathersToolButton {
+                            @PetalsToolButton {
                                 @caption: bsn! {
-                                    @caption("At: Off")
+                                    @petals_caption("At: Off")
                                     CharOptAtLabel
                                 },
-                                @variant: ButtonVariant::Normal,
+                                @variant: PetalsButtonVariant::Normal,
                             }
                             Tooltip("Cycle .at(...) placement preset")
                             on(on_cycle_opt_at)
                             --
-                            @FeathersToolButton {
+                            @PetalsToolButton {
                                 @caption: bsn! {
-                                    @caption("Scale: Off")
+                                    @petals_caption("Scale: Off")
                                     CharOptScaleLabel
                                 },
-                                @variant: ButtonVariant::Normal,
+                                @variant: PetalsButtonVariant::Normal,
                             }
                             Tooltip("Cycle .scale(...) preset")
                             on(on_cycle_opt_scale)
@@ -643,15 +641,15 @@ pub fn characters_workspace_scene() -> impl Scene {
                             justify_content: JustifyContent::FlexEnd,
                         }
                         Children [
-                            @FeathersButton {
+                            @PetalsButton {
                                 @caption: bsn_list! {
                                     @{icons::button_icon(Icon::Copy, 12.5)}
                                     --
                                     Node { margin: UiRect::left(px(5)) }
-                                    @caption("Copy HKS")
+                                    @petals_caption("Copy HKS")
                                     CharCopyBtnLabel
                                 },
-                                @variant: ButtonVariant::Normal,
+                                @variant: PetalsButtonVariant::Normal,
                             }
                             Tooltip("Copy HKS snippet to clipboard")
                             on(on_copy_char_snippet)

@@ -1,6 +1,5 @@
 use bevy::feathers::constants::{fonts, size};
-use bevy::feathers::controls::{ButtonVariant, FeathersButton, FeathersToolButton};
-use bevy::feathers::display::caption;
+use hiraku_petals::{PetalsButton, PetalsButtonVariant, PetalsToolButton, petals_caption};
 use bevy::picking::cursor::EntityCursor;
 use bevy::prelude::*;
 use bevy::text::FontSourceTemplate;
@@ -93,16 +92,16 @@ pub fn inspector_panel_scene() -> impl Scene {
                     column_gap: px(4),
                 }
                 Children [
-                    @FeathersToolButton {
+                    @PetalsToolButton {
                         @caption: bsn! { @{icons::button_icon(Icon::Code, 13.5)} },
-                        @variant: ButtonVariant::Normal,
+                        @variant: PetalsButtonVariant::Normal,
                     }
                     Tooltip("Command Inspector")
                     on(on_select_command_tab)
                     --
-                    @FeathersToolButton {
+                    @PetalsToolButton {
                         @caption: bsn! { @{icons::button_icon(Icon::FolderTree, 13.5)} },
-                        @variant: ButtonVariant::Plain,
+                        @variant: PetalsButtonVariant::Plain,
                     }
                     Tooltip("Project Overview & Diagnostics")
                     on(on_select_project_tab)
@@ -477,9 +476,9 @@ fn spawn_inspector_header(
                 }
                 TextColor({colors::TEXT_MUTED})
                 --
-                @FeathersToolButton {
+                @PetalsToolButton {
                     @caption: bsn! { @{icons::button_icon_colored(Icon::Play, 12.0, colors::PLAY_GREEN)} },
-                    @variant: ButtonVariant::Plain,
+                    @variant: PetalsButtonVariant::Plain,
                 }
                 Tooltip("Play Preview from This Command (Shift+F5)")
                 on(on_play_from_selected_command)
@@ -610,9 +609,9 @@ fn spawn_command_extras(
                         column_gap: px(6),
                     }
                     Children [
-                        @FeathersButton {
-                            @caption: bsn! { @caption("+ Add Choice Option") },
-                            @variant: ButtonVariant::Primary,
+                        @PetalsButton {
+                            @caption: bsn! { @petals_caption("+ Add Choice Option") },
+                            @variant: PetalsButtonVariant::Primary,
                         }
                         Tooltip("Add Choice Option")
                         on(on_add_choice_option_clicked)
@@ -632,23 +631,23 @@ fn spawn_command_extras(
                         column_gap: px(6),
                     }
                     Children [
-                        @FeathersToolButton {
+                        @PetalsToolButton {
                             @caption: bsn! { @{icons::button_icon(Icon::Plus, 13.0)} },
-                            @variant: ButtonVariant::Normal,
+                            @variant: PetalsButtonVariant::Normal,
                         }
                         Tooltip("Add Sibling Option")
                         on(on_add_choice_option_clicked)
                         --
-                        @FeathersToolButton {
+                        @PetalsToolButton {
                             @caption: bsn! { @{icons::button_icon(Icon::MessageSquare, 13.0)} },
-                            @variant: ButtonVariant::Normal,
+                            @variant: PetalsButtonVariant::Normal,
                         }
                         Tooltip("Add Dialogue Inside Option")
                         on(on_add_option_dialogue_clicked)
                         --
-                        @FeathersToolButton {
+                        @PetalsToolButton {
                             @caption: bsn! { @{icons::button_icon(Icon::ArrowRight, 13.0)} },
-                            @variant: ButtonVariant::Normal,
+                            @variant: PetalsButtonVariant::Normal,
                         }
                         Tooltip("Add Goto Inside Option")
                         on(on_add_option_goto_clicked)
@@ -681,16 +680,16 @@ fn spawn_command_extras(
                         column_gap: px(6),
                     }
                     Children [
-                        @FeathersToolButton {
+                        @PetalsToolButton {
                             @caption: bsn! { @{icons::button_icon(Icon::MessageSquare, 13.0)} },
-                            @variant: ButtonVariant::Normal,
+                            @variant: PetalsButtonVariant::Normal,
                         }
                         Tooltip("Add Dialogue Inside Branch")
                         on(on_add_option_dialogue_clicked)
                         --
-                        @FeathersToolButton {
+                        @PetalsToolButton {
                             @caption: bsn! { @{icons::button_icon(Icon::ArrowRight, 13.0)} },
-                            @variant: ButtonVariant::Normal,
+                            @variant: PetalsButtonVariant::Normal,
                         }
                         Tooltip("Add Goto Inside Branch")
                         on(on_add_option_goto_clicked)
@@ -700,9 +699,9 @@ fn spawn_command_extras(
             if !*has_else {
                 let else_btn = commands
                     .spawn_scene(bsn! {
-                        @FeathersButton {
-                            @caption: bsn! { @caption("+ Add Else Branch") },
-                            @variant: ButtonVariant::Primary,
+                        @PetalsButton {
+                            @caption: bsn! { @petals_caption("+ Add Else Branch") },
+                            @variant: PetalsButtonVariant::Primary,
                         }
                         Tooltip("Add Else Branch")
                         on(on_add_else_branch_clicked)
@@ -723,16 +722,16 @@ fn spawn_command_extras(
                         column_gap: px(6),
                     }
                     Children [
-                        @FeathersToolButton {
+                        @PetalsToolButton {
                             @caption: bsn! { @{icons::button_icon(Icon::MessageSquare, 13.0)} },
-                            @variant: ButtonVariant::Normal,
+                            @variant: PetalsButtonVariant::Normal,
                         }
                         Tooltip("Add Dialogue Inside Else")
                         on(on_add_option_dialogue_clicked)
                         --
-                        @FeathersToolButton {
+                        @PetalsToolButton {
                             @caption: bsn! { @{icons::button_icon(Icon::ArrowRight, 13.0)} },
-                            @variant: ButtonVariant::Normal,
+                            @variant: PetalsButtonVariant::Normal,
                         }
                         Tooltip("Add Goto Inside Else")
                         on(on_add_option_goto_clicked)
@@ -761,16 +760,16 @@ fn spawn_command_extras(
                         column_gap: px(6),
                     }
                     Children [
-                        @FeathersToolButton {
+                        @PetalsToolButton {
                             @caption: bsn! { @{icons::button_icon(Icon::MessageSquare, 13.0)} },
-                            @variant: ButtonVariant::Normal,
+                            @variant: PetalsButtonVariant::Normal,
                         }
                         Tooltip("Add Dialogue Inside Loop")
                         on(on_add_option_dialogue_clicked)
                         --
-                        @FeathersToolButton {
+                        @PetalsToolButton {
                             @caption: bsn! { @{icons::button_icon(Icon::ArrowRight, 13.0)} },
-                            @variant: ButtonVariant::Normal,
+                            @variant: PetalsButtonVariant::Normal,
                         }
                         Tooltip("Add Goto Inside Loop")
                         on(on_add_option_goto_clicked)

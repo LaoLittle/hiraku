@@ -44,10 +44,12 @@ pub(crate) fn poll_runtime_storage(
         if let Some(mut frontend) = frontend {
             frontend.notice = Some(format!("Storage failed: {error}"));
         }
-    } else if status == RuntimeStorageStatus::Ready
-        && previous.as_ref() == Some(&RuntimeStorageStatus::Writing)
-    {
-        debug!("persistent storage transaction completed");
+        redraw.request();
+    } else if status == RuntimeStorageStatus::Ready {
+        if previous.as_ref() == Some(&RuntimeStorageStatus::Writing) {
+            debug!("persistent storage transaction completed");
+        }
+        redraw.request();
     }
     *previous = Some(status);
 }

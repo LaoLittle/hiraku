@@ -19,8 +19,7 @@ use crate::ui::file_dialog::{
     FileDialogFilter, FileDialogMode, FileDialogPurpose, OpenFileDialogRequest,
 };
 use bevy::feathers::constants::fonts;
-use bevy::feathers::controls::{ButtonVariant, FeathersButton, FeathersToolButton};
-use bevy::feathers::display::caption;
+use hiraku_petals::{PetalsButton, PetalsButtonVariant, PetalsToolButton, petals_caption};
 use bevy::picking::cursor::EntityCursor;
 use bevy::prelude::*;
 use bevy::text::FontSourceTemplate;
@@ -66,9 +65,9 @@ pub(super) fn gltf_model_pane_scene() -> impl Scene {
                     }
                     TextColor({colors::TEXT_MUTED})
                     --
-                    @FeathersToolButton {
-                        @caption: bsn! { @caption("+ Import .glb") },
-                        @variant: ButtonVariant::Normal,
+                    @PetalsToolButton {
+                        @caption: bsn! { @petals_caption("+ Import .glb") },
+                        @variant: PetalsButtonVariant::Normal,
                     }
                     Tooltip("Import a .glb or .gltf model (with external sidecars) into models/")
                     on(on_import_gltf_model_clicked)
@@ -84,9 +83,9 @@ pub(super) fn gltf_model_pane_scene() -> impl Scene {
                 Children [
                     @{compact_input_scene(ComposerInputKind::GltfModelPath, None)}
                     --
-                    @FeathersButton {
-                        @caption: bsn! { @caption("Apply") },
-                        @variant: ButtonVariant::Primary,
+                    @PetalsButton {
+                        @caption: bsn! { @petals_caption("Apply") },
+                        @variant: PetalsButtonVariant::Primary,
                     }
                     on(on_apply_gltf_model_clicked)
                 ]
@@ -118,9 +117,9 @@ pub(super) fn gltf_model_pane_scene() -> impl Scene {
                     }
                     TextColor({colors::TEXT_MUTED})
                     --
-                    @FeathersToolButton {
-                        @caption: bsn! { @caption("Re-Inspect") },
-                        @variant: ButtonVariant::Plain,
+                    @PetalsToolButton {
+                        @caption: bsn! { @petals_caption("Re-Inspect") },
+                        @variant: PetalsButtonVariant::Plain,
                     }
                     Tooltip("Re-scan the .glb/.gltf file for morph targets, animation clips, and mesh nodes")
                     on(on_reinspect_gltf_clicked)
@@ -228,9 +227,9 @@ pub(super) fn gltf_model_pane_scene() -> impl Scene {
                     justify_content: JustifyContent::FlexEnd,
                 }
                 Children [
-                    @FeathersButton {
-                        @caption: bsn! { @caption("Apply Camera") },
-                        @variant: ButtonVariant::Primary,
+                    @PetalsButton {
+                        @caption: bsn! { @petals_caption("Apply Camera") },
+                        @variant: PetalsButtonVariant::Primary,
                     }
                     on(on_apply_gltf_camera_clicked)
                 ]
@@ -285,9 +284,9 @@ pub(super) fn gltf_model_pane_scene() -> impl Scene {
                     --
                     @{compact_input_scene(ComposerInputKind::GltfToonSoftness, Some(46.0))}
                     --
-                    @FeathersButton {
-                        @caption: bsn! { @caption("Apply") },
-                        @variant: ButtonVariant::Primary,
+                    @PetalsButton {
+                        @caption: bsn! { @petals_caption("Apply") },
+                        @variant: PetalsButtonVariant::Primary,
                     }
                     on(on_apply_gltf_shading_clicked)
                 ]
@@ -374,9 +373,9 @@ pub(super) fn gltf_poses_pane_scene() -> impl Scene {
             Children [
                 @{compact_input_scene(ComposerInputKind::GltfPoseName, None)}
                 --
-                @FeathersButton {
-                    @caption: bsn! { @caption("+ 3D Pose") },
-                    @variant: ButtonVariant::Primary,
+                @PetalsButton {
+                    @caption: bsn! { @petals_caption("+ 3D Pose") },
+                    @variant: PetalsButtonVariant::Primary,
                 }
                 on(on_add_gltf_pose_clicked)
             ]
@@ -492,9 +491,9 @@ pub(super) fn video_poses_pane_scene() -> impl Scene {
                     --
                     @{compact_input_scene(ComposerInputKind::VideoPoseMotion, None)}
                     --
-                    @FeathersButton {
-                        @caption: bsn! { @caption("Save Pose") },
-                        @variant: ButtonVariant::Primary,
+                    @PetalsButton {
+                        @caption: bsn! { @petals_caption("Save Pose") },
+                        @variant: PetalsButtonVariant::Primary,
                     }
                     on(on_save_video_pose_clicked)
                 ]

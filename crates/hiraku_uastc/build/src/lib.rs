@@ -13,7 +13,10 @@ pub mod progress;
 #[cfg(test)]
 mod tests;
 pub use cache::{default_build_dir, default_uastc_cache_dir};
-pub use encoder::{UASTC_LEVEL, encode_rgba, encode_rgba_with_threads, encoder_threads};
+pub use encoder::{
+    UASTC_LEVEL, UastcEncodeOptions, encode_rgba, encode_rgba_with_options,
+    encode_rgba_with_threads, encoder_threads,
+};
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 fn hash_file(path: &Path) -> Result<String> {
@@ -130,6 +133,31 @@ pub fn pack_directory_cached_with_bytecode_and_progress(
     root: impl AsRef<Path>,
     output: impl AsRef<Path>,
     options: PackOptions,
+    dependencies: hiraku_hdp::dependencies::DependencyManifest,
+    cache_dir: Option<&Path>,
+    bytecode_bundle: Option<(&str, &[u8])>,
+    report: impl FnMut(progress::PackProgress),
+) -> Result<WrittenPackage> {
+    pack_directory_with_uastc_options(
+        root,
+        output,
+        options,
+        UastcEncodeOptions::default(),
+        dependencies,
+        cache_dir,
+        bytecode_bundle,
+        report,
+    )
+}
+
+/// Pack a directory with explicit UASTC quality/RDO settings, optional content-addressed cache,
+/// and optional precompiled bytecode bundle.
+#[allow(clippy::too_many_arguments)]
+pub fn pack_directory_with_uastc_options(
+    root: impl AsRef<Path>,
+    output: impl AsRef<Path>,
+    options: PackOptions,
+    uastc_options: UastcEncodeOptions,
     mut dependencies: hiraku_hdp::dependencies::DependencyManifest,
     cache_dir: Option<&Path>,
     bytecode_bundle: Option<(&str, &[u8])>,
@@ -328,7 +356,7 @@ pub fn pack_directory_cached_with_bytecode_and_progress(
                 return Ok(PreparedTexture::Passthrough);
             }
             let cache_key = if let Some(cache) = &cache {
-                let key = cache.key_for_content_hash(content_hash);
+                let key = cache.key_for_content_hash_with_options(content_hash, uastc_options);
                 if let Some(cached) = cache.lookup(&key) {
                     progress(PackProgress::new("cache-hit", 0, 0, &name));
                     return Ok(PreparedTexture::Cached(cached));
@@ -345,16 +373,22 @@ pub fn pack_directory_cached_with_bytecode_and_progress(
                 0,
                 0,
                 format!(
-                    "{name} ({}x{}, {:.1} MiB RGBA; level {}, {threads} threads)",
+                    "{name} ({}x{}, {:.1} MiB RGBA; level {}{}, {threads} threads)",
                     image.width(),
                     image.height(),
                     image.as_raw().len() as f64 / 1048576.0,
-                    UASTC_LEVEL
+                    uastc_options.level,
+                    if uastc_options.rdo { " + RDO" } else { "" },
                 ),
             ));
-            let encoded =
-                encode_rgba_with_threads(image.as_raw(), image.width(), image.height(), threads)
-                    .map_err(|error| format!("{name}: {error}"))?;
+            let encoded = encode_rgba_with_options(
+                image.as_raw(),
+                image.width(),
+                image.height(),
+                threads,
+                uastc_options,
+            )
+            .map_err(|error| format!("{name}: {error}"))?;
             if let (Some(cache), Some(key)) = (&cache, cache_key.as_deref()) {
                 cache.store(key, &encoded)?;
             }

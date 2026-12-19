@@ -67,9 +67,9 @@ pub(super) fn new_project_modal_scene() -> impl Scene {
                         TextColor({colors::TEXT_PRIMARY})
                     ]
                     --
-                    @FeathersToolButton {
+                    @PetalsToolButton {
                         @caption: bsn! { @{icons::button_icon(Icon::X, 14.0)} },
-                        @variant: ButtonVariant::Plain,
+                        @variant: PetalsButtonVariant::Plain,
                     }
                     Tooltip("Close (Esc)")
                     on(on_close_new_modal_clicked)
@@ -91,7 +91,7 @@ pub(super) fn new_project_modal_scene() -> impl Scene {
                     }
                     TextColor({colors::TEXT_PRIMARY})
                     --
-                    @FeathersTextInputContainer
+                    @PetalsTextInputContainer
                     Node {
                         width: percent(100),
                         height: px(32),
@@ -100,9 +100,8 @@ pub(super) fn new_project_modal_scene() -> impl Scene {
                         border: UiRect::all(px(1)),
                         border_radius: BorderRadius::all(px(5)),
                     }
-                    BorderColor::all(colors::PANEL_BORDER)
                     Children [
-                        @FeathersTextInput
+                        @PetalsTextInput
                         HubNewNameInput
                         InheritableFont {
                             font: fonts::REGULAR,
@@ -136,7 +135,7 @@ pub(super) fn new_project_modal_scene() -> impl Scene {
                         column_gap: px(8),
                     }
                     Children [
-                        @FeathersTextInputContainer
+                        @PetalsTextInputContainer
                         Node {
                             flex_grow: 1.0,
                             flex_basis: px(0),
@@ -147,9 +146,8 @@ pub(super) fn new_project_modal_scene() -> impl Scene {
                             border: UiRect::all(px(1)),
                             border_radius: BorderRadius::all(px(5)),
                         }
-                        BorderColor::all(colors::PANEL_BORDER)
                         Children [
-                            @FeathersTextInput
+                            @PetalsTextInput
                             HubNewLocationInput
                             InheritableFont {
                                 font: fonts::MONO,
@@ -158,7 +156,7 @@ pub(super) fn new_project_modal_scene() -> impl Scene {
                             on(on_new_location_changed)
                         ]
                         --
-                        @FeathersButton {
+                        @PetalsButton {
                             @caption: bsn! {
                                 Text("Browse...")
                                 LocalizedText("settings.browse")
@@ -170,7 +168,7 @@ pub(super) fn new_project_modal_scene() -> impl Scene {
                                 ThemedText
                                 Pickable::IGNORE
                             },
-                            @variant: ButtonVariant::Normal,
+                            @variant: PetalsButtonVariant::Normal,
                         }
                         on(on_browse_new_location_clicked)
                     ]
@@ -214,7 +212,7 @@ pub(super) fn new_project_modal_scene() -> impl Scene {
                         }
                         TextColor({colors::TEXT_MUTED})
                         --
-                        @FeathersTextInputContainer
+                        @PetalsTextInputContainer
                         Node {
                             width: px(96),
                             height: px(28),
@@ -223,9 +221,8 @@ pub(super) fn new_project_modal_scene() -> impl Scene {
                             border: UiRect::all(px(1)),
                             border_radius: BorderRadius::all(px(5)),
                         }
-                        BorderColor::all(colors::PANEL_BORDER)
                         Children [
-                            @FeathersTextInput
+                            @PetalsTextInput
                             HubNewCustomWidthInput
                             InheritableFont {
                                 font: fonts::MONO,
@@ -249,7 +246,7 @@ pub(super) fn new_project_modal_scene() -> impl Scene {
                         }
                         TextColor({colors::TEXT_MUTED})
                         --
-                        @FeathersTextInputContainer
+                        @PetalsTextInputContainer
                         Node {
                             width: px(96),
                             height: px(28),
@@ -258,9 +255,8 @@ pub(super) fn new_project_modal_scene() -> impl Scene {
                             border: UiRect::all(px(1)),
                             border_radius: BorderRadius::all(px(5)),
                         }
-                        BorderColor::all(colors::PANEL_BORDER)
                         Children [
-                            @FeathersTextInput
+                            @PetalsTextInput
                             HubNewCustomHeightInput
                             InheritableFont {
                                 font: fonts::MONO,
@@ -316,20 +312,20 @@ pub(super) fn new_project_modal_scene() -> impl Scene {
                     column_gap: px(8),
                 }
                 Children [
-                    @FeathersButton {
-                        @caption: bsn! { @caption("Cancel") },
-                        @variant: ButtonVariant::Normal,
+                    @PetalsButton {
+                        @caption: bsn! { @petals_caption("Cancel") },
+                        @variant: PetalsButtonVariant::Normal,
                     }
                     on(on_close_new_modal_clicked)
                     --
-                    @FeathersButton {
+                    @PetalsButton {
                         @caption: bsn_list! {
                             @{icons::button_icon(Icon::Plus, 13.5)}
                             --
                             Node { margin: UiRect::left(px(5)) }
-                            @caption("Create project")
+                            @petals_caption("Create project")
                         },
-                        @variant: ButtonVariant::Primary,
+                        @variant: PetalsButtonVariant::Primary,
                     }
                     on(on_confirm_create_project_clicked)
                 ]

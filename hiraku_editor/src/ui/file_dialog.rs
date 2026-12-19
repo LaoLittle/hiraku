@@ -11,11 +11,6 @@ use std::path::{Path, PathBuf};
 use bevy::{
     feathers::{
         constants::{fonts, size},
-        controls::{
-            ButtonVariant, FeathersButton, FeathersTextInput, FeathersTextInputContainer,
-            FeathersToolButton,
-        },
-        display::caption,
         font_styles::InheritableFont,
     },
     input_focus::{FocusCause, InputFocus},
@@ -24,6 +19,10 @@ use bevy::{
     text::{EditableText, FontSourceTemplate, TextEditChange},
     ui_widgets::{Activate, ScrollArea},
     window::{RequestRedraw, SystemCursorIcon},
+};
+use hiraku_petals::{
+    PetalsButton, PetalsButtonVariant, PetalsTextInput, PetalsTextInputContainer, PetalsToolButton,
+    petals_caption,
 };
 
 use crate::icons::{self, Icon};
@@ -486,9 +485,9 @@ pub fn file_dialog_overlay_scene() -> impl Scene {
                         TextColor({colors::TEXT_PRIMARY})
                     ]
                     --
-                    @FeathersToolButton {
+                    @PetalsToolButton {
                         @caption: bsn! { @{icons::button_icon(Icon::X, 14.0)} },
-                        @variant: ButtonVariant::Plain,
+                        @variant: PetalsButtonVariant::Plain,
                     }
                     Tooltip("Close (Esc)")
                     on(on_dialog_cancel_clicked)
@@ -508,28 +507,28 @@ pub fn file_dialog_overlay_scene() -> impl Scene {
                 BackgroundColor({colors::GRAPH_BG})
                 BorderColor::all(colors::PANEL_BORDER)
                 Children [
-                    @FeathersToolButton {
+                    @PetalsToolButton {
                         @caption: bsn! { @{icons::button_icon(Icon::ArrowLeft, 13.5)} },
-                        @variant: ButtonVariant::Plain,
+                        @variant: PetalsButtonVariant::Plain,
                     }
                     Tooltip("Back")
                     on(on_nav_back_clicked)
                     --
-                    @FeathersToolButton {
+                    @PetalsToolButton {
                         @caption: bsn! { @{icons::button_icon(Icon::ArrowUp, 13.5)} },
-                        @variant: ButtonVariant::Plain,
+                        @variant: PetalsButtonVariant::Plain,
                     }
                     Tooltip("Parent Directory (Backspace)")
                     on(on_nav_up_clicked)
                     --
-                    @FeathersToolButton {
+                    @PetalsToolButton {
                         @caption: bsn! { @{icons::button_icon(Icon::RefreshCw, 13.0)} },
-                        @variant: ButtonVariant::Plain,
+                        @variant: PetalsButtonVariant::Plain,
                     }
                     Tooltip("Refresh")
                     on(on_nav_refresh_clicked)
                     --
-                    @FeathersTextInputContainer
+                    @PetalsTextInputContainer
                     Node {
                         flex_grow: 1.0,
                         min_width: px(120),
@@ -537,9 +536,8 @@ pub fn file_dialog_overlay_scene() -> impl Scene {
                         border: UiRect::all(px(1)),
                         border_radius: BorderRadius::all(px(4)),
                     }
-                    BorderColor::all(colors::PANEL_BORDER)
                     Children [
-                        @FeathersTextInput
+                        @PetalsTextInput
                         FileDialogPathInput
                         InheritableFont {
                             font: fonts::MONO,
@@ -548,22 +546,22 @@ pub fn file_dialog_overlay_scene() -> impl Scene {
                         on(on_path_input_changed)
                     ]
                     --
-                    @FeathersButton {
-                        @caption: bsn! { @caption("Go") },
-                        @variant: ButtonVariant::Normal,
+                    @PetalsButton {
+                        @caption: bsn! { @petals_caption("Go") },
+                        @variant: PetalsButtonVariant::Normal,
                     }
                     on(on_path_go_clicked)
                     --
-                    @FeathersToolButton {
+                    @PetalsToolButton {
                         @caption: bsn! { @{icons::button_icon(Icon::FolderPlus, 13.5)} },
-                        @variant: ButtonVariant::Plain,
+                        @variant: PetalsButtonVariant::Plain,
                     }
                     Tooltip("New Folder")
                     on(on_toggle_new_folder_clicked)
                     --
-                    @FeathersToolButton {
+                    @PetalsToolButton {
                         @caption: bsn! { @{icons::button_icon(Icon::Eye, 13.5)} },
-                        @variant: ButtonVariant::Plain,
+                        @variant: PetalsButtonVariant::Plain,
                     }
                     Tooltip("Toggle Hidden Files")
                     on(on_toggle_hidden_clicked)
@@ -591,7 +589,7 @@ pub fn file_dialog_overlay_scene() -> impl Scene {
                     }
                     TextColor({colors::TEXT_MUTED})
                     --
-                    @FeathersTextInputContainer
+                    @PetalsTextInputContainer
                     Node {
                         flex_grow: 1.0,
                         min_width: px(120),
@@ -599,9 +597,8 @@ pub fn file_dialog_overlay_scene() -> impl Scene {
                         border: UiRect::all(px(1)),
                         border_radius: BorderRadius::all(px(4)),
                     }
-                    BorderColor::all(colors::PANEL_BORDER)
                     Children [
-                        @FeathersTextInput
+                        @PetalsTextInput
                         FileDialogNewFolderInput
                         InheritableFont {
                             font: fonts::MONO,
@@ -610,15 +607,15 @@ pub fn file_dialog_overlay_scene() -> impl Scene {
                         on(on_new_folder_name_changed)
                     ]
                     --
-                    @FeathersButton {
-                        @caption: bsn! { @caption("Create") },
-                        @variant: ButtonVariant::Primary,
+                    @PetalsButton {
+                        @caption: bsn! { @petals_caption("Create") },
+                        @variant: PetalsButtonVariant::Primary,
                     }
                     on(on_create_new_folder_clicked)
                     --
-                    @FeathersButton {
-                        @caption: bsn! { @caption("Cancel") },
-                        @variant: ButtonVariant::Plain,
+                    @PetalsButton {
+                        @caption: bsn! { @petals_caption("Cancel") },
+                        @variant: PetalsButtonVariant::Plain,
                     }
                     on(on_toggle_new_folder_clicked)
                 ]
@@ -693,16 +690,15 @@ pub fn file_dialog_overlay_scene() -> impl Scene {
                         Children [
                             @{icons::icon(Icon::Search, 12.5, colors::TEXT_MUTED)}
                             --
-                            @FeathersTextInputContainer
+                            @PetalsTextInputContainer
                             Node {
                                 width: px(210),
                                 min_height: px(24),
                                 border: UiRect::all(px(1)),
                                 border_radius: BorderRadius::all(px(4)),
                             }
-                            BorderColor::all(colors::PANEL_BORDER)
                             Children [
-                                @FeathersTextInput
+                                @PetalsTextInput
                                 FileDialogSearchInput
                                 InheritableFont {
                                     font: fonts::REGULAR,
@@ -794,20 +790,20 @@ pub fn file_dialog_overlay_scene() -> impl Scene {
                         flex_shrink: 0.0,
                     }
                     Children [
-                        @FeathersButton {
-                            @caption: bsn! { @caption("Select All") },
-                            @variant: ButtonVariant::Normal,
+                        @PetalsButton {
+                            @caption: bsn! { @petals_caption("Select All") },
+                            @variant: PetalsButtonVariant::Normal,
                         }
                         FileDialogSelectAllBtn
                         on(on_dialog_select_all_clicked)
                         --
-                        @FeathersButton {
-                            @caption: bsn! { @caption("Cancel") },
-                            @variant: ButtonVariant::Normal,
+                        @PetalsButton {
+                            @caption: bsn! { @petals_caption("Cancel") },
+                            @variant: PetalsButtonVariant::Normal,
                         }
                         on(on_dialog_cancel_clicked)
                         --
-                        @FeathersButton {
+                        @PetalsButton {
                             @caption: bsn! {
                                 Text("Open")
                                 FileDialogConfirmBtnText
@@ -818,7 +814,7 @@ pub fn file_dialog_overlay_scene() -> impl Scene {
                                 TextColor({Color::WHITE})
                                 Pickable::IGNORE
                             },
-                            @variant: ButtonVariant::Primary,
+                            @variant: PetalsButtonVariant::Primary,
                         }
                         on(on_dialog_confirm_clicked)
                     ]
@@ -1570,14 +1566,14 @@ fn spawn_dialog_pager_bar(
     let has_prev = page > 0;
     let has_next = page + 1 < page_count;
     let prev_variant = if has_prev {
-        ButtonVariant::Normal
+        PetalsButtonVariant::Normal
     } else {
-        ButtonVariant::Plain
+        PetalsButtonVariant::Plain
     };
     let next_variant = if has_next {
-        ButtonVariant::Normal
+        PetalsButtonVariant::Normal
     } else {
-        ButtonVariant::Plain
+        PetalsButtonVariant::Plain
     };
     commands
         .spawn_scene(bsn! {
@@ -1610,14 +1606,14 @@ fn spawn_dialog_pager_bar(
                     column_gap: px(6),
                 }
                 Children [
-                    @FeathersButton {
-                        @caption: bsn! { @caption("Prev") },
+                    @PetalsButton {
+                        @caption: bsn! { @petals_caption("Prev") },
                         @variant: prev_variant,
                     }
                     on(on_dialog_prev_page_clicked)
                     --
-                    @FeathersButton {
-                        @caption: bsn! { @caption("Next") },
+                    @PetalsButton {
+                        @caption: bsn! { @petals_caption("Next") },
                         @variant: next_variant,
                     }
                     on(on_dialog_next_page_clicked)

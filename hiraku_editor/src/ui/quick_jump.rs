@@ -4,10 +4,6 @@
 use bevy::{
     feathers::{
         constants::{fonts, size},
-        controls::{
-            ButtonVariant, FeathersButton, FeathersTextInput, FeathersTextInputContainer,
-        },
-        display::caption,
         font_styles::InheritableFont,
     },
     input_focus::{FocusCause, InputFocus},
@@ -16,6 +12,9 @@ use bevy::{
     text::{EditableText, FontSourceTemplate, TextEdit, TextEditChange},
     ui_widgets::Activate,
     window::SystemCursorIcon,
+};
+use hiraku_petals::{
+    PetalsButton, PetalsButtonVariant, PetalsTextInput, PetalsTextInputContainer, petals_caption,
 };
 
 use crate::icons::{self, Icon};
@@ -336,7 +335,9 @@ pub fn quick_jump_and_rename_overlays_scene() -> impl Scene {
                 Pickable::default()
                 on(on_modal_card_swallow)
                 Children [
-                    @FeathersTextInputContainer
+                    @PetalsTextInputContainer {
+                        @accent_border: true,
+                    }
                     Node {
                         width: percent(100),
                         height: px(32),
@@ -348,11 +349,10 @@ pub fn quick_jump_and_rename_overlays_scene() -> impl Scene {
                         border: UiRect::all(px(1)),
                         border_radius: BorderRadius::all(px(6)),
                     }
-                    BorderColor::all(colors::PANEL_BORDER)
                     Children [
                         @{icons::icon(Icon::Search, 14.0, colors::GRAPH_NODE_SELECTED_BORDER)}
                         --
-                        @FeathersTextInput
+                        @PetalsTextInput
                         QuickJumpInput
                         InheritableFont {
                             font: fonts::REGULAR,
@@ -418,16 +418,15 @@ pub fn quick_jump_and_rename_overlays_scene() -> impl Scene {
                     }
                     TextColor({colors::TEXT_MUTED})
                     --
-                    @FeathersTextInputContainer
+                    @PetalsTextInputContainer
                     Node {
                         width: percent(100),
                         height: px(30),
                         border: UiRect::all(px(1)),
                         border_radius: BorderRadius::all(px(5)),
                     }
-                    BorderColor::all(colors::GRAPH_NODE_SELECTED_BORDER.with_alpha(0.65))
                     Children [
-                        @FeathersTextInput
+                        @PetalsTextInput
                         RenameModalInput
                         InheritableFont {
                             font: fonts::MONO,
@@ -452,15 +451,15 @@ pub fn quick_jump_and_rename_overlays_scene() -> impl Scene {
                         column_gap: px(8),
                     }
                     Children [
-                        @FeathersButton {
-                            @caption: bsn! { @caption("Cancel") },
-                            @variant: ButtonVariant::Plain,
+                        @PetalsButton {
+                            @caption: bsn! { @petals_caption("Cancel") },
+                            @variant: PetalsButtonVariant::Plain,
                         }
                         on(on_rename_cancel_clicked)
                         --
-                        @FeathersButton {
-                            @caption: bsn! { @caption("Rename") },
-                            @variant: ButtonVariant::Primary,
+                        @PetalsButton {
+                            @caption: bsn! { @petals_caption("Rename") },
+                            @variant: PetalsButtonVariant::Primary,
                         }
                         on(on_rename_confirm_clicked)
                     ]
@@ -514,16 +513,17 @@ pub fn quick_jump_and_rename_overlays_scene() -> impl Scene {
                     }
                     TextColor({colors::TEXT_MUTED})
                     --
-                    @FeathersTextInputContainer
+                    @PetalsTextInputContainer {
+                        @accent_border: true,
+                    }
                     Node {
                         width: percent(100),
                         height: px(30),
                         border: UiRect::all(px(1)),
                         border_radius: BorderRadius::all(px(5)),
                     }
-                    BorderColor::all(colors::GRAPH_NODE_SELECTED_BORDER.with_alpha(0.65))
                     Children [
-                        @FeathersTextInput
+                        @PetalsTextInput
                         CreateModalInput
                         InheritableFont {
                             font: fonts::MONO,
@@ -548,15 +548,15 @@ pub fn quick_jump_and_rename_overlays_scene() -> impl Scene {
                         column_gap: px(8),
                     }
                     Children [
-                        @FeathersButton {
-                            @caption: bsn! { @caption("Cancel") },
-                            @variant: ButtonVariant::Plain,
+                        @PetalsButton {
+                            @caption: bsn! { @petals_caption("Cancel") },
+                            @variant: PetalsButtonVariant::Plain,
                         }
                         on(on_create_cancel_clicked)
                         --
-                        @FeathersButton {
-                            @caption: bsn! { @caption("Create") },
-                            @variant: ButtonVariant::Primary,
+                        @PetalsButton {
+                            @caption: bsn! { @petals_caption("Create") },
+                            @variant: PetalsButtonVariant::Primary,
                         }
                         on(on_create_confirm_clicked)
                     ]

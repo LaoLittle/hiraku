@@ -8,16 +8,14 @@
 //! - Bottom area: read-only scrollable license text viewer (currently MIT OR Apache-2.0).
 
 use bevy::{
-    feathers::{
-        constants::{fonts, size},
-        controls::{ButtonVariant, FeathersButton, FeathersToolButton},
-    },
+    feathers::constants::{fonts, size},
     picking::{cursor::EntityCursor, events::PointerClick},
     prelude::*,
     text::FontSourceTemplate,
     ui_widgets::{Activate, ScrollArea},
     window::{RequestRedraw, SystemCursorIcon},
 };
+use hiraku_petals::{PetalsButton, PetalsButtonVariant, PetalsToolButton};
 
 use crate::i18n::{LanguageState, LocalizedText, tr};
 use crate::icons::{self, Icon};
@@ -182,9 +180,9 @@ pub fn about_window_overlay_scene() -> impl Scene {
                         TextColor({colors::TEXT_PRIMARY})
                     ]
                     --
-                    @FeathersToolButton {
+                    @PetalsToolButton {
                         @caption: bsn! { @{icons::button_icon(Icon::X, 14.0)} },
-                        @variant: ButtonVariant::Plain,
+                        @variant: PetalsButtonVariant::Plain,
                     }
                     Tooltip("Close (Esc)")
                     on(on_about_close_clicked)
@@ -280,7 +278,7 @@ pub fn about_window_overlay_scene() -> impl Scene {
                             padding: UiRect::top(px(4)),
                         }
                         Children [
-                            @FeathersButton {
+                            @PetalsButton {
                                 @caption: bsn_list! {
                                     @{icons::button_icon(Icon::ExternalLink, 13.0)}
                                     --
@@ -293,7 +291,7 @@ pub fn about_window_overlay_scene() -> impl Scene {
                                     }
                                     Pickable::IGNORE
                                 },
-                                @variant: ButtonVariant::Normal,
+                                @variant: PetalsButtonVariant::Normal,
                             }
                             EntityCursor::System(SystemCursorIcon::Pointer)
                             on(on_about_github_clicked)

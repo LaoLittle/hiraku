@@ -12,13 +12,7 @@ use bevy::{
     camera::visibility::RenderLayers,
     feathers::{
         constants::{fonts, size},
-        controls::{
-            ButtonVariant, FeathersButton, FeathersDialog, FeathersFloatingDialog,
-            FeathersMenuPopup,
-        },
-        display::caption,
-        theme::ThemeBackgroundColor,
-        tokens,
+        controls::{FeathersDialog, FeathersFloatingDialog, FeathersMenuPopup},
     },
     input_focus::tab_navigation::TabGroup,
     math::FloatOrd,
@@ -27,6 +21,9 @@ use bevy::{
     text::FontSourceTemplate,
     ui_widgets::Activate,
     window::{PrimaryWindow, RequestRedraw, SystemCursorIcon},
+};
+use hiraku_petals::{
+    PetalsButton, PetalsButtonVariant, SurfaceToken, WidgetStyle, petals_caption,
 };
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -463,7 +460,7 @@ fn editor_root_scene(editor_camera: Entity) -> impl Scene {
         EditorRootNode
         UiTargetCamera(editor_camera)
         TabGroup
-        ThemeBackgroundColor(tokens::WINDOW_BG)
+        WidgetStyle::surface(SurfaceToken::Workbench)
         Children [
             // Hiraku Hub Start Screen (visible when AppViewMode::Hub)
             @start_screen::start_screen_scene()
@@ -521,15 +518,15 @@ fn editor_root_scene(editor_camera: Entity) -> impl Scene {
                         column_gap: px(6),
                     }
                     Children [
-                        @FeathersButton {
-                            @caption: bsn! { @caption("Restore Drafts") },
-                            @variant: ButtonVariant::Primary,
+                        @PetalsButton {
+                            @caption: bsn! { @petals_caption("Restore Drafts") },
+                            @variant: PetalsButtonVariant::Primary,
                         }
                         on(on_restore_drafts_clicked)
                         --
-                        @FeathersButton {
-                            @caption: bsn! { @caption("Discard") },
-                            @variant: ButtonVariant::Normal,
+                        @PetalsButton {
+                            @caption: bsn! { @petals_caption("Discard") },
+                            @variant: PetalsButtonVariant::Normal,
                         }
                         on(on_discard_drafts_clicked)
                     ]
@@ -670,16 +667,16 @@ fn editor_root_scene(editor_camera: Entity) -> impl Scene {
                                 column_gap: px(8),
                             }
                             Children [
-                                @FeathersButton {
-                                    @caption: bsn! { @caption("Dock Game Preview") },
-                                    @variant: ButtonVariant::Normal,
+                                @PetalsButton {
+                                    @caption: bsn! { @petals_caption("Dock Game Preview") },
+                                    @variant: PetalsButtonVariant::Normal,
                                 }
                                 DetachPanelButton(DetachablePanel::GameViewport)
                                 on(on_dock_panel_clicked)
                                 --
-                                @FeathersButton {
-                                    @caption: bsn! { @caption("Dock Story Graph") },
-                                    @variant: ButtonVariant::Normal,
+                                @PetalsButton {
+                                    @caption: bsn! { @petals_caption("Dock Story Graph") },
+                                    @variant: PetalsButtonVariant::Normal,
                                 }
                                 DetachPanelButton(DetachablePanel::NodeGraph)
                                 on(on_dock_panel_clicked)
@@ -842,21 +839,21 @@ fn editor_root_scene(editor_camera: Entity) -> impl Scene {
                             margin: UiRect::top(px(4)),
                         }
                         Children [
-                            @FeathersButton {
-                                @caption: bsn! { @caption("Cancel") },
-                                @variant: ButtonVariant::Plain,
+                            @PetalsButton {
+                                @caption: bsn! { @petals_caption("Cancel") },
+                                @variant: PetalsButtonVariant::Plain,
                             }
                             on(on_leave_cancel_clicked)
                             --
-                            @FeathersButton {
-                                @caption: bsn! { @caption("Discard & Leave") },
-                                @variant: ButtonVariant::Normal,
+                            @PetalsButton {
+                                @caption: bsn! { @petals_caption("Discard & Leave") },
+                                @variant: PetalsButtonVariant::Normal,
                             }
                             on(on_leave_discard_clicked)
                             --
-                            @FeathersButton {
-                                @caption: bsn! { @caption("Save & Leave") },
-                                @variant: ButtonVariant::Primary,
+                            @PetalsButton {
+                                @caption: bsn! { @petals_caption("Save & Leave") },
+                                @variant: PetalsButtonVariant::Primary,
                             }
                             on(on_leave_save_clicked)
                         ]
@@ -898,9 +895,9 @@ fn detached_tab_placeholder_scene(panel: DetachablePanel, message: &'static str)
             }
             TextColor({colors::TEXT_PRIMARY})
             --
-            @FeathersButton {
-                @caption: bsn! { @caption("Dock Back Here") },
-                @variant: ButtonVariant::Primary,
+            @PetalsButton {
+                @caption: bsn! { @petals_caption("Dock Back Here") },
+                @variant: PetalsButtonVariant::Primary,
             }
             DetachPanelButton(panel)
             on(on_dock_panel_clicked)

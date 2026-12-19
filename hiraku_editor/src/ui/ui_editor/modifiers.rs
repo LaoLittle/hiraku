@@ -15,7 +15,7 @@ use crate::ui::widgets::{
     FieldSync, SegmentOption, SegmentSelected, should_emit_text_edit, spawn_segmented_chips,
 };
 use bevy::feathers::constants::fonts;
-use bevy::feathers::controls::{FeathersTextInput, FeathersTextInputContainer};
+use hiraku_petals::{PetalsTextInput, PetalsTextInputContainer};
 use bevy::input_focus::InputFocus;
 use bevy::picking::cursor::EntityCursor;
 use bevy::prelude::*;
@@ -215,14 +215,14 @@ pub(super) fn spawn_modifiers_section(
         let edit_seed = m.edit_value();
         let mod_input_box = commands
             .spawn_scene(bsn! {
-                @FeathersTextInputContainer
+                @PetalsTextInputContainer
                 Node {
                     width: percent(100),
                     height: px(23),
                     align_items: AlignItems::Center,
                 }
                 Children [
-                    @FeathersTextInput
+                    @PetalsTextInput
                     UiModifierValueInput(mod_idx)
                     on(on_ui_modifier_value_changed)
                 ]

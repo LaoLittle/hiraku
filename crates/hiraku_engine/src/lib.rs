@@ -1010,6 +1010,7 @@ fn prepare_project_canvas(
                 config.canvas_size = UVec2::new(width, height);
             }
             status.0 = Some(true);
+            redraw.request();
         }
         Err(error) => {
             crate::script::emit_script_diagnostic(
@@ -1017,6 +1018,7 @@ fn prepare_project_canvas(
                 &error,
             );
             status.0 = Some(false);
+            redraw.request();
         }
     }
 }
@@ -1042,7 +1044,9 @@ mod project_canvas_tests {
                 store.clone(),
             );
             let mut app = App::new();
-            app.add_plugins(MinimalPlugins).insert_resource(VfsResource(Arc::new(vfs)))
+            app.add_plugins(MinimalPlugins)
+                .add_message::<bevy::window::RequestRedraw>()
+                .insert_resource(VfsResource(Arc::new(vfs)))
                 .insert_resource(store.clone())
                 .insert_resource(RuntimeLaunchConfig {
                     canvas_size: UVec2::new(640, 480),
@@ -1079,12 +1083,29 @@ mod project_canvas_tests {
             app.update();
             assert!(!app.world().contains_resource::<Observed>(),
                 "consumers must also wait for asynchronous settings decoding");
+            let mut redraw_cursor =
+                bevy::ecs::message::MessageCursor::<bevy::window::RequestRedraw>::default();
+            let mut saw_completion_redraw = false;
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
             while app.world().resource::<ProjectCanvasStatus>().0.is_none() {
                 assert!(std::time::Instant::now() < deadline, "canvas preparation did not complete");
                 std::thread::sleep(std::time::Duration::from_millis(1));
                 app.update();
+                if app.world().resource::<ProjectCanvasStatus>().0.is_some() {
+                    saw_completion_redraw = redraw_cursor
+                        .read(app.world().resource::<Messages<bevy::window::RequestRedraw>>())
+                        .next()
+                        .is_some();
+                } else {
+                    let _ = redraw_cursor
+                        .read(app.world().resource::<Messages<bevy::window::RequestRedraw>>())
+                        .count();
+                }
             }
+            assert!(
+                saw_completion_redraw,
+                "prepare_project_canvas must request a redraw when publishing canvas readiness"
+            );
             assert_eq!(
                 app.world().resource::<RuntimeLaunchConfig>().canvas_size,
                 expected

@@ -1,7 +1,26 @@
 use super::Result;
-use basis_universal::{BasisTextureFormat, ColorSpace, Compressor, CompressorParams};
+use basis_universal::{BasisTextureFormat, ColorSpace, Compressor, CompressorParams, sys};
 
 pub const UASTC_LEVEL: u32 = 3;
+pub const UASTC_RDO_QUALITY_SCALAR: f32 = 1.0;
+
+/// UASTC texture encoding quality & rate-distortion optimization settings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UastcEncodeOptions {
+    /// BasisU UASTC pack level (`0` = Fastest, `1` = Fast, `2` = Balanced/Default, `3` = Quality/Slower, `4` = VerySlow).
+    pub level: u32,
+    /// Enable BasisU UASTC RDO post-processing for smaller Zstd-compressed archives.
+    pub rdo: bool,
+}
+
+impl Default for UastcEncodeOptions {
+    fn default() -> Self {
+        Self {
+            level: UASTC_LEVEL,
+            rdo: false,
+        }
+    }
+}
 
 /// Bound intra-image parallelism, respecting Cargo's available job budget.
 pub fn encoder_threads() -> u32 {
@@ -30,6 +49,16 @@ pub fn encode_rgba_with_threads(
     height: u32,
     threads: u32,
 ) -> Result<Vec<u8>> {
+    encode_rgba_with_options(bytes, width, height, threads, UastcEncodeOptions::default())
+}
+
+pub fn encode_rgba_with_options(
+    bytes: &[u8],
+    width: u32,
+    height: u32,
+    threads: u32,
+    options: UastcEncodeOptions,
+) -> Result<Vec<u8>> {
     if !(1..=64).contains(&threads) {
         return Err("encoder threads must be in 1..=64".into());
     }
@@ -41,9 +70,19 @@ pub fn encode_rgba_with_threads(
     {
         return Err("invalid RGBA texture dimensions or byte count".into());
     }
+    let level = options
+        .level
+        .clamp(basis_universal::UASTC_QUALITY_MIN, basis_universal::UASTC_QUALITY_MAX);
     let mut params = CompressorParams::new();
     params.set_basis_format(BasisTextureFormat::UASTC4x4);
-    params.set_uastc_quality_level(UASTC_LEVEL);
+    // Work around basis-universal 0.3.1's `set_uastc_quality_level`, which ORs the level
+    // without clearing the default level bits set in `CompressorParams::new()`.
+    unsafe {
+        let mask = sys::UastcPackFlags_PackUASTCLevelMask as i32;
+        let flags = (sys::compressor_params_get_pack_uastc_flags(params.0) & !mask) | (level as i32);
+        sys::compressor_params_set_pack_uastc_flags(params.0, flags);
+    }
+    params.set_rdo_uastc(options.rdo.then_some(UASTC_RDO_QUALITY_SCALAR));
     params.set_color_space(ColorSpace::Srgb);
     params.set_generate_mipmaps(false);
     params.set_print_status_to_stdout(false);

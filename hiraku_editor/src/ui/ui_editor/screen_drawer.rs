@@ -16,7 +16,7 @@ use crate::ui::widgets::{
     spawn_segmented_chips,
 };
 use bevy::feathers::constants::fonts;
-use bevy::feathers::controls::{FeathersTextInput, FeathersTextInputContainer};
+use hiraku_petals::{PetalsTextInput, PetalsTextInputContainer};
 use bevy::picking::cursor::EntityCursor;
 use bevy::prelude::*;
 use bevy::text::FontSourceTemplate;
@@ -567,7 +567,7 @@ pub(super) fn spawn_removable_outline_row(
 fn spawn_draft_box(commands: &mut Commands, field: UiDraftField, seed: String) -> Entity {
     let box_ent = commands
         .spawn_scene(bsn! {
-            @FeathersTextInputContainer
+            @PetalsTextInputContainer
             Node {
                 flex_grow: 1.0,
                 flex_basis: px(0),
@@ -576,7 +576,7 @@ fn spawn_draft_box(commands: &mut Commands, field: UiDraftField, seed: String) -
                 align_items: AlignItems::Center,
             }
             Children [
-                @FeathersTextInput
+                @PetalsTextInput
                 UiDraftInput(field)
                 on(on_ui_draft_input_changed)
             ]

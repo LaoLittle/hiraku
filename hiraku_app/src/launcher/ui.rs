@@ -140,7 +140,7 @@ pub(crate) struct TouchScrollState {
     active_id: Option<u64>,
     last_y: f32,
     dragging: bool,
-    suppress_next_touch_click: bool,
+    suppress_touch_id: Option<u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -1694,10 +1694,10 @@ fn spawn_game_card(
                     click.propagate(false);
                     return;
                 }
-                if matches!(click.pointer.id, PointerId::Touch(_))
-                    && state.touch_scroll.suppress_next_touch_click
+                if let PointerId::Touch(id) = click.pointer.id
+                    && state.touch_scroll.suppress_touch_id == Some(id)
                 {
-                    state.touch_scroll.suppress_next_touch_click = false;
+                    state.touch_scroll.suppress_touch_id = None;
                     click.propagate(false);
                     return;
                 }
@@ -2598,7 +2598,7 @@ pub(crate) fn handle_touch_scroll(
                     state.touch_scroll.active_id = Some(touch.id);
                     state.touch_scroll.last_y = touch.position.y;
                     state.touch_scroll.dragging = false;
-                    state.touch_scroll.suppress_next_touch_click = false;
+                    state.touch_scroll.suppress_touch_id = None;
                 }
             }
             TouchPhase::Moved => {
@@ -2633,7 +2633,7 @@ pub(crate) fn handle_touch_scroll(
             TouchPhase::Ended | TouchPhase::Canceled => {
                 if state.touch_scroll.active_id == Some(touch.id) {
                     if state.touch_scroll.dragging {
-                        state.touch_scroll.suppress_next_touch_click = true;
+                        state.touch_scroll.suppress_touch_id = Some(touch.id);
                     }
                     state.touch_scroll.active_id = None;
                     state.touch_scroll.dragging = false;
@@ -3050,9 +3050,10 @@ mod tests {
             touch_y > wheel_y,
             "expected touch drag to scroll further down: wheel_y={wheel_y}, touch_y={touch_y}"
         );
-        assert!(
-            app.world().resource::<LauncherState>().touch_scroll.suppress_next_touch_click,
-            "releasing a touch scroll drag must suppress the synthetic tap click"
+        assert_eq!(
+            app.world().resource::<LauncherState>().touch_scroll.suppress_touch_id,
+            Some(42),
+            "releasing a touch scroll drag must suppress only that drag touch's synthetic tap click"
         );
     }
 

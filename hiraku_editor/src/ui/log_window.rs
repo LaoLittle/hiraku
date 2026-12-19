@@ -8,10 +8,7 @@
 //!   or Editor Logs.
 
 use bevy::{
-    feathers::{
-        constants::{fonts, size},
-        controls::{ButtonVariant, FeathersToolButton},
-    },
+    feathers::constants::{fonts, size},
     input::mouse::MouseMotion,
     input_focus::InputFocus,
     picking::cursor::EntityCursor,
@@ -20,6 +17,7 @@ use bevy::{
     ui_widgets::Activate,
     window::{PrimaryWindow, RequestRedraw, SystemCursorIcon},
 };
+use hiraku_petals::{PetalsButtonVariant, PetalsToolButton};
 
 use crate::icons::{self, Icon};
 use crate::layout::Tooltip;
@@ -418,9 +416,9 @@ pub fn log_window_overlay_scene() -> impl Scene {
                     }
                     ProblemsActionsGroup
                     Children [
-                        @FeathersToolButton {
+                        @PetalsToolButton {
                             @caption: bsn! { @{icons::button_icon(Icon::RefreshCw, 12.5)} },
-                            @variant: ButtonVariant::Plain,
+                            @variant: PetalsButtonVariant::Plain,
                         }
                         Tooltip("Re-run Diagnostics")
                         on(on_rerun_diagnostics)
@@ -435,38 +433,38 @@ pub fn log_window_overlay_scene() -> impl Scene {
                     }
                     LogsActionsGroup
                     Children [
-                        @FeathersToolButton {
+                        @PetalsToolButton {
                             @caption: bsn! {
                                 @{icons::button_icon_colored(Icon::ListFilter, 13.0, colors::TEXT_MUTED)}
                                 LogWindowFilterIcon
                             },
-                            @variant: ButtonVariant::Plain,
+                            @variant: PetalsButtonVariant::Plain,
                         }
                         Tooltip("Toggle All / Issues Only")
                         on(on_toggle_filter)
                         --
-                        @FeathersToolButton {
+                        @PetalsToolButton {
                             @caption: bsn! { @{icons::button_icon(Icon::Trash2, 13.0)} },
-                            @variant: ButtonVariant::Plain,
+                            @variant: PetalsButtonVariant::Plain,
                         }
                         Tooltip("Clear Logs")
                         on(on_clear_logs)
                     ]
                     --
-                    @FeathersToolButton {
+                    @PetalsToolButton {
                         @caption: bsn! {
                             @{icons::button_icon(Icon::ExternalLink, 13.0)}
                             DetachPanelIcon(DetachablePanel::EditorLog)
                         },
-                        @variant: ButtonVariant::Plain,
+                        @variant: PetalsButtonVariant::Plain,
                     }
                     DetachPanelButton(DetachablePanel::EditorLog)
                     Tooltip("Pop Out to Separate OS Window")
                     on(on_toggle_detach_panel_clicked)
                     --
-                    @FeathersToolButton {
+                    @PetalsToolButton {
                         @caption: bsn! { @{icons::button_icon(Icon::X, 13.5)} },
-                        @variant: ButtonVariant::Plain,
+                        @variant: PetalsButtonVariant::Plain,
                     }
                     LogWindowCloseButton
                     Tooltip("Close (Esc)")
