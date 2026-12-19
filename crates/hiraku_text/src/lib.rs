@@ -4,6 +4,7 @@
 
 pub mod catalog;
 mod document;
+pub mod editor;
 mod library;
 mod parser;
 mod runtime;
