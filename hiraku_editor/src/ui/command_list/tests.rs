@@ -1,0 +1,183 @@
+    use super::*;
+
+    #[test]
+    fn normal_scripts_render_without_scroll_virtualization_churn() {
+        // `b999.hks` (~196 lines) renders all rows at once so scrolling never despawns entities.
+        let (first, last, bucket) = compute_virtual_window(220, 2400.0, 600.0, CMD_ROW_PITCH);
+        assert_eq!((first, last, bucket), (0, 220, 0));
+    }
+
+    #[test]
+    fn large_scripts_clamp_scroll_and_keep_window_non_empty() {
+        let total = 4138;
+        let max_scroll = compute_max_scroll_y(total, CMD_ROW_PITCH, 600.0, 56.0);
+        let (first, last, _bucket) = compute_virtual_window(total, max_scroll, 600.0, CMD_ROW_PITCH);
+        assert!(last == total);
+        assert!(first < last, "bottom of large script must remain visible");
+        assert!(last - first >= 20);
+    }
+
+    #[test]
+    fn nested_if_else_while_and_choice_form_nested_groups_without_fragmented_inner_blocks() {
+        let src = r#"bg("room")
+"Alice": "Intro"
+if action == "cg" {
+    var vi = 0
+    while vi < count {
+        if !unlocked {
+            vi = vi + 1
+            continue
+        }
+        "Alice": "Show"
+    }
+} else if action == "music" {
+    "Alice": "Music"
+} else {
+    "Alice": "Exit"
+}
+choice("Next") {
+    option("A") {
+        "Alice": "Chose A"
+    }
+    option("B") {
+        "Alice": "Chose B"
+    }
+}
+"Alice": "Outro"
+"#;
+        let (commands, parse_err) = crate::model::parse_command_list(src);
+        assert!(parse_err.is_none(), "unexpected parse error: {parse_err:?}");
+        let analysis = crate::model::analyze_task_bindings(&commands);
+        let blocks = extract_script_block_spans(
+            "scripts/test.hks",
+            src,
+            true,
+            &std::collections::BTreeMap::new(),
+        );
+        // Node Graph CFG lowering still produces distinct CFG nodes for If / Loop / inner Blocks.
+        assert!(
+            blocks.len() >= 6,
+            "expected CFG blocks for node graph, got {}",
+            blocks.len()
+        );
+
+        let empty_folds = BTreeSet::new();
+        let visible = build_visible_rows(&commands, &analysis, &blocks, false, &empty_folds, None);
+        let counted = count_visible_rows(&commands, &analysis, &blocks, false, &empty_folds, None);
+        assert_eq!(counted, visible.len());
+
+        // No fragmented `BlockHeader` rows should be emitted for indented interior commands.
+        for row in &visible {
+            if let VisibleRow::BlockHeader { first_cmd_idx, .. } = *row {
+                assert_eq!(
+                    commands[first_cmd_idx].indent, 0,
+                    "indented command `{}` must not emit a top-level BlockHeader",
+                    commands[first_cmd_idx].summary
+                );
+            }
+        }
+
+        let layout =
+            build_command_group_layout(&commands, &visible, &blocks, &empty_folds, None);
+
+        // Locate row positions of key statements.
+        let row_of = |needle: &str| -> usize {
+            visible
+                .iter()
+                .position(|r| {
+                    matches!(r, VisibleRow::Command(c) if commands[*c].summary.contains(needle))
+                })
+                .unwrap_or_else(|| panic!("missing row containing `{needle}`"))
+        };
+        let outer_if_row = row_of("When action == \"cg\"");
+        let else_if_row = row_of("Else when action == \"music\"");
+        let else_row = row_of("Otherwise");
+        let exit_row = row_of("Exit");
+        let while_row = row_of("While vi < count");
+        let inner_if_row = row_of("When not unlocked");
+        let choice_row = visible
+            .iter()
+            .position(|r| matches!(r, VisibleRow::Command(c) if commands[*c].kind == CommandKind::Choice))
+            .expect("missing Choice row");
+
+        // 1. Outer `if / else if / else` is ONE top-level card containing its entire chain + 2 branch hairlines.
+        let outer_if_frame = layout
+            .top_frames
+            .iter()
+            .find(|f| f.start_row == outer_if_row && !f.has_header_row)
+            .expect("outer if top-level card");
+        assert_eq!(outer_if_frame.end_row, exit_row);
+        assert_eq!(
+            layout.branch_separators,
+            vec![
+                BranchSeparatorLine {
+                    row_pos: else_if_row,
+                    indent: 0,
+                },
+                BranchSeparatorLine {
+                    row_pos: else_row,
+                    indent: 0,
+                },
+            ]
+        );
+
+        // 2. Nested `while` and inner `if` do NOT spawn nested 4-sided boxes (they use single rails + fold chevrons).
+        assert!(
+            !layout.top_frames.iter().any(|f| f.start_row == while_row),
+            "nested while must not spawn a 4-sided nested box"
+        );
+        assert!(
+            !layout.top_frames.iter().any(|f| f.start_row == inner_if_row),
+            "nested if must not spawn a 4-sided nested box"
+        );
+
+        // 3. `choice` is a top-level card wrapping its options cleanly.
+        assert!(layout
+            .top_frames
+            .iter()
+            .any(|f| f.start_row == choice_row && !f.has_header_row));
+
+        // 4. Outer `if` and nested `while` still carry clickable inline graph-block badges.
+        let outer_if_cmd = commands
+            .iter()
+            .position(|c| c.summary.contains("When action == \"cg\""))
+            .unwrap();
+        let while_cmd = commands
+            .iter()
+            .position(|c| c.summary.contains("While vi < count"))
+            .unwrap();
+        let continue_cmd = commands
+            .iter()
+            .position(|c| c.summary.contains("Continue"))
+            .unwrap();
+        assert!(layout.graph_badge_for_cmd[outer_if_cmd].is_some());
+        assert!(layout.graph_badge_for_cmd[while_cmd].is_some());
+
+        // 5. Collapsing `while` hides its entire body and records the exact hidden count;
+        //    selecting a command inside it auto-reveals its body.
+        let mut collapsed = BTreeSet::new();
+        collapsed.insert(commands[while_cmd].id);
+        let folded_rows =
+            build_visible_rows(&commands, &analysis, &blocks, false, &collapsed, None);
+        let folded_count =
+            count_visible_rows(&commands, &analysis, &blocks, false, &collapsed, None);
+        assert_eq!(folded_count, folded_rows.len());
+        assert!(folded_rows.len() < visible.len());
+        assert!(!folded_rows
+            .iter()
+            .any(|r| matches!(r, VisibleRow::Command(c) if *c == continue_cmd)));
+        let folded_layout =
+            build_command_group_layout(&commands, &folded_rows, &blocks, &collapsed, None);
+        assert_eq!(folded_layout.collapsed_child_counts[while_cmd], Some(4));
+
+        // Auto-reveal when selecting `Continue` inside the collapsed `while` loop.
+        let revealed_rows = build_visible_rows(
+            &commands,
+            &analysis,
+            &blocks,
+            false,
+            &collapsed,
+            Some(commands[continue_cmd].id),
+        );
+        assert_eq!(revealed_rows.len(), visible.len());
+    }

@@ -1,0 +1,57 @@
+//! Visual UI Editor workspace tab (`WorkbenchWorkspaceTab::Ui`).
+//!
+//! Provides a 3-pane pure-GUI workspace for authoring Hiraku UI component screens (`ui/*.hks`):
+//! - Left pane: Custom UI Screen creator (`+ Screen`, `Rename`, `Duplicate`, `Delete`), screen
+//!   list, multi-export `global fn` entry selector, quick templates, widget & control-flow tree
+//!   hierarchy, and full widget/logic insertion palette.
+//! - Center pane: Interactive scaled logical canvas with Preview State switcher (`Normal | Hovered
+//!   | Pressed | Disabled`), bounded 64-entry LRU texture cache (including PSD-cached assets via
+//!   `VfsOverlay`), styled widget previews, direct drag-to-move and corner drag-to-resize, plus a
+//!   toggleable live monospace Code view and real-time single-entry engine UI diagnostics.
+//! - Right pane: Collapsible Screen Header, State & Helpers drawer (typed screen params, `close`
+//!   callback, `@module` imports, `global var` state, helper `fn`s), structured widget inspector,
+//!   categorized `+ Add Modifier` picker & active modifier list, fast `matching_texture_ids`
+//!   texture picker chips, and diagnostics.
+
+mod actions;
+mod canvas_gestures;
+mod components;
+mod inspector;
+mod modifiers;
+mod outline;
+mod rebuild;
+mod scene;
+mod screen_drawer;
+mod state;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests;
+
+pub use components::UiEditorWorkspaceRoot;
+pub use scene::ui_editor_workspace_scene;
+pub use state::{UiEditorState, UiPreviewState};
+
+use self::canvas_gestures::{handle_ui_canvas_drag, handle_ui_editor_scroll};
+use self::rebuild::{rebuild_ui_editor_views, seed_ui_editor_inputs};
+use self::state::sync_ui_editor_model;
+use bevy::prelude::{App, IntoScheduleConfigs, Plugin, Update};
+
+pub(super) const MAX_UI_TEXTURE_CACHE: usize = 64;
+pub(super) const MAX_UI_PREVIEW_TEXTURE_DIM: u32 = 1024;
+
+pub struct UiEditorPlugin;
+
+impl Plugin for UiEditorPlugin {
+    fn build(&self, app: &mut App) {
+        app.init_resource::<UiEditorState>().add_systems(
+            Update,
+            (
+                sync_ui_editor_model,
+                handle_ui_editor_scroll,
+                handle_ui_canvas_drag,
+                rebuild_ui_editor_views,
+                seed_ui_editor_inputs,
+            )
+                .chain(),
+        );
+    }
+}

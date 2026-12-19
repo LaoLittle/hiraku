@@ -669,6 +669,36 @@ pub fn color_to_linear_vec4(color: Color) -> Vec4 {
 #[derive(Component, Default, Clone, Copy, Debug)]
 pub struct ThemeLockedColor;
 
+/// Colors are resolved from explicit semantic slots, independent of their previous RGB.
+#[derive(Component, Clone, Copy, Debug, Default)]
+pub struct ThemeTokenManaged;
+
+pub use crate::ui::widgets::tokens::{BorderToken, SurfaceToken, TextToken, WidgetStyle};
+
+fn sync_widget_styles(
+    mut commands: Commands,
+    theme: Res<ThemeManager>,
+    mut revision: Local<Option<u64>>,
+    styles: Query<(Entity, Ref<WidgetStyle>), Without<ThemeLockedColor>>,
+) {
+    let switched = revision.replace(theme.revision) != Some(theme.revision);
+    for (entity, style) in &styles {
+        if !switched && !style.is_changed() {
+            continue;
+        }
+        let mut target = commands.entity(entity);
+        if let Some(token) = style.surface {
+            target.insert(BackgroundColor(token.resolve(&theme.active)));
+        }
+        if let Some(token) = style.border {
+            target.insert(BorderColor::all(token.resolve(&theme.active)));
+        }
+        if let Some(token) = style.text {
+            target.insert(TextColor(token.resolve(&theme.active)));
+        }
+    }
+}
+
 #[derive(Resource)]
 struct ThemeSyncTracker {
     last_revision: u64,
@@ -694,7 +724,7 @@ impl Plugin for EditorThemePlugin {
             .add_systems(Update, track_system_window_theme)
             .add_systems(
                 PostUpdate,
-                sync_editor_theme_colors.before(UiSystems::Prepare),
+                (sync_editor_theme_colors, sync_widget_styles).before(UiSystems::Prepare),
             );
     }
 }
@@ -783,24 +813,40 @@ fn sync_editor_theme_colors(
     mut clear_color: ResMut<ClearColor>,
     q_inheritable_text: Query<(Entity, &InheritableThemeTextColor, Option<&ThemeContext>)>,
     mut p_bg: ParamSet<(
-        Query<&mut BackgroundColor, (Without<ThemeBackgroundColor>, Without<ThemeLockedColor>)>,
+        Query<
+            &mut BackgroundColor,
+            (
+                Without<ThemeBackgroundColor>,
+                Without<ThemeLockedColor>,
+                Without<ThemeTokenManaged>,
+            ),
+        >,
         Query<
             &mut BackgroundColor,
             (
                 Changed<BackgroundColor>,
                 Without<ThemeBackgroundColor>,
                 Without<ThemeLockedColor>,
+                Without<ThemeTokenManaged>,
             ),
         >,
     )>,
     mut p_border: ParamSet<(
-        Query<&mut BorderColor, (Without<ThemeBorderColor>, Without<ThemeLockedColor>)>,
+        Query<
+            &mut BorderColor,
+            (
+                Without<ThemeBorderColor>,
+                Without<ThemeLockedColor>,
+                Without<ThemeTokenManaged>,
+            ),
+        >,
         Query<
             &mut BorderColor,
             (
                 Changed<BorderColor>,
                 Without<ThemeBorderColor>,
                 Without<ThemeLockedColor>,
+                Without<ThemeTokenManaged>,
             ),
         >,
     )>,
@@ -811,6 +857,7 @@ fn sync_editor_theme_colors(
                 Without<ThemeTextColor>,
                 Without<ThemedText>,
                 Without<ThemeLockedColor>,
+                Without<ThemeTokenManaged>,
             ),
         >,
         Query<
@@ -820,6 +867,7 @@ fn sync_editor_theme_colors(
                 Without<ThemeTextColor>,
                 Without<ThemedText>,
                 Without<ThemeLockedColor>,
+                Without<ThemeTokenManaged>,
             ),
         >,
     )>,
@@ -1020,6 +1068,61 @@ pub fn command_accent(kind: CommandKind) -> Color {
 mod tests {
     use super::*;
 
+    #[test]
+    fn widget_tokens_survive_palette_collisions() {
+        let mut app = App::new();
+        app.insert_resource(ThemeManager::default())
+            .insert_resource(UiTheme(editor_theme()))
+            .insert_resource(ClearColor::default())
+            .add_message::<WindowThemeChanged>()
+            .add_message::<RequestRedraw>()
+            .add_plugins(EditorThemePlugin);
+        let entity = app
+            .world_mut()
+            .spawn(WidgetStyle {
+                text: Some(TextToken::Primary),
+                ..WidgetStyle::card()
+            })
+            .id();
+        let check = |app: &mut App| {
+            app.update();
+            let world = app.world();
+            let p = &world.resource::<ThemeManager>().active;
+            let target = world.entity(entity);
+            assert!(target.contains::<ThemeTokenManaged>());
+            assert_eq!(target.get::<BackgroundColor>().unwrap().0, p.hub_card_bg);
+            assert_eq!(target.get::<BorderColor>().unwrap().top, p.hub_card_border);
+            assert_eq!(target.get::<TextColor>().unwrap().0, p.text_primary);
+        };
+        check(&mut app);
+        app.world_mut()
+            .resource_mut::<ThemeManager>()
+            .set_preference(ThemePreference::Bright);
+        check(&mut app);
+        {
+            let mut theme = app.world_mut().resource_mut::<ThemeManager>();
+            theme.active.id = ThemeId::Custom("High contrast".into());
+            theme.active_id = theme.active.id.clone();
+            theme.active.hub_card_bg = colors::PANEL_BG;
+            theme.active.hub_card_border = colors::WORKSPACE_BG;
+            theme.active.text_primary = colors::TEXT_MUTED;
+            theme.revision += 1;
+        }
+        check(&mut app);
+        check(&mut app);
+        app.world_mut()
+            .entity_mut(entity)
+            .insert(WidgetStyle::chip(true));
+        app.update();
+        assert_eq!(
+            app.world().get::<BackgroundColor>(entity).unwrap().0,
+            app.world()
+                .resource::<ThemeManager>()
+                .active
+                .row_selected_bg
+        );
+    }
+
     fn relative_luminance(c: Color) -> f32 {
         let lin = c.to_linear();
         0.2126 * lin.red + 0.7152 * lin.green + 0.0722 * lin.blue
@@ -1076,7 +1179,10 @@ mod tests {
         custom.id = ThemeId::Custom("solarized".to_string());
         custom.name = "Solarized".to_string();
         mgr.register_theme(custom);
-        assert!(mgr.palette(&ThemeId::Custom("solarized".to_string())).is_some());
+        assert!(
+            mgr.palette(&ThemeId::Custom("solarized".to_string()))
+                .is_some()
+        );
     }
 
     #[test]
@@ -1138,7 +1244,10 @@ mod tests {
             .id();
 
         app.update();
-        assert_eq!(app.world().get::<BackgroundColor>(ent).unwrap().0, colors::PANEL_BG);
+        assert_eq!(
+            app.world().get::<BackgroundColor>(ent).unwrap().0,
+            colors::PANEL_BG
+        );
 
         // Switch to Bright theme: existing UI nodes remap automatically, locked swatches stay
         // dark, and Feathers button inheritable text propagates Bright's dark ink.
@@ -1147,8 +1256,14 @@ mod tests {
             .set_preference(ThemePreference::Bright);
         app.update();
         let bright = EditorPalette::bright();
-        assert_eq!(app.world().get::<BackgroundColor>(ent).unwrap().0, bright.panel_bg);
-        assert_eq!(app.world().get::<TextColor>(ent).unwrap().0, bright.text_primary);
+        assert_eq!(
+            app.world().get::<BackgroundColor>(ent).unwrap().0,
+            bright.panel_bg
+        );
+        assert_eq!(
+            app.world().get::<TextColor>(ent).unwrap().0,
+            bright.text_primary
+        );
         assert_eq!(
             app.world().get::<BackgroundColor>(locked_swatch).unwrap().0,
             colors::PANEL_BG
@@ -1172,20 +1287,27 @@ mod tests {
             .spawn(BackgroundColor(colors::PANEL_BG))
             .id();
         app.update();
-        assert_eq!(app.world().get::<BackgroundColor>(ent2).unwrap().0, bright.panel_bg);
+        assert_eq!(
+            app.world().get::<BackgroundColor>(ent2).unwrap().0,
+            bright.panel_bg
+        );
 
         // Switch back to Dark AND spawn a fresh Settings text node with dark TEXT_PRIMARY on
         // the exact same frame (reproduces Bug B): text must stay white, never black!
         app.world_mut()
             .resource_mut::<ThemeManager>()
             .set_preference(ThemePreference::Dark);
-        let freshly_rebuilt_settings_text = app
-            .world_mut()
-            .spawn(TextColor(colors::TEXT_PRIMARY))
-            .id();
+        let freshly_rebuilt_settings_text =
+            app.world_mut().spawn(TextColor(colors::TEXT_PRIMARY)).id();
         app.update();
-        assert_eq!(app.world().get::<BackgroundColor>(ent).unwrap().0, colors::PANEL_BG);
-        assert_eq!(app.world().get::<BackgroundColor>(ent2).unwrap().0, colors::PANEL_BG);
+        assert_eq!(
+            app.world().get::<BackgroundColor>(ent).unwrap().0,
+            colors::PANEL_BG
+        );
+        assert_eq!(
+            app.world().get::<BackgroundColor>(ent2).unwrap().0,
+            colors::PANEL_BG
+        );
         assert_eq!(
             app.world().get::<TextColor>(ent).unwrap().0,
             colors::TEXT_PRIMARY

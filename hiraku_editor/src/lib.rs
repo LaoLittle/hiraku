@@ -294,6 +294,8 @@ pub fn build_editor_app_with_options(opts: EditorLaunchOptions) -> App {
         AboutWindowPlugin,
         EditorI18nPlugin,
         EditorThemePlugin,
+        ui::widgets::EditorWidgetsPlugin,
+        ui::preferences::EditorPreferencesPlugin,
     ))
     .insert_resource(initial_layout)
     .insert_resource(ViewportPlaybackState {

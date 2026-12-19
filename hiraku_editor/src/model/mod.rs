@@ -1,5 +1,6 @@
 pub mod asset_import;
 pub mod async_tasks;
+pub mod authoring;
 pub mod character_doc;
 pub mod code_buffer;
 pub mod command_list;
@@ -26,6 +27,15 @@ pub use async_tasks::{
     ActiveTaskCandidate, ProjectFunctionSig, ProjectParamSig, TaskBindingAnalysis, TaskHandleInfo,
     active_task_candidates_before, analyze_task_bindings, collect_project_functions,
     next_unique_task_handle, producer_handle_name, split_command_to_deferred_await, task_color,
+};
+pub use authoring::{
+    AuthoringFunctionSig, AuthoringIndex, AuthoringParamSig, BuilderId, BuilderSpec, ConstructorId,
+    ConstructorSpec, DocumentFacts, EngineCatalog, ExecutionContract, FunctionIndex, GlobalVarIndex,
+    KeyValidationError, MethodId, MethodSpec, OperationCategory, OperationId, OperationSpec,
+    ParamSpec, ParamValueKind, PresentationMeta, ProfileKeyFacts, ProfileValueKind, ResultContract,
+    SaveSlotFacts, SignatureId, SignatureSpec, SymbolOccurrence, TypeId, TypeRef, TypeResolution,
+    UiScreen, UiScreenIndex, VariableBinding, engine_catalog, group_profile_keys_by_prefix,
+    validate_profile_key, validate_save_slot_key,
 };
 pub use command_list::{
     AsyncExecMode, AudioStopAction, AudioVolumeTarget, CommandFields, CommandItem, CommandKind,

@@ -1,0 +1,585 @@
+use super::{
+    catalog::engine_catalog,
+    functions::{
+        AuthoringFunctionSig, AuthoringParamSig, VariableBinding, module_path, module_reference,
+    },
+    signatures::source_type,
+    types::{TypeRef, validate_profile_key, validate_save_slot_key},
+};
+use hiraku_engine::authoring::{ScriptDomain, script_domain_for_source};
+use hiraku_script::{
+    Span,
+    ast::{Argument, Block, Expr, ExprKind as E, FunctionParameter, Stmt, TypeExpr},
+    source_text::LineIndex,
+};
+use std::collections::BTreeMap;
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ProfileValueKind {
+    Bool,
+    Int,
+    Float,
+    String,
+    Custom(String),
+}
+
+impl ProfileValueKind {
+    pub(super) fn from_type(ty: &TypeRef) -> Option<Self> {
+        Some(match ty.as_str().trim_end_matches('?').trim() {
+            "Bool" => Self::Bool,
+            "Int" => Self::Int,
+            "Float" => Self::Float,
+            "String" => Self::String,
+            "Any" | "" => return None,
+            name => Self::Custom(name.into()),
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct SymbolOccurrence {
+    pub path: String,
+    pub domain: ScriptDomain,
+    pub operation: String,
+    pub argument_index: usize,
+    pub key: String,
+    pub is_valid_key: bool,
+    pub line: usize,
+    pub span: Span,
+    pub inferred_type: Option<ProfileValueKind>,
+    pub fallback: Option<String>,
+    pub(super) global_hint: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct DocumentFacts {
+    pub path: String,
+    pub domain: ScriptDomain,
+    pub source_revision: u64,
+    pub(super) source_len: usize,
+    pub content_hash: blake3::Hash,
+    pub stale_on_parse_error: bool,
+    pub profile_accesses: Vec<SymbolOccurrence>,
+    pub save_slot_accesses: Vec<SymbolOccurrence>,
+    pub functions: Vec<AuthoringFunctionSig>,
+    pub module_aliases: BTreeMap<String, String>,
+    pub destructured_imports: BTreeMap<String, String>,
+    pub globals: Vec<VariableBinding>,
+    pub locals: Vec<VariableBinding>,
+    pub ui_roles: Vec<(String, String)>,
+}
+
+impl DocumentFacts {
+    pub fn ui_exports(&self) -> impl Iterator<Item = &AuthoringFunctionSig> {
+        self.functions
+            .iter()
+            .filter(|f| f.exported && f.is_ui_component)
+    }
+
+    pub(super) fn extract(
+        path: &str,
+        source: &str,
+        source_revision: u64,
+        content_hash: blake3::Hash,
+    ) -> Self {
+        let program = hiraku_script::parse_program(source);
+        // The engine classifier reparses sources containing UiNode. Reuse its
+        // exact export predicate on the AST we already own in that case.
+        let domain = if source.contains("UiNode") {
+            if program
+                .as_ref()
+                .is_ok_and(hiraku_ui::has_ui_component_exports)
+            {
+                ScriptDomain::Ui
+            } else {
+                ScriptDomain::Story
+            }
+        } else {
+            script_domain_for_source(path, source).expect("HKS path")
+        };
+        let mut facts = Self {
+            path: path.into(),
+            domain,
+            source_revision,
+            source_len: source.len(),
+            content_hash,
+            stale_on_parse_error: program.is_err(),
+            profile_accesses: vec![],
+            save_slot_accesses: vec![],
+            functions: vec![],
+            module_aliases: BTreeMap::new(),
+            destructured_imports: BTreeMap::new(),
+            globals: vec![],
+            locals: vec![],
+            ui_roles: vec![],
+        };
+        if let Ok(program) = program {
+            let mut walker = Walker {
+                source,
+                lines: LineIndex::new(source),
+                facts: &mut facts,
+            };
+            for stmt in &program.statements {
+                walker.statement(stmt, None);
+            }
+        }
+        facts
+    }
+}
+
+struct Walker<'a> {
+    source: &'a str,
+    lines: LineIndex<'a>,
+    facts: &'a mut DocumentFacts,
+}
+
+fn member(expr: &Expr) -> Option<(&str, &str)> {
+    if let E::Member { object, name } | E::SafeMember { object, name } = &expr.kind
+        && let E::Ident(owner) = &object.kind
+    {
+        Some((owner, name))
+    } else {
+        None
+    }
+}
+
+fn argument<'a>(args: &'a [Argument], index: usize, label: &str) -> Option<&'a Expr> {
+    args.iter()
+        .find(|a| a.label.as_deref() == Some(label))
+        .or_else(|| args.get(index).filter(|a| a.label.is_none()))
+        .map(|a| &a.value)
+}
+
+impl Walker<'_> {
+    fn line(&self, span: Span) -> usize {
+        self.lines.position(span.start).unwrap().line as usize + 1
+    }
+
+    fn binding(
+        &mut self,
+        name: &str,
+        mutable: bool,
+        ty: Option<TypeRef>,
+        span: Span,
+        scope: Option<Span>,
+    ) {
+        let binding = VariableBinding {
+            name: name.into(),
+            mutable,
+            ty,
+            path: self.facts.path.clone(),
+            line: self.line(span),
+            span,
+            scope,
+        };
+        if scope.is_some() {
+            self.facts.locals.push(binding);
+        } else {
+            self.facts.globals.push(binding);
+        }
+    }
+
+    fn lookup(&self, name: &str, offset: usize) -> Option<&VariableBinding> {
+        self.facts
+            .locals
+            .iter()
+            .rev()
+            .chain(&self.facts.globals)
+            .find(|b| b.name == name && b.scope.is_none_or(|s| s.range().contains(&offset)))
+    }
+
+    fn infer(&self, e: &Expr) -> Option<TypeRef> {
+        let name = match &e.kind {
+            E::Bool(_) | E::Not(_) => "Bool",
+            E::Integer(_) => "Int",
+            E::Number { .. } => "Float",
+            E::Duration(_) => "Duration",
+            E::String { .. } => "String",
+            E::TypedStructLiteral { type_name, .. } => type_name,
+            E::Ident(name) => return self.lookup(name, e.span.start)?.ty.clone(),
+            E::Cast { ty, .. } => return Some(source_type(self.source, ty)),
+            E::UnaryMinus(value) => return self.infer(value),
+            E::NonNull(value) => {
+                return Some(TypeRef(
+                    self.infer(value)?.as_str().trim_end_matches('?').into(),
+                ));
+            }
+            E::Elvis { value, fallback } => {
+                return self.infer(fallback).or_else(|| self.infer(value));
+            }
+            E::Call {
+                callee,
+                type_arguments,
+                ..
+            } => {
+                let callee = match &callee.kind {
+                    E::Ident(name) => name.clone(),
+                    _ => {
+                        let (owner, name) = member(callee)?;
+                        format!("{owner}.{name}")
+                    }
+                };
+                if callee == "profile.read" {
+                    return Some(TypeRef(format!(
+                        "{}?",
+                        source_type(self.source, type_arguments.first()?)
+                    )));
+                }
+                return Some(
+                    engine_catalog()
+                        .operation_by_callee(self.facts.domain, &callee)?
+                        .signature
+                        .return_type
+                        .clone(),
+                );
+            }
+            _ => return None,
+        };
+        Some(TypeRef(name.into()))
+    }
+
+    fn block(&mut self, body: &Block, params: &[FunctionParameter]) {
+        for p in params {
+            self.binding(
+                &p.name,
+                false,
+                p.ty.as_ref().map(|t| source_type(self.source, t)),
+                p.span,
+                Some(body.span),
+            );
+        }
+        for stmt in &body.statements {
+            self.statement(stmt, Some(body.span));
+        }
+    }
+
+    fn statement(&mut self, stmt: &Stmt, scope: Option<Span>) {
+        let after = |span: Span| {
+            Some(Span::new_with_end(
+                span.end,
+                scope.map_or(self.source.len() + 1, |s| s.end),
+            ))
+        };
+        match stmt {
+            Stmt::Function {
+                compiler_intrinsics,
+                exported,
+                name,
+                type_parameters,
+                parameters,
+                return_type,
+                body,
+                span,
+                ..
+            } => {
+                if *compiler_intrinsics {
+                    return;
+                }
+                if scope.is_none() && !engine_catalog().is_engine_symbol(self.facts.domain, name) {
+                    let ty = return_type
+                        .as_ref()
+                        .map(|t| source_type(self.source, t))
+                        .unwrap_or_else(|| TypeRef("Unit".into()));
+                    let params = parameters
+                        .iter()
+                        .map(|p| AuthoringParamSig {
+                            name: p.name.clone(),
+                            ty: p
+                                .ty
+                                .as_ref()
+                                .map(|t| source_type(self.source, t))
+                                .unwrap_or_else(|| TypeRef("Any".into())),
+                        })
+                        .collect();
+                    self.facts.functions.push(AuthoringFunctionSig {
+                        path: self.facts.path.clone(),
+                        module_path: module_path(&self.facts.path),
+                        name: name.clone(),
+                        exported: *exported,
+                        type_parameters: type_parameters.clone(),
+                        params,
+                        is_ui_component: return_type
+                            .as_ref()
+                            .is_some_and(hiraku_ui::is_ui_node_type),
+                        line: self.line(*span),
+                        span: *span,
+                        execution: engine_catalog().contract_for_type(self.facts.domain, &ty),
+                        return_type: ty,
+                    });
+                }
+                self.block(body, parameters);
+            }
+            Stmt::Property {
+                getter, setter, ty, ..
+            } => {
+                self.block(getter, &[]);
+                if let Some((name, body)) = setter {
+                    self.binding(
+                        name,
+                        false,
+                        Some(source_type(self.source, ty)),
+                        body.span,
+                        Some(body.span),
+                    );
+                    self.block(body, &[]);
+                }
+            }
+            Stmt::Extend { methods, span, .. } | Stmt::Protocol { methods, span, .. } => {
+                for method in methods {
+                    self.statement(method, Some(*span));
+                }
+            }
+            Stmt::Let {
+                name,
+                mutable,
+                type_annotation,
+                value,
+                span,
+            } => {
+                let annotation = type_annotation
+                    .as_ref()
+                    .map(|t| source_type(self.source, t));
+                self.expr(value, annotation.as_ref(), None);
+                if scope.is_none()
+                    && let Some(module) = module_reference(&self.facts.path, value)
+                {
+                    self.facts.module_aliases.insert(name.clone(), module);
+                }
+                self.binding(
+                    name,
+                    *mutable,
+                    annotation.or_else(|| self.infer(value)),
+                    *span,
+                    after(*span),
+                );
+            }
+            Stmt::LetDestructure { names, value, span } => {
+                self.expr(value, None, None);
+                let module = module_reference(&self.facts.path, value);
+                for (name, position) in names {
+                    if scope.is_none()
+                        && let Some(module) = &module
+                    {
+                        self.facts
+                            .destructured_imports
+                            .insert(name.clone(), format!("{module}.{name}"));
+                    }
+                    self.binding(name, false, None, *position, after(*span));
+                }
+            }
+            Stmt::Global {
+                name,
+                mutable,
+                type_annotation,
+                value,
+                span,
+            } => {
+                let annotation = type_annotation
+                    .as_ref()
+                    .map(|t| source_type(self.source, t));
+                if let Some(value) = value {
+                    self.expr(value, annotation.as_ref(), None);
+                }
+                self.binding(
+                    name,
+                    *mutable,
+                    annotation.or_else(|| value.as_ref().and_then(|v| self.infer(v))),
+                    *span,
+                    None,
+                );
+            }
+            Stmt::Assign { target, value, .. } => {
+                self.expr(target, None, None);
+                self.expr(value, self.infer(target).as_ref(), None);
+            }
+            Stmt::Expr(e) | Stmt::Return { value: Some(e), .. } => self.expr(e, None, None),
+            Stmt::If {
+                condition,
+                then_block,
+                else_block,
+                ..
+            } => {
+                self.expr(condition, None, None);
+                self.block(then_block, &[]);
+                if let Some(body) = else_block {
+                    self.block(body, &[]);
+                }
+            }
+            Stmt::While {
+                condition, body, ..
+            } => {
+                self.expr(condition, None, None);
+                self.block(body, &[]);
+            }
+            Stmt::Return { value: None, .. }
+            | Stmt::Break { .. }
+            | Stmt::Continue { .. }
+            | Stmt::Enum { .. }
+            | Stmt::Struct { .. }
+            | Stmt::TypeAlias { .. } => {}
+        }
+    }
+
+    fn expr(&mut self, e: &Expr, expected: Option<&TypeRef>, fallback: Option<&Expr>) {
+        match &e.kind {
+            E::Call {
+                callee,
+                type_arguments,
+                arguments,
+                trailing_block,
+            } => {
+                self.expr(callee, None, None);
+                if let Some((owner, name)) = member(callee) {
+                    self.call(owner, name, type_arguments, arguments, expected, fallback);
+                }
+                for arg in arguments {
+                    self.expr(&arg.value, None, None);
+                }
+                if let Some(body) = trailing_block {
+                    self.block(body, &[]);
+                }
+            }
+            E::Elvis { value, fallback } => {
+                self.expr(value, expected, Some(fallback));
+                self.expr(fallback, expected, None);
+            }
+            E::Cast { value, ty, .. } => {
+                self.expr(value, Some(&source_type(self.source, ty)), fallback)
+            }
+            E::NonNull(value) => self.expr(value, expected, fallback),
+            E::Member { object, .. }
+            | E::SafeMember { object, .. }
+            | E::UnaryMinus(object)
+            | E::Not(object) => self.expr(object, None, None),
+            E::When { value, arms } => {
+                self.expr(value, None, None);
+                for arm in arms {
+                    for name in &arm.bindings {
+                        self.binding(name, false, None, arm.span, Some(arm.body.span));
+                    }
+                    self.block(&arm.body, &[]);
+                }
+            }
+            E::Lambda { parameters, body } => self.block(body, parameters),
+            E::Block(body) => self.block(body, &[]),
+            E::Binary { left, right, .. } => {
+                self.expr(left, None, None);
+                self.expr(right, None, None);
+            }
+            E::Tuple(items) | E::List(items) => {
+                for item in items {
+                    self.expr(item, None, None);
+                }
+            }
+            E::StructLiteral(fields) | E::TypedStructLiteral { fields, .. } => {
+                for field in fields {
+                    self.expr(&field.value, None, None);
+                }
+            }
+            E::String { env, .. } => {
+                for reference in env {
+                    self.expr(&reference.value, None, None);
+                }
+            }
+            E::ModuleRef { .. }
+            | E::ModuleValue(_)
+            | E::Unit
+            | E::Null
+            | E::Ellipsis
+            | E::Ident(_)
+            | E::Symbol(_)
+            | E::Bool(_)
+            | E::Integer(_)
+            | E::Duration(_)
+            | E::Number { .. } => {}
+        }
+    }
+
+    fn call(
+        &mut self,
+        owner: &str,
+        name: &str,
+        types: &[TypeExpr],
+        args: &[Argument],
+        expected: Option<&TypeRef>,
+        fallback: Option<&Expr>,
+    ) {
+        let labels: &[&str] = match (owner, name) {
+            ("ui", "set") => {
+                if let Some(Expr {
+                    kind: E::Symbol(role),
+                    ..
+                }) = argument(args, 0, "role")
+                    && let Some(target) = argument(args, 1, "component")
+                        .and_then(|arg| module_reference(&self.facts.path, arg))
+                {
+                    self.facts
+                        .ui_roles
+                        .push((role.clone(), format!("@root.{target}")));
+                }
+                return;
+            }
+            ("profile", "read" | "write") => &["key"],
+            ("storage", "copy" | "move") => &["source", "destination"],
+            (
+                "storage",
+                "save" | "load" | "delete" | "setSuspendSlot" | "exists" | "thumbnail" | "problem"
+                | "saveTitled" | "setComment" | "peekSlot" | "details",
+            ) => &["slot"],
+            _ => return,
+        };
+        for (i, label) in labels.iter().enumerate() {
+            let Some(Expr {
+                kind: E::String { value: key, .. },
+                span,
+            }) = argument(args, i, label)
+            else {
+                continue;
+            };
+            let mut access = SymbolOccurrence {
+                path: self.facts.path.clone(),
+                domain: self.facts.domain,
+                operation: format!("{owner}.{name}"),
+                argument_index: i,
+                key: key.clone(),
+                line: self.line(*span),
+                span: *span,
+                is_valid_key: if owner == "storage" {
+                    validate_save_slot_key(key).is_ok()
+                } else {
+                    validate_profile_key(key).is_ok()
+                },
+                inferred_type: None,
+                fallback: None,
+                global_hint: None,
+            };
+            if owner == "storage" {
+                self.facts.save_slot_accesses.push(access);
+                continue;
+            }
+            let evidence = if name == "read" {
+                access.fallback = fallback.map(|e| e.span.str_slice(self.source).to_owned());
+                fallback
+            } else {
+                argument(args, 1, "value")
+            };
+            access.inferred_type = types
+                .first()
+                .map(|t| source_type(self.source, t))
+                .or_else(|| expected.filter(|_| name == "read").cloned())
+                .or_else(|| evidence.and_then(|e| self.infer(e)))
+                .as_ref()
+                .and_then(ProfileValueKind::from_type);
+            if access.inferred_type.is_none()
+                && let Some(Expr {
+                    kind: E::Ident(var),
+                    span,
+                }) = evidence
+                && self.lookup(var, span.start).is_none()
+            {
+                access.global_hint = Some(var.clone());
+            }
+            self.facts.profile_accesses.push(access);
+        }
+    }
+}
