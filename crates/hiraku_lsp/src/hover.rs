@@ -13,7 +13,8 @@ use hiraku_script::{
 };
 
 use crate::completion::{
-    CompletionSymbol, enclosing_implicit_receiver_type, resolve_module_ref,
+    CompletionSymbol, ResolvedReceiver, enclosing_implicit_receiver_type, extract_access_chain,
+    lookup_callable_return_type, resolve_chain_receiver, resolve_module_ref,
 };
 
 /// Structured hover payload returned by [`hover_in_tree`] and [`crate::LanguageService::hover`].
@@ -435,6 +436,8 @@ fn collect_file_bindings(
     nt: &[&SyntaxToken],
     tree: &SyntaxTree,
     current_module: Option<&str>,
+    symbols: &[CompletionSymbol],
+    byte_offset: usize,
 ) -> FileBindings {
     let mut out = FileBindings {
         module_aliases: BTreeMap::new(),
@@ -500,67 +503,17 @@ fn collect_file_bindings(
 
     // AST-level scan for receiver type hints (`let hero = char("hero")`, `let n: Int = 1`, etc.).
     if let Some(ast) = &tree.ast {
-        collect_receiver_hints_from_stmts(&ast.statements, &mut out.receiver_hints);
+        crate::scope::visible_bindings(&ast.statements, byte_offset, &mut |name, ty, value| {
+            let hint = ty.and_then(type_expr_head_name).or_else(|| {
+                value.and_then(|v| infer_expr_receiver_hint(v, tree, symbols, &out.imported_members))
+            });
+            if let Some(hint) = hint {
+                out.receiver_hints.insert(name.to_owned(), hint);
+            }
+        });
     }
 
     out
-}
-
-fn collect_receiver_hints_from_stmts(stmts: &[Stmt], hints: &mut BTreeMap<String, String>) {
-    for stmt in stmts {
-        match stmt {
-            Stmt::Let {
-                name,
-                type_annotation,
-                value,
-                ..
-            } => {
-                if let Some(ty) = type_annotation.as_ref().and_then(type_expr_head_name) {
-                    hints.insert(name.clone(), ty);
-                } else if let Some(inferred) = infer_expr_receiver_hint(value) {
-                    hints.insert(name.clone(), inferred);
-                }
-            }
-            Stmt::Global {
-                name,
-                type_annotation,
-                value,
-                ..
-            } => {
-                if let Some(ty) = type_annotation.as_ref().and_then(type_expr_head_name) {
-                    hints.insert(name.clone(), ty);
-                } else if let Some(val) = value
-                    && let Some(inferred) = infer_expr_receiver_hint(val)
-                {
-                    hints.insert(name.clone(), inferred);
-                }
-            }
-            Stmt::Function {
-                parameters, body, ..
-            } => {
-                for p in parameters {
-                    if let Some(ty) = p.ty.as_ref().and_then(type_expr_head_name) {
-                        hints.insert(p.name.clone(), ty);
-                    }
-                }
-                collect_receiver_hints_from_stmts(&body.statements, hints);
-            }
-            Stmt::If {
-                then_block,
-                else_block,
-                ..
-            } => {
-                collect_receiver_hints_from_stmts(&then_block.statements, hints);
-                if let Some(eb) = else_block {
-                    collect_receiver_hints_from_stmts(&eb.statements, hints);
-                }
-            }
-            Stmt::While { body, .. } => {
-                collect_receiver_hints_from_stmts(&body.statements, hints);
-            }
-            _ => {}
-        }
-    }
 }
 
 fn type_expr_head_name(ty: &TypeExpr) -> Option<String> {
@@ -571,21 +524,35 @@ fn type_expr_head_name(ty: &TypeExpr) -> Option<String> {
     }
 }
 
-fn infer_expr_receiver_hint(expr: &Expr) -> Option<String> {
+fn infer_expr_receiver_hint(
+    expr: &Expr,
+    tree: &SyntaxTree,
+    symbols: &[CompletionSymbol],
+    destructured: &BTreeMap<String, String>,
+) -> Option<String> {
     match &expr.kind {
+        ExprKind::If { then_block, else_block: Some(other), .. } => {
+            crate::scope::branch_hint(then_block, other, |tail| infer_expr_receiver_hint(tail, tree, symbols, destructured))
+        }
         ExprKind::Call { callee, .. } => {
             if let ExprKind::Ident(name) = &callee.kind {
-                return Some(if name == "char" {
-                    "Actor".to_string()
-                } else {
-                    name.clone()
-                });
+                return lookup_callable_return_type(tree, symbols, destructured, None, name)
+                    .or_else(|| Some(name.clone()));
             }
-            if let ExprKind::Member { object, .. } = &callee.kind {
-                return infer_expr_receiver_hint(object);
+            if let ExprKind::Member { object, name } = &callee.kind {
+                let owner = infer_expr_receiver_hint(object, tree, symbols, destructured)?;
+                return lookup_callable_return_type(
+                    tree,
+                    symbols,
+                    destructured,
+                    Some(&owner),
+                    name,
+                )
+                .or(Some(owner));
             }
             None
         }
+        ExprKind::Ident(name) => Some(name.clone()),
         ExprKind::Integer(_) => Some("Int".to_string()),
         ExprKind::Number { .. } => Some("Float".to_string()),
         ExprKind::Bool(_) => Some("Bool".to_string()),
@@ -593,58 +560,6 @@ fn infer_expr_receiver_hint(expr: &Expr) -> Option<String> {
         ExprKind::Duration(_) => Some("Duration".to_string()),
         ExprKind::TypedStructLiteral { type_name, .. } => Some(type_name.clone()),
         _ => None,
-    }
-}
-
-/// Walks backward across a chained fluent call expression like `char("hero").at(.center).pose`
-/// starting from `dot_pos` (the `.` immediately before the hovered member) to find the root
-/// identifier (`char`, `bg`, `hero`, etc.).
-fn fluent_chain_root_ident<'a>(
-    source: &'a str,
-    nt: &[&SyntaxToken],
-    dot_pos: usize,
-) -> Option<&'a str> {
-    let mut i = dot_pos;
-    loop {
-        if i == 0 {
-            return None;
-        }
-        i -= 1;
-        // Skip balanced `(...)`, `[...]`, `{...}` call/index suffixes.
-        while matches!(
-            nt[i].kind,
-            TokenKind::CloseParen | TokenKind::CloseBracket | TokenKind::CloseBrace
-        ) {
-            let close = nt[i].kind;
-            let open = match close {
-                TokenKind::CloseParen => TokenKind::OpenParen,
-                TokenKind::CloseBracket => TokenKind::OpenBracket,
-                TokenKind::CloseBrace => TokenKind::OpenBrace,
-                _ => unreachable!(),
-            };
-            let mut depth = 1usize;
-            while i > 0 && depth > 0 {
-                i -= 1;
-                if nt[i].kind == close {
-                    depth += 1;
-                } else if nt[i].kind == open {
-                    depth -= 1;
-                }
-            }
-            if depth != 0 || i == 0 {
-                return None;
-            }
-            i -= 1;
-        }
-        if nt[i].kind != TokenKind::Ident {
-            return None;
-        }
-        // If preceded by `.`, keep walking left along the chain.
-        if i > 0 && nt[i - 1].kind == TokenKind::Dot {
-            i -= 1;
-            continue;
-        }
-        return Some(&source[nt[i].span.start..nt[i].span.end]);
     }
 }
 
@@ -713,80 +628,21 @@ fn lookup_local_in_stmts(
     cursor_offset: usize,
 ) -> Option<(String, Option<String>)> {
     // 1. Check enclosing function parameters & nested statements first (innermost scope wins).
-    for stmt in stmts {
-        match stmt {
-            Stmt::Function {
-                parameters,
-                body,
-                span,
-                ..
-            } if cursor_offset >= span.start && cursor_offset <= span.end => {
-                if let Some(found) =
-                    lookup_local_in_stmts(source, tokens, &body.statements, name, cursor_offset)
-                {
-                    return Some(found);
-                }
-                for param in parameters {
-                    if param.name == name {
-                        let sig = if let Some(ty) = &param.ty {
-                            format!(
-                                "(parameter) {}: {}",
-                                param.name,
-                                format_decl_header(source, ty.span.start, ty.span.end)
-                            )
-                        } else {
-                            format!("(parameter) {}", param.name)
-                        };
-                        return Some((sig, None));
-                    }
-                }
-            }
-            Stmt::Extend { methods, span, .. }
-                if cursor_offset >= span.start && cursor_offset <= span.end =>
-            {
-                if let Some(found) =
-                    lookup_local_in_stmts(source, tokens, methods, name, cursor_offset)
-                {
-                    return Some(found);
-                }
-            }
-            Stmt::If {
-                then_block,
-                else_block,
-                span,
-                ..
-            } if cursor_offset >= span.start && cursor_offset <= span.end => {
-                if cursor_offset >= then_block.span.start && cursor_offset <= then_block.span.end {
-                    if let Some(found) = lookup_local_in_stmts(
-                        source,
-                        tokens,
-                        &then_block.statements,
-                        name,
-                        cursor_offset,
-                    ) {
-                        return Some(found);
-                    }
-                } else if let Some(eb) = else_block
-                    && cursor_offset >= eb.span.start
-                    && cursor_offset <= eb.span.end
-                {
-                    if let Some(found) =
-                        lookup_local_in_stmts(source, tokens, &eb.statements, name, cursor_offset)
-                    {
-                        return Some(found);
-                    }
-                }
-            }
-            Stmt::While { body, span, .. }
-                if cursor_offset >= span.start && cursor_offset <= span.end =>
-            {
-                if let Some(found) =
-                    lookup_local_in_stmts(source, tokens, &body.statements, name, cursor_offset)
-                {
-                    return Some(found);
-                }
-            }
-            _ => {}
+    if let Some((inner, parameters)) = stmts.iter().find_map(|stmt| crate::scope::nested_at(stmt, cursor_offset)) {
+        if let Some(found) = lookup_local_in_stmts(source, tokens, inner, name, cursor_offset) {
+            return Some(found);
+        }
+        if let Some(param) = parameters.iter().find(|param| param.name == name) {
+            let sig = if let Some(ty) = &param.ty {
+                format!(
+                    "(parameter) {}: {}",
+                    param.name,
+                    format_decl_header(source, ty.span.start, ty.span.end)
+                )
+            } else {
+                format!("(parameter) {}", param.name)
+            };
+            return Some((sig, None));
         }
     }
 
@@ -817,8 +673,9 @@ fn lookup_local_in_stmts(
             Stmt::Let {
                 name: l_name,
                 span,
+                value,
                 ..
-            } if l_name == name && span.start <= cursor_offset => {
+            } if l_name == name && span.start <= cursor_offset && !value.span.range().contains(&cursor_offset) => {
                 let line_end = source[span.start..]
                     .find('\n')
                     .map_or(span.end, |rel| (span.start + rel).min(span.end));
@@ -870,6 +727,33 @@ fn lookup_local_in_stmts(
         }
     }
 
+    None
+}
+
+fn lookup_local_struct_field(
+    tree: &SyntaxTree,
+    struct_name: &str,
+    field_name: &str,
+) -> Option<(String, Option<String>)> {
+    let ast = tree.ast.as_ref()?;
+    let source = tree.source.as_ref();
+    for stmt in &ast.statements {
+        if let Stmt::Struct { name, ty, .. } = stmt
+            && name == struct_name
+            && let TypeExprKind::Record(fields) = &ty.kind
+        {
+            for field in fields {
+                if field.name == field_name {
+                    let ty_text = source
+                        .get(field.ty.span.start..field.ty.span.end)
+                        .unwrap_or("Any")
+                        .trim();
+                    let doc = extract_doc_comment(source, &tree.tokens, field.span.start);
+                    return Some((format!("{struct_name}.{field_name}: {ty_text}"), doc));
+                }
+            }
+        }
+    }
     None
 }
 
@@ -925,6 +809,13 @@ pub fn hover_in_tree(
     let source = tree.source.as_ref();
     if byte_offset > source.len() || !source.is_char_boundary(byte_offset) {
         return None;
+    }
+
+    if let Some((literal_span, interp)) = crate::strings::interpolation_at(tree, byte_offset) {
+        let virtual_src =
+            crate::strings::virtual_source_for_interpolation(source, literal_span, interp);
+        let virtual_tree = SyntaxTree::parse(virtual_src);
+        return hover_in_tree(&virtual_tree, byte_offset, symbols, current_module);
     }
 
     // Do not hover inside comments, strings, or whitespace.
@@ -999,7 +890,7 @@ pub fn hover_in_tree(
         return None;
     }
 
-    let bindings = collect_file_bindings(source, &nt, tree, current_module);
+    let bindings = collect_file_bindings(source, &nt, tree, current_module, symbols, byte_offset);
     let implicit_receiver = enclosing_implicit_receiver_type(tree, &nt, byte_offset, symbols);
 
     // 2. Destructuring import member: `let .{ name } = @mod` or `= alias`.
@@ -1096,38 +987,52 @@ pub fn hover_in_tree(
                         documentation: doc,
                     });
                 }
-            }
-        }
-
-        // 3c. Fluent chain receiver: `char("hero").at(.center).pose("smile")`
-        if let Some(root) = fluent_chain_root_ident(source, &nt, dot_pos) {
-            let candidate_receivers: Vec<String> = {
-                let mut v = Vec::new();
-                if let Some(hint) = bindings.receiver_hints.get(root) {
-                    v.push(hint.clone());
-                }
-                if root == "char" {
-                    v.push("Actor".to_string());
-                }
-                v.push(root.to_string());
-                v
-            };
-            for recv in &candidate_receivers {
-                let qualified = format!("{recv}.{name}");
-                if let Some(sym) = find_symbol(symbols, &qualified) {
-                    return Some(HoverInfo {
-                        span: tok.span,
-                        signature: sym.detail.clone(),
-                        documentation: sym.documentation.clone(),
-                    });
-                }
-                if let Some((sig, doc)) = lookup_local_extend_method(tree, Some(recv), name) {
+                if let Some((sig, doc)) = lookup_local_struct_field(tree, hint, name) {
                     return Some(HoverInfo {
                         span: tok.span,
                         signature: sig,
                         documentation: doc,
                     });
                 }
+            }
+        }
+
+        // 3c. Generic access/call chain receiver: `char("hero").at(.center).pose("smile")`,
+        //     `makeHero().stats().hp`, `audio.bgm("x").volume(0.8)`, etc.
+        if let Some(steps) = extract_access_chain(tree, &nt, dot_pos)
+            && !steps.is_empty()
+            && let Some(resolved) = resolve_chain_receiver(
+                tree,
+                &steps,
+                byte_offset,
+                &bindings.module_aliases,
+                &bindings.imported_members,
+                implicit_receiver.as_deref(),
+                symbols,
+            )
+            && let ResolvedReceiver::Type(recv) | ResolvedReceiver::Namespace(recv) = resolved
+        {
+            let qualified = format!("{recv}.{name}");
+            if let Some(sym) = find_symbol(symbols, &qualified) {
+                return Some(HoverInfo {
+                    span: tok.span,
+                    signature: sym.detail.clone(),
+                    documentation: sym.documentation.clone(),
+                });
+            }
+            if let Some((sig, doc)) = lookup_local_extend_method(tree, Some(&recv), name) {
+                return Some(HoverInfo {
+                    span: tok.span,
+                    signature: sig,
+                    documentation: doc,
+                });
+            }
+            if let Some((sig, doc)) = lookup_local_struct_field(tree, &recv, name) {
+                return Some(HoverInfo {
+                    span: tok.span,
+                    signature: sig,
+                    documentation: doc,
+                });
             }
         }
 

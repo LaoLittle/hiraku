@@ -485,18 +485,6 @@ fn stmt_uses_domain_api(
         Stmt::Return { value, .. } => value
             .as_ref()
             .is_some_and(|expr| expr_uses_domain_api(expr, api, locals)),
-        Stmt::If {
-            condition,
-            then_block,
-            else_block,
-            ..
-        } => {
-            expr_uses_domain_api(condition, api, locals)
-                || block_uses_domain_api(then_block, api, locals)
-                || else_block
-                    .as_ref()
-                    .is_some_and(|block| block_uses_domain_api(block, api, locals))
-        }
         Stmt::While {
             condition, body, ..
         } => expr_uses_domain_api(condition, api, locals) || block_uses_domain_api(body, api, locals),
@@ -634,6 +622,17 @@ fn expr_uses_domain_api(
                     .iter()
                     .any(|field| expr_uses_domain_api(&field.value, api, locals))
         }
+        ExprKind::If {
+            condition,
+            then_block,
+            else_block,
+        } => {
+            expr_uses_domain_api(condition, api, locals)
+                || block_uses_domain_api(then_block, api, locals)
+                || else_block
+                    .as_ref()
+                    .is_some_and(|block| block_uses_domain_api(block, api, locals))
+        }
         ExprKind::When { value, arms } => {
             expr_uses_domain_api(value, api, locals)
                 || arms.iter().any(|arm| {
@@ -660,9 +659,11 @@ fn expr_uses_domain_api(
             block_uses_domain_api(body, api, &lam_locals)
         }
         ExprKind::Block(body) => block_uses_domain_api(body, api, locals),
-        ExprKind::String { env, .. } => env
+        ExprKind::String { env, interpolations, .. } => env
             .iter()
-            .any(|reference| expr_uses_domain_api(&reference.value, api, locals)),
+            .map(|reference| &reference.value)
+            .chain(interpolations)
+            .any(|expr| expr_uses_domain_api(expr, api, locals)),
         ExprKind::ModuleRef { .. }
         | ExprKind::ModuleValue(_)
         | ExprKind::Unit
@@ -1079,10 +1080,12 @@ fn check_expr(
                 && (Some(*id) == set_id || Some(*id) == with_role_id)
                 && arguments.len() >= 2
             {
-                let role = extract_literal_role(arguments[0].value, program, manifest);
-                let comp_ty = program.types.get(arguments[1].value.ty);
-                if let (Some(role), Some(ScriptType::Callable { parameters, .. })) = (role, comp_ty)
-                {
+                let Some(ScriptType::Callable { parameters, .. }) = program.types.get(arguments[1].value.ty) else {
+                    return;
+                };
+                let mut roles = std::collections::BTreeSet::new();
+                collect_literal_roles(arguments[0].value, program, manifest, &mut roles);
+                for role in roles {
                     match role {
                         UiRole::Loading => {
                             if parameters.as_slice() != [ScriptType::Float] {
@@ -1152,6 +1155,11 @@ fn check_expr(
                 check_expr(value, program, manifest, set_id, with_role_id, errors);
             }
         }
+        HirExprKind::If { condition, then_block, else_block } => {
+            check_expr(condition, program, manifest, set_id, with_role_id, errors);
+            check_block(then_block, program, manifest, set_id, with_role_id, errors);
+            check_block(else_block, program, manifest, set_id, with_role_id, errors);
+        }
         HirExprKind::When { value, arms, .. } => {
             check_expr(value, program, manifest, set_id, with_role_id, errors);
             for arm in *arms {
@@ -1159,6 +1167,21 @@ fn check_expr(
             }
         }
         _ => {}
+    }
+}
+
+fn collect_literal_roles(
+    expr: &HirExpr<'_>,
+    program: &HirProgram<'_>,
+    manifest: &BuiltinManifest,
+    roles: &mut std::collections::BTreeSet<UiRole>,
+) {
+    if let HirExprKind::If { then_block, else_block, .. } = expr.kind {
+        for value in [then_block, else_block].into_iter().filter_map(HirBlock::tail_expression) {
+            collect_literal_roles(value, program, manifest, roles);
+        }
+    } else if let Some(role) = extract_literal_role(expr, program, manifest) {
+        roles.insert(role);
     }
 }
 
@@ -1316,6 +1339,14 @@ mod tests {
         )
         .expect_err("loading role must require Fn(Float) -> UiNode");
         assert!(bad_loading.contains("Float"), "{bad_loading}");
+
+        let conditional = compile_story_fixture(
+            "main.hks",
+            "ui.set(if true { .dialogue } else { .loading }, @ui.loading.loading)",
+            &[("ui/loading.hks", "global fn loading() -> UiNode { canvas {} }")],
+        )
+        .expect_err("both possible roles must accept the component");
+        assert!(conditional.contains("Float"), "{conditional}");
 
         let bad_dialogue = compile_story_fixture(
             "main.hks",
@@ -1521,6 +1552,7 @@ mod tests {
         for story_module in [
             "global fn setCourtFire(court: Stage, enabled: Bool) {\n    court.setEffect(\"fire\", enabled)\n}\n",
             "global var chapter02Court: Stage? = null\n",
+            r#"global fn caption() -> String { '${if true { let s: Stage? = null; "a" } else { "b" }}' }"#,
             "global fn currentStage() -> Stage? {\n    null\n}\n",
             "global fn batch(stages: List<Stage>) {}\n",
             "global struct CourtHolder {\n    court: Stage?\n    speaker: Actor?\n}\n",

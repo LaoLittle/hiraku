@@ -235,6 +235,28 @@ applyEither(false)
 }
 
 #[test]
+fn if_values_consume_only_the_selected_tail_and_commit_the_binding_once() {
+    let source = r#"
+struct Builder { id: Int }
+global var commits = 0
+@:statementCommit
+fn commit(value: Builder) { commits += value.id }
+@:mustUse
+fn make(id: Int) -> Builder { .{ id: id } }
+@:mustUse
+fn answer() -> Int { 42 }
+let selected = if true { make(1); make(2) } else { make(4) }
+let n = if false { answer() } else if true { answer(); answer() } else { answer() }
+if true { answer() } else { make(8) }
+"#;
+    assert_eq!(warnings(source), ["answer()", "answer()"]);
+    let code = compile_with_manifest(&parse_program(source).unwrap(), 0, &manifest()).unwrap();
+    let mut vm = hiraku_script::Vm::new(code).unwrap();
+    while !matches!(vm.step().unwrap(), Some(hiraku_script::VmEvent::Completed(_))) {}
+    assert_eq!(vm.global("commits"), Some(hiraku_script::Value::Int(3)));
+}
+
+#[test]
 fn unannotated_tail_if_warns_on_discarded_must_use_values() {
     let source = r#"
 @:mustUse
@@ -244,4 +266,23 @@ fn inferredBranch(flag: Bool) {
 }
 "#;
     assert_eq!(warnings(source), ["answer()", "answer()"]);
+}
+
+#[test]
+fn conditional_arms_follow_the_enclosing_when_position() {
+    let source = r#"
+enum Mode { voice, text }
+@:mustUse
+fn answer() -> Int { 42 }
+let mode: Mode = .voice
+when mode {
+    .voice -> { if true { answer() } }
+    .text -> { if false { 1 } else { "done" } }
+}
+let selected = when mode {
+    .voice -> if true { answer() } else { answer() }
+    .text -> 0
+}
+"#;
+    assert_eq!(warnings(source), ["answer()"]);
 }

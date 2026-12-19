@@ -284,25 +284,6 @@ pub(super) fn collect_stmt(
                 },
             });
         }
-        Stmt::If {
-            condition,
-            then_block,
-            else_block,
-            span,
-        } => {
-            collect_if_stmt(
-                source,
-                line_idx,
-                condition,
-                then_block,
-                else_block.as_ref(),
-                span.start..span.end,
-                indent,
-                false,
-                handle_env,
-                out,
-            );
-        }
         Stmt::While {
             condition,
             body,
@@ -456,12 +437,14 @@ fn collect_if_stmt(
     }
     if let Some(else_blk) = else_block {
         if else_blk.statements.len() == 1
-            && let Stmt::If {
-                condition: next_cond,
-                then_block: next_then,
-                else_block: next_else,
+            && let Stmt::Expr(Expr {
+                kind: ExprKind::If {
+                    condition: next_cond,
+                    then_block: next_then,
+                    else_block: next_else,
+                },
                 span: next_span,
-            } = &else_blk.statements[0]
+            }) = &else_blk.statements[0]
         {
             collect_if_stmt(
                 source,
@@ -512,7 +495,14 @@ fn collect_expr_stmt(
     handle_env: &HandleTypeEnv,
     out: &mut Vec<CommandItem>,
 ) {
-    let span = expr.span.start..expr.span.end;
+    let span = expr.span.range();
+    if let ExprKind::If { condition, then_block, else_block } = &expr.kind {
+        collect_if_stmt(
+            source, line_idx, condition, then_block, else_block.as_ref(), span, indent, false,
+            handle_env, out,
+        );
+        return;
+    }
     let raw = slice(source, span.clone());
     let ctx = ExprContext {
         source,

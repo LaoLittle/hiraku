@@ -3,7 +3,9 @@
 
 use crate::{EnvReference, Expr, ExprKind, Span};
 
-pub(crate) fn expression_end(source: &str) -> Option<usize> {
+/// Return the byte offset of the matching `}` in the source immediately
+/// after `${`, ignoring braces inside comments and nested literals.
+pub fn expression_end(source: &str) -> Option<usize> {
     use crate::lex::{LiteralKind, TokenKind};
     if source.len() > crate::limits::MAX_SOURCE_BYTES { return None; }
     let mut braces = 0usize;

@@ -1395,13 +1395,10 @@ impl<'a> ScriptCfgBuilder<'a> {
                 continue;
             }
 
-            if let Stmt::If {
-                condition,
-                then_block,
-                else_block,
+            if let Some(Expr {
+                kind: ExprKind::If { condition, then_block, else_block },
                 span,
-            } = &stmts[idx]
-                && (self.expand_all_ifs || !is_micro_if(then_block, else_block.as_ref()))
+            }) = split_if(&stmts[idx], self.expand_all_ifs)
             {
                 let start_line = self.lines.line_at(span.start);
                 let end_line = self.lines.line_at(span.end.saturating_sub(1).max(span.start));
@@ -1450,23 +1447,19 @@ impl<'a> ScriptCfgBuilder<'a> {
 
                     match cur_else {
                         Some(eb)
-                            if eb.statements.len() == 1
-                                && matches!(eb.statements[0], Stmt::If { .. }) =>
-                        {
-                            if let Stmt::If {
-                                condition: nc,
-                                then_block: nt,
-                                else_block: ne,
+                            if let [Stmt::Expr(Expr {
+                                kind: ExprKind::If {
+                                    condition: nc,
+                                    then_block: nt,
+                                    else_block: ne,
+                                },
                                 ..
-                            } = &eb.statements[0]
-                            {
-                                cur_cond = slice_trimmed(self.source, nc.span.start..nc.span.end);
-                                cur_then = &nt.statements;
-                                cur_else = ne.as_ref();
-                                arm_idx += 1;
-                            } else {
-                                break;
-                            }
+                            })] = eb.statements.as_slice() =>
+                        {
+                            cur_cond = slice_trimmed(self.source, nc.span.start..nc.span.end);
+                            cur_then = &nt.statements;
+                            cur_else = ne.as_ref();
+                            arm_idx += 1;
                         }
                         Some(eb) => {
                             let else_entry = PendingExit {
@@ -1499,6 +1492,19 @@ impl<'a> ScriptCfgBuilder<'a> {
                     }
                 }
 
+                if matches!(stmts[idx], Stmt::Return { .. }) && !merged_exits.is_empty() {
+                    let exit = self.add_block(
+                        "Return".to_string(),
+                        format!("L{end_line}"),
+                        BasicBlockKind::Exit,
+                        end_line,
+                        end_line,
+                        1,
+                        vec!["return".to_string()],
+                    );
+                    self.connect_all(merged_exits, exit);
+                    return Vec::new();
+                }
                 incoming = merged_exits;
                 idx += 1;
                 continue;
@@ -1595,7 +1601,7 @@ impl<'a> ScriptCfgBuilder<'a> {
             }
             let seq_start_idx = idx;
             let mut seq_termination = SeqTermination::None;
-            let mut external_links: Vec<(String, bool)> = Vec::new();
+            let mut external_links = Vec::new();
             let mut previews: Vec<String> = Vec::new();
             let mut start_line = usize::MAX;
             let mut end_line = 0usize;
@@ -1604,14 +1610,7 @@ impl<'a> ScriptCfgBuilder<'a> {
                 let s = &stmts[idx];
                 if extract_choice_stmt(s).is_some()
                     || matches!(s, Stmt::While { .. })
-                    || matches!(
-                        s,
-                        Stmt::If {
-                            then_block,
-                            else_block,
-                            ..
-                        } if self.expand_all_ifs || !is_micro_if(then_block, else_block.as_ref())
-                    )
+                    || split_if(s, self.expand_all_ifs).is_some()
                 {
                     break;
                 }
@@ -1636,15 +1635,8 @@ impl<'a> ScriptCfgBuilder<'a> {
                     &mut conds,
                     &mut stmt_links,
                 );
-                let mut hit_diverging = false;
                 for link in stmt_links {
-                    if !link.is_call
-                        || (link.condition.is_none()
-                            && self.may_return.get(&link.target_script) == Some(&false))
-                    {
-                        hit_diverging = true;
-                    }
-                    external_links.push((link.target_script, link.is_call));
+                    external_links.push((link.target_script, link.is_call, link.condition));
                 }
 
                 idx += 1;
@@ -1656,7 +1648,7 @@ impl<'a> ScriptCfgBuilder<'a> {
                     seq_termination = SeqTermination::Continue;
                     break;
                 }
-                if hit_diverging || matches!(s, Stmt::Return { .. }) {
+                if !analyze_stmt_outcome(self.script_path, s, self.may_return).can_fallthrough {
                     seq_termination = SeqTermination::Exit;
                     break;
                 }
@@ -1700,8 +1692,8 @@ impl<'a> ScriptCfgBuilder<'a> {
             );
             self.connect_all(incoming, seq_node);
 
-            for (target_script, is_call) in external_links {
-                self.add_external_portal(seq_node, target_script, is_call, None);
+            for (target_script, is_call, condition) in external_links {
+                self.add_external_portal(seq_node, target_script, is_call, condition);
             }
 
             incoming = match seq_termination {
@@ -1762,6 +1754,10 @@ fn extract_choice_stmt<'a>(stmt: &'a Stmt) -> Option<ChoiceCfgInfo<'a>> {
     let Stmt::Expr(expr) = stmt else {
         return None;
     };
+    extract_choice_expr(expr)
+}
+
+fn extract_choice_expr(expr: &Expr) -> Option<ChoiceCfgInfo<'_>> {
     let ExprKind::Call {
         callee,
         arguments,
@@ -1863,6 +1859,26 @@ fn is_micro_if(
     count <= 3
 }
 
+fn stmt_value(stmt: &Stmt) -> Option<&Expr> {
+    match stmt {
+        Stmt::Expr(value)
+        | Stmt::Let { value, .. }
+        | Stmt::LetDestructure { value, .. }
+        | Stmt::Assign { value, .. }
+        | Stmt::Global { value: Some(value), .. }
+        | Stmt::Return { value: Some(value), .. } => Some(value),
+        _ => None,
+    }
+}
+
+fn split_if(stmt: &Stmt, expand_all: bool) -> Option<&Expr> {
+    let expr = stmt_value(stmt)?;
+    let ExprKind::If { then_block, else_block, .. } = &expr.kind else {
+        return None;
+    };
+    (expand_all || !is_micro_if(then_block, else_block.as_ref())).then_some(expr)
+}
+
 fn is_micro_stmts(stmts: &[Stmt], count: &mut usize) -> bool {
     for s in stmts {
         *count += 1;
@@ -1875,26 +1891,19 @@ fn is_micro_stmts(stmts: &[Stmt], count: &mut usize) -> bool {
             | Stmt::Break { .. }
             | Stmt::Continue { .. }
             | Stmt::Function { .. } => return false,
-            Stmt::If {
-                then_block,
-                else_block,
-                ..
-            } => {
-                if !is_micro_stmts(&then_block.statements, count) {
-                    return false;
-                }
-                if let Some(eb) = else_block
-                    && !is_micro_stmts(&eb.statements, count)
-                {
-                    return false;
-                }
-            }
-            Stmt::Expr(expr) => {
-                if expr_is_narrative_or_nav(expr) {
-                    return false;
+            _ => {
+                if let Some(expr) = stmt_value(s) {
+                    if let ExprKind::If { then_block, else_block, .. } = &expr.kind {
+                        if !is_micro_stmts(&then_block.statements, count)
+                            || else_block.as_ref().is_some_and(|eb| !is_micro_stmts(&eb.statements, count))
+                        {
+                            return false;
+                        }
+                    } else if expr_is_narrative_or_nav(expr) {
+                        return false;
+                    }
                 }
             }
-            _ => {}
         }
     }
     true
@@ -1935,25 +1944,8 @@ fn expr_is_narrative_or_nav(expr: &Expr) -> bool {
 }
 
 fn stmt_byte_span(stmt: &Stmt) -> (usize, usize) {
-    match stmt {
-        Stmt::Return { span, .. }
-        | Stmt::Property { span, .. }
-        | Stmt::Extend { span, .. }
-        | Stmt::Protocol { span, .. }
-        | Stmt::Enum { span, .. }
-        | Stmt::Struct { span, .. }
-        | Stmt::TypeAlias { span, .. }
-        | Stmt::Function { span, .. }
-        | Stmt::Let { span, .. }
-        | Stmt::LetDestructure { span, .. }
-        | Stmt::Global { span, .. }
-        | Stmt::Assign { span, .. }
-        | Stmt::If { span, .. }
-        | Stmt::While { span, .. }
-        | Stmt::Break { span }
-        | Stmt::Continue { span } => (span.start, span.end),
-        Stmt::Expr(e) => (e.span.start, e.span.end),
-    }
+    let span = hiraku_script::cst::statement_span(stmt);
+    (span.start, span.end)
 }
 
 fn try_summarize_async_expr(expr: &Expr) -> Option<String> {
@@ -1996,6 +1988,10 @@ fn summarize_cfg_stmt(source: &str, stmt: &Stmt) -> Option<String> {
                 return Some(async_badge);
             }
             match &expr.kind {
+                ExprKind::If { condition, .. } => {
+                    let c = slice_trimmed(source, condition.span.range());
+                    Some(format!("if {}", truncate_cfg_text(&c, 30)))
+                }
                 ExprKind::Binary {
                     left,
                     op: BinaryOp::Colon,
@@ -2035,10 +2031,6 @@ fn summarize_cfg_stmt(source: &str, stmt: &Stmt) -> Option<String> {
         Stmt::Assign { target, .. } => {
             let t = slice_trimmed(source, target.span.start..target.span.end);
             Some(format!("{} = ...", truncate_cfg_text(&t, 26)))
-        }
-        Stmt::If { condition, .. } => {
-            let c = slice_trimmed(source, condition.span.start..condition.span.end);
-            Some(format!("if {}", truncate_cfg_text(&c, 30)))
         }
         Stmt::Return { .. } => Some("return".to_string()),
         Stmt::Break { .. } => Some("break".to_string()),
@@ -2099,6 +2091,15 @@ impl BlockOutcome {
         can_return: false,
         can_break: true,
     };
+
+    // An exit from an operand bypasses the rest of the expression.
+    fn then(self, next: Self) -> Self {
+        if self.can_fallthrough {
+            Self { can_fallthrough: false, ..self }.union(next)
+        } else {
+            self
+        }
+    }
 
     fn union(self, other: Self) -> Self {
         Self {
@@ -2181,42 +2182,54 @@ fn analyze_stmt_outcome(
     stmt: &Stmt,
     may_return: &BTreeMap<String, bool>,
 ) -> BlockOutcome {
+    let value = stmt_value(stmt)
+        .map(|expr| analyze_expr_outcome(script_path, expr, may_return))
+        .unwrap_or(BlockOutcome::NORMAL);
     match stmt {
-        Stmt::Return { .. } => BlockOutcome::RETURN,
+        Stmt::Return { .. } => value.then(BlockOutcome::RETURN),
         Stmt::Break { .. } => BlockOutcome::BREAK,
         Stmt::Continue { .. } => BlockOutcome::DIVERGE,
-        Stmt::Expr(expr) => analyze_expr_outcome(script_path, expr, may_return),
-        Stmt::If {
-            then_block,
-            else_block,
-            ..
-        } => {
-            let then_out = analyze_stmts_outcome(script_path, &then_block.statements, may_return);
-            match else_block {
-                Some(eb) => {
-                    let else_out = analyze_stmts_outcome(script_path, &eb.statements, may_return);
-                    then_out.union(else_out)
-                }
-                None => BlockOutcome {
-                    can_fallthrough: true,
-                    can_return: then_out.can_return,
-                    can_break: then_out.can_break,
-                },
-            }
-        }
         Stmt::While {
             condition, body, ..
         } => {
             let body_out = analyze_stmts_outcome(script_path, &body.statements, may_return);
             let can_fallthrough =
                 !matches!(condition.kind, ExprKind::Bool(true)) || body_out.can_break;
-            BlockOutcome {
+            analyze_expr_outcome(script_path, condition, may_return).then(BlockOutcome {
                 can_fallthrough,
                 can_return: body_out.can_return,
                 can_break: false,
+            })
+        }
+        Stmt::Assign { target, .. } => analyze_expr_outcome(script_path, target, may_return).then(value),
+        _ => value,
+    }
+}
+
+// Enumerate static alternatives without evaluating the condition. An empty
+// condition denotes the final else arm. Preserve outer labels for nested ifs.
+fn visit_navigation_targets<'a>(
+    target: &'a Expr,
+    path: &mut Vec<Option<&'a Expr>>,
+    visit: &mut impl FnMut(&Expr, &[Option<&Expr>]),
+) {
+    if let ExprKind::If { condition, then_block, else_block, .. } = &target.kind {
+        if let Some(yes) = then_block.tail_expression() {
+            path.push(Some(condition));
+            visit_navigation_targets(yes, path, visit);
+            path.pop();
+        }
+        if let Some(no) = else_block.as_ref().and_then(|block| block.tail_expression()) {
+            if matches!(no.kind, ExprKind::If { .. }) {
+                visit_navigation_targets(no, path, visit);
+            } else {
+                path.push(None);
+                visit(no, path);
+                path.pop();
             }
         }
-        _ => BlockOutcome::NORMAL,
+    } else {
+        visit(target, path);
     }
 }
 
@@ -2225,7 +2238,7 @@ fn analyze_expr_outcome(
     expr: &Expr,
     may_return: &BTreeMap<String, bool>,
 ) -> BlockOutcome {
-    if let Some(choice) = extract_choice_stmt(&Stmt::Expr(expr.clone())) {
+    if let Some(choice) = extract_choice_expr(expr) {
         if choice.options.is_empty() {
             return BlockOutcome::NORMAL;
         }
@@ -2237,43 +2250,67 @@ fn analyze_expr_outcome(
         return combined;
     }
 
+    let outcome = |expr: &Expr| analyze_expr_outcome(script_path, expr, may_return);
     match &expr.kind {
-        ExprKind::Call {
-            callee, arguments, ..
-        } => {
-            let name = expr_callee_name(callee);
-            if name == "story.goto" {
-                let is_unconnected = arguments.first().is_none_or(|a| {
-                    extract_nav_target(&a.value).is_some_and(|v| v.trim().is_empty())
-                });
-                return if is_unconnected {
-                    BlockOutcome::NORMAL
-                } else {
-                    BlockOutcome::DIVERGE
-                };
-            }
-            if name == "story.call"
-                && let Some(first) = arguments.first()
-                && let Some(value) = extract_nav_target(&first.value)
-                && !value.trim().is_empty()
-            {
-                let target = resolve_relative_script(script_path, &value);
-                let target_returns = may_return.get(&target).copied().or_else(|| {
-                    let target_mod = hiraku_script::project::canonical_module_name(&target).ok()?;
-                    may_return.iter().find_map(|(k, &v)| {
-                        (hiraku_script::project::canonical_module_name(k).ok().as_deref()
-                            == Some(target_mod.as_str()))
-                        .then_some(v)
-                    })
-                });
-                if target_returns == Some(false) {
-                    return BlockOutcome::DIVERGE;
-                }
-            }
-            BlockOutcome::NORMAL
+        ExprKind::If { condition, then_block, else_block } => {
+            let truthy = analyze_stmts_outcome(script_path, &then_block.statements, may_return);
+            let falsy = else_block.as_ref().map_or(BlockOutcome::NORMAL, |block| {
+                analyze_stmts_outcome(script_path, &block.statements, may_return)
+            });
+            outcome(condition).then(truthy.union(falsy))
+        }
+        ExprKind::When { value, arms } => {
+            let alternatives = arms.iter().map(|arm| {
+                analyze_stmts_outcome(script_path, &arm.body.statements, may_return)
+            }).reduce(BlockOutcome::union).unwrap_or(BlockOutcome::NORMAL);
+            outcome(value).then(alternatives)
+        }
+        ExprKind::Binary { left, op: BinaryOp::And | BinaryOp::Or, right }
+        | ExprKind::Elvis { value: left, fallback: right } => {
+            outcome(left).then(outcome(right).union(BlockOutcome::NORMAL))
         }
         ExprKind::Block(blk) => analyze_stmts_outcome(script_path, &blk.statements, may_return),
-        _ => BlockOutcome::NORMAL,
+        _ => {
+            let mut evaluated = BlockOutcome::NORMAL;
+            expr.visit_operands(|part| {
+                if evaluated.can_fallthrough {
+                    evaluated = evaluated.then(outcome(part));
+                }
+            });
+            let ExprKind::Call { callee, arguments, .. } = &expr.kind else {
+                return evaluated;
+            };
+            let name = expr_callee_name(callee);
+            if matches!(name.as_str(), "story.goto" | "story.call")
+                && let Some(first) = arguments.first()
+            {
+                let mut diverges = true;
+                visit_navigation_targets(&first.value, &mut Vec::new(), &mut |arg, _| {
+                    let Some(value) = extract_nav_target(arg) else {
+                        diverges &= name == "story.goto";
+                        return;
+                    };
+                    if value.trim().is_empty() {
+                        diverges = false;
+                    } else if name == "story.call" {
+                        let target = resolve_relative_script(script_path, &value);
+                        let target_returns = may_return.get(&target).copied().or_else(|| {
+                            let module = hiraku_script::project::canonical_module_name(&target).ok()?;
+                            may_return.iter().find_map(|(k, &v)| {
+                                (hiraku_script::project::canonical_module_name(k).ok().as_deref()
+                                    == Some(module.as_str()))
+                                .then_some(v)
+                            })
+                        });
+                        diverges &= target_returns == Some(false);
+                    }
+                });
+                if diverges {
+                    return evaluated.then(BlockOutcome::DIVERGE);
+                }
+            }
+            evaluated
+        }
     }
 }
 
@@ -2309,52 +2346,9 @@ fn collect_unreachable_in_stmts(
 ) {
     for (i, stmt) in stmts.iter().enumerate() {
         // Recurse into nested control-flow bodies first.
-        match stmt {
-            Stmt::If {
-                then_block,
-                else_block,
-                ..
-            } => {
-                collect_unreachable_in_stmts(
-                    script_path,
-                    lines,
-                    &then_block.statements,
-                    may_return,
-                    warnings,
-                );
-                if let Some(eb) = else_block {
-                    collect_unreachable_in_stmts(
-                        script_path,
-                        lines,
-                        &eb.statements,
-                        may_return,
-                        warnings,
-                    );
-                }
-            }
-            Stmt::While { body, .. } => {
-                collect_unreachable_in_stmts(
-                    script_path,
-                    lines,
-                    &body.statements,
-                    may_return,
-                    warnings,
-                );
-            }
-            _ => {
-                if let Some(choice) = extract_choice_stmt(stmt) {
-                    for opt in &choice.options {
-                        collect_unreachable_in_stmts(
-                            script_path,
-                            lines,
-                            opt.body,
-                            may_return,
-                            warnings,
-                        );
-                    }
-                }
-            }
-        }
+        stmt.visit_blocks(|block, _| {
+            collect_unreachable_in_stmts(script_path, lines, &block.statements, may_return, warnings);
+        });
 
         let outcome = analyze_stmt_outcome(script_path, stmt, may_return);
         if !outcome.can_fallthrough && i + 1 < stmts.len() {
@@ -2377,7 +2371,7 @@ fn describe_diverging_stmt(script_path: &str, stmt: &Stmt) -> String {
         Stmt::Break { .. } => "`break`".to_string(),
         Stmt::Continue { .. } => "`continue`".to_string(),
         Stmt::While { .. } => "infinite `while true` loop".to_string(),
-        Stmt::If { .. } => "`if / else` where all branches diverge".to_string(),
+        _ if split_if(stmt, true).is_some() => "`if / else` where all branches diverge".to_string(),
         Stmt::Expr(expr) => {
             if extract_choice_stmt(stmt).is_some() {
                 return "`choice` where all options diverge".to_string();
@@ -2617,55 +2611,10 @@ fn walk_stmt_links(
     out: &mut Vec<ExtractedLink>,
 ) {
     match stmt {
-        Stmt::Expr(expr) => walk_expr_links(script_path, source, expr, may_return, conditions, out),
-        Stmt::If {
-            condition,
-            then_block,
-            else_block,
-            ..
-        } => {
-            let cond_text = source
-                .get(condition.span.start..condition.span.end)
-                .unwrap_or("condition")
-                .trim();
-            conditions.push(format!("if {cond_text}"));
-            walk_stmts_links(
-                script_path,
-                source,
-                &then_block.statements,
-                may_return,
-                conditions,
-                out,
-            );
-            conditions.pop();
-            if let Some(eb) = else_block {
-                // Flatten `else { if ... }` chains so labels read `if cond` instead of `else & if cond`.
-                if eb.statements.len() == 1 && matches!(eb.statements[0], Stmt::If { .. }) {
-                    walk_stmt_links(
-                        script_path,
-                        source,
-                        &eb.statements[0],
-                        may_return,
-                        conditions,
-                        out,
-                    );
-                } else {
-                    conditions.push("else".to_string());
-                    walk_stmts_links(
-                        script_path,
-                        source,
-                        &eb.statements,
-                        may_return,
-                        conditions,
-                        out,
-                    );
-                    conditions.pop();
-                }
-            }
-        }
         Stmt::While {
             condition, body, ..
         } => {
+            walk_expr_links(script_path, source, condition, may_return, conditions, out);
             let conditional_loop = !matches!(condition.kind, ExprKind::Bool(true));
             if conditional_loop {
                 let cond_text = source
@@ -2696,18 +2645,14 @@ fn walk_stmt_links(
                 out,
             );
         }
-        Stmt::Let { value, .. } | Stmt::Assign { value, .. } => {
-            walk_expr_links(script_path, source, value, may_return, conditions, out);
+        _ => {
+            if let Stmt::Assign { target, .. } = stmt {
+                walk_expr_links(script_path, source, target, may_return, conditions, out);
+            }
+            if let Some(value) = stmt_value(stmt) {
+                walk_expr_links(script_path, source, value, may_return, conditions, out);
+            }
         }
-        Stmt::Global {
-            value: Some(value), ..
-        } => {
-            walk_expr_links(script_path, source, value, may_return, conditions, out);
-        }
-        Stmt::Return {
-            value: Some(value), ..
-        } => walk_expr_links(script_path, source, value, may_return, conditions, out),
-        _ => {}
     }
 }
 
@@ -2728,27 +2673,28 @@ fn walk_expr_links(
         } => {
             let name = expr_callee_name(callee);
             if name == "story.goto" || name == "story.call" {
-                if let Some(first) = arguments.first()
-                    && let Some(value) = extract_nav_target(&first.value)
-                {
-                    let resolved = if value.trim().is_empty() {
-                        String::new()
-                    } else {
-                        resolve_relative_script(script_path, &value)
-                    };
-                    let condition = if conditions.is_empty() {
-                        None
-                    } else {
-                        Some(conditions.join(" & "))
-                    };
-                    let start = expr.span.start.min(source.len());
-                    let source_line = source[..start].bytes().filter(|&b| b == b'\n').count() + 1;
-                    out.push(ExtractedLink {
-                        target_script: resolved,
-                        condition,
-                        via_calls: Vec::new(),
-                        is_call: name == "story.call",
-                        source_line,
+                if let Some(first) = arguments.first() {
+                    visit_navigation_targets(&first.value, &mut Vec::new(), &mut |arg, path| {
+                        let Some(value) = extract_nav_target(arg) else { return };
+                        let resolved = if value.trim().is_empty() {
+                            String::new()
+                        } else {
+                            resolve_relative_script(script_path, &value)
+                        };
+                        let mut labels = conditions.clone();
+                        labels.extend(path.iter().map(|condition| match condition {
+                            Some(test) => format!("if {}", slice_trimmed(source, test.span.range())),
+                            None => "else".to_string(),
+                        }));
+                        let start = expr.span.start.min(source.len());
+                        let source_line = source[..start].bytes().filter(|&b| b == b'\n').count() + 1;
+                        out.push(ExtractedLink {
+                            target_script: resolved,
+                            condition: (!labels.is_empty()).then(|| labels.join(" & ")),
+                            via_calls: Vec::new(),
+                            is_call: name == "story.call",
+                            source_line,
+                        });
                     });
                 }
             } else if name == "option" {
@@ -2914,6 +2860,54 @@ fn walk_expr_links(
                 out,
             );
         }
+        ExprKind::If {
+            condition,
+            then_block,
+            else_block,
+        } => {
+            walk_expr_links(script_path, source, condition, may_return, conditions, out);
+            if !analyze_expr_outcome(script_path, condition, may_return).can_fallthrough {
+                return;
+            }
+            let cond_text = source
+                .get(condition.span.start..condition.span.end)
+                .unwrap_or("condition")
+                .trim();
+            conditions.push(format!("if {cond_text}"));
+            walk_stmts_links(
+                script_path,
+                source,
+                &then_block.statements,
+                may_return,
+                conditions,
+                out,
+            );
+            conditions.pop();
+            if let Some(eb) = else_block {
+                // Flatten `else { if ... }` chains so labels read `if cond` instead of `else & if cond`.
+                if matches!(eb.statements.as_slice(), [Stmt::Expr(Expr { kind: ExprKind::If { .. }, .. })]) {
+                    walk_stmt_links(
+                        script_path,
+                        source,
+                        &eb.statements[0],
+                        may_return,
+                        conditions,
+                        out,
+                    );
+                } else {
+                    conditions.push("else".to_string());
+                    walk_stmts_links(
+                        script_path,
+                        source,
+                        &eb.statements,
+                        may_return,
+                        conditions,
+                        out,
+                    );
+                    conditions.pop();
+                }
+            }
+        }
         ExprKind::When { value, arms } => {
             walk_expr_links(script_path, source, value, may_return, conditions, out);
             for arm in arms {
@@ -2943,29 +2937,9 @@ fn walk_expr_links(
                 out,
             );
         }
-        ExprKind::Member { object, .. }
-        | ExprKind::SafeMember { object, .. }
-        | ExprKind::NonNull(object)
-        | ExprKind::Cast { value: object, .. }
-        | ExprKind::UnaryMinus(object)
-        | ExprKind::Not(object) => {
-            walk_expr_links(script_path, source, object, may_return, conditions, out);
-        }
-        ExprKind::Elvis { value, fallback } => {
+        _ => expr.visit_operands(|value| {
             walk_expr_links(script_path, source, value, may_return, conditions, out);
-            walk_expr_links(script_path, source, fallback, may_return, conditions, out);
-        }
-        ExprKind::Tuple(items) | ExprKind::List(items) => {
-            for item in items {
-                walk_expr_links(script_path, source, item, may_return, conditions, out);
-            }
-        }
-        ExprKind::StructLiteral(fields) | ExprKind::TypedStructLiteral { fields, .. } => {
-            for field in fields {
-                walk_expr_links(script_path, source, &field.value, may_return, conditions, out);
-            }
-        }
-        _ => {}
+        }),
     }
 }
 
@@ -3713,6 +3687,57 @@ cross.await()
             }),
             "cross-block await link must not pollute Sugiyama CFG edges"
         );
+    }
+
+    #[test]
+    fn cfg_tracks_conditional_values_and_only_follows_live_paths() {
+        let path = "entry.hks";
+        let source = r#"let first = if skip { story.goto(@skip) } else { 1 }
+show(if alt { story.goto(@left) } else { story.goto(@right) })
+story.goto(@unreachable)
+"#;
+        let entry = CachedScriptAnalysis::from_source(path, source);
+        let cache = BTreeMap::from([(path.to_string(), entry)]);
+        let may_return = compute_script_may_return_cached(&cache);
+        assert_eq!(may_return.get(path), Some(&false));
+        let links = extract_script_links_cached(path, source, &cache[path], &may_return);
+        let targets: Vec<_> = links.iter()
+            .map(|link| (link.target_script.as_str(), link.condition.as_deref()))
+            .collect();
+        assert_eq!(targets, [
+            ("skip.hks", Some("if skip")),
+            ("left.hks", Some("if alt")),
+            ("right.hks", Some("else")),
+        ]);
+        let docs = BTreeMap::from([(path.to_string(), source.to_string())]);
+        let warnings = find_unreachable_after_navigation(&docs, &may_return);
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0].line, 3);
+        let cfg = build_script_cfg_graph(path, source, true, &may_return);
+        assert!(cfg.nodes.iter().any(|n| matches!(n.kind, GraphNodeKind::Block {
+            block_kind: BasicBlockKind::Branch, ..
+        })));
+    }
+
+    #[test]
+    fn conditional_destinations_preserve_each_edge_and_call_fallthrough() {
+        let path = "entry.hks";
+        let source = "story.call(if night { @moon } else { @sun })\nstory.goto(if north { @a } else if east { @b } else { @c })";
+        let entry = CachedScriptAnalysis::from_source(path, source);
+        let mut may_return = BTreeMap::from([("moon.hks".into(), false), ("sun.hks".into(), true)]);
+        let links = extract_script_links_cached(path, source, &entry, &may_return);
+        let edges: Vec<_> = links.iter().map(|link| {
+            (link.target_script.as_str(), link.condition.as_deref(), link.is_call)
+        }).collect();
+        assert_eq!(edges, [
+            ("moon.hks", Some("if night"), true),
+            ("sun.hks", Some("else"), true),
+            ("a.hks", Some("if north"), false),
+            ("b.hks", Some("if east"), false),
+            ("c.hks", Some("else"), false),
+        ]);
+        may_return.insert("sun.hks".into(), false);
+        assert_eq!(extract_script_links_cached(path, source, &entry, &may_return).len(), 2);
     }
 
     #[test]

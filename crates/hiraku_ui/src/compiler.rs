@@ -188,10 +188,24 @@ impl<'h> Lower<'_, 'h> {
         }
     }
     fn block(&mut self, block: &HirBlock<'h>) -> &'h HirBlock<'h> {
+        self.block_with_callback(block, false)
+    }
+    fn block_with_callback(&mut self, block: &HirBlock<'h>, deferred_callback: bool) -> &'h HirBlock<'h> {
         let statements = block
             .statements
             .iter()
-            .map(|stmt| self.statement(stmt))
+            .enumerate()
+            .map(|(index, stmt)| {
+                if deferred_callback && index + 1 == block.statements.len()
+                    && let S::Expr(value) = stmt.kind
+                {
+                    return self.arena.alloc(HirStmt {
+                        kind: S::Expr(self.expr_with_callback(value, true)),
+                        span: stmt.span,
+                    });
+                }
+                self.statement(stmt)
+            })
             .collect::<Vec<_>>();
         self.arena.alloc(HirBlock {
             statements: self.arena.alloc_slice_copy(&statements),
@@ -291,6 +305,20 @@ impl<'h> Lower<'_, 'h> {
                     values: self.arena.alloc_slice_copy(&values),
                 }
             }
+            E::If {
+                condition,
+                then_block,
+                else_block,
+            } => {
+                if self.property_depth == 0 {
+                    self.site(RegionKind::Conditional, expr.span);
+                }
+                E::If {
+                    condition: self.expr(condition),
+                    then_block: self.block_with_callback(then_block, deferred_callback),
+                    else_block: self.block_with_callback(else_block, deferred_callback),
+                }
+            }
             E::When {
                 value,
                 type_name,
@@ -305,7 +333,7 @@ impl<'h> Lower<'_, 'h> {
                     .map(|arm| hiraku_script::HirWhenArm {
                         variant: arm.variant,
                         bindings: arm.bindings,
-                        body: self.block(arm.body),
+                        body: self.block_with_callback(arm.body, deferred_callback),
                     })
                     .collect::<Vec<_>>();
                 E::When {

@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
     Block, BuiltinId, BuiltinManifest, CompileError, Expr, ExprKind, FunctionParameter,
-    NativeEffect, Program, ScriptType, Span, Stmt, TypeExpr, TypeExprKind,
+    NativeEffect, Program, ScriptType, Stmt, TypeExpr, TypeExprKind,
 };
 
 #[derive(Clone, Copy, Default)]
@@ -190,7 +190,7 @@ pub(crate) fn analyze_with_init_requirements(
             if forbidden && require_library_init.get(module).copied().unwrap_or(false) {
                 errors.push((module, CompileError {
                     message: "library initializer cannot execute control flow, a suspending native, or an unknown/indirect call (including through script helpers)".into(),
-                    span: Some(statement_span(statement)),
+                    span: Some(crate::cst::statement_span(statement)),
                 }));
             }
             scanner.summary.effects.forbidden = false;
@@ -488,7 +488,9 @@ impl<'a, 'b> Scanner<'a, 'b> {
                 && !matches!(&ty.kind, TypeExprKind::Named(name) if name == "Unit" || name == "Never"));
         for (position, statement) in function.body.statements.iter().enumerate() {
             if value_tail && position + 1 == function.body.statements.len()
-                && let Stmt::Expr(value) = statement {
+                && let Stmt::Expr(value) = statement
+                && (function.result.is_some() || !matches!(value.kind, ExprKind::If { .. }))
+            {
                 self.expression(value);
             } else {
                 self.statement(statement, false);
@@ -505,6 +507,17 @@ impl<'a, 'b> Scanner<'a, 'b> {
     fn block(&mut self, block: &Block) {
         self.scopes.push(BTreeMap::new());
         self.statements(&block.statements, false);
+        self.scopes.pop();
+    }
+
+    fn value_block(&mut self, block: &Block) {
+        self.scopes.push(BTreeMap::new());
+        if let Some((Stmt::Expr(value), preceding)) = block.statements.split_last() {
+            self.statements(preceding, false);
+            self.expression(value);
+        } else {
+            self.statements(&block.statements, false);
+        }
         self.scopes.pop();
     }
 
@@ -573,16 +586,16 @@ impl<'a, 'b> Scanner<'a, 'b> {
                 if top || self.initializer { self.unknown(); }
                 if let Some(value) = value { self.expression(value); }
             }
-            Stmt::Expr(expression) => {
-                self.expression(expression);
-                let owner = self.binding(expression).owner;
-                self.commit(owner.as_deref(), matches!(expression.kind, ExprKind::String { .. }));
-            }
-            Stmt::If { condition, then_block, else_block, .. } => {
+            Stmt::Expr(Expr { kind: ExprKind::If { condition, then_block, else_block }, .. }) => {
                 if top { self.unknown(); }
                 self.expression(condition);
                 self.block(then_block);
                 if let Some(block) = else_block { self.block(block); }
+            }
+            Stmt::Expr(expression) => {
+                self.expression(expression);
+                let owner = self.binding(expression).owner;
+                self.commit(owner.as_deref(), matches!(expression.kind, ExprKind::String { .. }));
             }
             Stmt::While { condition, body, .. } => {
                 if top { self.unknown(); }
@@ -732,6 +745,11 @@ impl<'a, 'b> Scanner<'a, 'b> {
                     else { self.unknown(); }
                 }
             }
+            ExprKind::If { condition, then_block, else_block } => {
+                self.expression(condition);
+                self.value_block(then_block);
+                if let Some(block) = else_block { self.value_block(block); }
+            }
             ExprKind::When { value, arms } => {
                 self.expression(value);
                 for arm in arms {
@@ -748,22 +766,9 @@ impl<'a, 'b> Scanner<'a, 'b> {
             ExprKind::StructLiteral(fields) | ExprKind::TypedStructLiteral { fields, .. } => {
                 for field in fields { self.expression(&field.value); }
             }
-            ExprKind::String { value: text, env, .. } => {
+            ExprKind::String { interpolations, env, .. } => {
                 for reference in env { self.expression(&reference.value); }
-                // Eager interpolation is executable source, not a pure literal.
-                let mut rest = text.as_str();
-                while let Some(start) = rest.find("${") {
-                    rest = &rest[start + 2..];
-                    let Some(end) = crate::template::expression_end(rest) else {
-                        self.unknown();
-                        break;
-                    };
-                    match crate::parse::parse_interpolation(&rest[..end], expression.span) {
-                        Ok(program) => self.statements(&program.statements, false),
-                        Err(_) => self.unknown(),
-                    }
-                    rest = &rest[end + 1..];
-                }
+                for value in interpolations { self.expression(value); }
             }
             ExprKind::Unit | ExprKind::Null | ExprKind::Ellipsis | ExprKind::Symbol(_)
             | ExprKind::Bool(_) | ExprKind::Integer(_) | ExprKind::Duration(_) | ExprKind::Number { .. }
@@ -782,6 +787,14 @@ impl<'a, 'b> Scanner<'a, 'b> {
                 if let Some((_, binding)) = self.index.globals.get(name) { return binding.clone(); }
                 if let Some(ty) = self.index.natives.globals().get(name) { native_type_name(ty, self.index.natives) }
                 else { Some(name.clone()) }
+            }
+            ExprKind::If { then_block, else_block: Some(other), .. } => {
+                let tail_owner = |block: &Block| match block.statements.last() {
+                    Some(Stmt::Expr(value)) => self.binding(value).owner,
+                    _ => None,
+                };
+                let owner = tail_owner(then_block);
+                owner.filter(|name| tail_owner(other).as_ref() == Some(name))
             }
             ExprKind::Cast { ty, .. } => type_name(ty),
             ExprKind::NonNull(value) => self.binding(value).owner,
@@ -879,20 +892,6 @@ fn native_type_name(ty: &ScriptType, natives: &BuiltinManifest) -> Option<String
         ScriptType::Module => Some("Module".into()),
         ScriptType::Unit => Some("Unit".into()),
         _ => None,
-    }
-}
-
-fn statement_span(statement: &Stmt) -> Span {
-    match statement {
-        Stmt::Return { span, .. } | Stmt::Property { span, .. } | Stmt::Extend { span, .. }
-        | Stmt::Protocol { span, .. } | Stmt::Enum { span, .. }
-        | Stmt::Struct { span, .. } | Stmt::TypeAlias { span, .. } | Stmt::Function { span, .. }
-        | Stmt::Let { span, .. } | Stmt::LetDestructure { span, .. } | Stmt::Global { span, .. } | Stmt::Assign { span, .. }
-        | Stmt::If { span, .. }
-        | Stmt::While { span, .. }
-        | Stmt::Break { span }
-        | Stmt::Continue { span } => *span,
-        Stmt::Expr(expression) => expression.span,
     }
 }
 

@@ -352,7 +352,10 @@ pub fn parse_condition_tree_with_context(
     }
     let wrapper = format!("if {trimmed} {{}}\n");
     let program = hiraku_script::parse_program(&wrapper).ok()?;
-    let Stmt::If { condition, .. } = program.statements.first()? else {
+    let Stmt::Expr(Expr {
+        kind: ExprKind::If { condition, .. },
+        ..
+    }) = program.statements.first()? else {
         return None;
     };
     Some(ConditionTree {

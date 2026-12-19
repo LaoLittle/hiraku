@@ -5,7 +5,7 @@ use super::{
     HirArena, HirArgument, HirBlock, HirExpr, HirExprKind, HirFunction, HirLiteral, HirStmt,
     HirStmtKind, HirWhenArm, Lowerer, TranslatableText,
 };
-use crate::{EnvReference, ScriptType, Span, Stmt};
+use crate::{EnvReference, Expr, ExprKind, ScriptType, Span};
 use std::collections::BTreeMap;
 
 fn format_short_hash(hash: blake3::Hash) -> String {
@@ -22,6 +22,19 @@ pub fn auto_text_id(source: &str) -> String {
     hasher.update(b"hiraku-text-v2\0");
     hasher.update(source.as_bytes());
     format_short_hash(hasher.finalize())
+}
+
+/// A colon receiver may select a translatable speaker at runtime. Check
+/// only the result expressions, never a string statement earlier in the arm.
+pub(super) fn has_speaker_literal(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::String { value, .. } => !value.is_empty() && !value.contains("${"),
+        ExprKind::If { then_block, else_block, .. } => std::iter::once(then_block)
+            .chain(else_block)
+            .filter_map(|block| block.tail_expression())
+            .any(has_speaker_literal),
+        _ => false,
+    }
 }
 
 /// `#env` reads must be a variable plus stored fields, never calls.
@@ -49,17 +62,13 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
         self.alloc_expression(HirExprKind::Literal(HirLiteral::Unit), ScriptType::Never, span)
     }
 
-    /// A string literal where a `String` is expected.
-    pub(super) fn lower_plain_string(&mut self, text: &str, span: Span) -> &'hir HirExpr<'hir> {
-        self.lower_string(text, span)
-    }
-
     /// A string literal where a `TextTemplate` is expected. A `${...}` literal
     /// stays an eagerly interpolated String and is not translatable.
     pub(super) fn lower_text_literal(
         &mut self,
         text: &str,
         env: &[EnvReference],
+        interpolations: &[Expr],
         span: Span,
     ) -> &'hir HirExpr<'hir> {
         if text.contains("${") {
@@ -69,11 +78,11 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                     span,
                 );
             }
-            return self.lower_string(text, span);
+            return self.lower_string(text, interpolations, span);
         }
         // `""` (narration's speaker, a cleared label) has nothing to translate.
         if text.is_empty() {
-            return self.lower_string(text, span);
+            return self.lower_string(text, interpolations, span);
         }
         let template = match hiraku_text::template::Template::parse(text) {
             Ok(template) => template,
@@ -164,53 +173,41 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
         }
     }
 
-    pub(super) fn lower_string(&mut self, text: &str, span: Span) -> &'hir HirExpr<'hir> {
-        if text.len() > crate::limits::MAX_SOURCE_BYTES
-            || text.match_indices("${").take(crate::limits::MAX_SYNTAX_NODES / 4 + 1).count() > crate::limits::MAX_SYNTAX_NODES / 4
-        {
-            self.error("string interpolation source/work budget exceeded", span);
-            return self.alloc_expression(HirExprKind::Literal(HirLiteral::Unit), ScriptType::Never, span);
-        }
+    pub(super) fn lower_string(
+        &mut self,
+        text: &str,
+        interpolations: &[Expr],
+        span: Span,
+    ) -> &'hir HirExpr<'hir> {
         let mut remaining = text;
         let mut pieces = Vec::new();
-        while let Some(start) = remaining.find("${") {
+        for expression in interpolations {
             if !self.charge_work(span) {
-                return self.alloc_expression(HirExprKind::Literal(HirLiteral::Unit), ScriptType::Never, span);
+                return self.never(span);
             }
+            let Some((prefix, rest)) = remaining.split_once("${") else {
+                self.error("missing interpolation in string literal", span);
+                return self.never(span);
+            };
+            let Some(end) = crate::template::expression_end(rest) else {
+                self.error("unterminated string interpolation", span);
+                return self.never(span);
+            };
             pieces.push(self.alloc_expression(
-                HirExprKind::Literal(HirLiteral::String(
-                    self.arena.alloc_str(&remaining[..start]),
-                )),
+                HirExprKind::Literal(HirLiteral::String(self.arena.alloc_str(prefix))),
                 ScriptType::String,
                 span,
             ));
-            let expression = &remaining[start + 2..];
-            let Some(end) = crate::template::expression_end(expression) else {
-                self.error("unterminated string interpolation", span);
-                break;
-            };
-            match crate::parse::parse_interpolation(&expression[..end], span) {
-                Ok(program) => match program.statements.as_slice() {
-                    [Stmt::Expr(expression)] => {
-                        let value = self.lower_expression(expression);
-                        pieces.push(self.alloc_expression(
-                            HirExprKind::Intrinsic {
-                                operation: crate::intrinsics::Intrinsic::ValueToString,
-                                argument: value,
-                            },
-                            ScriptType::String,
-                            span,
-                        ));
-                    }
-                    _ => self.error("string interpolation requires exactly one expression", span),
+            let value = self.lower_expression(expression);
+            pieces.push(self.alloc_expression(
+                HirExprKind::Intrinsic {
+                    operation: crate::intrinsics::Intrinsic::ValueToString,
+                    argument: value,
                 },
-                Err(errors) => {
-                    for error in errors {
-                        self.error(error.message, error.span);
-                    }
-                }
-            }
-            remaining = &expression[end + 1..];
+                ScriptType::String,
+                span,
+            ));
+            remaining = &rest[end + 1..];
         }
         pieces.push(self.alloc_expression(
             HirExprKind::Literal(HirLiteral::String(self.arena.alloc_str(remaining))),
@@ -395,6 +392,22 @@ fn patch_expr<'hir>(
                 source,
                 id: next_id,
                 captures: arena.alloc_slice_copy(&next_captures),
+            }
+        }
+        HirExprKind::If { condition, then_block, else_block } => {
+            let next_cond = patch_expr(arena, condition, resolved);
+            let next_then = patch_block(arena, then_block, resolved);
+            let next_else = patch_block(arena, else_block, resolved);
+            if std::ptr::eq(next_cond, condition)
+                && std::ptr::eq(next_then, then_block)
+                && std::ptr::eq(next_else, else_block)
+            {
+                return expr;
+            }
+            HirExprKind::If {
+                condition: next_cond,
+                then_block: next_then,
+                else_block: next_else,
             }
         }
         HirExprKind::When {

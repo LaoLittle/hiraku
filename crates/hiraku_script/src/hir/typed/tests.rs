@@ -28,6 +28,25 @@ use super::*;
 use crate::parse_program;
 
 #[test]
+fn if_value_requires_complete_compatible_branches_and_a_boolean_condition() {
+    for (source, diagnostic) in [
+        ("let x = if true { 1 }", "requires an `else` branch"),
+        ("fn x() -> Int { if true { 1 } else if false { 2 } }", "requires an `else` branch"),
+        ("let text = '${if true { 1 }}'", "requires an `else` branch"),
+        ("let x = if true { 1 } else { false }", "incompatible `if` branch types"),
+        ("let x = if 0 { 1 } else { 2 }", "condition expects Bool"),
+        ("let x: Int = if true { false } else { false }", "expected Int"),
+        (r#"fn f(a: Bool) { let v = 1 + if a { return "bad" } else { 1 }; v }"#, "expected String"),
+        ("fn f(a: Bool) -> Int { while true { let v = if a { break } else { 1 } } }", "expected Int"),
+    ] {
+        let syntax = parse_program(source).unwrap();
+        let arena = HirArena::new();
+        let errors = lower_to_hir(&arena, &syntax, None).unwrap_err();
+        assert!(errors.iter().any(|e| e.message.contains(diagnostic)), "{source}: {errors:?}");
+    }
+}
+
+#[test]
 fn unknown_names_and_contextless_members_have_specific_diagnostics() {
     for (source, expected) in [
         ("let value = missing", "unknown identifier `missing`"),

@@ -58,6 +58,118 @@ fn compile(source: &str, manifest: &BuiltinManifest) -> Bytecode {
 }
 
 #[test]
+fn bare_interpolated_if_yields_only_the_completed_string() {
+    let code = compile(
+        r#"'${if true { "abc" } else { "cd" }}'"#,
+        &BuiltinManifest::new(Vec::<(String, BuiltinId)>::new()),
+    );
+    let mut vm = Vm::new(code).unwrap();
+    assert_eq!(
+        vm.step().unwrap(),
+        Some(VmEvent::Statement(crate::StatementValue::String("abc".into()))),
+    );
+    assert!(matches!(vm.step().unwrap(), Some(VmEvent::Completed(_))));
+}
+
+#[test]
+fn if_values_in_interpolation_chains_calls_and_operators_execute_only_the_selected_branch() {
+    let code = compile(
+        r#"
+        global var visits = 0
+        fn ready() -> Bool { visits += 1; true }
+        fn choose(flag: Bool) -> String {
+            if flag { "one" } else if ready() { "two" } else { "three" }
+        }
+        fn echo(text: String) -> String { return if true { text } else { unreachable() } }
+        global let simple = '${if true { "abc" } else { "cd" }}'
+        global let nested = 'pre ${if false { "x" } else if true { if ready() { "y" } else { "z" } } else { "w" }} post'
+        let x = if false { "a" } else if ready() { choose(false) } else { "b" }
+        global let called = echo(if true { x } else { choose(false) })
+        global let postfix = (if true { 7 } else if false { 8 } else { 9 }).toString()
+        global let arithmetic = 3 * if false { 2 } else { 4 } + 1
+        "#,
+        &BuiltinManifest::new(Vec::<(String, BuiltinId)>::new()),
+    );
+    let mut vm = Vm::new(code.clone()).unwrap();
+    loop {
+        match vm.step().unwrap() {
+            Some(VmEvent::Completed(_)) => break,
+            Some(VmEvent::Statement(_)) => {
+                vm = Vm::restore(code.clone(), vm.snapshot()).unwrap();
+            }
+            event => panic!("unexpected event {event:?}"),
+        }
+    }
+    for (name, text) in [("simple", "abc"), ("nested", "pre y post"), ("called", "two"), ("postfix", "7")] {
+        assert_eq!(vm.global(name), Some(Value::String(text.into())), "{name}");
+    }
+    assert_eq!(vm.global("arithmetic"), Some(Value::Int(13)));
+    assert_eq!(vm.global("visits"), Some(Value::Int(3)));
+}
+
+#[test]
+fn if_values_propagate_expected_types_smart_casts_and_diverging_paths() {
+    let code = compile(
+        r#"
+        enum Mode { voice, text }
+        fn pick(flag: Bool) -> Mode { if flag { .voice } else { .text } }
+        fn label(mode: Mode) -> String {
+            when mode { .voice -> "audio", .text -> "print" }
+        }
+        fn get(x: String?) -> String {
+            let y = if x != null { x } else { return "none" }
+            if x == null { unreachable() } else { x + y }
+        }
+        global let chosen = label(if false { .text } else { pick(true) })
+        global let typed: Mode? = if false { .voice } else { null }
+        global let float: Float? = if true { 6 } else { null }
+        global let inferred = if false { null } else { "ok" }
+        global let smart = get(inferred) + get(null)
+        global let unwrapped = inferred ?: "bad"
+        "#,
+        &BuiltinManifest::new(Vec::<(String, BuiltinId)>::new()),
+    );
+    let mut vm = Vm::new(code).unwrap();
+    while !matches!(vm.step().unwrap(), Some(VmEvent::Completed(_))) {}
+    assert_eq!(vm.global("chosen"), Some(Value::String("audio".into())));
+    assert_eq!(vm.global("typed"), Some(Value::Optional(None)));
+    assert_eq!(vm.global("float"), Some(Value::Optional(Some(Box::new(Value::Number(6.0))))));
+    assert_eq!(vm.global("smart"), Some(Value::String("okoknone".into())));
+    assert_eq!(vm.global("unwrapped"), Some(Value::String("ok".into())));
+}
+
+#[test]
+fn if_operands_preserve_return_break_and_continue_targets() {
+    let code = compile(
+        r#"
+        fn number(flag: Bool) {
+            let x = 1 + if flag { return 5 } else { 2 }
+            x
+        }
+        fn loop_result() -> Int {
+            var i = 0
+            var sum = 0
+            while true {
+                i += 1
+                let x = if i < 2 { continue } else if i > 3 { break } else { i }
+                sum += x
+            }
+            sum
+        }
+        global let a = number(true)
+        global let b = number(false)
+        global let c = loop_result()
+        "#,
+        &BuiltinManifest::new(Vec::<(String, BuiltinId)>::new()),
+    );
+    let mut vm = Vm::new(code).unwrap();
+    while !matches!(vm.step().unwrap(), Some(VmEvent::Completed(_))) {}
+    assert_eq!(vm.global("a"), Some(Value::Int(5)));
+    assert_eq!(vm.global("b"), Some(Value::Int(3)));
+    assert_eq!(vm.global("c"), Some(Value::Int(5)));
+}
+
+#[test]
 fn instruction_budget_yields_without_a_host_wait_or_commit() {
     let manifest = BuiltinManifest::new(Vec::<(String, BuiltinId)>::new());
     let program = Arc::new(compile("while true {}", &manifest));

@@ -278,6 +278,7 @@ fn evaluate_scalar(
                     let value = a + &b;
                     ExprKind::String {
                         env: crate::template::env_references(&value, expr.span),
+                        interpolations: Vec::new(),
                         value,
                     }
                 }

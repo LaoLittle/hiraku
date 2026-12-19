@@ -26,6 +26,50 @@ mod api {
 }
 
 #[test]
+fn if_expression_tracks_structural_reads_separately_from_properties_and_handlers() {
+    let mut registry = NativeRegistry::<()>::new();
+    api::register_hks(&mut registry).unwrap();
+    let source = r#"
+        global var mode = true
+        global var first = "a"
+        global var second = "b"
+        global var property = true
+        global var handler = false
+        global fn main(close: Fn(Bool) -> Unit) {
+            let label = if mode { first } else { second }
+            display(if property { label } else { "-" })
+            stashLater(label, if mode { { close(handler) } } else { { close(false) } })
+        }
+    "#;
+    let document = UiDocument::compile_function(
+        "menu.hks",
+        Some("main"),
+        vec![ScriptSource {
+            path: "menu.hks".into(),
+            namespace: None,
+            source: source.into(),
+        }],
+        &registry.manifest(),
+        RenderOptions::plain(),
+    ).unwrap();
+    for name in ["menu.mode", "menu.first", "menu.second"] {
+        assert!(document.plan.structural_globals.contains(name), "{name}");
+    }
+    for name in ["menu.property", "menu.handler"] {
+        assert!(document.plan.read_globals.contains(name), "{name}");
+        assert!(!document.plan.structural_globals.contains(name), "{name}");
+    }
+    let sites = document.plan.sites.iter()
+        .filter(|site| site.kind == RegionKind::Conditional)
+        .map(|site| &source[site.span.range()])
+        .collect::<Vec<_>>();
+    assert_eq!(sites, [
+        "if mode { first } else { second }",
+        "if mode { { close(handler) } } else { { close(false) } }",
+    ]);
+}
+
+#[test]
 fn native_property_reads_are_explicit_and_unknown_hosts_remain_conservative() {
     use std::collections::{BTreeMap, BTreeSet};
     let mut registry = NativeRegistry::<()>::new();

@@ -923,18 +923,6 @@ impl<'a> Scope<'a> {
                     self.expr(value);
                 }
             }
-            Stmt::If {
-                condition,
-                then_block,
-                else_block,
-                ..
-            } => {
-                self.expr(condition);
-                self.block(then_block);
-                if let Some(block) = else_block {
-                    self.block(block);
-                }
-            }
             Stmt::While {
                 condition, body, ..
             } => {
@@ -1149,9 +1137,9 @@ impl<'a> Scope<'a> {
             }
         }
         match &mut expr.kind {
-            ExprKind::String { value, env } => {
-                if let Some(rewritten) = self.template(value, expr.span) {
-                    *value = rewritten;
+            ExprKind::String { interpolations, env, .. } => {
+                for interpolation in interpolations {
+                    self.expr(interpolation);
                 }
                 // Canonicalize the reads; the authored `#env` text stays as written.
                 for reference in env {
@@ -1219,6 +1207,17 @@ impl<'a> Scope<'a> {
                 self.pop_scope();
             }
             ExprKind::Block(block) => self.block(block),
+            ExprKind::If {
+                condition,
+                then_block,
+                else_block,
+            } => {
+                self.expr(condition);
+                self.block(then_block);
+                if let Some(block) = else_block {
+                    self.block(block);
+                }
+            }
             ExprKind::When { value, arms } => {
                 self.expr(value);
                 for arm in arms {
@@ -1232,71 +1231,6 @@ impl<'a> Scope<'a> {
             }
             _ => {}
         }
-    }
-
-    fn template(&mut self, text: &str, span: Span) -> Option<String> {
-        if !text.contains("${") {
-            return None;
-        }
-        if text
-            .match_indices("${")
-            .take(crate::limits::MAX_SYNTAX_NODES / 4 + 1)
-            .count()
-            > crate::limits::MAX_SYNTAX_NODES / 4
-        {
-            self.error("interpolation syntax work budget exceeded".into(), span);
-            self.exhausted = true;
-            return None;
-        }
-        if !self.charge_bytes(text.len(), span) {
-            return None;
-        }
-        let mut result = String::new();
-        let mut rest = text;
-        while let Some(start) = rest.find("${") {
-            result.push_str(&rest[..start + 2]);
-            let expression = &rest[start + 2..];
-            let Some(end) = crate::template::expression_end(expression) else {
-                result.push_str(expression);
-                return Some(result);
-            };
-            let source = &expression[..end];
-            let mut offset = 0;
-            let mut previous_dot = false;
-            let mut tokens = Vec::new();
-            for token in crate::lex::tokenize(source) {
-                if tokens.len() >= crate::limits::MAX_SYNTAX_NODES {
-                    self.error("interpolation syntax work budget exceeded".into(), span);
-                    self.exhausted = true;
-                    return None;
-                }
-                if !self.charge(1, span) {
-                    return None;
-                }
-                tokens.push(token);
-            }
-            for (index, token) in tokens.iter().enumerate() {
-                let word = &source[offset..offset + token.len as usize];
-                offset += token.len as usize;
-                let is_ident = matches!(token.kind, crate::lex::TokenKind::Ident);
-                let next_colon = tokens[index + 1..]
-                    .iter()
-                    .find(|token| !matches!(token.kind, crate::lex::TokenKind::Whitespace))
-                    .is_some_and(|token| matches!(token.kind, crate::lex::TokenKind::Colon));
-                if is_ident && !previous_dot && !next_colon {
-                    result.push_str(&self.resolve(word, span));
-                } else {
-                    result.push_str(word);
-                }
-                if !matches!(token.kind, crate::lex::TokenKind::Whitespace) {
-                    previous_dot = matches!(token.kind, crate::lex::TokenKind::Dot);
-                }
-            }
-            result.push('}');
-            rest = &expression[end + 1..];
-        }
-        result.push_str(rest);
-        Some(result)
     }
 }
 

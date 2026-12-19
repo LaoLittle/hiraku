@@ -3,6 +3,7 @@ use super::components::{
     CodeEditorTextViewport,
 };
 use super::state::{CODE_HOVER_DWELL_SECS, ScriptEditorState, StatusBarKey};
+use super::template_support::hover_in_template;
 use super::text_layout::{measure_line_byte_pos, measure_subrow_end_x, pointer_to_code_offset};
 use super::{CODE_GUTTER_WIDTH, CODE_LINE_HEIGHT, CODE_PAD_X, CODE_PAD_Y};
 use crate::layout::WorkbenchWorkspaceTab;
@@ -195,7 +196,14 @@ pub(super) fn update_code_editor_hover(
 
     // Trigger LSP hover query (reusing cached SyntaxTree; zero re-parse when already synced).
     state.ensure_active_lsp_synced();
-    let info = state.service.hover(&active_path, offset);
+    let template_ctx = state
+        .buffers
+        .get(&active_path)
+        .map(|entry| (entry.buffer.text().to_string(), entry.text_templates.clone()));
+    let template_info = template_ctx.and_then(|(text, templates)| {
+        hover_in_template(&text, offset, &templates, &mut state.service, &active_path)
+    });
+    let info = template_info.or_else(|| state.service.hover(&active_path, offset));
     if let Some(info) = info {
         let anchor_px = if let Some(entry) = state.buffers.get(&active_path) {
             let (line, _) = entry.buffer.offset_to_line_col(info.span.start);

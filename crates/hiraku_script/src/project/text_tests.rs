@@ -250,6 +250,8 @@ extend String: Colon<TextTemplate> {
 let dyn_speaker: String = "Bob"
 dyn_speaker: "VarLine"
 "${dyn_speaker}": "InterpLine"
+if true { "A" } else { "B" }: "line"
+if false { "C" } else if true { "D" } else { "E" }: if false { "F" } else { "G" }
 "##;
 
     // Test both cross-module (external_methods, like engine stdlib) and same-module (local methods).
@@ -306,6 +308,8 @@ dyn_speaker: "VarLine"
                 (tpl("", None), tpl("Narration", id("Narration"))),
                 (tpl("Bob", None), tpl("VarLine", id("VarLine"))),
                 (tpl("Bob", None), tpl("InterpLine", id("InterpLine"))),
+                (tpl("A", id("A")), tpl("line", id("line"))),
+                (tpl("D", id("D")), tpl("G", id("G"))),
             ]
         );
 
@@ -322,6 +326,7 @@ dyn_speaker: "VarLine"
         let narration_id = crate::hir::auto_text_id("Narration");
         let var_line_id = crate::hir::auto_text_id("VarLine");
         let interp_line_id = crate::hir::auto_text_id("InterpLine");
+        let branch_ids = ["A", "B", "line", "C", "D", "E", "F", "G"].map(crate::hir::auto_text_id);
         assert_eq!(
             collected,
             [
@@ -336,6 +341,14 @@ dyn_speaker: "VarLine"
                 (Some(narration_id.as_str()), "Narration"),
                 (Some(var_line_id.as_str()), "VarLine"),
                 (Some(interp_line_id.as_str()), "InterpLine"),
+                (Some(branch_ids[0].as_str()), "A"),
+                (Some(branch_ids[1].as_str()), "B"),
+                (Some(branch_ids[2].as_str()), "line"),
+                (Some(branch_ids[3].as_str()), "C"),
+                (Some(branch_ids[4].as_str()), "D"),
+                (Some(branch_ids[5].as_str()), "E"),
+                (Some(branch_ids[6].as_str()), "F"),
+                (Some(branch_ids[7].as_str()), "G"),
             ]
         );
     }
@@ -433,4 +446,33 @@ out9 = "一共：$苹果！"
         &policy,
     )
     .expect("Typst-escaped $100 and \\$name stay valid translatable text");
+}
+
+#[test]
+fn conditional_interpolation_resolves_imports_and_branch_locals_in_project_scope() {
+    let registry = registry();
+    let story = r#"
+        let .{ label } = @labels
+        global let x = "outside"
+        fn message(flag: Bool) -> String {
+            '${if flag { let x = label(); x } else { x }}'
+        }
+        narrate(message(true))
+        narrate(message(false))
+        narrate('${if true { "nested ${label()}" } else { x }}')
+        narrate('${if true { /* } ' " */ @labels.label() } // } "
+                   else { "unused" }}')
+    "#;
+    let project = compile_project(
+        vec![
+            source("story.hks", story),
+            source("labels.hks", r#"global fn label() -> String { "inside" }"#),
+        ],
+        &registry.manifest(),
+    ).expect("conditional interpolation resolves the lexical scope");
+    let output = run(project, "story.hks", &registry);
+    assert_eq!(
+        output.iter().map(|text| text.source.as_str()).collect::<Vec<_>>(),
+        ["inside", "outside", "nested inside", "inside"],
+    );
 }

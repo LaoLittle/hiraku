@@ -1,4 +1,6 @@
+mod conditionals;
 mod enums;
+mod flow;
 mod inference;
 mod lifecycle;
 mod strings;
@@ -170,6 +172,13 @@ pub struct HirExpr<'hir> {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum HirExprKind<'hir> {
+    /// A value-producing conditional always has two branches. Discarded
+    /// conditionals use HirStmtKind::If and retain per-statement hooks.
+    If {
+        condition: &'hir HirExpr<'hir>,
+        then_block: &'hir HirBlock<'hir>,
+        else_block: &'hir HirBlock<'hir>,
+    },
     When {
         value: &'hir HirExpr<'hir>,
         type_name: SymbolId,
@@ -336,6 +345,15 @@ pub enum HirPlace<'hir> {
 pub struct HirBlock<'hir> {
     pub statements: &'hir [&'hir HirStmt<'hir>],
     pub span: Span,
+}
+
+impl<'hir> HirBlock<'hir> {
+    pub fn tail_expression(&self) -> Option<&'hir HirExpr<'hir>> {
+        match self.statements.last()?.kind {
+            HirStmtKind::Expr(value) => Some(value),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -628,18 +646,15 @@ pub(crate) fn lower_with_project_interface<'hir>(
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum StatementPosition {
+enum StatementPosition<'a> {
     Discard,
-    // Complete tail if/else branches return directly from their callable.
-    Return,
+    // A branch, annotated function or typed closure consumes its tail.
+    Value(Option<&'a ScriptType>),
+    // Inferred functions historically return ordinary expressions, but a
+    // standalone conditional runs its branches as statements.
+    InferredTail,
     // Untyped trailing closures return the value after statement hooks run.
     CommittedTail,
-}
-
-impl StatementPosition {
-    fn callable(is_tail: bool) -> Self {
-        if is_tail { Self::Return } else { Self::Discard }
-    }
 }
 
 struct FunctionDeclaration {
@@ -1035,7 +1050,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                 if let Some(declaration) = self.external_types.get(name) {
                     self.errors.push(LoweringError {
                         message: format!("type `{name}` conflicts with a native enum; use a distinct name"),
-                        span: statement_span(declaration),
+                        span: crate::cst::statement_span(declaration),
                     });
                 }
             }
@@ -1424,45 +1439,16 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
             .push((return_type.is_some() || statement_commit).then(|| expected_result.clone()));
         let saved_loop_depth = std::mem::replace(&mut self.loop_depth, 0);
         let saved_implicit_receiver = self.implicit_receiver.take();
-        let body = if return_type.is_some()
+        let tail = if return_type.is_some()
             && !matches!(expected_result, ScriptType::Unit | ScriptType::Never)
         {
-            let mut statements = Vec::new();
-            for (index, statement) in body.statements.iter().enumerate() {
-                if index + 1 == body.statements.len()
-                    && let Stmt::Expr(expression) = statement
-                {
-                    let value = self.lower_expression_expected(expression, Some(&expected_result));
-                    self.check_assignment(
-                        &expected_result,
-                        &self.expression_type(value).clone(),
-                        expression.span,
-                    );
-                    statements.push(self.arena.alloc(HirStmt {
-                        kind: HirStmtKind::Expr(value),
-                        span: expression.span,
-                    }) as &HirStmt<'hir>);
-                } else if let Some(statement) = self.lower_statement_in_position(
-                    statement,
-                    StatementPosition::callable(index + 1 == body.statements.len()),
-                ) {
-                    statements.push(statement);
-                }
-            }
-            self.arena.alloc(HirBlock {
-                statements: self.arena.alloc_slice_copy(&statements),
-                span: body.span,
-            })
+            StatementPosition::Value(Some(&expected_result))
         } else if return_type.is_none() && !statement_commit {
-            self.lower_value_block(body, false)
+            StatementPosition::InferredTail
         } else {
-            self.lower_statements(
-                body.statements.iter(),
-                body.span,
-                false,
-                StatementPosition::Discard,
-            )
+            StatementPosition::Discard
         };
+        let body = self.lower_statements(body.statements.iter(), body.span, false, tail);
         self.implicit_receiver = saved_implicit_receiver;
         self.loop_depth = saved_loop_depth;
         self.return_context.pop();
@@ -1475,7 +1461,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
             self.functions[function_id.0 as usize].result = inferred_result;
         }
         if self.functions[function_id.0 as usize].result == ScriptType::Never
-            && !self.block_diverges(body)
+            && !body.flow(&self.types).diverges()
         {
             self.error("a function declared `Never` must not return; terminate every path with a Never call or an infinite loop", body.span);
         }
@@ -1704,50 +1690,6 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
         types
     }
 
-    fn block_contains_break(block: &HirBlock<'hir>) -> bool {
-        block.statements.iter().any(|statement| match statement.kind {
-            HirStmtKind::Break => true,
-            HirStmtKind::If {
-                then_block,
-                else_block,
-                ..
-            } => {
-                Self::block_contains_break(then_block)
-                    || else_block.is_some_and(Self::block_contains_break)
-            }
-            // Breaks inside nested loops target the inner loop, not the outer loop.
-            HirStmtKind::While { .. } => false,
-            _ => false,
-        })
-    }
-
-    fn block_diverges(&self, block: &HirBlock<'hir>) -> bool {
-        block
-            .statements
-            .iter()
-            .any(|statement| match statement.kind {
-                HirStmtKind::Expr(value)
-                | HirStmtKind::Return(Some(value))
-                | HirStmtKind::Let { value, .. }
-                | HirStmtKind::Assign { value, .. } => {
-                    self.expression_type(value) == &ScriptType::Never
-                }
-                HirStmtKind::Global {
-                    value: Some(value), ..
-                } => self.expression_type(value) == &ScriptType::Never,
-                HirStmtKind::If {
-                    then_block,
-                    else_block: Some(else_block),
-                    ..
-                } => self.block_diverges(then_block) && self.block_diverges(else_block),
-                HirStmtKind::While { condition, body } => {
-                    matches!(condition.kind, HirExprKind::Literal(HirLiteral::Bool(true)))
-                        && !Self::block_contains_break(body)
-                }
-                _ => false,
-            })
-    }
-
     fn push_type_parameters(&mut self, parameters: &[String]) {
         let values = parameters
             .iter()
@@ -1759,41 +1701,13 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
         self.type_parameters.push(values);
     }
 
-    fn lower_value_block(&mut self, block: &Block, scoped: bool) -> &'hir HirBlock<'hir> {
-        if scoped {
-            self.scopes.push(BTreeMap::new());
-        }
-        let mut statements = Vec::new();
-        for (index, statement) in block.statements.iter().enumerate() {
-            if index + 1 == block.statements.len()
-                && let Stmt::Expr(expression) = statement
-            {
-                let value = self.lower_expression(expression);
-                statements.push(self.arena.alloc(HirStmt {
-                    kind: HirStmtKind::Expr(value),
-                    span: expression.span,
-                }) as &HirStmt<'hir>);
-            } else if let Some(statement) = self.lower_statement(statement) {
-                statements.push(statement);
-            }
-        }
-        if scoped {
-            self.scopes.pop();
-        }
-        self.arena.alloc(HirBlock {
-            statements: self.arena.alloc_slice_copy(&statements),
-            span: block.span,
-        })
-    }
-
     fn lower_refined_block(
         &mut self,
         block: &Block,
         refinements: BTreeMap<HirLocalId, ScriptType>,
-        return_tail: bool,
+        tail: StatementPosition<'_>,
     ) -> &'hir HirBlock<'hir> {
         self.refinements.push(refinements);
-        let tail = StatementPosition::callable(return_tail);
         let lowered = self.lower_statements(block.statements.iter(), block.span, true, tail);
         self.refinements.pop();
         lowered
@@ -1804,7 +1718,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
         statements: impl IntoIterator<Item = &'source Stmt>,
         span: Span,
         scoped: bool,
-        tail: StatementPosition,
+        tail: StatementPosition<'_>,
     ) -> &'hir HirBlock<'hir> {
         if scoped {
             self.scopes.push(BTreeMap::new());
@@ -1835,7 +1749,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
     fn lower_statement_in_position(
         &mut self,
         statement: &Stmt,
-        position: StatementPosition,
+        position: StatementPosition<'_>,
     ) -> Option<&'hir HirStmt<'hir>> {
         let span = crate::cst::statement_span(statement);
         if !self.enter_lowering(span) {
@@ -1849,7 +1763,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
     fn lower_statement_inner(
         &mut self,
         statement: &Stmt,
-        position: StatementPosition,
+        position: StatementPosition<'_>,
     ) -> Option<&'hir HirStmt<'hir>> {
         let (kind, span) = match statement {
             Stmt::Return { value, span } => {
@@ -2172,17 +2086,33 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                 }
                 (HirStmtKind::Assign { target, value }, *span)
             }
-            Stmt::Expr(expression) if position == StatementPosition::Return => {
-                let expected = self.return_context.last().cloned().flatten();
-                let value = self.lower_expression_expected(expression, expected.as_ref());
-                if let Some(expected) = expected {
-                    self.check_assignment(
-                        &expected,
-                        &self.expression_type(value).clone(),
-                        expression.span,
-                    );
-                }
-                (HirStmtKind::Return(Some(value)), expression.span)
+            Stmt::Expr(Expr {
+                kind: ExprKind::If { condition, then_block, else_block },
+                span,
+            }) if !matches!(position, StatementPosition::Value(_)) => {
+                let (truthy, falsy) = self.condition_refinements(condition);
+                let condition = self.lower_condition(condition);
+                let then_block =
+                    self.lower_refined_block(then_block, truthy, StatementPosition::Discard);
+                let else_block = else_block.as_ref().map(|block| {
+                    self.lower_refined_block(block, falsy, StatementPosition::Discard)
+                });
+                (
+                    HirStmtKind::If {
+                        condition,
+                        then_block,
+                        else_block,
+                    },
+                    *span,
+                )
+            }
+            Stmt::Expr(expression) if let StatementPosition::Value(expected) = position => {
+                let value = self.lower_expression_expected(expression, expected);
+                (HirStmtKind::Expr(value), expression.span)
+            }
+            Stmt::Expr(expression) if position == StatementPosition::InferredTail => {
+                let value = self.lower_standalone_expression(expression);
+                (HirStmtKind::Expr(value), expression.span)
             }
             Stmt::Expr(expression) => {
                 let inside_hook = self
@@ -2222,7 +2152,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                 } else if matches!(expression.kind, ExprKind::String { .. }) {
                     self.lower_expression_expected(expression, Some(&ScriptType::TextTemplate))
                 } else {
-                    self.lower_expression(expression)
+                    self.lower_standalone_expression(expression)
                 };
                 if is_untyped_none(self.expression_type(value)) {
                     self.error(
@@ -2236,56 +2166,15 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                 }
                 (HirStmtKind::Expr(value), expression.span)
             }
-            Stmt::If {
-                condition,
-                then_block,
-                else_block,
-                span,
-            } => {
-                let (truthy, falsy) = self.condition_refinements(condition);
-                let condition = self.lower_expression_expected(condition, Some(&ScriptType::Bool));
-                if !ScriptType::Bool.accepts(self.expression_type(condition)) {
-                    self.error(
-                        format!(
-                            "condition expects Bool, got {:?}",
-                            self.expression_type(condition)
-                        ),
-                        condition.span,
-                    );
-                }
-                let return_tail = position == StatementPosition::Return
-                    && has_complete_else(else_block.as_ref());
-                let then_block = self.lower_refined_block(then_block, truthy, return_tail);
-                let else_block = else_block
-                    .as_ref()
-                    .map(|block| self.lower_refined_block(block, falsy, return_tail));
-                (
-                    HirStmtKind::If {
-                        condition,
-                        then_block,
-                        else_block,
-                    },
-                    *span,
-                )
-            }
             Stmt::While {
                 condition,
                 body,
                 span,
             } => {
                 let (truthy, _) = self.condition_refinements(condition);
-                let condition = self.lower_expression_expected(condition, Some(&ScriptType::Bool));
-                if !ScriptType::Bool.accepts(self.expression_type(condition)) {
-                    self.error(
-                        format!(
-                            "condition expects Bool, got {:?}",
-                            self.expression_type(condition)
-                        ),
-                        condition.span,
-                    );
-                }
+                let condition = self.lower_condition(condition);
                 self.loop_depth += 1;
-                let body = self.lower_refined_block(body, truthy, false);
+                let body = self.lower_refined_block(body, truthy, StatementPosition::Discard);
                 self.loop_depth -= 1;
                 (HirStmtKind::While { condition, body }, *span)
             }
@@ -2303,6 +2192,16 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
             }
         };
         Some(self.arena.alloc(HirStmt { kind, span }))
+    }
+
+    fn lower_standalone_expression(&mut self, expr: &Expr) -> &'hir HirExpr<'hir> {
+        // A discarded `when` historically permits standalone `if` statements
+        // in its arms. Ordinary tail expressions still supply the arm type.
+        if let ExprKind::When { value, arms } = &expr.kind {
+            self.lower_when(value, arms, StatementPosition::InferredTail, expr.span)
+        } else {
+            self.lower_expression(expr)
+        }
     }
 
     fn lower_expression(&mut self, expression: &Expr) -> &'hir HirExpr<'hir> {
@@ -2374,8 +2273,17 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
             return value;
         }
         let (kind, ty) = match &expression.kind {
+            ExprKind::If { condition, then_block, else_block } => {
+                return self.lower_if(
+                    condition,
+                    then_block,
+                    else_block.as_ref(),
+                    expected_result,
+                    expression.span,
+                );
+            }
             ExprKind::When { value, arms } => {
-                return self.lower_when(value, arms, expected_result, expression.span);
+                return self.lower_when(value, arms, StatementPosition::Value(expected_result), expression.span);
             }
             ExprKind::Unit => (HirExprKind::Literal(HirLiteral::Unit), ScriptType::Unit),
             ExprKind::Null => (
@@ -2443,8 +2351,8 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                 HirExprKind::Literal(HirLiteral::Module(self.arena.alloc_str(canonical))),
                 ScriptType::Module,
             ),
-            ExprKind::String { value, .. } => {
-                return self.lower_plain_string(value, expression.span);
+            ExprKind::String { value, interpolations, .. } => {
+                return self.lower_string(value, interpolations, expression.span);
             }
             ExprKind::Ident(name) => return self.lower_identifier(name, expression.span),
             ExprKind::Symbol(name) => {
@@ -3469,7 +3377,9 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                         self.declare_local(&parameter.name, ty, false, parameter.span)
                     })
                     .collect::<Vec<_>>();
-                let body = self.lower_value_block(body, false);
+                let body = self.lower_statements(
+                    body.statements.iter(), body.span, false, StatementPosition::InferredTail,
+                );
                 self.implicit_receiver = saved_implicit_receiver;
                 self.loop_depth = saved_loop_depth;
                 self.return_context.pop();
@@ -3504,7 +3414,9 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                 self.return_context.push(None);
                 let saved_loop_depth = std::mem::replace(&mut self.loop_depth, 0);
                 let saved_implicit_receiver = self.implicit_receiver.take();
-                let block = self.lower_value_block(block, true);
+                let block = self.lower_statements(
+                    block.statements.iter(), block.span, true, StatementPosition::InferredTail,
+                );
                 self.implicit_receiver = saved_implicit_receiver;
                 self.loop_depth = saved_loop_depth;
                 self.return_context.pop();
@@ -3523,10 +3435,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                 let right_syntax = right;
                 let logical = matches!(op, BinaryOp::And | BinaryOp::Or);
                 let text_template_colon = *op == BinaryOp::Colon
-                    && matches!(
-                        &left.kind,
-                        ExprKind::String { value, .. } if !value.is_empty() && !value.contains("${")
-                    )
+                    && strings::has_speaker_literal(left)
                     && {
                         let method = self.symbol("protocol#Colon#colon");
                         let text_ty = self.types.intern(ScriptType::TextTemplate);
@@ -4820,8 +4729,8 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
         if let ExprKind::Elvis { value, fallback } = &expression.kind {
             return self.lower_elvis(value, fallback, expected, expression.span);
         }
-        if let ExprKind::When { value, arms } = &expression.kind {
-            return self.lower_when(value, arms, expected, expression.span);
+        if matches!(expression.kind, ExprKind::If { .. } | ExprKind::When { .. }) {
+            return self.lower_expression_in_context(expression, expected);
         }
         if let Some(value) = self.lower_contextual_static(expression, expected) {
             return value;
@@ -4912,46 +4821,18 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                 self.check_assignment(&ty, &expected, parameter.span);
                 locals.push(self.declare_local(&parameter.name, ty, false, parameter.span));
             }
-            let mut statements = Vec::new();
             let infer_result = result.has_type_parameters();
             self.return_context
                 .push((!infer_result).then(|| (**result).clone()));
             let saved_loop_depth = std::mem::replace(&mut self.loop_depth, 0);
             let saved_implicit_receiver =
                 std::mem::replace(&mut self.implicit_receiver, next_implicit_receiver);
-            for (index, statement) in body.statements.iter().enumerate() {
-                if index + 1 == body.statements.len()
-                    && **result != ScriptType::Unit
-                    && let Stmt::Expr(value) = statement
-                {
-                    let value = self.lower_expression_expected(
-                        value,
-                        (!infer_result).then_some(result.as_ref()),
-                    );
-                    if !infer_result {
-                        self.check_assignment(
-                            result,
-                            &self.expression_type(value).clone(),
-                            value.span,
-                        );
-                    }
-                    statements.push(self.arena.alloc(HirStmt {
-                        kind: HirStmtKind::Expr(value),
-                        span: value.span,
-                    }) as &HirStmt<'hir>);
-                } else if let Some(statement) = self.lower_statement_in_position(
-                    statement,
-                    StatementPosition::callable(
-                        index + 1 == body.statements.len() && **result != ScriptType::Unit,
-                    ),
-                ) {
-                    statements.push(statement);
-                }
-            }
-            let body = self.arena.alloc(HirBlock {
-                statements: self.arena.alloc_slice_copy(&statements),
-                span: body.span,
-            });
+            let tail = if **result == ScriptType::Unit {
+                StatementPosition::Discard
+            } else {
+                StatementPosition::Value((!infer_result).then_some(result.as_ref()))
+            };
+            let body = self.lower_statements(body.statements.iter(), body.span, false, tail);
             self.implicit_receiver = saved_implicit_receiver;
             self.loop_depth = saved_loop_depth;
             self.return_context.pop();
@@ -5122,9 +5003,9 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
         }
         if (expected == Some(&ScriptType::TextTemplate)
             || matches!(expected, Some(ScriptType::Union(types)) if types.contains(&ScriptType::TextTemplate) && !types.contains(&ScriptType::String)))
-            && let ExprKind::String { value, env } = &expression.kind
+            && let ExprKind::String { value, env, interpolations } = &expression.kind
         {
-            return self.lower_text_literal(value, env, expression.span);
+            return self.lower_text_literal(value, env, interpolations, expression.span);
         }
         if let Some(ScriptType::Struct {
             name,
@@ -5286,7 +5167,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                 self.lower_expression(expression)
             };
             if let Some(expected @ ScriptType::Optional(inner)) = expected
-                && !matches!(self.expression_type(value), ScriptType::Optional(_))
+                && !matches!(self.expression_type(value), ScriptType::Optional(_) | ScriptType::Never)
                 && inner.accepts(self.expression_type(value))
             {
                 return self.alloc_expression(
@@ -6207,6 +6088,11 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                 BTreeSet::from([self.locals[id.0 as usize].span.start])
             }
             HirExprKind::UnaryMinus(value) => self.numeric_sources(value),
+            HirExprKind::If { then_block, else_block, .. } => [then_block, else_block]
+                .into_iter()
+                .filter_map(HirBlock::tail_expression)
+                .flat_map(|value| self.numeric_sources(value))
+                .collect(),
             HirExprKind::Binary {
                 left,
                 right,
@@ -7070,66 +6956,15 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
     }
 
     fn closure_result(&self, body: &HirBlock<'hir>) -> ScriptType {
-        let mut results = Vec::new();
-        self.collect_returns(body, &mut results);
-        if let Some(result) = results.into_iter().find(|ty| *ty != ScriptType::Never) {
-            return result;
+        let flow = body.flow(&self.types);
+        if let Some(result) = flow.returns.first() {
+            return (*result).clone();
         }
-        if self.block_diverges(body) {
+        if !flow.falls_through {
             return ScriptType::Never;
         }
-        body.statements
-            .last()
-            .and_then(|statement| match statement.kind {
-                HirStmtKind::Expr(value) => Some(self.expression_type(value).clone()),
-                _ => None,
-            })
-            .unwrap_or(ScriptType::Unit)
-    }
-
-    // Returns are local to this callable: never descend into expression closures.
-    // The boolean records whether control can reach the end of this block.
-    fn collect_returns(&self, body: &HirBlock<'hir>, results: &mut Vec<ScriptType>) -> bool {
-        for statement in body.statements {
-            match statement.kind {
-                HirStmtKind::Return(value) => {
-                    results.push(
-                        value
-                            .map(|v| self.expression_type(v).clone())
-                            .unwrap_or(ScriptType::Unit),
-                    );
-                    return false;
-                }
-                HirStmtKind::If {
-                    then_block,
-                    else_block,
-                    ..
-                } => {
-                    let then_falls = self.collect_returns(then_block, results);
-                    let else_falls =
-                        else_block.map_or(true, |block| self.collect_returns(block, results));
-                    if !then_falls && !else_falls {
-                        return false;
-                    }
-                }
-                HirStmtKind::While { condition, body } => {
-                    self.collect_returns(body, results);
-                    if matches!(condition.kind, HirExprKind::Literal(HirLiteral::Bool(true)))
-                        && !Self::block_contains_break(body)
-                    {
-                        return false;
-                    }
-                }
-                HirStmtKind::Break | HirStmtKind::Continue => {
-                    return false;
-                }
-                HirStmtKind::Expr(value) if self.expression_type(value) == &ScriptType::Never => {
-                    return false;
-                }
-                _ => {}
-            }
-        }
-        true
+        body.tail_expression()
+            .map_or(ScriptType::Unit, |value| self.expression_type(value).clone())
     }
 
     fn checked_callable_result(
@@ -7137,16 +6972,11 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
         body: &HirBlock<'hir>,
         expected: Option<&ScriptType>,
     ) -> ScriptType {
-        let mut results = Vec::new();
-        if self.collect_returns(body, &mut results) {
-            let tail = body
-                .statements
-                .last()
-                .and_then(|s| match s.kind {
-                    HirStmtKind::Expr(value) => Some(self.expression_type(value).clone()),
-                    _ => None,
-                })
-                .unwrap_or(ScriptType::Unit);
+        let flow = body.flow(&self.types);
+        let mut results = flow.returns.into_iter().cloned().collect::<Vec<_>>();
+        if flow.falls_through {
+            let tail = body.tail_expression()
+                .map_or(ScriptType::Unit, |value| self.expression_type(value).clone());
             results.push(if expected == Some(&ScriptType::Unit) {
                 ScriptType::Unit
             } else {
@@ -7181,16 +7011,6 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
             message: message.into(),
             span,
         });
-    }
-}
-
-fn has_complete_else(else_block: Option<&Block>) -> bool {
-    let Some(block) = else_block else {
-        return false;
-    };
-    match block.statements.as_slice() {
-        [Stmt::If { else_block, .. }] => has_complete_else(else_block.as_ref()),
-        _ => true,
     }
 }
 
@@ -7838,32 +7658,10 @@ fn source_end(program: &Program) -> usize {
     program
         .statements
         .iter()
-        .map(statement_span)
+        .map(crate::cst::statement_span)
         .map(|span| span.end)
         .max()
         .unwrap_or_default()
-}
-
-fn statement_span(statement: &Stmt) -> Span {
-    match statement {
-        Stmt::Return { span, .. }
-        | Stmt::TypeAlias { span, .. }
-        | Stmt::Struct { span, .. }
-        | Stmt::Enum { span, .. }
-        | Stmt::Extend { span, .. }
-        | Stmt::Protocol { span, .. }
-        | Stmt::Property { span, .. }
-        | Stmt::Function { span, .. }
-        | Stmt::Let { span, .. }
-        | Stmt::LetDestructure { span, .. }
-        | Stmt::Global { span, .. }
-        | Stmt::Assign { span, .. }
-        | Stmt::If { span, .. }
-        | Stmt::While { span, .. }
-        | Stmt::Break { span }
-        | Stmt::Continue { span } => *span,
-        Stmt::Expr(expression) => expression.span,
-    }
 }
 
 #[cfg(test)]

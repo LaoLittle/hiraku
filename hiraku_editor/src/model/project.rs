@@ -4664,47 +4664,15 @@ fn collect_actor_bindings_from_stmts(
     stmts: &[hiraku_script::ast::Stmt],
     out: &mut BTreeMap<String, String>,
 ) {
-    use hiraku_script::ast::{ExprKind, Stmt};
+    use hiraku_script::ast::Stmt;
     for stmt in stmts {
-        match stmt {
-            Stmt::Let { name, value, .. } => {
-                if let Some(char_id) = extract_char_call_id(value) {
-                    out.insert(name.clone(), char_id);
-                }
-            }
-            Stmt::Global {
-                name,
-                value: Some(value),
-                ..
-            } => {
-                if let Some(char_id) = extract_char_call_id(value) {
-                    out.insert(name.clone(), char_id);
-                }
-            }
-            Stmt::If {
-                then_block,
-                else_block,
-                ..
-            } => {
-                collect_actor_bindings_from_stmts(&then_block.statements, out);
-                if let Some(eb) = else_block {
-                    collect_actor_bindings_from_stmts(&eb.statements, out);
-                }
-            }
-            Stmt::While { body, .. } => {
-                collect_actor_bindings_from_stmts(&body.statements, out);
-            }
-            Stmt::Expr(expr) => match &expr.kind {
-                ExprKind::Call {
-                    trailing_block: Some(block),
-                    ..
-                }
-                | ExprKind::Block(block) => {
-                    collect_actor_bindings_from_stmts(&block.statements, out);
-                }
-                _ => {}
-            },
-            _ => {}
+        if let Stmt::Let { name, value, .. } | Stmt::Global { name, value: Some(value), .. } = stmt
+            && let Some(char_id) = extract_char_call_id(value)
+        {
+            out.insert(name.clone(), char_id);
+        }
+        if !matches!(stmt, Stmt::Function { .. }) {
+            stmt.visit_blocks(|block, _| collect_actor_bindings_from_stmts(&block.statements, out));
         }
     }
 }
@@ -4768,52 +4736,16 @@ fn collect_pose_calls_from_stmts(
     use hiraku_script::ast::Stmt;
     for stmt in stmts {
         match stmt {
-            Stmt::Expr(expr) => {
-                collect_pose_calls_from_expr(source, expr, local_bindings, global_bindings, out);
-            }
-            Stmt::Let { value, .. } => {
+            Stmt::Expr(value) | Stmt::Let { value, .. } | Stmt::Assign { value, .. }
+            | Stmt::Return { value: Some(value), .. } | Stmt::Global { value: Some(value), .. } => {
                 collect_pose_calls_from_expr(source, value, local_bindings, global_bindings, out);
-            }
-            Stmt::Global {
-                value: Some(value), ..
-            } => {
-                collect_pose_calls_from_expr(source, value, local_bindings, global_bindings, out);
-            }
-            Stmt::Assign { value, .. } => {
-                collect_pose_calls_from_expr(source, value, local_bindings, global_bindings, out);
-            }
-            Stmt::If {
-                then_block,
-                else_block,
-                ..
-            } => {
-                collect_pose_calls_from_stmts(
-                    source,
-                    &then_block.statements,
-                    local_bindings,
-                    global_bindings,
-                    out,
-                );
-                if let Some(eb) = else_block {
-                    collect_pose_calls_from_stmts(
-                        source,
-                        &eb.statements,
-                        local_bindings,
-                        global_bindings,
-                        out,
-                    );
-                }
-            }
-            Stmt::While { body, .. } => {
-                collect_pose_calls_from_stmts(
-                    source,
-                    &body.statements,
-                    local_bindings,
-                    global_bindings,
-                    out,
-                );
             }
             _ => {}
+        }
+        if !matches!(stmt, Stmt::Function { .. }) {
+            stmt.visit_blocks(|block, _| {
+                collect_pose_calls_from_stmts(source, &block.statements, local_bindings, global_bindings, out);
+            });
         }
     }
 }
@@ -4830,7 +4762,6 @@ fn collect_pose_calls_from_expr(
         ExprKind::Call {
             callee,
             arguments,
-            trailing_block,
             ..
         } => {
             if let ExprKind::Member { object, name } = &callee.kind {
@@ -4857,24 +4788,9 @@ fn collect_pose_calls_from_expr(
                     out,
                 );
             }
-            if let Some(block) = trailing_block {
-                collect_pose_calls_from_stmts(
-                    source,
-                    &block.statements,
-                    local_bindings,
-                    global_bindings,
-                    out,
-                );
-            }
         }
-        ExprKind::Block(block) => {
-            collect_pose_calls_from_stmts(
-                source,
-                &block.statements,
-                local_bindings,
-                global_bindings,
-                out,
-            );
+        ExprKind::If { condition, .. } => {
+            collect_pose_calls_from_expr(source, condition, local_bindings, global_bindings, out);
         }
         _ => {}
     }

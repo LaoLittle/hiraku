@@ -203,7 +203,6 @@ pub fn statement_span(statement: &Stmt) -> Span {
         | Stmt::LetDestructure { span, .. }
         | Stmt::Global { span, .. }
         | Stmt::Assign { span, .. }
-        | Stmt::If { span, .. }
         | Stmt::While { span, .. }
         | Stmt::Break { span }
         | Stmt::Continue { span } => *span,

@@ -602,33 +602,12 @@ fn modal_body_can_close(block: &hiraku_script::Block, close_param: &str) -> bool
     }
 
     fn walk_stmt(stmt: &Stmt, close_param: &str) -> bool {
-        match stmt {
-            Stmt::Expr(expr) => walk_expr(expr, close_param),
-            Stmt::Return { value: Some(v), .. } => walk_expr(v, close_param),
-            Stmt::Let { value, .. } | Stmt::LetDestructure { value, .. } => {
-                walk_expr(value, close_param)
-            }
-            Stmt::Global { value: Some(v), .. } => walk_expr(v, close_param),
-            Stmt::Assign { target, value, .. } => {
-                walk_expr(target, close_param) || walk_expr(value, close_param)
-            }
-            Stmt::If {
-                condition,
-                then_block,
-                else_block,
-                ..
-            } => {
-                walk_expr(condition, close_param)
-                    || walk_block(then_block, close_param)
-                    || else_block
-                        .as_ref()
-                        .is_some_and(|b| walk_block(b, close_param))
-            }
-            Stmt::While {
-                condition, body, ..
-            } => walk_expr(condition, close_param) || walk_block(body, close_param),
-            _ => false,
+        let mut found = false;
+        stmt.visit_expressions(|expr| found |= walk_expr(expr, close_param));
+        if !found {
+            stmt.visit_blocks(|block, _| found |= walk_block(block, close_param));
         }
+        found
     }
 
     fn walk_expr(expr: &Expr, close_param: &str) -> bool {
@@ -654,41 +633,11 @@ fn modal_body_can_close(block: &hiraku_script::Block, close_param: &str) -> bool
                 }
                 walk_expr(object, close_param)
             }
-            ExprKind::SafeMember { object, .. }
-            | ExprKind::UnaryMinus(object)
-            | ExprKind::Not(object)
-            | ExprKind::NonNull(object)
-            | ExprKind::Cast { value: object, .. } => walk_expr(object, close_param),
-            ExprKind::Elvis { value, fallback } => {
-                walk_expr(value, close_param) || walk_expr(fallback, close_param)
+            _ => {
+                let mut found = false;
+                expr.visit_operands(|operand| found |= walk_expr(operand, close_param));
+                found
             }
-            ExprKind::Binary { left, right, .. } => {
-                walk_expr(left, close_param) || walk_expr(right, close_param)
-            }
-            ExprKind::Tuple(values) | ExprKind::List(values) => {
-                values.iter().any(|v| walk_expr(v, close_param))
-            }
-            ExprKind::StructLiteral(fields) | ExprKind::TypedStructLiteral { fields, .. } => {
-                fields.iter().any(|f| walk_expr(&f.value, close_param))
-            }
-            ExprKind::Call {
-                callee,
-                arguments,
-                trailing_block,
-                ..
-            } => {
-                walk_expr(callee, close_param)
-                    || arguments.iter().any(|a| walk_expr(&a.value, close_param))
-                    || trailing_block
-                        .as_ref()
-                        .is_some_and(|b| walk_block(b, close_param))
-            }
-            ExprKind::Lambda { body, .. } | ExprKind::Block(body) => walk_block(body, close_param),
-            ExprKind::When { value, arms } => {
-                walk_expr(value, close_param)
-                    || arms.iter().any(|arm| walk_block(&arm.body, close_param))
-            }
-            _ => false,
         }
     }
 

@@ -156,12 +156,6 @@ pub enum Stmt {
         span: Span,
     },
     Expr(Expr),
-    If {
-        condition: Expr,
-        then_block: Block,
-        else_block: Option<Block>,
-        span: Span,
-    },
     While {
         condition: Expr,
         body: Block,
@@ -247,10 +241,122 @@ pub struct Block {
     pub span: Span,
 }
 
+impl Block {
+    pub fn tail_expression(&self) -> Option<&Expr> {
+        match self.statements.last()? {
+            Stmt::Expr(value) => Some(value),
+            _ => None,
+        }
+    }
+}
+
+impl Stmt {
+    /// Expressions directly owned by this statement, excluding nested blocks.
+    pub fn visit_expressions<'a>(&'a self, mut visit: impl FnMut(&'a Expr)) {
+        match self {
+            Self::While { condition, .. } => visit(condition),
+            Self::Assign { target, value, .. } => {
+                visit(target);
+                visit(value);
+            }
+            Self::Let { value, .. }
+            | Self::LetDestructure { value, .. }
+            | Self::Return { value: Some(value), .. }
+            | Self::Global { value: Some(value), .. }
+            | Self::Expr(value) => visit(value),
+            _ => {}
+        }
+    }
+
+    /// Visit the immediately nested lexical blocks, including ones inside
+    /// operands, in source order. The visitor decides whether to descend into
+    /// the block's statements. Functions and lambdas also supply parameters.
+    pub fn visit_blocks<'a>(&'a self, mut visit: impl FnMut(&'a Block, &'a [FunctionParameter])) {
+        self.visit_expressions(|expr| expr.visit_blocks(&mut visit));
+        match self {
+            Self::Function { parameters, body, .. } => visit(body, parameters),
+            Self::Property { getter, setter, .. } => {
+                visit(getter, &[]);
+                if let Some((_, body)) = setter {
+                    visit(body, &[]);
+                }
+            }
+            Self::While { body, .. } => visit(body, &[]),
+            _ => {}
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Expr {
     pub kind: ExprKind,
     pub span: Span,
+}
+
+impl Expr {
+    /// Immediate operands in evaluation order. Branch bodies and closures
+    /// have their own scope and are available through `Stmt::visit_blocks`.
+    pub fn visit_operands<'a>(&'a self, mut visit: impl FnMut(&'a Expr)) {
+        match &self.kind {
+            ExprKind::String { interpolations, .. } => {
+                for expression in interpolations {
+                    visit(expression);
+                }
+            }
+            ExprKind::If { condition, .. } => visit(condition),
+            ExprKind::When { value, .. } => visit(value),
+            ExprKind::Call { callee, arguments, .. } => {
+                visit(callee);
+                for arg in arguments {
+                    visit(&arg.value);
+                }
+            }
+            ExprKind::Member { object, .. }
+            | ExprKind::SafeMember { object, .. }
+            | ExprKind::UnaryMinus(object)
+            | ExprKind::Not(object)
+            | ExprKind::NonNull(object)
+            | ExprKind::Cast { value: object, .. } => visit(object),
+            ExprKind::Elvis { value: left, fallback: right }
+            | ExprKind::Binary { left, right, .. } => {
+                visit(left);
+                visit(right);
+            }
+            ExprKind::Tuple(items) | ExprKind::List(items) => {
+                for item in items {
+                    visit(item);
+                }
+            }
+            ExprKind::StructLiteral(fields) | ExprKind::TypedStructLiteral { fields, .. } => {
+                for field in fields {
+                    visit(&field.value);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn visit_blocks<'a>(&'a self, visit: &mut impl FnMut(&'a Block, &'a [FunctionParameter])) {
+        self.visit_operands(|operand| operand.visit_blocks(visit));
+        match &self.kind {
+            ExprKind::If { then_block, else_block, .. } => {
+                visit(then_block, &[]);
+                if let Some(block) = else_block {
+                    visit(block, &[]);
+                }
+            }
+            ExprKind::When { arms, .. } => {
+                for arm in arms {
+                    visit(&arm.body, &[]);
+                }
+            }
+            ExprKind::Lambda { parameters, body } => visit(body, parameters),
+            ExprKind::Block(block) | ExprKind::Call { trailing_block: Some(block), .. } => {
+                visit(block, &[]);
+            }
+            _ => {}
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -267,6 +373,13 @@ pub enum ExprKind {
         name: Option<String>,
     },
     ModuleValue(String),
+    /// The enclosing context determines whether the branches produce a value.
+    /// An `else if` is an else block containing just the nested conditional.
+    If {
+        condition: Box<Expr>,
+        then_block: Block,
+        else_block: Option<Block>,
+    },
     When {
         value: Box<Expr>,
         arms: Vec<WhenArm>,
@@ -289,6 +402,9 @@ pub enum ExprKind {
     String {
         value: String,
         env: Vec<EnvReference>,
+        /// One parsed expression per `${...}` segment, in source order.
+        /// Inert literal sources such as HSON never populate this list.
+        interpolations: Vec<Expr>,
     },
     UnaryMinus(Box<Expr>),
     Not(Box<Expr>),

@@ -20,6 +20,7 @@ use crate::{
     highlight::{self, HighlightToken},
     hover::{self, HoverInfo},
     navigation::{self, NavigationLocation, ProjectTreeProvider},
+    strings::{self, InterpolationSpan, TextTemplateSpan},
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -76,6 +77,7 @@ pub struct FoldingRange {
 pub struct DocumentSnapshot {
     pub diagnostics: Vec<Diagnostic>,
     pub highlights: Vec<HighlightToken>,
+    pub text_templates: Vec<TextTemplateSpan>,
     pub symbols: Vec<DocumentSymbol>,
     pub folding_ranges: Vec<FoldingRange>,
 }
@@ -368,10 +370,15 @@ impl LanguageService {
     ) -> DocumentSnapshot {
         let (tree, snapshot) = match kind {
             DocumentKind::Hks => {
+                self.ensure_merged_symbols();
                 let tree = SyntaxTree::parse(source);
                 let snapshot = DocumentSnapshot {
                     diagnostics: self.document_diagnostics(uri, &tree),
                     highlights: highlight::highlight_tree(&tree),
+                    text_templates: strings::extract_text_template_spans(
+                        &tree,
+                        &self.merged_symbols,
+                    ),
                     symbols: extract_document_symbols(&tree),
                     folding_ranges: extract_folding_ranges(&tree),
                 };
@@ -383,6 +390,7 @@ impl LanguageService {
                 let snapshot = DocumentSnapshot {
                     diagnostics: hson_analysis.diagnostics,
                     highlights: highlight::highlight_tree(&tree),
+                    text_templates: Vec::new(),
                     symbols: Vec::new(),
                     folding_ranges: extract_folding_ranges(&tree),
                 };
@@ -424,9 +432,14 @@ impl LanguageService {
                     self.insert_module_exports(uri, fp, exports);
                     self.record_module_source(uri, canonical_module, tree.source.clone());
                 }
+                self.ensure_merged_symbols();
                 let snapshot = DocumentSnapshot {
                     diagnostics: self.document_diagnostics(uri, &tree),
                     highlights: highlight::highlight_tree(&tree),
+                    text_templates: strings::extract_text_template_spans(
+                        &tree,
+                        &self.merged_symbols,
+                    ),
                     symbols: Vec::new(),
                     folding_ranges: Vec::new(),
                 };
@@ -438,6 +451,7 @@ impl LanguageService {
                 let snapshot = DocumentSnapshot {
                     diagnostics: hson_analysis.diagnostics,
                     highlights: highlight::highlight_tree(&tree),
+                    text_templates: Vec::new(),
                     symbols: Vec::new(),
                     folding_ranges: Vec::new(),
                 };
@@ -473,6 +487,89 @@ impl LanguageService {
             .get(uri)
             .map(|doc| doc.snapshot.highlights.as_slice())
             .unwrap_or(&[])
+    }
+
+    /// Returns source spans of string literals occupying `TextTemplate` positions in `uri`.
+    pub fn text_template_spans(&self, uri: &str) -> &[TextTemplateSpan] {
+        self.documents
+            .get(uri)
+            .map(|doc| doc.snapshot.text_templates.as_slice())
+            .unwrap_or(&[])
+    }
+
+    /// Returns the enclosing string literal span and `${...}` span if `byte_offset` is inside a
+    /// string interpolation expression in `uri`.
+    pub fn interpolation_at(
+        &self,
+        uri: &str,
+        byte_offset: usize,
+    ) -> Option<(Span, InterpolationSpan)> {
+        let doc = self.documents.get(uri)?;
+        if doc.kind != DocumentKind::Hks {
+            return None;
+        }
+        strings::interpolation_at(&doc.tree, byte_offset)
+    }
+
+    /// Evaluates HirakuScript completions for a synthetic expression `expr_prefix` spliced at
+    /// `context_span` (e.g. resolving visible variables or dotted fields referenced from an
+    /// embedded template host without coupling `hiraku-lsp` to the template syntax).
+    pub fn complete_expression_at(
+        &mut self,
+        uri: &str,
+        context_span: Span,
+        expr_prefix: &str,
+    ) -> Vec<CompletionItem> {
+        self.ensure_merged_symbols();
+        let Some(doc) = self.documents.get(uri) else {
+            return Vec::new();
+        };
+        if doc.kind != DocumentKind::Hks
+            || context_span.start > context_span.end
+            || context_span.end > doc.tree.source.len()
+        {
+            return Vec::new();
+        }
+        let (virtual_src, cursor) =
+            strings::virtual_source_for_expression_at(&doc.tree.source, context_span, expr_prefix);
+        let virtual_tree = SyntaxTree::parse(virtual_src);
+        let mut items = completion::complete_tree_in_module(
+            &virtual_tree,
+            cursor,
+            &self.merged_symbols,
+            doc.canonical_module.as_deref(),
+        );
+        items.retain(|item| item.label != "__module__");
+        items
+    }
+
+    /// Evaluates hover information for a synthetic expression `expr` (such as `"player.name"`)
+    /// spliced at `context_span` in `uri`.
+    pub fn hover_expression_at(
+        &mut self,
+        uri: &str,
+        context_span: Span,
+        expr: &str,
+    ) -> Option<HoverInfo> {
+        self.ensure_merged_symbols();
+        let doc = self.documents.get(uri)?;
+        if doc.kind != DocumentKind::Hks
+            || expr.is_empty()
+            || context_span.start > context_span.end
+            || context_span.end > doc.tree.source.len()
+        {
+            return None;
+        }
+        let (virtual_src, expr_end) =
+            strings::virtual_source_for_expression_at(&doc.tree.source, context_span, expr);
+        let virtual_tree = SyntaxTree::parse(virtual_src);
+        let hover_offset = expr_end.saturating_sub(1);
+        hover::hover_in_tree(
+            &virtual_tree,
+            hover_offset,
+            &self.merged_symbols,
+            doc.canonical_module.as_deref(),
+        )
     }
 
     /// Returns diagnostics for an open document.

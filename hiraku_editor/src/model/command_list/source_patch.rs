@@ -212,23 +212,5 @@ pub(super) fn patch_root_call_first_string_arg(old: &str, new_val: &str) -> Opti
 }
 
 pub(super) fn stmt_span(stmt: &Stmt) -> Range<usize> {
-    match stmt {
-        Stmt::Return { span, .. }
-        | Stmt::Property { span, .. }
-        | Stmt::Extend { span, .. }
-        | Stmt::Protocol { span, .. }
-        | Stmt::Enum { span, .. }
-        | Stmt::Struct { span, .. }
-        | Stmt::TypeAlias { span, .. }
-        | Stmt::Function { span, .. }
-        | Stmt::Let { span, .. }
-        | Stmt::LetDestructure { span, .. }
-        | Stmt::Global { span, .. }
-        | Stmt::Assign { span, .. }
-        | Stmt::If { span, .. }
-        | Stmt::While { span, .. }
-        | Stmt::Break { span }
-        | Stmt::Continue { span } => span.start..span.end,
-        Stmt::Expr(e) => e.span.start..e.span.end,
-    }
+    hiraku_script::cst::statement_span(stmt).range()
 }

@@ -349,18 +349,6 @@ impl<'budget> TypeContext<'budget> {
                 self.expression(target, errors);
                 self.expression(value, errors);
             }
-            Stmt::If {
-                condition,
-                then_block,
-                else_block,
-                ..
-            } => {
-                self.expression(condition, errors);
-                self.block(then_block, errors);
-                if let Some(block) = else_block {
-                    self.block(block, errors);
-                }
-            }
             Stmt::While {
                 condition, body, ..
             } => {
@@ -461,6 +449,22 @@ impl<'budget> TypeContext<'budget> {
                 self.block(body, errors);
             }
             ExprKind::Block(block) => self.block(block, errors),
+            ExprKind::String { interpolations, .. } => {
+                for expression in interpolations {
+                    self.expression(expression, errors);
+                }
+            }
+            ExprKind::If {
+                condition,
+                then_block,
+                else_block,
+            } => {
+                self.expression(condition, errors);
+                self.block(then_block, errors);
+                if let Some(block) = else_block {
+                    self.block(block, errors);
+                }
+            }
             ExprKind::When { value, arms } => {
                 self.expression(value, errors);
                 for arm in arms {

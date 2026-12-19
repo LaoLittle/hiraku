@@ -91,6 +91,32 @@ pub fn format_tree(tree: &SyntaxTree, options: FormatOptions) -> Result<String, 
 mod tests {
     use super::*;
     #[test]
+    fn conditional_newlines_and_expression_spans_survive_formatting() {
+        for (source, statements) in [
+            ("if ready() { a() }\n(b())", 2),
+            ("if ready() { a() }\n-1", 2),
+            ("if ready() { a() }\n\nelse { b() }", 1),
+            ("if ready() { a() }\nelse if done() { b() }\nelse { c() }\n-1", 2),
+            ("let x = if ready() {\n  1\n}\nelse {\n  2\n}", 1),
+            (r#"if ready() { "A" } else { "B" }: "line""#, 1),
+            (r#"'${if true { "abc" } else { "cd" }}'"#, 1),
+        ] {
+            let tree = SyntaxTree::parse(source);
+            let formatted = format_tree(&tree, FormatOptions::default()).unwrap();
+            assert_eq!(tree.reconstructed(), source);
+            for tree in [tree, SyntaxTree::parse(formatted.as_str())] {
+                assert_eq!(tree.ast.as_ref().unwrap().statements.len(), statements, "{source}");
+                assert_eq!(
+                    tree.nodes.iter().filter(|n| n.kind == crate::cst::SyntaxKind::Statement).count(),
+                    statements,
+                    "{source}"
+                );
+                assert_eq!(format_tree(&tree, FormatOptions::default()).unwrap(), formatted);
+            }
+        }
+    }
+
+    #[test]
     fn duration_units_survive_cst_format_and_block_roundtrips() {
         let source = "// @block(entry)\nlet exact = 9_007_199.254_740_993s\n// @block(next)\nlet min: Duration = -9223372036.854775808s\n";
         let tree = SyntaxTree::parse(source);

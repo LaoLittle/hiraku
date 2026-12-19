@@ -363,29 +363,7 @@ impl<'a, 'hir> Validator<'a, 'hir> {
                     if !self.expression(condition, state, result, Usage::Move) {
                         return false;
                     }
-                    let mut then_state = state.clone();
-                    let then_continues = self.block(then_block, &mut then_state, result, None);
-                    let mut else_state = state.clone();
-                    let else_continues = else_block
-                        .is_none_or(|block| self.block(block, &mut else_state, result, None));
-                    match (then_continues, else_continues) {
-                        (true, true) => {
-                            for &id in &state.owned {
-                                if !state.moved.contains(&id)
-                                    && then_state.moved.contains(&id) != else_state.moved.contains(&id)
-                                    && let Some(msg) = self.must_consume_message(self.local_type(id))
-                                {
-                                    self.error(msg, statement.span);
-                                }
-                            }
-                            then_state.merge(else_state);
-                            *state = then_state;
-                        }
-                        (true, false) => *state = then_state,
-                        (false, true) => *state = else_state,
-                        (false, false) => return false,
-                    }
-                    true
+                    self.branches(then_block, else_block, state, result, None, statement.span)
                 }
                 HirStmtKind::While { condition, body } => {
                     let incoming = state.clone();
@@ -398,7 +376,8 @@ impl<'a, 'hir> Validator<'a, 'hir> {
                         condition.kind,
                         HirExprKind::Literal(super::HirLiteral::Bool(false))
                     );
-                    if (body_continues || Self::block_has_continue(body)) && !always_false {
+                    let flow = body.flow(&self.program.types);
+                    if (body_continues || flow.continues) && !always_false {
                         if incoming
                             .owned
                             .iter()
@@ -411,7 +390,7 @@ impl<'a, 'hir> Validator<'a, 'hir> {
                     !matches!(
                         condition.kind,
                         HirExprKind::Literal(super::HirLiteral::Bool(true))
-                    ) || Self::block_has_break(body)
+                    ) || flow.breaks
                 }
                 HirStmtKind::Break | HirStmtKind::Continue => false,
             };
@@ -422,36 +401,38 @@ impl<'a, 'hir> Validator<'a, 'hir> {
         true
     }
 
-    fn block_has_break(block: &HirBlock<'hir>) -> bool {
-        block.statements.iter().any(|s| match s.kind {
-            HirStmtKind::Break => true,
-            HirStmtKind::If {
-                then_block,
-                else_block,
-                ..
-            } => {
-                Self::block_has_break(then_block)
-                    || else_block.is_some_and(Self::block_has_break)
+    fn branches(
+        &mut self,
+        then_block: &HirBlock<'hir>,
+        else_block: Option<&HirBlock<'hir>>,
+        state: &mut State,
+        result: Option<&'a ScriptType>,
+        tail: Option<&'a ScriptType>,
+        span: Span,
+    ) -> bool {
+        let mut then_state = state.clone();
+        let then_continues = self.block(then_block, &mut then_state, result, tail);
+        let mut else_state = state.clone();
+        let else_continues = else_block
+            .is_none_or(|block| self.block(block, &mut else_state, result, tail));
+        match (then_continues, else_continues) {
+            (true, true) => {
+                for &id in &state.owned {
+                    if !state.moved.contains(&id)
+                        && then_state.moved.contains(&id) != else_state.moved.contains(&id)
+                        && let Some(msg) = self.must_consume_message(self.local_type(id))
+                    {
+                        self.error(msg, span);
+                    }
+                }
+                then_state.merge(else_state);
+                *state = then_state;
             }
-            HirStmtKind::While { .. } => false,
-            _ => false,
-        })
-    }
-
-    fn block_has_continue(block: &HirBlock<'hir>) -> bool {
-        block.statements.iter().any(|s| match s.kind {
-            HirStmtKind::Continue => true,
-            HirStmtKind::If {
-                then_block,
-                else_block,
-                ..
-            } => {
-                Self::block_has_continue(then_block)
-                    || else_block.is_some_and(Self::block_has_continue)
-            }
-            HirStmtKind::While { .. } => false,
-            _ => false,
-        })
+            (true, false) => *state = then_state,
+            (false, true) => *state = else_state,
+            (false, false) => return false,
+        }
+        true
     }
 
     fn place_type(&self, place: &HirPlace<'hir>) -> Option<&'a ScriptType> {
@@ -801,6 +782,10 @@ impl<'a, 'hir> Validator<'a, 'hir> {
             HirExprKind::Block(body) => {
                 self.closure(body, &[], ty, expression.span);
                 true
+            }
+            HirExprKind::If { condition, then_block, else_block } => {
+                self.expression(condition, state, result, Usage::Move)
+                    && self.branches(then_block, Some(else_block), state, result, Some(ty), expression.span)
             }
             HirExprKind::When { value, arms, .. } => {
                 if !self.expression(value, state, result, Usage::Move) {

@@ -63,14 +63,6 @@ fn collect_handles_in_stmts(
                         line: line_idx.line_at(span.start),
                     });
                 }
-                if let ExprKind::Call {
-                    trailing_block: Some(block),
-                    ..
-                } = &value.kind
-                {
-                    let mut sub = env.clone();
-                    collect_handles_in_stmts(&block.statements, line_idx, &mut sub, out);
-                }
             }
             Stmt::Global {
                 name,
@@ -89,53 +81,21 @@ fn collect_handles_in_stmts(
                     });
                 }
             }
-            Stmt::If {
-                then_block,
-                else_block,
-                ..
-            } => {
-                let mut t_env = env.clone();
-                collect_handles_in_stmts(&then_block.statements, line_idx, &mut t_env, out);
-                if let Some(eb) = else_block {
-                    let mut e_env = env.clone();
-                    collect_handles_in_stmts(&eb.statements, line_idx, &mut e_env, out);
-                }
-            }
-            Stmt::While { body, .. } => {
-                let mut w_env = env.clone();
-                collect_handles_in_stmts(&body.statements, line_idx, &mut w_env, out);
-            }
-            Stmt::Function {
-                parameters,
-                body,
-                span,
-                ..
-            } => {
-                let mut f_env = env.clone();
-                for p in parameters {
-                    if let Some(ty) = record_handle_binding(&p.name, p.ty.as_ref(), None, &mut f_env)
-                    {
-                        out.push(ScriptHandleBinding {
-                            name: p.name.clone(),
-                            type_name: ty,
-                            line: line_idx.line_at(span.start),
-                        });
-                    }
-                }
-                collect_handles_in_stmts(&body.statements, line_idx, &mut f_env, out);
-            }
-            Stmt::Expr(expr) => {
-                if let ExprKind::Call {
-                    trailing_block: Some(block),
-                    ..
-                } = &expr.kind
-                {
-                    let mut sub = env.clone();
-                    collect_handles_in_stmts(&block.statements, line_idx, &mut sub, out);
-                }
-            }
             _ => {}
         }
+        stmt.visit_blocks(|block, parameters| {
+            let mut inner = env.clone();
+            for p in parameters {
+                if let Some(ty) = record_handle_binding(&p.name, p.ty.as_ref(), None, &mut inner) {
+                    out.push(ScriptHandleBinding {
+                        name: p.name.clone(),
+                        type_name: ty,
+                        line: line_idx.line_at(p.span.start),
+                    });
+                }
+            }
+            collect_handles_in_stmts(&block.statements, line_idx, &mut inner, out);
+        });
     }
 }
 
@@ -189,6 +149,11 @@ fn infer_expr_handle_type(
     env: &HandleTypeEnv,
     schema: &FluentApiSchema,
 ) -> Option<String> {
+    if let ExprKind::If { then_block, else_block: Some(other), .. } = &expr.kind {
+        let yes = infer_expr_handle_type(then_block.tail_expression()?, env, schema)?;
+        let no = infer_expr_handle_type(other.tail_expression()?, env, schema)?;
+        return (yes == no).then_some(yes);
+    }
     if let ExprKind::Ident(var) = &expr.kind {
         return env.get(var).cloned();
     }

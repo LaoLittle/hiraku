@@ -41,25 +41,7 @@ impl<'a> Admission<'a> {
             Node::Arm(value) => value.span,
             Node::Argument(value) => value.span,
             Node::LocatedText(_, span) => *span,
-            Node::Statement(value) => match value {
-                Stmt::Expr(value) => value.span,
-                Stmt::Return { span, .. }
-                | Stmt::Property { span, .. }
-                | Stmt::Extend { span, .. }
-                | Stmt::Protocol { span, .. }
-                | Stmt::Enum { span, .. }
-                | Stmt::Struct { span, .. }
-                | Stmt::TypeAlias { span, .. }
-                | Stmt::Function { span, .. }
-                | Stmt::Let { span, .. }
-                | Stmt::LetDestructure { span, .. }
-                | Stmt::Global { span, .. }
-                | Stmt::Assign { span, .. }
-                | Stmt::If { span, .. }
-                | Stmt::While { span, .. }
-                | Stmt::Break { span }
-                | Stmt::Continue { span } => *span,
-            },
+            Node::Statement(value) => crate::cst::statement_span(value),
             Node::Text(_) | Node::Bound(_) | Node::Witness(_) => Span { start: 0, end: 0 },
         };
         if span.start > MAX_SOURCE_BYTES || span.end > MAX_SOURCE_BYTES {
@@ -236,18 +218,6 @@ impl<'a> Admission<'a> {
                         push!(Expression, value);
                     }
                     Stmt::Expr(value) => push!(Expression, value),
-                    Stmt::If {
-                        condition,
-                        then_block,
-                        else_block,
-                        ..
-                    } => {
-                        push!(Expression, condition);
-                        push!(Block, then_block);
-                        if let Some(block) = else_block {
-                            push!(Block, block);
-                        }
-                    }
                     Stmt::While {
                         condition, body, ..
                     } => {
@@ -257,6 +227,17 @@ impl<'a> Admission<'a> {
                     Stmt::Break { .. } | Stmt::Continue { .. } => {}
                 },
                 Node::Expression(expression) => match &expression.kind {
+                    ExprKind::If {
+                        condition,
+                        then_block,
+                        else_block,
+                    } => {
+                        push!(Expression, condition);
+                        push!(Block, then_block);
+                        if let Some(block) = else_block {
+                            push!(Block, block);
+                        }
+                    }
                     ExprKind::When { value, arms } => {
                         push!(Expression, value);
                         many!(Arm, arms);
@@ -264,8 +245,9 @@ impl<'a> Admission<'a> {
                     ExprKind::Ident(text) | ExprKind::Symbol(text) | ExprKind::ModuleValue(text) => push!(Text, text),
                     ExprKind::ModuleRef { name: Some(text), .. } => push!(Text, text),
                     ExprKind::ModuleRef { name: None, .. } => {}
-                    ExprKind::String { value, env } => {
+                    ExprKind::String { value, env, interpolations } => {
                         push!(Text, value);
+                        many!(Expression, interpolations);
                         for reference in env {
                             push!(Expression, &reference.value);
                         }

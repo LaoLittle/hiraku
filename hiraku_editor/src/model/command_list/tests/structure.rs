@@ -185,6 +185,26 @@ choice {
     }
 
     #[test]
+    fn a_conditional_initializer_edits_as_one_binding_next_to_a_standalone_branch() {
+        let src = r#"let x = if ready() { "one" }
+else if other { "two" } else { "three" }
+if flag { log(x) }
+"#;
+        let (items, error) = parse_command_list(src);
+        assert!(error.is_none(), "{error:?}");
+        assert_eq!(items.len(), 3);
+        let mut fields = items[0].fields.clone();
+        let CommandFields::Variable { expr, .. } = &mut fields else {
+            panic!("conditional initializer must stay part of the binding")
+        };
+        assert_eq!(expr, &src["let x = ".len()..src.find("\nif flag").unwrap()]);
+        *expr = expr.replace("ready()", "enabled");
+        let edited = apply_command_edit(src, &items[0], &fields).unwrap();
+        assert_eq!(edited, src.replace("ready()", "enabled"));
+        assert!(matches!(items[1].fields, CommandFields::If { has_else: false, .. }));
+    }
+
+    #[test]
     fn parses_structured_if_else_if_else_and_edits_losslessly() {
         let src = r#"if a > 1 {
     "A": "Branch 1"

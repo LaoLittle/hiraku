@@ -65,7 +65,7 @@ pub(crate) fn parse_literal_program(source: &str) -> Result<Program, Vec<ParseEr
 
 /// Embedded source is decoded already; point diagnostics at its enclosing
 /// literal rather than inventing byte offsets after escape decoding.
-pub(crate) fn parse_interpolation(source: &str, literal: Span) -> Result<Program, Vec<ParseError>> {
+fn interpolation_tokens(source: &str, literal: Span) -> Result<Vec<Token>, Vec<ParseError>> {
     let mut tokens = TokenAdapter::new(source, true)
         .collect()
         .map_err(|mut errors| {
@@ -77,7 +77,12 @@ pub(crate) fn parse_interpolation(source: &str, literal: Span) -> Result<Program
     for token in &mut tokens {
         token.span = literal;
     }
-    Parser::new(tokens).parse_program()
+    Ok(tokens)
+}
+
+#[cfg(test)]
+fn parse_interpolation(source: &str, literal: Span) -> Result<Program, Vec<ParseError>> {
+    Parser::new(interpolation_tokens(source, literal)?, true).parse_program()
 }
 
 fn parse_program_with_template_expressions(
@@ -85,7 +90,7 @@ fn parse_program_with_template_expressions(
     template_expressions: bool,
 ) -> Result<Program, Vec<ParseError>> {
     let tokens = TokenAdapter::new(source, template_expressions).collect()?;
-    Parser::new(tokens).parse_program()
+    Parser::new(tokens, template_expressions).parse_program()
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -718,6 +723,7 @@ enum Postfix {
 
 struct Parser {
     tokens: Vec<Token>,
+    template_expressions: bool,
     index: usize,
     errors: Vec<ParseError>,
     warnings: Vec<SyntaxWarning>,
@@ -797,9 +803,10 @@ impl Parser {
         }
     }
 
-    fn new(tokens: Vec<Token>) -> Self {
+    fn new(tokens: Vec<Token>, template_expressions: bool) -> Self {
         Self {
             tokens,
+            template_expressions,
             index: 0,
             errors: Vec::new(),
             warnings: Vec::new(),
@@ -865,7 +872,6 @@ impl Parser {
                 "enum" => Self::parse_enum,
                 "let" | "var" => Self::parse_let,
                 "global" => Self::parse_global,
-                "if" => Self::parse_if,
                 "while" => Self::parse_while,
                 "return" => Self::parse_return,
                 "break" => Self::parse_break,
@@ -1735,50 +1741,47 @@ impl Parser {
         (parameters, bounds)
     }
 
-    fn parse_if(&mut self) -> Stmt {
-        let start = self.advance();
+    fn parse_if(&mut self, start: Span) -> Expr {
         let condition = self.parse_condition_expression();
         let then_block = self.parse_block();
+
+        // Separators belong to this conditional only if they introduce an
+        // else. In particular, a new line starting with '(' or '-' must not
+        // turn into a call or subtraction on the preceding conditional.
+        let checkpoint = self.index;
         self.skip_separators();
         let else_block = if matches!(self.current().kind, TokenKind::Ident(ref name) if name == "else")
         {
             self.advance();
             self.skip_newlines();
             if matches!(self.current().kind, TokenKind::Ident(ref name) if name == "if") {
-                if !self.enter_syntax(1, 1) {
-                    let span = Span::join(&start.span, &then_block.span);
-                    return Stmt::If {
-                        condition,
-                        then_block,
-                        else_block: None,
-                        span,
-                    };
+                // Account for the synthetic block, expression statement and
+                // nested primary. Postfix/infix operators bind to the whole chain.
+                if !self.enter_syntax(3, 1) {
+                    return self.budget_unit();
                 }
-                let nested_if = self.parse_if();
+                let nested_start = self.advance().span;
+                let nested_if = self.parse_if(nested_start);
                 self.leave_syntax();
-                let nested_span = match &nested_if {
-                    Stmt::If { span, .. } => *span,
-                    _ => start.span,
-                };
                 Some(Block {
-                    statements: vec![nested_if],
-                    span: nested_span,
+                    span: nested_if.span,
+                    statements: vec![Stmt::Expr(nested_if)],
                 })
             } else {
                 Some(self.parse_block())
             }
         } else {
+            self.index = checkpoint;
             None
         };
-        let end = else_block
-            .as_ref()
-            .map(|block| block.span.clone())
-            .unwrap_or_else(|| then_block.span.clone());
-        Stmt::If {
-            condition,
-            then_block,
-            else_block,
-            span: Span::join(&start.span, &end),
+        let end = else_block.as_ref().unwrap_or(&then_block).span;
+        Expr {
+            kind: ExprKind::If {
+                condition: Box::new(condition),
+                then_block,
+                else_block,
+            },
+            span: Span::join(&start, &end),
         }
     }
 
@@ -2399,7 +2402,7 @@ impl Parser {
     fn parse_postfix_budgeted(&mut self, allow_trailing_block: bool) -> Expr {
         let mut expression = self.parse_primary();
         while self.budget_error.is_none() {
-            let Some(operator) = self.next_postfix(allow_trailing_block) else {
+            let Some(operator) = self.next_postfix(&expression, allow_trailing_block) else {
                 break;
             };
             let checkpoint = self.index;
@@ -2411,17 +2414,43 @@ impl Parser {
         expression
     }
 
-    fn next_postfix(&mut self, allow_trailing_block: bool) -> Option<Postfix> {
-        self.skip_member_continuation_newlines();
+    fn next_postfix(&mut self, receiver: &Expr, allow_trailing_block: bool) -> Option<Postfix> {
+        let bare_conditional = if matches!(self.previous().kind, TokenKind::RBrace) {
+            match receiver.kind {
+                ExprKind::If { .. } => Some("if"),
+                ExprKind::When { .. } => Some("when"),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if bare_conditional.is_none() {
+            self.skip_member_continuation_newlines();
+        }
         if self.at(TokenKind::Dot) {
             if matches!(self.peek().kind, TokenKind::LBrace) {
+                if let Some(keyword) = bare_conditional {
+                    self.error_here(&format!(
+                        "wrap `{keyword}` in parentheses before member access, e.g. `({keyword} ...).member`"
+                    ));
+                }
                 return Some(Postfix::Record);
             }
             if matches!(self.peek().kind, TokenKind::Ident(_)) {
+                if let Some(keyword) = bare_conditional {
+                    self.error_here(&format!(
+                        "wrap `{keyword}` in parentheses before member access, e.g. `({keyword} ...).member`"
+                    ));
+                }
                 return Some(Postfix::Member { safe: false });
             }
         }
         if self.at(TokenKind::Question) && matches!(self.peek().kind, TokenKind::Dot) {
+            if let Some(keyword) = bare_conditional {
+                self.error_here(&format!(
+                    "wrap `{keyword}` in parentheses before member access, e.g. `({keyword} ...).member`"
+                ));
+            }
             return Some(Postfix::Member { safe: true });
         }
         if matches!(&self.current().kind, TokenKind::Ident(name) if name == "as") {
@@ -2695,9 +2724,53 @@ impl Parser {
         result
     }
 
+    // Keep the same construction budget and diagnostics across embedded
+    // source. Only the token stream and cursor are local to the fragment.
+    fn parse_interpolations(&mut self, mut text: &str, literal: Span) -> Vec<Expr> {
+        let mut expressions = Vec::new();
+        if !self.template_expressions {
+            return expressions;
+        }
+        while let Some((_, source)) = text.split_once("${") {
+            let Some(end) = crate::template::expression_end(source) else {
+                self.errors.push(ParseError {
+                    kind: ParseErrorKind::Syntax,
+                    message: "unterminated string interpolation".into(),
+                    span: literal,
+                });
+                break;
+            };
+            let tokens = match interpolation_tokens(&source[..end], literal) {
+                Ok(tokens) => tokens,
+                Err(errors) => {
+                    self.errors.extend(errors);
+                    break;
+                }
+            };
+            let outer_tokens = std::mem::replace(&mut self.tokens, tokens);
+            let outer_index = std::mem::take(&mut self.index);
+            self.skip_separators();
+            let statement = (!self.at(TokenKind::Eof)).then(|| self.parse_statement());
+            self.skip_separators();
+            if let Some(Stmt::Expr(expr)) = statement && self.at(TokenKind::Eof) {
+                expressions.push(expr);
+            } else {
+                self.error_here("string interpolation requires exactly one expression");
+            }
+            self.tokens = outer_tokens;
+            self.index = outer_index;
+            if self.budget_error.is_some() {
+                break;
+            }
+            text = &source[end + 1..];
+        }
+        expressions
+    }
+
     fn parse_primary_budgeted(&mut self) -> Expr {
         let token = self.advance();
         match &token.kind {
+            TokenKind::Ident(name) if name == "if" => self.parse_if(token.span),
             TokenKind::Ident(name) if name == "when" => self.parse_when(token.span),
             TokenKind::At => {
                 if matches!(&self.current().kind, TokenKind::Ident(name) if name == "id")
@@ -2736,6 +2809,7 @@ impl Parser {
             TokenKind::Number(value, unit) => ExprKind::Number { value, unit },
             TokenKind::String(value) => ExprKind::String {
                 env: crate::template::env_references(&value, token.span),
+                interpolations: self.parse_interpolations(&value, token.span),
                 value,
             },
             _ => return self.bad_expression(token.span, "expected expression"),
@@ -3470,5 +3544,77 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn conditional_member_access_requires_parentheses_and_keeps_newline_dots_separate() {
+        let program = parse_program(
+            r#"
+fn toBlendMode(mode: String) -> BlendMode {
+    if mode == "over" { return .multiply }
+    .normal
+}
+fn withElse(flag: Bool) -> BlendMode {
+    if flag { work() } else { other() }
+    .normal
+}
+fn sameLine(flag: Bool) -> Int {
+    (if flag { a } else { b }).count
+}
+fn parenthesizedMultiline(flag: Bool) -> Int {
+    (if flag { a } else { b })
+        .count
+}
+"#,
+        )
+        .expect("parenthesized member access and newline dot boundaries parse");
+        assert_eq!(program.statements.len(), 4);
+        let Stmt::Function { body, .. } = &program.statements[0] else {
+            panic!("expected fn toBlendMode");
+        };
+        assert_eq!(body.statements.len(), 2);
+        assert!(matches!(
+            body.statements[1],
+            Stmt::Expr(Expr {
+                kind: ExprKind::Symbol(ref name),
+                ..
+            }) if name == "normal"
+        ));
+        let Stmt::Function { body, .. } = &program.statements[1] else {
+            panic!("expected fn withElse");
+        };
+        assert_eq!(body.statements.len(), 2);
+        assert!(matches!(
+            body.statements[1],
+            Stmt::Expr(Expr {
+                kind: ExprKind::Symbol(ref name),
+                ..
+            }) if name == "normal"
+        ));
+        for idx in [2, 3] {
+            let Stmt::Function { body, .. } = &program.statements[idx] else {
+                panic!("expected fn at {idx}");
+            };
+            assert_eq!(body.statements.len(), 1);
+            assert!(matches!(
+                body.statements[0],
+                Stmt::Expr(Expr {
+                    kind: ExprKind::Member { ref name, .. },
+                    ..
+                }) if name == "count"
+            ));
+        }
+
+        for invalid in [
+            "if flag { a } else { b }.count",
+            "if flag { a } else { b }?.count",
+        ] {
+            let errs = parse_program(invalid).expect_err("bare if member access must fail");
+            assert!(
+                errs.iter()
+                    .any(|e| e.message.contains("wrap `if` in parentheses before member access")),
+                "{invalid}: {errs:?}"
+            );
+        }
     }
 }

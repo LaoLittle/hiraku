@@ -42,11 +42,16 @@ use std::collections::BTreeSet;
         let symbols = build_host_completion_symbols();
         let names: BTreeSet<&str> = symbols.iter().map(|s| s.name.as_str()).collect();
         assert!(names.contains("char"), "missing char constructor");
-        assert!(names.contains("char.pose"), "missing char.pose fluent method");
-        assert!(names.contains("char.at"), "missing char.at fluent method");
+        assert!(names.contains("Actor.pose"), "missing Actor.pose method");
+        assert!(names.contains("ActorBuilder.pose"), "missing ActorBuilder.pose method");
+        assert!(names.contains("ActorBuilder.at"), "missing ActorBuilder.at method");
         assert!(names.contains("bg"), "missing bg constructor");
-        assert!(names.contains("Column"), "missing UI Column");
+        assert!(names.contains("column"), "missing lowercase UI column");
         assert!(names.contains("story.goto"), "missing story.goto");
+        assert!(
+            !names.contains("Column") && !names.contains("wait") && !names.contains("char.pose"),
+            "legacy hardcoded aliases should be removed"
+        );
     }
 
     #[test]
@@ -70,10 +75,30 @@ use std::collections::BTreeSet;
     fn lsp_service_completes_fluent_methods_using_editor_host_catalog() {
         let mut svc = LanguageService::new();
         svc.set_host_symbols(build_host_completion_symbols());
+
+        // Single-step constructor -> Actor -> Actor.pose
         let src = "char(\"hero\").po";
         svc.open_or_update("scripts/entry.hks", DocumentKind::Hks, src);
         let items = svc.complete("scripts/entry.hks", src.len());
-        assert!(items.iter().any(|i| i.label == "pose"));
+        assert!(items.iter().any(|i| i.label == "pose"), "items: {items:?}");
+
+        // Multi-step chain -> Actor -> ActorBuilder -> ActorBuilder.scale
+        let chain = "char(\"hero\").pose(\"smile\").sc";
+        svc.open_or_update("scripts/entry.hks", DocumentKind::Hks, chain);
+        let chain_items = svc.complete("scripts/entry.hks", chain.len());
+        assert!(
+            chain_items.iter().any(|i| i.label == "scale"),
+            "chain_items: {chain_items:?}"
+        );
+
+        // Bound variable inferred from constructor -> Actor -> Actor.pose
+        let bound = "let hero = char(\"hero\")\nhero.po";
+        svc.open_or_update("scripts/entry.hks", DocumentKind::Hks, bound);
+        let bound_items = svc.complete("scripts/entry.hks", bound.len());
+        assert!(
+            bound_items.iter().any(|i| i.label == "pose"),
+            "bound_items: {bound_items:?}"
+        );
     }
 
     #[test]

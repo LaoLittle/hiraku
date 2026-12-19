@@ -366,6 +366,12 @@ pub fn complete_tree_in_module(
     if byte_offset > source.len() || !source.is_char_boundary(byte_offset) {
         return Vec::new();
     }
+    if let Some((literal_span, interp)) = crate::strings::interpolation_at(tree, byte_offset) {
+        let virtual_src =
+            crate::strings::virtual_source_for_interpolation(source, literal_span, interp);
+        let virtual_tree = SyntaxTree::parse(virtual_src);
+        return complete_tree_in_module(&virtual_tree, byte_offset, symbols, current_module);
+    }
     let Some(replacement) = replacement(tree, byte_offset) else {
         return Vec::new();
     };
@@ -460,14 +466,19 @@ pub fn complete_tree_in_module(
         return candidates.into_values().collect();
     }
 
-    let raw_qualifier = qualifier(tree, &tokens, before);
+    let has_leading_dot = before > 0 && tokens[before - 1].kind == TokenKind::Dot;
+    let chain = if has_leading_dot {
+        extract_access_chain(tree, &tokens, before - 1)
+    } else {
+        None
+    };
     // A leading-dot expression needs a contextual receiver type. Do not offer
     // arbitrary root functions as enum variants or static methods.
-    if raw_qualifier.as_deref() == Some("") {
+    if has_leading_dot && chain.as_ref().is_none_or(Vec::is_empty) {
         return Vec::new();
     }
     // A declaration's name is being written, not a reference to an existing one.
-    if raw_qualifier.is_none()
+    if !has_leading_dot
         && before > 0
         && declaration_kind(tree.token_text(tokens[before - 1])).is_some()
     {
@@ -477,36 +488,66 @@ pub fn complete_tree_in_module(
     let implicit_receiver =
         enclosing_implicit_receiver_type(tree, &tokens, byte_offset, symbols);
 
-    let qualifier = raw_qualifier.map(|q| {
-        if q == "self"
-            && let Some(recv) = &implicit_receiver
-        {
-            return recv.clone();
-        }
-        if let Some((first, rest)) = q.split_once('.') {
-            if first == "self"
-                && let Some(recv) = &implicit_receiver
-            {
-                return format!("{recv}.{rest}");
-            }
-            if let Some(target) = bindings.aliases.get(first) {
-                return format!("{target}.{rest}");
-            }
-        } else if let Some(target) = bindings.aliases.get(&q) {
-            return target.clone();
-        }
-        q
-    });
-
+    let destructured_map: BTreeMap<String, String> = bindings.destructured.iter().cloned().collect();
     let mut candidates = BTreeMap::new();
-    if let Some(qualifier) = &qualifier {
-        let qualifier_dot = format!("{qualifier}.");
-        for symbol in symbols {
-            if let Some(name) = symbol.name.strip_prefix(&qualifier_dot) {
-                add_path(&mut candidates, name, symbol, prefix, replacement);
+    if let Some(steps) = chain {
+        // A bare dot is not yet a valid member expression. Preserve every
+        // offset while recovering the receiver and its lexical scope.
+        let recovered = if tree.ast.is_none() && prefix.is_empty() {
+            let mut draft = source.to_owned();
+            draft.replace_range(tokens[before - 1].span.range(), " ");
+            Some(SyntaxTree::parse(draft))
+        } else {
+            None
+        };
+        let tree = recovered.as_ref().unwrap_or(tree);
+        if let Some(resolved) = resolve_chain_receiver(
+            tree,
+            &steps,
+            byte_offset,
+            &bindings.aliases,
+            &destructured_map,
+            implicit_receiver.as_deref(),
+            symbols,
+        ) {
+            match resolved {
+                ResolvedReceiver::Type(type_name) => {
+                    let dot = format!("{type_name}.");
+                    for symbol in symbols {
+                        if let Some(name) = symbol.name.strip_prefix(&dot) {
+                            add_path(&mut candidates, name, symbol, prefix, replacement);
+                        }
+                    }
+                    collect_local_type_members(tree, &type_name, &mut candidates, prefix, replacement);
+                }
+                ResolvedReceiver::Namespace(ns) => {
+                    let dot = format!("{ns}.");
+                    for symbol in symbols {
+                        if let Some(name) = symbol.name.strip_prefix(&dot) {
+                            add_path(&mut candidates, name, symbol, prefix, replacement);
+                        }
+                    }
+                    collect_local_type_members(tree, &ns, &mut candidates, prefix, replacement);
+                }
+                ResolvedReceiver::InlineRecord(fields) => {
+                    for (field_name, field_ty) in fields {
+                        let detail = match field_ty {
+                            Some(BindingType::Named(t)) => format!("{field_name}: {t}"),
+                            Some(BindingType::InlineRecord(_)) => format!("{field_name}: Record"),
+                            None => field_name.clone(),
+                        };
+                        add(
+                            &mut candidates,
+                            &field_name,
+                            CompletionKind::Field,
+                            &detail,
+                            prefix,
+                            replacement,
+                        );
+                    }
+                }
             }
         }
-        collect_local_type_members(tree, qualifier, &mut candidates, prefix, replacement);
     } else {
         if let Some(receiver_type) = &implicit_receiver {
             add(
@@ -555,7 +596,7 @@ pub fn complete_tree_in_module(
     }
 
     let mut auto_imports: Vec<CompletionItem> = Vec::new();
-    if qualifier.is_none() {
+    if !has_leading_dot {
         for (local_name, target_mod) in &bindings.destructured {
             if !candidates.contains_key(local_name) {
                 add(
@@ -837,50 +878,675 @@ fn collect_local_type_members(
     prefix: &str,
     replacement: Span,
 ) {
-    let Some(ast) = &tree.ast else {
-        return;
-    };
     let source = tree.source.as_ref();
-    for stmt in &ast.statements {
-        match stmt {
-            Stmt::Struct { name, ty, .. } if name == type_name => {
-                if let TypeExprKind::Record(fields) = &ty.kind {
-                    for field in fields {
-                        let detail = format_header_detail(source, field.span.start, field.span.end);
-                        add(
-                            candidates,
-                            &field.name,
-                            CompletionKind::Field,
-                            &detail,
-                            prefix,
-                            replacement,
-                        );
+    if let Some(ast) = &tree.ast {
+        for stmt in &ast.statements {
+            match stmt {
+                Stmt::Struct { name, ty, .. } if name == type_name => {
+                    if let TypeExprKind::Record(fields) = &ty.kind {
+                        for field in fields {
+                            let detail =
+                                format_header_detail(source, field.span.start, field.span.end);
+                            add(
+                                candidates,
+                                &field.name,
+                                CompletionKind::Field,
+                                &detail,
+                                prefix,
+                                replacement,
+                            );
+                        }
                     }
                 }
+                Stmt::Extend {
+                    target, methods, ..
+                } if type_expr_head(target).as_deref() == Some(type_name) => {
+                    for method in methods {
+                        if let Stmt::Function {
+                            name, span, body, ..
+                        } = method
+                        {
+                            let detail =
+                                format_header_detail(source, span.start, body.span.start);
+                            add(
+                                candidates,
+                                name,
+                                CompletionKind::Function,
+                                &detail,
+                                prefix,
+                                replacement,
+                            );
+                        }
+                    }
+                }
+                _ => {}
             }
-            Stmt::Extend {
-                target, methods, ..
-            } if type_expr_head(target).as_deref() == Some(type_name) => {
-                for method in methods {
-                    if let Stmt::Function {
-                        name, span, body, ..
-                    } = method
-                    {
-                        let detail = format_header_detail(source, span.start, body.span.start);
-                        add(
-                            candidates,
-                            name,
-                            CompletionKind::Function,
-                            &detail,
-                            prefix,
-                            replacement,
-                        );
+        }
+        return;
+    }
+
+    // Resilient token fallback when the file is temporarily unparseable (e.g. trailing `.`
+    // right before the cursor while typing `player.`).
+    let non_trivia: Vec<&SyntaxToken> = tree
+        .tokens
+        .iter()
+        .filter(|t| !trivia(t.kind))
+        .collect();
+    let mut i = 0usize;
+    while i < non_trivia.len() {
+        if non_trivia[i].kind == TokenKind::Ident
+            && tree.token_text(non_trivia[i]) == "struct"
+            && i + 2 < non_trivia.len()
+            && non_trivia[i + 1].kind == TokenKind::Ident
+            && tree.token_text(non_trivia[i + 1]) == type_name
+        {
+            let mut j = i + 2;
+            while j < non_trivia.len() && non_trivia[j].kind != TokenKind::OpenBrace {
+                j += 1;
+            }
+            if j < non_trivia.len() && non_trivia[j].kind == TokenKind::OpenBrace {
+                j += 1;
+                let mut depth = 1usize;
+                while j < non_trivia.len() && depth > 0 {
+                    match non_trivia[j].kind {
+                        TokenKind::OpenBrace => depth += 1,
+                        TokenKind::CloseBrace => depth -= 1,
+                        TokenKind::Ident
+                            if depth == 1
+                                && j + 2 < non_trivia.len()
+                                && non_trivia[j + 1].kind == TokenKind::Colon =>
+                        {
+                            let fname = tree.token_text(non_trivia[j]);
+                            let ty_start = non_trivia[j].span.start;
+                            let mut ty_end = non_trivia[j + 2].span.end;
+                            let mut k = j + 2;
+                            while k < non_trivia.len()
+                                && !matches!(
+                                    non_trivia[k].kind,
+                                    TokenKind::Comma | TokenKind::CloseBrace
+                                )
+                            {
+                                ty_end = non_trivia[k].span.end;
+                                k += 1;
+                            }
+                            let detail = format_header_detail(source, ty_start, ty_end);
+                            add(
+                                candidates,
+                                fname,
+                                CompletionKind::Field,
+                                &detail,
+                                prefix,
+                                replacement,
+                            );
+                            j = k;
+                            continue;
+                        }
+                        _ => {}
+                    }
+                    j += 1;
+                }
+                i = j;
+                continue;
+            }
+        }
+        i += 1;
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ChainStep {
+    Ident(String),
+    Call(String),
+    Conditional { end: usize },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum BindingType {
+    Named(String),
+    InlineRecord(Vec<(String, Option<BindingType>)>),
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum ResolvedReceiver {
+    Type(String),
+    Namespace(String),
+    InlineRecord(Vec<(String, Option<BindingType>)>),
+}
+
+/// Extracts an access/call chain immediately preceding `dot_idx` (where `tokens[dot_idx]` is `.`),
+/// such as `char("hero").pose("smile").` -> `[Call("char"), Call("pose")]` or
+/// `audio.bgm("x").volume(0.8).` -> `[Ident("audio"), Call("bgm"), Call("volume")]`.
+pub(crate) fn extract_access_chain(
+    tree: &SyntaxTree,
+    tokens: &[&SyntaxToken],
+    dot_idx: usize,
+) -> Option<Vec<ChainStep>> {
+    if tokens.get(dot_idx)?.kind != TokenKind::Dot {
+        return None;
+    }
+    let mut steps = Vec::new();
+    let mut pos = dot_idx;
+    while pos > 0 {
+        pos -= 1;
+        match tokens[pos].kind {
+            TokenKind::CloseBrace => {
+                steps.push(ChainStep::Conditional { end: tokens[pos].span.end });
+                break;
+            }
+            TokenKind::CloseParen => {
+                // Match balanced `(...)` backwards.
+                let mut depth = 1usize;
+                let mut idx = pos;
+                while depth > 0 {
+                    if idx == 0 {
+                        return None;
+                    }
+                    idx -= 1;
+                    match tokens[idx].kind {
+                        TokenKind::CloseParen => depth += 1,
+                        TokenKind::OpenParen => depth -= 1,
+                        _ => {}
                     }
                 }
+                // Skip optional generic type argument list `<...>` right before `(`.
+                if idx > 0 && tokens[idx - 1].kind == TokenKind::Gt {
+                    let mut gdepth = 1usize;
+                    let mut gidx = idx - 1;
+                    while gdepth > 0 {
+                        if gidx == 0 {
+                            break;
+                        }
+                        gidx -= 1;
+                        match tokens[gidx].kind {
+                            TokenKind::Gt => gdepth += 1,
+                            TokenKind::Lt => gdepth -= 1,
+                            _ => {}
+                        }
+                    }
+                    if gdepth == 0 {
+                        idx = gidx;
+                    }
+                }
+                if idx == 0 || tokens[idx - 1].kind != TokenKind::Ident {
+                    // Parenthesized expression, e.g. `(if cond { left } else { right }).member`.
+                    if pos > idx + 1 && tokens[pos - 1].kind == TokenKind::CloseBrace {
+                        steps.push(ChainStep::Conditional {
+                            end: tokens[pos].span.end,
+                        });
+                        break;
+                    }
+                    return None;
+                }
+                pos = idx - 1;
+                steps.push(ChainStep::Call(tree.token_text(tokens[pos]).to_string()));
+            }
+            TokenKind::Ident => {
+                steps.push(ChainStep::Ident(tree.token_text(tokens[pos]).to_string()));
+            }
+            _ => {
+                if steps.is_empty() {
+                    return Some(Vec::new());
+                }
+                break;
+            }
+        }
+        if pos > 0 && tokens[pos - 1].kind == TokenKind::Dot {
+            pos -= 1;
+            continue;
+        }
+        break;
+    }
+    steps.reverse();
+    Some(steps)
+}
+
+/// Parses the nominal head return type after the top-level `->` in a function signature detail
+/// string (e.g. `"fn char(name: String) -> Actor"` -> `Some("Actor")`, skipping nested `->`
+/// inside parameter parentheses and returning `None` for `Unit`/`()`/`Never`).
+pub(crate) fn parse_return_type_from_detail(detail: &str) -> Option<String> {
+    let bytes = detail.as_bytes();
+    let mut paren = 0usize;
+    let mut angle = 0usize;
+    let mut bracket = 0usize;
+    let mut arrow_end = None;
+    let mut i = 0usize;
+    while i + 1 < bytes.len() {
+        match bytes[i] {
+            b'(' => paren += 1,
+            b')' => paren = paren.saturating_sub(1),
+            b'<' => angle += 1,
+            b'>' => angle = angle.saturating_sub(1),
+            b'[' => bracket += 1,
+            b']' => bracket = bracket.saturating_sub(1),
+            b'-' if bytes[i + 1] == b'>' && paren == 0 && angle == 0 && bracket == 0 => {
+                arrow_end = Some(i + 2);
+                break;
             }
             _ => {}
         }
+        i += 1;
     }
+    let ret = detail[arrow_end?..].trim().trim_end_matches('?');
+    if ret.is_empty() || ret == "()" || ret == "Unit" || ret == "Never" {
+        return None;
+    }
+    let head = ret
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .next()?;
+    if head.is_empty() || head == "Unit" || head == "Never" {
+        None
+    } else {
+        Some(head.to_string())
+    }
+}
+
+/// Looks up the return type of a top-level function (`owner = None`) or type/namespace method
+/// (`owner = Some("Actor")`) from local AST/token declarations or injected/project `symbols`.
+pub(crate) fn lookup_callable_return_type(
+    tree: &SyntaxTree,
+    symbols: &[CompletionSymbol],
+    destructured: &BTreeMap<String, String>,
+    owner: Option<&str>,
+    name: &str,
+) -> Option<String> {
+    // 1. Local `fn` or `extend owner { fn ... }` declarations in the current document.
+    if let Some(ast) = &tree.ast {
+        for stmt in &ast.statements {
+            match stmt {
+                Stmt::Function {
+                    name: fn_name,
+                    return_type,
+                    ..
+                } if owner.is_none() && fn_name == name => {
+                    if let Some(ty) = return_type.as_ref().and_then(type_expr_head)
+                        && ty != "Unit"
+                        && ty != "Never"
+                    {
+                        return Some(ty);
+                    }
+                }
+                Stmt::Extend {
+                    target, methods, ..
+                } if owner.is_some() && type_expr_head(target).as_deref() == owner => {
+                    for m in methods {
+                        if let Stmt::Function {
+                            name: fn_name,
+                            return_type,
+                            ..
+                        } = m
+                            && fn_name == name
+                            && let Some(ty) = return_type.as_ref().and_then(type_expr_head)
+                            && ty != "Unit"
+                            && ty != "Never"
+                        {
+                            return Some(ty);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    } else if owner.is_none() {
+        if let Some(ret) = scan_token_fn_return_type(tree, name) {
+            return Some(ret);
+        }
+    }
+
+    // 2. Host, stdlib, and indexed project symbols.
+    if let Some(owner) = owner {
+        let qualified = format!("{owner}.{name}");
+        for sym in symbols {
+            if sym.name == qualified
+                && let Some(ret) = parse_return_type_from_detail(&sym.detail)
+            {
+                return Some(ret);
+            }
+        }
+    } else {
+        for sym in symbols {
+            if sym.name == name
+                && let Some(ret) = parse_return_type_from_detail(&sym.detail)
+            {
+                return Some(ret);
+            }
+        }
+        if let Some(target_mod) = destructured.get(name) {
+            let qualified = format!("{target_mod}.{name}");
+            for sym in symbols {
+                if sym.name == qualified
+                    && let Some(ret) = parse_return_type_from_detail(&sym.detail)
+                {
+                    return Some(ret);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn scan_token_fn_return_type(tree: &SyntaxTree, fn_name: &str) -> Option<String> {
+    let non_trivia: Vec<&SyntaxToken> = tree
+        .tokens
+        .iter()
+        .filter(|t| !trivia(t.kind))
+        .collect();
+    let mut i = 0usize;
+    while i + 2 < non_trivia.len() {
+        if non_trivia[i].kind == TokenKind::Ident
+            && tree.token_text(non_trivia[i]) == "fn"
+            && non_trivia[i + 1].kind == TokenKind::Ident
+            && tree.token_text(non_trivia[i + 1]) == fn_name
+        {
+            let mut j = i + 2;
+            if j < non_trivia.len() && non_trivia[j].kind == TokenKind::Lt {
+                let mut d = 1usize;
+                j += 1;
+                while j < non_trivia.len() && d > 0 {
+                    match non_trivia[j].kind {
+                        TokenKind::Lt => d += 1,
+                        TokenKind::Gt => d -= 1,
+                        _ => {}
+                    }
+                    j += 1;
+                }
+            }
+            if j < non_trivia.len() && non_trivia[j].kind == TokenKind::OpenParen {
+                let mut d = 1usize;
+                j += 1;
+                while j < non_trivia.len() && d > 0 {
+                    match non_trivia[j].kind {
+                        TokenKind::OpenParen => d += 1,
+                        TokenKind::CloseParen => d -= 1,
+                        _ => {}
+                    }
+                    j += 1;
+                }
+            }
+            if j + 2 < non_trivia.len()
+                && non_trivia[j].kind == TokenKind::Minus
+                && non_trivia[j + 1].kind == TokenKind::Gt
+                && non_trivia[j + 2].kind == TokenKind::Ident
+            {
+                let ret = tree.token_text(non_trivia[j + 2]);
+                if ret != "Unit" && ret != "Never" {
+                    return Some(ret.to_string());
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Evaluates an access/call chain left-to-right using lexical variable types, struct fields,
+/// module aliases, and callable return types (`-> ReturnType`).
+pub(crate) fn resolve_chain_receiver(
+    tree: &SyntaxTree,
+    steps: &[ChainStep],
+    byte_offset: usize,
+    aliases: &BTreeMap<String, String>,
+    destructured: &BTreeMap<String, String>,
+    implicit_receiver: Option<&str>,
+    symbols: &[CompletionSymbol],
+) -> Option<ResolvedReceiver> {
+    let first = steps.first()?;
+    let mut current = match first {
+        ChainStep::Conditional { end } => {
+            let expr = crate::scope::conditional_ending_at(&tree.ast.as_ref()?.statements, *end)?;
+            let known = visible_binding_types(tree, expr.span.start, symbols, destructured);
+            binding_type_from_expr(expr, tree, symbols, destructured, &known)?.into()
+        }
+        ChainStep::Ident(name) => {
+            if name == "self"
+                && let Some(recv) = implicit_receiver
+            {
+                ResolvedReceiver::Type(recv.to_string())
+            } else if let Some(target_mod) = aliases.get(name) {
+                ResolvedReceiver::Namespace(target_mod.clone())
+            } else if let Some(binding) =
+                resolve_local_binding_type(tree, byte_offset, name, symbols, destructured)
+            {
+                binding.into()
+            } else if let Some(ty) = symbols.iter().find_map(|sym| {
+                (sym.name == *name && sym.kind == CompletionKind::Variable)
+                    .then(|| extract_type_from_detail(&sym.detail))
+                    .flatten()
+            }) {
+                ResolvedReceiver::Type(ty)
+            } else {
+                ResolvedReceiver::Namespace(name.clone())
+            }
+        }
+        ChainStep::Call(name) => {
+            if let Some(ret) = lookup_callable_return_type(tree, symbols, destructured, None, name)
+            {
+                ResolvedReceiver::Type(ret)
+            } else if let Some(recv) = implicit_receiver
+                && let Some(ret) =
+                    lookup_callable_return_type(tree, symbols, destructured, Some(recv), name)
+            {
+                ResolvedReceiver::Type(ret)
+            } else {
+                ResolvedReceiver::Namespace(name.clone())
+            }
+        }
+    };
+
+    for step in &steps[1..] {
+        current = match (current, step) {
+            (ResolvedReceiver::Type(owner), ChainStep::Call(method))
+            | (ResolvedReceiver::Namespace(owner), ChainStep::Call(method)) => {
+                if let Some(ret) =
+                    lookup_callable_return_type(tree, symbols, destructured, Some(&owner), method)
+                {
+                    ResolvedReceiver::Type(ret)
+                } else {
+                    ResolvedReceiver::Namespace(owner)
+                }
+            }
+            (ResolvedReceiver::Type(owner), ChainStep::Ident(field)) => {
+                if let Some(field_ty) = find_struct_field_type(tree, &owner, field).or_else(|| {
+                    let qualified = format!("{owner}.{field}");
+                    symbols.iter().find_map(|sym| {
+                        (sym.name == qualified)
+                            .then(|| extract_type_from_detail(&sym.detail))
+                            .flatten()
+                    })
+                }) {
+                    ResolvedReceiver::Type(field_ty)
+                } else {
+                    ResolvedReceiver::Namespace(format!("{owner}.{field}"))
+                }
+            }
+            (ResolvedReceiver::Namespace(ns), ChainStep::Ident(member)) => {
+                let qualified = format!("{ns}.{member}");
+                if let Some(ty) = symbols.iter().find_map(|sym| {
+                    (sym.name == qualified && sym.kind == CompletionKind::Variable)
+                        .then(|| extract_type_from_detail(&sym.detail))
+                        .flatten()
+                }) {
+                    ResolvedReceiver::Type(ty)
+                } else {
+                    ResolvedReceiver::Namespace(qualified)
+                }
+            }
+            (ResolvedReceiver::InlineRecord(fields), ChainStep::Ident(field)) => {
+                match fields.into_iter().find(|(n, _)| n == field).and_then(|(_, t)| t) {
+                    Some(BindingType::Named(t)) => ResolvedReceiver::Type(t),
+                    Some(BindingType::InlineRecord(sub)) => ResolvedReceiver::InlineRecord(sub),
+                    None => return None,
+                }
+            }
+            (ResolvedReceiver::InlineRecord(_), ChainStep::Call(_))
+            | (_, ChainStep::Conditional { .. }) => return None,
+        };
+    }
+
+    Some(current)
+}
+
+fn extract_type_from_detail(detail: &str) -> Option<String> {
+    let after_colon = detail.split_once(':')?.1.trim();
+    let head = after_colon
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .next()?;
+    if head.is_empty() {
+        None
+    } else {
+        Some(head.to_string())
+    }
+}
+
+impl From<BindingType> for ResolvedReceiver {
+    fn from(binding: BindingType) -> Self {
+        match binding {
+            BindingType::Named(t) => Self::Type(t),
+            BindingType::InlineRecord(fields) => Self::InlineRecord(fields),
+        }
+    }
+}
+
+fn binding_type_from_expr(
+    expr: &hiraku_script::Expr,
+    tree: &SyntaxTree,
+    symbols: &[CompletionSymbol],
+    destructured: &BTreeMap<String, String>,
+    known: &BTreeMap<String, BindingType>,
+) -> Option<BindingType> {
+    use hiraku_script::ExprKind;
+    match &expr.kind {
+        ExprKind::Ident(name) => match known.get(name)? {
+            BindingType::Named(ty) => Some(BindingType::Named(ty.clone())),
+            BindingType::InlineRecord(_) => None,
+        },
+        ExprKind::If { then_block, else_block: Some(other), .. } => {
+            crate::scope::branch_hint(then_block, other, |tail| binding_type_from_expr(tail, tree, symbols, destructured, known))
+        }
+        ExprKind::TypedStructLiteral { type_name, .. } => {
+            Some(BindingType::Named(type_name.clone()))
+        }
+        ExprKind::StructLiteral(fields) => Some(BindingType::InlineRecord(
+            fields
+                .iter()
+                .map(|f| {
+                    (
+                        f.name.clone(),
+                        binding_type_from_expr(&f.value, tree, symbols, destructured, known),
+                    )
+                })
+                .collect(),
+        )),
+        ExprKind::Call { callee, .. } => match &callee.kind {
+            ExprKind::Ident(name) => {
+                lookup_callable_return_type(tree, symbols, destructured, None, name)
+                    .map(BindingType::Named)
+            }
+            ExprKind::Member { object, name } => {
+                let owner = match &object.kind {
+                    ExprKind::Ident(ns) => Some(ns.clone()),
+                    _ => match binding_type_from_expr(object, tree, symbols, destructured, known) {
+                        Some(BindingType::Named(t)) => Some(t),
+                        _ => None,
+                    },
+                }?;
+                lookup_callable_return_type(tree, symbols, destructured, Some(&owner), name)
+                    .map(BindingType::Named)
+            }
+            _ => None,
+        },
+        ExprKind::String { .. } => Some(BindingType::Named("String".into())),
+        ExprKind::Integer(_) => Some(BindingType::Named("Int".into())),
+        ExprKind::Number { .. } => Some(BindingType::Named("Float".into())),
+        ExprKind::Bool(_) => Some(BindingType::Named("Bool".into())),
+        ExprKind::Duration(_) => Some(BindingType::Named("Duration".into())),
+        ExprKind::List(_) => Some(BindingType::Named("List".into())),
+        _ => None,
+    }
+}
+
+fn visible_binding_types(
+    tree: &SyntaxTree,
+    byte_offset: usize,
+    symbols: &[CompletionSymbol],
+    destructured: &BTreeMap<String, String>,
+) -> BTreeMap<String, BindingType> {
+    let mut known = BTreeMap::new();
+    if let Some(ast) = &tree.ast {
+        crate::scope::visible_bindings(&ast.statements, byte_offset, &mut |name, ty, value| {
+            let hint = ty.and_then(type_expr_head).map(BindingType::Named).or_else(|| {
+                binding_type_from_expr(value?, tree, symbols, destructured, &known)
+            });
+            if let Some(hint) = hint {
+                known.insert(name.to_owned(), hint);
+            } else {
+                known.remove(name);
+            }
+        });
+    }
+    known
+}
+
+fn resolve_local_binding_type(
+    tree: &SyntaxTree,
+    byte_offset: usize,
+    name: &str,
+    symbols: &[CompletionSymbol],
+    destructured: &BTreeMap<String, String>,
+) -> Option<BindingType> {
+    if tree.ast.is_some() {
+        return visible_binding_types(tree, byte_offset, symbols, destructured).remove(name);
+    }
+    let non_trivia: Vec<&SyntaxToken> = tree
+        .tokens
+        .iter()
+        .filter(|t| !trivia(t.kind))
+        .collect();
+    let mut found = None;
+    for i in 0..non_trivia.len() {
+        if non_trivia[i].span.start >= byte_offset {
+            break;
+        }
+        if non_trivia[i].kind == TokenKind::Ident && tree.token_text(non_trivia[i]) == name {
+            if i + 2 < non_trivia.len()
+                && non_trivia[i + 1].kind == TokenKind::Colon
+                && non_trivia[i + 2].kind == TokenKind::Ident
+            {
+                let ty_name = tree.token_text(non_trivia[i + 2]);
+                if ty_name.chars().next().is_some_and(char::is_uppercase) {
+                    found = Some(BindingType::Named(ty_name.to_string()));
+                }
+            } else if i + 3 < non_trivia.len()
+                && non_trivia[i + 1].kind == TokenKind::Eq
+                && non_trivia[i + 2].kind == TokenKind::Ident
+                && non_trivia[i + 3].kind == TokenKind::OpenParen
+            {
+                let callee = tree.token_text(non_trivia[i + 2]);
+                if let Some(ret) =
+                    lookup_callable_return_type(tree, symbols, destructured, None, callee)
+                {
+                    found = Some(BindingType::Named(ret));
+                }
+            }
+        }
+    }
+    found
+}
+
+fn find_struct_field_type(tree: &SyntaxTree, type_name: &str, field_name: &str) -> Option<String> {
+    let ast = tree.ast.as_ref()?;
+    for stmt in &ast.statements {
+        if let Stmt::Struct { name, ty, .. } = stmt
+            && name == type_name
+            && let TypeExprKind::Record(fields) = &ty.kind
+        {
+            for field in fields {
+                if field.name == field_name {
+                    return type_expr_head(&field.ty);
+                }
+            }
+        }
+    }
+    None
 }
 
 const KEYWORDS: &[&str] = &[
@@ -957,94 +1623,6 @@ fn replacement(tree: &SyntaxTree, cursor: usize) -> Option<Span> {
         }
     }
     Some(result)
-}
-
-fn qualifier(tree: &SyntaxTree, tokens: &[&SyntaxToken], before: usize) -> Option<String> {
-    let mut i = before;
-    if i == 0 || tokens[i - 1].kind != TokenKind::Dot {
-        return None;
-    }
-    // Check for fluent call chain ending right before the dot:
-    // e.g. `char("hero").` or `char("hero").pose("smile").` or `audio.playBgm("x").`
-    if i >= 2 && tokens[i - 2].kind == TokenKind::CloseParen {
-        if let Some(root_call) = fluent_chain_root(tree, tokens, i - 2) {
-            return Some(root_call);
-        }
-        return Some(String::new());
-    }
-    let mut segments = Vec::new();
-    loop {
-        i -= 1; // dot
-        if i == 0 || tokens[i - 1].kind != TokenKind::Ident {
-            return Some(String::new());
-        }
-        i -= 1;
-        segments.push(tree.token_text(tokens[i]));
-        if i == 0 || tokens[i - 1].kind != TokenKind::Dot {
-            break;
-        }
-    }
-    segments.reverse();
-    Some(segments.join("."))
-}
-
-/// Walks backwards from a closing `)` across any fluent `.method(...)` chain to find the
-/// originating constructor/function path (e.g. `char`, `bg`, `Column`, `audio.bgm`).
-fn fluent_chain_root(
-    tree: &SyntaxTree,
-    tokens: &[&SyntaxToken],
-    mut close_paren_idx: usize,
-) -> Option<String> {
-    let mut last_call_path: Option<String> = None;
-    loop {
-        if tokens.get(close_paren_idx)?.kind != TokenKind::CloseParen {
-            return last_call_path;
-        }
-        // Match balanced `(...)` backwards.
-        let mut depth = 1usize;
-        let mut idx = close_paren_idx;
-        while depth > 0 {
-            if idx == 0 {
-                return last_call_path;
-            }
-            idx -= 1;
-            match tokens[idx].kind {
-                TokenKind::CloseParen => depth += 1,
-                TokenKind::OpenParen => depth -= 1,
-                _ => {}
-            }
-        }
-        // Expect an identifier immediately before `(`.
-        if idx == 0 || tokens[idx - 1].kind != TokenKind::Ident {
-            return last_call_path;
-        }
-        let mut name_idx = idx - 1;
-        let mut segments = vec![tree.token_text(tokens[name_idx])];
-        // Collect preceding `.ident` path segments (e.g. `ui.button` or `audio.bgm`),
-        // or if preceded by `).`, continue walking to the root constructor of the chain!
-        while name_idx >= 2 && tokens[name_idx - 1].kind == TokenKind::Dot {
-            if tokens[name_idx - 2].kind == TokenKind::CloseParen {
-                // Chain continues before `.method(...)`!
-                close_paren_idx = name_idx - 2;
-                segments.reverse();
-                last_call_path = Some(segments.join("."));
-                break;
-            } else if tokens[name_idx - 2].kind == TokenKind::Ident {
-                name_idx -= 2;
-                segments.push(tree.token_text(tokens[name_idx]));
-            } else {
-                break;
-            }
-        }
-        if name_idx >= 2
-            && tokens[name_idx - 1].kind == TokenKind::Dot
-            && tokens[name_idx - 2].kind == TokenKind::CloseParen
-        {
-            continue;
-        }
-        segments.reverse();
-        return Some(segments.join("."));
-    }
 }
 
 fn add_path(

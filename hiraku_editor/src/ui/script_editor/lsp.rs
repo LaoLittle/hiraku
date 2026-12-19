@@ -1,4 +1,5 @@
 use super::state::ScriptEditorState;
+use super::template_support::overlay_template_highlights;
 use crate::layout::WorkbenchWorkspaceTab;
 use crate::model::EditorProject;
 use crate::theme::ThemeManager;
@@ -203,9 +204,10 @@ pub(super) fn sync_lsp_and_project_files(
     if state.indexed_project_revision != project.revision {
         state.indexed_project_revision = project.revision;
 
-        // Re-scan `.hson` files when assets or project structure changed.
+        // Re-scan `.hson` files and font catalog when assets or project structure changed.
         if state.hson_scan_revision != project.assets_revision {
             state.project_hson_files = scan_project_hson_files(&project);
+            state.project_fonts = project.assets.fonts.clone();
             state.hson_scan_revision = project.assets_revision;
         }
 
@@ -278,11 +280,14 @@ pub(super) fn sync_lsp_and_project_files(
                     &doc.source,
                 );
                 let new_diags = snap.diagnostics.clone();
-                let new_highlights = snap.highlights.clone();
+                let new_templates = snap.text_templates.clone();
+                let new_highlights =
+                    overlay_template_highlights(&doc.source, snap.highlights.clone(), &new_templates);
                 if let Some(entry) = state.buffers.get_mut(&path) {
                     entry.buffer.replace_all_text(&doc.source, false);
                     entry.diagnostics = new_diags;
                     entry.highlights = new_highlights;
+                    entry.text_templates = new_templates;
                     entry.lsp_synced = true;
                     entry.project_synced = true;
                     entry.diag_revision = entry.diag_revision.wrapping_add(1);

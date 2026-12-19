@@ -50,35 +50,19 @@ fn intern_statement(statement: &Stmt, symbols: &mut SymbolInterner) {
 }
 
 fn intern_work(mut work: Vec<SymbolWork<'_>>, symbols: &mut SymbolInterner) {
-    while let Some(action) = next_symbol_action(&mut work) {
-        match action {
-            SymbolWork::Name(name) => { symbols.intern(name); }
-            SymbolWork::Template(text, span) => {
-                // Parsed interpolation programs are temporary owners. Flatten
-                // their borrowed walks to owned leaf actions, not cloned ASTs.
-                let mut actions = Vec::new();
-                let mut remaining = text.as_ref();
-                while let Some(start) = remaining.find("${") {
-                    let source = &remaining[start + 2..];
-                    let Some(end) = crate::template::expression_end(source) else { break; };
-                    if let Ok(program) = crate::parse::parse_interpolation(&source[..end], span) {
-                        let mut inner = program.statements.iter().rev().filter_map(|statement| {
-                            if let Stmt::Expr(value) = statement { Some(SymbolWork::Expression(value)) } else { None }
-                        }).collect();
-                        while let Some(action) = next_symbol_action(&mut inner) {
-                            actions.push(match action {
-                                SymbolWork::Name(name) => SymbolWork::Name(std::borrow::Cow::Owned(name.into_owned())),
-                                SymbolWork::Template(text, span) => SymbolWork::Template(std::borrow::Cow::Owned(text.into_owned()), span),
-                                _ => unreachable!("walk yields only leaf actions"),
-                            });
-                        }
-                    }
-                    remaining = &source[end + 1..];
-                }
-                work.extend(actions.into_iter().rev());
+    while let Some(item) = work.pop() {
+        let start = work.len();
+        match item {
+            SymbolWork::Statement(value) => enqueue_statement(value, &mut work),
+            SymbolWork::Expression(value) => intern_expression(value, &mut work),
+            SymbolWork::Type(value) => intern_type(value, &mut work),
+            SymbolWork::Block(value) => intern_block(value, &mut work),
+            SymbolWork::Name(name) => {
+                symbols.intern(name);
             }
-            _ => unreachable!("walk yields only leaf actions"),
         }
+        // Helpers emit source-order actions. Reverse that tail for LIFO execution.
+        work[start..].reverse();
     }
 }
 
@@ -88,23 +72,6 @@ enum SymbolWork<'a> {
     Type(&'a TypeExpr),
     Block(&'a Block),
     Name(std::borrow::Cow<'a, str>),
-    Template(std::borrow::Cow<'a, str>, crate::span::Span),
-}
-
-fn next_symbol_action<'a>(work: &mut Vec<SymbolWork<'a>>) -> Option<SymbolWork<'a>> {
-    while let Some(item) = work.pop() {
-        let start = work.len();
-        match item {
-            SymbolWork::Statement(value) => enqueue_statement(value, work),
-            SymbolWork::Expression(value) => intern_expression(value, work),
-            SymbolWork::Type(value) => intern_type(value, work),
-            SymbolWork::Block(value) => intern_block(value, work),
-            action => return Some(action),
-        }
-        // Helpers emit source-order actions; LIFO execution reverses that tail.
-        work[start..].reverse();
-    }
-    None
 }
 
 #[cfg(test)]
@@ -270,18 +237,6 @@ fn enqueue_statement<'a>(statement: &'a Stmt, work: &mut Vec<SymbolWork<'a>>) {
             work.push(SymbolWork::Expression(value));
         }
         Stmt::Expr(expression) => work.push(SymbolWork::Expression(expression)),
-        Stmt::If {
-            condition,
-            then_block,
-            else_block,
-            ..
-        } => {
-            work.push(SymbolWork::Expression(condition));
-            work.push(SymbolWork::Block(then_block));
-            if let Some(block) = else_block {
-                work.push(SymbolWork::Block(block));
-            }
-        }
         Stmt::While {
             condition, body, ..
         } => {
@@ -348,6 +303,17 @@ fn intern_type<'a>(ty: &'a TypeExpr, work: &mut Vec<SymbolWork<'a>>) {
 
 fn intern_expression<'a>(expression: &'a Expr, work: &mut Vec<SymbolWork<'a>>) {
     match &expression.kind {
+        ExprKind::If {
+            condition,
+            then_block,
+            else_block,
+        } => {
+            work.push(SymbolWork::Expression(condition));
+            work.push(SymbolWork::Block(then_block));
+            if let Some(block) = else_block {
+                work.push(SymbolWork::Block(block));
+            }
+        }
         ExprKind::When { value, arms } => {
             work.push(SymbolWork::Expression(value));
             for arm in arms {
@@ -437,8 +403,8 @@ fn intern_expression<'a>(expression: &'a Expr, work: &mut Vec<SymbolWork<'a>>) {
             work.push(SymbolWork::Expression(left));
             work.push(SymbolWork::Expression(right));
         }
-        ExprKind::String { value, env, .. } => {
-            work.push(SymbolWork::Template(std::borrow::Cow::Borrowed(value), expression.span));
+        ExprKind::String { interpolations, env, .. } => {
+            work.extend(interpolations.iter().map(SymbolWork::Expression));
             work.extend(env.iter().map(|reference| SymbolWork::Expression(&reference.value)));
         }
         ExprKind::Unit

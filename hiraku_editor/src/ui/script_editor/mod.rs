@@ -24,6 +24,7 @@ mod references;
 mod scene;
 mod state;
 mod tabs;
+mod template_support;
 mod text_layout;
 mod viewport;
 

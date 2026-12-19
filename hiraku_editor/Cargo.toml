@@ -27,6 +27,7 @@ hiraku-hdp.workspace = true
 hiraku-lsp = { workspace = true, default-features = false }
 hiraku-petals.workspace = true
 hiraku-script.workspace = true
+hiraku-text.workspace = true
 hiraku-ui.workspace = true
 hiraku-video.workspace = true
 rust-i18n.workspace = true

@@ -59,12 +59,12 @@ pub struct SourceReferences {
 
 impl SourceReferences {
     pub fn collect(program: &Program, watched: &str) -> Result<Self, &'static str> {
-        let mut walker = Walker { facts: Self::default(), scopes: vec![BTreeSet::new()], watched, interpolation_depth: 0, exhausted: false };
+        let mut walker = Walker { facts: Self::default(), scopes: vec![BTreeSet::new()], watched };
         for stmt in &program.statements {
             if let Some((name, _)) = crate::named::declaration(stmt) { walker.bind(name); }
         }
         for stmt in &program.statements { walker.statement(stmt); }
-        if walker.exhausted { Err("string interpolation depth budget exceeded") } else { Ok(walker.facts) }
+        Ok(walker.facts)
     }
 }
 
@@ -76,12 +76,16 @@ fn insert(set: &mut BTreeSet<String>, name: &str) {
     if !set.contains(name) { set.insert(name.to_owned()); }
 }
 
+#[derive(Clone, Copy)]
+enum ShallowTarget {
+    Story,
+    Ui,
+}
+
 struct Walker<'a> {
     facts: SourceReferences,
     scopes: Vec<BTreeSet<String>>,
     watched: &'a str,
-    interpolation_depth: usize,
-    exhausted: bool,
 }
 
 impl Walker<'_> {
@@ -163,10 +167,6 @@ impl Walker<'_> {
                 if let Some((name, block)) = setter { self.bind(name); self.block(block); }
                 self.scopes.pop();
             }
-            Stmt::If { condition, then_block, else_block, .. } => {
-                self.expr(condition); self.block(then_block);
-                if let Some(block) = else_block { self.block(block); }
-            }
             Stmt::While { condition, body, .. } => { self.expr(condition); self.block(body); }
             Stmt::Break { .. } | Stmt::Continue { .. } => {}
             Stmt::Assign { target, value, .. } => { self.expr(target); self.expr(value); }
@@ -215,6 +215,32 @@ impl Walker<'_> {
 
     fn expr(&mut self, expr: &Expr) { self.use_expr(expr, None); }
 
+    // Only a result path inherits the target's shallow dependency. The
+    // condition and preceding statements are still evaluated by this module.
+    fn target(&mut self, expr: &Expr, kind: ShallowTarget) {
+        if let Some(path) = module_ref_chain(expr) {
+            match kind {
+                ShallowTarget::Story => self.facts.shallow_module_refs.push(path),
+                ShallowTarget::Ui => self.facts.shallow_ui_refs.push(path),
+            }
+        } else if let ExprKind::If { condition, then_block, else_block } = &expr.kind {
+            self.expr(condition);
+            for branch in std::iter::once(then_block).chain(else_block) {
+                self.scopes.push(BTreeSet::new());
+                for (index, stmt) in branch.statements.iter().enumerate() {
+                    if index + 1 == branch.statements.len() && let Stmt::Expr(tail) = stmt {
+                        self.target(tail, kind);
+                    } else {
+                        self.statement(stmt);
+                    }
+                }
+                self.scopes.pop();
+            }
+        } else {
+            self.expr(expr);
+        }
+    }
+
     fn use_expr(&mut self, expr: &Expr, arguments: Option<&[Argument]>) {
         if let Some(parsed) = module_ref_chain(expr) {
             self.facts.module_refs.push(parsed);
@@ -233,24 +259,9 @@ impl Walker<'_> {
                 }
             }
             ExprKind::Symbol(name) => insert(&mut self.facts.members, name),
-            ExprKind::String { value: text, env, .. } => {
+            ExprKind::String { interpolations, env, .. } => {
                 for reference in env { self.expr(&reference.value); }
-                let mut rest = text.as_str();
-                while let Some((_, tail)) = rest.split_once("${") {
-                    if self.interpolation_depth >= crate::limits::MAX_SYNTAX_DEPTH {
-                        self.exhausted = true;
-                        break;
-                    }
-                    let Some(end) = crate::template::expression_end(tail) else { break; };
-                    if let Ok(program) = crate::parse::parse_interpolation(&tail[..end], expr.span)
-                        && let [Stmt::Expr(inner)] = program.statements.as_slice()
-                    {
-                        self.interpolation_depth += 1;
-                        self.expr(inner);
-                        self.interpolation_depth -= 1;
-                    }
-                    rest = &tail[end + 1..];
-                }
+                for value in interpolations { self.expr(value); }
             }
             ExprKind::Call { callee, type_arguments, arguments, trailing_block } => {
                 self.use_expr(callee, Some(arguments));
@@ -272,15 +283,10 @@ impl Walker<'_> {
                     None
                 };
                 for (idx, arg) in arguments.iter().enumerate() {
-                    if idx == 0
-                        && is_shallow_target_call
-                        && let Some(parsed) = module_ref_chain(&arg.value)
-                    {
-                        self.facts.shallow_module_refs.push(parsed);
-                    } else if shallow_ui_arg_idx == Some(idx)
-                        && let Some(parsed) = module_ref_chain(&arg.value)
-                    {
-                        self.facts.shallow_ui_refs.push(parsed);
+                    if idx == 0 && is_shallow_target_call {
+                        self.target(&arg.value, ShallowTarget::Story);
+                    } else if shallow_ui_arg_idx == Some(idx) {
+                        self.target(&arg.value, ShallowTarget::Ui);
                     } else {
                         self.expr(&arg.value);
                     }
@@ -310,6 +316,10 @@ impl Walker<'_> {
                 self.parameters(parameters); self.block(body);
                 self.scopes.pop();
             }
+            ExprKind::If { condition, then_block, else_block } => {
+                self.expr(condition); self.block(then_block);
+                if let Some(block) = else_block { self.block(block); }
+            }
             ExprKind::When { value, arms } => {
                 self.expr(value);
                 for arm in arms {
@@ -327,16 +337,23 @@ impl Walker<'_> {
         if !self.free(name) { return; }
         insert(&mut self.facts.names, name);
         if name == self.watched || self.watched.rsplit_once('.').is_some_and(|(_, short)| short == name) {
-            let literal = arguments.and_then(|args| args.first()).and_then(|arg| match &arg.value.kind {
-                ExprKind::String { value: text, .. } if !text.contains("${") => Some(text.clone()),
-                _ => None,
-            });
-            self.facts.calls.insert((name.to_owned(), literal));
-            let module_arg = arguments
-                .and_then(|args| args.first())
-                .and_then(|arg| module_ref_chain(&arg.value));
-            self.facts.module_calls.insert((name.to_owned(), module_arg));
+            self.call_argument(name, arguments.and_then(|args| args.first()).map(|a| &a.value));
         }
+    }
+
+    fn call_argument(&mut self, name: &str, value: Option<&Expr>) {
+        if let Some(ExprKind::If { then_block, else_block: Some(other), .. }) = value.map(|v| &v.kind) {
+            for branch in [then_block, other] {
+                self.call_argument(name, branch.tail_expression());
+            }
+            return;
+        }
+        let literal = value.and_then(|expr| match &expr.kind {
+            ExprKind::String { value: text, .. } if !text.contains("${") => Some(text.clone()),
+            _ => None,
+        });
+        self.facts.calls.insert((name.to_owned(), literal));
+        self.facts.module_calls.insert((name.to_owned(), value.and_then(module_ref_chain)));
     }
 }
 
@@ -372,5 +389,29 @@ fn module_ref_chain(expr: &Expr) -> Option<(crate::ast::ModuleAnchor, Vec<String
             }
             _ => return None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ast::ModuleAnchor::Local;
+
+    #[test]
+    fn conditional_navigation_keeps_all_static_targets_and_shallow_edges() {
+        let program = crate::parse_program(r#"
+            story.goto(if @config.ready() { let n = @lib.read(); @a } else { @b })
+            story.call(if ok { @c } else if later { @d } else { @e })
+            ui.open(if ok { @menu.title } else { @menu.pause })
+        "#).unwrap();
+        let facts = SourceReferences::collect(&program, "story.call").unwrap();
+        let path = |name: &str| (Local, name.split('.').map(str::to_owned).collect::<Vec<_>>());
+        assert_eq!(facts.module_refs, [path("config.ready"), path("lib.read"), path("c"), path("d"), path("e")]);
+        assert_eq!(facts.shallow_module_refs, [path("a"), path("b")]);
+        assert_eq!(facts.shallow_ui_refs, [path("menu.title"), path("menu.pause")]);
+        assert_eq!(
+            facts.module_calls,
+            ["c", "d", "e"].map(|target| ("story.call".into(), Some(path(target)))).into(),
+        );
     }
 }

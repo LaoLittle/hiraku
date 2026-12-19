@@ -764,6 +764,14 @@ impl Cursor<'_> {
                     }
                 }
                 StringFrame::Expression(braces) => match self.bump().unwrap() {
+                    '/' if self.first() == '/' => {
+                        self.line_comment();
+                    }
+                    '/' if self.first() == '*' => {
+                        if matches!(self.block_comment(), BlockComment { terminated: false, .. }) {
+                            return false;
+                        }
+                    }
                     '"' if self.first() == '"' && self.second() == '"' => {
                         self.bump();
                         self.bump();

@@ -282,7 +282,9 @@ pub(super) fn build_host_completion_symbols() -> Vec<CompletionSymbol> {
     }
 
     // 2. Delegate all Story & UI domain operations, fluent constructors, and builder methods
-    //    to the shared `model::authoring::engine_catalog()`, preserving extracted `.hks` docs.
+    //    to the shared `model::authoring::engine_catalog()`, preserving extracted `.hks` signatures
+    //    and docs. Fluent chain completion resolves through each function/method's declared
+    //    return type (`-> Actor`, `-> ActorBuilder`, `-> BackgroundBuilder`, etc.) generically.
     let catalog = engine_catalog();
     for domain in [ScriptDomain::Story, ScriptDomain::Ui] {
         for op in catalog.operations_for_domain(domain) {
@@ -294,40 +296,15 @@ pub(super) fn build_host_completion_symbols() -> Vec<CompletionSymbol> {
             if let Some(ctor_id) = op.constructor
                 && let Some(ctor) = catalog.constructor(ctor_id)
             {
-                let existing_doc = map
-                    .get(&ctor.callee)
-                    .and_then(|s| s.documentation.clone());
-                let existing_detail = map
-                    .get(&ctor.callee)
-                    .filter(|s| s.documentation.is_some())
-                    .map(|s| s.detail.clone());
-                map.insert(
-                    ctor.callee.clone(),
-                    CompletionSymbol {
-                        name: ctor.callee.clone(),
-                        detail: existing_detail.unwrap_or(detail),
-                        kind: CompletionKind::Function,
-                        documentation: existing_doc,
-                    },
-                );
+                map.entry(ctor.callee.clone()).or_insert(CompletionSymbol {
+                    name: ctor.callee.clone(),
+                    detail,
+                    kind: CompletionKind::Function,
+                    documentation: None,
+                });
                 if let Some(builder) = catalog.builder_by_name(&ctor.builder_type) {
                     for m in &builder.methods {
                         let m_detail = format_catalog_signature(&m.name, &m.signature, false);
-                        let qualified = format!("{}.{}", ctor.callee, m.name);
-                        // Inherit extracted `.hks` docs from `Actor.<method>` when constructor is `char`.
-                        let inherited = if ctor.callee == "char" {
-                            map.get(&format!("Actor.{}", m.name)).cloned()
-                        } else {
-                            None
-                        };
-                        map.entry(qualified.clone()).or_insert(CompletionSymbol {
-                            name: qualified,
-                            detail: inherited
-                                .as_ref()
-                                .map_or_else(|| m_detail.clone(), |s| s.detail.clone()),
-                            kind: CompletionKind::Function,
-                            documentation: inherited.and_then(|s| s.documentation),
-                        });
                         let builder_qualified = format!("{}.{}", builder.type_name, m.name);
                         map.entry(builder_qualified.clone())
                             .or_insert(CompletionSymbol {
@@ -347,33 +324,6 @@ pub(super) fn build_host_completion_symbols() -> Vec<CompletionSymbol> {
                 });
             }
         }
-    }
-
-    // 3. Common UI component builders & control flow helpers for `.hks` files.
-    for (name, detail) in [
-        ("Column", "fn Column(children) -> UiNode"),
-        ("Row", "fn Row(children) -> UiNode"),
-        ("Stack", "fn Stack(children) -> UiNode"),
-        ("Panel", "fn Panel(children) -> UiNode"),
-        ("Scroll", "fn Scroll(children) -> UiNode"),
-        ("Text", "fn Text(text: String) -> UiNode"),
-        ("Image", "fn Image(asset: String) -> UiNode"),
-        ("Button", "fn Button(label: String) -> UiNode"),
-        ("Slider", "fn Slider(value: Float) -> UiNode"),
-        ("Checkbox", "fn Checkbox(checked: Bool) -> UiNode"),
-        ("TextInput", "fn TextInput(value: String) -> UiNode"),
-        ("Spacer", "fn Spacer() -> UiNode"),
-        ("par", "fn par(block) -> Task"),
-        ("seq", "fn seq(block) -> Task"),
-        ("await", "fn await(task: Task)"),
-        ("wait", "fn wait(duration: Duration)"),
-    ] {
-        map.entry(name.to_string()).or_insert(CompletionSymbol {
-            name: name.to_string(),
-            detail: detail.to_string(),
-            kind: CompletionKind::Function,
-            documentation: None,
-        });
     }
 
     map.into_values().collect()

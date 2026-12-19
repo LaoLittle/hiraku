@@ -445,6 +445,9 @@ fn type_expr_head_name(ty: &TypeExpr) -> Option<String> {
 
 fn infer_expr_receiver_hint(expr: &Expr) -> Option<String> {
     match &expr.kind {
+        ExprKind::If { then_block, else_block: Some(other), .. } => {
+            crate::scope::branch_hint(then_block, other, |tail| infer_expr_receiver_hint(tail))
+        }
         ExprKind::Call { callee, .. } => {
             if let ExprKind::Ident(name) = &callee.kind {
                 return Some(
@@ -465,63 +468,6 @@ fn infer_expr_receiver_hint(expr: &Expr) -> Option<String> {
         ExprKind::Duration(_) => Some("Duration".to_string()),
         ExprKind::TypedStructLiteral { type_name, .. } => Some(type_name.clone()),
         _ => None,
-    }
-}
-
-fn collect_receiver_hints_from_stmts(stmts: &[Stmt], hints: &mut BTreeMap<String, String>) {
-    for stmt in stmts {
-        match stmt {
-            Stmt::Let {
-                name,
-                type_annotation,
-                value,
-                ..
-            } => {
-                if let Some(ty) = type_annotation.as_ref().and_then(type_expr_head_name) {
-                    hints.insert(name.clone(), ty);
-                } else if let Some(inferred) = infer_expr_receiver_hint(value) {
-                    hints.insert(name.clone(), inferred);
-                }
-            }
-            Stmt::Global {
-                name,
-                type_annotation,
-                value,
-                ..
-            } => {
-                if let Some(ty) = type_annotation.as_ref().and_then(type_expr_head_name) {
-                    hints.insert(name.clone(), ty);
-                } else if let Some(val) = value
-                    && let Some(inferred) = infer_expr_receiver_hint(val)
-                {
-                    hints.insert(name.clone(), inferred);
-                }
-            }
-            Stmt::Function {
-                parameters, body, ..
-            } => {
-                for p in parameters {
-                    if let Some(ty) = p.ty.as_ref().and_then(type_expr_head_name) {
-                        hints.insert(p.name.clone(), ty);
-                    }
-                }
-                collect_receiver_hints_from_stmts(&body.statements, hints);
-            }
-            Stmt::If {
-                then_block,
-                else_block,
-                ..
-            } => {
-                collect_receiver_hints_from_stmts(&then_block.statements, hints);
-                if let Some(eb) = else_block {
-                    collect_receiver_hints_from_stmts(&eb.statements, hints);
-                }
-            }
-            Stmt::While { body, .. } => {
-                collect_receiver_hints_from_stmts(&body.statements, hints);
-            }
-            _ => {}
-        }
     }
 }
 
@@ -579,82 +525,12 @@ fn find_local_decl_span_in_stmts(
     cursor_offset: usize,
 ) -> Option<Span> {
     // 1. Check enclosing compound statements first (innermost scope wins).
-    for stmt in stmts {
-        match stmt {
-            Stmt::Function {
-                parameters,
-                body,
-                span,
-                ..
-            } if cursor_offset >= span.start && cursor_offset <= span.end => {
-                if let Some(found) =
-                    find_local_decl_span_in_stmts(tree, &body.statements, name, cursor_offset)
-                {
-                    return Some(found);
-                }
-                for param in parameters {
-                    if param.name == name {
-                        return Some(ident_span_in_range(tree, param.span, name));
-                    }
-                }
-            }
-            Stmt::Extend { methods, span, .. }
-                if cursor_offset >= span.start && cursor_offset <= span.end =>
-            {
-                if let Some(found) =
-                    find_local_decl_span_in_stmts(tree, methods, name, cursor_offset)
-                {
-                    return Some(found);
-                }
-            }
-            Stmt::If {
-                then_block,
-                else_block,
-                span,
-                ..
-            } if cursor_offset >= span.start && cursor_offset <= span.end => {
-                if cursor_offset >= then_block.span.start
-                    && cursor_offset <= then_block.span.end
-                    && let Some(found) = find_local_decl_span_in_stmts(
-                        tree,
-                        &then_block.statements,
-                        name,
-                        cursor_offset,
-                    )
-                {
-                    return Some(found);
-                }
-                if let Some(eb) = else_block
-                    && cursor_offset >= eb.span.start
-                    && cursor_offset <= eb.span.end
-                    && let Some(found) =
-                        find_local_decl_span_in_stmts(tree, &eb.statements, name, cursor_offset)
-                {
-                    return Some(found);
-                }
-            }
-            Stmt::While { body, span, .. }
-                if cursor_offset >= span.start && cursor_offset <= span.end =>
-            {
-                if let Some(found) =
-                    find_local_decl_span_in_stmts(tree, &body.statements, name, cursor_offset)
-                {
-                    return Some(found);
-                }
-            }
-            Stmt::Expr(expr) if cursor_offset >= expr.span.start && cursor_offset <= expr.span.end => {
-                if let Some(found) = find_local_decl_in_expr(tree, expr, name, cursor_offset) {
-                    return Some(found);
-                }
-            }
-            Stmt::Let { value, span, .. }
-                if cursor_offset >= span.start && cursor_offset <= span.end =>
-            {
-                if let Some(found) = find_local_decl_in_expr(tree, value, name, cursor_offset) {
-                    return Some(found);
-                }
-            }
-            _ => {}
+    if let Some((inner, parameters)) = stmts.iter().find_map(|stmt| crate::scope::nested_at(stmt, cursor_offset)) {
+        if let Some(found) = find_local_decl_span_in_stmts(tree, inner, name, cursor_offset) {
+            return Some(found);
+        }
+        if let Some(param) = parameters.iter().find(|param| param.name == name) {
+            return Some(ident_span_in_range(tree, param.span, name));
         }
     }
 
@@ -662,7 +538,9 @@ fn find_local_decl_span_in_stmts(
     let mut best_let: Option<Span> = None;
     for stmt in stmts {
         match stmt {
-            Stmt::Let { name: n, span, .. } if n == name && span.start <= cursor_offset => {
+            Stmt::Let { name: n, span, value, .. }
+                if n == name && span.start <= cursor_offset && !value.span.range().contains(&cursor_offset) =>
+            {
                 best_let = Some(ident_span_in_range(tree, *span, name));
             }
             Stmt::Global { name: n, span, .. }
@@ -679,66 +557,6 @@ fn find_local_decl_span_in_stmts(
         }
     }
     best_let
-}
-
-fn find_local_decl_in_expr(
-    tree: &SyntaxTree,
-    expr: &hiraku_script::Expr,
-    name: &str,
-    cursor_offset: usize,
-) -> Option<Span> {
-    use hiraku_script::ExprKind;
-    match &expr.kind {
-        ExprKind::Lambda { parameters, body }
-            if cursor_offset >= body.span.start && cursor_offset <= body.span.end =>
-        {
-            if let Some(found) =
-                find_local_decl_span_in_stmts(tree, &body.statements, name, cursor_offset)
-            {
-                return Some(found);
-            }
-            for param in parameters {
-                if param.name == name {
-                    return Some(ident_span_in_range(tree, param.span, name));
-                }
-            }
-            None
-        }
-        ExprKind::Block(body)
-            if cursor_offset >= body.span.start && cursor_offset <= body.span.end =>
-        {
-            find_local_decl_span_in_stmts(tree, &body.statements, name, cursor_offset)
-        }
-        ExprKind::Call {
-            callee,
-            arguments,
-            trailing_block,
-            ..
-        } => {
-            if let Some(block) = trailing_block
-                && cursor_offset >= block.span.start
-                && cursor_offset <= block.span.end
-                && let Some(found) =
-                    find_local_decl_span_in_stmts(tree, &block.statements, name, cursor_offset)
-            {
-                return Some(found);
-            }
-            for arg in arguments {
-                if cursor_offset >= arg.value.span.start
-                    && cursor_offset <= arg.value.span.end
-                    && let Some(found) =
-                        find_local_decl_in_expr(tree, &arg.value, name, cursor_offset)
-                {
-                    return Some(found);
-                }
-            }
-            if cursor_offset >= callee.span.start && cursor_offset <= callee.span.end {
-                return find_local_decl_in_expr(tree, callee, name, cursor_offset);
-            }
-            None
-        }
-        _ => None,
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -832,15 +650,17 @@ fn classify_target(
                 ));
             }
         }
-        let mut receiver_hints = BTreeMap::new();
-        if let Some(ast) = &tree.ast {
-            collect_receiver_hints_from_stmts(&ast.statements, &mut receiver_hints);
-        }
         let receiver = fluent_chain_root_ident(source, &nt, dot_pos).map(|root| {
-            receiver_hints
-                .get(root)
-                .cloned()
-                .unwrap_or_else(|| root.to_string())
+            let mut hint = None;
+            if let Some(ast) = &tree.ast {
+                crate::scope::visible_bindings(&ast.statements, byte_offset, &mut |name, ty, value| {
+                    if name == root {
+                        hint = ty.and_then(type_expr_head_name)
+                            .or_else(|| value.and_then(infer_expr_receiver_hint));
+                    }
+                });
+            }
+            hint.unwrap_or_else(|| root.to_string())
         });
         return Some((
             NavTarget::MemberMethod {
@@ -904,13 +724,29 @@ pub(crate) trait ProjectTreeProvider {
     fn host_symbols(&self) -> &[CompletionSymbol];
 }
 
+/// Keep the containing document for previews, but resolve names in the
+/// expression's lexical scope using the same offsets as hover/completion.
+fn interpolation_tree(tree: &SyntaxTree, cursor: usize) -> Option<SyntaxTree> {
+    let mut inner = None;
+    loop {
+        let current = inner.as_ref().unwrap_or(tree);
+        let Some((literal, interpolation)) = crate::strings::interpolation_at(current, cursor) else {
+            return inner;
+        };
+        inner = Some(SyntaxTree::parse(crate::strings::virtual_source_for_interpolation(
+            &current.source, literal, interpolation,
+        )));
+    }
+}
+
 pub(crate) fn symbol_name_at(
     provider: &impl ProjectTreeProvider,
     path: &str,
     byte_offset: usize,
 ) -> Option<String> {
     let (current_module, tree) = provider.open_tree(path)?;
-    let (target, _) = classify_target(tree, current_module, byte_offset)?;
+    let projection = interpolation_tree(tree, byte_offset);
+    let (target, _) = classify_target(projection.as_ref().unwrap_or(tree), current_module, byte_offset)?;
     Some(match target {
         NavTarget::Module(m) => format!("@{m}"),
         NavTarget::ModuleMember { member, .. } => member,
@@ -1041,6 +877,9 @@ pub(crate) fn goto_definition(
     byte_offset: usize,
 ) -> Option<NavigationLocation> {
     let (current_module, tree) = provider.open_tree(path)?;
+    let original = tree;
+    let projection = interpolation_tree(tree, byte_offset);
+    let tree = projection.as_ref().unwrap_or(original);
     let (target, origin_span) = classify_target(tree, current_module, byte_offset)?;
 
     match target {
@@ -1121,11 +960,38 @@ pub(crate) fn goto_definition(
                 if decl_span == origin_span {
                     return None;
                 }
-                return Some(location_from_span(path, tree.source.as_ref(), decl_span));
+                return Some(location_from_span(path, original.source.as_ref(), decl_span));
             }
             resolve_builtin_global_or_module(provider, tree, path, byte_offset, origin_span, &name)
         }
     }
+}
+
+// Add only executable interpolation tokens, keeping literal text out of
+// name searches. Tokenize each fragment locally to avoid reparsing the
+// entire file for every interpolated string.
+fn interpolation_tokens(tree: &SyntaxTree) -> Vec<SyntaxToken> {
+    let mut result = Vec::new();
+    let mut pending: Vec<_> = tree.tokens.iter()
+        .filter(|token| matches!(token.kind, TokenKind::Literal { .. }))
+        .map(|token| token.span)
+        .collect();
+    while let Some(span) = pending.pop() {
+        for interpolation in crate::strings::scan_string_interpolations(&tree.source, span) {
+            let mut offset = interpolation.inner_start;
+            for token in hiraku_script::lex::tokenize(&tree.source[offset..interpolation.inner_end]) {
+                let span = Span::new(offset, token.len);
+                offset = span.end;
+                if matches!(token.kind, TokenKind::Literal { .. }) {
+                    pending.push(span);
+                }
+                if !is_trivia(token.kind) {
+                    result.push(SyntaxToken { kind: token.kind, span });
+                }
+            }
+        }
+    }
+    result
 }
 
 /// Collects all reference locations matching `target` inside a single `SyntaxTree`.
@@ -1137,7 +1003,12 @@ fn collect_refs_in_tree(
     out: &mut Vec<NavigationLocation>,
 ) {
     let source = tree.source.as_ref();
-    let nt = non_trivia_tokens(tree);
+    let interpolations = interpolation_tokens(tree);
+    let mut nt = non_trivia_tokens(tree);
+    if !interpolations.is_empty() {
+        nt.extend(&interpolations);
+        nt.sort_by_key(|token| token.span.start);
+    }
     let bindings = collect_module_bindings(source, &nt, current_module);
 
     match target {
@@ -1273,6 +1144,19 @@ fn collect_refs_in_tree(
     }
 }
 
+// For a reference inside a string, resolve declarations in the interpolation
+// first. Parsing only that fragment keeps lookup independent of the file size.
+fn local_declaration(tree: &SyntaxTree, name: &str, offset: usize) -> Option<Span> {
+    if let Some((_, interp)) = crate::strings::interpolation_at(tree, offset) {
+        let start = interp.inner_start;
+        let fragment = SyntaxTree::parse(&tree.source[start..interp.inner_end]);
+        if let Some(span) = local_declaration(&fragment, name, offset - start) {
+            return Some(Span { start: start + span.start, end: start + span.end });
+        }
+    }
+    find_local_decl_span_in_stmts(tree, &tree.ast.as_ref()?.statements, name, offset)
+}
+
 pub(crate) fn find_references(
     provider: &impl ProjectTreeProvider,
     path: &str,
@@ -1281,14 +1165,18 @@ pub(crate) fn find_references(
     let Some((current_module, tree)) = provider.open_tree(path) else {
         return Vec::new();
     };
-    let Some((target, origin_span)) = classify_target(tree, current_module, byte_offset) else {
+    let projection = interpolation_tree(tree, byte_offset);
+    let Some((target, origin_span)) = classify_target(projection.as_ref().unwrap_or(tree), current_module, byte_offset) else {
         return Vec::new();
     };
 
     let mut out = Vec::new();
     match &target {
-        NavTarget::LocalSymbol(_) => {
+        NavTarget::LocalSymbol(name) => {
             collect_refs_in_tree(path, tree, current_module, &target, &mut out);
+            if let Some(decl) = local_declaration(tree, name, origin_span.start) {
+                out.retain(|loc| local_declaration(tree, name, loc.span.start) == Some(decl));
+            }
         }
         NavTarget::Module(target_mod) => {
             let leaf = target_mod.rsplit('.').next().unwrap_or(target_mod.as_str());

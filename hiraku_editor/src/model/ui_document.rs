@@ -1418,60 +1418,14 @@ impl<'a> ParseCtx<'a> {
             Stmt::Expr(expr) => {
                 self.walk_expr(expr, parent, depth, parent_rect);
             }
-            Stmt::Let { value, .. } => {
-                self.walk_expr(value, parent, depth, parent_rect);
-            }
-            Stmt::Return {
-                value: Some(expr), ..
-            } => {
-                self.walk_expr(expr, parent, depth, parent_rect);
-            }
-            Stmt::If {
-                condition,
-                then_block,
-                else_block,
-                span,
-            } => {
-                // Outside a widget container (top-level setup before `canvas`), only surface `if`
-                // blocks if they actually construct UI widgets (skipping pure logic like
-                // `if start < 0 { start = 0 }`). Inside a UI container, always surface structural
-                // `IfBranch`/`ElseBranch` nodes so they can be selected and edited.
-                if parent.is_none()
-                    && !block_contains_widgets(then_block)
-                    && !else_block.as_ref().is_some_and(block_contains_widgets)
-                {
-                    return;
-                }
-                let cond_raw = self.slice(condition.span).trim().to_string();
-                let if_id = self.push_control_node(
-                    UiWidgetKind::IfBranch,
-                    "if",
-                    Some(cond_raw),
-                    Some(condition.span.range()),
-                    span.range(),
-                    Some(then_block.span.range()),
-                    parent,
-                    depth,
-                    parent_rect,
-                );
-                self.walk_block(then_block, Some(if_id), depth + 1, parent_rect);
-                self.shrink_wrap_to_children(if_id, parent_rect);
-
-                if let Some(eb) = else_block {
-                    let else_start = find_else_keyword_start(self.source, then_block.span.end, eb.span.start);
-                    let else_id = self.push_control_node(
-                        UiWidgetKind::ElseBranch,
-                        "else",
-                        None,
-                        None,
-                        else_start..eb.span.end,
-                        Some(eb.span.range()),
-                        parent,
-                        depth,
-                        parent_rect,
-                    );
-                    self.walk_block(eb, Some(else_id), depth + 1, parent_rect);
-                    self.shrink_wrap_to_children(else_id, parent_rect);
+            Stmt::Let { value, .. }
+            | Stmt::Assign { value, .. }
+            | Stmt::Global { value: Some(value), .. }
+            | Stmt::Return { value: Some(value), .. } => {
+                // A conditional computing a label is part of the value editor.
+                // Only surface a branch here when it builds actual widgets.
+                if !matches!(value.kind, ExprKind::If { .. }) || expr_contains_widget(value) {
+                    self.walk_expr(value, parent, depth, parent_rect);
                 }
             }
             Stmt::While {
@@ -1631,6 +1585,53 @@ impl<'a> ParseCtx<'a> {
         }
 
         match &expr.kind {
+            ExprKind::If {
+                condition,
+                then_block,
+                else_block,
+            } => {
+                // Outside a widget container (top-level setup before `canvas`), only surface `if`
+                // blocks if they actually construct UI widgets (skipping pure logic like
+                // `if start < 0 { start = 0 }`). Inside a UI container, always surface structural
+                // `IfBranch`/`ElseBranch` nodes so they can be selected and edited.
+                if parent.is_none()
+                    && !block_contains_widgets(then_block)
+                    && !else_block.as_ref().is_some_and(block_contains_widgets)
+                {
+                    return;
+                }
+                let cond_raw = self.slice(condition.span).trim().to_string();
+                let if_id = self.push_control_node(
+                    UiWidgetKind::IfBranch,
+                    "if",
+                    Some(cond_raw),
+                    Some(condition.span.range()),
+                    expr.span.range(),
+                    Some(then_block.span.range()),
+                    parent,
+                    depth,
+                    parent_rect,
+                );
+                self.walk_block(then_block, Some(if_id), depth + 1, parent_rect);
+                self.shrink_wrap_to_children(if_id, parent_rect);
+
+                if let Some(eb) = else_block {
+                    let else_start = find_else_keyword_start(self.source, then_block.span.end, eb.span.start);
+                    let else_id = self.push_control_node(
+                        UiWidgetKind::ElseBranch,
+                        "else",
+                        None,
+                        None,
+                        else_start..eb.span.end,
+                        Some(eb.span.range()),
+                        parent,
+                        depth,
+                        parent_rect,
+                    );
+                    self.walk_block(eb, Some(else_id), depth + 1, parent_rect);
+                    self.shrink_wrap_to_children(else_id, parent_rect);
+                }
+            }
             ExprKind::Block(b) => self.walk_block(b, parent, depth, parent_rect),
             ExprKind::Lambda { body, .. } => self.walk_block(body, parent, depth, parent_rect),
             _ => {}
@@ -2102,19 +2103,12 @@ fn find_else_keyword_start(source: &str, after_then: usize, before_else_block: u
 fn block_contains_widgets(block: &Block) -> bool {
     for stmt in &block.statements {
         match stmt {
-            Stmt::Expr(e) | Stmt::Let { value: e, .. } | Stmt::Return { value: Some(e), .. } => {
+            Stmt::Expr(e)
+            | Stmt::Let { value: e, .. }
+            | Stmt::Assign { value: e, .. }
+            | Stmt::Global { value: Some(e), .. }
+            | Stmt::Return { value: Some(e), .. } => {
                 if expr_contains_widget(e) {
-                    return true;
-                }
-            }
-            Stmt::If {
-                then_block,
-                else_block,
-                ..
-            } => {
-                if block_contains_widgets(then_block)
-                    || else_block.as_ref().is_some_and(block_contains_widgets)
-                {
                     return true;
                 }
             }
@@ -2142,6 +2136,9 @@ fn expr_contains_widget(expr: &Expr) -> bool {
         }
     }
     match &expr.kind {
+        ExprKind::If { then_block, else_block, .. } => {
+            block_contains_widgets(then_block) || else_block.as_ref().is_some_and(block_contains_widgets)
+        }
         ExprKind::Block(b) | ExprKind::Lambda { body: b, .. } => block_contains_widgets(b),
         _ => false,
     }
@@ -2151,6 +2148,16 @@ fn extract_first_image_literal(block: &Block) -> Option<String> {
     for stmt in &block.statements {
         match stmt {
             Stmt::Expr(e) | Stmt::Return { value: Some(e), .. } => {
+                if let ExprKind::If { then_block, else_block, .. } = &e.kind {
+                    if let Some(found) = extract_first_image_literal(then_block) {
+                        return Some(found);
+                    }
+                    if let Some(eb) = else_block
+                        && let Some(found) = extract_first_image_literal(eb)
+                    {
+                        return Some(found);
+                    }
+                }
                 if let Some(chain) = unwrap_widget_chain(e) {
                     if matches!(chain.callee_name.as_str(), "image" | "art")
                         && let Some(arg0) = chain.root_args.first()
@@ -2163,20 +2170,6 @@ fn extract_first_image_literal(block: &Block) -> Option<String> {
                     {
                         return Some(found);
                     }
-                }
-            }
-            Stmt::If {
-                then_block,
-                else_block,
-                ..
-            } => {
-                if let Some(found) = extract_first_image_literal(then_block) {
-                    return Some(found);
-                }
-                if let Some(eb) = else_block
-                    && let Some(found) = extract_first_image_literal(eb)
-                {
-                    return Some(found);
                 }
             }
             _ => {}
@@ -3996,6 +3989,29 @@ global fn view() -> UiNode {
             }
         }
         assert!(errors.is_empty(), "{}", errors.join("\n"));
+    }
+
+    #[test]
+    fn conditional_widget_returns_and_conditional_labels_have_distinct_edit_spans() {
+        let source = r#"global fn view(enabled: Bool) -> UiNode {
+    return if enabled {
+        canvas {
+            let title = if enabled { "Ready" } else { "Waiting" }
+            text(title)
+        }
+    } else {
+        canvas { text("Disabled") }
+    }
+}"#;
+        let model = parse_ui_document(source, (1920, 1080));
+        assert!(model.parse_error.is_none(), "{:?}", model.parse_error);
+        let branches: Vec<_> = model.nodes.iter()
+            .filter(|n| n.kind == UiWidgetKind::IfBranch).collect();
+        assert_eq!(branches.len(), 1);
+        assert_eq!(model.nodes.iter().filter(|n| n.kind == UiWidgetKind::Text).count(), 2);
+        let edited = update_widget_content(source, branches[0], "!enabled");
+        assert_eq!(edited, source.replacen("if enabled", "if !enabled", 1));
+        hiraku_script::parse_program(&edited).unwrap();
     }
 
     #[test]

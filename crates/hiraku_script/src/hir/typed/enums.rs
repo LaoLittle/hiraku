@@ -246,7 +246,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
         &mut self,
         value: &Expr,
         arms: &[crate::ast::WhenArm],
-        expected: Option<&ScriptType>,
+        tail: super::StatementPosition<'_>,
         span: Span,
     ) -> &'hir HirExpr<'hir> {
         let value = self.lower_expression(value);
@@ -295,34 +295,14 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                     self.declare_local(&n, ty.clone(), false, arm.span)
                 })
                 .collect::<Vec<_>>();
-            let mut statements = Vec::new();
-            for (index, statement) in arm.body.statements.iter().enumerate() {
-                if index + 1 == arm.body.statements.len() {
-                    if let Stmt::Expr(expression) = statement {
-                        let value = self.lower_expression_expected(expression, expected);
-                        statements.push(self.arena.alloc(HirStmt {
-                            kind: HirStmtKind::Expr(value),
-                            span: expression.span,
-                        }) as &HirStmt<'hir>);
-                        continue;
-                    }
-                }
-                if let Some(statement) = self.lower_statement(statement) {
-                    statements.push(statement);
-                }
-            }
-            let body = self.arena.alloc(HirBlock {
-                statements: self.arena.alloc_slice_copy(&statements),
-                span: arm.body.span,
-            });
-            let ty = match body.statements.last().map(|s| s.kind) {
-                Some(HirStmtKind::Expr(expr)) => self.expression_type(expr).clone(),
-                Some(HirStmtKind::Return(_) | HirStmtKind::Break | HirStmtKind::Continue) => {
-                    ScriptType::Never
-                }
-                _ => ScriptType::Unit,
-            };
-            if let Some(expected) = expected {
+            let body = self.lower_statements(
+                arm.body.statements.iter(),
+                arm.body.span,
+                false,
+                tail,
+            );
+            let ty = self.branch_type(body);
+            if let super::StatementPosition::Value(Some(expected)) = tail {
                 self.check_assignment(expected, &ty, arm.span);
             }
             if result == ScriptType::Never {

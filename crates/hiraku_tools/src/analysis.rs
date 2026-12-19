@@ -125,21 +125,9 @@ impl ModuleContext {
                         }
                     }
                 }
-                Stmt::Function { body, .. } | Stmt::While { body, .. } => {
-                    self.collect_bindings(&body.statements);
-                }
-                Stmt::If {
-                    then_block,
-                    else_block,
-                    ..
-                } => {
-                    self.collect_bindings(&then_block.statements);
-                    if let Some(b) = else_block {
-                        self.collect_bindings(&b.statements);
-                    }
-                }
                 _ => {}
             }
+            stmt.visit_blocks(|block, _| self.collect_bindings(&block.statements));
         }
     }
 
@@ -800,6 +788,13 @@ fn value_set(value: &Expr, ctx: &ModuleContext) -> ValueSet {
         ExprKind::Call { callee, .. } => {
             set.refs.insert(format!("return:{}", callable(callee, ctx)));
         }
+        ExprKind::If { then_block, else_block, .. } => {
+            for branch in std::iter::once(then_block).chain(else_block) {
+                if let Some(tail) = branch.tail_expression() {
+                    set.merge(&value_set(tail, ctx));
+                }
+            }
+        }
         ExprKind::Elvis { value, fallback } => {
             set.merge(&value_set(value, ctx));
             set.merge(&value_set(fallback, ctx));
@@ -838,13 +833,16 @@ fn value_flow(
                 name,
                 exported,
                 parameters,
+                return_type,
                 body,
                 ..
             } = stmt
             {
                 let param_names: Vec<String> = parameters.iter().map(|p| p.name.clone()).collect();
                 functions.insert(name.clone(), param_names.clone());
-                if let Some(Stmt::Expr(tail)) = body.statements.last() {
+                if let Some(tail) = body.tail_expression()
+                    && (return_type.is_some() || !matches!(tail.kind, ExprKind::If { .. }))
+                {
                     facts.returns.merge(&value_set(tail, ctx));
                 }
                 values
@@ -989,18 +987,6 @@ fn visit_stmt(stmt: &Stmt, ctx: &ModuleContext, out: &mut Facts) {
             }
         }
         Stmt::Function { body, .. } => block(body, ctx, out),
-        Stmt::If {
-            condition,
-            then_block,
-            else_block,
-            ..
-        } => {
-            expr(condition, ctx, out);
-            block(then_block, ctx, out);
-            if let Some(b) = else_block {
-                block(b, ctx, out);
-            }
-        }
         Stmt::While {
             condition, body, ..
         } => {
@@ -1032,14 +1018,28 @@ fn expr(value: &Expr, ctx: &ModuleContext, out: &mut Facts) {
 /// sibling expressions. `image(a).stretch().placeholder(b)` prewarms b, not a.
 fn expr_with_receiver(value: &Expr, ctx: &ModuleContext, out: &mut Facts, deferred: bool) {
     match &value.kind {
+        ExprKind::If {
+            condition,
+            then_block,
+            else_block,
+        } => {
+            expr(condition, ctx, out);
+            block(then_block, ctx, out);
+            if let Some(b) = else_block {
+                block(b, ctx, out);
+            }
+        }
         ExprKind::When { value, arms } => {
             expr(value, ctx, out);
             for arm in arms {
                 block(&arm.body, ctx, out);
             }
         }
-        ExprKind::String { value: s, .. } => {
+        ExprKind::String { value: s, interpolations, .. } => {
             out.strings.insert(s.clone());
+            for value in interpolations {
+                expr(value, ctx, out);
+            }
         }
         ExprKind::Ident(s) => {
             if let Some(qual) = ctx.sym_aliases.get(s) {
@@ -1248,21 +1248,9 @@ fn collect_local_actor_bindings(stmts: &[Stmt], ctx: &mut ModuleContext) {
                     ctx.actor_bindings.insert(name.clone(), actor);
                 }
             }
-            Stmt::Function { body, .. } | Stmt::While { body, .. } => {
-                collect_local_actor_bindings(&body.statements, ctx);
-            }
-            Stmt::If {
-                then_block,
-                else_block,
-                ..
-            } => {
-                collect_local_actor_bindings(&then_block.statements, ctx);
-                if let Some(b) = else_block {
-                    collect_local_actor_bindings(&b.statements, ctx);
-                }
-            }
             _ => {}
         }
+        stmt.visit_blocks(|block, _| collect_local_actor_bindings(&block.statements, ctx));
     }
 }
 
@@ -1318,6 +1306,13 @@ fn image_receiver(expr: &Expr, ctx: &ModuleContext) -> bool {
 
 fn image_argument(value: &Expr, ctx: &ModuleContext, out: &mut Facts, actor: bool) {
     match &value.kind {
+        ExprKind::If { then_block, else_block, .. } => {
+            for branch in std::iter::once(then_block).chain(else_block) {
+                if let Some(tail) = branch.tail_expression() {
+                    image_argument(tail, ctx, out, actor);
+                }
+            }
+        }
         ExprKind::String { value: path, .. } if !path.contains("${") => {
             out.ui_art.insert(path.clone());
             if is_image(path) { out.paths.insert(path.clone()); }
@@ -1336,6 +1331,26 @@ fn image_argument(value: &Expr, ctx: &ModuleContext, out: &mut Facts, actor: boo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn conditional_image_names_stay_finite_across_arguments_bindings_and_returns() {
+        let mut docs = BTreeMap::new();
+        for id in ["alice", "bob", "frame", "loading", "unused"] {
+            docs.insert(format!("{id}.texture.hson"), format!(".{{ name: \"{id}\", image: \"{id}.png\" }}"));
+        }
+        docs.insert("ui/menu.hks".into(), r#"
+            fn pick() -> String { if mode { "alice" } else if ready { "bob" } else { "alice" } }
+            global fn view() -> UiNode {
+                let selected = if mode { pick() } else { "loading" }
+                column { image(selected); image(if ready { "frame" } else { "loading" }) }
+            }
+        "#.into());
+        let manifest = analyze(&docs).unwrap();
+        assert_eq!(manifest.resident, BTreeSet::from([
+            "alice.png".into(), "bob.png".into(), "frame.png".into(), "loading.png".into(),
+        ]));
+        assert!(manifest.conservative.is_empty());
+    }
 
     #[test]
     fn placeholder_images_do_not_enter_entry_windows_or_resident_art() {

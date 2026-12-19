@@ -4,6 +4,7 @@ use super::keyboard_ime::sync_edit_to_project;
 use super::lsp::{
     canonical_module_name, diag_error_warn_counts, document_kind_for_path, load_file_source,
 };
+use super::template_support::overlay_template_highlights;
 use super::text_layout::{active_line_preedit, count_tabs};
 use super::{
     CODE_LINE_HEIGHT, CODE_PAD_Y, DEFAULT_CELL_WIDTH, DEFAULT_WIDE_CELL_WIDTH,
@@ -20,7 +21,7 @@ use bevy::prelude::{AssetServer, Entity, Font, Handle, Image, Resource, Vec2};
 use bevy::text::FontSource;
 use hiraku_lsp::{
     CompletionItem, Diagnostic, DocumentHighlight, DocumentKind, HighlightToken, HoverInfo,
-    LanguageService, NavigationLocation, Severity, is_builtin_uri,
+    LanguageService, NavigationLocation, Severity, TextTemplateSpan, is_builtin_uri,
 };
 use std::collections::{BTreeSet, HashMap};
 
@@ -142,6 +143,7 @@ pub(super) struct OpenCodeBuffer {
     pub(super) buffer: CodeBuffer,
     pub(super) diagnostics: Vec<Diagnostic>,
     pub(super) highlights: Vec<HighlightToken>,
+    pub(super) text_templates: Vec<TextTemplateSpan>,
     /// True when `LanguageService` holds the latest `buffer.text()` (full diagnostics & highlights).
     /// While `false` during rapid typing on large scripts, viewport highlighting uses fast
     /// `hiraku_lsp::highlight_range` until the short LSP debounce flushes.
@@ -664,6 +666,8 @@ pub struct ScriptEditorState {
 
     /// Discovered project `.hson` relative paths (e.g. `project.hson`, `characters/.../*.hson`).
     pub(super) project_hson_files: Vec<String>,
+    /// Project font asset paths synced from `EditorProject::assets.fonts` for `#family("` completion.
+    pub(super) project_fonts: Vec<String>,
     pub(super) hson_scan_revision: u64,
 
     pub(super) explorer_width: f32,
@@ -772,6 +776,7 @@ impl Default for ScriptEditorState {
             active_file: None,
             buffers: HashMap::new(),
             project_hson_files: Vec::new(),
+            project_fonts: Vec::new(),
             hson_scan_revision: u64::MAX,
             explorer_width: EXPLORER_DEFAULT_WIDTH,
             dragging_splitter: false,
@@ -929,7 +934,12 @@ impl ScriptEditorState {
             .service
             .update_for_editor(&path, kind, mod_name.as_deref(), &text);
         let new_diags = snap.diagnostics.clone();
-        let new_highlights = snap.highlights.clone();
+        let new_templates = snap.text_templates.clone();
+        let new_highlights = if kind == DocumentKind::Hks {
+            overlay_template_highlights(&text, snap.highlights.clone(), &new_templates)
+        } else {
+            snap.highlights.clone()
+        };
         let mut diag_counts_changed = false;
         if let Some(entry) = self.buffers.get_mut(&path) {
             let old_counts = diag_error_warn_counts(&entry.diagnostics);
@@ -937,6 +947,7 @@ impl ScriptEditorState {
             diag_counts_changed = old_counts != new_counts;
             entry.diagnostics = new_diags;
             entry.highlights = new_highlights;
+            entry.text_templates = new_templates;
             entry.lsp_synced = true;
             entry.diag_revision = entry.diag_revision.wrapping_add(1);
         }
@@ -1027,7 +1038,12 @@ impl ScriptEditorState {
                 .service
                 .update_for_editor(&rel, kind, mod_name.as_deref(), &source);
             let diagnostics = snap.diagnostics.clone();
-            let highlights = snap.highlights.clone();
+            let text_templates = snap.text_templates.clone();
+            let highlights = if kind == DocumentKind::Hks {
+                overlay_template_highlights(&source, snap.highlights.clone(), &text_templates)
+            } else {
+                snap.highlights.clone()
+            };
             let dirty = if is_builtin {
                 false
             } else {
@@ -1048,6 +1064,7 @@ impl ScriptEditorState {
                     buffer: buf,
                     diagnostics,
                     highlights,
+                    text_templates,
                     lsp_synced: true,
                     project_synced: true,
                     diag_revision: 1,

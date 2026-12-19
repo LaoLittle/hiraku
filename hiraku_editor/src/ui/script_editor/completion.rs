@@ -3,6 +3,7 @@ use super::components::{
 };
 use super::keyboard_ime::after_buffer_mutated;
 use super::state::ScriptEditorState;
+use super::template_support::{complete_in_template, cursor_has_template_completion_trigger};
 use super::text_layout::measure_line_byte_pos;
 use super::{CODE_GUTTER_WIDTH, CODE_LINE_HEIGHT, CODE_PAD_X, MAX_AUTOCOMPLETE_VISIBLE};
 use crate::layout::WorkbenchWorkspaceTab;
@@ -32,22 +33,47 @@ pub(super) fn refresh_lsp_completions(state: &mut ScriptEditorState, allow_empty
         state.completion_dirty = true;
         return;
     };
-    let Some((kind, cursor, text_len, prev_char, in_string_or_comment, in_destructure, lsp_synced)) =
-        state.buffers.get(&path).map(|e| {
-            let text = e.buffer.text();
-            let c = clamp_to_char_boundary(text, e.buffer.cursor);
-            let prev = text[..c].chars().next_back();
-            let in_lit = if e.lsp_synced {
-                cursor_in_string_or_comment(text, &e.highlights, c)
-            } else {
-                // Fast local range lex for string/comment detection without parsing the whole file.
-                let local_tokens = highlight_range(text, c.saturating_sub(256)..c.saturating_add(64));
-                cursor_in_string_or_comment(text, &local_tokens, c)
-            };
-            let in_destr = cursor_in_destructuring_import_line(text, c);
-            (e.kind, c, text.len(), prev, in_lit, in_destr, e.lsp_synced)
-        })
-    else {
+    let Some((
+        kind,
+        cursor,
+        text_len,
+        prev_char,
+        just_opened_interp,
+        maybe_template_or_interp_trigger,
+        in_string_or_comment,
+        in_destructure,
+        lsp_synced,
+    )) = state.buffers.get(&path).map(|e| {
+        let text = e.buffer.text();
+        let c = clamp_to_char_boundary(text, e.buffer.cursor);
+        let prev = text[..c].chars().next_back();
+        let line_start = text[..c].rfind('\n').map_or(0, |i| i + 1);
+        let before_line = &text[line_start..c];
+        let just_interp = before_line.ends_with("${") || before_line.ends_with('$');
+        let maybe_embedded = just_interp
+            || prev == Some('#')
+            || before_line.contains('$')
+            || before_line.contains('#');
+        let in_lit = if e.lsp_synced {
+            cursor_in_string_or_comment(text, &e.highlights, c)
+        } else {
+            // Fast local range lex for string/comment detection without parsing the whole file.
+            let local_tokens = highlight_range(text, c.saturating_sub(256)..c.saturating_add(64));
+            cursor_in_string_or_comment(text, &local_tokens, c)
+        };
+        let in_destr = cursor_in_destructuring_import_line(text, c);
+        (
+            e.kind,
+            c,
+            text.len(),
+            prev,
+            just_interp,
+            maybe_embedded,
+            in_lit,
+            in_destr,
+            e.lsp_synced,
+        )
+    }) else {
         state.completion.close();
         state.completion_dirty = true;
         return;
@@ -57,25 +83,55 @@ pub(super) fn refresh_lsp_completions(state: &mut ScriptEditorState, allow_empty
         state.completion_dirty = true;
         return;
     }
-    if !allow_empty_prefix && in_string_or_comment {
-        state.completion.close();
-        state.completion_dirty = true;
-        return;
-    }
 
-    let after_trigger = matches!(prev_char, Some('.') | Some('@')) || in_destructure;
+    let preliminary_trigger = matches!(prev_char, Some('.') | Some('@') | Some('#') | Some('$'))
+        || just_opened_interp
+        || in_destructure;
     // On very large files (> 8 KB) during rapid typing, only synchronously parse for completion
-    // on explicit `Ctrl+Space`, after `.` / `@`, inside `let .{ ... } =`, or when popup is open;
-    // ordinary identifier typing on huge files waits for the 160ms LSP debounce!
+    // on explicit `Ctrl+Space`, after `.` / `@` / `#` / `${`, inside `let .{ ... } =`, or when
+    // popup is open; ordinary identifier typing on huge files waits for the 160ms LSP debounce!
     if !lsp_synced {
-        if allow_empty_prefix || after_trigger || state.completion.open {
+        if allow_empty_prefix || preliminary_trigger || state.completion.open {
             state.ensure_active_lsp_synced();
+        } else if in_string_or_comment && !maybe_template_or_interp_trigger {
+            state.completion.close();
+            state.completion_dirty = true;
+            return;
         } else {
             return;
         }
     }
 
-    let items = state.service.complete(&path, cursor);
+    let in_template_trigger = state.buffers.get(&path).is_some_and(|e| {
+        cursor_has_template_completion_trigger(e.buffer.text(), cursor, &e.text_templates)
+    });
+    let in_interp = state.service.interpolation_at(&path, cursor).is_some() || just_opened_interp;
+    if !allow_empty_prefix && in_string_or_comment && !in_interp && !in_template_trigger {
+        state.completion.close();
+        state.completion_dirty = true;
+        return;
+    }
+
+    let after_trigger = preliminary_trigger || in_template_trigger;
+
+    let template_ctx = state
+        .buffers
+        .get(&path)
+        .map(|entry| (entry.buffer.text().to_string(), entry.text_templates.clone()));
+    let template_items = template_ctx.and_then(|(text, templates)| {
+        complete_in_template(
+            &text,
+            cursor,
+            &templates,
+            &mut state.service,
+            &path,
+            &state.project_fonts,
+        )
+    });
+    let items = match template_items {
+        Some(items) => items,
+        None => state.service.complete(&path, cursor),
+    };
     if items.is_empty() {
         state.completion.close();
         state.completion_dirty = true;
@@ -162,10 +218,16 @@ pub(super) fn cursor_in_string_or_comment(
                 if cursor < tok.span.end {
                     return true;
                 }
-                // Unclosed string literal (still being typed) ends at cursor without closing `"`.
+                // Unclosed string literal (still being typed) ends at cursor without closing quote.
                 if cursor == tok.span.end {
                     let slice = &text[tok.span.start..tok.span.end];
-                    let closed = slice.len() >= 2 && slice.ends_with('"') && !slice.ends_with("\\\"");
+                    let closed = slice.len() >= 2
+                        && ((slice.starts_with('"')
+                            && slice.ends_with('"')
+                            && !slice.ends_with("\\\""))
+                            || (slice.starts_with('\'')
+                                && slice.ends_with('\'')
+                                && !slice.ends_with("\\'")));
                     if !closed {
                         return true;
                     }

@@ -10,6 +10,7 @@ use super::lsp::{canonical_module_name, diag_error_warn_counts};
 use super::pointer_input::{compute_horizontal_scroll_metrics, compute_max_line_px};
 use super::state::ScriptEditorState;
 use super::tabs::format_active_code_buffer;
+use super::template_support::overlay_template_highlights;
 use super::text_layout::{hit_test_line_xy, measure_line_byte_pos};
 use super::{
     CODE_LINE_HEIGHT, CODE_PAD_X, CODE_PAD_Y, LARGE_SCRIPT_FAST_PATH_BYTES, LSP_DEBOUNCE_SECS,
@@ -593,8 +594,16 @@ pub(super) fn handle_code_editor_keyboard_and_ime(
                         mutated_text = true;
                         let in_destructure_line =
                             cursor_in_destructuring_import_line(entry.buffer.text(), entry.buffer.cursor);
+                        let before_cursor = &entry.buffer.text()[..entry.buffer.cursor];
+                        let just_opened_interp = txt == "{" && before_cursor.ends_with("${");
+                        let just_opened_family_quote =
+                            txt == "\"" && before_cursor.ends_with("#family(\"");
                         let trigger = txt == "."
                             || txt == "@"
+                            || txt == "#"
+                            || txt == "$"
+                            || just_opened_interp
+                            || just_opened_family_quote
                             || (in_destructure_line && (txt == "," || txt == "{" || txt == " "))
                             || txt
                                 .chars()
@@ -705,13 +714,19 @@ pub(super) fn after_buffer_mutated(
             .service
             .update_for_editor(&path, kind, mod_name.as_deref(), &text);
         let new_diags = snap.diagnostics.clone();
-        let new_highlights = snap.highlights.clone();
+        let new_templates = snap.text_templates.clone();
+        let new_highlights = if kind == DocumentKind::Hks {
+            overlay_template_highlights(&text, snap.highlights.clone(), &new_templates)
+        } else {
+            snap.highlights.clone()
+        };
         if let Some(entry) = state.buffers.get_mut(&path) {
             let old_counts = diag_error_warn_counts(&entry.diagnostics);
             let new_counts = diag_error_warn_counts(&new_diags);
             diag_counts_changed = old_counts != new_counts;
             entry.diagnostics = new_diags;
             entry.highlights = new_highlights;
+            entry.text_templates = new_templates;
             entry.lsp_synced = true;
             entry.diag_revision = entry.diag_revision.wrapping_add(1);
         }

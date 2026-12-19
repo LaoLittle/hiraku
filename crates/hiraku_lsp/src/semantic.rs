@@ -132,6 +132,11 @@ impl HirPass for TypedCalls {
                             }
                         }
                     }
+                    E::If { condition, then_block, else_block } => {
+                        pending.push(Node::Expr(condition));
+                        pending.push(Node::Block(then_block));
+                        pending.push(Node::Block(else_block));
+                    }
                     E::When { value, arms, .. } => {
                         pending.push(Node::Expr(value));
                         pending.extend(arms.iter().map(|arm| Node::Block(arm.body)));

@@ -204,6 +204,11 @@ impl Walker<'_> {
                     self.infer(value)?.as_str().trim_end_matches('?').into(),
                 ));
             }
+            E::If { then_block, else_block: Some(other), .. } => {
+                let yes = self.infer(then_block.tail_expression()?)?;
+                let no = self.infer(other.tail_expression()?)?;
+                return (yes == no).then_some(yes);
+            }
             E::Elvis { value, fallback } => {
                 return self.infer(fallback).or_else(|| self.infer(value));
             }
@@ -393,18 +398,6 @@ impl Walker<'_> {
                 self.expr(value, self.infer(target).as_ref(), None);
             }
             Stmt::Expr(e) | Stmt::Return { value: Some(e), .. } => self.expr(e, None, None),
-            Stmt::If {
-                condition,
-                then_block,
-                else_block,
-                ..
-            } => {
-                self.expr(condition, None, None);
-                self.block(then_block, &[]);
-                if let Some(body) = else_block {
-                    self.block(body, &[]);
-                }
-            }
             Stmt::While {
                 condition, body, ..
             } => {
@@ -451,6 +444,20 @@ impl Walker<'_> {
             | E::SafeMember { object, .. }
             | E::UnaryMinus(object)
             | E::Not(object) => self.expr(object, None, None),
+            E::If { condition, then_block, else_block } => {
+                self.expr(condition, None, None);
+                for branch in std::iter::once(then_block).chain(else_block) {
+                    for (index, stmt) in branch.statements.iter().enumerate() {
+                        if index + 1 == branch.statements.len()
+                            && let Stmt::Expr(tail) = stmt
+                        {
+                            self.expr(tail, expected, fallback);
+                        } else {
+                            self.statement(stmt, Some(branch.span));
+                        }
+                    }
+                }
+            }
             E::When { value, arms } => {
                 self.expr(value, None, None);
                 for arm in arms {
@@ -476,7 +483,10 @@ impl Walker<'_> {
                     self.expr(&field.value, None, None);
                 }
             }
-            E::String { env, .. } => {
+            E::String { env, interpolations, .. } => {
+                for expression in interpolations {
+                    self.expr(expression, None, None);
+                }
                 for reference in env {
                     self.expr(&reference.value, None, None);
                 }

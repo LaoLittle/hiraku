@@ -6,8 +6,10 @@ pub mod completion;
 pub mod highlight;
 pub mod hover;
 pub mod navigation;
+mod scope;
 pub mod semantic;
 pub mod service;
+pub mod strings;
 
 pub use analysis::{Analysis, Diagnostic, Severity};
 pub use builtins::{
@@ -21,6 +23,10 @@ pub use navigation::NavigationLocation;
 pub use service::{
     DocumentHighlight, DocumentHighlightKind, DocumentKind, DocumentSnapshot, DocumentSymbol,
     FoldingRange, LanguageService, SymbolKind, document_highlights_in_tree,
+};
+pub use strings::{
+    InterpolationKind, InterpolationSpan, StringDelimiter, TextTemplateSpan,
+    scan_string_interpolations,
 };
 use hiraku_script::{
     Stmt,

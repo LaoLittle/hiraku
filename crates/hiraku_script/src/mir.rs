@@ -636,24 +636,7 @@ impl<'types> MirBuilder<'types> {
                 then_block,
                 else_block,
             } => {
-                let condition = self.lower_expression(condition, errors)?;
-                let then_id = self.new_block();
-                let else_id = self.new_block();
-                let join_id = self.new_block();
-                self.current_block_mut().terminator = MirTerminator::Branch {
-                    condition,
-                    then_block: then_id,
-                    else_block: else_id,
-                };
-                self.current = then_id;
-                self.lower_block(then_block, errors);
-                self.jump_if_unset(join_id);
-                self.current = else_id;
-                if let Some(else_block) = else_block {
-                    self.lower_block(else_block, errors);
-                }
-                self.jump_if_unset(join_id);
-                self.current = join_id;
+                self.lower_if(condition, then_block, else_block, None, errors);
                 None
             }
             HirStmtKind::While { condition, body } => {
@@ -701,12 +684,72 @@ impl<'types> MirBuilder<'types> {
         }
     }
 
+    fn lower_if(
+        &mut self,
+        condition: &HirExpr<'_>,
+        then_block: &HirBlock<'_>,
+        else_block: Option<&HirBlock<'_>>,
+        dst: Option<VirtualRegister>,
+        errors: &mut Vec<MirLoweringError>,
+    ) {
+        let Some(condition) = self.lower_expression(condition, errors) else {
+            return;
+        };
+        let then_id = self.new_block();
+        let else_id = self.new_block();
+        let join = self.new_block();
+        self.current_block_mut().terminator = MirTerminator::Branch {
+            condition,
+            then_block: then_id,
+            else_block: else_id,
+        };
+        self.current = then_id;
+        self.lower_branch(then_block, dst, errors);
+        self.jump_if_unset(join);
+        self.current = else_id;
+        if let Some(block) = else_block {
+            self.lower_branch(block, dst, errors);
+        }
+        self.jump_if_unset(join);
+        self.current = join;
+    }
+
+    /// Only consumed tails bypass the statement event. A return, break or
+    /// continue already terminated this path and must not write the join value.
+    fn lower_branch(
+        &mut self,
+        block: &HirBlock<'_>,
+        dst: Option<VirtualRegister>,
+        errors: &mut Vec<MirLoweringError>,
+    ) {
+        if let Some(dst) = dst
+            && let Some((last, preceding)) = block.statements.split_last()
+            && let HirStmtKind::Expr(value) = last.kind
+        {
+            for statement in preceding {
+                self.lower_statement(statement, errors);
+            }
+            if matches!(self.current_block().terminator, MirTerminator::Unset)
+                && let Some(src) = self.lower_expression(value, errors)
+            {
+                self.push(MirInstruction::Move { dst, src });
+            }
+        } else {
+            self.lower_block(block, errors);
+        }
+    }
+
     fn lower_expression(
         &mut self,
         expression: &HirExpr<'_>,
         errors: &mut Vec<MirLoweringError>,
     ) -> Option<VirtualRegister> {
         match expression.kind {
+            HirExprKind::If { condition, then_block, else_block } => {
+                let dst = self.constant(MirConstant::Unit);
+                self.lower_if(condition, then_block, Some(else_block), Some(dst), errors);
+                Some(dst)
+            }
             HirExprKind::When {
                 value,
                 type_name,
@@ -744,19 +787,7 @@ impl<'types> MirBuilder<'types> {
                             initialize: true,
                         });
                     }
-                    for (index, statement) in arm.body.statements.iter().enumerate() {
-                        if !matches!(self.current_block().terminator, MirTerminator::Unset) {
-                            break;
-                        }
-                        if index + 1 == arm.body.statements.len() {
-                            if let HirStmtKind::Expr(value) = statement.kind {
-                                let value = self.lower_expression(value, errors)?;
-                                self.push(MirInstruction::Move { dst, src: value });
-                                continue;
-                            }
-                        }
-                        self.lower_statement(statement, errors);
-                    }
+                    self.lower_branch(arm.body, Some(dst), errors);
                     self.jump_if_unset(join);
                     self.current = next;
                 }

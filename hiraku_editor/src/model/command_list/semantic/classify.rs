@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::ops::Range;
 
-use hiraku_script::ast::{Argument, Block, Expr, ExprKind, ModuleAnchor, Stmt};
+use hiraku_script::ast::{Argument, Expr, ExprKind, ModuleAnchor, Stmt};
 
 use super::operations::{
     AudioActionCommand, BoundInvocation, CallArg, CatalogOperation, CompletionMode, DynamicCall,
@@ -724,33 +724,10 @@ fn walk_block(
             }
             out.push(sem);
         }
-        let mut nested = |block: &Block, handles: &mut HandleTypes| {
+        stmt.visit_blocks(|block, _| {
             let mut inner = handles.clone();
             walk_block(ctx, source, &block.statements, &mut inner, out);
-        };
-        match stmt {
-            Stmt::If {
-                then_block,
-                else_block,
-                ..
-            } => {
-                nested(then_block, handles);
-                if let Some(block) = else_block {
-                    nested(block, handles);
-                }
-            }
-            Stmt::While { body, .. } => nested(body, handles),
-            Stmt::Function { body, .. } => nested(body, handles),
-            Stmt::Expr(Expr {
-                kind:
-                    ExprKind::Call {
-                        trailing_block: Some(block),
-                        ..
-                    },
-                ..
-            }) => nested(block, handles),
-            _ => {}
-        }
+        });
     }
 }
 

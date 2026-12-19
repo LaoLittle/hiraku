@@ -62,7 +62,8 @@ fn sequence(
             continue;
         }
         let id = graph.nodes.len();
-        let span = span(stmt);
+        let span = hiraku_script::cst::statement_span(stmt);
+        let span = [span.start, span.end];
         graph.nodes.push(ResourceNode {
             span,
             images: BTreeSet::new(),
@@ -70,59 +71,62 @@ fn sequence(
             calls: BTreeSet::new(),
         });
         let mut shallow = stmt.clone();
-        let mut closures = Vec::new();
+        let mut flow = Flow::default();
         match &mut shallow {
-            Stmt::If {
-                condition,
-                then_block,
-                else_block,
-                ..
-            } => {
-                let yes = sequence(&then_block.statements, next, None, graph, resources)?;
-                let no = if let Some(body) = else_block {
-                    sequence(&body.statements, next, None, graph, resources)?
-                } else {
-                    next
-                };
-                graph.nodes[id].next = yes.into_iter().chain(no).collect();
-                then_block.statements.clear();
-                if let Some(body) = else_block {
-                    body.statements.clear();
-                }
-                prune(condition, &mut closures);
-            }
             Stmt::While {
                 condition, body, ..
             } => {
                 let enter = sequence(&body.statements, Some(id), None, graph, resources)?;
                 graph.nodes[id].next = enter.into_iter().chain(next).collect();
                 body.statements.clear();
-                prune(condition, &mut closures);
+                prune(condition, &mut flow);
             }
             Stmt::Return { value, .. } => {
                 graph.nodes[id].next.clear();
                 if let Some(value) = value {
-                    prune(value, &mut closures);
+                    prune(value, &mut flow);
                 }
             }
             Stmt::Global { value, .. } => {
                 if let Some(value) = value {
-                    prune(value, &mut closures);
+                    prune(value, &mut flow);
                 }
             }
-            Stmt::Expr(value) | Stmt::Let { value, .. } => prune(value, &mut closures),
+            Stmt::Expr(value) | Stmt::Let { value, .. } | Stmt::LetDestructure { value, .. } => prune(value, &mut flow),
             Stmt::Assign { target, value, .. } => {
-                prune(target, &mut closures);
-                prune(value, &mut closures);
+                prune(target, &mut flow);
+                prune(value, &mut flow);
             }
             _ => (),
         }
         let (images, calls) = resources(&shallow)?;
         graph.nodes[id].images = images;
         graph.nodes[id].calls = calls;
+        // Unlike a callback, an if always selects exactly one path. Join
+        // its arms at the next operand (or the statement continuation).
+        for branch in flow.branches.into_iter().rev() {
+            let successors = std::mem::take(&mut graph.nodes[id].next);
+            let join = match successors.as_slice() {
+                [] => None,
+                [only] => Some(*only),
+                _ => {
+                    let join = graph.nodes.len();
+                    graph.nodes.push(ResourceNode {
+                        span: branch.span,
+                        images: BTreeSet::new(),
+                        next: successors,
+                        calls: BTreeSet::new(),
+                    });
+                    Some(join)
+                }
+            };
+            let yes = sequence(&branch.then_stmts, join, None, graph, resources)?;
+            let no = sequence(&branch.else_stmts, join, None, graph, resources)?;
+            graph.nodes[id].next = yes.into_iter().chain(no).collect();
+        }
         // Closures are possible execution paths, not eagerly evaluated values.
         // Parent continuation is retained as another possible path.
-        for closure in closures {
+        for closure in flow.closures {
             if let Some(entry) = sequence(&closure.statements, None, None, graph, resources)? {
                 graph.nodes[id].next.push(entry);
             }
@@ -132,40 +136,37 @@ fn sequence(
     Ok(next)
 }
 
-fn span(stmt: &Stmt) -> [usize; 2] {
-    let span = match stmt {
-        Stmt::Expr(expr) => expr.span,
-        Stmt::Return { span, .. }
-        | Stmt::Property { span, .. }
-        | Stmt::Extend { span, .. }
-        | Stmt::Protocol { span, .. }
-        | Stmt::TypeAlias { span, .. }
-        | Stmt::Struct { span, .. }
-        | Stmt::Enum { span, .. }
-        | Stmt::Function { span, .. }
-        | Stmt::Let { span, .. }
-        | Stmt::LetDestructure { span, .. }
-        | Stmt::Global { span, .. }
-        | Stmt::Assign { span, .. }
-        | Stmt::If { span, .. }
-        | Stmt::While { span, .. }
-        | Stmt::Break { span }
-        | Stmt::Continue { span } => *span,
-    };
-    [span.start, span.end]
+#[derive(Default)]
+struct Flow {
+    branches: Vec<Branch>,
+    closures: Vec<Block>,
 }
 
-fn prune(expr: &mut Expr, closures: &mut Vec<Block>) {
+struct Branch {
+    span: [usize; 2],
+    then_stmts: Vec<Stmt>,
+    else_stmts: Vec<Stmt>,
+}
+
+fn prune(expr: &mut Expr, flow: &mut Flow) {
     match &mut expr.kind {
+        ExprKind::If { condition, then_block, else_block } => {
+            prune(condition, flow);
+            flow.branches.push(Branch {
+                span: [expr.span.start, expr.span.end],
+                then_stmts: std::mem::take(&mut then_block.statements),
+                else_stmts: else_block.take().map_or_else(Vec::new, |block| block.statements),
+            });
+        }
         ExprKind::When { value, arms } => {
-            prune(value, closures);
+            prune(value, flow);
             for arm in arms {
-                closures.push(arm.body.clone());
+                flow.closures.push(arm.body.clone());
                 arm.body.statements.clear();
             }
         }
         ExprKind::Lambda { body, .. } | ExprKind::Block(body) => {
-            closures.push(body.clone());
+            flow.closures.push(body.clone());
             body.statements.clear();
         }
         ExprKind::Call {
@@ -174,12 +175,12 @@ fn prune(expr: &mut Expr, closures: &mut Vec<Block>) {
             trailing_block,
             ..
         } => {
-            prune(callee, closures);
+            prune(callee, flow);
             for arg in arguments {
-                prune(&mut arg.value, closures);
+                prune(&mut arg.value, flow);
             }
             if let Some(body) = trailing_block.take() {
-                closures.push(body);
+                flow.closures.push(body);
             }
         }
         ExprKind::Member { object, .. }
@@ -187,23 +188,24 @@ fn prune(expr: &mut Expr, closures: &mut Vec<Block>) {
         | ExprKind::UnaryMinus(object)
         | ExprKind::Not(object)
         | ExprKind::NonNull(object)
-        | ExprKind::Cast { value: object, .. } => prune(object, closures),
+        | ExprKind::Cast { value: object, .. } => prune(object, flow),
         ExprKind::Binary { left, right, .. }
         | ExprKind::Elvis {
             value: left,
             fallback: right,
         } => {
-            prune(left, closures);
-            prune(right, closures);
+            prune(left, flow);
+            prune(right, flow);
         }
-        ExprKind::Tuple(values) | ExprKind::List(values) => {
+        ExprKind::String { interpolations: values, .. }
+        | ExprKind::Tuple(values) | ExprKind::List(values) => {
             for value in values {
-                prune(value, closures);
+                prune(value, flow);
             }
         }
         ExprKind::StructLiteral(fields) | ExprKind::TypedStructLiteral { fields, .. } => {
             for field in fields {
-                prune(&mut field.value, closures);
+                prune(&mut field.value, flow);
             }
         }
         _ => (),
@@ -213,6 +215,39 @@ fn prune(expr: &mut Expr, closures: &mut Vec<Block>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn value_branches_join_the_next_statement_and_do_not_fall_through_return() {
+        let script = r#"
+            fn choose(flag: Bool) -> String {
+                return if flag { bg("alice"); "a" } else { bg("bob"); "b" }
+                bg("unreachable")
+            }
+            let label = show(if ready() { bg("alice"); 1 } else { bg("bob"); 2 })
+            bg("end")
+        "#;
+        let mut docs = BTreeMap::from([("entry.hks".into(), script.into())]);
+        for id in ["alice", "bob", "end", "unreachable"] {
+            docs.insert(format!("{id}.texture.hson"), format!(".{{ name: \"{id}\", image: \"{id}.png\" }}"));
+        }
+        let manifest = analyze(&docs).unwrap();
+        let graph = &manifest.windows["entry.hks"];
+        for (entry, is_return) in [(graph.entry.unwrap(), false), (graph.functions["choose"], true)] {
+            let split = &graph.nodes[entry];
+            assert!(split.images.is_empty());
+            assert_eq!(split.next.len(), 2);
+            for (id, image) in split.next.iter().zip(["alice.png", "bob.png"]) {
+                let arm = &graph.nodes[*id];
+                assert_eq!(arm.images, BTreeSet::from([image.into()]));
+                let tail = &graph.nodes[arm.next[0]];
+                if is_return {
+                    assert!(tail.next.is_empty());
+                } else {
+                    assert_eq!(graph.nodes[tail.next[0]].images, BTreeSet::from(["end.png".into()]));
+                }
+            }
+        }
+    }
 
     #[test]
     fn branches_closures_and_function_bodies_have_independent_resource_nodes() {

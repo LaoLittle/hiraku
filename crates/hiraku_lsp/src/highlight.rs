@@ -265,6 +265,17 @@ fn find_block_comment_close(source: &str, start: usize, limit: usize, mut depth:
 }
 
 fn highlight_slice_tokens(source: &str, tokens: &[SyntaxToken]) -> Vec<HighlightToken> {
+    let mut out = Vec::with_capacity(tokens.len() / 2 + 8);
+    highlight_slice_tokens_with_depth(source, tokens, &mut out, 0);
+    out
+}
+
+fn highlight_slice_tokens_with_depth(
+    source: &str,
+    tokens: &[SyntaxToken],
+    out: &mut Vec<HighlightToken>,
+    depth: u8,
+) {
     // Collect non-trivia tokens once for O(1) lookbehind / lookahead without an `Option` map.
     let mut non_trivia: Vec<&SyntaxToken> = Vec::with_capacity(tokens.len() / 2 + 4);
     for token in tokens {
@@ -273,7 +284,6 @@ fn highlight_slice_tokens(source: &str, tokens: &[SyntaxToken]) -> Vec<Highlight
         }
     }
 
-    let mut out = Vec::with_capacity(non_trivia.len() + 8);
     let mut nt_pos = 0usize;
 
     for token in tokens {
@@ -298,7 +308,7 @@ fn highlight_slice_tokens(source: &str, tokens: &[SyntaxToken]) -> Vec<Highlight
             }
             TokenKind::Literal { kind, suffix_start } => match kind {
                 LiteralKind::Str { .. } | LiteralKind::RawStr { .. } => {
-                    emit_string_with_interpolations(source, token.span, &mut out);
+                    emit_string_with_interpolations_depth(source, token.span, out, depth);
                 }
                 LiteralKind::Char { .. } | LiteralKind::Byte { .. } => {
                     out.push(HighlightToken {
@@ -407,8 +417,6 @@ fn highlight_slice_tokens(source: &str, tokens: &[SyntaxToken]) -> Vec<Highlight
             }
         }
     }
-
-    out
 }
 
 fn is_trivia(kind: TokenKind) -> bool {
@@ -594,60 +602,70 @@ fn classify_ident(
     HighlightKind::Variable
 }
 
-/// Splits a string literal token into `String` segments and `${...}` `StringInterpolation`
-/// segments so template interpolations stand out visually in the code editor.
-fn emit_string_with_interpolations(
+/// Splits a string literal token into `String` segments, `${` / `}` `StringInterpolation`
+/// delimiters, and recursively highlighted HirakuScript tokens inside each `${...}` expression.
+fn emit_string_with_interpolations_depth(
     source: &str,
     span: Span,
     out: &mut Vec<HighlightToken>,
+    depth: u8,
 ) {
-    let slice = &source[span.start..span.end];
-    let bytes = slice.as_bytes();
-    let mut seg_start = 0usize;
-    let mut i = 0usize;
-
-    while i < bytes.len() {
-        if bytes[i] == b'\\' && i + 1 < bytes.len() {
-            i += 2;
-            continue;
-        }
-        if bytes[i] == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
-            if seg_start < i {
-                out.push(HighlightToken {
-                    span: Span::new_with_end(span.start + seg_start, span.start + i),
-                    kind: HighlightKind::String,
-                });
-            }
-            let interp_start = i;
-            i += 2;
-            let mut depth = 1usize;
-            while i < bytes.len() && depth > 0 {
-                match bytes[i] {
-                    b'\\' if i + 1 < bytes.len() => i += 2,
-                    b'{' => {
-                        depth += 1;
-                        i += 1;
-                    }
-                    b'}' => {
-                        depth -= 1;
-                        i += 1;
-                    }
-                    _ => i += 1,
-                }
-            }
-            out.push(HighlightToken {
-                span: Span::new_with_end(span.start + interp_start, span.start + i),
-                kind: HighlightKind::StringInterpolation,
-            });
-            seg_start = i;
-            continue;
-        }
-        i += 1;
+    let interps = crate::strings::scan_string_interpolations(source, span);
+    if interps.is_empty() {
+        out.push(HighlightToken {
+            span,
+            kind: HighlightKind::String,
+        });
+        return;
     }
 
-    if seg_start < bytes.len() {
+    let mut seg_start = span.start;
+    for interp in interps {
+        if seg_start < interp.open_start {
+            out.push(HighlightToken {
+                span: Span::new_with_end(seg_start, interp.open_start),
+                kind: HighlightKind::String,
+            });
+        }
         out.push(HighlightToken {
-            span: Span::new_with_end(span.start + seg_start, span.end),
+            span: Span::new_with_end(interp.open_start, interp.inner_start),
+            kind: HighlightKind::StringInterpolation,
+        });
+        if interp.inner_start < interp.inner_end {
+            if depth < 8 {
+                let inner_src = &source[interp.inner_start..interp.inner_end];
+                let inner_tree = SyntaxTree::parse(inner_src);
+                let mut inner_tokens = Vec::new();
+                highlight_slice_tokens_with_depth(
+                    inner_src,
+                    &inner_tree.tokens,
+                    &mut inner_tokens,
+                    depth + 1,
+                );
+                for mut tok in inner_tokens {
+                    tok.span.start += interp.inner_start;
+                    tok.span.end += interp.inner_start;
+                    out.push(tok);
+                }
+            } else {
+                out.push(HighlightToken {
+                    span: Span::new_with_end(interp.inner_start, interp.inner_end),
+                    kind: HighlightKind::StringInterpolation,
+                });
+            }
+        }
+        if interp.terminated && interp.inner_end < interp.close_end {
+            out.push(HighlightToken {
+                span: Span::new_with_end(interp.inner_end, interp.close_end),
+                kind: HighlightKind::StringInterpolation,
+            });
+        }
+        seg_start = interp.close_end;
+    }
+
+    if seg_start < span.end {
+        out.push(HighlightToken {
+            span: Span::new_with_end(seg_start, span.end),
             kind: HighlightKind::String,
         });
     }
@@ -680,7 +698,9 @@ mod tests {
         assert_eq!(find("char"), Some(HighlightKind::Function));
         assert_eq!(find("pose"), Some(HighlightKind::Method));
         assert_eq!(find("0.5"), Some(HighlightKind::Number));
-        assert_eq!(find("${name}"), Some(HighlightKind::StringInterpolation));
+        assert_eq!(find("${"), Some(HighlightKind::StringInterpolation));
+        assert_eq!(find("name"), Some(HighlightKind::Variable));
+        assert_eq!(find("}"), Some(HighlightKind::StringInterpolation));
         assert_eq!(find("500ms"), Some(HighlightKind::Duration));
 
         // Sorted, non-overlapping, valid UTF-8 boundaries.

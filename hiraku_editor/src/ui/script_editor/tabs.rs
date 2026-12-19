@@ -6,6 +6,7 @@ use super::explorer::active_palette;
 use super::keyboard_ime::sync_edit_to_project;
 use super::lsp::canonical_module_name;
 use super::state::ScriptEditorState;
+use super::template_support::overlay_template_highlights;
 use crate::icons;
 use crate::icons::Icon;
 use crate::layout::WorkbenchWorkspaceTab;
@@ -176,10 +177,16 @@ pub(super) fn format_active_code_buffer(state: &mut ScriptEditorState, project: 
                     .service
                     .update_for_editor(&path, kind, mod_name.as_deref(), &updated);
                 let new_diags = snap.diagnostics.clone();
-                let new_highlights = snap.highlights.clone();
+                let new_templates = snap.text_templates.clone();
+                let new_highlights = if kind == DocumentKind::Hks {
+                    overlay_template_highlights(&updated, snap.highlights.clone(), &new_templates)
+                } else {
+                    snap.highlights.clone()
+                };
                 if let Some(entry) = state.buffers.get_mut(&path) {
                     entry.diagnostics = new_diags;
                     entry.highlights = new_highlights;
+                    entry.text_templates = new_templates;
                     entry.lsp_synced = true;
                     entry.diag_revision = entry.diag_revision.wrapping_add(1);
                     if kind == DocumentKind::Hks {
