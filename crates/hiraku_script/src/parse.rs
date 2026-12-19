@@ -356,7 +356,24 @@ impl<'a> TokenAdapter<'a> {
                         continue;
                     }
                     match decode_raw_string(self.source, span) {
-                        Ok(value) => TokenKind::String(value),
+                        Ok(value) => {
+                            let value = if self.template_expressions {
+                                match desugar_raw_string_interpolations(&value) {
+                                    Ok(desugared) => desugared,
+                                    Err(message) => {
+                                        errors.push(ParseError {
+                                            kind: ParseErrorKind::Syntax,
+                                            message,
+                                            span,
+                                        });
+                                        continue;
+                                    }
+                                }
+                            } else {
+                                value
+                            };
+                            TokenKind::String(value)
+                        }
                         Err(error) => {
                             errors.push(error);
                             continue;
@@ -546,18 +563,94 @@ fn unescape_string(
         return Ok(value);
     }
     let mut value = String::new();
-    let mut literal_start = 0;
-    let mut cursor = 0;
-    while let Some(relative_start) = source[cursor..].find("${") {
-        let start = cursor + relative_start;
-        unescape_string_segment(&source[literal_start..start], &mut value, single_quotes)?;
-        let end = template_expression_end(source, start + 2)
-            .ok_or_else(|| "unterminated template expression".to_string())?;
-        value.push_str(&source[start..=end]);
-        cursor = end + 1;
-        literal_start = cursor;
+    let bytes = source.as_bytes();
+    let mut literal_start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            if bytes[i + 1] == b'$' {
+                unescape_string_segment(&source[literal_start..i], &mut value, single_quotes)?;
+                if i + 2 < bytes.len() && bytes[i + 2] == b'{' {
+                    // Emit a literal `$` interpolation piece so downstream `${` scanning
+                    // yields a literal `${` without interpreting the following braces.
+                    value.push_str("${\"$\"}");
+                } else {
+                    value.push('$');
+                }
+                i += 2;
+                literal_start = i;
+                continue;
+            }
+            let next_len = source[i + 1..].chars().next().map_or(1, char::len_utf8);
+            i += 1 + next_len;
+            continue;
+        }
+        if bytes[i] == b'$' && i + 1 < bytes.len() {
+            if bytes[i + 1] == b'{' {
+                unescape_string_segment(&source[literal_start..i], &mut value, single_quotes)?;
+                let end = template_expression_end(source, i + 2)
+                    .ok_or_else(|| "unterminated template expression".to_string())?;
+                value.push_str(&source[i..=end]);
+                i = end + 1;
+                literal_start = i;
+                continue;
+            }
+            if let Some(ident_len) =
+                crate::lex::shorthand_interpolation_ident_len(&source[i + 1..])
+            {
+                unescape_string_segment(&source[literal_start..i], &mut value, single_quotes)?;
+                let end = i + 1 + ident_len;
+                value.push_str("${");
+                value.push_str(&source[i + 1..end]);
+                value.push('}');
+                i = end;
+                literal_start = i;
+                continue;
+            }
+        }
+        let ch_len = source[i..].chars().next().map_or(1, char::len_utf8);
+        i += ch_len;
     }
     unescape_string_segment(&source[literal_start..], &mut value, single_quotes)?;
+    Ok(value)
+}
+
+fn desugar_raw_string_interpolations(source: &str) -> Result<String, String> {
+    if !source.contains('$') {
+        return Ok(source.to_owned());
+    }
+    let mut value = String::with_capacity(source.len());
+    let bytes = source.as_bytes();
+    let mut literal_start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'$' && i + 1 < bytes.len() {
+            if bytes[i + 1] == b'{' {
+                value.push_str(&source[literal_start..i]);
+                let end = template_expression_end(source, i + 2)
+                    .ok_or_else(|| "unterminated template expression".to_string())?;
+                value.push_str(&source[i..=end]);
+                i = end + 1;
+                literal_start = i;
+                continue;
+            }
+            if let Some(ident_len) =
+                crate::lex::shorthand_interpolation_ident_len(&source[i + 1..])
+            {
+                value.push_str(&source[literal_start..i]);
+                let end = i + 1 + ident_len;
+                value.push_str("${");
+                value.push_str(&source[i + 1..end]);
+                value.push('}');
+                i = end;
+                literal_start = i;
+                continue;
+            }
+        }
+        let ch_len = source[i..].chars().next().map_or(1, char::len_utf8);
+        i += ch_len;
+    }
+    value.push_str(&source[literal_start..]);
     Ok(value)
 }
 

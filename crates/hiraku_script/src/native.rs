@@ -1251,8 +1251,8 @@ pub struct HksBinding<T> {
 }
 
 /// A native parameter which accepts either an immediate `T` or an explicit
-/// HKS `Binding<T>`. This keeps static builder calls concise while making live
-/// reevaluation visible at the call site through `$name` / `${expr}`.
+/// HKS `Binding<T>`. This keeps static builder calls concise while allowing
+/// callers to pass reactive getter/setter closures when needed.
 #[derive(Clone, Debug, PartialEq)]
 pub enum HksBindable<T> {
     Value(T),

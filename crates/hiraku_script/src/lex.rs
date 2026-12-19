@@ -337,6 +337,28 @@ pub fn is_ident(string: &str) -> bool {
     }
 }
 
+/// If `rest` begins with a valid identifier (`is_id_start` followed by eager `is_id_continue`),
+/// returns its UTF-8 byte length.
+///
+/// Shared by `$ident` string interpolation scanning in the compiler and LSP so both eagerly
+/// consume the exact same Unicode identifier boundary (matching Kotlin's `"你好$a你好"` -> `a你好`).
+pub fn shorthand_interpolation_ident_len(rest: &str) -> Option<usize> {
+    let mut chars = rest.chars();
+    let first = chars.next()?;
+    if !is_id_start(first) {
+        return None;
+    }
+    let mut len = first.len_utf8();
+    for ch in chars {
+        if is_id_continue(ch) {
+            len += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    Some(len)
+}
+
 // Fixed storage keeps nested template strings off the native call stack.
 #[derive(Clone, Copy)]
 enum StringFrame {

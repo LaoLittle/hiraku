@@ -156,6 +156,7 @@ fn scan_escape(chars: &mut Chars<'_>, is_byte: bool) -> Result<char, EscapeError
         't' => '\t',
         '\\' => '\\',
         '\'' => '\'',
+        '$' => '$',
         '0' => '\0',
 
         'x' => {
