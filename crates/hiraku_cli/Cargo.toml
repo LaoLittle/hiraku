@@ -14,7 +14,7 @@ uastc = ["hiraku-tools/uastc"]
 tempfile = "3.27.0"
 
 [dependencies]
-hiraku-tools = { path = "../hiraku_tools", version = "0.3.0", default-features = false }
+hiraku-tools = { workspace = true, default-features = false }
 clap = { version = "4.6.6", features = ["derive"] }
 hiraku-hdp.workspace = true
 hiraku-script.workspace = true

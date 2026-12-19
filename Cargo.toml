@@ -25,7 +25,7 @@ members = [
 exclude = ["patches/wgpu-hal"]
 
 [workspace.package]
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 authors = ["LaoLittle"]
 license = "MIT OR Apache-2.0"
@@ -47,23 +47,23 @@ uuid = "1.26.0"
 
 [workspace.dependencies.hiraku-engine]
 path = "crates/hiraku_engine"
-version = "0.3.0"
+version = "0.4.0"
 
 [workspace.dependencies.hiraku-errors]
 path = "crates/hiraku_errors"
-version = "0.3.0"
+version = "0.4.0"
 
 [workspace.dependencies.hiraku-hdp]
 path = "crates/hiraku_hdp"
-version = "0.3.0"
+version = "0.4.0"
 
 [workspace.dependencies.hiraku-ipc]
 path = "crates/hiraku_ipc"
-version = "0.3.0"
+version = "0.4.0"
 
 [workspace.dependencies.hiraku-lsp]
 path = "crates/hiraku_lsp"
-version = "0.3.0"
+version = "0.4.0"
 
 [workspace.dependencies.hiraku-codec]
 package = "wcodecs"
@@ -71,43 +71,43 @@ git = "https://github.com/LaoLittle/wcodecs"
 
 [workspace.dependencies.hiraku-script]
 path = "crates/hiraku_script"
-version = "0.3.0"
+version = "0.4.0"
 
 [workspace.dependencies.hiraku-script-derive]
 path = "crates/hiraku_script_derive"
-version = "0.3.0"
+version = "0.4.0"
 
 [workspace.dependencies.hiraku-storage]
 path = "crates/hiraku_storage"
-version = "0.3.0"
+version = "0.4.0"
 
 [workspace.dependencies.hiraku-video]
 path = "crates/hiraku_video"
-version = "0.3.0"
+version = "0.4.0"
 
 [workspace.dependencies.hiraku-sprite3d]
 path = "crates/hiraku_sprite3d"
-version = "0.3.0"
+version = "0.4.0"
 
 [workspace.dependencies.hiraku-ui]
 path = "crates/hiraku_ui"
-version = "0.3.0"
+version = "0.4.0"
 
 [workspace.dependencies.hiraku-uastc]
 path = "crates/hiraku_uastc"
-version = "0.3.0"
+version = "0.4.0"
 
 [workspace.dependencies.hiraku-uastc-build]
 path = "crates/hiraku_uastc/build"
-version = "0.3.0"
+version = "0.4.0"
 
 [workspace.dependencies.hiraku-tools]
 path = "crates/hiraku_tools"
-version = "0.3.0"
+version = "0.4.0"
 
 [workspace.dependencies.hiraku-text]
 path = "crates/hiraku_text"
-version = "0.3.0"
+version = "0.4.0"
 
 [workspace.dependencies.bevy]
 version = "0.20"
