@@ -1,8 +1,6 @@
 use super::components::{
-    CharComposerScrollArea, CharComposerScrollContent, ComposerConditionalSection,
-    ComposerDynamicContainer, ComposerDynamicLabel, ComposerInput, ComposerInputKind,
-    ComposerTabVisual, DeleteExprAction, DeletePartAction, DuplicatePartAction,
-    FilterExprPartsSlotAction, FilterPartsSlotAction, PickPartSlotAction, PickPartTexAction,
+    ComposerConditionalSection, ComposerDynamicContainer, ComposerDynamicLabel, ComposerInput,
+    ComposerInputKind, ComposerTabVisual, DeleteExprAction, DeletePartAction, DuplicatePartAction,
     RemoveSlotAction, SelectExprAction, SelectPartForEditAction, SetExprClearSlotAction,
     ToggleExprBasisAction, ToggleExprDefaultAction, ToggleExprNestedAction, ToggleExprPartAction,
 };
@@ -14,28 +12,30 @@ use super::expressions::{
 use super::gltf_video::{rebuild_gltf_composer_ui, rebuild_video_poses_composer_ui};
 use super::motions::rebuild_motions_composer_ui;
 use super::parts::{
-    on_delete_part_press, on_duplicate_part_press, on_filter_expr_parts_slot_press,
-    on_filter_parts_slot_press, on_pick_part_slot_press, on_pick_part_tex_press,
-    on_remove_slot_press, on_select_part_for_edit_press,
+    SLOT_ALL_ID, SLOT_NONE_ID, on_delete_part_press, on_duplicate_part_press,
+    on_filter_expr_parts_slot_selected, on_filter_parts_slot_selected,
+    on_pick_part_slot_selected, on_pick_part_tex_activated, on_remove_slot_press,
+    on_select_part_for_edit_press,
 };
 use super::state::{
     CharComposerTab, CharRightMode, CharacterComposerState, MAX_QUICK_TEXTURE_CHIPS,
     MAX_VISIBLE_COMPOSER_CHIPS, PartMaskEditorMode, PartSourceMode,
 };
 use crate::icons::{self, Icon};
-use crate::layout::{Tooltip, WorkbenchWorkspaceTab};
+use crate::layout::Tooltip;
 use crate::model::EditorProject;
 use crate::model::character_doc::{
     ActorKind, CharacterPartDoc, PartBlendMode, PartMaskKind,
 };
 use crate::theme::colors;
 use crate::ui::character_preview::{CharLayersScrollArea, CharacterPreviewState};
-use crate::ui::multi_window::{DetachablePanel, MultiWindowManager};
+use crate::ui::widgets::{
+    FormRowLayout, PillBadgeSpec, PillTone, QuickPickItem, SegmentOption, ValidationState,
+    spawn_form_row, spawn_pill_badge, spawn_quick_pick_chips, spawn_segmented_chips,
+};
 use bevy::ecs::system::SystemParam;
 use bevy::feathers::constants::fonts;
-use bevy::input::mouse::{MouseScrollUnit, MouseWheel};
 use bevy::picking::cursor::EntityCursor;
-use bevy::picking::hover::HoverMap;
 use bevy::prelude::*;
 use bevy::text::{EditableText, FontSourceTemplate, TextEdit};
 use bevy::window::{RequestRedraw, SystemCursorIcon};
@@ -43,55 +43,6 @@ use bevy::window::{RequestRedraw, SystemCursorIcon};
 // ---------------------------------------------------------------------------
 // Systems
 // ---------------------------------------------------------------------------
-
-pub(super) fn handle_composer_scroll(
-    workspace_tab: Res<WorkbenchWorkspaceTab>,
-    multi_window: Res<MultiWindowManager>,
-    composer: Res<CharacterComposerState>,
-    hover_map: Res<HoverMap>,
-    parents: Query<&ChildOf>,
-    mut wheel: MessageReader<MouseWheel>,
-    mut q_scroll: Query<(Entity, &ComputedNode, &mut ScrollPosition), With<CharComposerScrollArea>>,
-    q_body: Query<&ComputedNode, (With<CharComposerScrollContent>, Without<CharComposerScrollArea>)>,
-    mut redraw: MessageWriter<RequestRedraw>,
-) {
-    let visible = *workspace_tab == WorkbenchWorkspaceTab::Characters
-        || multi_window.is_detached(DetachablePanel::Characters);
-    if !visible || composer.right_mode != CharRightMode::Composer {
-        return;
-    }
-    let mut delta_y = 0.0f32;
-    for ev in wheel.read() {
-        delta_y += match ev.unit {
-            MouseScrollUnit::Line => ev.y * 28.0,
-            MouseScrollUnit::Pixel => ev.y,
-        };
-    }
-    if delta_y.abs() < f32::EPSILON {
-        return;
-    }
-    let Ok((scroll_ent, scroll_comp, mut scroll_pos)) = q_scroll.single_mut() else {
-        return;
-    };
-    let hovered = hover_map.values().any(|map| {
-        map.keys()
-            .any(|&e| e == scroll_ent || parents.iter_ancestors(e).any(|a| a == scroll_ent))
-    });
-    if hovered {
-        let vp_h = (scroll_comp.size().y * scroll_comp.inverse_scale_factor() - 16.0).max(1.0);
-        let content_h = q_body
-            .single()
-            .ok()
-            .map(|b| b.size().y * b.inverse_scale_factor())
-            .unwrap_or(0.0);
-        let max_scroll = (content_h - vp_h).max(0.0);
-        let next = (scroll_pos.y - delta_y).clamp(0.0, max_scroll);
-        if (next - scroll_pos.y).abs() > 0.01 {
-            scroll_pos.y = next;
-            redraw.write(RequestRedraw);
-        }
-    }
-}
 
 pub(super) fn sync_character_composer_doc(
     project: Res<EditorProject>,
@@ -577,155 +528,100 @@ pub(super) fn rebuild_character_composer_ui(
     if composer.part_source_mode == PartSourceMode::Texture
         && let Some(tex_ent) = container_of(ComposerDynamicContainer::PartTexQuickList)
     {
-        for tex_id in project
+        let items: Vec<QuickPickItem> = project
             .assets
             .matching_texture_ids(&composer.part_texture, MAX_QUICK_TEXTURE_CHIPS)
-        {
-            let active = tex_id == composer.part_texture;
-            let owned_id = tex_id.to_string();
-            let label = owned_id.clone();
-            let chip = commands
-                .spawn_scene(bsn! {
-                    Node {
-                        padding: UiRect::axes(px(5), px(2)),
-                        border: UiRect::all(px(1)),
-                        border_radius: BorderRadius::all(px(3)),
-                    }
-                    PickPartTexAction({owned_id})
-                    BackgroundColor({if active { colors::TAB_ACTIVE_BG } else { colors::PANEL_BG }})
-                    BorderColor::all(if active { colors::TAB_ACTIVE_BORDER } else { colors::PANEL_BORDER })
-                    EntityCursor::System(SystemCursorIcon::Pointer)
-                    on(on_pick_part_tex_press)
-                    Children [
-                        Text({label})
-                        TextFont {
-                            font: FontSourceTemplate::Handle(fonts::MONO),
-                            font_size: FontSize::Px(9.5),
-                        }
-                        TextColor({if active { colors::TEXT_PRIMARY } else { colors::TEXT_MUTED }})
-                        Pickable::IGNORE
-                    ]
-                })
-                .id();
-            commands.entity(tex_ent).add_child(chip);
+            .into_iter()
+            .map(|tex_id| QuickPickItem {
+                value: tex_id.to_string(),
+                label: tex_id.to_string(),
+                badge: (tex_id == composer.part_texture).then(|| "active".to_string()),
+            })
+            .collect();
+        if !items.is_empty() {
+            commands.queue(move |world: &mut World| {
+                if world.get_entity(tex_ent).is_ok() {
+                    let group = spawn_quick_pick_chips(world, tex_ent, &items);
+                    world.entity_mut(group).observe(on_pick_part_tex_activated);
+                }
+            });
         }
     }
 
-    // 3. Part slot selector pills (None + declared slots)
+    // 3. Part slot selector pills (None + declared slots) in a shared FormRow
     if let Some(slot_pick_ent) = container_of(ComposerDynamicContainer::PartSlotList) {
-        let none_active = composer.part_slot.trim().is_empty();
-        let none_chip = commands
-            .spawn_scene(bsn! {
-                Node {
-                    padding: UiRect::axes(px(6), px(2)),
-                    border: UiRect::all(px(1)),
-                    border_radius: BorderRadius::all(px(4)),
-                }
-                PickPartSlotAction({String::new()})
-                BackgroundColor({if none_active { colors::TAB_ACTIVE_BG } else { colors::PANEL_BG }})
-                BorderColor::all(if none_active { colors::TAB_ACTIVE_BORDER } else { colors::PANEL_BORDER })
-                EntityCursor::System(SystemCursorIcon::Pointer)
-                on(on_pick_part_slot_press)
-                Children [
-                    Text("slot: none")
-                    TextFont {
-                        font: FontSourceTemplate::Handle(fonts::MONO),
-                        font_size: FontSize::Px(10.0),
-                    }
-                    TextColor({if none_active { colors::TEXT_PRIMARY } else { colors::TEXT_MUTED }})
-                    Pickable::IGNORE
-                ]
-            })
-            .id();
-        commands.entity(slot_pick_ent).add_child(none_chip);
-
+        let selected_slot = if composer.part_slot.trim().is_empty() {
+            SLOT_NONE_ID.to_string()
+        } else {
+            composer.part_slot.clone()
+        };
+        let mut slot_options = vec![SegmentOption {
+            id: SLOT_NONE_ID.to_string(),
+            label: "none".to_string(),
+            ..default()
+        }];
         for slot in &doc.slots {
-            let active = composer.part_slot == *slot;
-            let slot_id = slot.clone();
-            let label = format!("slot: {slot}");
-            let chip = commands
-                .spawn_scene(bsn! {
-                    Node {
-                        padding: UiRect::axes(px(6), px(2)),
-                        border: UiRect::all(px(1)),
-                        border_radius: BorderRadius::all(px(4)),
-                    }
-                    PickPartSlotAction({slot_id})
-                    BackgroundColor({if active { colors::TAB_ACTIVE_BG } else { colors::PANEL_BG }})
-                    BorderColor::all(if active { colors::TAB_ACTIVE_BORDER } else { colors::PANEL_BORDER })
-                    EntityCursor::System(SystemCursorIcon::Pointer)
-                    on(on_pick_part_slot_press)
-                    Children [
-                        Text({label})
-                        TextFont {
-                            font: FontSourceTemplate::Handle(fonts::MONO),
-                            font_size: FontSize::Px(10.0),
-                        }
-                        TextColor({if active { colors::TEXT_PRIMARY } else { colors::TEXT_MUTED }})
-                        Pickable::IGNORE
-                    ]
-                })
-                .id();
-            commands.entity(slot_pick_ent).add_child(chip);
+            slot_options.push(SegmentOption {
+                id: slot.clone(),
+                label: slot.clone(),
+                ..default()
+            });
         }
+        commands.queue(move |world: &mut World| {
+            if world.get_entity(slot_pick_ent).is_ok() {
+                let row = spawn_form_row(
+                    world,
+                    slot_pick_ent,
+                    "Slot",
+                    FormRowLayout::Horizontal,
+                    None,
+                    false,
+                    &ValidationState::Valid,
+                );
+                let group = spawn_segmented_chips(world, row.control, &selected_slot, &slot_options);
+                world.entity_mut(group).observe(on_pick_part_slot_selected);
+            }
+        });
     }
 
     // 4. Parts slot filter pills + filtered/capped parts list
     if let Some(filter_ent) = container_of(ComposerDynamicContainer::PartsSlotFilterList) {
-        let all_active = composer.parts_slot_filter.is_none();
-        let all_chip = commands
-            .spawn_scene(bsn! {
-                Node {
-                    padding: UiRect::axes(px(6), px(2)),
-                    border: UiRect::all(px(1)),
-                    border_radius: BorderRadius::all(px(4)),
-                }
-                FilterPartsSlotAction({None})
-                BackgroundColor({if all_active { colors::TAB_ACTIVE_BG } else { colors::PANEL_BG }})
-                BorderColor::all(if all_active { colors::TAB_ACTIVE_BORDER } else { colors::PANEL_BORDER })
-                EntityCursor::System(SystemCursorIcon::Pointer)
-                on(on_filter_parts_slot_press)
-                Children [
-                    Text("All")
-                    TextFont {
-                        font: FontSourceTemplate::Handle(fonts::REGULAR),
-                        font_size: FontSize::Px(9.5),
-                    }
-                    TextColor({if all_active { colors::TEXT_PRIMARY } else { colors::TEXT_MUTED }})
-                    Pickable::IGNORE
-                ]
-            })
-            .id();
-        commands.entity(filter_ent).add_child(all_chip);
-
+        let selected_filter = composer
+            .parts_slot_filter
+            .clone()
+            .unwrap_or_else(|| SLOT_ALL_ID.to_string());
+        let mut filter_options = vec![SegmentOption {
+            id: SLOT_ALL_ID.to_string(),
+            label: "All".to_string(),
+            ..default()
+        }];
         for slot in &doc.slots {
-            let active = composer.parts_slot_filter.as_deref() == Some(slot.as_str());
-            let label = slot.clone();
-            let chip = commands
-                .spawn_scene(bsn! {
-                    Node {
-                        padding: UiRect::axes(px(6), px(2)),
-                        border: UiRect::all(px(1)),
-                        border_radius: BorderRadius::all(px(4)),
-                    }
-                    FilterPartsSlotAction({Some(slot.clone())})
-                    BackgroundColor({if active { colors::TAB_ACTIVE_BG } else { colors::PANEL_BG }})
-                    BorderColor::all(if active { colors::TAB_ACTIVE_BORDER } else { colors::PANEL_BORDER })
-                    EntityCursor::System(SystemCursorIcon::Pointer)
-                    on(on_filter_parts_slot_press)
-                    Children [
-                        Text({label})
-                        TextFont {
-                            font: FontSourceTemplate::Handle(fonts::MONO),
-                            font_size: FontSize::Px(9.5),
-                        }
-                        TextColor({if active { colors::TEXT_PRIMARY } else { colors::TEXT_MUTED }})
-                        Pickable::IGNORE
-                    ]
-                })
-                .id();
-            commands.entity(filter_ent).add_child(chip);
+            filter_options.push(SegmentOption {
+                id: slot.clone(),
+                label: slot.clone(),
+                ..default()
+            });
         }
+        let part_count_badge = format!("{} parts", doc.parts.len());
+        commands.queue(move |world: &mut World| {
+            if world.get_entity(filter_ent).is_ok() {
+                let group =
+                    spawn_segmented_chips(world, filter_ent, &selected_filter, &filter_options);
+                world
+                    .entity_mut(group)
+                    .observe(on_filter_parts_slot_selected);
+                spawn_pill_badge(
+                    world,
+                    filter_ent,
+                    PillBadgeSpec {
+                        label: part_count_badge,
+                        tone: PillTone::Muted,
+                        mono: true,
+                        ..default()
+                    },
+                );
+            }
+        });
     }
 
     if let Some(parts_ent) = container_of(ComposerDynamicContainer::PartsList) {
@@ -1171,61 +1067,36 @@ pub(super) fn rebuild_character_composer_ui(
                     ..default()
                 })
                 .id();
-            let all_active = composer.expr_parts_slot_filter.is_none();
-            let all_pill = commands
-                .spawn_scene(bsn! {
-                    Node {
-                        padding: UiRect::axes(px(5), px(1)),
-                        border: UiRect::all(px(1)),
-                        border_radius: BorderRadius::all(px(3)),
-                    }
-                    FilterExprPartsSlotAction({None})
-                    BackgroundColor({if all_active { colors::TAB_ACTIVE_BG } else { colors::PANEL_BG }})
-                    BorderColor::all(if all_active { colors::TAB_ACTIVE_BORDER } else { colors::PANEL_BORDER })
-                    EntityCursor::System(SystemCursorIcon::Pointer)
-                    on(on_filter_expr_parts_slot_press)
-                    Children [
-                        Text("All")
-                        TextFont {
-                            font: FontSourceTemplate::Handle(fonts::REGULAR),
-                            font_size: FontSize::Px(9.0),
-                        }
-                        TextColor({if all_active { colors::TEXT_PRIMARY } else { colors::TEXT_MUTED }})
-                        Pickable::IGNORE
-                    ]
-                })
-                .id();
-            commands.entity(slot_bar).add_child(all_pill);
-
-            for slot in &doc.slots {
-                let active = composer.expr_parts_slot_filter.as_deref() == Some(slot.as_str());
-                let lbl = slot.clone();
-                let pill = commands
-                    .spawn_scene(bsn! {
-                        Node {
-                            padding: UiRect::axes(px(5), px(1)),
-                            border: UiRect::all(px(1)),
-                            border_radius: BorderRadius::all(px(3)),
-                        }
-                        FilterExprPartsSlotAction({Some(slot.clone())})
-                        BackgroundColor({if active { colors::TAB_ACTIVE_BG } else { colors::PANEL_BG }})
-                        BorderColor::all(if active { colors::TAB_ACTIVE_BORDER } else { colors::PANEL_BORDER })
-                        EntityCursor::System(SystemCursorIcon::Pointer)
-                        on(on_filter_expr_parts_slot_press)
-                        Children [
-                            Text({lbl})
-                            TextFont {
-                                font: FontSourceTemplate::Handle(fonts::MONO),
-                                font_size: FontSize::Px(9.0),
-                            }
-                            TextColor({if active { colors::TEXT_PRIMARY } else { colors::TEXT_MUTED }})
-                            Pickable::IGNORE
-                        ]
-                    })
-                    .id();
-                commands.entity(slot_bar).add_child(pill);
-            }
             commands.entity(detail_ent).add_child(slot_bar);
+            let selected_expr_filter = composer
+                .expr_parts_slot_filter
+                .clone()
+                .unwrap_or_else(|| SLOT_ALL_ID.to_string());
+            let mut expr_filter_options = vec![SegmentOption {
+                id: SLOT_ALL_ID.to_string(),
+                label: "All".to_string(),
+                ..default()
+            }];
+            for slot in &doc.slots {
+                expr_filter_options.push(SegmentOption {
+                    id: slot.clone(),
+                    label: slot.clone(),
+                    ..default()
+                });
+            }
+            commands.queue(move |world: &mut World| {
+                if world.get_entity(slot_bar).is_ok() {
+                    let group = spawn_segmented_chips(
+                        world,
+                        slot_bar,
+                        &selected_expr_filter,
+                        &expr_filter_options,
+                    );
+                    world
+                        .entity_mut(group)
+                        .observe(on_filter_expr_parts_slot_selected);
+                }
+            });
         }
 
         let member_needle = composer.expr_members_search.trim().to_ascii_lowercase();

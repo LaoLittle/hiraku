@@ -30,7 +30,7 @@ pub use components::UiEditorWorkspaceRoot;
 pub use scene::ui_editor_workspace_scene;
 pub use state::{UiEditorState, UiPreviewState};
 
-use self::canvas_gestures::{handle_ui_canvas_drag, handle_ui_editor_scroll};
+use self::canvas_gestures::handle_ui_canvas_drag;
 use self::rebuild::{rebuild_ui_editor_views, seed_ui_editor_inputs};
 use self::state::sync_ui_editor_model;
 use bevy::prelude::{App, IntoScheduleConfigs, Plugin, Update};
@@ -46,7 +46,6 @@ impl Plugin for UiEditorPlugin {
             Update,
             (
                 sync_ui_editor_model,
-                handle_ui_editor_scroll,
                 handle_ui_canvas_drag,
                 rebuild_ui_editor_views,
                 seed_ui_editor_inputs,

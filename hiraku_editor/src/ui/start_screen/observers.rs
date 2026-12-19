@@ -2,7 +2,7 @@ use super::*;
 use super::new_project_modal::create_new_project_from_hub;
 use super::state::{
     HubNavItem, HubSearchInput, HubNewNameInput, HubNewLocationInput, HubNewCustomWidthInput,
-    HubNewCustomHeightInput, HubProjectRow, HubStarButton, HubRemoveButton, ModalResolutionChip,
+    HubNewCustomHeightInput, HubNewProjectModal, HubProjectRow, HubStarButton, HubRemoveButton,
     active_palette,
 };
 
@@ -88,10 +88,18 @@ pub(super) fn on_open_new_modal_clicked(_: On<Activate>, mut hub: ResMut<HubStat
     hub.open_new_modal();
 }
 
-pub(super) fn on_close_new_modal_clicked(_: On<Activate>, mut hub: ResMut<HubState>) {
-    hub.new_modal_open = false;
-    hub.status_message = None;
-    hub.bump();
+/// Header close button and Cancel route through the shared dialog close event.
+pub(super) fn on_close_new_modal_clicked(
+    _: On<Activate>,
+    modal: Query<Entity, With<HubNewProjectModal>>,
+    mut commands: Commands,
+) {
+    for entity in &modal {
+        commands.trigger(DialogCloseRequested {
+            entity,
+            reason: DialogCloseReason::CloseButton,
+        });
+    }
 }
 
 pub(super) fn on_new_name_changed(
@@ -172,29 +180,6 @@ pub(super) fn on_new_custom_h_changed(
         }
         hub.status_message = None;
         hub.bump();
-    }
-}
-
-pub(super) fn on_modal_resolution_press(
-    mut press: On<PointerPress>,
-    chips: Query<&ModalResolutionChip>,
-    mut hub: ResMut<HubState>,
-) {
-    if press.button != PointerButton::Primary {
-        return;
-    }
-    if let Ok(&ModalResolutionChip(preset)) = chips.get(press.event_target()) {
-        hub.new_canvas_preset = preset;
-        if let Some(dims) = preset.dimensions() {
-            hub.new_canvas = dims;
-            hub.new_custom_w = dims.0.to_string();
-            hub.new_custom_h = dims.1.to_string();
-        } else {
-            hub.pending_custom_canvas_seed = true;
-        }
-        hub.status_message = None;
-        hub.bump();
-        press.propagate(false);
     }
 }
 
@@ -303,6 +288,8 @@ pub fn on_settings_browse_dir_clicked(
     });
 }
 
+/// Pointer observer for host-built `SettingsLanguageChip` controls. Hub Settings itself mounts the shared
+/// `ui::preferences` cards, which persist through `PreferencesPersistence`.
 pub fn on_settings_language_press(
     mut press: On<PointerPress>,
     chips: Query<&SettingsLanguageChip>,
@@ -321,6 +308,8 @@ pub fn on_settings_language_press(
     }
 }
 
+/// Pointer observer for host-built `SettingsThemeChip` controls. Hub Settings itself mounts the shared
+/// `ui::preferences` cards, which persist through `PreferencesPersistence`.
 pub fn on_settings_theme_press(
     mut press: On<PointerPress>,
     chips: Query<&SettingsThemeChip>,
@@ -339,6 +328,8 @@ pub fn on_settings_theme_press(
     }
 }
 
+/// Pointer observer for host-built `SettingsWordWrapToggle` controls. Hub Settings itself mounts the shared
+/// `ui::preferences` cards, which persist through `PreferencesPersistence`.
 pub fn on_settings_word_wrap_press(
     mut press: On<PointerPress>,
     mut hub: ResMut<HubState>,
@@ -350,34 +341,4 @@ pub fn on_settings_word_wrap_press(
     let _ = hub.config.save();
     hub.bump();
     press.propagate(false);
-}
-
-pub(super) fn on_theme_card_over(
-    over: On<PointerOver>,
-    hub: Res<HubState>,
-    theme: Option<Res<ThemeManager>>,
-    mut q: Query<(&SettingsThemeChip, &mut BackgroundColor, &mut BorderColor)>,
-) {
-    if let Ok((&SettingsThemeChip(pref), mut bg, mut border)) = q.get_mut(over.event_target())
-        && hub.config.theme != pref
-    {
-        let palette = active_palette(theme.as_deref());
-        bg.0 = palette.row_hover;
-        *border = BorderColor::all(palette.field_assigned_border);
-    }
-}
-
-pub(super) fn on_theme_card_out(
-    out: On<PointerOut>,
-    hub: Res<HubState>,
-    theme: Option<Res<ThemeManager>>,
-    mut q: Query<(&SettingsThemeChip, &mut BackgroundColor, &mut BorderColor)>,
-) {
-    if let Ok((&SettingsThemeChip(pref), mut bg, mut border)) = q.get_mut(out.event_target())
-        && hub.config.theme != pref
-    {
-        let palette = active_palette(theme.as_deref());
-        bg.0 = palette.graph_port_bg;
-        *border = BorderColor::all(palette.panel_border);
-    }
 }

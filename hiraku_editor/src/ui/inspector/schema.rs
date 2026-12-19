@@ -1,639 +1,26 @@
-use super::apply::{
-    on_audio_looped_chip_press, on_audio_stop_action_chip_press, on_audio_volume_target_chip_press,
-    on_dialogue_mode_chip_press, on_field_bool_changed, on_field_text_changed,
-    on_quick_pick_chip_press, on_rgba_preset_chip_press, on_toggle_dialogue_speaker_mode,
-};
-use super::pickers::on_dropdown_trigger_press;
-use super::state::{
-    AudioLoopedChip, AudioStopActionChip, AudioVolumeTargetChip, DialogueModeChip, DropdownTarget,
-    DropdownTrigger, FieldBinding, InitialFieldValue, QuickPickChip, RgbaPresetChip,
-    ToggleDialogueSpeakerModeBtn,
-};
-use crate::icons;
-use crate::icons::Icon;
+use std::collections::HashMap;
+
+use hiraku_engine::authoring::AssetHint;
+
+use crate::icons::{self, Icon};
+use crate::model::command_list::semantic::SemanticStatement;
 use crate::model::{
-    AudioStopAction, AudioVolumeTarget, DialogueMode, EditorProject, format_audio_volume_target,
-    parse_audio_volume_target,
+    AudioStopAction, CommandFields, CommandItem, DialogueMode, DurationUnit, EditorProject,
+    parse_duration_expr, script_handles_for_type,
 };
-use crate::theme::colors;
-use crate::ui::autocomplete::AutocompleteContext;
-use bevy::feathers::constants::{fonts, size};
-use bevy::feathers::controls::{FeathersCheckbox, FeathersTextInput, FeathersTextInputContainer};
-use bevy::feathers::display::caption;
-use bevy::feathers::font_styles::InheritableFont;
-use bevy::picking::cursor::EntityCursor;
-use bevy::prelude::*;
-use bevy::text::FontSourceTemplate;
-use bevy::ui::Checked;
-use bevy::window::SystemCursorIcon;
+use crate::theme::command_accent;
+use crate::ui::widgets::{
+    BoolToggleStyle, InlineNoticeSpec, NoticeSeverity, PickerKind, PropertyControl, PropertyForm,
+    PropertyRow, PropertySection, PropertyState, QuickPickItem, SegmentOption, ValidationState,
+};
 
-fn infer_autocomplete_context(label: &str) -> Option<AutocompleteContext> {
-    match label {
-        "Text" | "Prompt" | "Summary" => Some(AutocompleteContext::RichText),
-        "Speaker" => Some(AutocompleteContext::Speaker),
-        "Asset ID" => Some(AutocompleteContext::Background),
-        "Character" => Some(AutocompleteContext::Character),
-        "Track ID" => Some(AutocompleteContext::Audio),
-        "Target Path" => Some(AutocompleteContext::ScriptTarget),
-        "Condition" | "Expression" | "Value" | "Target" | "HKS Source" | "Enable When" => {
-            Some(AutocompleteContext::HksCode)
-        }
-        _ => None,
-    }
-}
-
-pub(super) fn spawn_text_field(
-    commands: &mut Commands,
-    parent: Entity,
-    label: &str,
-    binding: FieldBinding,
-    initial: &str,
-) {
-    let label_str = label.to_string();
-    let init_val = initial.to_string();
-    let ac_ctx = infer_autocomplete_context(label);
-    let assigned = !initial.trim().is_empty();
-    let label_color = if assigned {
-        colors::TEXT_PRIMARY
-    } else {
-        colors::FIELD_UNASSIGNED_TEXT
-    };
-    let box_border = if assigned {
-        colors::FIELD_ASSIGNED_BORDER
-    } else {
-        colors::FIELD_UNASSIGNED_BORDER
-    };
-    let input_entity = commands
-        .spawn_scene(bsn! {
-            @FeathersTextInput
-            binding
-            InitialFieldValue({init_val})
-            InheritableFont {
-                font: fonts::MONO,
-                font_size: size::COMPACT_FONT,
-            }
-            on(on_field_text_changed)
-        })
-        .id();
-    if let Some(ctx) = ac_ctx {
-        commands.entity(input_entity).insert(ctx);
-    }
-    let container_entity = commands
-        .spawn_scene(bsn! {
-            @FeathersTextInputContainer
-            Node {
-                flex_grow: 1.0,
-                min_width: px(0),
-                min_height: px(25),
-                border: UiRect::all(px(1)),
-                border_radius: BorderRadius::all(px(4)),
-            }
-            BorderColor::all(box_border)
-        })
-        .id();
-    commands.entity(container_entity).add_child(input_entity);
-
-    let row = commands
-        .spawn_scene(bsn! {
-            Node {
-                width: percent(100),
-                display: Display::Flex,
-                flex_direction: FlexDirection::Row,
-                align_items: AlignItems::Center,
-                column_gap: px(8),
-            }
-            Children [
-                Node {
-                    width: px(92),
-                    flex_shrink: 0.0,
-                    overflow: Overflow::clip(),
-                }
-                Children [
-                    Text({label_str})
-                    TextFont {
-                        font: FontSourceTemplate::Handle(fonts::REGULAR),
-                        font_size: FontSize::Px(11.5),
-                    }
-                    TextColor({label_color})
-                ]
-            ]
-        })
-        .id();
-    commands.entity(row).add_child(container_entity);
-    commands.entity(parent).add_child(row);
-}
-
-pub(super) fn spawn_quick_pick_chips(
-    commands: &mut Commands,
-    parent: Entity,
-    binding: FieldBinding,
-    candidates: &[String],
-    current: &str,
-) {
-    if candidates.is_empty() {
-        return;
-    }
-    let container = commands
-        .spawn_scene(bsn! {
-            Node {
-                width: percent(100),
-                display: Display::Flex,
-                flex_direction: FlexDirection::Row,
-                flex_wrap: FlexWrap::Wrap,
-                column_gap: px(4),
-                row_gap: px(4),
-                padding: UiRect::left(px(100)),
-            }
-        })
-        .id();
-    for item in candidates.iter().take(6) {
-        let active = item == current;
-        let label = item.rsplit('/').next().unwrap_or(item).to_string();
-        let val = item.clone();
-        let chip = commands
-            .spawn_scene(bsn! {
-                Node {
-                    padding: UiRect::axes(px(6), px(2)),
-                    border: UiRect::all(px(1)),
-                    border_radius: BorderRadius::all(px(3)),
-                }
-                BackgroundColor({if active { colors::ROW_SELECTED_BG } else { colors::GRAPH_PORT_BG }})
-                BorderColor::all(if active { colors::ROW_SELECTED_BORDER } else { colors::PANEL_BORDER })
-                QuickPickChip {
-                    binding: {binding},
-                    value: {val},
-                }
-                EntityCursor::System(SystemCursorIcon::Pointer)
-                on(on_quick_pick_chip_press)
-                Children [
-                    Text({label})
-                    TextFont {
-                        font: FontSourceTemplate::Handle(fonts::MONO),
-                        font_size: FontSize::Px(10.0),
-                    }
-                    TextColor({if active { colors::TEXT_PRIMARY } else { colors::TEXT_MUTED }})
-                ]
-            })
-            .id();
-        commands.entity(container).add_child(chip);
-    }
-    commands.entity(parent).add_child(container);
-}
-
-pub(super) fn spawn_multiline_readonly_notice(commands: &mut Commands, parent: Entity, msg: &str) {
-    let note = commands
-        .spawn_scene(bsn! {
-            Node {
-                width: percent(100),
-                padding: UiRect::all(px(8)),
-                border: UiRect::all(px(1)),
-                border_radius: BorderRadius::all(px(4)),
-            }
-            BackgroundColor({colors::GRAPH_PORT_BG})
-            BorderColor::all(colors::PANEL_BORDER)
-            Children [
-                Text({msg.to_string()})
-                TextFont {
-                    font: FontSourceTemplate::Handle(fonts::REGULAR),
-                    font_size: FontSize::Px(11.0),
-                }
-                TextColor({colors::TEXT_MUTED})
-            ]
-        })
-        .id();
-    commands.entity(parent).add_child(note);
-}
-
-pub(super) fn spawn_mode_chips(
-    commands: &mut Commands,
-    parent: Entity,
-    label: &str,
-    options: &[(&str, &str)],
-    current: &str,
-) {
-    let label_str = label.to_string();
-    let row = commands
-        .spawn_scene(bsn! {
-            Node {
-                width: percent(100),
-                display: Display::Flex,
-                flex_direction: FlexDirection::Row,
-                align_items: AlignItems::Center,
-                column_gap: px(8),
-            }
-            Children [
-                Node {
-                    width: px(92),
-                    flex_shrink: 0.0,
-                    overflow: Overflow::clip(),
-                }
-                Children [
-                    Text({label_str})
-                    TextFont {
-                        font: FontSourceTemplate::Handle(fonts::REGULAR),
-                        font_size: FontSize::Px(11.5),
-                    }
-                    TextColor({colors::TEXT_PRIMARY})
-                ]
-            ]
-        })
-        .id();
-    let chips = commands
-        .spawn_scene(bsn! {
-            Node {
-                flex_grow: 1.0,
-                min_width: px(0),
-                display: Display::Flex,
-                flex_direction: FlexDirection::Row,
-                flex_wrap: FlexWrap::Wrap,
-                column_gap: px(4),
-                row_gap: px(4),
-            }
-        })
-        .id();
-    for &(val, display_lbl) in options {
-        let active = val == current;
-        let chip = commands
-            .spawn_scene(bsn! {
-                Node {
-                    padding: UiRect::axes(px(8), px(3)),
-                    border: UiRect::all(px(1)),
-                    border_radius: BorderRadius::all(px(4)),
-                }
-                BackgroundColor({if active { colors::ROW_SELECTED_BG } else { colors::GRAPH_PORT_BG }})
-                BorderColor::all(if active { colors::ROW_SELECTED_BORDER } else { colors::PANEL_BORDER })
-                QuickPickChip {
-                    binding: FieldBinding::ModeSelect,
-                    value: {val.to_string()},
-                }
-                EntityCursor::System(SystemCursorIcon::Pointer)
-                on(on_quick_pick_chip_press)
-                Children [
-                    Text({display_lbl.to_string()})
-                    TextFont {
-                        font: FontSourceTemplate::Handle(fonts::REGULAR),
-                        font_size: FontSize::Px(11.0),
-                    }
-                    TextColor({if active { colors::TEXT_PRIMARY } else { colors::TEXT_MUTED }})
-                    Pickable::IGNORE
-                ]
-            })
-            .id();
-        commands.entity(chips).add_child(chip);
-    }
-    commands.entity(row).add_child(chips);
-    commands.entity(parent).add_child(row);
-}
-
-pub(super) fn spawn_bound_chips(
-    commands: &mut Commands,
-    parent: Entity,
-    label: &str,
-    binding: FieldBinding,
-    options: &[(&str, &str)],
-    current: &str,
-) {
-    let label_str = label.to_string();
-    let row = commands
-        .spawn_scene(bsn! {
-            Node {
-                width: percent(100),
-                display: Display::Flex,
-                flex_direction: FlexDirection::Row,
-                align_items: AlignItems::Center,
-                column_gap: px(6),
-            }
-            Children [
-                Node {
-                    width: px(92),
-                    flex_shrink: 0.0,
-                }
-                Children [
-                    Text({label_str})
-                    TextFont {
-                        font: FontSourceTemplate::Handle(fonts::REGULAR),
-                        font_size: FontSize::Px(11.0),
-                    }
-                    TextColor({colors::TEXT_MUTED})
-                ]
-            ]
-        })
-        .id();
-    let chips = commands
-        .spawn(Node {
-            flex_grow: 1.0,
-            min_width: px(0),
-            display: Display::Flex,
-            flex_direction: FlexDirection::Row,
-            flex_wrap: FlexWrap::Wrap,
-            column_gap: px(4),
-            row_gap: px(4),
-            ..default()
-        })
-        .id();
-    for &(val, display_lbl) in options {
-        let active = current == val;
-        let chip = commands
-            .spawn_scene(bsn! {
-                Node {
-                    padding: UiRect::axes(px(7), px(3)),
-                    border: UiRect::all(px(1)),
-                    border_radius: BorderRadius::all(px(4)),
-                }
-                BackgroundColor({if active { colors::ROW_SELECTED_BG } else { colors::GRAPH_PORT_BG }})
-                BorderColor::all(if active { colors::ROW_SELECTED_BORDER } else { colors::PANEL_BORDER })
-                QuickPickChip {
-                    binding: {binding},
-                    value: {val.to_string()},
-                }
-                EntityCursor::System(SystemCursorIcon::Pointer)
-                on(on_quick_pick_chip_press)
-                Children [
-                    Text({display_lbl.to_string()})
-                    TextFont {
-                        font: FontSourceTemplate::Handle(fonts::REGULAR),
-                        font_size: FontSize::Px(11.0),
-                    }
-                    TextColor({if active { colors::TEXT_PRIMARY } else { colors::TEXT_MUTED }})
-                    Pickable::IGNORE
-                ]
-            })
-            .id();
-        commands.entity(chips).add_child(chip);
-    }
-    commands.entity(row).add_child(chips);
-    commands.entity(parent).add_child(row);
-}
-
-pub(super) fn spawn_inline_warning(commands: &mut Commands, parent: Entity, message: &str) {
-    let text = message.to_string();
-    let banner = commands
-        .spawn_scene(bsn! {
-            Node {
-                width: percent(100),
-                padding: UiRect::axes(px(8), px(5)),
-                border: UiRect::all(px(1)),
-                border_radius: BorderRadius::all(px(4)),
-            }
-            BackgroundColor({Color::srgba(0.45, 0.24, 0.08, 0.35)})
-            BorderColor::all(colors::PAUSE_AMBER.with_alpha(0.65))
-            Children [
-                Text({text})
-                TextFont {
-                    font: FontSourceTemplate::Handle(fonts::REGULAR),
-                    font_size: FontSize::Px(11.0),
-                }
-                TextColor({colors::PAUSE_AMBER})
-            ]
-        })
-        .id();
-    commands.entity(parent).add_child(banner);
-}
-
-pub(super) fn spawn_inline_note(commands: &mut Commands, parent: Entity, message: &str) {
-    let text = message.to_string();
-    let note = commands
-        .spawn_scene(bsn! {
-            Node {
-                width: percent(100),
-                padding: UiRect::axes(px(8), px(4)),
-                border_radius: BorderRadius::all(px(4)),
-            }
-            BackgroundColor({colors::GRAPH_PORT_BG})
-            Children [
-                Text({text})
-                TextFont {
-                    font: FontSourceTemplate::Handle(fonts::MONO),
-                    font_size: FontSize::Px(10.5),
-                }
-                TextColor({colors::TEXT_MUTED})
-            ]
-        })
-        .id();
-    commands.entity(parent).add_child(note);
-}
-
-pub(super) fn spawn_bool_field(
-    commands: &mut Commands,
-    parent: Entity,
-    label: &str,
-    binding: FieldBinding,
-    checked: bool,
-) {
-    let label_str = label.to_string();
-    let row = commands
-        .spawn_scene(bsn! {
-            Node {
-                width: percent(100),
-                display: Display::Flex,
-                flex_direction: FlexDirection::Row,
-                align_items: AlignItems::Center,
-                padding: UiRect::vertical(px(2)),
-            }
-            Children [
-                @FeathersCheckbox {
-                    @caption: bsn! { @caption({label_str}) },
-                }
-                binding
-                on(on_field_bool_changed)
-            ]
-        })
-        .id();
-    // Apply initial `Checked` state on the checkbox child, and immediately hide the
-    // checkmark child when unchecked so it never flashes visible for 1 frame before
-    // `bevy_feathers`'s `PreUpdate` checkbox style system runs.
-    commands.queue(move |world: &mut World| {
-        let checkbox_ent = world
-            .get::<Children>(row)
-            .and_then(|children| children.first().copied());
-        if let Some(ent) = checkbox_ent {
-            if checked {
-                world.entity_mut(ent).insert(Checked);
-            } else {
-                let mark_ent = world
-                    .get::<Children>(ent)
-                    .and_then(|children| children.first().copied())
-                    .and_then(|outline| {
-                        world
-                            .get::<Children>(outline)
-                            .and_then(|children| children.first().copied())
-                    });
-                if let Some(mark) = mark_ent {
-                    world.entity_mut(mark).insert(Visibility::Hidden);
-                }
-            }
-        }
-    });
-    commands.entity(parent).add_child(row);
-}
-
-pub(super) fn spawn_dialogue_speaker_controls(
-    commands: &mut Commands,
-    parent: Entity,
-    speaker: &str,
-    speaker_is_ident: bool,
-    project: &EditorProject,
-) {
-    let mode_lbl = if speaker_is_ident {
-        "Mode: Identifier (actor: ...)"
-    } else {
-        "Mode: String (\"Speaker\": ...)"
-    };
-    let row = commands
-        .spawn_scene(bsn! {
-            Node {
-                width: percent(100),
-                display: Display::Flex,
-                flex_direction: FlexDirection::Row,
-                align_items: AlignItems::Center,
-                column_gap: px(6),
-                padding: UiRect::left(px(100)),
-            }
-        })
-        .id();
-    let mode_btn = commands
-        .spawn_scene(bsn! {
-            Node {
-                padding: UiRect::axes(px(8), px(4)),
-                border: UiRect::all(px(1)),
-                border_radius: BorderRadius::all(px(4)),
-            }
-            BackgroundColor({if speaker_is_ident { colors::ROW_SELECTED_BG } else { colors::GRAPH_PORT_BG }})
-            BorderColor::all(if speaker_is_ident { colors::ROW_SELECTED_BORDER } else { colors::PANEL_BORDER })
-            ToggleDialogueSpeakerModeBtn
-            EntityCursor::System(SystemCursorIcon::Pointer)
-            on(on_toggle_dialogue_speaker_mode)
-            Children [
-                Text({mode_lbl.to_string()})
-                TextFont {
-                    font: FontSourceTemplate::Handle(fonts::REGULAR),
-                    font_size: FontSize::Px(10.5),
-                }
-                TextColor({colors::TEXT_PRIMARY})
-                Pickable::IGNORE
-            ]
-        })
-        .id();
-    commands.entity(row).add_child(mode_btn);
-
-    if !project.assets.engine_catalog.characters.is_empty() {
-        let pick_lbl = if speaker.trim().is_empty() {
-            "Characters...".to_string()
-        } else {
-            format!("Pick ({})", speaker.trim())
-        };
-        let char_btn = commands
-            .spawn_scene(bsn! {
-                Node {
-                    display: Display::Flex,
-                    flex_direction: FlexDirection::Row,
-                    align_items: AlignItems::Center,
-                    column_gap: px(4),
-                    padding: UiRect::axes(px(8), px(4)),
-                    border: UiRect::all(px(1)),
-                    border_radius: BorderRadius::all(px(4)),
-                }
-                BackgroundColor({colors::GRAPH_PORT_BG})
-                BorderColor::all(colors::PANEL_BORDER)
-                DropdownTrigger {
-                    target: DropdownTarget::DialogueSpeaker,
-                }
-                EntityCursor::System(SystemCursorIcon::Pointer)
-                on(on_dropdown_trigger_press)
-                Children [
-                    Text({pick_lbl})
-                    TextFont {
-                        font: FontSourceTemplate::Handle(fonts::REGULAR),
-                        font_size: FontSize::Px(10.5),
-                    }
-                    TextColor({colors::TEXT_MUTED})
-                    Pickable::IGNORE
-                    --
-                    @{icons::icon(Icon::ChevronDown, 11.0, colors::TEXT_MUTED)}
-                    Pickable::IGNORE
-                ]
-            })
-            .id();
-        commands.entity(row).add_child(char_btn);
-    }
-    commands.entity(parent).add_child(row);
-}
-
-pub(super) fn spawn_dropdown_trigger_row(
-    commands: &mut Commands,
-    parent: Entity,
-    label: &str,
-    current_value: &str,
-    placeholder: &str,
-    target: DropdownTarget,
-) {
-    let display = if current_value.trim().is_empty() {
-        placeholder.to_string()
-    } else {
-        current_value.trim().to_string()
-    };
-    let label_str = label.to_string();
-    let row = commands
-        .spawn_scene(bsn! {
-            Node {
-                width: percent(100),
-                display: Display::Flex,
-                flex_direction: FlexDirection::Row,
-                align_items: AlignItems::Center,
-                column_gap: px(8),
-            }
-            Children [
-                Node {
-                    width: px(92),
-                    flex_shrink: 0.0,
-                    overflow: Overflow::clip(),
-                }
-                Children [
-                    Text({label_str})
-                    TextFont {
-                        font: FontSourceTemplate::Handle(fonts::REGULAR),
-                        font_size: FontSize::Px(11.0),
-                    }
-                    TextColor({colors::TEXT_MUTED})
-                ]
-            ]
-        })
-        .id();
-    let btn = commands
-        .spawn_scene(bsn! {
-            Node {
-                flex_grow: 1.0,
-                min_width: px(0),
-                display: Display::Flex,
-                flex_direction: FlexDirection::Row,
-                align_items: AlignItems::Center,
-                justify_content: JustifyContent::SpaceBetween,
-                padding: UiRect::axes(px(8), px(4)),
-                border: UiRect::all(px(1)),
-                border_radius: BorderRadius::all(px(4)),
-            }
-            BackgroundColor({colors::GRAPH_PORT_BG})
-            BorderColor::all(colors::PANEL_BORDER)
-            DropdownTrigger { target: {target} }
-            EntityCursor::System(SystemCursorIcon::Pointer)
-            on(on_dropdown_trigger_press)
-            Children [
-                Text({display})
-                TextFont {
-                    font: FontSourceTemplate::Handle(fonts::MONO),
-                    font_size: FontSize::Px(11.0),
-                }
-                TextColor({if current_value.trim().is_empty() { colors::TEXT_MUTED } else { colors::TEXT_PRIMARY }})
-                Pickable::IGNORE
-                --
-                @{icons::icon(Icon::ChevronDown, 12.0, colors::TEXT_MUTED)}
-                Pickable::IGNORE
-            ]
-        })
-        .id();
-    commands.entity(row).add_child(btn);
-    commands.entity(parent).add_child(row);
-}
+use super::fluent::build_fluent_call_sections;
+use super::operations::{
+    build_async_block_sections, build_await_task_sections, build_operation_sections,
+    build_scoped_block_sections,
+};
+use super::persistence::{build_assignment_sections, build_variable_sections};
+use super::state::{InspectorField, InspectorHeaderMeta, InspectorState};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct RgbaChannelSpec {
@@ -725,471 +112,1109 @@ pub(super) fn format_rgba_channel(val: f32, is_byte_range: bool) -> String {
     }
 }
 
-pub(super) fn spawn_rgba_swatch_editor(
-    commands: &mut Commands,
-    parent: Entity,
-    mod_index: Option<usize>,
-    spec: RgbaChannelSpec,
-    args: &[String],
-) {
-    let ([r, g, b, a], hex) = parse_rgba_preview(spec, args);
-    let swatch_color = Color::srgba(r, g, b, a);
-    let card = commands
-        .spawn_scene(bsn! {
-            Node {
-                width: percent(100),
-                display: Display::Flex,
-                flex_direction: FlexDirection::Column,
-                row_gap: px(4),
-                padding: UiRect::all(px(5)),
-                border: UiRect::all(px(1)),
-                border_radius: BorderRadius::all(px(4)),
-            }
-            BackgroundColor({colors::GRAPH_PORT_BG.with_alpha(0.6)})
-            BorderColor::all(colors::PANEL_BORDER.with_alpha(0.8))
-            Children [
-                Node {
-                    width: percent(100),
-                    display: Display::Flex,
-                    flex_direction: FlexDirection::Row,
-                    align_items: AlignItems::Center,
-                    justify_content: JustifyContent::SpaceBetween,
-                    column_gap: px(6),
-                }
-                Children [
-                    Node {
-                        display: Display::Flex,
-                        flex_direction: FlexDirection::Row,
-                        align_items: AlignItems::Center,
-                        column_gap: px(6),
-                    }
-                    Children [
-                        Node {
-                            width: px(28),
-                            height: px(16),
-                            border: UiRect::all(px(1)),
-                            border_radius: BorderRadius::all(px(3)),
-                        }
-                        BackgroundColor({swatch_color})
-                        BorderColor::all(colors::PANEL_BORDER)
-                        --
-                        Text({hex})
-                        TextFont {
-                            font: FontSourceTemplate::Handle(fonts::MONO),
-                            font_size: FontSize::Px(10.0),
-                        }
-                        TextColor({colors::TEXT_PRIMARY})
-                    ]
-                    --
-                    Text({if spec.is_byte_range { "0..255" } else { "0.0..1.0" }})
-                    TextFont {
-                        font: FontSourceTemplate::Handle(fonts::MONO),
-                        font_size: FontSize::Px(9.5),
-                    }
-                    TextColor({colors::TEXT_MUTED})
-                ]
-            ]
-        })
-        .id();
-
-    let presets: &[(&str, [f32; 4])] = &[
-        ("White", [1.0, 1.0, 1.0, 1.0]),
-        ("Warm", [1.0, 0.86, 0.71, 1.0]),
-        ("Sunset", [1.0, 0.65, 0.45, 1.0]),
-        ("Cool", [0.71, 0.84, 1.0, 1.0]),
-        ("Night", [0.35, 0.42, 0.62, 1.0]),
-        ("Sepia", [0.86, 0.75, 0.58, 1.0]),
-        ("Black", [0.0, 0.0, 0.0, 1.0]),
-    ];
-    let preset_row = commands
-        .spawn_scene(bsn! {
-            Node {
-                width: percent(100),
-                display: Display::Flex,
-                flex_direction: FlexDirection::Row,
-                flex_wrap: FlexWrap::Wrap,
-                column_gap: px(4),
-                row_gap: px(3),
-            }
-        })
-        .id();
-    for &(lbl, rgba) in presets {
-        let dot_col = Color::srgba(rgba[0], rgba[1], rgba[2], 1.0);
-        let chip = commands
-            .spawn_scene(bsn! {
-                Node {
-                    display: Display::Flex,
-                    flex_direction: FlexDirection::Row,
-                    align_items: AlignItems::Center,
-                    column_gap: px(4),
-                    padding: UiRect::axes(px(5), px(2)),
-                    border: UiRect::all(px(1)),
-                    border_radius: BorderRadius::all(px(3)),
-                }
-                BackgroundColor({colors::GRAPH_PORT_BG})
-                BorderColor::all(colors::PANEL_BORDER)
-                RgbaPresetChip {
-                    mod_index: {mod_index},
-                    start_arg: {spec.start_arg},
-                    has_alpha: {spec.has_alpha},
-                    is_byte_range: {spec.is_byte_range},
-                    rgba: {rgba},
-                }
-                EntityCursor::System(SystemCursorIcon::Pointer)
-                on(on_rgba_preset_chip_press)
-                Children [
-                    Node {
-                        width: px(8),
-                        height: px(8),
-                        border: UiRect::all(px(1)),
-                        border_radius: BorderRadius::all(px(2)),
-                    }
-                    BackgroundColor({dot_col})
-                    BorderColor::all(colors::PANEL_BORDER)
-                    Pickable::IGNORE
-                    --
-                    Text({lbl})
-                    TextFont {
-                        font: FontSourceTemplate::Handle(fonts::REGULAR),
-                        font_size: FontSize::Px(9.5),
-                    }
-                    TextColor({colors::TEXT_PRIMARY})
-                    Pickable::IGNORE
-                ]
-            })
-            .id();
-        commands.entity(preset_row).add_child(chip);
+fn seg(id: &str, label: &str) -> SegmentOption {
+    SegmentOption {
+        id: id.to_string(),
+        label: label.to_string(),
+        ..Default::default()
     }
-    if spec.has_alpha {
-        let chip = commands
-            .spawn_scene(bsn! {
-                Node {
-                    padding: UiRect::axes(px(5), px(2)),
-                    border: UiRect::all(px(1)),
-                    border_radius: BorderRadius::all(px(3)),
-                }
-                BackgroundColor({colors::GRAPH_PORT_BG})
-                BorderColor::all(colors::PANEL_BORDER)
-                RgbaPresetChip {
-                    mod_index: {mod_index},
-                    start_arg: {spec.start_arg},
-                    has_alpha: true,
-                    is_byte_range: {spec.is_byte_range},
-                    rgba: {[r, g, b, 0.5]},
-                }
-                EntityCursor::System(SystemCursorIcon::Pointer)
-                on(on_rgba_preset_chip_press)
-                Children [
-                    Text("50% Alpha")
-                    TextFont {
-                        font: FontSourceTemplate::Handle(fonts::REGULAR),
-                        font_size: FontSize::Px(9.5),
-                    }
-                    TextColor({colors::TEXT_MUTED})
-                    Pickable::IGNORE
-                ]
-            })
-            .id();
-        commands.entity(preset_row).add_child(chip);
-    }
-    commands.entity(card).add_child(preset_row);
-    commands.entity(parent).add_child(card);
 }
 
-pub(super) fn spawn_dialogue_mode_chips(
-    commands: &mut Commands,
-    parent: Entity,
-    active_mode: DialogueMode,
-) {
-    let row = commands
-        .spawn_scene(bsn! {
-            Node {
-                width: percent(100),
-                display: Display::Flex,
-                flex_direction: FlexDirection::Row,
-                align_items: AlignItems::FlexStart,
-                column_gap: px(6),
-            }
-            Children [
-                Node {
-                    width: px(92),
-                    flex_shrink: 0.0,
-                    padding: UiRect::top(px(3)),
-                }
-                Children [
-                    Text("Mode")
-                    TextFont {
-                        font: FontSourceTemplate::Handle(fonts::REGULAR),
-                        font_size: FontSize::Px(11.0),
-                    }
-                    TextColor({colors::TEXT_MUTED})
-                ]
-            ]
-        })
-        .id();
-    let wrap = commands
-        .spawn_scene(bsn! {
-            Node {
-                flex_grow: 1.0,
-                display: Display::Flex,
-                flex_direction: FlexDirection::Row,
-                flex_wrap: FlexWrap::Wrap,
-                column_gap: px(4),
-                row_gap: px(3),
-            }
-        })
-        .id();
-    for mode in DialogueMode::ALL {
-        let active = mode == active_mode;
-        let chip = commands
-            .spawn_scene(bsn! {
-                Node {
-                    padding: UiRect::axes(px(6), px(2)),
-                    border: UiRect::all(px(1)),
-                    border_radius: BorderRadius::all(px(4)),
-                }
-                BackgroundColor({if active { colors::TAB_ACTIVE_BG } else { colors::GRAPH_PORT_BG }})
-                BorderColor::all(if active { colors::TAB_ACTIVE_BORDER } else { colors::PANEL_BORDER })
-                DialogueModeChip({mode})
-                EntityCursor::System(SystemCursorIcon::Pointer)
-                on(on_dialogue_mode_chip_press)
-                Children [
-                    Text({mode.label()})
-                    TextFont {
-                        font: FontSourceTemplate::Handle(fonts::REGULAR),
-                        font_size: FontSize::Px(10.0),
-                    }
-                    TextColor({if active { colors::TEXT_PRIMARY } else { colors::TEXT_MUTED }})
-                    Pickable::IGNORE
-                ]
-            })
-            .id();
-        commands.entity(wrap).add_child(chip);
+fn row(
+    key: InspectorField,
+    label: impl Into<String>,
+    control: PropertyControl,
+) -> PropertyRow<InspectorField> {
+    PropertyRow {
+        key,
+        label: label.into(),
+        control,
+        state: PropertyState::default(),
+        quick_picks: Vec::new(),
+        notice: None,
     }
-    commands.entity(row).add_child(wrap);
-    commands.entity(parent).add_child(row);
 }
 
-pub(super) fn spawn_audio_looped_chips(
-    commands: &mut Commands,
-    parent: Entity,
-    current: Option<bool>,
-) {
-    let row = commands
-        .spawn_scene(bsn! {
-            Node {
-                width: percent(100),
-                display: Display::Flex,
-                flex_direction: FlexDirection::Row,
-                align_items: AlignItems::Center,
-                column_gap: px(6),
-            }
-            Children [
-                Node {
-                    width: px(92),
-                    flex_shrink: 0.0,
-                }
-                Children [
-                    Text("Looped")
-                    TextFont {
-                        font: FontSourceTemplate::Handle(fonts::REGULAR),
-                        font_size: FontSize::Px(11.0),
-                    }
-                    TextColor({colors::TEXT_MUTED})
-                ]
-            ]
+fn quick_strings(candidates: &[String], _current: &str) -> Vec<QuickPickItem> {
+    candidates
+        .iter()
+        .take(6)
+        .map(|s| QuickPickItem {
+            label: s.rsplit('/').next().unwrap_or(s).to_string(),
+            value: s.clone(),
+            badge: None,
         })
-        .id();
-    let wrap = commands
-        .spawn_scene(bsn! {
-            Node {
-                flex_grow: 1.0,
-                display: Display::Flex,
-                flex_direction: FlexDirection::Row,
-                flex_wrap: FlexWrap::Wrap,
-                column_gap: px(4),
-                row_gap: px(3),
-            }
-        })
-        .id();
-    for (val, lbl) in [
-        (None, "Default"),
-        (Some(true), "Loop On"),
-        (Some(false), "Loop Off"),
-    ] {
-        let active = current == val;
-        let chip = commands
-            .spawn_scene(bsn! {
-                Node {
-                    padding: UiRect::axes(px(6), px(2)),
-                    border: UiRect::all(px(1)),
-                    border_radius: BorderRadius::all(px(4)),
-                }
-                BackgroundColor({if active { colors::TAB_ACTIVE_BG } else { colors::GRAPH_PORT_BG }})
-                BorderColor::all(if active { colors::TAB_ACTIVE_BORDER } else { colors::PANEL_BORDER })
-                AudioLoopedChip({val})
-                EntityCursor::System(SystemCursorIcon::Pointer)
-                on(on_audio_looped_chip_press)
-                Children [
-                    Text({lbl})
-                    TextFont {
-                        font: FontSourceTemplate::Handle(fonts::REGULAR),
-                        font_size: FontSize::Px(10.0),
-                    }
-                    TextColor({if active { colors::TEXT_PRIMARY } else { colors::TEXT_MUTED }})
-                    Pickable::IGNORE
-                ]
-            })
-            .id();
-        commands.entity(wrap).add_child(chip);
-    }
-    commands.entity(row).add_child(wrap);
-    commands.entity(parent).add_child(row);
+        .collect()
 }
 
-pub(super) fn spawn_audio_stop_action_chips(
-    commands: &mut Commands,
-    parent: Entity,
-    active_action: AudioStopAction,
-) {
-    let row = commands
-        .spawn_scene(bsn! {
-            Node {
-                width: percent(100),
-                display: Display::Flex,
-                flex_direction: FlexDirection::Row,
-                align_items: AlignItems::FlexStart,
-                column_gap: px(6),
-            }
-            Children [
-                Node {
-                    width: px(92),
-                    flex_shrink: 0.0,
-                    padding: UiRect::top(px(3)),
-                }
-                Children [
-                    Text("Action")
-                    TextFont {
-                        font: FontSourceTemplate::Handle(fonts::REGULAR),
-                        font_size: FontSize::Px(11.0),
-                    }
-                    TextColor({colors::TEXT_MUTED})
-                ]
-            ]
-        })
-        .id();
-    let wrap = commands
-        .spawn_scene(bsn! {
-            Node {
-                flex_grow: 1.0,
-                display: Display::Flex,
-                flex_direction: FlexDirection::Row,
-                flex_wrap: FlexWrap::Wrap,
-                column_gap: px(4),
-                row_gap: px(3),
-            }
-        })
-        .id();
-    for action in AudioStopAction::ALL {
-        let active = action == active_action;
-        let chip = commands
-            .spawn_scene(bsn! {
-                Node {
-                    padding: UiRect::axes(px(6), px(2)),
-                    border: UiRect::all(px(1)),
-                    border_radius: BorderRadius::all(px(4)),
-                }
-                BackgroundColor({if active { colors::TAB_ACTIVE_BG } else { colors::GRAPH_PORT_BG }})
-                BorderColor::all(if active { colors::TAB_ACTIVE_BORDER } else { colors::PANEL_BORDER })
-                AudioStopActionChip({action})
-                EntityCursor::System(SystemCursorIcon::Pointer)
-                on(on_audio_stop_action_chip_press)
-                Children [
-                    Text({action.label()})
-                    TextFont {
-                        font: FontSourceTemplate::Handle(fonts::REGULAR),
-                        font_size: FontSize::Px(10.0),
-                    }
-                    TextColor({if active { colors::TEXT_PRIMARY } else { colors::TEXT_MUTED }})
-                    Pickable::IGNORE
-                ]
-            })
-            .id();
-        commands.entity(wrap).add_child(chip);
+fn dialogue_mode_id(mode: DialogueMode) -> &'static str {
+    match mode {
+        DialogueMode::Speak => "speak",
+        DialogueMode::Continue => "continue",
+        DialogueMode::Narrate => "narrate",
+        DialogueMode::ActorSpeak => "actorSpeak",
+        DialogueMode::SayWithReading => "sayReading",
+        DialogueMode::SayLineWithReading => "sayLineReading",
+        DialogueMode::PresentWithReading => "presentReading",
     }
-    commands.entity(row).add_child(wrap);
-    commands.entity(parent).add_child(row);
 }
 
-pub(super) fn spawn_audio_volume_target_chips(
-    commands: &mut Commands,
-    parent: Entity,
-    current: &str,
-) {
-    let parsed = parse_audio_volume_target(current);
-    let named_ch = match &parsed {
-        Some(AudioVolumeTarget::Named(ch)) | Some(AudioVolumeTarget::ChannelString(ch))
-            if !ch.trim().is_empty() =>
-        {
-            ch.clone()
+pub(super) fn parse_dialogue_mode_id(id: &str) -> Option<DialogueMode> {
+    Some(match id {
+        "speak" => DialogueMode::Speak,
+        "continue" => DialogueMode::Continue,
+        "narrate" => DialogueMode::Narrate,
+        "actorSpeak" => DialogueMode::ActorSpeak,
+        "sayReading" => DialogueMode::SayWithReading,
+        "sayLineReading" => DialogueMode::SayLineWithReading,
+        "presentReading" => DialogueMode::PresentWithReading,
+        _ => return None,
+    })
+}
+
+fn audio_stop_action_id(action: AudioStopAction) -> &'static str {
+    match action {
+        AudioStopAction::StopBgm => "stopBgm",
+        AudioStopAction::StopNamed => "stopNamed",
+        AudioStopAction::StopVoice => "stopVoice",
+        AudioStopAction::PauseVoice => "pauseVoice",
+        AudioStopAction::ResumeVoice => "resumeVoice",
+    }
+}
+
+pub(super) fn parse_audio_stop_action_id(id: &str) -> Option<AudioStopAction> {
+    Some(match id {
+        "stopBgm" => AudioStopAction::StopBgm,
+        "stopNamed" => AudioStopAction::StopNamed,
+        "stopVoice" => AudioStopAction::StopVoice,
+        "pauseVoice" => AudioStopAction::PauseVoice,
+        "resumeVoice" => AudioStopAction::ResumeVoice,
+        _ => return None,
+    })
+}
+
+fn duration_or_text_control(raw: &str, placeholder: &str) -> PropertyControl {
+    if raw.trim().is_empty() {
+        PropertyControl::Text {
+            value: String::new(),
+            mono: true,
+            placeholder: placeholder.into(),
+            autocomplete: None,
         }
-        _ => "se1".to_string(),
-    };
-    let options = [
-        (
-            format_audio_volume_target(&AudioVolumeTarget::Bgm),
-            "BGM (.bgm)",
-            matches!(parsed, Some(AudioVolumeTarget::Bgm)),
-        ),
-        (
-            format_audio_volume_target(&AudioVolumeTarget::Named(named_ch.clone())),
-            "Named (.named)",
-            matches!(parsed, Some(AudioVolumeTarget::Named(_))),
-        ),
-        (
-            format_audio_volume_target(&AudioVolumeTarget::ChannelString(named_ch)),
-            "Channel String",
-            matches!(parsed, Some(AudioVolumeTarget::ChannelString(_))),
-        ),
-    ];
-    let row = commands
-        .spawn_scene(bsn! {
-            Node {
-                width: percent(100),
-                display: Display::Flex,
-                flex_direction: FlexDirection::Row,
-                flex_wrap: FlexWrap::Wrap,
-                column_gap: px(4),
-                row_gap: px(3),
-                padding: UiRect::left(px(98)),
-            }
-        })
-        .id();
-    for (val, lbl, active) in options {
-        let chip = commands
-            .spawn_scene(bsn! {
-                Node {
-                    padding: UiRect::axes(px(6), px(2)),
-                    border: UiRect::all(px(1)),
-                    border_radius: BorderRadius::all(px(3)),
-                }
-                BackgroundColor({if active { colors::TAB_ACTIVE_BG } else { colors::GRAPH_PORT_BG }})
-                BorderColor::all(if active { colors::TAB_ACTIVE_BORDER } else { colors::PANEL_BORDER })
-                AudioVolumeTargetChip { value: {val} }
-                EntityCursor::System(SystemCursorIcon::Pointer)
-                on(on_audio_volume_target_chip_press)
-                Children [
-                    Text({lbl})
-                    TextFont {
-                        font: FontSourceTemplate::Handle(fonts::REGULAR),
-                        font_size: FontSize::Px(9.5),
-                    }
-                    TextColor({if active { colors::TEXT_PRIMARY } else { colors::TEXT_MUTED }})
-                    Pickable::IGNORE
-                ]
-            })
-            .id();
-        commands.entity(row).add_child(chip);
+    } else if let Some((mag, unit)) = parse_duration_expr(raw) {
+        PropertyControl::DurationField {
+            magnitude: mag,
+            unit,
+        }
+    } else {
+        PropertyControl::Text {
+            value: raw.to_string(),
+            mono: true,
+            placeholder: placeholder.into(),
+            autocomplete: None,
+        }
     }
-    commands.entity(parent).add_child(row);
+}
+
+fn apply_invalid_draft_overrides(
+    form: &mut PropertyForm<InspectorField>,
+    invalid_drafts: &HashMap<InspectorField, (String, ValidationState)>,
+) {
+    if invalid_drafts.is_empty() {
+        return;
+    }
+    for section in &mut form.sections {
+        for r in &mut section.rows {
+            let Some((draft_text, validation)) = invalid_drafts.get(&r.key) else {
+                continue;
+            };
+            r.state.validation = validation.clone();
+            match &mut r.control {
+                PropertyControl::Text { value, .. }
+                | PropertyControl::MultilineText { value, .. } => {
+                    value.clone_from(draft_text);
+                }
+                PropertyControl::Number { raw_text, .. } => {
+                    raw_text.clone_from(draft_text);
+                }
+                PropertyControl::DurationField { magnitude, .. } => {
+                    magnitude.clone_from(draft_text);
+                }
+                PropertyControl::ExprOrLiteral { raw_expr, .. } => {
+                    raw_expr.clone_from(draft_text);
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+pub(super) fn build_command_inspector_schema(
+    item: &CommandItem,
+    draft: &CommandFields,
+    semantic: Option<&SemanticStatement>,
+    state: &InspectorState,
+    project: &EditorProject,
+) -> (InspectorHeaderMeta, PropertyForm<InspectorField>) {
+    let default_header = InspectorHeaderMeta {
+        title: item.kind.label().to_string(),
+        subtitle: None,
+        badge: None,
+        icon: icons::command_icon(item.kind),
+        accent: command_accent(item.kind),
+    };
+
+    let (header, sections) = match draft {
+        CommandFields::Comment { text } => (
+            default_header,
+            vec![PropertySection {
+                id: "comment",
+                title: None,
+                collapsible: None,
+                rows: vec![row(
+                    InspectorField::CommentText,
+                    "Comment",
+                    PropertyControl::Text {
+                        value: text.clone(),
+                        mono: false,
+                        placeholder: "Authoring note...".into(),
+                        autocomplete: None,
+                    },
+                )],
+            }],
+        ),
+        CommandFields::Dialogue {
+            mode,
+            speaker,
+            speaker_is_ident,
+            text,
+            reading,
+            language,
+            reading_summary,
+        } => {
+            let mut rows = vec![row(
+                InspectorField::DialogueMode,
+                "Mode",
+                PropertyControl::SegmentedEnum {
+                    selected: dialogue_mode_id(*mode).into(),
+                    options: DialogueMode::ALL
+                        .into_iter()
+                        .map(|m| seg(dialogue_mode_id(m), m.label()))
+                        .collect(),
+                },
+            )];
+            if mode.uses_speaker() {
+                if mode.is_actor_chain() {
+                    let mut r = row(
+                        InspectorField::DialogueSpeaker,
+                        "Actor Chain",
+                        PropertyControl::Text {
+                            value: speaker.clone(),
+                            mono: true,
+                            placeholder: "actor.pose(\"smile\")".into(),
+                            autocomplete: None,
+                        },
+                    );
+                    if let Some(doc) = project.active_doc() {
+                        let actors =
+                            script_handles_for_type(&doc.source, "Actor", Some(item.line));
+                        r.quick_picks = quick_strings(&actors, speaker.trim());
+                    }
+                    rows.push(r);
+                } else {
+                    rows.push(row(
+                        InspectorField::DialogueSpeaker,
+                        "Speaker",
+                        PropertyControl::Text {
+                            value: speaker.clone(),
+                            mono: *speaker_is_ident,
+                            placeholder: "Speaker name...".into(),
+                            autocomplete: None,
+                        },
+                    ));
+                    rows.push(row(
+                        InspectorField::DialogueSpeakerKind,
+                        "Speaker Kind",
+                        PropertyControl::SegmentedEnum {
+                            selected: if *speaker_is_ident { "ident" } else { "string" }.into(),
+                            options: vec![
+                                seg("string", "String"),
+                                seg("ident", "Actor Ident"),
+                            ],
+                        },
+                    ));
+                    if !project.assets.engine_catalog.characters.is_empty() {
+                        rows.push(row(
+                            InspectorField::DialogueSpeakerPicker,
+                            "Cast",
+                            PropertyControl::Picker {
+                                current: speaker.clone(),
+                                placeholder: "Pick character...".into(),
+                                kind: PickerKind::Asset(AssetHint::Character),
+                            },
+                        ));
+                    }
+                }
+            }
+            rows.push(row(
+                InspectorField::DialogueText,
+                "Dialogue",
+                PropertyControl::MultilineText {
+                    value: text.clone(),
+                    max_visible_lines: 3,
+                    placeholder: "Spoken line...".into(),
+                },
+            ));
+            if mode.has_reading() {
+                rows.push(row(
+                    InspectorField::DialogueReading,
+                    "Reading",
+                    PropertyControl::Text {
+                        value: reading.clone(),
+                        mono: false,
+                        placeholder: "Phonetic reading...".into(),
+                        autocomplete: None,
+                    },
+                ));
+                let mut lang_row = row(
+                    InspectorField::DialogueLanguage,
+                    "Locale",
+                    PropertyControl::Text {
+                        value: language.clone(),
+                        mono: true,
+                        placeholder: "ja".into(),
+                        autocomplete: None,
+                    },
+                );
+                lang_row.quick_picks = ["ja", "zh", "en"]
+                    .into_iter()
+                    .map(|l| QuickPickItem {
+                        label: l.into(),
+                        value: l.into(),
+                        badge: None,
+                    })
+                    .collect();
+                rows.push(lang_row);
+                rows.push(row(
+                    InspectorField::DialogueSummary,
+                    "Summary",
+                    PropertyControl::Text {
+                        value: reading_summary.clone(),
+                        mono: false,
+                        placeholder: "Optional summary...".into(),
+                        autocomplete: None,
+                    },
+                ));
+            }
+            (
+                default_header,
+                vec![PropertySection {
+                    id: "dialogue",
+                    title: None,
+                    collapsible: None,
+                    rows,
+                }],
+            )
+        }
+        CommandFields::Background {
+            asset,
+            transition,
+            duration,
+            frame,
+            extra_chain,
+            awaited,
+        } => {
+            let mut asset_row = row(
+                InspectorField::BackgroundAsset,
+                "Asset ID",
+                PropertyControl::Text {
+                    value: asset.clone(),
+                    mono: true,
+                    placeholder: "bg/room".into(),
+                    autocomplete: None,
+                },
+            );
+            if !asset.trim().is_empty()
+                && (!project.assets.engine_catalog.textures.is_empty()
+                    || project.assets.engine_catalog.warnings.is_empty())
+                && !project.assets.has_texture_id(asset.trim())
+            {
+                asset_row.notice = Some(InlineNoticeSpec {
+                    severity: NoticeSeverity::Warning,
+                    title: None,
+                    message: format!("Texture `{}` is not defined in this project.", asset.trim()),
+                });
+            }
+            let tex_query = if project.assets.has_texture_id(asset.trim()) {
+                ""
+            } else {
+                asset.trim()
+            };
+            let tex_ids: Vec<String> = project
+                .assets
+                .matching_texture_ids(tex_query, 6)
+                .into_iter()
+                .map(str::to_string)
+                .collect();
+            asset_row.quick_picks = quick_strings(&tex_ids, asset);
+
+            let current_frame_mode = if frame.trim().is_empty() {
+                "fit"
+            } else if frame.trim() == "50, 50, 1.125, 0, 1" {
+                "cover"
+            } else {
+                "custom"
+            };
+            let mut framing_opts = vec![
+                seg("fit", "Fit (Full)"),
+                seg("cover", "Cover (16:9)"),
+            ];
+            if current_frame_mode == "custom" {
+                framing_opts.push(seg("custom", "Custom"));
+            }
+
+            let mut await_row = row(
+                InspectorField::BackgroundAwait,
+                "Await (.await())",
+                PropertyControl::BoolToggle {
+                    checked: *awaited,
+                    style: BoolToggleStyle::PillSwitch,
+                },
+            );
+            if !extra_chain.trim().is_empty() {
+                await_row.notice = Some(InlineNoticeSpec {
+                    severity: NoticeSeverity::Info,
+                    title: None,
+                    message: format!("Preserved modifiers: {}", extra_chain.trim()),
+                });
+            }
+
+            let rows = vec![
+                asset_row,
+                row(
+                    InspectorField::BackgroundAssetPicker,
+                    "Browse Textures",
+                    PropertyControl::Picker {
+                        current: asset.clone(),
+                        placeholder: "Pick background texture...".into(),
+                        kind: PickerKind::Asset(AssetHint::Texture),
+                    },
+                ),
+                row(
+                    InspectorField::BackgroundFraming,
+                    "Framing",
+                    PropertyControl::SegmentedEnum {
+                        selected: current_frame_mode.into(),
+                        options: framing_opts,
+                    },
+                ),
+                row(
+                    InspectorField::BackgroundFrame,
+                    "Frame",
+                    PropertyControl::Text {
+                        value: frame.clone(),
+                        mono: true,
+                        placeholder: "Default fit".into(),
+                        autocomplete: None,
+                    },
+                ),
+                row(
+                    InspectorField::BackgroundTransition,
+                    "Transition",
+                    PropertyControl::Text {
+                        value: transition.clone(),
+                        mono: true,
+                        placeholder: ".fade".into(),
+                        autocomplete: None,
+                    },
+                ),
+                row(
+                    InspectorField::BackgroundTransitionPicker,
+                    "Transition Enum",
+                    PropertyControl::Picker {
+                        current: transition.clone(),
+                        placeholder: "Pick PictureTransition...".into(),
+                        kind: PickerKind::EnumVariants {
+                            enum_names: vec!["PictureTransition".into()],
+                        },
+                    },
+                ),
+                row(
+                    InspectorField::BackgroundDuration,
+                    "Duration",
+                    duration_or_text_control(duration, "Default"),
+                ),
+                await_row,
+            ];
+            (
+                default_header,
+                vec![PropertySection {
+                    id: "background",
+                    title: None,
+                    collapsible: None,
+                    rows,
+                }],
+            )
+        }
+        CommandFields::Character {
+            name,
+            pose,
+            slot,
+            visibility,
+            duration,
+            awaited,
+        } => {
+            let char_query = if project.assets.has_character_id(name.trim()) {
+                ""
+            } else {
+                name.trim()
+            };
+            let char_ids: Vec<String> = project
+                .assets
+                .matching_character_ids(char_query, 6)
+                .into_iter()
+                .map(str::to_string)
+                .collect();
+            let mut name_row = row(
+                InspectorField::CharacterName,
+                "Character",
+                PropertyControl::Text {
+                    value: name.clone(),
+                    mono: true,
+                    placeholder: "Hero".into(),
+                    autocomplete: None,
+                },
+            );
+            name_row.quick_picks = quick_strings(&char_ids, name);
+
+            let vis_sel = match visibility.as_str() {
+                "show" => "show",
+                "hide" => "hide",
+                _ => "keep",
+            };
+            let mut pos_row = row(
+                InspectorField::CharacterPosition,
+                "Position",
+                PropertyControl::Text {
+                    value: slot.clone(),
+                    mono: true,
+                    placeholder: ".center".into(),
+                    autocomplete: None,
+                },
+            );
+            pos_row.quick_picks = [".left", ".center", ".right"]
+                .into_iter()
+                .map(|p| QuickPickItem {
+                    label: p.into(),
+                    value: p.into(),
+                    badge: None,
+                })
+                .collect();
+
+            let mut rows = vec![
+                name_row,
+                row(
+                    InspectorField::CharacterVisibility,
+                    "Visibility",
+                    PropertyControl::SegmentedEnum {
+                        selected: vis_sel.into(),
+                        options: vec![
+                            seg("keep", "Keep"),
+                            seg("show", "Show"),
+                            seg("hide", "Hide"),
+                        ],
+                    },
+                ),
+                row(
+                    InspectorField::CharacterPose,
+                    "Pose",
+                    PropertyControl::Text {
+                        value: pose.clone(),
+                        mono: true,
+                        placeholder: "neutral".into(),
+                        autocomplete: None,
+                    },
+                ),
+                pos_row,
+                row(
+                    InspectorField::CharacterDuration,
+                    "Duration",
+                    duration_or_text_control(duration, "Default"),
+                ),
+                row(
+                    InspectorField::CharacterAwait,
+                    "Await (.await())",
+                    PropertyControl::BoolToggle {
+                        checked: *awaited,
+                        style: BoolToggleStyle::PillSwitch,
+                    },
+                ),
+            ];
+            if !project.assets.engine_catalog.characters.is_empty() {
+                rows.insert(
+                    1,
+                    row(
+                        InspectorField::CharacterNamePicker,
+                        "Browse Cast",
+                        PropertyControl::Picker {
+                            current: name.clone(),
+                            placeholder: "Pick character...".into(),
+                            kind: PickerKind::Asset(AssetHint::Character),
+                        },
+                    ),
+                );
+            }
+            (
+                default_header,
+                vec![PropertySection {
+                    id: "character",
+                    title: None,
+                    collapsible: None,
+                    rows,
+                }],
+            )
+        }
+        CommandFields::Audio {
+            kind,
+            track,
+            channel,
+            volume,
+            duration,
+            looped,
+            awaited,
+        } => {
+            let mut track_row = row(
+                InspectorField::AudioTrack,
+                "Track ID",
+                PropertyControl::Text {
+                    value: track.clone(),
+                    mono: true,
+                    placeholder: "theme".into(),
+                    autocomplete: None,
+                },
+            );
+            if !track.trim().is_empty()
+                && (!project.assets.engine_catalog.music.is_empty()
+                    || !project.assets.engine_catalog.sfx.is_empty()
+                    || !project.assets.engine_catalog.voices.is_empty()
+                    || !project.assets.engine_catalog.warnings.is_empty())
+                && !project.assets.has_audio_id(kind.trim(), track.trim())
+            {
+                track_row.notice = Some(InlineNoticeSpec {
+                    severity: NoticeSeverity::Warning,
+                    title: None,
+                    message: format!(
+                        "{} `{}` is not defined in this project.",
+                        kind.trim(),
+                        track.trim()
+                    ),
+                });
+            }
+            let audio_query = if project.assets.has_audio_id(kind.trim(), track.trim()) {
+                ""
+            } else {
+                track.trim()
+            };
+            let audio_ids: Vec<String> = match kind.trim() {
+                "sfx" => project.assets.matching_sfx_ids(audio_query, 6),
+                "voice" => project.assets.matching_voice_ids(audio_query, 6),
+                _ => project.assets.matching_music_ids(audio_query, 6),
+            }
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+            track_row.quick_picks = quick_strings(&audio_ids, track);
+
+            let hint = match kind.trim() {
+                "sfx" => AssetHint::Sfx,
+                "voice" => AssetHint::Voice,
+                _ => AssetHint::Music,
+            };
+
+            let mut rows = vec![
+                row(
+                    InspectorField::AudioKind,
+                    "Audio Channel",
+                    PropertyControl::SegmentedEnum {
+                        selected: kind.clone(),
+                        options: vec![
+                            seg("bgm", "BGM"),
+                            seg("sfx", "SFX"),
+                            seg("voice", "Voice"),
+                        ],
+                    },
+                ),
+                track_row,
+                row(
+                    InspectorField::AudioTrackPicker,
+                    "Browse Audio",
+                    PropertyControl::Picker {
+                        current: track.clone(),
+                        placeholder: "Pick audio track...".into(),
+                        kind: PickerKind::Asset(hint),
+                    },
+                ),
+                row(
+                    InspectorField::AudioChannel,
+                    "Bus / Slot",
+                    PropertyControl::Text {
+                        value: channel.clone(),
+                        mono: true,
+                        placeholder: "Default".into(),
+                        autocomplete: None,
+                    },
+                ),
+                row(
+                    InspectorField::AudioVolume,
+                    "Volume",
+                    PropertyControl::Text {
+                        value: volume.clone(),
+                        mono: true,
+                        placeholder: "1.0".into(),
+                        autocomplete: None,
+                    },
+                ),
+            ];
+            if kind != "voice" {
+                rows.push(row(
+                    InspectorField::AudioDuration,
+                    "Fade Time",
+                    duration_or_text_control(duration, "0s"),
+                ));
+                let loop_sel = match looped {
+                    None => "default",
+                    Some(true) => "true",
+                    Some(false) => "false",
+                };
+                rows.push(row(
+                    InspectorField::AudioLooped,
+                    "Looped",
+                    PropertyControl::SegmentedEnum {
+                        selected: loop_sel.into(),
+                        options: vec![
+                            seg("default", "Default"),
+                            seg("true", "Loop On"),
+                            seg("false", "Loop Off"),
+                        ],
+                    },
+                ));
+            }
+            rows.push(row(
+                InspectorField::AudioAwait,
+                "Await (.await())",
+                PropertyControl::BoolToggle {
+                    checked: *awaited,
+                    style: BoolToggleStyle::PillSwitch,
+                },
+            ));
+            (
+                default_header,
+                vec![PropertySection {
+                    id: "audio",
+                    title: None,
+                    collapsible: None,
+                    rows,
+                }],
+            )
+        }
+        CommandFields::AudioStop {
+            action,
+            channel,
+            duration,
+            awaited,
+        } => {
+            let mut rows = vec![row(
+                InspectorField::AudioStopAction,
+                "Action",
+                PropertyControl::SegmentedEnum {
+                    selected: audio_stop_action_id(*action).into(),
+                    options: AudioStopAction::ALL
+                        .into_iter()
+                        .map(|a| seg(audio_stop_action_id(a), a.label()))
+                        .collect(),
+                },
+            )];
+            if action.uses_channel() {
+                rows.push(row(
+                    InspectorField::AudioStopChannel,
+                    "Channel",
+                    PropertyControl::Text {
+                        value: channel.clone(),
+                        mono: true,
+                        placeholder: "se1".into(),
+                        autocomplete: None,
+                    },
+                ));
+            }
+            if action.supports_fade_and_await() {
+                rows.push(row(
+                    InspectorField::AudioStopDuration,
+                    "Fade Time",
+                    duration_or_text_control(duration, "0s"),
+                ));
+                rows.push(row(
+                    InspectorField::AudioStopAwait,
+                    "Await (.await())",
+                    PropertyControl::BoolToggle {
+                        checked: *awaited,
+                        style: BoolToggleStyle::PillSwitch,
+                    },
+                ));
+            }
+            (
+                default_header,
+                vec![PropertySection {
+                    id: "audio_stop",
+                    title: None,
+                    collapsible: None,
+                    rows,
+                }],
+            )
+        }
+        CommandFields::Choice { prompt } => (
+            default_header,
+            vec![PropertySection {
+                id: "choice",
+                title: None,
+                collapsible: None,
+                rows: vec![row(
+                    InspectorField::ChoicePrompt,
+                    "Prompt",
+                    PropertyControl::Text {
+                        value: prompt.clone(),
+                        mono: false,
+                        placeholder: "Optional choice prompt...".into(),
+                        autocomplete: None,
+                    },
+                )],
+            }],
+        ),
+        CommandFields::ChoiceOption {
+            label,
+            enable,
+            params,
+        } => {
+            let param_req = project.detect_choice_param_requirement();
+            let param_label = param_req
+                .as_ref()
+                .map(|r| format!("{} ({})", r.name, r.type_name))
+                .unwrap_or_else(|| "UI Params".to_string());
+            let mut params_row = row(
+                InspectorField::ChoiceOptionParams,
+                param_label,
+                PropertyControl::Text {
+                    value: params.clone(),
+                    mono: true,
+                    placeholder: "Optional .params(...)".into(),
+                    autocomplete: None,
+                },
+            );
+            if let Some(req) = &param_req {
+                params_row.notice = Some(if params.trim().is_empty() {
+                    InlineNoticeSpec {
+                        severity: NoticeSeverity::Warning,
+                        title: None,
+                        message: format!(
+                            "Missing `.params(...)` — `{}` requires `{}: {}`.",
+                            req.ui_path, req.name, req.type_name
+                        ),
+                    }
+                } else {
+                    InlineNoticeSpec {
+                        severity: NoticeSeverity::Info,
+                        title: None,
+                        message: format!(
+                            "Choice UI `{}` expects `{}: {}`.",
+                            req.ui_path, req.name, req.type_name
+                        ),
+                    }
+                });
+                if req.type_name == "Bool" {
+                    params_row.quick_picks = [("", "Unset"), ("true", "True"), ("false", "False")]
+                        .into_iter()
+                        .map(|(v, l)| QuickPickItem {
+                            label: l.into(),
+                            value: v.into(),
+                            badge: None,
+                        })
+                        .collect();
+                }
+            }
+            let rows = vec![
+                row(
+                    InspectorField::ChoiceOptionLabel,
+                    "Summary",
+                    PropertyControl::Text {
+                        value: label.clone(),
+                        mono: false,
+                        placeholder: "Option label...".into(),
+                        autocomplete: None,
+                    },
+                ),
+                row(
+                    InspectorField::ChoiceOptionEnable,
+                    "Enable When",
+                    PropertyControl::Text {
+                        value: enable.clone(),
+                        mono: true,
+                        placeholder: "Always enabled".into(),
+                        autocomplete: None,
+                    },
+                ),
+                params_row,
+            ];
+            (
+                default_header,
+                vec![PropertySection {
+                    id: "choice_option",
+                    title: None,
+                    collapsible: None,
+                    rows,
+                }],
+            )
+        }
+        CommandFields::If { .. } | CommandFields::While { .. } | CommandFields::Else => {
+            (default_header, Vec::new())
+        }
+        CommandFields::Wait {
+            duration,
+            unscaled,
+            interruptible,
+            awaited,
+        } => {
+            let dur_ctrl = if let Some((mag, unit)) = parse_duration_expr(duration) {
+                PropertyControl::DurationField {
+                    magnitude: mag,
+                    unit,
+                }
+            } else if duration.trim().is_empty() {
+                PropertyControl::DurationField {
+                    magnitude: "0.5".into(),
+                    unit: DurationUnit::Sec,
+                }
+            } else {
+                PropertyControl::Text {
+                    value: duration.clone(),
+                    mono: true,
+                    placeholder: "0.5s".into(),
+                    autocomplete: None,
+                }
+            };
+            let rows = vec![
+                row(InspectorField::WaitDuration, "Duration", dur_ctrl),
+                row(
+                    InspectorField::WaitUnscaled,
+                    "Unscaled Time",
+                    PropertyControl::BoolToggle {
+                        checked: *unscaled,
+                        style: BoolToggleStyle::PillSwitch,
+                    },
+                ),
+                row(
+                    InspectorField::WaitInterruptible,
+                    "Interruptible",
+                    PropertyControl::BoolToggle {
+                        checked: *interruptible,
+                        style: BoolToggleStyle::PillSwitch,
+                    },
+                ),
+                row(
+                    InspectorField::WaitAwait,
+                    "Await (.await())",
+                    PropertyControl::BoolToggle {
+                        checked: *awaited,
+                        style: BoolToggleStyle::PillSwitch,
+                    },
+                ),
+            ];
+            (
+                default_header,
+                vec![PropertySection {
+                    id: "wait",
+                    title: None,
+                    collapsible: None,
+                    rows,
+                }],
+            )
+        }
+        CommandFields::Navigate {
+            is_call,
+            target,
+            reset,
+        } => {
+            let active_script = project.active_tab.as_deref().unwrap_or("startup.hks");
+            let story_scripts: Vec<String> = project
+                .documents
+                .keys()
+                .filter(|p| !project.is_ui_script(p))
+                .map(|p| EditorProject::format_relative_script_target(active_script, p))
+                .collect();
+            let mut target_row = row(
+                InspectorField::NavigateTarget,
+                "Target Script",
+                PropertyControl::Text {
+                    value: target.clone(),
+                    mono: true,
+                    placeholder: "@next_scene".into(),
+                    autocomplete: None,
+                },
+            );
+            target_row.quick_picks = quick_strings(&story_scripts, target);
+
+            let mut opt_row = row(
+                InspectorField::NavigateOptions,
+                "Options",
+                PropertyControl::Text {
+                    value: reset.clone(),
+                    mono: true,
+                    placeholder: "Default".into(),
+                    autocomplete: None,
+                },
+            );
+            if !*is_call {
+                opt_row.quick_picks = [
+                    ("", "Default"),
+                    (".{ reset: .session }", "reset: .session"),
+                    (".{ reset: .presentation }", "reset: .presentation"),
+                    (".{ preload: false }", "preload: false"),
+                    (
+                        ".{ reset: .session, preload: false }",
+                        "session + no preload",
+                    ),
+                ]
+                .into_iter()
+                .map(|(v, l)| QuickPickItem {
+                    label: l.into(),
+                    value: v.into(),
+                    badge: None,
+                })
+                .collect();
+            }
+
+            let rows = vec![
+                row(
+                    InspectorField::NavigateIsCall,
+                    "Call (Gosub)",
+                    PropertyControl::BoolToggle {
+                        checked: *is_call,
+                        style: BoolToggleStyle::PillSwitch,
+                    },
+                ),
+                target_row,
+                row(
+                    InspectorField::NavigateTargetPicker,
+                    "Browse Scripts",
+                    PropertyControl::Picker {
+                        current: target.clone(),
+                        placeholder: "Pick story script...".into(),
+                        kind: PickerKind::ScriptModule { include_ui: false },
+                    },
+                ),
+                opt_row,
+            ];
+            (
+                default_header,
+                vec![PropertySection {
+                    id: "navigate",
+                    title: None,
+                    collapsible: None,
+                    rows,
+                }],
+            )
+        }
+        CommandFields::Variable {
+            global,
+            mutable,
+            name,
+            type_annotation,
+            expr,
+        } => {
+            let sem_var = match semantic {
+                Some(SemanticStatement::Variable(v)) => Some(v),
+                _ => None,
+            };
+            build_variable_sections(
+                *global,
+                *mutable,
+                name,
+                type_annotation,
+                expr,
+                sem_var,
+                state,
+                project,
+            )
+        }
+        CommandFields::Assign { target, expr } => {
+            let sem_assign = match semantic {
+                Some(SemanticStatement::Assign(a)) => Some(a),
+                _ => None,
+            };
+            build_assignment_sections(target, expr, sem_assign, state, project)
+        }
+        CommandFields::AsyncBlock {
+            is_par,
+            exec_mode,
+            handle_name,
+        } => build_async_block_sections(*is_par, *exec_mode, handle_name),
+        CommandFields::ScopedBlock(scoped) => build_scoped_block_sections(scoped, project),
+        CommandFields::AwaitTask { handle, is_cancel } => {
+            build_await_task_sections(item.id, handle, *is_cancel, project)
+        }
+        CommandFields::Invoke(inv) => {
+            let effective_inv = match semantic {
+                Some(SemanticStatement::Invoke(sem_inv)) => sem_inv,
+                _ => inv,
+            };
+            build_operation_sections(effective_inv, state, project)
+        }
+        CommandFields::FluentCall {
+            root_callee,
+            receiver_is_var,
+            builder_type,
+            root_args,
+            modifiers,
+            handle_name,
+        } => build_fluent_call_sections(
+            item.kind,
+            item.line,
+            root_callee,
+            *receiver_is_var,
+            builder_type,
+            root_args,
+            modifiers,
+            handle_name,
+            project,
+        ),
+        CommandFields::Raw { code } => {
+            let ctrl = if code.contains('\n') {
+                PropertyControl::ReadOnly {
+                    text: "Multi-line HKS block — edit its nested statements below or open in the Script tab.".into(),
+                    mono: false,
+                }
+            } else {
+                PropertyControl::Text {
+                    value: code.clone(),
+                    mono: true,
+                    placeholder: "HKS statement...".into(),
+                    autocomplete: None,
+                }
+            };
+            (
+                InspectorHeaderMeta {
+                    icon: Icon::Code,
+                    ..default_header
+                },
+                vec![PropertySection {
+                    id: "raw_code",
+                    title: None,
+                    collapsible: None,
+                    rows: vec![row(InspectorField::RawCode, "HKS Source", ctrl)],
+                }],
+            )
+        }
+    };
+
+    let mut form = PropertyForm { sections };
+    apply_invalid_draft_overrides(&mut form, &state.invalid_drafts);
+    (header, form)
 }

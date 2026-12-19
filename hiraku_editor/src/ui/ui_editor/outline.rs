@@ -3,9 +3,9 @@ use super::components::{
     CreateCustomUiScreenBtn, CreateUiTemplateBtn, DeleteUiScreenBtn, DuplicateUiScreenBtn,
     InsertUiWidgetBtn, PreviewStateChip, RenameUiScreenBtn, SelectUiDocChip, SelectUiEntryChip,
     SelectUiWidgetRow, UiCanvasResizeHandle, UiCanvasWidgetBox, UiDraftField, UiDraftInput,
-    UiFieldSeed, UiLeftBody,
+    UiLeftBody, UiScreensListScrollArea,
 };
-use super::inspector::spawn_section_title;
+use super::inspector::{init_seeded_input, spawn_section_title};
 use super::rebuild::widget_icon_and_color;
 use super::state::{
     ActiveUiDrag, UiDragKind, UiEditorState, apply_ui_source_edit, collect_ui_doc_paths,
@@ -545,6 +545,48 @@ pub(super) fn rebuild_left_pane(
     commands.entity(left_ent).add_child(custom_hdr);
 
     let custom_name_seed = state.custom_screen_name.clone();
+    let name_input_box = commands
+        .spawn_scene(bsn! {
+            @FeathersTextInputContainer
+            Node {
+                flex_grow: 1.0,
+                flex_basis: px(0),
+                min_width: px(0),
+                height: px(24),
+                align_items: AlignItems::Center,
+            }
+            Children [
+                @FeathersTextInput
+                UiDraftInput(UiDraftField::CustomScreenName)
+                on(on_ui_draft_input_changed)
+            ]
+        })
+        .id();
+    init_seeded_input(commands, name_input_box, custom_name_seed);
+    let add_screen_btn = commands
+        .spawn_scene(bsn! {
+            Node {
+                padding: UiRect::axes(px(7), px(4)),
+                border: UiRect::all(px(1)),
+                border_radius: BorderRadius::all(px(4)),
+            }
+            BackgroundColor({colors::TAB_ACTIVE_BG})
+            BorderColor::all(colors::TAB_ACTIVE_BORDER)
+            CreateCustomUiScreenBtn
+            Tooltip("Create Custom UI Screen under ui/<name>.hks")
+            EntityCursor::System(SystemCursorIcon::Pointer)
+            on(on_create_custom_screen_press)
+            Children [
+                Text("+ Screen")
+                TextFont {
+                    font: FontSourceTemplate::Handle(fonts::BOLD),
+                    font_size: FontSize::Px(10.0),
+                }
+                TextColor({colors::TEXT_PRIMARY})
+                Pickable::IGNORE
+            ]
+        })
+        .id();
     let custom_bar = commands
         .spawn_scene(bsn! {
             Node {
@@ -554,44 +596,8 @@ pub(super) fn rebuild_left_pane(
                 align_items: AlignItems::Center,
                 column_gap: px(4),
             }
-            Children [
-                @FeathersTextInputContainer
-                Node {
-                    flex_grow: 1.0,
-                    flex_basis: px(0),
-                    min_width: px(0),
-                    height: px(24),
-                    align_items: AlignItems::Center,
-                }
-                Children [
-                    @FeathersTextInput
-                    UiDraftInput(UiDraftField::CustomScreenName)
-                    UiFieldSeed({custom_name_seed})
-                    on(on_ui_draft_input_changed)
-                ]
-                --
-                Node {
-                    padding: UiRect::axes(px(7), px(4)),
-                    border: UiRect::all(px(1)),
-                    border_radius: BorderRadius::all(px(4)),
-                }
-                BackgroundColor({colors::TAB_ACTIVE_BG})
-                BorderColor::all(colors::TAB_ACTIVE_BORDER)
-                CreateCustomUiScreenBtn
-                Tooltip("Create Custom UI Screen under ui/<name>.hks")
-                EntityCursor::System(SystemCursorIcon::Pointer)
-                on(on_create_custom_screen_press)
-                Children [
-                    Text("+ Screen")
-                    TextFont {
-                        font: FontSourceTemplate::Handle(fonts::BOLD),
-                        font_size: FontSize::Px(10.0),
-                    }
-                    TextColor({colors::TEXT_PRIMARY})
-                    Pickable::IGNORE
-                ]
-            ]
         })
+        .add_children(&[name_input_box, add_screen_btn])
         .id();
     commands.entity(left_ent).add_child(custom_bar);
 
@@ -706,6 +712,7 @@ pub(super) fn rebuild_left_pane(
             }
             BackgroundColor({colors::WORKSPACE_BG})
             BorderColor::all(colors::PANEL_BORDER)
+            UiScreensListScrollArea
         })
         .id();
     for doc_path in &ui_docs {

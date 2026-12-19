@@ -80,15 +80,14 @@ impl AuthoringIndex {
         true
     }
 
-    /// Batch all changes into one generation. The project currently exposes a
-    /// project-wide content revision, so hashes determine individual changes.
+    /// Batch all changes into one generation, recording each document's `source_generation`.
     pub fn sync_project(&mut self, project: &EditorProject) -> bool {
         let count = self.documents.len();
         self.documents
             .retain(|path, _| project.documents.contains_key(path));
         let mut changed = self.documents.len() != count;
         for (path, doc) in &project.documents {
-            changed |= self.update(path, &doc.source, project.content_revision);
+            changed |= self.update(path, &doc.source, doc.source_generation);
         }
         if changed {
             self.rebuild();

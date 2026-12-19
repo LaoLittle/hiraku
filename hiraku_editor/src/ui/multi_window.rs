@@ -1941,6 +1941,7 @@ mod tests {
         .add_message::<WindowScaleFactorChanged>()
         .add_message::<RequestRedraw>()
         .add_plugins((
+            crate::ui::widgets::EditorWidgetsPlugin,
             AboutWindowPlugin,
             FileDialogPlugin,
             MultiWindowPlugin,

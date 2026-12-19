@@ -34,6 +34,7 @@ pub use components::{CodeEditorSurface, ScriptWorkspaceRoot};
 pub use scene::script_workspace_scene;
 pub use state::{ReferencesPopupState, ScriptEditorState};
 
+use crate::ui::multi_window::DialogOpenUpdateSet;
 use bevy::prelude::{App, IntoScheduleConfigs, Plugin, Update};
 use completion::rebuild_code_completion_popup;
 use context_menu::rebuild_file_context_menu;
@@ -49,7 +50,9 @@ use lsp::sync_lsp_and_project_files;
 use minimap::sync_code_editor_minimap;
 use overlays::update_code_editor_overlays;
 use pointer_input::handle_code_editor_mouse_drag_and_scroll;
-use references::{handle_references_popup_input, rebuild_code_references_popup};
+use references::{
+    handle_references_popup_input, rebuild_code_references_popup, sync_references_dialog_shell,
+};
 use tabs::{rebuild_code_editor_tabs, sync_code_editor_readonly_banner};
 use text_layout::calibrate_code_cell_width;
 use viewport::rebuild_code_editor_viewport;
@@ -92,6 +95,10 @@ pub struct ScriptEditorPlugin;
 impl Plugin for ScriptEditorPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<ScriptEditorState>()
+            .add_systems(
+                Update,
+                sync_references_dialog_shell.before(DialogOpenUpdateSet),
+            )
             .add_systems(
                 Update,
                 (

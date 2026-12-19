@@ -15,6 +15,7 @@ mod parse_fluent;
 mod parse_statements;
 mod presets;
 mod render;
+pub mod semantic;
 mod source_patch;
 mod structure;
 mod summaries;
@@ -29,11 +30,24 @@ pub use input_patch::{
     InputPatchModel, InputPermissionsModel, format_input_patch_expr, parse_input_patch_expr,
 };
 pub use operations::{
-    default_fluent_method_args_with, fluent_family_alternatives, promote_to_fluent_call,
+    default_fluent_method_args_with, expand_compact_fluent_view, fluent_family_alternatives,
 };
 pub use parse::parse_command_list;
 pub use presets::NewCommandPreset;
 pub use render::render_command_replacement;
+pub use semantic::{
+    ArgRef, AssignmentCommand, AssignmentSpans, AudioActionCommand, BoundInvocation, CallArg,
+    CallShape, CatalogOperation, ClassifiedCall, CompletionMode, DynamicCall, EditOutcome,
+    EditPlan, EditPlanError, FluentCommand, FluentModifier, FluentRoot, HandleTypes,
+    InvocationSpans, LiteralValue, Operation, PrinterCommand, ProfileCommand, ProfileFallback,
+    ProfileRead, ProfileReadSpans, ProjectFnCall, ResultBinding, SaveSlotCommand,
+    SaveSlotQueryKind, SceneActionCommand, ScopedCommand, SemanticContext, SemanticStatement,
+    SourcePatch, StoryCommand, SuspendPolicy, SystemCommand, TypeSelection, UiCommand, ValueExpr,
+    VariableCommand, VariableSpans, analyze_source, analyze_statement, call_path,
+    call_type_args_range, classify_call, parse_value, plan_assignment_edit, plan_invocation_edit,
+    plan_statement_edit, plan_value_edit, plan_variable_edit, profile_kind_from_hks,
+    profile_kind_hks, render_fallback, semantic_statement_at, with_profile_type,
+};
 pub use source_patch::{apply_command_edit, escape_hks_string};
 pub use structure::{
     command_subtree_end, delete_command, insert_command_after, insert_command_into_block,

@@ -19,7 +19,7 @@ use super::components::{
 };
 use super::minimap::on_minimap_surface_press;
 use super::navigation::{
-    on_auto_layout_clicked, on_context_menu_backdrop_press, on_fit_graph, on_locate_playing,
+    on_auto_layout_clicked, on_fit_graph, on_locate_playing,
     on_new_folder_node, on_new_script_node, on_toggle_call_wires, on_toggle_expand_ifs,
     on_viewport_press, on_zoom_in, on_zoom_out, on_zoom_reset,
 };
@@ -291,25 +291,16 @@ pub fn node_graph_panel_scene() -> impl Scene {
                     on(on_fit_graph)
                 ]
                 --
-                // Right-click secondary context menu overlay (canvas / script / folder actions)
+                // Right-click context menu anchor: the menu itself is a shared
+                // `ui::widgets::context_menu` overlay resolved against this panel's OS window.
                 Node {
                     position_type: PositionType::Absolute,
                     left: px(0),
                     top: px(0),
-                    min_width: px(190),
                     display: Display::None,
-                    flex_direction: FlexDirection::Column,
-                    padding: UiRect::all(px(5)),
-                    row_gap: px(2),
-                    border: UiRect::all(px(1)),
-                    border_radius: BorderRadius::all(px(7)),
                 }
-                ZIndex(80)
                 GraphContextMenuOverlay
-                BackgroundColor({Color::srgb(0.105, 0.112, 0.128)})
-                BorderColor::all(Color::srgb(0.24, 0.26, 0.31))
-                Pickable::default()
-                on(on_context_menu_backdrop_press)
+                Pickable::IGNORE
             ]
         ]
     }

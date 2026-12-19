@@ -324,11 +324,6 @@ pub(super) fn on_viewport_press(
     }
 }
 
-pub(super) fn on_context_menu_backdrop_press(mut press: On<PointerPress>) {
-    // Prevent clicks inside the context menu container from starting canvas pan.
-    press.propagate(false);
-}
-
 pub(super) fn cursor_graph_positions(
     panel_win: &PanelWindowQuery,
     q_vp: &Query<(&ComputedNode, &UiGlobalTransform), With<GraphViewport>>,

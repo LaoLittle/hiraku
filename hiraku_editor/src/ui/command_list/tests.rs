@@ -181,3 +181,56 @@ choice("Next") {
         );
         assert_eq!(revealed_rows.len(), visible.len());
     }
+
+    #[test]
+    fn command_picker_presets_execution_contract_split_gate_and_overlay_stack_escape() {
+        use crate::ui::widgets::{EditorWidgetsPlugin, OverlayStack};
+
+        // 1. Every semantic preset produces valid parseable HKS.
+        for preset in NewCommandPreset::ALL {
+            let snippet = format!("{}\n", preset.snippet());
+            let (cmds, err) = crate::model::parse_command_list(&snippet);
+            assert!(
+                err.is_none() && !cmds.is_empty(),
+                "preset {:?} snippet failed to parse: {:?}\n{}",
+                preset,
+                err,
+                snippet
+            );
+        }
+
+        // 2. ExecutionContract gates Split to Deferred Await off for Unit actions and on for awaitable builders.
+        let (unit_cmds, _) = crate::model::parse_command_list(
+            "profile.write(\"cleared\", true)\nstorage.save(\"slot_1\")\nscene.picture(\"p1\", \"bg\").time(1s)\n",
+        );
+        assert!(!crate::model::can_split_deferred(&unit_cmds[0]));
+        assert!(!crate::model::can_split_deferred(&unit_cmds[1]));
+        assert!(crate::model::can_split_deferred(&unit_cmds[2]));
+
+        // 3. CommandContextMenuOverlay participates in OverlayStack LIFO Escape dismissal.
+        let mut app = App::new();
+        app.add_plugins(EditorWidgetsPlugin)
+            .init_resource::<CommandContextMenuState>()
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<ButtonInput<MouseButton>>()
+            .init_resource::<HoverMap>()
+            .add_message::<RequestRedraw>()
+            .add_systems(
+                Update,
+                (dismiss_command_context_menu, sync_command_context_menu_overlay_stack)
+                    .chain()
+                    .before(crate::ui::multi_window::DialogOpenUpdateSet),
+            );
+
+        app.world_mut().resource_mut::<CommandContextMenuState>().open =
+            Some(OpenCommandContextMenu::new(0, Vec2::ZERO, CommandMenuMode::Append));
+        app.update();
+        assert_eq!(app.world().resource::<OverlayStack>().entries.len(), 1);
+
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::Escape);
+        app.update();
+        assert!(app.world().resource::<CommandContextMenuState>().open.is_none());
+        assert!(app.world().resource::<OverlayStack>().entries.is_empty());
+    }

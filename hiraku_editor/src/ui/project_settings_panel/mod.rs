@@ -27,20 +27,14 @@ use bevy::{
     app::PropagateOver,
     feathers::{
         constants::{fonts, size},
-        controls::{
-            ButtonVariant, FeathersButton, FeathersTextInput, FeathersTextInputContainer,
-            FeathersToolButton,
-        },
+        controls::{ButtonVariant, FeathersButton, FeathersToolButton},
         display::caption,
-        font_styles::InheritableFont,
         theme::ThemedText,
     },
-    input::mouse::{MouseScrollUnit, MouseWheel},
-    input_focus::InputFocus,
-    picking::{cursor::EntityCursor, hover::HoverMap},
+    picking::cursor::EntityCursor,
     prelude::*,
-    text::{EditableText, FontSourceTemplate, TextEdit, TextEditChange},
-    ui_widgets::Activate,
+    text::FontSourceTemplate,
+    ui_widgets::{Activate, ScrollArea},
     window::{RequestRedraw, SystemCursorIcon},
 };
 
@@ -58,17 +52,22 @@ use crate::theme::{EditorPalette, ThemeManager, colors};
 use crate::ui::file_dialog::{
     FileDialogFilter, FileDialogMode, FileDialogPurpose, OpenFileDialogRequest,
 };
-use crate::ui::multi_window::{
-    DetachablePanel, DialogOpenUpdateSet, MultiWindowManager, dialog_backdrop_display,
-};
+use crate::ui::multi_window::{DetachablePanel, DialogOpenUpdateSet};
+use crate::ui::preferences::{spawn_editor_settings, spawn_language_picker, spawn_theme_picker};
 use crate::ui::start_screen::{
-    AppViewMode, CanvasSizePreset, HubState, spawn_editor_settings_cards,
-    validate_canvas_dimensions,
+    AppViewMode, CanvasSizePreset, HubState, validate_canvas_dimensions,
+};
+use crate::ui::widgets::{
+    DialogCloseRequested, DialogHost, DialogShell, FormRowLayout, QuickPickActivated,
+    QuickPickItem, SectionCardSpec, SegmentOption, SegmentSelected, TextFieldCommitted,
+    ValidationState, spawn_form_row, spawn_quick_pick_chips,
+    spawn_section_card as spawn_widget_section_card, spawn_segmented_chips, spawn_text_field,
+    sync_dialog_shells,
 };
 
 use self::dialog::{
     consume_open_project_settings_requests, handle_project_settings_keyboard,
-    handle_project_settings_scroll, rebuild_project_settings_ui, seed_project_settings_inputs,
+    rebuild_project_settings_ui, sync_preferences_dialog_shell,
 };
 use self::tabs_general_dirs::rebuild_startup_script_chips_on_filter;
 
@@ -90,13 +89,13 @@ impl Plugin for ProjectSettingsPanelPlugin {
                 (
                     consume_open_project_settings_requests,
                     handle_project_settings_keyboard,
+                    sync_preferences_dialog_shell,
                     rebuild_project_settings_ui,
                     rebuild_startup_script_chips_on_filter,
-                    seed_project_settings_inputs,
-                    handle_project_settings_scroll,
                 )
                     .chain()
-                    .in_set(DialogOpenUpdateSet),
+                    .in_set(DialogOpenUpdateSet)
+                    .before(sync_dialog_shells),
             );
     }
 }

@@ -1,11 +1,7 @@
-use super::actions::{
-    on_quick_enabled_chip_press, on_quick_visible_chip_press, on_ui_field_changed,
-    spawn_button_action_section,
-};
+use super::actions::{on_ui_field_changed, spawn_button_action_section};
 use super::canvas_gestures::on_ui_draft_input_changed;
 use super::components::{
-    QuickEnabledExprChip, QuickTextureChip, QuickVisibleExprChip, UiDraftField, UiDraftInput,
-    UiFieldInput, UiFieldKind, UiFieldSeed, UiInspectorBody,
+    UiDraftField, UiDraftInput, UiFieldInput, UiFieldKind, UiInspectorBody,
 };
 use super::modifiers::spawn_modifiers_section;
 use super::rebuild::widget_icon_and_color;
@@ -13,28 +9,30 @@ use super::screen_drawer::spawn_screen_outline_drawer;
 use super::state::{UiEditorState, apply_ui_source_edit};
 use crate::icons;
 use crate::model::EditorProject;
-use crate::model::ui_document::{UiWidgetKind, update_widget_button_image, update_widget_content};
+use crate::model::authoring::{ProfileValueKind, TypeResolution};
+use crate::model::command_list::escape_hks_string;
+use crate::model::ui_document::{
+    UiWidgetKind, update_widget_button_image, update_widget_content, update_widget_enabled,
+    update_widget_visible,
+};
 use crate::theme::colors;
+use crate::ui::autocomplete::AutocompleteContext;
+use crate::ui::widgets::{
+    FieldSync, FormRowLayout, InlineNoticeSpec, NoticeSeverity, QuickPickActivated, QuickPickItem,
+    ValidationState, spawn_form_row, spawn_inline_notice, spawn_quick_pick_chips,
+};
 use bevy::feathers::constants::fonts;
 use bevy::feathers::controls::{FeathersTextInput, FeathersTextInputContainer};
-use bevy::picking::cursor::EntityCursor;
 use bevy::prelude::*;
-use bevy::text::FontSourceTemplate;
-use bevy::window::SystemCursorIcon;
+use bevy::text::{EditableText, FontSourceTemplate};
 
-pub(super) fn on_quick_texture_chip_press(
-    mut press: On<PointerPress>,
-    q_chips: Query<&QuickTextureChip>,
+const CLEAR_EXPR_SENTINEL: &str = "__clear_expr__";
+
+pub(super) fn on_quick_visible_activated(
+    ev: On<QuickPickActivated>,
     mut project: ResMut<EditorProject>,
     mut state: ResMut<UiEditorState>,
 ) {
-    if press.button != PointerButton::Primary {
-        return;
-    }
-    let Ok(chip) = q_chips.get(press.event_target()) else {
-        return;
-    };
-    press.propagate(false);
     let Some(path) = state.active_doc.clone() else {
         return;
     };
@@ -47,15 +45,101 @@ pub(super) fn on_quick_texture_chip_press(
     let Some(source) = project.documents.get(&path).map(|d| d.source.clone()) else {
         return;
     };
+    let expr = if ev.value == CLEAR_EXPR_SENTINEL {
+        ""
+    } else {
+        ev.value.as_str()
+    };
+    let updated = update_widget_visible(&source, &node, expr);
+    if updated != source {
+        apply_ui_source_edit(&mut project, &mut state, updated);
+    }
+}
+
+pub(super) fn on_quick_enabled_activated(
+    ev: On<QuickPickActivated>,
+    mut project: ResMut<EditorProject>,
+    mut state: ResMut<UiEditorState>,
+) {
+    let Some(path) = state.active_doc.clone() else {
+        return;
+    };
+    let Some(sel_id) = state.selected_widget else {
+        return;
+    };
+    let Some(node) = state.model.node(sel_id).cloned() else {
+        return;
+    };
+    let Some(source) = project.documents.get(&path).map(|d| d.source.clone()) else {
+        return;
+    };
+    let expr = if ev.value == CLEAR_EXPR_SENTINEL {
+        ""
+    } else {
+        ev.value.as_str()
+    };
+    let updated = update_widget_enabled(&source, &node, expr);
+    if updated != source {
+        apply_ui_source_edit(&mut project, &mut state, updated);
+    }
+}
+
+pub(super) fn on_quick_texture_activated(
+    ev: On<QuickPickActivated>,
+    mut project: ResMut<EditorProject>,
+    mut state: ResMut<UiEditorState>,
+) {
+    let Some(path) = state.active_doc.clone() else {
+        return;
+    };
+    let Some(sel_id) = state.selected_widget else {
+        return;
+    };
+    let Some(node) = state.model.node(sel_id).cloned() else {
+        return;
+    };
+    let Some(source) = project.documents.get(&path).map(|d| d.source.clone()) else {
+        return;
+    };
+    let quoted = format!("\"{}\"", escape_hks_string(&ev.value));
     let updated = match node.kind {
-        UiWidgetKind::Button => {
-            update_widget_button_image(&source, &node, &format!("\"{}\"", chip.0))
-        }
-        _ => update_widget_content(&source, &node, &format!("\"{}\"", chip.0)),
+        UiWidgetKind::Button => update_widget_button_image(&source, &node, &quoted),
+        _ => update_widget_content(&source, &node, &quoted),
     };
     if updated != source {
         apply_ui_source_edit(&mut project, &mut state, updated);
     }
+}
+
+fn bool_profile_flag_picks(project: &EditorProject, state: &UiEditorState) -> Vec<QuickPickItem> {
+    let index = state.effective_index(project);
+    let mut items: Vec<QuickPickItem> = index
+        .profile_keys
+        .values()
+        .filter(|facts| {
+            matches!(
+                facts.inferred_type,
+                TypeResolution::Known(ProfileValueKind::Bool) | TypeResolution::Unknown
+            )
+        })
+        .take(3)
+        .map(|facts| QuickPickItem {
+            value: format!(
+                "profile.read<Bool>(\"{}\") ?: false",
+                escape_hks_string(&facts.key)
+            ),
+            label: format!("Profile: {}", facts.key),
+            badge: Some("Bool".into()),
+        })
+        .collect();
+    if items.is_empty() {
+        items.push(QuickPickItem {
+            value: "profile.read<Bool>(\"cleared\") ?: false".into(),
+            label: "Profile Flag".into(),
+            badge: Some("Bool".into()),
+        });
+    }
+    items
 }
 
 pub(super) fn rebuild_right_inspector(
@@ -193,31 +277,24 @@ pub(super) fn rebuild_right_inspector(
                 commands.entity(insp_ent).add_child(col_row);
             }
 
+            let profile_flag_picks = bool_profile_flag_picks(project, state);
+
             let vis_val = node
                 .visible
                 .as_ref()
                 .map(|v| v.raw.clone())
                 .unwrap_or_default();
-            let vis_row = spawn_single_field_row(
-                commands,
-                "Visible",
-                UiFieldKind::Visible,
-                vis_val.clone(),
-            );
+            let vis_row =
+                spawn_single_field_row(commands, "Visible", UiFieldKind::Visible, vis_val);
             commands.entity(insp_ent).add_child(vis_row);
-            let vis_chips = commands
-                .spawn_scene(bsn! {
-                    Node {
-                        width: percent(100),
-                        display: Display::Flex,
-                        flex_direction: FlexDirection::Row,
-                        flex_wrap: FlexWrap::Wrap,
-                        align_items: AlignItems::Center,
-                        column_gap: px(4),
-                        row_gap: px(3),
-                    }
+            let vis_host = commands
+                .spawn(Node {
+                    width: percent(100),
+                    display: Display::Flex,
+                    ..default()
                 })
                 .id();
+            commands.entity(insp_ent).add_child(vis_host);
             let state_vis_expr = state
                 .model
                 .outline
@@ -225,94 +302,75 @@ pub(super) fn rebuild_right_inspector(
                 .first()
                 .map(|sv| format!("{} != \"\"", sv.name))
                 .unwrap_or_else(|| "ui.state(\"preview\", \"\") != \"\"".to_string());
-            let vis_presets: [(&str, &str); 5] = [
-                ("", "Always"),
-                ("true", "True"),
-                ("false", "Hidden"),
-                ("profile.read<Bool>(\"cleared\") ?: false", "Profile Flag"),
-                (state_vis_expr.as_str(), "When State Set"),
+            let mut vis_items = vec![
+                QuickPickItem {
+                    value: CLEAR_EXPR_SENTINEL.into(),
+                    label: "Always".into(),
+                    badge: None,
+                },
+                QuickPickItem {
+                    value: "true".into(),
+                    label: "True".into(),
+                    badge: None,
+                },
+                QuickPickItem {
+                    value: "false".into(),
+                    label: "Hidden".into(),
+                    badge: None,
+                },
+                QuickPickItem {
+                    value: state_vis_expr,
+                    label: "When State Set".into(),
+                    badge: None,
+                },
             ];
-            for (expr, lbl) in vis_presets {
-                let active = vis_val.trim() == expr;
-                let chip = commands
-                    .spawn_scene(bsn! {
-                        Node {
-                            padding: UiRect::axes(px(6), px(2)),
-                            border: UiRect::all(px(1)),
-                            border_radius: BorderRadius::all(px(3)),
-                        }
-                        BackgroundColor({if active { colors::TAB_ACTIVE_BG } else { colors::GRAPH_PORT_BG }})
-                        BorderColor::all(if active { colors::TAB_ACTIVE_BORDER } else { colors::PANEL_BORDER })
-                        QuickVisibleExprChip({expr.to_string()})
-                        EntityCursor::System(SystemCursorIcon::Pointer)
-                        on(on_quick_visible_chip_press)
-                        Children [
-                            Text({lbl})
-                            TextFont { font: FontSourceTemplate::Handle(fonts::REGULAR), font_size: FontSize::Px(10.0) }
-                            TextColor({if active { colors::TEXT_PRIMARY } else { colors::TEXT_MUTED }})
-                            Pickable::IGNORE
-                        ]
-                    })
-                    .id();
-                commands.entity(vis_chips).add_child(chip);
-            }
-            commands.entity(insp_ent).add_child(vis_chips);
+            vis_items.extend(profile_flag_picks.clone());
+            commands.queue(move |world: &mut World| {
+                if world.get_entity(vis_host).is_ok() {
+                    let group = spawn_quick_pick_chips(world, vis_host, &vis_items);
+                    world.entity_mut(group).observe(on_quick_visible_activated);
+                }
+            });
 
             let en_val = node
                 .enabled
                 .as_ref()
                 .map(|v| v.raw.clone())
                 .unwrap_or_default();
-            let en_row = spawn_single_field_row(
-                commands,
-                "Enabled",
-                UiFieldKind::Enabled,
-                en_val.clone(),
-            );
+            let en_row = spawn_single_field_row(commands, "Enabled", UiFieldKind::Enabled, en_val);
             commands.entity(insp_ent).add_child(en_row);
-            let en_chips = commands
-                .spawn_scene(bsn! {
-                    Node {
-                        width: percent(100),
-                        display: Display::Flex,
-                        flex_direction: FlexDirection::Row,
-                        flex_wrap: FlexWrap::Wrap,
-                        align_items: AlignItems::Center,
-                        column_gap: px(4),
-                        row_gap: px(3),
-                    }
+            let en_host = commands
+                .spawn(Node {
+                    width: percent(100),
+                    display: Display::Flex,
+                    ..default()
                 })
                 .id();
-            for (expr, lbl) in [
-                ("", "Always"),
-                ("true", "True"),
-                ("false", "Disabled"),
-                ("profile.read<Bool>(\"cleared\") ?: false", "Profile Flag"),
-            ] {
-                let active = en_val.trim() == expr;
-                let chip = commands
-                    .spawn_scene(bsn! {
-                        Node {
-                            padding: UiRect::axes(px(6), px(2)),
-                            border: UiRect::all(px(1)),
-                            border_radius: BorderRadius::all(px(3)),
-                        }
-                        BackgroundColor({if active { colors::TAB_ACTIVE_BG } else { colors::GRAPH_PORT_BG }})
-                        BorderColor::all(if active { colors::TAB_ACTIVE_BORDER } else { colors::PANEL_BORDER })
-                        QuickEnabledExprChip({expr.to_string()})
-                        EntityCursor::System(SystemCursorIcon::Pointer)
-                        on(on_quick_enabled_chip_press)
-                        Children [
-                            Text({lbl})
-                            TextFont { font: FontSourceTemplate::Handle(fonts::REGULAR), font_size: FontSize::Px(10.0) }
-                            TextColor({if active { colors::TEXT_PRIMARY } else { colors::TEXT_MUTED }})
-                            Pickable::IGNORE
-                        ]
-                    })
-                    .id();
-                commands.entity(en_chips).add_child(chip);
-            }
-            commands.entity(insp_ent).add_child(en_chips);
+            commands.entity(insp_ent).add_child(en_host);
+            let mut en_items = vec![
+                QuickPickItem {
+                    value: CLEAR_EXPR_SENTINEL.into(),
+                    label: "Always".into(),
+                    badge: None,
+                },
+                QuickPickItem {
+                    value: "true".into(),
+                    label: "True".into(),
+                    badge: None,
+                },
+                QuickPickItem {
+                    value: "false".into(),
+                    label: "Disabled".into(),
+                    badge: None,
+                },
+            ];
+            en_items.extend(profile_flag_picks);
+            commands.queue(move |world: &mut World| {
+                if world.get_entity(en_host).is_ok() {
+                    let group = spawn_quick_pick_chips(world, en_host, &en_items);
+                    world.entity_mut(group).observe(on_quick_enabled_activated);
+                }
+            });
 
             if node.kind == UiWidgetKind::Button
                 || node.button_image.is_some()
@@ -335,31 +393,32 @@ pub(super) fn rebuild_right_inspector(
         if !state.diagnostics.is_empty() {
             let d_hdr = spawn_section_title(commands, "UI DIAGNOSTICS");
             commands.entity(insp_ent).add_child(d_hdr);
-            for diag in state.diagnostics.iter().take(6) {
-                let d_msg = diag.clone();
-                let box_ent = commands
-                    .spawn_scene(bsn! {
-                        Node {
-                            width: percent(100),
-                            padding: UiRect::all(px(6)),
-                            border: UiRect::all(px(1)),
-                            border_radius: BorderRadius::all(px(4)),
-                        }
-                        BackgroundColor({Color::srgba(0.45, 0.12, 0.12, 0.25)})
-                        BorderColor::all(colors::ERROR_RED.with_alpha(0.55))
-                        Children [
-                            Text({d_msg})
-                            TextFont {
-                                font: FontSourceTemplate::Handle(fonts::MONO),
-                                font_size: FontSize::Px(10.0),
-                            }
-                            TextColor({colors::ERROR_RED})
-                            TextLayout::new(Justify::Left, LineBreak::AnyCharacter)
-                        ]
-                    })
-                    .id();
-                commands.entity(insp_ent).add_child(box_ent);
-            }
+            let diag_host = commands
+                .spawn(Node {
+                    width: percent(100),
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Column,
+                    row_gap: px(4),
+                    ..default()
+                })
+                .id();
+            commands.entity(insp_ent).add_child(diag_host);
+            let notices: Vec<String> = state.diagnostics.iter().take(6).cloned().collect();
+            commands.queue(move |world: &mut World| {
+                if world.get_entity(diag_host).is_ok() {
+                    for message in notices {
+                        spawn_inline_notice(
+                            world,
+                            diag_host,
+                            InlineNoticeSpec {
+                                severity: NoticeSeverity::Error,
+                                title: None,
+                                message,
+                            },
+                        );
+                    }
+                }
+            });
         }
     } else {
         let empty = commands
@@ -401,66 +460,46 @@ pub(super) fn spawn_quick_texture_picker(
             Children [
                 @FeathersTextInput
                 UiDraftInput(UiDraftField::TextureFilter)
-                UiFieldSeed({filter_seed})
                 on(on_ui_draft_input_changed)
             ]
         })
         .id();
+    init_seeded_input(commands, filter_box, filter_seed);
     commands.entity(insp_ent).add_child(filter_box);
 
     if tex_candidates.is_empty() {
         return;
     }
 
-    let wrap = commands
-        .spawn_scene(bsn! {
-            Node {
-                width: percent(100),
-                display: Display::Flex,
-                flex_direction: FlexDirection::Row,
-                flex_wrap: FlexWrap::Wrap,
-                column_gap: px(4),
-                row_gap: px(4),
-            }
+    let current_tex = match node.kind {
+        UiWidgetKind::Button => node
+            .button_image
+            .as_ref()
+            .and_then(|p| p.literal.as_deref()),
+        _ => node.content_literal.as_deref(),
+    };
+    let items: Vec<QuickPickItem> = tex_candidates
+        .into_iter()
+        .map(|tid| QuickPickItem {
+            value: tid.to_string(),
+            label: tid.to_string(),
+            badge: (current_tex == Some(tid)).then(|| "active".into()),
+        })
+        .collect();
+    let pick_host = commands
+        .spawn(Node {
+            width: percent(100),
+            display: Display::Flex,
+            ..default()
         })
         .id();
-    for tid in tex_candidates {
-        let active = match node.kind {
-            UiWidgetKind::Button => {
-                node.button_image
-                    .as_ref()
-                    .and_then(|p| p.literal.as_deref())
-                    == Some(tid)
-            }
-            _ => node.content_literal.as_deref() == Some(tid),
-        };
-        let tid_owned = tid.to_string();
-        let chip = commands
-            .spawn_scene(bsn! {
-                Node {
-                    padding: UiRect::axes(px(6), px(2)),
-                    border: UiRect::all(px(1)),
-                    border_radius: BorderRadius::all(px(4)),
-                }
-                BackgroundColor({if active { colors::ROW_SELECTED_BG } else { colors::GRAPH_PORT_BG }})
-                BorderColor::all(if active { colors::ROW_SELECTED_BORDER } else { colors::PANEL_BORDER })
-                QuickTextureChip({tid_owned.clone()})
-                EntityCursor::System(SystemCursorIcon::Pointer)
-                on(on_quick_texture_chip_press)
-                Children [
-                    Text({tid_owned})
-                    TextFont {
-                        font: FontSourceTemplate::Handle(fonts::MONO),
-                        font_size: FontSize::Px(9.5),
-                    }
-                    TextColor({if active { colors::TEXT_PRIMARY } else { colors::TEXT_MUTED }})
-                    Pickable::IGNORE
-                ]
-            })
-            .id();
-        commands.entity(wrap).add_child(chip);
-    }
-    commands.entity(insp_ent).add_child(wrap);
+    commands.entity(insp_ent).add_child(pick_host);
+    commands.queue(move |world: &mut World| {
+        if world.get_entity(pick_host).is_ok() {
+            let group = spawn_quick_pick_chips(world, pick_host, &items);
+            world.entity_mut(group).observe(on_quick_texture_activated);
+        }
+    });
 }
 
 pub(super) fn spawn_section_title(commands: &mut Commands, title: &str) -> Entity {
@@ -477,44 +516,114 @@ pub(super) fn spawn_section_title(commands: &mut Commands, title: &str) -> Entit
         .id()
 }
 
+fn autocomplete_for_ui_field(kind: UiFieldKind) -> Option<AutocompleteContext> {
+    match kind {
+        UiFieldKind::ButtonImage | UiFieldKind::HoveredButtonImage => {
+            Some(AutocompleteContext::Background)
+        }
+        UiFieldKind::OnClickSfxTrack | UiFieldKind::OnClickBgmTrack => {
+            Some(AutocompleteContext::Audio)
+        }
+        UiFieldKind::Content
+        | UiFieldKind::Visible
+        | UiFieldKind::Enabled
+        | UiFieldKind::OnClick
+        | UiFieldKind::OnClickProfileVal
+        | UiFieldKind::OnClickOpenProps
+        | UiFieldKind::OnClickCloseVal
+        | UiFieldKind::OnClickStateVal => Some(AutocompleteContext::HksCode),
+        _ => None,
+    }
+}
+
+/// Synchronously initializes the `EditableText` buffer and attaches `FieldSync` on a newly
+/// spawned `@FeathersTextInputContainer`'s inner input child, avoiding next-frame `SelectAll+Insert`
+/// flashes and zeroing out spurious seed/caret `TextEditChange` notifications.
+pub(super) fn init_seeded_input(commands: &mut Commands, container: Entity, seed: String) {
+    commands.queue(move |world: &mut World| {
+        let Some(children) = world.get::<Children>(container).map(|c| c.to_vec()) else {
+            return;
+        };
+        for child in children {
+            if let Some(mut editable) = world.get_mut::<EditableText>(child) {
+                editable.pending_edits.clear();
+                editable.pending_paste = None;
+                editable.editor_mut().set_text(&seed);
+                world.entity_mut(child).insert(FieldSync {
+                    last_committed: seed.clone(),
+                    pending_seed: None,
+                });
+            }
+        }
+    });
+}
+
 pub(super) fn spawn_single_field_row(
     commands: &mut Commands,
     label: &str,
     kind: UiFieldKind,
     seed: String,
 ) -> Entity {
+    spawn_validated_field_row(commands, label, kind, seed, ValidationState::Valid)
+}
+
+pub(super) fn spawn_validated_field_row(
+    commands: &mut Commands,
+    label: &str,
+    kind: UiFieldKind,
+    seed: String,
+    validation: ValidationState,
+) -> Entity {
     let lbl = label.to_string();
-    commands
+    let host = commands
+        .spawn(Node {
+            width: percent(100),
+            display: Display::Flex,
+            flex_direction: FlexDirection::Column,
+            ..default()
+        })
+        .id();
+    let input_container = commands
         .spawn_scene(bsn! {
+            @FeathersTextInputContainer
             Node {
                 width: percent(100),
-                display: Display::Flex,
-                flex_direction: FlexDirection::Column,
-                row_gap: px(3),
+                height: px(25),
+                align_items: AlignItems::Center,
             }
             Children [
-                Text({lbl})
-                TextFont {
-                    font: FontSourceTemplate::Handle(fonts::REGULAR),
-                    font_size: FontSize::Px(10.5),
-                }
-                TextColor({colors::TEXT_MUTED})
-                --
-                @FeathersTextInputContainer
-                Node {
-                    width: percent(100),
-                    height: px(25),
-                    align_items: AlignItems::Center,
-                }
-                Children [
-                    @FeathersTextInput
-                    UiFieldInput({kind})
-                    UiFieldSeed({seed})
-                    on(on_ui_field_changed)
-                ]
+                @FeathersTextInput
+                UiFieldInput({kind})
+                on(on_ui_field_changed)
             ]
         })
-        .id()
+        .id();
+    init_seeded_input(commands, input_container, seed);
+    let auto_ctx = autocomplete_for_ui_field(kind);
+    commands.queue(move |world: &mut World| {
+        if world.get_entity(host).is_ok() && world.get_entity(input_container).is_ok() {
+            if let Some(ctx) = auto_ctx
+                && let Some(children) = world.get::<Children>(input_container).map(|c| c.to_vec())
+            {
+                for child in children {
+                    if world.get::<UiFieldInput>(child).is_some() {
+                        world.entity_mut(child).insert(ctx);
+                    }
+                }
+            }
+            let row = spawn_form_row(
+                world,
+                host,
+                &lbl,
+                FormRowLayout::Vertical,
+                None,
+                false,
+                &validation,
+            );
+            world.entity_mut(row.control).add_child(input_container);
+        }
+    });
+    host
 }
 
 pub(super) fn spawn_two_field_row(

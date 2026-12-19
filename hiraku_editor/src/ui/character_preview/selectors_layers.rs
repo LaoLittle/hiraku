@@ -399,51 +399,25 @@ pub(super) fn rebuild_character_selector_ui(
         commands.entity(body_entity).add_child(cat_wrap);
 
         let total_poses: usize = pose_groups.iter().map(|g| g.poses.len()).sum();
-        let mut categories: Vec<(String, String)> =
-            vec![("All".to_string(), format!("All ({total_poses})"))];
+        let mut options = vec![SegmentOption {
+            id: "All".to_string(),
+            label: format!("All ({total_poses})"),
+            ..default()
+        }];
         for g in pose_groups {
-            categories.push((
-                g.category.clone(),
-                format!("{} ({})", g.category, g.poses.len()),
-            ));
-        }
-
-        for (cat_key, cat_label) in categories {
-            let active = state.selected_pose_category == cat_key;
-            let bg = if active {
-                colors::TAB_ACTIVE_BG
-            } else {
-                colors::GRAPH_PORT_BG
-            };
-            let border = if active {
-                colors::TAB_ACTIVE_BORDER
-            } else {
-                colors::PANEL_BORDER
-            };
-            let mut chip = commands.spawn_scene(bsn! {
-                Node {
-                    padding: UiRect::axes(px(7), px(3)),
-                    border: UiRect::all(px(1)),
-                    border_radius: BorderRadius::all(px(4)),
-                }
-                BackgroundColor({bg})
-                BorderColor::all(border)
-                EntityCursor::System(SystemCursorIcon::Pointer)
-                Children [
-                    Text({cat_label})
-                    TextFont {
-                        font: FontSourceTemplate::Handle(fonts::REGULAR),
-                        font_size: FontSize::Px(10.5),
-                    }
-                    TextColor({if active { colors::TEXT_PRIMARY } else { colors::TEXT_MUTED }})
-                    Pickable::IGNORE
-                ]
+            options.push(SegmentOption {
+                id: g.category.clone(),
+                label: format!("{} ({})", g.category, g.poses.len()),
+                ..default()
             });
-            chip.insert(SelectPoseCategoryChip(cat_key));
-            chip.observe(on_select_category_press);
-            let chip_id = chip.id();
-            commands.entity(cat_wrap).add_child(chip_id);
         }
+        let selected_cat = state.selected_pose_category.clone();
+        commands.queue(move |world: &mut World| {
+            if world.get_entity(cat_wrap).is_ok() {
+                let group = spawn_segmented_chips(world, cat_wrap, &selected_cat, &options);
+                world.entity_mut(group).observe(on_select_category_segment);
+            }
+        });
 
         let pose_needle = state.pose_search.trim().to_ascii_lowercase();
         let mut shown_pose_chips = 0usize;
@@ -634,7 +608,7 @@ pub(super) fn rebuild_resolved_layers_ui(
         return;
     }
 
-    // Show top-most drawn layers first (front-to-back) just like Photoshop/Blender layer stacks,
+    // Show top-most drawn layers first (front-to-back) in visual stack order,
     // displaying exact runtime `layer` number, `slot`, `offset`, `texture_id`, and blend/mask info.
     for layer in layers.iter().rev() {
         let slot_str = layer.slot_name.as_deref().unwrap_or("unslotted");
@@ -773,17 +747,28 @@ fn spawn_actor_summary_card(
                         font_size: FontSize::Px(10.5),
                     }
                     TextColor({colors::TEXT_PRIMARY})
-                    --
-                    Text({badge})
-                    TextFont {
-                        font: FontSourceTemplate::Handle(fonts::MONO),
-                        font_size: FontSize::Px(9.5),
-                    }
-                    TextColor({colors::CALL_CYAN})
                 ]
             ]
         })
         .id();
+    let header_ent = card;
+    commands.queue(move |world: &mut World| {
+        if let Some(hdr) = world
+            .get::<Children>(header_ent)
+            .and_then(|children| children.first().copied())
+        {
+            spawn_pill_badge(
+                world,
+                hdr,
+                PillBadgeSpec {
+                    label: badge,
+                    tone: PillTone::Accent,
+                    mono: true,
+                    ..default()
+                },
+            );
+        }
+    });
     for line in lines {
         let row = commands
             .spawn_scene(bsn! {

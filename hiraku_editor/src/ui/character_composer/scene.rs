@@ -22,6 +22,7 @@ use crate::icons::{self, Icon};
 use crate::layout::Tooltip;
 use crate::model::character_doc::ActorKind;
 use crate::theme::colors;
+use crate::ui::widgets::WidgetStyle;
 use bevy::feathers::constants::{fonts, size};
 use bevy::feathers::controls::{
     ButtonVariant, FeathersButton, FeathersTextInput, FeathersTextInputContainer,
@@ -56,6 +57,7 @@ pub(super) fn compact_input_scene(kind: ComposerInputKind, width: Option<f32>) -
             border_radius: BorderRadius::all(px(4)),
         }
         BorderColor::all(colors::PANEL_BORDER)
+        WidgetStyle::input_field(true)
         Children [
             @FeathersTextInput
             ComposerInput(kind)
@@ -115,6 +117,7 @@ pub fn char_new_bar_scene() -> impl Scene {
         ComposerConditionalSection::NewBar
         BackgroundColor({colors::TOOLBAR_BG})
         BorderColor::all(colors::PANEL_BORDER)
+        WidgetStyle::input_field(true)
         Children [
             Text("New Character ID & Actor Mode")
             TextFont {

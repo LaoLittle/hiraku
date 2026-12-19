@@ -30,8 +30,8 @@ seq {
         assert_eq!(items[3].indent, 1);
         let ui_item = items
             .iter()
-            .find(|c| matches!(&c.fields, CommandFields::ActionCall { callee, .. } if callee == "ui.open"))
-            .expect("ui.open should parse as ActionCall");
+            .find(|c| matches!(&c.fields, CommandFields::Invoke(inv) if inv.operation.callee() == "ui.open"))
+            .expect("ui.open should parse as Invoke");
         assert_eq!(ui_item.kind, CommandKind::Ui);
         let await_item = items
             .iter()
@@ -79,7 +79,7 @@ seq {
     }
 
     #[test]
-    fn promote_to_fluent_call_upgrades_bg_char_audio_losslessly() {
+    fn expand_compact_fluent_view_upgrades_bg_char_audio_losslessly() {
         let bg = CommandFields::Background {
             asset: "bg/sky".into(),
             transition: ".fade".into(),
@@ -88,7 +88,7 @@ seq {
             extra_chain: String::new(),
             awaited: true,
         };
-        let promoted_bg = promote_to_fluent_call(&bg).expect("bg promotes to FluentCall");
+        let promoted_bg = expand_compact_fluent_view(&bg).expect("bg expands to FluentCall");
         assert!(matches!(
             &promoted_bg,
             CommandFields::FluentCall {
@@ -109,7 +109,7 @@ seq {
             duration: "300ms".into(),
             awaited: false,
         };
-        let promoted_ch = promote_to_fluent_call(&ch).expect("char promotes to FluentCall");
+        let promoted_ch = expand_compact_fluent_view(&ch).expect("char expands to FluentCall");
         let src = "char(\"Hero\").pose(\"neutral\").at(.center).show().time(300ms)\n";
         let (items, _) = parse_command_list(src);
         let mut with_scale = promoted_ch.clone();
@@ -137,7 +137,7 @@ seq {
             looped: Some(true),
             awaited: false,
         };
-        let promoted_sfx = promote_to_fluent_call(&sfx).expect("sfx promotes to FluentCall");
+        let promoted_sfx = expand_compact_fluent_view(&sfx).expect("sfx expands to FluentCall");
         assert!(matches!(
             &promoted_sfx,
             CommandFields::FluentCall {
@@ -393,7 +393,7 @@ hero.stopMotion()
 
     #[test]
     fn b2_b3_b4_b6_unit_actions_printer_hide_ui_mount_noise_picture_and_nullable_args() {
-        // B2: Unit-returning namespace calls route into ActionCall with proper CommandKind (never Raw!)
+        // B2: Unit-returning namespace calls route into Invoke with proper CommandKind (never Raw!)
         let b2_src = concat!(
             "storage.save(\"slot_1\")\n",
             "storage.load(\"slot_1\")\n",
@@ -411,8 +411,8 @@ hero.stopMotion()
         for item in &b2_items {
             assert_ne!(item.kind, CommandKind::Raw, "B2 failed for {}", item.raw_source);
             assert!(
-                matches!(item.fields, CommandFields::ActionCall { .. }),
-                "expected ActionCall for {}, got {:?}",
+                matches!(item.fields, CommandFields::Invoke(_)),
+                "expected Invoke for {}, got {:?}",
                 item.raw_source,
                 item.fields
             );
@@ -430,7 +430,7 @@ hero.stopMotion()
         assert_eq!(b2_items[8].kind, CommandKind::Audio);
         assert!(b2_items[8].summary.contains("Play Guide"));
 
-        // B3: printer.hide() & ui.mount() route to FluentCall BEFORE ActionCall
+        // B3: printer.hide() & ui.mount() route to FluentCall BEFORE Invoke
         let b3_src = "printer.hide()\nprinter.hide().await()\nui.mount(@ui.hud.view)\n";
         let (b3_items, err) = parse_command_list(b3_src);
         assert!(err.is_none(), "parse error: {err:?}");

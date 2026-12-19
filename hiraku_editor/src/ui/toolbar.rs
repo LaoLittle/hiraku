@@ -44,10 +44,17 @@ use crate::model::EditorProject;
 use crate::theme::colors;
 use crate::ui::about_window::OpenAboutWindowRequest;
 use crate::ui::file_dialog::{FileDialogMode, FileDialogPurpose, FileDialogResult, OpenFileDialogRequest};
+use crate::ui::multi_window::{DialogOpenUpdateSet, MultiWindowManager, PanelWindowQuery};
 use crate::ui::project_settings_panel::{OpenPreferencesRequest, PreferencesSection};
 use crate::ui::script_editor::{CodeEditorSurface, ScriptEditorState};
 use crate::ui::start_screen::{AppViewMode, OpenProjectRequest, ReturnToHubRequest};
 use crate::ui::viewport::{ViewportPlaybackState, ViewportSeekFreezeState};
+use crate::ui::widgets::{
+    OverlayDismissReason, OverlayDismissed, OverlayStack, PopoverPlacement,
+    clamp_overlay, compute_popover_position, dismiss_overlay,
+};
+#[cfg(test)]
+use crate::ui::widgets::VIEWPORT_MARGIN;
 use crate::ui::window_chrome::{
     MACOS_TRAFFIC_LIGHT_PADDING, WindowDragRegion, on_titlebar_drag_press, window_controls_scene,
 };
@@ -169,6 +176,8 @@ struct BuildPopoverState {
     pending_seed_output: bool,
     pending_seed_custom_vol: bool,
     volume_dropdown_open: bool,
+    overlay_token: Option<Entity>,
+    volume_overlay_token: Option<Entity>,
     last_project_root: Option<std::path::PathBuf>,
     output_filename: String,
     compression: BuildCompressionPreset,
@@ -187,6 +196,8 @@ impl Default for BuildPopoverState {
             pending_seed_output: false,
             pending_seed_custom_vol: false,
             volume_dropdown_open: false,
+            overlay_token: None,
+            volume_overlay_token: None,
             last_project_root: None,
             output_filename: String::new(),
             compression: BuildCompressionPreset::default(),
@@ -251,6 +262,7 @@ struct BuildConfirmLabel;
 struct HelpMenuState {
     open: bool,
     just_opened: bool,
+    overlay_token: Option<Entity>,
 }
 
 #[derive(Component, Default, Clone, Copy)]
@@ -265,6 +277,8 @@ struct HelpAboutMenuItem;
 impl Plugin for ToolbarPlugin {
     fn build(&self, app: &mut App) {
         app.add_message::<PreviewLaunchRequest>()
+            .init_resource::<MultiWindowManager>()
+            .init_resource::<OverlayStack>()
             .init_resource::<RuntimeFeedbackTracker>()
             .init_resource::<HdpBuildJob>()
             .init_resource::<BuildPopoverState>()
@@ -272,13 +286,23 @@ impl Plugin for ToolbarPlugin {
             .add_systems(
                 Update,
                 (
+                    dismiss_build_popover,
+                    dismiss_help_menu_popover,
+                    sync_toolbar_overlay_stack,
+                )
+                    .chain()
+                    .before(DialogOpenUpdateSet),
+            )
+            .add_systems(
+                Update,
+                (sync_build_popover_ui, sync_help_menu_popover_ui).after(DialogOpenUpdateSet),
+            )
+            .add_systems(
+                Update,
+                (
                     handle_preview_launch_requests,
                     handle_toolbar_file_dialog_results,
                     poll_hdp_build_job,
-                    dismiss_build_popover,
-                    sync_build_popover_ui,
-                    dismiss_help_menu_popover,
-                    sync_help_menu_popover_ui,
                     handle_editor_shortcuts,
                     sync_runtime_feedback,
                     sync_toolbar_labels,
@@ -1850,8 +1874,161 @@ fn on_build_confirm_clicked(
     }
 }
 
+fn on_build_popover_overlay_dismissed(
+    ev: On<OverlayDismissed>,
+    mut popover: ResMut<BuildPopoverState>,
+    mut redraw: MessageWriter<RequestRedraw>,
+) {
+    if popover.overlay_token == Some(ev.entity) {
+        popover.overlay_token = None;
+        if popover.open {
+            popover.open = false;
+            popover.volume_dropdown_open = false;
+            redraw.write(RequestRedraw);
+        }
+    }
+}
+
+fn on_build_volume_overlay_dismissed(
+    ev: On<OverlayDismissed>,
+    mut popover: ResMut<BuildPopoverState>,
+    mut redraw: MessageWriter<RequestRedraw>,
+) {
+    if popover.volume_overlay_token == Some(ev.entity) {
+        popover.volume_overlay_token = None;
+        if popover.volume_dropdown_open {
+            popover.volume_dropdown_open = false;
+            redraw.write(RequestRedraw);
+        }
+    }
+}
+
+fn on_help_overlay_dismissed(
+    ev: On<OverlayDismissed>,
+    mut help_menu: ResMut<HelpMenuState>,
+    mut redraw: MessageWriter<RequestRedraw>,
+) {
+    if help_menu.overlay_token == Some(ev.entity) {
+        help_menu.overlay_token = None;
+        if help_menu.open {
+            help_menu.open = false;
+            redraw.write(RequestRedraw);
+        }
+    }
+}
+
+/// Synchronizes toolbar popovers (and the nested Build volume dropdown) with `OverlayStack` so
+/// pressing `Escape` dismisses strictly the most-recently-opened overlay before reaching any
+/// underlying `DialogShell`.
+fn sync_toolbar_overlay_stack(
+    focus: Option<Res<InputFocus>>,
+    mut stack: ResMut<OverlayStack>,
+    mut build_popover: ResMut<BuildPopoverState>,
+    mut help_menu: ResMut<HelpMenuState>,
+    entities: Query<()>,
+    mut commands: Commands,
+) {
+    let previous_focus = focus.as_deref().and_then(InputFocus::get);
+
+    if let Some(tok) = build_popover.overlay_token
+        && !entities.contains(tok)
+    {
+        build_popover.overlay_token = None;
+    }
+    if let Some(tok) = build_popover.volume_overlay_token
+        && !entities.contains(tok)
+    {
+        build_popover.volume_overlay_token = None;
+    }
+    if let Some(tok) = help_menu.overlay_token
+        && !entities.contains(tok)
+    {
+        help_menu.overlay_token = None;
+    }
+
+    if build_popover.open {
+        if build_popover.overlay_token.is_none() {
+            let tok = commands
+                .spawn_empty()
+                .observe(on_build_popover_overlay_dismissed)
+                .id();
+            stack.push(tok, previous_focus);
+            build_popover.overlay_token = Some(tok);
+        }
+        if build_popover.volume_dropdown_open {
+            if build_popover.volume_overlay_token.is_none() {
+                let tok = commands
+                    .spawn_empty()
+                    .observe(on_build_volume_overlay_dismissed)
+                    .id();
+                stack.push(tok, previous_focus);
+                build_popover.volume_overlay_token = Some(tok);
+            }
+        } else if let Some(tok) = build_popover.volume_overlay_token.take() {
+            commands.queue(move |world: &mut World| {
+                dismiss_overlay(world, tok, OverlayDismissReason::Programmatic);
+            });
+        }
+    } else {
+        if let Some(tok) = build_popover.volume_overlay_token.take() {
+            commands.queue(move |world: &mut World| {
+                dismiss_overlay(world, tok, OverlayDismissReason::Programmatic);
+            });
+        }
+        if let Some(tok) = build_popover.overlay_token.take() {
+            commands.queue(move |world: &mut World| {
+                dismiss_overlay(world, tok, OverlayDismissReason::Programmatic);
+            });
+        }
+    }
+
+    if help_menu.open {
+        if help_menu.overlay_token.is_none() {
+            let tok = commands
+                .spawn_empty()
+                .observe(on_help_overlay_dismissed)
+                .id();
+            stack.push(tok, previous_focus);
+            help_menu.overlay_token = Some(tok);
+        }
+    } else if let Some(tok) = help_menu.overlay_token.take() {
+        commands.queue(move |world: &mut World| {
+            dismiss_overlay(world, tok, OverlayDismissReason::Programmatic);
+        });
+    }
+}
+
+fn anchor_logical_rect(comp: &ComputedNode, tf: &UiGlobalTransform) -> Option<Rect> {
+    let size = comp.size() * comp.inverse_scale_factor();
+    if size.x <= 0.0 || size.y <= 0.0 {
+        return None;
+    }
+    let (_, _, center) = tf.to_scale_angle_translation();
+    Some(Rect::from_center_size(
+        center * comp.inverse_scale_factor(),
+        size,
+    ))
+}
+
+fn resolve_popover_viewport(
+    entity: Entity,
+    q_cam: &Query<&ComputedUiTargetCamera>,
+    panels: &PanelWindowQuery,
+    headless: Option<&crate::automation::HeadlessRenderTarget>,
+) -> Vec2 {
+    let win = q_cam
+        .get(entity)
+        .ok()
+        .and_then(ComputedUiTargetCamera::get)
+        .and_then(|c| panels.multi.window_for_camera(c))
+        .and_then(|w| panels.windows.get(w).ok().map(|(_, win)| win))
+        .or_else(|| panels.primary_window());
+    win.map(Window::size)
+        .or_else(|| headless.map(|h| h.size.as_vec2()))
+        .unwrap_or(Vec2::new(1280.0, 800.0))
+}
+
 fn dismiss_build_popover(
-    keys: Res<ButtonInput<KeyCode>>,
     mouse: Res<ButtonInput<MouseButton>>,
     hover_map: Res<HoverMap>,
     parents: Query<&ChildOf>,
@@ -1865,15 +2042,6 @@ fn dismiss_build_popover(
     }
     if popover.just_opened {
         popover.just_opened = false;
-        return;
-    }
-    if keys.just_pressed(KeyCode::Escape) {
-        if popover.volume_dropdown_open {
-            popover.volume_dropdown_open = false;
-        } else {
-            popover.open = false;
-        }
-        redraw.write(RequestRedraw);
         return;
     }
     if mouse.just_pressed(MouseButton::Left) || mouse.just_pressed(MouseButton::Right) {
@@ -1904,13 +2072,20 @@ struct BuildPopoverQueries<'w, 's> {
     overlay: Query<
         'w,
         's,
-        &'static mut Node,
+        (Entity, &'static mut Node, Option<&'static ComputedNode>),
         (
             With<BuildPopoverOverlay>,
             Without<BuildVolumeDropdownMenu>,
             Without<BuildCustomVolumeWrapper>,
         ),
     >,
+    build_btn: Query<
+        'w,
+        's,
+        (&'static ComputedNode, &'static UiGlobalTransform),
+        With<BuildToolbarButton>,
+    >,
+    target_cam: Query<'w, 's, &'static ComputedUiTargetCamera>,
     vol_menu: Query<
         'w,
         's,
@@ -2031,11 +2206,13 @@ struct BuildPopoverQueries<'w, 's> {
 fn sync_build_popover_ui(
     project: Res<EditorProject>,
     build_job: Res<HdpBuildJob>,
+    panels: PanelWindowQuery,
+    headless: Option<Res<crate::automation::HeadlessRenderTarget>>,
     mut popover: ResMut<BuildPopoverState>,
     mut ui: BuildPopoverQueries,
     mut commands: Commands,
 ) {
-    if let Ok(mut node) = ui.overlay.single_mut() {
+    if let Ok((overlay_ent, mut node, overlay_comp)) = ui.overlay.single_mut() {
         let desired = if popover.open {
             Display::Flex
         } else {
@@ -2043,6 +2220,41 @@ fn sync_build_popover_ui(
         };
         if node.display != desired {
             node.display = desired;
+        }
+        if popover.open {
+            let viewport = resolve_popover_viewport(
+                overlay_ent,
+                &ui.target_cam,
+                &panels,
+                headless.as_deref(),
+            );
+            let measured = overlay_comp
+                .map(|c| c.size() * c.inverse_scale_factor())
+                .filter(|s| s.x > 0.0 && s.y > 0.0)
+                .unwrap_or(Vec2::new(356.0, 380.0));
+            let pos = if let Ok((btn_comp, btn_tf)) = ui.build_btn.single()
+                && let Some(anchor_rect) = anchor_logical_rect(btn_comp, btn_tf)
+            {
+                compute_popover_position(
+                    anchor_rect,
+                    measured,
+                    viewport,
+                    PopoverPlacement::BottomEnd,
+                    6.0,
+                )
+            } else {
+                clamp_overlay(
+                    Vec2::new(viewport.x - measured.x - 10.0, 46.0),
+                    measured,
+                    viewport,
+                )
+                .min
+            };
+            node.right = Val::Auto;
+            if node.left != px(pos.x) || node.top != px(pos.y) {
+                node.left = px(pos.x);
+                node.top = px(pos.y);
+            }
         }
     }
     if !popover.open {
@@ -2647,7 +2859,6 @@ fn on_help_item_out(
 
 fn dismiss_help_menu_popover(
     mouse: Res<ButtonInput<MouseButton>>,
-    keys: Res<ButtonInput<KeyCode>>,
     hover_map: Res<HoverMap>,
     parents: Query<&ChildOf>,
     q_popover: Query<Entity, With<HelpMenuPopoverOverlay>>,
@@ -2660,11 +2871,6 @@ fn dismiss_help_menu_popover(
     }
     if help_menu.just_opened {
         help_menu.just_opened = false;
-        return;
-    }
-    if keys.just_pressed(KeyCode::Escape) {
-        help_menu.open = false;
-        redraw.write(RequestRedraw);
         return;
     }
     if mouse.just_pressed(MouseButton::Left) || mouse.just_pressed(MouseButton::Right) {
@@ -2688,11 +2894,14 @@ fn dismiss_help_menu_popover(
 
 fn sync_help_menu_popover_ui(
     help_menu: Res<HelpMenuState>,
+    panels: PanelWindowQuery,
+    headless: Option<Res<crate::automation::HeadlessRenderTarget>>,
+    q_cam: Query<&ComputedUiTargetCamera>,
     q_help_btn: Query<(&ComputedNode, &UiGlobalTransform), With<HelpToolbarButton>>,
-    mut q_popover: Query<&mut Node, With<HelpMenuPopoverOverlay>>,
+    mut q_popover: Query<(Entity, &mut Node, Option<&ComputedNode>), With<HelpMenuPopoverOverlay>>,
     mut redraw: MessageWriter<RequestRedraw>,
 ) {
-    let Ok(mut pop_node) = q_popover.single_mut() else {
+    let Ok((pop_ent, mut pop_node, pop_comp)) = q_popover.single_mut() else {
         return;
     };
     let desired = if help_menu.open {
@@ -2704,16 +2913,28 @@ fn sync_help_menu_popover_ui(
         pop_node.display = desired;
         redraw.write(RequestRedraw);
     }
-    if help_menu.open
-        && let Ok((btn_comp, btn_tf)) = q_help_btn.single()
-    {
-        let inv = btn_comp.inverse_scale_factor();
-        let (_, _, center) = btn_tf.to_scale_angle_translation();
-        let left_px = ((center.x - btn_comp.size().x * 0.5) * inv).max(8.0);
-        let top_px = ((center.y + btn_comp.size().y * 0.5) * inv + 4.0).max(40.0);
-        if pop_node.left != px(left_px) || pop_node.top != px(top_px) {
-            pop_node.left = px(left_px);
-            pop_node.top = px(top_px);
+    if help_menu.open {
+        let viewport = resolve_popover_viewport(pop_ent, &q_cam, &panels, headless.as_deref());
+        let measured = pop_comp
+            .map(|c| c.size() * c.inverse_scale_factor())
+            .filter(|s| s.x > 0.0 && s.y > 0.0)
+            .unwrap_or(Vec2::new(152.0, 38.0));
+        let pos = if let Ok((btn_comp, btn_tf)) = q_help_btn.single()
+            && let Some(anchor_rect) = anchor_logical_rect(btn_comp, btn_tf)
+        {
+            compute_popover_position(
+                anchor_rect,
+                measured,
+                viewport,
+                PopoverPlacement::BottomStart,
+                4.0,
+            )
+        } else {
+            clamp_overlay(Vec2::new(180.0, 42.0), measured, viewport).min
+        };
+        if pop_node.left != px(pos.x) || pop_node.top != px(pos.y) {
+            pop_node.left = px(pos.x);
+            pop_node.top = px(pos.y);
             redraw.write(RequestRedraw);
         }
     }
@@ -2804,5 +3025,108 @@ mod tests {
         );
         assert!(!editor.has_dirty_hson_buffers());
         assert!(!project.has_unsaved_changes());
+    }
+
+    #[test]
+    fn overlay_stack_dismisses_topmost_toolbar_popover_first_on_escape() {
+        use crate::ui::widgets::EditorWidgetsPlugin;
+
+        let mut app = App::new();
+        app.add_plugins(EditorWidgetsPlugin)
+            .init_resource::<MultiWindowManager>()
+            .init_resource::<BuildPopoverState>()
+            .init_resource::<HelpMenuState>()
+            .init_resource::<ButtonInput<KeyCode>>()
+            .add_message::<RequestRedraw>()
+            .add_systems(
+                Update,
+                sync_toolbar_overlay_stack.before(DialogOpenUpdateSet),
+            );
+
+        // Step 1: open Build popover + its nested volume dropdown, then open Help menu on top.
+        {
+            let mut build = app.world_mut().resource_mut::<BuildPopoverState>();
+            build.open = true;
+            build.volume_dropdown_open = true;
+        }
+        app.update();
+        app.world_mut().resource_mut::<HelpMenuState>().open = true;
+        app.update();
+        assert_eq!(app.world().resource::<OverlayStack>().entries.len(), 3);
+
+        let press_escape = |app: &mut App| {
+            app.world_mut()
+                .resource_mut::<ButtonInput<KeyCode>>()
+                .press(KeyCode::Escape);
+            app.update();
+            let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+            keys.clear_just_pressed(KeyCode::Escape);
+            keys.release(KeyCode::Escape);
+        };
+
+        // 1st Escape dismisses only HelpMenuPopoverOverlay (topmost).
+        press_escape(&mut app);
+        assert!(!app.world().resource::<HelpMenuState>().open);
+        assert!(app.world().resource::<BuildPopoverState>().open);
+        assert!(app.world().resource::<BuildPopoverState>().volume_dropdown_open);
+
+        // 2nd Escape dismisses only the nested Build volume dropdown.
+        press_escape(&mut app);
+        assert!(app.world().resource::<BuildPopoverState>().open);
+        assert!(!app.world().resource::<BuildPopoverState>().volume_dropdown_open);
+
+        // 3rd Escape dismisses BuildPopoverOverlay.
+        press_escape(&mut app);
+        assert!(!app.world().resource::<BuildPopoverState>().open);
+        assert!(app.world().resource::<OverlayStack>().entries.is_empty());
+    }
+
+    #[test]
+    fn toolbar_popovers_clamp_inside_narrow_window_viewport() {
+        use bevy::window::{PrimaryWindow, WindowResolution};
+
+        let mut app = App::new();
+        app.init_resource::<MultiWindowManager>()
+            .insert_resource(EditorProject::load_embedded_demo())
+            .init_resource::<HdpBuildJob>()
+            .insert_resource(BuildPopoverState {
+                open: true,
+                ..default()
+            })
+            .insert_resource(HelpMenuState {
+                open: true,
+                ..default()
+            })
+            .add_message::<RequestRedraw>()
+            .add_systems(Update, (sync_build_popover_ui, sync_help_menu_popover_ui));
+
+        app.world_mut().spawn((
+            Window {
+                resolution: WindowResolution::new(340, 260),
+                ..default()
+            },
+            PrimaryWindow,
+        ));
+
+        let build_overlay = app
+            .world_mut()
+            .spawn((Node::default(), BuildPopoverOverlay))
+            .id();
+        let help_overlay = app
+            .world_mut()
+            .spawn((Node::default(), HelpMenuPopoverOverlay))
+            .id();
+
+        app.update();
+
+        let build_node = app.world().get::<Node>(build_overlay).unwrap();
+        assert_eq!(build_node.display, Display::Flex);
+        assert_eq!(build_node.left, px(VIEWPORT_MARGIN));
+        assert_eq!(build_node.top, px(VIEWPORT_MARGIN));
+
+        let help_node = app.world().get::<Node>(help_overlay).unwrap();
+        assert_eq!(help_node.display, Display::Flex);
+        assert_eq!(help_node.left, px(180.0));
+        assert_eq!(help_node.top, px(42.0));
     }
 }

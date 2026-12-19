@@ -378,7 +378,7 @@ pub fn render_command_replacement(
                 }
             }
         }
-        CommandFields::ScopedBlock { callee, args } => {
+        CommandFields::ScopedBlock(scoped) => {
             let existing = &source[item.span.clone()];
             let body_part = if let Some(open_rel) = find_top_level_open_brace(existing)
                 && let Some(close_rel) = find_matching_brace(existing, open_rel)
@@ -387,7 +387,7 @@ pub fn render_command_replacement(
             } else {
                 "{\n    delay().time(500ms).await()\n}"
             };
-            format!("{}({}) {body_part}", callee.trim(), args.join(", "))
+            format!("{} {body_part}", scoped.to_hks_header())
         }
         CommandFields::AwaitTask { handle, is_cancel } => {
             let h = if handle.trim().is_empty() {
@@ -398,22 +398,7 @@ pub fn render_command_replacement(
             let method = if *is_cancel { "cancel" } else { "await" };
             format!("{h}.{method}()")
         }
-        CommandFields::ActionCall {
-            callee,
-            args,
-            awaited,
-            handle_name,
-        } => {
-            let mut call = format!("{}({})", callee.trim(), args.join(", "));
-            if *awaited {
-                call.push_str(".await()");
-            }
-            if !handle_name.trim().is_empty() {
-                format!("let {} = {call}", handle_name.trim())
-            } else {
-                call
-            }
-        }
+        CommandFields::Invoke(invocation) => invocation.to_hks(),
         CommandFields::Raw { code } => code.clone(),
     };
     Some(replacement)

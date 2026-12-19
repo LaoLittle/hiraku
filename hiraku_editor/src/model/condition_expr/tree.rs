@@ -1,5 +1,11 @@
 use hiraku_script::ast::BinaryOp;
 
+use super::command_list::semantic::{
+    LiteralValue, Operation, ProfileFallback, ProfileRead, SaveSlotQueryKind, SystemCommand,
+    TypeSelection, ValueExpr,
+};
+use crate::model::authoring::ProfileValueKind;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConditionCombinator {
     All, // &&
@@ -110,33 +116,206 @@ impl ConditionOp {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ConditionAtom {
+/// Semantic source category of a condition operand in the Inspector rule builder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConditionOperandKind {
+    StoryVariable,
+    PersistentProfile,
+    SaveSlotExists,
+    DisplayPreference,
+    ProjectFunction,
+    Expression,
+}
+
+/// Snapshot of an atom as originally parsed so untouched clauses (`flag == false`, custom spacing)
+/// round-trip verbatim when sibling atoms are edited.
+#[derive(Clone, Debug)]
+pub struct AtomOriginal {
+    pub raw: String,
     pub negated: bool,
     pub lhs: String,
     pub op: ConditionOp,
     pub rhs: String,
 }
 
+#[derive(Clone, Debug)]
+pub struct ConditionAtom {
+    pub negated: bool,
+    pub lhs: String,
+    pub op: ConditionOp,
+    pub rhs: String,
+    pub lhs_expr: Option<ValueExpr>,
+    pub rhs_expr: Option<ValueExpr>,
+    pub original: Option<AtomOriginal>,
+}
+
+impl PartialEq for ConditionAtom {
+    fn eq(&self, other: &Self) -> bool {
+        self.negated == other.negated
+            && self.lhs == other.lhs
+            && self.op == other.op
+            && self.rhs == other.rhs
+    }
+}
+
+impl Eq for ConditionAtom {}
+
+fn parse_inline_value(text: &str) -> ValueExpr {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return ValueExpr::RawExpr(String::new());
+    }
+    const PREFIX: &str = "let __cond_v = ";
+    let wrapper = format!("{PREFIX}{trimmed}\n");
+    if let Ok(program) = hiraku_script::parse_program(&wrapper)
+        && let Some(hiraku_script::ast::Stmt::Let { value, .. }) = program.statements.first()
+    {
+        let ctx = super::command_list::semantic::SemanticContext::story("", None);
+        return super::command_list::semantic::parse_value(&wrapper, value, Some(&ctx));
+    }
+    ValueExpr::RawExpr(trimmed.to_string())
+}
+
 impl ConditionAtom {
+    pub fn from_values(
+        negated: bool,
+        lhs: ValueExpr,
+        op: ConditionOp,
+        rhs: Option<ValueExpr>,
+    ) -> Self {
+        let lhs_str = lhs.to_hks();
+        let rhs_str = rhs
+            .as_ref()
+            .filter(|_| op.takes_rhs())
+            .map(ValueExpr::to_hks)
+            .unwrap_or_default();
+        Self {
+            negated,
+            lhs: lhs_str,
+            op,
+            rhs: rhs_str,
+            lhs_expr: Some(lhs),
+            rhs_expr: rhs.filter(|_| op.takes_rhs()),
+            original: None,
+        }
+    }
+
     /// Quick condition atom checking whether screen effects are enabled in user preferences.
     pub fn screen_effects() -> Self {
-        Self {
-            negated: false,
-            lhs: "display.screenEffects()".to_string(),
-            op: ConditionOp::Truthy,
-            rhs: String::new(),
-        }
+        Self::from_values(
+            false,
+            ValueExpr::InlineCall(Box::new(Operation::System(SystemCommand::ScreenEffects))),
+            ConditionOp::Truthy,
+            None,
+        )
     }
 
     /// Quick condition atom checking whether a named save slot exists (`storage.exists("slot")`).
     pub fn storage_exists(slot: &str) -> Self {
-        let escaped = super::command_list::escape_hks_string(slot);
-        Self {
-            negated: false,
-            lhs: format!("storage.exists(\"{escaped}\")"),
-            op: ConditionOp::Truthy,
-            rhs: String::new(),
+        Self::from_values(
+            false,
+            ValueExpr::SaveSlotQuery {
+                kind: SaveSlotQueryKind::Exists,
+                slot: Box::new(ValueExpr::string(slot)),
+            },
+            ConditionOp::Truthy,
+            None,
+        )
+    }
+
+    /// Quick condition atom reading a persistent boolean profile key (`profile.read<Bool>(key) ?: fallback`).
+    pub fn profile_flag(key: &str, fallback: bool) -> Self {
+        Self::from_values(
+            false,
+            ValueExpr::ProfileRead(ProfileRead::new(
+                key,
+                TypeSelection::Explicit(ProfileValueKind::Bool),
+                ProfileFallback::Literal(LiteralValue::Bool(fallback)),
+            )),
+            ConditionOp::Truthy,
+            None,
+        )
+    }
+
+    /// True if none of `negated`, `lhs`, `op`, or `rhs` changed since parsing.
+    pub fn is_untouched(&self) -> bool {
+        self.original.as_ref().is_some_and(|o| {
+            o.negated == self.negated
+                && o.lhs == self.lhs
+                && o.op == self.op
+                && o.rhs == self.rhs
+        })
+    }
+
+    /// Resolved semantic [`ValueExpr`] for `lhs` (re-parsing if `lhs` was edited as raw text).
+    pub fn lhs_value(&self) -> ValueExpr {
+        let trimmed = self.lhs.trim();
+        if trimmed.is_empty() {
+            return ValueExpr::Variable("flag".into());
+        }
+        if let Some(expr) = &self.lhs_expr
+            && expr.to_hks() == trimmed
+        {
+            return expr.clone();
+        }
+        parse_inline_value(trimmed)
+    }
+
+    /// Resolved semantic [`ValueExpr`] for `rhs` when `self.op.takes_rhs()`.
+    pub fn rhs_value(&self) -> Option<ValueExpr> {
+        if !self.op.takes_rhs() {
+            return None;
+        }
+        let trimmed = self.rhs.trim();
+        if trimmed.is_empty() {
+            return Some(ValueExpr::Literal(LiteralValue::Int("0".into())));
+        }
+        if let Some(expr) = &self.rhs_expr
+            && expr.to_hks() == trimmed
+        {
+            return Some(expr.clone());
+        }
+        Some(parse_inline_value(trimmed))
+    }
+
+    pub fn set_lhs_value(&mut self, value: ValueExpr) {
+        self.lhs = value.to_hks();
+        self.lhs_expr = Some(value);
+        self.original = None;
+    }
+
+    pub fn set_rhs_value(&mut self, value: Option<ValueExpr>) {
+        match value {
+            Some(v) if self.op.takes_rhs() => {
+                self.rhs = v.to_hks();
+                self.rhs_expr = Some(v);
+            }
+            _ => {
+                self.rhs.clear();
+                self.rhs_expr = None;
+            }
+        }
+        self.original = None;
+    }
+
+    pub fn operand_kind(&self) -> ConditionOperandKind {
+        match self.lhs_value() {
+            ValueExpr::Variable(_) => ConditionOperandKind::StoryVariable,
+            ValueExpr::ProfileRead(_) => ConditionOperandKind::PersistentProfile,
+            ValueExpr::SaveSlotQuery {
+                kind: SaveSlotQueryKind::Exists,
+                ..
+            } => ConditionOperandKind::SaveSlotExists,
+            ValueExpr::InlineCall(op) => match *op {
+                Operation::System(SystemCommand::ScreenEffects) => {
+                    ConditionOperandKind::DisplayPreference
+                }
+                Operation::ProjectFn(_) | Operation::Dynamic(_) => {
+                    ConditionOperandKind::ProjectFunction
+                }
+                _ => ConditionOperandKind::Expression,
+            },
+            _ => ConditionOperandKind::Expression,
         }
     }
 }
@@ -174,6 +353,9 @@ impl Default for ConditionAtom {
             lhs: "flag".to_string(),
             op: ConditionOp::Truthy,
             rhs: String::new(),
+            lhs_expr: Some(ValueExpr::Variable("flag".into())),
+            rhs_expr: None,
+            original: None,
         }
     }
 }
@@ -240,6 +422,7 @@ impl ConditionNode {
                 match children.first_mut() {
                     Some(Self::Atom(a)) => {
                         a.negated = !a.negated;
+                        a.original = None;
                         *self = children.remove(0);
                     }
                     Some(Self::Group {

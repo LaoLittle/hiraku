@@ -3548,6 +3548,185 @@ pub fn ui_screen_template(template: UiScreenTemplate, canvas_size: (u32, u32)) -
     }
 }
 
+// ---------------------------------------------------------------------------
+// AST-Backed `ScriptDomain::Ui` Semantic Callback Actions (`.onClick`, `.onChange`)
+// ---------------------------------------------------------------------------
+
+use super::authoring::{AuthoringIndex, ExecutionContract};
+use super::command_list::semantic::{
+    AssignmentCommand, HandleTypes, Operation, SemanticContext, SemanticStatement, ValueExpr,
+    analyze_statement, call_path, parse_value,
+};
+
+/// Semantic action inside a UI callback body (`button.onClick { ... }`, `onShortcut`, etc.),
+/// parsed through the real HKS AST in [`hiraku_engine::authoring::ScriptDomain::Ui`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UiCallbackAction {
+    /// Empty or `()` no-op body.
+    None,
+    /// Modal dismissal callback (`close()` or `close(result)`).
+    CloseModal { result: Option<ValueExpr> },
+    /// Reactive state mutation (`activeTab = 1`, `volume = v`).
+    Assign(AssignmentCommand),
+    /// Single `ScriptDomain::Ui` engine operation or project helper call
+    /// (`storage.save("slot_1")`, `storage.saveTitled("slot_1", "Title")`,
+    /// `profile.write("prefs/ask_exit", false)`, `ui.open(@ui.confirm.view)`, `sfx("click")`, etc.).
+    Invoke {
+        operation: Operation,
+        execution: ExecutionContract,
+        /// Preserves or emits `; ()` when a value-returning call is coerced to `Unit`.
+        coerce_unit: bool,
+    },
+    /// Multi-statement or control-flow callback body preserved verbatim.
+    MultiOrCustom { code: String },
+}
+
+fn unwrap_callback_braces(raw: &str) -> &str {
+    let t = raw.trim();
+    if let Some(inner) = t.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
+        // Only strip outer braces when they wrap the entire callback block (not `.{ ... }`).
+        let mut depth = 0i32;
+        let mut in_str = false;
+        let mut esc = false;
+        let mut wraps = true;
+        for (i, &b) in t.as_bytes().iter().enumerate() {
+            if in_str {
+                if esc {
+                    esc = false;
+                } else if b == b'\\' {
+                    esc = true;
+                } else if b == b'"' {
+                    in_str = false;
+                }
+                continue;
+            }
+            match b {
+                b'"' => in_str = true,
+                b'{' => depth += 1,
+                b'}' => {
+                    depth -= 1;
+                    if depth == 0 && i + 1 < t.len() {
+                        wraps = false;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if wraps && depth == 0 {
+            return inner.trim();
+        }
+    }
+    t
+}
+
+/// Parses a UI callback body in `ScriptDomain::Ui` without any fragile `strip_prefix` / `find('=')`
+/// string splitting.
+pub fn parse_ui_callback_action(raw: &str) -> UiCallbackAction {
+    parse_ui_callback_action_with_index(raw, "ui/view.hks", None)
+}
+
+/// Like [`parse_ui_callback_action`], resolving user-defined project helpers via `AuthoringIndex`.
+pub fn parse_ui_callback_action_with_index(
+    raw: &str,
+    active_script: &str,
+    index: Option<&AuthoringIndex>,
+) -> UiCallbackAction {
+    let body_text = unwrap_callback_braces(raw);
+    if body_text.is_empty() || body_text == "()" {
+        return UiCallbackAction::None;
+    }
+    let wrapper = format!("fn __ui_cb() {{\n{body_text}\n}}\n");
+    let Ok(program) = hiraku_script::parse_program(&wrapper) else {
+        return UiCallbackAction::MultiOrCustom {
+            code: body_text.to_string(),
+        };
+    };
+    let Some(Stmt::Function { body, .. }) = program.statements.first() else {
+        return UiCallbackAction::MultiOrCustom {
+            code: body_text.to_string(),
+        };
+    };
+    let ctx = SemanticContext::ui(active_script, index);
+    let (single_stmt, coerce_unit) = match body.statements.as_slice() {
+        [] => return UiCallbackAction::None,
+        [Stmt::Expr(Expr { kind: ExprKind::Unit, .. })] => return UiCallbackAction::None,
+        [stmt] => (stmt, false),
+        [
+            stmt,
+            Stmt::Expr(Expr {
+                kind: ExprKind::Unit,
+                ..
+            }),
+        ] => (stmt, true),
+        _ => {
+            return UiCallbackAction::MultiOrCustom {
+                code: body_text.to_string(),
+            };
+        }
+    };
+
+    if let Stmt::Expr(Expr {
+        kind:
+            ExprKind::Call {
+                callee,
+                type_arguments,
+                arguments,
+                trailing_block: None,
+            },
+        ..
+    }) = single_stmt
+        && type_arguments.is_empty()
+        && matches!(call_path(callee).as_deref(), Some("close" | "ui.close"))
+        && arguments.len() <= 1
+        && arguments.iter().all(|a| a.label.is_none())
+    {
+        let result = arguments
+            .first()
+            .map(|a| parse_value(&wrapper, &a.value, Some(&ctx)));
+        return UiCallbackAction::CloseModal { result };
+    }
+
+    match analyze_statement(&ctx, &wrapper, single_stmt, &HandleTypes::new()) {
+        Some(SemanticStatement::Assign(mut assign)) => {
+            assign.spans = None;
+            UiCallbackAction::Assign(assign)
+        }
+        Some(SemanticStatement::Invoke(inv)) if inv.binding.is_none() => UiCallbackAction::Invoke {
+            operation: inv.operation,
+            execution: inv.execution,
+            coerce_unit,
+        },
+        _ => UiCallbackAction::MultiOrCustom {
+            code: body_text.to_string(),
+        },
+    }
+}
+
+/// Renders a [`UiCallbackAction`] back into inner callback HKS source (`storage.save("slot_1")`,
+/// `close(true)`, `activeTab = 2`, etc.).
+pub fn render_ui_callback_action(action: &UiCallbackAction) -> String {
+    match action {
+        UiCallbackAction::None => "()".into(),
+        UiCallbackAction::CloseModal { result: None } => "close()".into(),
+        UiCallbackAction::CloseModal { result: Some(val) } => format!("close({})", val.to_hks()),
+        UiCallbackAction::Assign(assign) => assign.to_hks(),
+        UiCallbackAction::Invoke {
+            operation,
+            coerce_unit,
+            ..
+        } => {
+            let call = operation.to_hks();
+            if *coerce_unit {
+                format!("{call}; ()")
+            } else {
+                call
+            }
+        }
+        UiCallbackAction::MultiOrCustom { code } => code.trim().to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3975,5 +4154,71 @@ global fn secondary(close: Fn(Bool) -> Unit) -> UiNode {
             diags.is_empty(),
             "edited outline with typed params, global var, and helper fn must compile: {diags:?}\n{s5}"
         );
+    }
+
+    #[test]
+    fn ui_callback_action_ast_parser_handles_ui_storage_profile_commas_and_equals_safely() {
+        use crate::model::command_list::semantic::{
+            LiteralValue, Operation, ProfileCommand, SaveSlotCommand, TypeSelection,
+        };
+
+        // 1. UI-domain `storage.saveTitled` with `=` and `,` inside string literal (broke string-split parser!)
+        let raw_titled = r#"storage.saveTitled("slot_1", "Chapter 1, Scene 2 = Dawn")"#;
+        let parsed_titled = parse_ui_callback_action(raw_titled);
+        let UiCallbackAction::Invoke {
+            operation: Operation::SaveSlot(SaveSlotCommand::SaveTitled { slot, title }),
+            execution,
+            coerce_unit: false,
+        } = &parsed_titled
+        else {
+            panic!("expected SaveTitled invoke, got {parsed_titled:?}");
+        };
+        assert_eq!(slot.as_str_literal(), Some("slot_1"));
+        assert_eq!(title.as_str_literal(), Some("Chapter 1, Scene 2 = Dawn"));
+        assert!(execution.is_ui_effect(), "UI storage.saveTitled must carry UiEffect contract");
+        assert_eq!(render_ui_callback_action(&parsed_titled), raw_titled);
+
+        // 2. Persistent profile write inside UI settings toggle
+        let raw_prof = r#"profile.write("prefs/ask_exit", false)"#;
+        let parsed_prof = parse_ui_callback_action(raw_prof);
+        assert!(matches!(
+            &parsed_prof,
+            UiCallbackAction::Invoke {
+                operation: Operation::Profile(ProfileCommand::Write {
+                    ty: TypeSelection::Inferred,
+                    ..
+                }),
+                execution,
+                ..
+            } if !execution.allows_await()
+        ));
+        assert_eq!(render_ui_callback_action(&parsed_prof), raw_prof);
+
+        // 3. Trailing `; ()` unit coercion & modal `close(true)` & state assignment
+        let coerced = parse_ui_callback_action(r#"{ audio.playBgm("theme_main"); () }"#);
+        assert!(matches!(
+            coerced,
+            UiCallbackAction::Invoke {
+                coerce_unit: true,
+                ..
+            }
+        ));
+        assert_eq!(
+            render_ui_callback_action(&coerced),
+            r#"audio.playBgm("theme_main"); ()"#
+        );
+
+        let closed = parse_ui_callback_action("close(true)");
+        assert_eq!(
+            closed,
+            UiCallbackAction::CloseModal {
+                result: Some(ValueExpr::Literal(LiteralValue::Bool(true))),
+            }
+        );
+        assert_eq!(render_ui_callback_action(&closed), "close(true)");
+
+        let assign = parse_ui_callback_action("activeTab = 2");
+        assert!(matches!(assign, UiCallbackAction::Assign(_)));
+        assert_eq!(render_ui_callback_action(&assign), "activeTab = 2");
     }
 }

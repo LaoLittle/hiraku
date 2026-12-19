@@ -528,7 +528,7 @@ pub(super) struct CodeContextMenuState {
     pub(super) read_only: bool,
 }
 
-/// Floating/modal VS Code-style References Popup state.
+/// Floating/modal IDE-style References Popup state.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ReferencesPopupState {
     pub open: bool,
@@ -752,6 +752,7 @@ pub struct ScriptEditorState {
     pub(super) overlay_dirty: bool,
     pub(super) completion_dirty: bool,
     pub(super) context_menu_dirty: bool,
+    pub(super) context_menu_revision: u64,
     pub(super) last_visible_range: (usize, usize),
     pub(super) last_scroll_snapshot: (f32, f32),
     pub(super) last_viewport_size: Vec2,
@@ -823,6 +824,7 @@ impl Default for ScriptEditorState {
             overlay_dirty: true,
             completion_dirty: true,
             context_menu_dirty: true,
+            context_menu_revision: 0,
             last_visible_range: (usize::MAX, usize::MAX),
             last_scroll_snapshot: (-1.0, -1.0),
             last_viewport_size: Vec2::ZERO,

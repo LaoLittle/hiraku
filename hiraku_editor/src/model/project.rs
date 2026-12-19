@@ -10,9 +10,10 @@ use bevy::prelude::*;
 use hiraku_script::ScriptSource;
 
 use super::async_tasks::{TaskBindingAnalysis, analyze_task_bindings};
+use super::authoring::AuthoringIndex;
 use super::command_list::{
-    CommandFields, CommandItem, NewCommandPreset, apply_command_edit, delete_command,
-    insert_command_after, insert_command_into_block, insert_else_into_if,
+    CommandFields, CommandItem, NewCommandPreset, SemanticContext, apply_command_edit,
+    delete_command, insert_command_after, insert_command_into_block, insert_else_into_if,
     insert_option_into_choice, move_top_level_command, parse_command_list,
     reorder_command_in_siblings,
 };
@@ -42,6 +43,8 @@ pub struct ScriptDocument {
     pub disk_source: String,
     pub dirty: bool,
     pub parsed: bool,
+    /// Monotonic per-document source generation for incremental [`AuthoringIndex`] invalidation.
+    pub source_generation: u64,
     /// Cached flag: true when this `.hks` exports at least one `global fn ... -> UiNode`.
     pub is_ui_script: bool,
     /// Cached exported UI component function names (empty for non-UI scripts).
@@ -73,6 +76,7 @@ impl ScriptDocument {
             source,
             dirty,
             parsed: false,
+            source_generation: 1,
             is_ui_script,
             ui_export_fns,
             commands: Vec::new(),
@@ -110,6 +114,7 @@ impl ScriptDocument {
         }
         self.redo_stack.clear();
         self.source = next;
+        self.source_generation = self.source_generation.wrapping_add(1);
         self.dirty = self.source != self.disk_source;
         self.ui_export_fns = detect_ui_export_fns(&self.source);
         self.is_ui_script = !self.ui_export_fns.is_empty();
@@ -167,6 +172,7 @@ impl ScriptDocument {
 
         let delta = replacement.len() as isize - (old_span.end - old_span.start) as isize;
         self.source.replace_range(old_span.clone(), replacement);
+        self.source_generation = self.source_generation.wrapping_add(1);
         self.dirty = self.source != self.disk_source;
 
         // Update the edited command in-place.
@@ -207,6 +213,7 @@ impl ScriptDocument {
         };
         self.redo_stack.push(self.source.clone());
         self.source = prev;
+        self.source_generation = self.source_generation.wrapping_add(1);
         self.dirty = self.source != self.disk_source;
         self.ui_export_fns = detect_ui_export_fns(&self.source);
         self.is_ui_script = !self.ui_export_fns.is_empty();
@@ -224,6 +231,7 @@ impl ScriptDocument {
         };
         self.undo_stack.push(self.source.clone());
         self.source = next;
+        self.source_generation = self.source_generation.wrapping_add(1);
         self.dirty = self.source != self.disk_source;
         self.ui_export_fns = detect_ui_export_fns(&self.source);
         self.is_ui_script = !self.ui_export_fns.is_empty();
@@ -677,6 +685,8 @@ pub struct EditorProject {
     /// Tracks `(script_path, command_index)` for coalescing rapid Inspector typing into a single
     /// undo step and enabling O(1) in-place command row summary patching.
     pub last_inline_edit_target: Option<(String, usize)>,
+    /// Incremental AST-backed project symbol index covering both Story and UI `.hks` files.
+    pub authoring_index: AuthoringIndex,
 }
 
 impl EditorProject {
@@ -899,6 +909,7 @@ impl EditorProject {
             assets_revision: 1,
             graph_revision: 1,
             last_inline_edit_target: None,
+            authoring_index: AuthoringIndex::default(),
         }
     }
 
@@ -1046,6 +1057,7 @@ impl EditorProject {
             assets_revision: 1,
             graph_revision: 1,
             last_inline_edit_target: None,
+            authoring_index: AuthoringIndex::default(),
         };
         project.run_diagnostics();
         project
@@ -1055,6 +1067,28 @@ impl EditorProject {
         self.last_inline_edit_target = None;
         self.revision = self.revision.wrapping_add(1);
         self.content_revision = self.content_revision.wrapping_add(1);
+    }
+
+    /// Incrementally refreshes [`Self::authoring_index`] across all Story and UI `.hks` files,
+    /// re-parsing only documents whose `blake3` hash changed since the last sync.
+    pub fn sync_authoring_index(&mut self) -> &AuthoringIndex {
+        let mut idx = std::mem::take(&mut self.authoring_index);
+        idx.sync_project(self);
+        self.authoring_index = idx;
+        &self.authoring_index
+    }
+
+    /// Builds a [`SemanticContext`] for `active_script` using the project's [`AuthoringIndex`].
+    pub fn semantic_context<'a>(&'a self, active_script: &'a str) -> SemanticContext<'a> {
+        let is_ui = self
+            .documents
+            .get(active_script)
+            .is_some_and(|d| d.is_ui_script);
+        if is_ui {
+            SemanticContext::ui(active_script, Some(&self.authoring_index))
+        } else {
+            SemanticContext::story(active_script, Some(&self.authoring_index))
+        }
     }
 
     pub fn bump_selection(&mut self) {
@@ -1565,6 +1599,8 @@ impl EditorProject {
                 | CommandFields::AudioStop { .. }
                 | CommandFields::Wait { .. }
                 | CommandFields::Assign { .. }
+                | CommandFields::Variable { .. }
+                | CommandFields::Invoke(_)
         );
 
         // Fast surgical path for non-structural single-command Inspector edits:
@@ -1641,6 +1677,82 @@ impl EditorProject {
             // Keep Level-3 Basic Block preview lines & line ranges live while editing.
             self.graph_revision = self.graph_revision.wrapping_add(1);
         }
+        self.bump();
+        true
+    }
+
+    /// Applies a minimal [`super::command_list::EditPlan`] (`SourcePatch` byte ranges) to the
+    /// active `.hks` document, preserving surrounding trivia, annotations, and undo coalescing.
+    pub fn apply_edit_plan_and_save(&mut self, plan: &super::command_list::EditPlan) -> bool {
+        if plan.is_empty() {
+            return false;
+        }
+        let Some(path) = self.active_tab.clone() else {
+            return false;
+        };
+        let cmd_idx = self.selected_command;
+        let next_source = {
+            let Some(doc) = self.documents.get(&path) else {
+                return false;
+            };
+            let Ok(applied) = plan.apply(&doc.source) else {
+                return false;
+            };
+            if applied == doc.source {
+                return false;
+            }
+            applied
+        };
+        let coalesce_undo = cmd_idx.is_some_and(|idx| {
+            self.last_inline_edit_target
+                .as_ref()
+                .is_some_and(|(p, prev)| p == &path && *prev == idx)
+        });
+        let was_dirty = self.documents.get(&path).is_some_and(|d| d.dirty);
+        if let Some(idx) = cmd_idx
+            && let Some(doc) = self.documents.get_mut(&path)
+            && let Some(item) = doc.commands.get(idx).cloned()
+            && item.span.end <= doc.source.len()
+        {
+            let inside = plan
+                .patches
+                .iter()
+                .all(|p| p.range.start >= item.span.start && p.range.end <= item.span.end);
+            if inside {
+                let delta = next_source.len() as isize - doc.source.len() as isize;
+                let new_end = (item.span.end as isize + delta) as usize;
+                if new_end >= item.span.start
+                    && new_end <= next_source.len()
+                    && next_source.is_char_boundary(new_end)
+                {
+                    let replacement = &next_source[item.span.start..new_end];
+                    if let Ok(applied) =
+                        doc.try_patch_single_command_in_place(idx, replacement, coalesce_undo)
+                    {
+                        if !applied {
+                            return false;
+                        }
+                        let now_dirty = doc.dirty;
+                        self.last_inline_edit_target = Some((path, idx));
+                        self.mark_draft_dirty();
+                        self.revision = self.revision.wrapping_add(1);
+                        if was_dirty != now_dirty {
+                            self.content_revision = self.content_revision.wrapping_add(1);
+                        }
+                        return true;
+                    }
+                }
+            }
+        }
+        if let Some(doc) = self.documents.get_mut(&path) {
+            doc.apply_new_source(next_source);
+            if let Some(idx) = cmd_idx {
+                let max_idx = doc.commands.len().saturating_sub(1);
+                self.selected_command = (!doc.commands.is_empty()).then_some(idx.min(max_idx));
+            }
+        }
+        self.refresh_script_cache(&path);
+        self.mark_draft_dirty();
         self.bump();
         true
     }
@@ -2094,7 +2206,7 @@ impl EditorProject {
             return Vec::new();
         }
         let mut hits = Vec::new();
-        // 1. Script filename / path matches first (mirrors Naninovel Spotlight search).
+        // 1. Script filename / path matches first.
         for path in self.documents.keys() {
             if path.to_ascii_lowercase().contains(&needle) {
                 hits.push(GlobalSearchHit {

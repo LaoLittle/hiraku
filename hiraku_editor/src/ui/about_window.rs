@@ -12,11 +12,10 @@ use bevy::{
         constants::{fonts, size},
         controls::{ButtonVariant, FeathersButton, FeathersToolButton},
     },
-    input::mouse::{MouseScrollUnit, MouseWheel},
-    picking::{cursor::EntityCursor, hover::HoverMap},
+    picking::{cursor::EntityCursor, events::PointerClick},
     prelude::*,
     text::FontSourceTemplate,
-    ui_widgets::Activate,
+    ui_widgets::{Activate, ScrollArea},
     window::{RequestRedraw, SystemCursorIcon},
 };
 
@@ -24,8 +23,9 @@ use crate::i18n::{LanguageState, LocalizedText, tr};
 use crate::icons::{self, Icon};
 use crate::layout::Tooltip;
 use crate::theme::colors;
-use crate::ui::multi_window::{
-    DetachablePanel, DialogOpenUpdateSet, MultiWindowManager, dialog_backdrop_display,
+use crate::ui::multi_window::{DetachablePanel, DialogOpenUpdateSet};
+use crate::ui::widgets::{
+    DialogCloseReason, DialogCloseRequested, DialogHost, DialogShell, sync_dialog_shells,
 };
 
 const LICENSE_MIT_TEXT: &str = include_str!("../../../LICENSE-MIT");
@@ -73,6 +73,19 @@ struct AboutLicenseScrollArea;
 #[derive(Component, Default, Clone, Copy)]
 struct AboutLicenseContent;
 
+/// Shell for the About backdrop: `widgets::sync_dialog_shells` owns the backdrop's
+/// `Node::display` (kept hidden under the primary root until detached on desktop) and
+/// `widgets::dialog_shell` routes Escape through [`DialogCloseRequested`].
+fn about_dialog_shell() -> DialogShell {
+    DialogShell {
+        host: DialogHost::Detachable(DetachablePanel::About),
+        open: false,
+        // The backdrop becomes the detached window's panel root, so backdrop clicks never close.
+        close_on_backdrop: false,
+        close_on_escape: true,
+    }
+}
+
 pub struct AboutWindowPlugin;
 
 impl Plugin for AboutWindowPlugin {
@@ -83,13 +96,14 @@ impl Plugin for AboutWindowPlugin {
                 Update,
                 (
                     consume_open_about_requests,
-                    handle_about_keyboard,
+                    sync_about_dialog_shell,
                     sync_about_window_ui,
-                    handle_about_license_scroll,
                 )
                     .chain()
-                    .in_set(DialogOpenUpdateSet),
-            );
+                    .in_set(DialogOpenUpdateSet)
+                    .before(sync_dialog_shells),
+            )
+            .add_observer(on_about_close_requested);
     }
 }
 
@@ -111,6 +125,8 @@ pub fn about_window_overlay_scene() -> impl Scene {
         }
         ZIndex(170)
         AboutBackdrop
+        ~{about_dialog_shell()}
+        on(on_about_backdrop_clicked)
         BackgroundColor({Color::srgba(0.02, 0.025, 0.035, 0.72)})
         Pickable::default()
         Children [
@@ -301,7 +317,7 @@ pub fn about_window_overlay_scene() -> impl Scene {
                         },
                     }
                     AboutLicenseScrollArea
-                    ScrollPosition::default()
+                    ScrollArea
                     BackgroundColor({colors::CODE_BG})
                     BorderColor::all(colors::PANEL_BORDER)
                     Pickable::default()
@@ -328,9 +344,52 @@ pub fn about_window_overlay_scene() -> impl Scene {
     }
 }
 
-fn on_about_close_clicked(_: On<Activate>, mut state: ResMut<AboutWindowState>) {
+fn on_about_backdrop_clicked(
+    mut ev: On<PointerClick>,
+    dialogs: Query<&DialogShell, With<AboutBackdrop>>,
+    mut commands: Commands,
+) {
+    ev.propagate(false);
+    if ev.original_event_target() == ev.entity
+        && dialogs
+            .get(ev.entity)
+            .is_ok_and(|s| s.open && s.close_on_backdrop)
+    {
+        commands.trigger(DialogCloseRequested {
+            entity: ev.entity,
+            reason: DialogCloseReason::BackdropClick,
+        });
+    }
+}
+
+fn on_about_close_clicked(
+    _: On<Activate>,
+    q_backdrop: Query<Entity, With<AboutBackdrop>>,
+    mut commands: Commands,
+) {
+    if let Ok(entity) = q_backdrop.single() {
+        commands.trigger(DialogCloseRequested {
+            entity,
+            reason: DialogCloseReason::CloseButton,
+        });
+    }
+}
+
+/// Single close path for the close button, Escape (`widgets::dialog_shell::escape_dialogs`,
+/// after `OverlayStack` gives open overlays priority) and programmatic requests.
+fn on_about_close_requested(
+    ev: On<DialogCloseRequested>,
+    mut q_shell: Query<&mut DialogShell, With<AboutBackdrop>>,
+    mut state: ResMut<AboutWindowState>,
+    mut redraw: MessageWriter<RequestRedraw>,
+) {
+    let Ok(mut shell) = q_shell.get_mut(ev.entity) else {
+        return;
+    };
+    shell.open = false;
     state.open = false;
     state.dirty = true;
+    redraw.write(RequestRedraw);
 }
 
 fn on_about_github_clicked(_: On<Activate>) {
@@ -383,23 +442,21 @@ fn consume_open_about_requests(
     }
 }
 
-fn handle_about_keyboard(
-    keys: Res<ButtonInput<KeyCode>>,
-    mut state: ResMut<AboutWindowState>,
-    mut redraw: MessageWriter<RequestRedraw>,
+/// Mirrors `AboutWindowState::open` (also written by `multi_window` when the detached window is
+/// closed) into the shell before `sync_dialog_shells` computes the backdrop display.
+fn sync_about_dialog_shell(
+    state: Res<AboutWindowState>,
+    mut q_shell: Query<&mut DialogShell, With<AboutBackdrop>>,
 ) {
-    if state.open && keys.just_pressed(KeyCode::Escape) {
-        state.open = false;
-        state.dirty = true;
-        redraw.write(RequestRedraw);
+    for mut shell in &mut q_shell {
+        if shell.open != state.open {
+            shell.open = state.open;
+        }
     }
 }
 
 fn sync_about_window_ui(
-    multi: Option<Res<MultiWindowManager>>,
-    headless: Option<Res<crate::automation::HeadlessRenderTarget>>,
     mut state: ResMut<AboutWindowState>,
-    mut q_backdrop: Query<&mut Node, With<AboutBackdrop>>,
     mut q_ver: Query<&mut Text, With<AboutVersionLabel>>,
     mut redraw: MessageWriter<RequestRedraw>,
 ) {
@@ -407,66 +464,10 @@ fn sync_about_window_ui(
         return;
     }
     state.dirty = false;
-    if let Ok(mut node) = q_backdrop.single_mut() {
-        node.display = dialog_backdrop_display(
-            state.open,
-            DetachablePanel::About,
-            multi.as_deref(),
-            headless.is_some(),
-        );
-    }
     if let Ok(mut ver) = q_ver.single_mut() {
         ver.0 = format!("{} {}", tr("about.version_prefix"), env!("CARGO_PKG_VERSION"));
     }
     redraw.write(RequestRedraw);
-}
-
-fn handle_about_license_scroll(
-    state: Res<AboutWindowState>,
-    hover_map: Res<HoverMap>,
-    mut wheel: MessageReader<MouseWheel>,
-    parents: Query<&ChildOf>,
-    mut q_scroll: Query<
-        (Entity, &ComputedNode, &mut ScrollPosition),
-        With<AboutLicenseScrollArea>,
-    >,
-    q_content: Query<&ComputedNode, (With<AboutLicenseContent>, Without<AboutLicenseScrollArea>)>,
-    mut redraw: MessageWriter<RequestRedraw>,
-) {
-    if !state.open {
-        return;
-    }
-    let Ok((scroll_ent, scroll_comp, mut scroll_pos)) = q_scroll.single_mut() else {
-        return;
-    };
-    let mut delta_y = 0.0f32;
-    for ev in wheel.read() {
-        delta_y += match ev.unit {
-            MouseScrollUnit::Line => ev.y * 30.0,
-            MouseScrollUnit::Pixel => ev.y,
-        };
-    }
-    if delta_y.abs() < f32::EPSILON {
-        return;
-    }
-    let hovered = hover_map.values().any(|map| {
-        map.keys()
-            .any(|&e| e == scroll_ent || parents.iter_ancestors(e).any(|a| a == scroll_ent))
-    });
-    if hovered {
-        let vp_h = (scroll_comp.size().y * scroll_comp.inverse_scale_factor() - 24.0).max(1.0);
-        let content_h = q_content
-            .single()
-            .ok()
-            .map(|c| c.size().y * c.inverse_scale_factor())
-            .unwrap_or(0.0);
-        let max_scroll = (content_h - vp_h).max(0.0);
-        let next_y = (scroll_pos.y - delta_y).clamp(0.0, max_scroll);
-        if (next_y - scroll_pos.y).abs() > 0.01 {
-            scroll_pos.y = next_y;
-            redraw.write(RequestRedraw);
-        }
-    }
 }
 
 #[cfg(test)]
@@ -489,5 +490,103 @@ mod tests {
         let text = combined_license_text();
         assert!(text.contains("MIT License"));
         assert!(text.contains("Apache License"));
+    }
+
+    fn about_app() -> (App, Entity) {
+        let mut app = App::new();
+        app.add_plugins((
+            TaskPoolPlugin::default(),
+            bevy::asset::AssetPlugin::default(),
+            bevy::scene::ScenePlugin,
+        ))
+        .init_asset::<Font>()
+        .init_resource::<ButtonInput<KeyCode>>()
+        .add_message::<RequestRedraw>()
+        .add_plugins((crate::ui::widgets::EditorWidgetsPlugin, AboutWindowPlugin));
+        let backdrop = app
+            .world_mut()
+            .spawn_scene(about_window_overlay_scene())
+            .expect("spawn about overlay scene")
+            .id();
+        (app, backdrop)
+    }
+
+    fn press_escape(app: &mut App) {
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::Escape);
+        app.update();
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .reset_all();
+    }
+
+    fn open_about(app: &mut App) {
+        app.world_mut().write_message(OpenAboutWindowRequest);
+        app.update();
+        assert!(app.world().resource::<AboutWindowState>().open);
+    }
+
+    fn display(app: &App, entity: Entity) -> Option<Display> {
+        app.world().get::<Node>(entity).map(|n| n.display)
+    }
+
+    #[test]
+    fn about_shell_owns_backdrop_display_and_close_requests_close_it() {
+        let (mut app, backdrop) = about_app();
+        let shell = *app.world().get::<DialogShell>(backdrop).expect("DialogShell");
+        assert_eq!(shell.host, DialogHost::Detachable(DetachablePanel::About));
+        assert!(!shell.open);
+        let world = app.world_mut();
+        let scroll = world
+            .query_filtered::<Entity, With<AboutLicenseScrollArea>>()
+            .single(world)
+            .unwrap();
+        assert!(world.get::<ScrollArea>(scroll).is_some());
+        assert!(world.get::<ScrollPosition>(scroll).is_some());
+        assert!(
+            world
+                .get::<crate::ui::widgets::ScrollContainer>(scroll)
+                .is_none()
+        );
+
+        app.update();
+        assert_eq!(display(&app, backdrop), Some(Display::None));
+        open_about(&mut app);
+        assert!(app.world().get::<DialogShell>(backdrop).unwrap().open);
+        assert_eq!(display(&app, backdrop), Some(Display::Flex));
+
+        app.world_mut().trigger(DialogCloseRequested {
+            entity: backdrop,
+            reason: DialogCloseReason::EscapeKey,
+        });
+        assert!(!app.world().resource::<AboutWindowState>().open);
+        app.update();
+        assert_eq!(display(&app, backdrop), Some(Display::None));
+
+        open_about(&mut app);
+        press_escape(&mut app);
+        assert!(!app.world().resource::<AboutWindowState>().open);
+        assert!(!app.world().get::<DialogShell>(backdrop).unwrap().open);
+        assert_eq!(display(&app, backdrop), Some(Display::None));
+    }
+
+    #[test]
+    fn open_overlay_takes_escape_priority_over_about_dialog() {
+        let (mut app, backdrop) = about_app();
+        open_about(&mut app);
+        let overlay = app.world_mut().spawn(Node::default()).id();
+        app.world_mut()
+            .resource_mut::<crate::ui::widgets::OverlayStack>()
+            .push(overlay, None);
+
+        press_escape(&mut app);
+        assert!(app.world().get_entity(overlay).is_err(), "first Escape dismisses the overlay");
+        assert!(app.world().resource::<AboutWindowState>().open);
+        assert_eq!(display(&app, backdrop), Some(Display::Flex));
+
+        press_escape(&mut app);
+        assert!(!app.world().resource::<AboutWindowState>().open);
+        assert_eq!(display(&app, backdrop), Some(Display::None));
     }
 }

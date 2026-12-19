@@ -124,7 +124,7 @@ pub(super) fn is_structured_group_start(commands: &[CommandItem], idx: usize) ->
         | CommandFields::Choice { .. }
         | CommandFields::ChoiceOption { .. }
         | CommandFields::AsyncBlock { .. }
-        | CommandFields::ScopedBlock { .. } => true,
+        | CommandFields::ScopedBlock(_) => true,
         _ => item.kind == CommandKind::Declaration,
     }
 }

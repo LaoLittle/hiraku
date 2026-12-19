@@ -352,10 +352,7 @@ choice {
         assert_eq!(items[0].kind, CommandKind::ControlFlow);
         assert_eq!(
             items[0].fields,
-            CommandFields::ScopedBlock {
-                callee: "story.withClickSkip".into(),
-                args: Vec::new(),
-            }
+            CommandFields::ScopedBlock(ScopedCommand::ClickSkip { enabled: None })
         );
         assert_eq!(items[1].indent, 1);
         assert_eq!(items[1].kind, CommandKind::Wait);

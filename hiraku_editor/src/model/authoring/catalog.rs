@@ -339,13 +339,24 @@ impl EngineCatalog {
         if modifier_names.is_empty() {
             return Some(op.execution.clone());
         }
-        let mut ty = &op.signature.return_type;
+        self.evaluate_receiver_chain(op.signature.return_type.as_str(), modifier_names)
+    }
+
+    /// Follow method transitions starting from an already-bound Story builder or handle type
+    /// (e.g. `Actor`, `Stage`, `Countdown`, `MountedUi`).
+    pub fn evaluate_receiver_chain(
+        &self,
+        initial_type: &str,
+        modifier_names: &[&str],
+    ) -> Option<ExecutionContract> {
+        let mut current = initial_type;
         for name in modifier_names {
-            ty = &self
-                .method_by_name(ty.as_str(), name)?
+            current = self
+                .method_by_name(current, name)?
                 .signature
-                .return_type;
+                .return_type
+                .as_str();
         }
-        Some(self.contract_for_type(ScriptDomain::Story, ty))
+        Some(self.contract_for_type(ScriptDomain::Story, &TypeRef(current.to_owned())))
     }
 }

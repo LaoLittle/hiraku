@@ -506,6 +506,7 @@ pub fn characters_workspace_scene() -> impl Scene {
                 }
                 BackgroundColor({colors::TOOLBAR_BG})
                 BorderColor::all(colors::PANEL_BORDER)
+                CharSnippetDrawer
                 Children [
                     // Always-visible compact header: toggle HKS snippet drawer + one-click Insert
                     Node {

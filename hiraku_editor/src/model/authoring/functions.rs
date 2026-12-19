@@ -148,6 +148,27 @@ impl FunctionIndex {
         self.declarations.get(*self.exports.get(&target)?)
     }
 
+    /// Fallback lookup for an exported `global fn` by qualified `<module>.<fn>` path or by a
+    /// unique bare function name across project modules.
+    pub fn resolve_global_export(&self, callee: &str) -> Option<&AuthoringFunctionSig> {
+        if let Some(&idx) = self.exports.get(callee) {
+            return self.declarations.get(idx);
+        }
+        if !callee.contains('.') && !callee.starts_with('@') {
+            let mut matched: Option<&AuthoringFunctionSig> = None;
+            for decl in &self.declarations {
+                if decl.exported && !decl.is_ui_component && decl.name == callee {
+                    if matched.is_some() {
+                        return None;
+                    }
+                    matched = Some(decl);
+                }
+            }
+            return matched;
+        }
+        None
+    }
+
     /// Each definition appears once, even if several imports refer to it.
     pub fn callable_functions_for<'a>(
         &'a self,

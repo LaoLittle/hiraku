@@ -25,7 +25,7 @@ use super::pointer_input::{
 };
 use super::references::{
     on_references_backdrop_press, on_references_card_press, on_references_close_out,
-    on_references_close_over, on_references_close_press,
+    on_references_close_over, on_references_close_press, on_references_dialog_close_requested,
 };
 use super::{
     CODE_FONT_SIZE, CODE_GUTTER_WIDTH, CODE_LINE_HEIGHT, CODE_MINIMAP_WIDTH, CODE_PAD_X,
@@ -617,24 +617,17 @@ pub fn script_workspace_scene() -> impl Scene {
             ]
             --
             // Right-Click Context Menu Popup for File Explorer & Code Editor
+            // Anchor for shared `ui::widgets::context_menu` overlay (window-clamped & `OverlayStack`-managed).
             Node {
                 position_type: PositionType::Absolute,
                 left: px(0),
                 top: px(0),
-                min_width: px(164),
                 display: Display::None,
-                flex_direction: FlexDirection::Column,
-                padding: UiRect::all(px(4)),
-                row_gap: px(2),
-                border: UiRect::all(px(1)),
-                border_radius: BorderRadius::all(px(5)),
             }
             FileContextMenuPopup
-            ZIndex(80)
-            BackgroundColor({Color::srgba(0.12, 0.128, 0.144, 0.97)})
-            BorderColor::all(colors::PANEL_BORDER)
+            Pickable::IGNORE
             --
-            // Floating / Modal Go to References Popup Overlay
+            // Floating / Modal Go to References Popup Overlay (`DialogShell` + `OverlayStack` Escape priority)
             Node {
                 position_type: PositionType::Absolute,
                 left: px(0),
@@ -647,9 +640,10 @@ pub fn script_workspace_scene() -> impl Scene {
                 padding: UiRect::all(px(24)),
             }
             CodeEditorReferencesBackdrop
-            ZIndex(90)
+            ZIndex(120)
             BackgroundColor({Color::srgba(0.02, 0.03, 0.05, 0.42)})
             on(on_references_backdrop_press)
+            on(on_references_dialog_close_requested)
             Children [
                 Node {
                     width: px(580),

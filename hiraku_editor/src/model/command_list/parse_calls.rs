@@ -1,6 +1,10 @@
 use super::parse::{extract_option_chain, find_chain_arg_text};
 use super::parse_fluent::try_parse_fluent_call;
 use super::parse_statements::{ExprContext, collect_stmt};
+use super::semantic::{
+    BoundInvocation, CompletionMode, InvocationSpans, ResultBinding, ScopedCommand,
+    SemanticContext, classify_call,
+};
 use super::source_patch::slice;
 use super::summaries::format_action_summary;
 use super::types::{CommandFields, CommandItem, CommandKind};
@@ -20,7 +24,7 @@ pub(super) fn collect_ui_call(
         handle_env,
     } = ctx;
     let span = expr.span.start..expr.span.end;
-    // B3: Try FluentCall BEFORE ActionCall so `printer.hide()` and `ui.mount(...)`
+    // B3: Try FluentCall BEFORE Invoke so `printer.hide()` and `ui.mount(...)`
     // expose `.keep()` / `.time(Duration)` modifiers in Inspector!
     if let Some((kind, summary, fields)) = try_parse_fluent_call(source, expr, handle_env) {
         out.push(CommandItem {
@@ -35,7 +39,7 @@ pub(super) fn collect_ui_call(
         });
         return None;
     }
-    if let Some((kind, summary, fields)) = try_parse_action_call(source, expr, None) {
+    if let Some((kind, summary, fields)) = try_parse_invocation(source, expr, None, None) {
         out.push(CommandItem {
             id: 0,
             indent,
@@ -88,7 +92,7 @@ pub(super) fn collect_audio_call(
         });
         return None;
     }
-    if let Some((kind, summary, fields)) = try_parse_action_call(source, expr, None) {
+    if let Some((kind, summary, fields)) = try_parse_invocation(source, expr, None, None) {
         out.push(CommandItem {
             id: 0,
             indent,
@@ -227,17 +231,23 @@ pub(super) fn collect_container(
                 let role = args[0].trim().trim_start_matches('.');
                 format!("With UI Role · {role} → {} ({count})", args[1].trim())
             } else {
-                format!("ui.withRole({}) ({count})", args.join(", "))
+                format!("With UI Role ({count})")
             };
             (CommandKind::Ui, summary)
         } else if args.is_empty() {
-            (CommandKind::ControlFlow, format!("{callee_str} ({count})"))
+            (CommandKind::ControlFlow, format!("Input Scope ({count})"))
         } else {
             (
                 CommandKind::ControlFlow,
-                format!("{callee_str}({}) ({count})", args.join(", ")),
+                format!("Input Scope · {} ({count})", args.join(", ")),
             )
         };
+        let ctx = SemanticContext::for_source("", source, None);
+        let scoped = ScopedCommand::from_call_expr(source, expr, Some(&ctx))
+            .unwrap_or_else(|| ScopedCommand::Custom {
+                callee: callee_str,
+                args: Vec::new(),
+            });
         out.push(CommandItem {
             id: 0,
             indent,
@@ -246,10 +256,7 @@ pub(super) fn collect_container(
             line: line_idx.line_at(expr.span.start),
             summary,
             raw_source: raw,
-            fields: CommandFields::ScopedBlock {
-                callee: callee_str,
-                args,
-            },
+            fields: CommandFields::ScopedBlock(scoped),
         });
         let mut child_env = handle_env.clone();
         for child in &block.statements {
@@ -270,7 +277,7 @@ pub(super) fn collect_fallback(ctx: ExprContext<'_>, raw: String, out: &mut Vec<
     } = ctx;
     let span = expr.span.start..expr.span.end;
     // 3. General builtin or user-defined function calls (`profile.write(...)`, `storage.save(...)`, `beginAdvUi()`, `@mod.fn(...)`)
-    if let Some((kind, summary, fields)) = try_parse_action_call(source, expr, None) {
+    if let Some((kind, summary, fields)) = try_parse_invocation(source, expr, None, None) {
         out.push(CommandItem {
             id: 0,
             indent,
@@ -318,12 +325,13 @@ pub(super) fn collect_fallback(ctx: ExprContext<'_>, raw: String, out: &mut Vec<
     }
 }
 
-/// Extracts a general single call (`ui.set(...)`, `printer.hide().await()`, `profile.write(...)`,
-/// `beginAdvUi()`, `@common.fadeOut(500ms)`), optionally awaited or bound to `handle_name`.
-pub(super) fn try_parse_action_call(
+/// Extracts a structured semantic [`BoundInvocation`] (`ui.set(...)`, `profile.write(...)`,
+/// `storage.save(...)`, `beginAdvUi()`, `@common.fadeOut(500ms)`), optionally awaited or bound.
+pub(super) fn try_parse_invocation(
     source: &str,
     expr: &Expr,
-    handle_name: Option<String>,
+    binding: Option<ResultBinding>,
+    stmt_span_override: Option<std::ops::Range<usize>>,
 ) -> Option<(CommandKind, String, CommandFields)> {
     let (inner, awaited) = if let ExprKind::Call {
         callee,
@@ -342,19 +350,28 @@ pub(super) fn try_parse_action_call(
 
     let ExprKind::Call {
         callee,
+        type_arguments,
         arguments,
         trailing_block: None,
-        ..
     } = &inner.kind
     else {
         return None;
     };
 
-    let callee_str = slice(source, callee.span.start..callee.span.end);
-    if callee_str.is_empty() || callee_str.contains('\n') {
+    let base_callee = slice(source, callee.span.start..callee.span.end);
+    if base_callee.is_empty() || base_callee.contains('\n') {
         return None;
     }
-    // Reject chained calls on non-path receivers like `foo().bar()` (handled by FluentCall or Raw)
+    let callee_str = if type_arguments.is_empty() {
+        base_callee.clone()
+    } else {
+        let joined = type_arguments
+            .iter()
+            .map(|t| slice(source, t.span.start..t.span.end))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("{base_callee}<{joined}>")
+    };
     fn is_callable_path(e: &Expr) -> bool {
         match &e.kind {
             ExprKind::Ident(_) | ExprKind::ModuleRef { .. } => true,
@@ -368,30 +385,30 @@ pub(super) fn try_parse_action_call(
 
     let args: Vec<String> = arguments
         .iter()
-        .map(|a| slice(source, a.value.span.start..a.value.span.end))
+        .map(|a| slice(source, a.span.start..a.span.end))
         .collect();
 
-    let kind = if callee_str.starts_with("ui.") || callee_str.starts_with("printer.") {
+    let kind = if base_callee.starts_with("ui.") || base_callee.starts_with("printer.") {
         CommandKind::Ui
-    } else if callee_str.starts_with("stage.") {
+    } else if base_callee.starts_with("stage.") {
         CommandKind::Stage
-    } else if matches!(callee_str.as_str(), "scene.startShake" | "scene.stopShake") {
+    } else if matches!(base_callee.as_str(), "scene.startShake" | "scene.stopShake") {
         CommandKind::Effect
-    } else if callee_str.starts_with("scene.") {
+    } else if base_callee.starts_with("scene.") {
         CommandKind::Picture
-    } else if callee_str.starts_with("audio.") || callee_str.starts_with("playback.") {
+    } else if base_callee.starts_with("audio.") || base_callee.starts_with("playback.") {
         CommandKind::Audio
-    } else if callee_str.starts_with("storage.") || callee_str.starts_with("profile.") {
+    } else if base_callee.starts_with("storage.") || base_callee.starts_with("profile.") {
         CommandKind::Storage
     } else if matches!(
-        callee_str.as_str(),
+        base_callee.as_str(),
         "story.sceneTitles" | "story.markScene" | "story.markOrigin"
     ) {
         CommandKind::Navigate
-    } else if callee_str == "story.input" {
+    } else if base_callee == "story.input" {
         CommandKind::ControlFlow
     } else if matches!(
-        callee_str.as_str(),
+        base_callee.as_str(),
         "say"
             | "sayLine"
             | "presentDialogue"
@@ -405,16 +422,31 @@ pub(super) fn try_parse_action_call(
         CommandKind::Action
     };
 
-    let handle_str = handle_name.unwrap_or_default();
+    let ctx = SemanticContext::for_source("", source, None);
+    let classified = classify_call(&ctx, source, inner)?;
+    let handle_str = binding
+        .as_ref()
+        .map(|b| b.name.clone())
+        .unwrap_or_default();
     let summary = format_action_summary(&callee_str, &args, awaited, &handle_str);
+    let statement = stmt_span_override.unwrap_or(expr.span.start..expr.span.end);
     Some((
         kind,
         summary,
-        CommandFields::ActionCall {
-            callee: callee_str,
-            args,
-            awaited,
-            handle_name: handle_str,
-        },
+        CommandFields::Invoke(BoundInvocation {
+            binding,
+            operation: classified.operation,
+            completion: if awaited {
+                CompletionMode::Await
+            } else {
+                CompletionMode::Direct
+            },
+            execution: classified.execution,
+            spans: Some(InvocationSpans {
+                statement,
+                operation: inner.span.start..inner.span.end,
+                args: classified.arg_spans,
+            }),
+        }),
     ))
 }

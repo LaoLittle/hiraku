@@ -2,12 +2,12 @@ use super::*;
 use super::observers::{
     on_close_new_modal_clicked, on_new_name_changed, on_browse_new_location_clicked,
     on_new_location_changed, on_new_custom_w_changed, on_new_custom_h_changed,
-    on_modal_resolution_press, on_confirm_create_project_clicked,
+    on_confirm_create_project_clicked,
 };
 use super::state::{
     HUB_ROW_BORDER, HUB_BLUE_ACCENT, HubNewProjectModal, HubNewNameInput, HubNewLocationInput,
     HubNewCustomCanvasRow, HubNewCustomWidthInput, HubNewCustomHeightInput, HubNewPreviewLabel,
-    HubNewModalErrorLabel, ModalResolutionChip,
+    HubNewModalErrorLabel, HubNewResolutionChips, HubNewResolutionSlot,
 };
 
 pub(super) fn new_project_modal_scene() -> impl Scene {
@@ -24,6 +24,7 @@ pub(super) fn new_project_modal_scene() -> impl Scene {
         }
         ZIndex(95)
         HubNewProjectModal
+        on(on_new_modal_close_requested)
         BackgroundColor({Color::srgba(0.0, 0.0, 0.0, 0.62)})
         Pickable::default()
         Children [
@@ -191,23 +192,9 @@ pub(super) fn new_project_modal_scene() -> impl Scene {
                     }
                     TextColor({colors::TEXT_PRIMARY})
                     --
-                    Node {
-                        width: percent(100),
-                        display: Display::Flex,
-                        flex_direction: FlexDirection::Row,
-                        flex_wrap: FlexWrap::Wrap,
-                        column_gap: px(6),
-                        row_gap: px(6),
-                    }
-                    Children [
-                        @modal_resolution_chip(CanvasSizePreset::P720, "720p (1280×720)", "new_project.preset_720p")
-                        --
-                        @modal_resolution_chip(CanvasSizePreset::P1080, "1080p (1920×1080)", "new_project.preset_1080p")
-                        --
-                        @modal_resolution_chip(CanvasSizePreset::P2160, "2160p (3840×2160)", "new_project.preset_2160p")
-                        --
-                        @modal_resolution_chip(CanvasSizePreset::Custom, "Custom", "new_project.preset_custom")
-                    ]
+                    // Filled with shared segmented chips by `on_new_resolution_slot_added`.
+                    Node { width: percent(100) }
+                    HubNewResolutionSlot
                     --
                     Node {
                         width: percent(100),
@@ -351,33 +338,87 @@ pub(super) fn new_project_modal_scene() -> impl Scene {
     }
 }
 
-fn modal_resolution_chip(
-    preset: CanvasSizePreset,
-    label: &'static str,
-    i18n_key: &'static str,
-) -> impl Scene {
-    bsn! {
-        Node {
-            padding: UiRect::axes(px(10), px(5)),
-            border: UiRect::all(px(1)),
-            border_radius: BorderRadius::all(px(5)),
-        }
-        ModalResolutionChip(preset)
-        BackgroundColor({colors::GRAPH_PORT_BG})
-        BorderColor::all(colors::PANEL_BORDER)
-        EntityCursor::System(SystemCursorIcon::Pointer)
-        on(on_modal_resolution_press)
-        Children [
-            Text({label})
-            LocalizedText(i18n_key)
-            TextFont {
-                font: FontSourceTemplate::Handle(fonts::MONO),
-                font_size: FontSize::Px(11.5),
-            }
-            TextColor({colors::TEXT_PRIMARY})
-            Pickable::IGNORE
-        ]
+/// Single close path for the modal: Escape (via `OverlayStack` → `escape_dialogs`), the header
+/// close button and Cancel all arrive here as [`DialogCloseRequested`].
+pub(super) fn on_new_modal_close_requested(
+    ev: On<DialogCloseRequested>,
+    file_dialog: Option<Res<FileDialogState>>,
+    mut shells: Query<&mut DialogShell, With<HubNewProjectModal>>,
+    mut hub: ResMut<HubState>,
+) {
+    // An open file picker (Browse location) owns the keyboard.
+    if ev.reason == DialogCloseReason::EscapeKey && file_dialog.is_some_and(|f| f.open) {
+        return;
     }
+    if let Ok(mut shell) = shells.get_mut(ev.entity) {
+        shell.open = false;
+    }
+    if hub.new_modal_open {
+        hub.new_modal_open = false;
+        hub.status_message = None;
+        hub.bump();
+    }
+}
+
+/// Mounts the canvas preset chips into the modal slot as soon as the scene spawns it.
+pub(super) fn on_new_resolution_slot_added(
+    ev: On<Add<HubNewResolutionSlot>>,
+    mut commands: Commands,
+) {
+    let slot = ev.entity;
+    commands.queue(move |world: &mut World| {
+        if world.get_entity(slot).is_err() {
+            return;
+        }
+        let selected = world
+            .get_resource::<HubState>()
+            .map_or(CanvasSizePreset::default(), |h| h.new_canvas_preset);
+        let presets = CanvasSizePreset::ALL;
+        let options = presets.map(|p| SegmentOption {
+            id: p.id().into(),
+            label: p.label(),
+            ..default()
+        });
+        let group = spawn_segmented_chips(world, slot, selected.id(), &options);
+        world
+            .entity_mut(group)
+            .insert(HubNewResolutionChips)
+            .observe(on_new_resolution_selected);
+        localize_segment_labels(world, group, &presets.map(CanvasSizePreset::i18n_key));
+    });
+}
+
+/// Keeps chip labels live across language switches (`LocalizedText` relabels them).
+pub(super) fn localize_segment_labels(world: &mut World, group: Entity, keys: &[&'static str]) {
+    let chips = world
+        .get::<Children>(group)
+        .map(|c| c.to_vec())
+        .unwrap_or_default();
+    for (chip, key) in chips.into_iter().zip(keys.iter().copied()) {
+        let labels: Vec<Entity> = world
+            .get::<Children>(chip)
+            .map(|c| c.iter().filter(|e| world.get::<Text>(*e).is_some()).collect())
+            .unwrap_or_default();
+        if let Some(label) = labels.last() {
+            world.entity_mut(*label).insert(LocalizedText(key));
+        }
+    }
+}
+
+fn on_new_resolution_selected(ev: On<SegmentSelected>, mut hub: ResMut<HubState>) {
+    let Some(preset) = CanvasSizePreset::from_id(&ev.selected_id) else {
+        return;
+    };
+    hub.new_canvas_preset = preset;
+    if let Some(dims) = preset.dimensions() {
+        hub.new_canvas = dims;
+        hub.new_custom_w = dims.0.to_string();
+        hub.new_custom_h = dims.1.to_string();
+    } else {
+        hub.pending_custom_canvas_seed = true;
+    }
+    hub.status_message = None;
+    hub.bump();
 }
 
 pub(super) fn create_new_project_from_hub(

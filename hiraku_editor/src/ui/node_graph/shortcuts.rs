@@ -9,6 +9,7 @@ use super::MIN_ZOOM;
 use super::components::{GraphPortDragHandle, GraphPortRowMeta, GraphViewport};
 use super::rebuild::active_display_graph;
 use super::state::{ContextMenuTarget, GraphCanvasView, GraphContextMenuState, WireDragState};
+use crate::ui::widgets::OverlayStack;
 
 pub(super) fn handle_graph_shortcuts(
     view_mode: Option<Res<crate::ui::start_screen::AppViewMode>>,
@@ -19,6 +20,7 @@ pub(super) fn handle_graph_shortcuts(
     mut project: ResMut<EditorProject>,
     mut view: ResMut<GraphCanvasView>,
     mut menu: ResMut<GraphContextMenuState>,
+    overlays: Option<Res<OverlayStack>>,
 ) {
     if view_mode.as_deref() == Some(&crate::ui::start_screen::AppViewMode::Hub) {
         return;
@@ -27,7 +29,17 @@ pub(super) fn handle_graph_shortcuts(
         view.wire_drag = None;
         return;
     }
+    // Any open shared overlay (graph context menu included) owns this Escape press: the
+    // `OverlayStack` dismisses only the topmost layer, so no graph-level Escape action runs.
+    if keys.just_pressed(KeyCode::Escape)
+        && overlays
+            .as_deref()
+            .is_some_and(|stack| stack.escaped_this_frame || !stack.entries.is_empty())
+    {
+        return;
+    }
     if keys.just_pressed(KeyCode::Escape) && menu.open {
+        // Fallback for hosts without `EditorWidgetsPlugin`.
         menu.close();
         return;
     }

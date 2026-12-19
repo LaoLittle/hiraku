@@ -1,5 +1,25 @@
+use crate::ui::widgets::{
+    BoundaryPolicy, DialogHost, DialogShell, ScrollAxis, ScrollContainer, ScrollExtent,
+};
 use bevy::prelude::Component;
 use hiraku_lsp::NavigationLocation;
+
+fn script_side_scroll() -> ScrollContainer {
+    ScrollContainer {
+        axis: ScrollAxis::Vertical,
+        boundary: BoundaryPolicy::Contain,
+        extent: ScrollExtent::Computed,
+    }
+}
+
+fn references_dialog_shell() -> DialogShell {
+    DialogShell {
+        host: DialogHost::InWindow,
+        open: false,
+        close_on_backdrop: true,
+        close_on_escape: true,
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Marker components
@@ -23,6 +43,7 @@ pub(super) struct FileExplorerSplitter;
 pub(super) struct FileExplorerSearchInput;
 
 #[derive(Component, Default, Clone, Copy)]
+#[require(ScrollContainer = script_side_scroll())]
 pub(super) struct FileExplorerScrollArea;
 
 #[derive(Component, Default, Clone, Copy)]
@@ -138,6 +159,7 @@ pub(super) struct CodeEditorReadOnlyBannerIcon;
 pub(super) struct CodeEditorReadOnlyBannerText;
 
 #[derive(Component, Default, Clone, Copy)]
+#[require(DialogShell = references_dialog_shell())]
 pub(super) struct CodeEditorReferencesBackdrop;
 
 #[derive(Component, Default, Clone, Copy)]
@@ -153,6 +175,7 @@ pub(super) struct CodeEditorReferencesTitle;
 pub(super) struct CodeEditorReferencesCloseBtn;
 
 #[derive(Component, Default, Clone, Copy)]
+#[require(ScrollContainer = script_side_scroll())]
 pub(super) struct CodeEditorReferencesScrollArea;
 
 #[derive(Component, Default, Clone, Copy)]
@@ -164,8 +187,16 @@ pub(super) struct CodeEditorReferenceRow(pub(super) usize);
 #[derive(Component, Clone, Copy, Default)]
 pub(super) struct CodeEditorCompletionRow(pub(super) usize);
 
+/// In-panel anchor that resolves the hosting OS window / camera for the shared context menu overlay.
 #[derive(Component, Default, Clone, Copy)]
 pub(super) struct FileContextMenuPopup;
+
+/// Live root of the shared `ui::widgets::context_menu` overlay for the Script Editor.
+#[derive(Component, Clone)]
+pub(super) struct FileContextMenuRoot {
+    pub(super) revision: u64,
+    pub(super) actions: Vec<FileContextAction>,
+}
 
 #[derive(Component, Clone)]
 pub(super) enum FileContextAction {

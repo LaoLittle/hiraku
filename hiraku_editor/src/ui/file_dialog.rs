@@ -18,12 +18,11 @@ use bevy::{
         display::caption,
         font_styles::InheritableFont,
     },
-    input::mouse::{MouseScrollUnit, MouseWheel},
     input_focus::{FocusCause, InputFocus},
-    picking::{cursor::EntityCursor, hover::HoverMap},
+    picking::{cursor::EntityCursor, events::PointerClick},
     prelude::*,
-    text::{EditableText, FontSourceTemplate, TextEdit, TextEditChange},
-    ui_widgets::Activate,
+    text::{EditableText, FontSourceTemplate, TextEditChange},
+    ui_widgets::{Activate, ScrollArea},
     window::{RequestRedraw, SystemCursorIcon},
 };
 
@@ -31,10 +30,12 @@ use crate::icons::{self, Icon};
 use crate::layout::Tooltip;
 use crate::model::{EditorProject, canonicalize_clean};
 use crate::theme::colors;
-use crate::ui::multi_window::{
-    DetachablePanel, DialogOpenUpdateSet, MultiWindowManager, dialog_backdrop_display,
-};
+use crate::ui::multi_window::{DetachablePanel, DialogOpenUpdateSet};
 use crate::ui::start_screen::AppViewMode;
+use crate::ui::widgets::{
+    DialogCloseReason, DialogCloseRequested, DialogHost, DialogShell, FieldSync, seed_text_field,
+    should_emit_text_edit, sync_dialog_shells,
+};
 
 /// Maximum number of file-dialog rows materialized per page so 5,000+ file folders open instantly.
 pub const MAX_VISIBLE_DIALOG_ROWS: usize = 200;
@@ -311,16 +312,39 @@ pub struct FileDialogHeader;
 #[derive(Component, Default, Clone, Copy)]
 struct FileDialogTitleText;
 
+/// Shell for the file dialog backdrop: `widgets::sync_dialog_shells` owns the backdrop's
+/// `Node::display` (kept hidden under the primary root until detached on desktop) and
+/// `widgets::dialog_shell` routes Escape through [`DialogCloseRequested`].
+fn file_dialog_shell() -> DialogShell {
+    DialogShell {
+        host: DialogHost::Detachable(DetachablePanel::FilePicker),
+        open: false,
+        // The backdrop becomes the detached window's panel root, so backdrop clicks never close.
+        close_on_backdrop: false,
+        close_on_escape: true,
+    }
+}
+
+fn blank_field_sync() -> FieldSync {
+    FieldSync {
+        last_committed: String::new(),
+        pending_seed: None,
+    }
+}
+
 #[derive(Component, Default, Clone, Copy)]
+#[require(FieldSync = blank_field_sync())]
 struct FileDialogPathInput;
 
 #[derive(Component, Default, Clone, Copy)]
+#[require(FieldSync = blank_field_sync())]
 struct FileDialogSearchInput;
 
 #[derive(Component, Default, Clone, Copy)]
 struct FileDialogNewFolderBar;
 
 #[derive(Component, Default, Clone, Copy)]
+#[require(FieldSync = blank_field_sync())]
 struct FileDialogNewFolderInput;
 
 #[derive(Component, Default, Clone, Copy)]
@@ -375,13 +399,15 @@ impl Plugin for FileDialogPlugin {
                 (
                     consume_open_file_dialog_requests,
                     handle_file_dialog_keyboard,
+                    sync_file_dialog_shell,
                     rebuild_file_dialog_on_change,
                     seed_file_dialog_inputs,
-                    handle_file_dialog_scroll,
                 )
                     .chain()
-                    .in_set(DialogOpenUpdateSet),
-            );
+                    .in_set(DialogOpenUpdateSet)
+                    .before(sync_dialog_shells),
+            )
+            .add_observer(on_file_dialog_close_requested);
     }
 }
 
@@ -402,6 +428,8 @@ pub fn file_dialog_overlay_scene() -> impl Scene {
         }
         ZIndex(180)
         FileDialogBackdrop
+        ~{file_dialog_shell()}
+        on(on_file_dialog_backdrop_clicked)
         BackgroundColor({Color::srgba(0.02, 0.025, 0.035, 0.72)})
         Pickable::default()
         Children [
@@ -712,7 +740,7 @@ pub fn file_dialog_overlay_scene() -> impl Scene {
                             },
                         }
                         FileDialogScrollArea
-                        ScrollPosition::default()
+                        ScrollArea
                         Pickable::default()
                         Children [
                             Node {
@@ -881,17 +909,7 @@ fn handle_file_dialog_keyboard(
     if !state.open {
         return;
     }
-    if keys.just_pressed(KeyCode::Escape) {
-        if state.new_folder_open {
-            state.new_folder_open = false;
-            state.bump();
-        } else {
-            state.close();
-        }
-        redraw.write(RequestRedraw);
-        return;
-    }
-
+    // Escape is routed through `DialogCloseRequested` (see `on_file_dialog_close_requested`).
     let focused = focus.get();
     let in_path = focused.is_some() && q_path_input.single().ok() == focused;
     let in_search = focused.is_some() && q_search_input.single().ok() == focused;
@@ -920,18 +938,47 @@ fn handle_file_dialog_keyboard(
     }
 }
 
+/// Mirrors `FileDialogState::open` (also written by `multi_window` when the detached window is
+/// closed) into the shell before `sync_dialog_shells` computes the backdrop display.
+fn sync_file_dialog_shell(
+    state: Res<FileDialogState>,
+    mut q_shell: Query<&mut DialogShell, With<FileDialogBackdrop>>,
+) {
+    for mut shell in &mut q_shell {
+        if shell.open != state.open {
+            shell.open = state.open;
+        }
+    }
+}
+
+/// Single close path for the close/Cancel buttons, Escape (`widgets::dialog_shell::escape_dialogs`,
+/// after `OverlayStack` gives open overlays priority) and programmatic requests. Escape first
+/// dismisses the inline New Folder bar when it is open.
+fn on_file_dialog_close_requested(
+    ev: On<DialogCloseRequested>,
+    mut q_shell: Query<&mut DialogShell, With<FileDialogBackdrop>>,
+    mut state: ResMut<FileDialogState>,
+    mut redraw: MessageWriter<RequestRedraw>,
+) {
+    let Ok(mut shell) = q_shell.get_mut(ev.entity) else {
+        return;
+    };
+    if ev.reason == DialogCloseReason::EscapeKey && state.open && state.new_folder_open {
+        state.new_folder_open = false;
+        state.bump();
+    } else {
+        state.close();
+        shell.open = false;
+    }
+    redraw.write(RequestRedraw);
+}
+
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn rebuild_file_dialog_on_change(
-    multi: Option<Res<MultiWindowManager>>,
-    headless: Option<Res<crate::automation::HeadlessRenderTarget>>,
     mut state: ResMut<FileDialogState>,
     project: Res<EditorProject>,
     view_mode: Res<AppViewMode>,
-    mut q_backdrop: Query<&mut Node, With<FileDialogBackdrop>>,
-    mut q_new_folder_bar: Query<
-        &mut Node,
-        (With<FileDialogNewFolderBar>, Without<FileDialogBackdrop>),
-    >,
+    mut q_new_folder_bar: Query<&mut Node, With<FileDialogNewFolderBar>>,
     mut q_title: Query<&mut Text, With<FileDialogTitleText>>,
     mut q_status: Query<
         (&mut Text, &mut TextColor),
@@ -958,14 +1005,6 @@ fn rebuild_file_dialog_on_change(
     state.last_built_revision = state.revision;
     redraw.write(RequestRedraw);
 
-    if let Ok(mut node) = q_backdrop.single_mut() {
-        node.display = dialog_backdrop_display(
-            state.open,
-            DetachablePanel::FilePicker,
-            multi.as_deref(),
-            headless.is_some(),
-        );
-    }
     if !state.open {
         return;
     }
@@ -1270,15 +1309,19 @@ fn rebuild_file_dialog_on_change(
     }
 }
 
+/// Seeds the path / search / new-folder inputs through `widgets::seed_text_field`, which writes
+/// the editor buffer directly and records a `FieldSync::pending_seed` so the resulting
+/// `TextEditChange` (and later caret moves) never echo back as user edits.
+#[allow(clippy::type_complexity)]
 fn seed_file_dialog_inputs(
     mut state: ResMut<FileDialogState>,
-    mut q_path: Query<&mut EditableText, With<FileDialogPathInput>>,
+    mut q_path: Query<(&mut EditableText, &mut FieldSync), With<FileDialogPathInput>>,
     mut q_search: Query<
-        &mut EditableText,
+        (&mut EditableText, &mut FieldSync),
         (With<FileDialogSearchInput>, Without<FileDialogPathInput>),
     >,
     mut q_new_folder: Query<
-        (Entity, &mut EditableText),
+        (Entity, &mut EditableText, &mut FieldSync),
         (
             With<FileDialogNewFolderInput>,
             Without<FileDialogPathInput>,
@@ -1291,76 +1334,26 @@ fn seed_file_dialog_inputs(
         return;
     }
     if state.pending_path_seed
-        && let Ok(mut editable) = q_path.single_mut()
+        && let Ok((mut editable, mut sync)) = q_path.single_mut()
     {
-        editable.queue_edit(TextEdit::SelectAll);
-        editable.queue_edit(TextEdit::Insert(state.path_input_text.clone().into()));
+        let value = state.path_input_text.clone();
+        seed_text_field(&mut editable, &mut sync, value);
         state.pending_path_seed = false;
     }
     if state.pending_search_seed
-        && let Ok(mut editable) = q_search.single_mut()
+        && let Ok((mut editable, mut sync)) = q_search.single_mut()
     {
-        editable.queue_edit(TextEdit::SelectAll);
-        editable.queue_edit(TextEdit::Insert(state.search_query.clone().into()));
+        let value = state.search_query.clone();
+        seed_text_field(&mut editable, &mut sync, value);
         state.pending_search_seed = false;
     }
     if state.pending_new_folder_seed
-        && let Ok((ent, mut editable)) = q_new_folder.single_mut()
+        && let Ok((ent, mut editable, mut sync)) = q_new_folder.single_mut()
     {
-        editable.queue_edit(TextEdit::SelectAll);
-        editable.queue_edit(TextEdit::Insert(state.new_folder_name.clone().into()));
+        let value = state.new_folder_name.clone();
+        seed_text_field(&mut editable, &mut sync, value);
         focus.set(ent, FocusCause::Navigated);
         state.pending_new_folder_seed = false;
-    }
-}
-
-fn handle_file_dialog_scroll(
-    state: Res<FileDialogState>,
-    hover_map: Res<HoverMap>,
-    mut wheel: MessageReader<MouseWheel>,
-    parents: Query<&ChildOf>,
-    mut q_scroll: Query<
-        (Entity, &ComputedNode, &mut ScrollPosition),
-        With<FileDialogScrollArea>,
-    >,
-    q_body: Query<&ComputedNode, (With<FileDialogEntriesBody>, Without<FileDialogScrollArea>)>,
-    mut redraw: MessageWriter<RequestRedraw>,
-) {
-    if !state.open {
-        return;
-    }
-    let Ok((scroll_entity, scroll_computed, mut scroll_pos)) = q_scroll.single_mut() else {
-        return;
-    };
-    let mut delta_y = 0.0f32;
-    for ev in wheel.read() {
-        delta_y += match ev.unit {
-            MouseScrollUnit::Line => ev.y * 28.0,
-            MouseScrollUnit::Pixel => ev.y,
-        };
-    }
-    if delta_y.abs() < f32::EPSILON {
-        return;
-    }
-    let hovered = hover_map.values().any(|map| {
-        map.keys().any(|&ent| {
-            ent == scroll_entity || parents.iter_ancestors(ent).any(|anc| anc == scroll_entity)
-        })
-    });
-    if hovered {
-        let viewport_h = (scroll_computed.size().y * scroll_computed.inverse_scale_factor() - 12.0)
-            .max(1.0);
-        let content_h = q_body
-            .single()
-            .ok()
-            .map(|b| b.size().y * b.inverse_scale_factor())
-            .unwrap_or(0.0);
-        let max_scroll = (content_h - viewport_h).max(0.0);
-        let next_y = (scroll_pos.y - delta_y).clamp(0.0, max_scroll);
-        if (next_y - scroll_pos.y).abs() > 0.01 {
-            scroll_pos.y = next_y;
-            redraw.write(RequestRedraw);
-        }
     }
 }
 
@@ -1380,8 +1373,35 @@ fn on_dialog_select_all_clicked(_: On<Activate>, mut state: ResMut<FileDialogSta
     state.bump();
 }
 
-fn on_dialog_cancel_clicked(_: On<Activate>, mut state: ResMut<FileDialogState>) {
-    state.close();
+fn on_file_dialog_backdrop_clicked(
+    mut ev: On<PointerClick>,
+    dialogs: Query<&DialogShell, With<FileDialogBackdrop>>,
+    mut commands: Commands,
+) {
+    ev.propagate(false);
+    if ev.original_event_target() == ev.entity
+        && dialogs
+            .get(ev.entity)
+            .is_ok_and(|s| s.open && s.close_on_backdrop)
+    {
+        commands.trigger(DialogCloseRequested {
+            entity: ev.entity,
+            reason: DialogCloseReason::BackdropClick,
+        });
+    }
+}
+
+fn on_dialog_cancel_clicked(
+    _: On<Activate>,
+    q_backdrop: Query<Entity, With<FileDialogBackdrop>>,
+    mut commands: Commands,
+) {
+    if let Ok(entity) = q_backdrop.single() {
+        commands.trigger(DialogCloseRequested {
+            entity,
+            reason: DialogCloseReason::CloseButton,
+        });
+    }
 }
 
 fn on_dialog_confirm_clicked(
@@ -1411,15 +1431,25 @@ fn on_nav_refresh_clicked(_: On<Activate>, mut state: ResMut<FileDialogState>) {
     state.bump();
 }
 
+/// Returns the user-typed value of a `FieldSync`-tracked input, or `None` for seeds and caret moves.
+fn user_text_edit<M: Component>(
+    target: Entity,
+    q_input: &mut Query<(&EditableText, &mut FieldSync), With<M>>,
+    focus: &InputFocus,
+) -> Option<String> {
+    let (editable, mut sync) = q_input.get_mut(target).ok()?;
+    should_emit_text_edit(target, editable, &mut sync, focus)
+}
+
 fn on_path_input_changed(
-    _: On<TextEditChange>,
-    q_input: Single<&EditableText, With<FileDialogPathInput>>,
+    ev: On<TextEditChange>,
+    mut q_input: Query<(&EditableText, &mut FieldSync), With<FileDialogPathInput>>,
+    focus: Res<InputFocus>,
     mut state: ResMut<FileDialogState>,
 ) {
-    if state.pending_path_seed {
-        return;
+    if let Some(value) = user_text_edit(ev.event_target(), &mut q_input, &focus) {
+        state.path_input_text = value;
     }
-    state.path_input_text = q_input.value().to_string();
 }
 
 fn on_path_go_clicked(_: On<Activate>, mut state: ResMut<FileDialogState>) {
@@ -1428,14 +1458,14 @@ fn on_path_go_clicked(_: On<Activate>, mut state: ResMut<FileDialogState>) {
 }
 
 fn on_search_input_changed(
-    _: On<TextEditChange>,
-    q_input: Single<&EditableText, With<FileDialogSearchInput>>,
+    ev: On<TextEditChange>,
+    mut q_input: Query<(&EditableText, &mut FieldSync), With<FileDialogSearchInput>>,
+    focus: Res<InputFocus>,
     mut state: ResMut<FileDialogState>,
 ) {
-    if state.pending_search_seed {
+    let Some(next) = user_text_edit(ev.event_target(), &mut q_input, &focus) else {
         return;
-    }
-    let next = q_input.value().to_string();
+    };
     if state.search_query != next {
         state.search_query = next;
         state.page = 0;
@@ -1455,14 +1485,14 @@ fn on_toggle_new_folder_clicked(_: On<Activate>, mut state: ResMut<FileDialogSta
 }
 
 fn on_new_folder_name_changed(
-    _: On<TextEditChange>,
-    q_input: Single<&EditableText, With<FileDialogNewFolderInput>>,
+    ev: On<TextEditChange>,
+    mut q_input: Query<(&EditableText, &mut FieldSync), With<FileDialogNewFolderInput>>,
+    focus: Res<InputFocus>,
     mut state: ResMut<FileDialogState>,
 ) {
-    if state.pending_new_folder_seed {
-        return;
+    if let Some(value) = user_text_edit(ev.event_target(), &mut q_input, &focus) {
+        state.new_folder_name = value;
     }
-    state.new_folder_name = q_input.value().to_string();
 }
 
 fn on_create_new_folder_clicked(_: On<Activate>, mut state: ResMut<FileDialogState>) {
@@ -1944,5 +1974,188 @@ mod tests {
         assert_eq!(dialog_page_bounds(5000, 1), (200, 400));
         assert_eq!(dialog_page_bounds(5000, 24), (4800, 5000));
         assert_eq!(dialog_page_bounds(250, 1), (200, 250));
+    }
+
+    fn dialog_app() -> (App, Entity) {
+        let mut app = App::new();
+        app.add_plugins((
+            TaskPoolPlugin::default(),
+            bevy::asset::AssetPlugin::default(),
+            bevy::scene::ScenePlugin,
+        ))
+        .init_asset::<Font>()
+        .init_resource::<ButtonInput<KeyCode>>()
+        .insert_resource(AppViewMode::Hub)
+        .insert_resource(EditorProject::load_embedded_demo())
+        .add_message::<RequestRedraw>()
+        .add_plugins((crate::ui::widgets::EditorWidgetsPlugin, FileDialogPlugin));
+        let backdrop = app
+            .world_mut()
+            .spawn_scene(file_dialog_overlay_scene())
+            .expect("spawn file dialog overlay scene")
+            .id();
+        (app, backdrop)
+    }
+
+    fn scratch_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "hiraku_file_dialog_{tag}_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("child")).unwrap();
+        fs::write(dir.join("a.png"), b"png").unwrap();
+        dir
+    }
+
+    fn open_dialog(app: &mut App, dir: &Path) {
+        app.world_mut().write_message(OpenFileDialogRequest {
+            title: "Select".into(),
+            mode: FileDialogMode::OpenFile,
+            initial_dir: Some(dir.to_path_buf()),
+            filters: Vec::new(),
+            purpose: FileDialogPurpose::HubImportProject,
+        });
+        app.update();
+        assert!(app.world().resource::<FileDialogState>().open);
+    }
+
+    fn press_escape(app: &mut App) {
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::Escape);
+        app.update();
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .reset_all();
+    }
+
+    fn display(app: &App, entity: Entity) -> Option<Display> {
+        app.world().get::<Node>(entity).map(|n| n.display)
+    }
+
+    fn single<M: Component>(world: &mut World) -> Entity {
+        world.query_filtered::<Entity, With<M>>().single(world).unwrap()
+    }
+
+    /// Runs Bevy's real `apply_text_edits`, which triggers `TextEditChange` for every
+    /// `EditableText` with a stale generation (exactly like a seed, caret move or edit).
+    fn text_change(world: &mut World) {
+        use bevy::ecs::system::RunSystemOnce;
+        world.init_resource::<bevy::text::FontCx>();
+        world.init_resource::<bevy::text::LayoutCx>();
+        world.init_resource::<bevy::clipboard::Clipboard>();
+        world.run_system_once(bevy::text::apply_text_edits).unwrap();
+        world.flush();
+    }
+
+    #[test]
+    fn file_dialog_shell_owns_display_and_escape_close_requests_close_it() {
+        let dir = scratch_dir("escape");
+        let (mut app, backdrop) = dialog_app();
+        let shell = *app.world().get::<DialogShell>(backdrop).expect("DialogShell");
+        assert_eq!(shell.host, DialogHost::Detachable(DetachablePanel::FilePicker));
+        let world = app.world_mut();
+        let scroll = single::<FileDialogScrollArea>(world);
+        assert!(world.get::<ScrollArea>(scroll).is_some());
+        assert!(
+            world
+                .get::<crate::ui::widgets::ScrollContainer>(scroll)
+                .is_none()
+        );
+
+        open_dialog(&mut app, &dir);
+        assert!(app.world().get::<DialogShell>(backdrop).unwrap().open);
+        assert_eq!(display(&app, backdrop), Some(Display::Flex));
+
+        app.world_mut().trigger(DialogCloseRequested {
+            entity: backdrop,
+            reason: DialogCloseReason::EscapeKey,
+        });
+        assert!(!app.world().resource::<FileDialogState>().open);
+        app.update();
+        assert_eq!(display(&app, backdrop), Some(Display::None));
+
+        // Escape first dismisses the inline New Folder bar, then closes the dialog.
+        open_dialog(&mut app, &dir);
+        {
+            let mut state = app.world_mut().resource_mut::<FileDialogState>();
+            state.new_folder_open = true;
+            state.bump();
+        }
+        app.update();
+        press_escape(&mut app);
+        let state = app.world().resource::<FileDialogState>();
+        assert!(state.open && !state.new_folder_open);
+        press_escape(&mut app);
+        assert!(!app.world().resource::<FileDialogState>().open);
+        assert_eq!(display(&app, backdrop), Some(Display::None));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_overlay_takes_escape_priority_over_file_dialog() {
+        let dir = scratch_dir("overlay");
+        let (mut app, backdrop) = dialog_app();
+        open_dialog(&mut app, &dir);
+        let overlay = app.world_mut().spawn(Node::default()).id();
+        app.world_mut()
+            .resource_mut::<crate::ui::widgets::OverlayStack>()
+            .push(overlay, None);
+
+        press_escape(&mut app);
+        assert!(app.world().get_entity(overlay).is_err(), "first Escape dismisses the overlay");
+        assert!(app.world().resource::<FileDialogState>().open);
+        assert_eq!(display(&app, backdrop), Some(Display::Flex));
+
+        press_escape(&mut app);
+        assert!(!app.world().resource::<FileDialogState>().open);
+        assert_eq!(display(&app, backdrop), Some(Display::None));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn field_sync_seeding_and_caret_moves_emit_no_text_edits() {
+        let dir = scratch_dir("seed");
+        let (mut app, _) = dialog_app();
+        open_dialog(&mut app, &dir);
+        let seeded = canonicalize_clean(&dir).to_string_lossy().into_owned();
+        let world = app.world_mut();
+        let path = single::<FileDialogPathInput>(world);
+        let search = single::<FileDialogSearchInput>(world);
+        assert_eq!(world.get::<EditableText>(path).unwrap().value().to_string(), seeded);
+        assert_eq!(world.get::<FieldSync>(path).unwrap().last_committed, seeded);
+
+        // Worst case: the seeded field is focused when its TextEditChange arrives.
+        world
+            .resource_mut::<InputFocus>()
+            .set(path, FocusCause::Navigated);
+        world.resource_mut::<FileDialogState>().path_input_text = "sentinel".into();
+        let revision = world.resource::<FileDialogState>().revision;
+        text_change(world);
+        assert_eq!(world.get::<FieldSync>(path).unwrap().pending_seed, None);
+        // A caret move re-triggers TextEditChange with an unchanged value.
+        text_change(world);
+        assert_eq!(world.resource::<FileDialogState>().path_input_text, "sentinel");
+
+        world
+            .resource_mut::<InputFocus>()
+            .set(search, FocusCause::Navigated);
+        text_change(world);
+        assert_eq!(world.resource::<FileDialogState>().revision, revision);
+        assert!(world.resource::<FileDialogState>().search_query.is_empty());
+
+        // Real user typing in the focused field is still forwarded.
+        world
+            .resource_mut::<InputFocus>()
+            .set(path, FocusCause::Navigated);
+        world
+            .get_mut::<EditableText>(path)
+            .unwrap()
+            .editor_mut()
+            .set_text("/typed");
+        text_change(world);
+        assert_eq!(world.resource::<FileDialogState>().path_input_text, "/typed");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

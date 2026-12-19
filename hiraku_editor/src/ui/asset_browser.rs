@@ -23,8 +23,7 @@ use bevy::{
         display::caption,
         font_styles::InheritableFont,
     },
-    input::mouse::{MouseScrollUnit, MouseWheel},
-    picking::{cursor::EntityCursor, hover::HoverMap},
+    picking::cursor::EntityCursor,
     prelude::*,
     text::{EditableText, FontSourceTemplate, TextEditChange},
     ui_widgets::Activate,
@@ -33,6 +32,7 @@ use bevy::{
 
 use crate::icons::{self, Icon};
 use crate::layout::Tooltip;
+use crate::ui::widgets::{BoundaryPolicy, ScrollAxis, ScrollContainer, ScrollExtent};
 use crate::model::{
     EditorProject,
     asset_import::{
@@ -182,8 +182,18 @@ struct AssetBrowserFilterInput;
 #[derive(Component, Default, Clone, Copy)]
 struct AssetBrowserTabsBar;
 
+/// Asset list viewport; wheel input is routed by the shared `ScrollContainer` observer.
 #[derive(Component, Default, Clone, Copy)]
+#[require(ScrollContainer = asset_list_scroll())]
 struct AssetBrowserScrollArea;
+
+fn asset_list_scroll() -> ScrollContainer {
+    ScrollContainer {
+        axis: ScrollAxis::Vertical,
+        boundary: BoundaryPolicy::Contain,
+        extent: ScrollExtent::Computed,
+    }
+}
 
 #[derive(Component, Default, Clone, Copy)]
 struct AssetBrowserListBody;
@@ -215,7 +225,6 @@ impl Plugin for AssetBrowserPlugin {
                 (
                     handle_asset_browser_file_dialog_results,
                     poll_async_asset_import,
-                    handle_asset_browser_scroll,
                     sync_asset_browser_ui,
                 )
                     .chain(),
@@ -1235,58 +1244,6 @@ fn handle_asset_browser_file_dialog_results(
                 );
             }
             _ => {}
-        }
-    }
-}
-
-fn handle_asset_browser_scroll(
-    view_mode: Res<AppViewMode>,
-    mut wheel: MessageReader<MouseWheel>,
-    hover_map: Res<HoverMap>,
-    parents: Query<&ChildOf>,
-    mut q_scroll: Query<
-        (Entity, &ComputedNode, &mut ScrollPosition),
-        With<AssetBrowserScrollArea>,
-    >,
-    q_body: Query<&ComputedNode, (With<AssetBrowserListBody>, Without<AssetBrowserScrollArea>)>,
-    mut redraw: MessageWriter<RequestRedraw>,
-) {
-    if *view_mode != AppViewMode::Workbench {
-        wheel.clear();
-        return;
-    }
-
-    let Ok((scroll_entity, scroll_computed, mut scroll_pos)) = q_scroll.single_mut() else {
-        return;
-    };
-    let mut delta_y = 0.0f32;
-    for ev in wheel.read() {
-        delta_y += match ev.unit {
-            MouseScrollUnit::Line => ev.y * 28.0,
-            MouseScrollUnit::Pixel => ev.y,
-        };
-    }
-    if delta_y.abs() < f32::EPSILON {
-        return;
-    }
-    let hovered = hover_map.values().any(|map| {
-        map.keys().any(|&ent| {
-            ent == scroll_entity || parents.iter_ancestors(ent).any(|a| a == scroll_entity)
-        })
-    });
-    if hovered {
-        let viewport_h =
-            (scroll_computed.size().y * scroll_computed.inverse_scale_factor() - 12.0).max(1.0);
-        let content_h = q_body
-            .single()
-            .ok()
-            .map(|b| b.size().y * b.inverse_scale_factor())
-            .unwrap_or(0.0);
-        let max_scroll = (content_h - viewport_h).max(0.0);
-        let next_y = (scroll_pos.y - delta_y).clamp(0.0, max_scroll);
-        if (next_y - scroll_pos.y).abs() > 0.01 {
-            scroll_pos.y = next_y;
-            redraw.write(RequestRedraw);
         }
     }
 }

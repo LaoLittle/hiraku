@@ -18,6 +18,7 @@ use super::{
 use crate::layout::WorkbenchWorkspaceTab;
 use crate::model::EditorProject;
 use crate::ui::start_screen::AppViewMode;
+use crate::ui::widgets::OverlayStack;
 use bevy::clipboard::Clipboard;
 use bevy::input::ButtonState;
 use bevy::input::keyboard::{Key, KeyboardInput};
@@ -40,6 +41,7 @@ pub(super) fn handle_code_editor_keyboard_and_ime(
     workspace_tab: Res<WorkbenchWorkspaceTab>,
     focus: Res<InputFocus>,
     keys: Res<ButtonInput<KeyCode>>,
+    overlays: Option<Res<OverlayStack>>,
     mut keyboard_events: MessageReader<KeyboardInput>,
     mut ime_events: MessageReader<Ime>,
     q_surface: Query<Entity, With<CodeEditorSurface>>,
@@ -533,6 +535,12 @@ pub(super) fn handle_code_editor_keyboard_and_ime(
                 }
             }
             KeyCode::Escape => {
+                if overlays
+                    .as_deref()
+                    .is_some_and(|stack| stack.escaped_this_frame || !stack.entries.is_empty())
+                {
+                    continue;
+                }
                 if state.context_menu.is_some() {
                     state.context_menu = None;
                     state.context_menu_dirty = true;

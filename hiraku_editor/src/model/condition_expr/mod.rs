@@ -15,13 +15,14 @@ mod tests;
 use super::command_list;
 
 pub use parse::{
-    classify_value_expr, parse_condition_tree, parse_duration_expr, parse_inline_call_expr,
-    parse_point_expr,
+    classify_value_expr, parse_condition_tree, parse_condition_tree_with_context,
+    parse_duration_expr, parse_inline_call_expr, parse_point_expr,
 };
 pub use render::{
     format_duration_expr, format_point_expr, humanize_condition, serialize_condition_tree,
 };
 pub use tree::{
-    BUILTIN_CONDITION_QUERIES, BuiltinConditionQuery, ConditionAtom, ConditionCombinator,
-    ConditionNode, ConditionOp, ConditionTree, DurationUnit, PointKind, ValueSourceMode,
+    AtomOriginal, BUILTIN_CONDITION_QUERIES, BuiltinConditionQuery, ConditionAtom,
+    ConditionCombinator, ConditionNode, ConditionOp, ConditionOperandKind, ConditionTree,
+    DurationUnit, PointKind, ValueSourceMode,
 };

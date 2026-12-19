@@ -1,18 +1,27 @@
 use super::observers::{
-    on_bool_toggle_clicked, on_preferences_section_clicked, on_settings_close_clicked,
-    on_settings_field_changed, on_settings_reload_clicked, on_settings_save_clicked,
-    on_settings_tab_clicked,
+    apply_bool_toggle, on_preferences_dialog_close_requested, on_preferences_section_clicked,
+    on_settings_close_clicked, on_settings_field_committed, on_settings_reload_clicked,
+    on_settings_save_clicked, select_settings_tab,
 };
 use super::persistence::save_settings_to_project;
 use super::state::{
-    InitialSettingsFieldValue, PreferencesSectionBtn, PreferencesSidebar, ProjectSettingsBody,
-    ProjectSettingsFooter, ProjectSettingsScrollArea, ProjectSettingsStatusText,
-    ProjectSettingsTabsBar, SettingsBoolToggle, SettingsFieldInput, SettingsFieldKey, SettingsTab,
-    SettingsTabBtn,
+    PreferencesSectionBtn, PreferencesSidebar, ProjectSettingsBody, ProjectSettingsFooter,
+    ProjectSettingsScrollArea, ProjectSettingsStatusText, ProjectSettingsTabsBar,
+    SettingsBoolToggle, SettingsFieldInput, SettingsFieldKey, SettingsTab,
 };
 use super::tabs_general_dirs::{build_directories_tab, build_general_tab, build_preferences_tab};
 use super::tabs_input_i18n::{build_input_printer_tab, build_localization_tab};
 use super::*;
+
+/// Shared `DialogShell` contract for the Preferences window: `sync_dialog_shells` derives the
+/// backdrop `Node::display` through `dialog_backdrop_display` (Frame-0 detach, no primary flash),
+/// and Escape arrives as `DialogCloseRequested` only after `OverlayStack` popovers are dismissed.
+pub(super) const PREFERENCES_DIALOG_SHELL: DialogShell = DialogShell {
+    host: DialogHost::Detachable(DetachablePanel::Preferences),
+    open: false,
+    close_on_backdrop: false,
+    close_on_escape: true,
+};
 
 /// Full-screen centered Preferences modal overlay mounted inside `editor_root_scene`
 /// (automatically detached into its own native OS window on desktop via `MultiWindowManager`).
@@ -31,6 +40,8 @@ pub fn project_settings_overlay_scene() -> impl Scene {
         }
         ZIndex(165)
         ProjectSettingsBackdrop
+        ~{PREFERENCES_DIALOG_SHELL}
+        on(on_preferences_dialog_close_requested)
         BackgroundColor({Color::srgba(0.02, 0.025, 0.035, 0.72)})
         Pickable::default()
         Children [
@@ -166,7 +177,7 @@ pub fn project_settings_overlay_scene() -> impl Scene {
                             },
                         }
                         ProjectSettingsScrollArea
-                        ScrollPosition::default()
+                        ScrollArea
                         Pickable::default()
                         Children [
                             Node {
@@ -349,14 +360,10 @@ pub(super) fn consume_open_project_settings_requests(
                 redraw.write(RequestRedraw);
             }
         }
-        if let Some(hub) = hub.as_deref()
-            && hub.revision != state.last_hub_revision
-        {
+        // Editor preference cards (`ui::preferences`) re-sync themselves from `HubState`, so a
+        // hub revision only needs tracking here, not a full body rebuild.
+        if let Some(hub) = hub.as_deref() {
             state.last_hub_revision = hub.revision;
-            if state.section == PreferencesSection::Editor {
-                state.dirty = true;
-                redraw.write(RequestRedraw);
-            }
         }
         if let Some(lang) = lang.as_deref()
             && lang.revision != state.last_lang_revision
@@ -384,13 +391,6 @@ pub(super) fn handle_project_settings_keyboard(
     if !state.open {
         return;
     }
-    if keys.just_pressed(KeyCode::Escape) {
-        state.open = false;
-        project.show_project_settings = false;
-        state.dirty = true;
-        redraw.write(RequestRedraw);
-        return;
-    }
     let modifier = keys.pressed(KeyCode::SuperLeft)
         || keys.pressed(KeyCode::SuperRight)
         || keys.pressed(KeyCode::ControlLeft)
@@ -401,76 +401,16 @@ pub(super) fn handle_project_settings_keyboard(
     }
 }
 
-pub(super) fn handle_project_settings_scroll(
+/// Mirrors `ProjectSettingsPanelState::open` into the backdrop's `DialogShell` before
+/// `sync_dialog_shells` resolves its display for this frame.
+pub(super) fn sync_preferences_dialog_shell(
     state: Res<ProjectSettingsPanelState>,
-    hover_map: Res<HoverMap>,
-    mut wheel: MessageReader<MouseWheel>,
-    parents: Query<&ChildOf>,
-    mut q_scroll: Query<
-        (Entity, &ComputedNode, &mut ScrollPosition),
-        With<ProjectSettingsScrollArea>,
-    >,
-    q_body: Query<&ComputedNode, (With<ProjectSettingsBody>, Without<ProjectSettingsScrollArea>)>,
-    mut redraw: MessageWriter<RequestRedraw>,
+    mut shells: Query<&mut DialogShell, With<ProjectSettingsBackdrop>>,
 ) {
-    if !state.open {
-        return;
-    }
-    let Ok((scroll_entity, scroll_computed, mut scroll_pos)) = q_scroll.single_mut() else {
-        return;
-    };
-    let mut delta_y = 0.0f32;
-    for ev in wheel.read() {
-        delta_y += match ev.unit {
-            MouseScrollUnit::Line => ev.y * 28.0,
-            MouseScrollUnit::Pixel => ev.y,
-        };
-    }
-    if delta_y.abs() < f32::EPSILON {
-        return;
-    }
-    let hovered = hover_map.values().any(|map| {
-        map.keys().any(|&ent| {
-            ent == scroll_entity || parents.iter_ancestors(ent).any(|anc| anc == scroll_entity)
-        })
-    });
-    if hovered {
-        let viewport_h =
-            (scroll_computed.size().y * scroll_computed.inverse_scale_factor() - 40.0).max(1.0);
-        let content_h = q_body
-            .single()
-            .ok()
-            .map(|b| b.size().y * b.inverse_scale_factor())
-            .unwrap_or(0.0);
-        let max_scroll = (content_h - viewport_h).max(0.0);
-        let next_y = (scroll_pos.y - delta_y).clamp(0.0, max_scroll);
-        if (next_y - scroll_pos.y).abs() > 0.01 {
-            scroll_pos.y = next_y;
-            redraw.write(RequestRedraw);
+    for mut shell in &mut shells {
+        if shell.open != state.open {
+            shell.open = state.open;
         }
-    }
-}
-
-pub(super) fn seed_project_settings_inputs(
-    mut state: ResMut<ProjectSettingsPanelState>,
-    mut q_inputs: Query<(Entity, &InitialSettingsFieldValue, &mut EditableText)>,
-    mut redraw: MessageWriter<RequestRedraw>,
-    mut commands: Commands,
-) {
-    if !state.open || !state.pending_seed {
-        return;
-    }
-    let mut seeded_any = false;
-    for (ent, init, mut editable) in &mut q_inputs {
-        editable.queue_edit(TextEdit::SelectAll);
-        editable.queue_edit(TextEdit::Insert(init.0.clone().into()));
-        editable.queue_edit(TextEdit::LineStart(false));
-        commands.entity(ent).remove::<InitialSettingsFieldValue>();
-        seeded_any = true;
-    }
-    if seeded_any {
-        state.pending_seed = false;
-        redraw.write(RequestRedraw);
     }
 }
 
@@ -482,27 +422,15 @@ pub(super) fn active_palette(theme: Option<&ThemeManager>) -> EditorPalette {
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(super) fn rebuild_project_settings_ui(
-    multi: Option<Res<MultiWindowManager>>,
-    headless: Option<Res<crate::automation::HeadlessRenderTarget>>,
     view_mode: Res<AppViewMode>,
     project: Res<EditorProject>,
-    hub: Option<Res<HubState>>,
     theme: Option<Res<ThemeManager>>,
     mut state: ResMut<ProjectSettingsPanelState>,
-    mut q_backdrop: Query<
-        &mut Node,
-        (
-            With<ProjectSettingsBackdrop>,
-            Without<ProjectSettingsTabsBar>,
-            Without<ProjectSettingsFooter>,
-        ),
-    >,
     q_sidebar: Query<Entity, With<PreferencesSidebar>>,
     mut q_tabs: Query<
         (Entity, &mut Node),
         (
             With<ProjectSettingsTabsBar>,
-            Without<ProjectSettingsBackdrop>,
             Without<ProjectSettingsFooter>,
         ),
     >,
@@ -510,7 +438,6 @@ pub(super) fn rebuild_project_settings_ui(
         &mut Node,
         (
             With<ProjectSettingsFooter>,
-            Without<ProjectSettingsBackdrop>,
             Without<ProjectSettingsTabsBar>,
         ),
     >,
@@ -526,14 +453,6 @@ pub(super) fn rebuild_project_settings_ui(
     state.dirty = false;
     redraw.write(RequestRedraw);
 
-    if let Ok(mut node) = q_backdrop.single_mut() {
-        node.display = dialog_backdrop_display(
-            state.open,
-            DetachablePanel::Preferences,
-            multi.as_deref(),
-            headless.is_some(),
-        );
-    }
     if !state.open {
         return;
     }
@@ -627,49 +546,15 @@ pub(super) fn rebuild_project_settings_ui(
         };
         commands.entity(tabs_entity).despawn_children();
         if is_project_section && in_workbench {
-            for tab in SettingsTab::ALL {
-                let active = state.active_tab == tab;
-                let bg = if active {
-                    palette.tab_active_bg
-                } else {
-                    palette.tab_inactive_bg
-                };
-                let border = if active {
-                    palette.tab_active_border
-                } else {
-                    palette.panel_border
-                };
-                let fg = if active {
-                    palette.text_primary
-                } else {
-                    palette.text_muted
-                };
-                let tab_label = tab.label();
-                let chip = commands
-                    .spawn_scene(bsn! {
-                        Node {
-                            padding: UiRect::axes(px(12), px(5)),
-                            border: UiRect::all(px(1)),
-                            border_radius: BorderRadius::all(px(5)),
-                        }
-                        BackgroundColor({bg})
-                        BorderColor::all(border)
-                        EntityCursor::System(SystemCursorIcon::Pointer)
-                        Children [
-                            Text({tab_label})
-                            TextFont {
-                                font: FontSourceTemplate::Handle(fonts::BOLD),
-                                font_size: FontSize::Px(12.0),
-                            }
-                            TextColor({fg})
-                            Pickable::IGNORE
-                        ]
-                    })
-                    .insert(SettingsTabBtn(tab))
-                    .observe(on_settings_tab_clicked)
-                    .id();
-                commands.entity(tabs_entity).add_child(chip);
-            }
+            spawn_choice_chips(
+                &mut commands,
+                tabs_entity,
+                state.active_tab.id(),
+                SettingsTab::ALL
+                    .map(|tab| (tab.id().to_string(), tab.label()))
+                    .to_vec(),
+                select_settings_tab,
+            );
         }
     }
 
@@ -702,38 +587,37 @@ pub(super) fn rebuild_project_settings_ui(
         return;
     };
     commands.entity(body_entity).despawn_children();
-    let mut spawned_inputs = false;
 
     match state.section {
         PreferencesSection::Editor => {
-            if let Some(hub) = hub.as_deref() {
-                let heading = tr("settings.title");
-                let text_primary = palette.text_primary;
-                let border_col = palette.hub_row_border;
-                let header = commands
-                    .spawn_scene(bsn! {
-                        Node {
-                            width: percent(100),
-                            max_width: px(720),
-                            display: Display::Flex,
-                            flex_direction: FlexDirection::Column,
-                            padding: UiRect::bottom(px(8)),
-                            border: UiRect::bottom(px(1)),
+            let heading = tr("settings.title");
+            let text_primary = palette.text_primary;
+            let border_col = palette.hub_row_border;
+            let header = commands
+                .spawn_scene(bsn! {
+                    Node {
+                        width: percent(100),
+                        max_width: px(720),
+                        display: Display::Flex,
+                        flex_direction: FlexDirection::Column,
+                        padding: UiRect::bottom(px(8)),
+                        border: UiRect::bottom(px(1)),
+                    }
+                    BorderColor::all(border_col)
+                    Children [
+                        Text({heading})
+                        TextFont {
+                            font: FontSourceTemplate::Handle(fonts::BOLD),
+                            font_size: FontSize::Px(18.0),
                         }
-                        BorderColor::all(border_col)
-                        Children [
-                            Text({heading})
-                            TextFont {
-                                font: FontSourceTemplate::Handle(fonts::BOLD),
-                                font_size: FontSize::Px(18.0),
-                            }
-                            TextColor({text_primary})
-                        ]
-                    })
-                    .id();
-                commands.entity(body_entity).add_child(header);
-                spawn_editor_settings_cards(&mut commands, body_entity, &hub.config, &palette);
-            }
+                        TextColor({text_primary})
+                    ]
+                })
+                .id();
+            commands.entity(body_entity).add_child(header);
+            // The Hub Settings view mounts these very same cards, so theme, language and
+            // editor toggles live in exactly one place (`ui::preferences`).
+            commands.queue(move |world: &mut World| mount_editor_preferences(world, body_entity));
         }
         PreferencesSection::Project => {
             if !in_workbench {
@@ -759,7 +643,6 @@ pub(super) fn rebuild_project_settings_ui(
                             &project,
                             &state,
                             &palette,
-                            &mut spawned_inputs,
                         );
                     }
                     SettingsTab::Directories => {
@@ -768,7 +651,6 @@ pub(super) fn rebuild_project_settings_ui(
                             body_entity,
                             &state,
                             &palette,
-                            &mut spawned_inputs,
                         );
                     }
                     SettingsTab::InputPrinter => {
@@ -777,7 +659,6 @@ pub(super) fn rebuild_project_settings_ui(
                             body_entity,
                             &state,
                             &palette,
-                            &mut spawned_inputs,
                         );
                     }
                     SettingsTab::Localization => {
@@ -786,7 +667,6 @@ pub(super) fn rebuild_project_settings_ui(
                             body_entity,
                             &state,
                             &palette,
-                            &mut spawned_inputs,
                         );
                     }
                     SettingsTab::Preferences => {
@@ -796,15 +676,12 @@ pub(super) fn rebuild_project_settings_ui(
                             &project,
                             &state,
                             &palette,
-                            &mut spawned_inputs,
                         );
                     }
                 }
             }
         }
     }
-
-    state.pending_seed = spawned_inputs;
 
     if state.pending_scroll_top
         && let Ok(mut scroll) = q_scroll.single_mut()
@@ -818,35 +695,89 @@ pub(super) fn rebuild_project_settings_ui(
 // Reusable UI Widget Helpers
 // ---------------------------------------------------------------------------
 
-pub(super) fn spawn_section_card(commands: &mut Commands, title: &str, palette: &EditorPalette) -> Entity {
-    let title_text = title.to_string();
-    let bg = palette.toolbar_bg;
-    let border = palette.panel_border;
-    let fg = palette.text_primary;
-    commands
-        .spawn_scene(bsn! {
-            Node {
-                width: percent(100),
-                flex_shrink: 0.0,
-                display: Display::Flex,
-                flex_direction: FlexDirection::Column,
-                padding: UiRect::all(px(14)),
-                row_gap: px(9),
-                border: UiRect::all(px(1)),
-                border_radius: BorderRadius::all(px(7)),
-            }
-            BackgroundColor({bg})
-            BorderColor::all(border)
-            Children [
-                Text({title_text})
-                TextFont {
-                    font: FontSourceTemplate::Handle(fonts::BOLD),
-                    font_size: FontSize::Px(13.5),
-                }
-                TextColor({fg})
-            ]
+/// Mounts the shared editor preference cards (theme thumbnails, language, editor toggles).
+pub(super) fn mount_editor_preferences(world: &mut World, body: Entity) {
+    if world.get_entity(body).is_err() {
+        return;
+    }
+    let palette = active_palette(world.get_resource::<ThemeManager>());
+    if world.contains_resource::<ThemeManager>() {
+        spawn_theme_picker(world, body);
+    }
+    if world.contains_resource::<LanguageState>() {
+        spawn_language_picker(world, body);
+    }
+    if world.contains_resource::<HubState>() {
+        spawn_editor_settings(world, body);
+    }
+    paint_widget_styles_in_subtree(world, body, &palette);
+}
+
+fn paint_widget_styles_in_subtree(world: &mut World, root: Entity, palette: &EditorPalette) {
+    use crate::theme::ThemeLockedColor;
+    use crate::ui::widgets::WidgetStyle;
+
+    let mut stack = vec![root];
+    while let Some(entity) = stack.pop() {
+        if let Some(children) = world.get::<Children>(entity) {
+            stack.extend(children.iter());
+        }
+        if world.get::<ThemeLockedColor>(entity).is_some() {
+            continue;
+        }
+        let Some(style) = world.get::<WidgetStyle>(entity).copied() else {
+            continue;
+        };
+        let mut target = world.entity_mut(entity);
+        if let Some(token) = style.surface {
+            target.insert(BackgroundColor(token.resolve(palette)));
+        }
+        if let Some(token) = style.border {
+            target.insert(BorderColor::all(token.resolve(palette)));
+        }
+        if let Some(token) = style.text {
+            target.insert(TextColor(token.resolve(palette)));
+        }
+    }
+}
+
+/// Spawns a shared `SectionCard` under `parent` and returns a column that is reparented into the
+/// card body, so tab builders can keep composing rows with `Commands`.
+pub(super) fn spawn_section_card(commands: &mut Commands, parent: Entity, title: &str) -> Entity {
+    let body = commands
+        .spawn(Node {
+            width: percent(100),
+            flex_direction: FlexDirection::Column,
+            row_gap: px(9),
+            ..default()
         })
-        .id()
+        .id();
+    let title = title.to_string();
+    commands.queue(move |world: &mut World| {
+        if world.get_entity(parent).is_err() || world.get_entity(body).is_err() {
+            return;
+        }
+        let card = spawn_widget_section_card(
+            world,
+            parent,
+            SectionCardSpec {
+                title,
+                ..default()
+            },
+        );
+        world.entity_mut(card.root).insert(Node {
+            width: percent(100),
+            flex_shrink: 0.0,
+            flex_direction: FlexDirection::Column,
+            padding: UiRect::all(px(14)),
+            row_gap: px(9),
+            border: UiRect::all(px(1)),
+            border_radius: BorderRadius::all(px(7)),
+            ..default()
+        });
+        world.entity_mut(body).insert(ChildOf(card.body));
+    });
+    body
 }
 
 pub(super) fn spawn_field_label(
@@ -891,142 +822,199 @@ pub(super) fn spawn_muted_note(commands: &mut Commands, text: &str, palette: &Ed
         .id()
 }
 
+/// Row container (label + chip slot) used for segmented choices inside a section card.
+pub(super) fn spawn_choice_row(
+    commands: &mut Commands,
+    parent: Entity,
+    label: &str,
+    palette: &EditorPalette,
+) -> Entity {
+    let row = commands
+        .spawn(Node {
+            width: percent(100),
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            flex_wrap: FlexWrap::Wrap,
+            align_items: AlignItems::Center,
+            column_gap: px(6),
+            row_gap: px(6),
+            ..default()
+        })
+        .id();
+    let lbl = spawn_field_label(commands, label, 160.0, palette);
+    commands.entity(row).add_child(lbl);
+    commands.entity(parent).add_child(row);
+    row
+}
+
+/// Applies a segment/quick-pick id to the draft settings document.
+pub(super) type ChoiceHandler = fn(&mut ProjectSettingsPanelState, &str);
+
+/// Mounts shared `SegmentedChips` under `parent`; selecting a chip runs `on_select` and rebuilds.
+pub(super) fn spawn_choice_chips(
+    commands: &mut Commands,
+    parent: Entity,
+    selected: &str,
+    options: Vec<(String, String)>,
+    on_select: ChoiceHandler,
+) {
+    let selected = selected.to_string();
+    commands.queue(move |world: &mut World| {
+        if world.get_entity(parent).is_err() {
+            return;
+        }
+        let options: Vec<SegmentOption> = options
+            .into_iter()
+            .map(|(id, label)| SegmentOption {
+                id,
+                label,
+                ..default()
+            })
+            .collect();
+        let group = spawn_segmented_chips(world, parent, &selected, &options);
+        world.entity_mut(group).observe(
+            move |ev: On<SegmentSelected>, mut state: ResMut<ProjectSettingsPanelState>| {
+                on_select(&mut state, &ev.selected_id);
+                state.dirty = true;
+            },
+        );
+    });
+}
+
+/// Mounts shared quick-pick chips (one-shot actions, no persistent selection).
+pub(super) fn spawn_action_chips(
+    commands: &mut Commands,
+    parent: Entity,
+    items: Vec<(String, String)>,
+    on_pick: ChoiceHandler,
+) {
+    commands.queue(move |world: &mut World| {
+        if world.get_entity(parent).is_err() {
+            return;
+        }
+        let items: Vec<QuickPickItem> = items
+            .into_iter()
+            .map(|(value, label)| QuickPickItem {
+                value,
+                label,
+                badge: None,
+            })
+            .collect();
+        let group = spawn_quick_pick_chips(world, parent, &items);
+        world.entity_mut(group).observe(
+            move |ev: On<QuickPickActivated>, mut state: ResMut<ProjectSettingsPanelState>| {
+                on_pick(&mut state, &ev.value);
+                state.dirty = true;
+            },
+        );
+    });
+}
+
+fn mount_settings_text_field(world: &mut World, parent: Entity, initial: &str, key: SettingsFieldKey) {
+    let input = spawn_text_field(world, parent, initial, "", true);
+    world
+        .entity_mut(input)
+        .insert(SettingsFieldInput(key))
+        .observe(on_settings_field_committed);
+}
+
+/// Shared `TextField` seeded at spawn via `EditableText::new` + `FieldSync`, so seeding and caret
+/// moves never echo back into the draft document. Returns a flexible slot for row layouts.
 pub(super) fn spawn_text_input(
     commands: &mut Commands,
     initial_value: &str,
     key: SettingsFieldKey,
-    palette: &EditorPalette,
-    spawned_inputs: &mut bool,
+    _palette: &EditorPalette,
 ) -> Entity {
-    *spawned_inputs = true;
-    let border = palette.panel_border;
-    let container = commands
-        .spawn_scene(bsn! {
-            @FeathersTextInputContainer
-            Node {
-                flex_grow: 1.0,
-                flex_basis: px(0),
-                min_width: px(70),
-                min_height: px(28),
-                border: UiRect::all(px(1)),
-                border_radius: BorderRadius::all(px(5)),
-            }
-            BorderColor::all(border)
+    let slot = commands
+        .spawn(Node {
+            flex_grow: 1.0,
+            flex_basis: px(0),
+            min_width: px(70),
+            ..default()
         })
         .id();
-    let input = commands
-        .spawn_scene(bsn! {
-            @FeathersTextInput
-            InheritableFont {
-                font: fonts::MONO,
-                font_size: FontSize::Px(12.0),
-            }
-            on(on_settings_field_changed)
-        })
-        .insert((
-            SettingsFieldInput(key),
-            InitialSettingsFieldValue(initial_value.to_string()),
-        ))
-        .id();
-    commands.entity(container).add_child(input);
-    container
+    let initial = initial_value.to_string();
+    commands.queue(move |world: &mut World| {
+        if world.get_entity(slot).is_ok() {
+            mount_settings_text_field(world, slot, &initial, key);
+        }
+    });
+    slot
 }
 
+/// Shared `FormRow` (label + `TextField`).
 pub(super) fn spawn_labeled_text_row(
     commands: &mut Commands,
     parent: Entity,
     label: &str,
     initial_value: &str,
     key: SettingsFieldKey,
-    palette: &EditorPalette,
-    spawned_inputs: &mut bool,
+    _palette: &EditorPalette,
 ) {
-    let row = commands
-        .spawn(Node {
-            width: percent(100),
-            display: Display::Flex,
-            flex_direction: FlexDirection::Row,
-            align_items: AlignItems::Center,
-            column_gap: px(8),
-            ..default()
-        })
-        .id();
-    let lbl = spawn_field_label(commands, label, 195.0, palette);
-    let inp = spawn_text_input(commands, initial_value, key, palette, spawned_inputs);
-    commands.entity(row).add_children(&[lbl, inp]);
-    commands.entity(parent).add_child(row);
+    let label = label.to_string();
+    let initial = initial_value.to_string();
+    commands.queue(move |world: &mut World| {
+        if world.get_entity(parent).is_err() {
+            return;
+        }
+        let row = spawn_form_row(
+            world,
+            parent,
+            &label,
+            FormRowLayout::Horizontal,
+            None,
+            false,
+            &ValidationState::Valid,
+        );
+        mount_settings_text_field(world, row.control, &initial, key);
+    });
 }
 
+/// Shared `FormRow` with an `Off | Enabled` segmented switch.
 pub(super) fn spawn_bool_toggle_row(
     commands: &mut Commands,
     parent: Entity,
     label: &str,
     enabled: bool,
     toggle: SettingsBoolToggle,
-    palette: &EditorPalette,
+    _palette: &EditorPalette,
 ) {
-    let label_text = label.to_string();
-    let state_text = if enabled { "Enabled" } else { "Off" };
-    let text_primary = palette.text_primary;
-    let text_muted = palette.text_muted;
-    let pill_bg = if enabled {
-        palette.tab_active_bg
-    } else {
-        palette.graph_port_bg
-    };
-    let pill_border = if enabled {
-        palette.tab_active_border
-    } else {
-        palette.panel_border
-    };
-    let pill_fg = if enabled { text_primary } else { text_muted };
-    let row = commands
-        .spawn(Node {
-            width: percent(100),
-            display: Display::Flex,
-            flex_direction: FlexDirection::Row,
-            align_items: AlignItems::Center,
-            justify_content: JustifyContent::SpaceBetween,
-            column_gap: px(8),
-            ..default()
-        })
-        .id();
-    let lbl = commands
-        .spawn_scene(bsn! {
-            Text({label_text})
-            TextFont {
-                font: FontSourceTemplate::Handle(fonts::REGULAR),
-                font_size: FontSize::Px(12.0),
-            }
-            TextColor({text_primary})
-        })
-        .id();
-    let pill = commands
-        .spawn_scene(bsn! {
-            Node {
-                min_width: px(72),
-                padding: UiRect::axes(px(10), px(4)),
-                justify_content: JustifyContent::Center,
-                align_items: AlignItems::Center,
-                border: UiRect::all(px(1)),
-                border_radius: BorderRadius::all(px(4)),
-            }
-            BackgroundColor({pill_bg})
-            BorderColor::all(pill_border)
-            EntityCursor::System(SystemCursorIcon::Pointer)
-            Children [
-                Text({state_text})
-                TextFont {
-                    font: FontSourceTemplate::Handle(fonts::BOLD),
-                    font_size: FontSize::Px(11.5),
+    let label = label.to_string();
+    commands.queue(move |world: &mut World| {
+        if world.get_entity(parent).is_err() {
+            return;
+        }
+        let row = spawn_form_row(
+            world,
+            parent,
+            &label,
+            FormRowLayout::Horizontal,
+            None,
+            false,
+            &ValidationState::Valid,
+        );
+        let options = [
+            SegmentOption {
+                id: "off".into(),
+                label: "Off".into(),
+                ..default()
+            },
+            SegmentOption {
+                id: "on".into(),
+                label: "Enabled".into(),
+                ..default()
+            },
+        ];
+        let group =
+            spawn_segmented_chips(world, row.control, if enabled { "on" } else { "off" }, &options);
+        world.entity_mut(group).insert(toggle).observe(
+            move |ev: On<SegmentSelected>, mut state: ResMut<ProjectSettingsPanelState>| {
+                if (ev.selected_id == "on") != enabled {
+                    apply_bool_toggle(&mut state, toggle);
+                    state.dirty = true;
                 }
-                TextColor({pill_fg})
-                Pickable::IGNORE
-            ]
-        })
-        .insert(toggle)
-        .observe(on_bool_toggle_clicked)
-        .id();
-    commands.entity(row).add_children(&[lbl, pill]);
-    commands.entity(parent).add_child(row);
+            },
+        );
+    });
 }

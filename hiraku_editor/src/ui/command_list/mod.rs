@@ -16,7 +16,7 @@ use bevy::{
     input_focus::{FocusCause, InputFocus},
     picking::{cursor::EntityCursor, hover::HoverMap},
     prelude::*,
-    text::{EditableText, FontSourceTemplate, TextEdit, TextEditChange},
+    text::{EditableText, FontSourceTemplate, TextEditChange},
     ui_widgets::Activate,
     window::{PrimaryWindow, RequestRedraw, SystemCursorIcon},
 };
@@ -65,7 +65,8 @@ use components::{
 };
 use context_menu::{
     dismiss_command_context_menu, on_command_ctx_menu_backdrop_press, on_command_ctx_menu_item_out,
-    on_command_ctx_menu_item_over, on_command_ctx_menu_item_press, sync_command_context_menu_ui,
+    on_command_ctx_menu_item_over, on_command_ctx_menu_item_press,
+    sync_command_context_menu_overlay_stack, sync_command_context_menu_ui,
 };
 use drag::{
     animate_playing_command_pulse, on_block_divider_press, on_bottom_append_out,
@@ -78,9 +79,7 @@ use grouping::{
     ensure_cached_blocks, indent_rail_style, is_structured_group_start, leading_declaration_range,
     structured_group_cmd_range, top_level_block_header_for_cmd,
 };
-use picker::{
-    handle_command_picker_scroll, on_command_picker_filter_changed, sync_command_picker_list_ui,
-};
+use picker::{on_command_picker_filter_changed, sync_command_picker_list_ui};
 use rebuild_rows::{rebuild_command_list_on_change, truncate_display};
 use scene::{on_tab_close_press, on_tab_press};
 use seam_insert::{
@@ -108,18 +107,23 @@ impl Plugin for CommandListPlugin {
             .init_resource::<CommandDragState>()
             .init_resource::<CommandSeamAddState>()
             .init_resource::<CommandContextMenuState>()
+            .init_resource::<crate::ui::widgets::OverlayStack>()
+            .add_systems(
+                Update,
+                (dismiss_command_context_menu, sync_command_context_menu_overlay_stack)
+                    .chain()
+                    .before(crate::ui::multi_window::DialogOpenUpdateSet),
+            )
             .add_systems(
                 Update,
                 (
                     handle_tab_bar_scroll,
                     handle_command_list_scroll,
-                    handle_command_picker_scroll,
                     update_command_list_drag,
                     rebuild_command_list_on_change,
                     sync_active_tab_scroll,
                     cull_offscreen_command_rows,
                     update_command_seam_add_overlay,
-                    dismiss_command_context_menu,
                     sync_command_context_menu_ui,
                     sync_command_picker_list_ui,
                     animate_playing_command_pulse,

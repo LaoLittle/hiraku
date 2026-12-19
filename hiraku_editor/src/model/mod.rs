@@ -25,8 +25,9 @@ pub use hdp_build::{HdpBuildOptions, HdpBuildReport, build_hdp_package};
 pub use psd::{PsdCacheSyncResult, sync_project_psd_caches};
 pub use async_tasks::{
     ActiveTaskCandidate, ProjectFunctionSig, ProjectParamSig, TaskBindingAnalysis, TaskHandleInfo,
-    active_task_candidates_before, analyze_task_bindings, collect_project_functions,
-    next_unique_task_handle, producer_handle_name, split_command_to_deferred_await, task_color,
+    active_task_candidates_before, analyze_task_bindings, can_await_command, can_split_deferred,
+    collect_project_functions, command_execution_contract, next_unique_task_handle,
+    producer_handle_name, split_command_to_deferred_await, task_color,
 };
 pub use authoring::{
     AuthoringFunctionSig, AuthoringIndex, AuthoringParamSig, BuilderId, BuilderSpec, ConstructorId,
@@ -38,21 +39,36 @@ pub use authoring::{
     validate_profile_key, validate_save_slot_key,
 };
 pub use command_list::{
-    AsyncExecMode, AudioStopAction, AudioVolumeTarget, CommandFields, CommandItem, CommandKind,
-    DialogueMode, FluentModifierCall, InputPatchModel, InputPermissionsModel, NewCommandPreset,
-    ScriptHandleBinding, apply_command_edit, collect_script_handles, command_subtree_end,
-    default_fluent_method_args_with, delete_command, fluent_family_alternatives,
+    ArgRef, AssignmentCommand, AssignmentSpans, AsyncExecMode, AudioActionCommand, AudioStopAction,
+    AudioVolumeTarget, BoundInvocation, CallArg, CallShape, CatalogOperation, ClassifiedCall,
+    CommandFields, CommandItem, CommandKind, CompletionMode, DialogueMode, DynamicCall,
+    EditOutcome, EditPlan, EditPlanError, FluentCommand, FluentModifier, FluentModifierCall,
+    FluentRoot, HandleTypes, InputPatchModel, InputPermissionsModel, InvocationSpans, LiteralValue,
+    NewCommandPreset, Operation, PrinterCommand, ProfileCommand, ProfileFallback, ProfileRead,
+    ProfileReadSpans, ProjectFnCall, ResultBinding, SaveSlotCommand, SaveSlotQueryKind,
+    SceneActionCommand, ScopedCommand, ScriptHandleBinding, SemanticContext, SemanticStatement,
+    SourcePatch, StoryCommand, SuspendPolicy, SystemCommand, TypeSelection, UiCommand, ValueExpr,
+    VariableCommand, VariableSpans, analyze_source, analyze_statement, apply_command_edit,
+    call_path, call_type_args_range, classify_call, collect_script_handles, command_subtree_end,
+    default_fluent_method_args_with, delete_command, expand_compact_fluent_view,
+    fluent_family_alternatives,
     format_audio_volume_target, format_input_patch_expr, insert_command_after, insert_else_into_if,
     movable_sibling_indices, move_top_level_command, parse_audio_volume_target, parse_command_list,
-    parse_input_patch_expr, reorder_command_in_siblings, script_handles_for_type,
-    story_fluent_schema,
+    parse_input_patch_expr, parse_value, plan_assignment_edit, plan_invocation_edit,
+    plan_statement_edit, plan_value_edit, plan_variable_edit, profile_kind_from_hks,
+    profile_kind_hks, render_fallback, reorder_command_in_siblings, script_handles_for_type,
+    semantic_statement_at, story_fluent_schema, with_profile_type,
 };
 pub use condition_expr::{
-    BUILTIN_CONDITION_QUERIES, BuiltinConditionQuery, ConditionAtom, ConditionCombinator,
-    ConditionNode, ConditionOp, ConditionTree, DurationUnit, PointKind, ValueSourceMode,
-    classify_value_expr, format_duration_expr, format_point_expr, humanize_condition,
-    parse_condition_tree, parse_duration_expr, parse_inline_call_expr, parse_point_expr,
-    serialize_condition_tree,
+    AtomOriginal, BUILTIN_CONDITION_QUERIES, BuiltinConditionQuery, ConditionAtom,
+    ConditionCombinator, ConditionNode, ConditionOp, ConditionOperandKind, ConditionTree,
+    DurationUnit, PointKind, ValueSourceMode, classify_value_expr, format_duration_expr,
+    format_point_expr, humanize_condition, parse_condition_tree, parse_condition_tree_with_context,
+    parse_duration_expr, parse_inline_call_expr, parse_point_expr, serialize_condition_tree,
+};
+pub use ui_document::{
+    UiCallbackAction, parse_ui_callback_action, parse_ui_callback_action_with_index,
+    render_ui_callback_action,
 };
 pub use graph::{
     BasicBlockKind, CachedScriptAnalysis, GraphEdge, GraphGroupFrame, GraphGroupKind,

@@ -1,7 +1,33 @@
 use super::state::UiPreviewState;
-use crate::model::ui_document::{UiInsertWidgetKind, UiModifierCategory, UiScreenTemplate};
+use crate::model::ui_document::{UiInsertWidgetKind, UiScreenTemplate};
+use crate::ui::widgets::{
+    BoundaryPolicy, FieldSync, ScrollAxis, ScrollContainer, ScrollExtent,
+};
 use bevy::prelude::Component;
 use std::ops::Range;
+
+fn ui_side_pane_scroll() -> ScrollContainer {
+    ScrollContainer {
+        axis: ScrollAxis::Vertical,
+        boundary: BoundaryPolicy::Contain,
+        extent: ScrollExtent::Computed,
+    }
+}
+
+fn ui_nested_bubble_scroll() -> ScrollContainer {
+    ScrollContainer {
+        axis: ScrollAxis::Vertical,
+        boundary: BoundaryPolicy::BubbleAtEdge,
+        extent: ScrollExtent::Computed,
+    }
+}
+
+fn empty_field_sync() -> FieldSync {
+    FieldSync {
+        last_committed: String::new(),
+        pending_seed: None,
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Marker Components
@@ -11,7 +37,12 @@ use std::ops::Range;
 pub struct UiEditorWorkspaceRoot;
 
 #[derive(Component, Default, Clone, Copy)]
+#[require(ScrollContainer = ui_side_pane_scroll())]
 pub(super) struct UiLeftScrollArea;
+
+#[derive(Component, Default, Clone, Copy)]
+#[require(ScrollContainer = ui_nested_bubble_scroll())]
+pub(super) struct UiScreensListScrollArea;
 
 #[derive(Component, Default, Clone, Copy)]
 pub(super) struct UiLeftBody;
@@ -35,9 +66,11 @@ pub(super) struct UiCanvasStageRoot;
 pub(super) struct UiCodePane;
 
 #[derive(Component, Default, Clone, Copy)]
+#[require(FieldSync = empty_field_sync())]
 pub(super) struct UiCodeEditorInput;
 
 #[derive(Component, Default, Clone, Copy)]
+#[require(ScrollContainer = ui_side_pane_scroll())]
 pub(super) struct UiInspectorScrollArea;
 
 #[derive(Component, Default, Clone, Copy)]
@@ -91,23 +124,8 @@ impl Default for InsertUiWidgetBtn {
     }
 }
 
-#[derive(Component, Clone, Default)]
-pub(super) struct QuickTextureChip(pub(super) String);
-
-#[derive(Component, Clone, Default)]
-pub(super) struct QuickOnClickExprChip(pub(super) String);
-
-#[derive(Component, Clone, Default)]
-pub(super) struct QuickVisibleExprChip(pub(super) String);
-
-#[derive(Component, Clone, Default)]
-pub(super) struct QuickEnabledExprChip(pub(super) String);
-
 #[derive(Component, Default, Clone, Copy)]
 pub(super) struct ToggleOnClickCodeModeBtn;
-
-#[derive(Component, Clone, Copy, Default)]
-pub(super) struct SelectModifierCategoryBtn(pub(super) UiModifierCategory);
 
 #[derive(Component, Clone, Default)]
 pub(super) struct AddUiModifierChip(pub(super) String);
@@ -123,12 +141,6 @@ pub(super) struct QuickModifierPresetChip {
     pub(super) modifier_index: usize,
     pub(super) value: String,
 }
-
-#[derive(Component, Clone, Copy, Default)]
-pub(super) struct ToggleScreenDrawerBtn;
-
-#[derive(Component, Clone, Default)]
-pub(super) struct SetCloseCallbackBtn(pub(super) Option<String>);
 
 #[derive(Component, Clone, Default)]
 pub(super) struct RemoveEntryParamBtn(pub(super) String);
@@ -184,7 +196,13 @@ pub(super) enum UiFieldKind {
     ButtonImage,
     HoveredButtonImage,
     OnClick,
+    OnClickSaveSlot,
+    OnClickSaveTitle,
+    OnClickProfileKey,
+    OnClickProfileVal,
+    OnClickOpenProps,
     OnClickCloseVal,
+    OnClickSfxTrack,
     OnClickBgmTrack,
     OnClickStateVar,
     OnClickStateVal,
@@ -192,6 +210,9 @@ pub(super) enum UiFieldKind {
 
 #[derive(Component, Clone, Copy, Default)]
 pub(super) struct UiFieldInput(pub(super) UiFieldKind);
+
+#[derive(Component, Clone, Copy, Default)]
+pub(super) struct UiCallbackParamInput(pub(super) usize);
 
 #[derive(Component, Clone, Default)]
 pub(super) struct UiFieldSeed(pub(super) String);

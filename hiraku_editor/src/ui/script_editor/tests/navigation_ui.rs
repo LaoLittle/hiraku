@@ -1,9 +1,10 @@
 use super::super::completion::{accept_selected_completion, refresh_lsp_completions};
 use super::super::components::{
     CodeEditorReadOnlyBanner, CodeEditorReadOnlyBannerIcon, CodeEditorReadOnlyBannerText,
-    CodeEditorReferencesScrollArea, CodeEditorSurface, CodeEditorTextViewport,
+    CodeEditorReferencesBackdrop, CodeEditorReferencesScrollArea, CodeEditorSurface,
+    CodeEditorTextViewport, FileContextMenuPopup,
 };
-use super::super::context_menu::{on_context_menu_action_press, rebuild_file_context_menu};
+use super::super::context_menu::{on_context_menu_action_selected, rebuild_file_context_menu};
 use super::super::explorer::jump_to_navigation_location;
 use super::super::host_symbols::build_host_completion_symbols;
 use super::super::hover_status::sync_code_editor_status_bar;
@@ -16,26 +17,33 @@ use super::super::pointer_input::{
     on_code_minimap_surface_press, on_code_surface_press, on_code_vscroll_press,
 };
 use super::super::references::{
-    handle_references_popup_input, on_reference_row_press, rebuild_code_references_popup,
-    split_preview_match,
+    handle_references_popup_input, on_reference_row_press, on_references_dialog_close_requested,
+    rebuild_code_references_popup, split_preview_match, sync_references_dialog_shell,
 };
-use super::super::state::ScriptEditorState;
+use super::super::state::{FileContextMenuState, ScriptContextMenuState, ScriptEditorState};
 use super::super::tabs::{format_active_code_buffer, sync_code_editor_readonly_banner};
 use super::super::text_layout::calibrate_code_cell_width;
 use super::super::viewport::rebuild_code_editor_viewport;
 use crate::layout::WorkbenchWorkspaceTab;
 use crate::model::EditorProject;
 use crate::ui::start_screen::AppViewMode;
+use crate::ui::widgets::{
+    EditorWidgetsPlugin, OverlayStack, on_scroll_container_pointer_scroll,
+};
+use bevy::camera::NormalizedRenderTarget;
 use bevy::clipboard::Clipboard;
 use bevy::input::ButtonState;
 use bevy::input::keyboard::{Key, KeyboardInput};
-use bevy::input::mouse::{MouseScrollUnit, MouseWheel};
+use bevy::input::mouse::{MouseScrollPixelsPerLine, MouseScrollUnit};
+use bevy::input::touch::TouchPhase;
 use bevy::input_focus::InputFocus;
-use bevy::picking::hover::HoverMap;
+use bevy::picking::backend::HitData;
+use bevy::picking::events::{Pointer, PointerScroll};
+use bevy::picking::pointer::{Location, PointerId};
 use bevy::prelude::{
-    BackgroundColor, BorderColor, ButtonInput, Color, ComputedNode, Display, Entity,
+    App, BackgroundColor, BorderColor, ButtonInput, Color, ComputedNode, Display, Entity,
     IntoScheduleConfigs, IntoSystem, KeyCode, Messages, Mut, Node, Schedule, ScrollPosition,
-    System, Text, TextColor, UiGlobalTransform, Vec2, Window, World, default,
+    System, Text, TextColor, UiGlobalTransform, Update, Vec2, Window, World, default,
 };
 use bevy::window::{Ime, PrimaryWindow, RequestRedraw};
 use hiraku_lsp::{DocumentHighlightKind, DocumentKind, LanguageService, Severity};
@@ -444,20 +452,11 @@ panic(\"fatal\")
         world.insert_resource(Clipboard::default());
         world.insert_resource(project);
         world.insert_resource(state);
-        world.init_resource::<Messages<MouseWheel>>();
+        world.init_resource::<MouseScrollPixelsPerLine>();
         world.init_resource::<Messages<KeyboardInput>>();
         world.init_resource::<Messages<Ime>>();
         world.init_resource::<Messages<RequestRedraw>>();
-
-        let mut hover_map = HoverMap::default();
-        hover_map
-            .entry(bevy::picking::pointer::PointerId::Mouse)
-            .or_default()
-            .insert(
-                scroll_ent,
-                bevy::picking::backend::HitData::new(scroll_ent, 0.0, None, None),
-            );
-        world.insert_resource(hover_map);
+        world.add_observer(on_scroll_container_pointer_scroll);
 
         let mut schedule = Schedule::default();
         schedule.add_systems(
@@ -469,21 +468,30 @@ panic(\"fatal\")
                 .chain(),
         );
 
-        // 1. Mouse wheel while References Popup is open MUST scroll `CodeEditorReferencesScrollArea`.
-        world
-            .resource_mut::<Messages<MouseWheel>>()
-            .write(MouseWheel {
-                unit: MouseScrollUnit::Pixel,
-                x: 0.0,
-                y: -60.0,
-                window: Entity::PLACEHOLDER,
-                phase: bevy::input::touch::TouchPhase::Moved,
-            });
+        // 1. PointerScroll while References Popup is open MUST scroll `CodeEditorReferencesScrollArea`.
+        world.trigger(PointerScroll {
+            entity: scroll_ent,
+            pointer: Pointer::new(
+                PointerId::Mouse,
+                Location {
+                    target: NormalizedRenderTarget::None {
+                        width: 1024,
+                        height: 768,
+                    },
+                    position: Vec2::ZERO,
+                },
+            ),
+            unit: MouseScrollUnit::Pixel,
+            x: 0.0,
+            y: -60.0,
+            hit: HitData::new(scroll_ent, 0.0, None, None),
+            phase: TouchPhase::Moved,
+        });
         schedule.run(&mut world);
         let scroll_y = world.get::<ScrollPosition>(scroll_ent).unwrap().y;
         assert!(
             scroll_y > 50.0,
-            "expected mouse wheel to scroll References Popup, got scroll_y={scroll_y}"
+            "expected PointerScroll to scroll References Popup, got scroll_y={scroll_y}"
         );
 
         // 2. Pressing `Enter` in References Popup jumps to target WITHOUT leaking a newline into
@@ -565,6 +573,64 @@ panic(\"fatal\")
         IntoSystem::into_system(on_code_hscroll_press).initialize(&mut world);
         IntoSystem::into_system(on_code_minimap_frame_press).initialize(&mut world);
         IntoSystem::into_system(on_code_minimap_surface_press).initialize(&mut world);
-        IntoSystem::into_system(on_context_menu_action_press).initialize(&mut world);
+        IntoSystem::into_system(on_context_menu_action_selected).initialize(&mut world);
+        IntoSystem::into_system(on_references_dialog_close_requested).initialize(&mut world);
+        IntoSystem::into_system(sync_references_dialog_shell).initialize(&mut world);
         IntoSystem::into_system(on_reference_row_press).initialize(&mut world);
+    }
+
+    #[test]
+    fn context_menu_overlay_takes_escape_priority_over_references_dialog_shell() {
+        let mut app = App::new();
+        app.add_plugins(EditorWidgetsPlugin)
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<Messages<RequestRedraw>>()
+            .insert_resource(WorkbenchWorkspaceTab::Script)
+            .insert_resource(EditorProject::load_embedded_demo());
+        let mut state = ScriptEditorState::default();
+        state
+            .references_popup
+            .open_for("greet", "scripts/entry.hks", vec![]);
+        state.context_menu = Some(ScriptContextMenuState::FileTree(FileContextMenuState {
+            target_path: "scripts".into(),
+            is_folder: true,
+            pos_logical: Vec2::new(9000.0, 9000.0),
+        }));
+        state.context_menu_dirty = true;
+        app.insert_resource(state);
+
+        app.world_mut().spawn((Window::default(), PrimaryWindow));
+        app.world_mut().spawn(CodeEditorSurface);
+        app.world_mut().spawn(FileContextMenuPopup);
+        app.world_mut()
+            .spawn(CodeEditorReferencesBackdrop)
+            .observe(on_references_dialog_close_requested);
+        app.add_systems(
+            Update,
+            (
+                sync_references_dialog_shell.before(crate::ui::multi_window::DialogOpenUpdateSet),
+                rebuild_file_context_menu,
+            ),
+        );
+
+        // Initial update spawns the clamped context menu overlay and opens the references shell.
+        app.update();
+        assert_eq!(app.world().resource::<OverlayStack>().entries.len(), 1);
+        assert!(app.world().resource::<ScriptEditorState>().references_popup.open);
+
+        // First Escape dismisses ONLY the topmost context menu overlay; References stays open.
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::Escape);
+        app.update();
+        assert!(app.world().resource::<OverlayStack>().entries.is_empty());
+        assert!(app.world().resource::<ScriptEditorState>().context_menu.is_none());
+        assert!(app.world().resource::<ScriptEditorState>().references_popup.open);
+
+        // Second Escape closes the References DialogShell.
+        let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+        keys.reset_all();
+        keys.press(KeyCode::Escape);
+        app.update();
+        assert!(!app.world().resource::<ScriptEditorState>().references_popup.open);
     }

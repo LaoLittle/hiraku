@@ -75,72 +75,17 @@ pub(super) fn handle_preview_shortcuts(
     }
 }
 
-#[derive(SystemParam)]
-#[allow(clippy::type_complexity)]
-pub(super) struct CharPreviewScrollQueries<'w, 's> {
-    roster_scroll: Query<
-        'w,
-        's,
-        (Entity, &'static ComputedNode, &'static mut ScrollPosition),
-        (
-            With<CharRosterScrollArea>,
-            Without<CharLeftScrollArea>,
-            Without<CharLayersScrollArea>,
-        ),
-    >,
-    roster_body: Query<
-        'w,
-        's,
-        &'static ComputedNode,
-        (
-            With<CharRosterBody>,
-            Without<CharRosterScrollArea>,
-            Without<CharLeftScrollArea>,
-            Without<CharLayersScrollArea>,
-        ),
-    >,
-    left_scroll: Query<
-        'w,
-        's,
-        (Entity, &'static ComputedNode, &'static mut ScrollPosition),
-        (
-            With<CharLeftScrollArea>,
-            Without<CharRosterScrollArea>,
-            Without<CharLayersScrollArea>,
-        ),
-    >,
-    left_body: Query<
-        'w,
-        's,
-        &'static ComputedNode,
-        (
-            With<CharLeftBody>,
-            Without<CharRosterScrollArea>,
-            Without<CharLeftScrollArea>,
-            Without<CharLayersScrollArea>,
-        ),
-    >,
-    layers_scroll: Query<
-        'w,
-        's,
-        (Entity, &'static ComputedNode, &'static mut ScrollPosition),
-        (
-            With<CharLayersScrollArea>,
-            Without<CharRosterScrollArea>,
-            Without<CharLeftScrollArea>,
-        ),
-    >,
-    layers_body: Query<
-        'w,
-        's,
-        &'static ComputedNode,
-        (
-            With<CharLayersBody>,
-            Without<CharRosterScrollArea>,
-            Without<CharLayersScrollArea>,
-            Without<CharLeftScrollArea>,
-        ),
-    >,
+/// Mirrors the nested roster list offset into [`CharacterPreviewState`] so roster rebuilds restore it.
+/// Wheel input itself is handled by the shared `ScrollContainer` `On<PointerScroll>` observer.
+pub(super) fn persist_roster_scroll(
+    q_roster: Query<&ScrollPosition, (With<CharRosterScrollArea>, Changed<ScrollPosition>)>,
+    mut state: ResMut<CharacterPreviewState>,
+) {
+    if let Ok(pos) = q_roster.single()
+        && (state.roster_scroll_y - pos.y).abs() > 0.01
+    {
+        state.roster_scroll_y = pos.y;
+    }
 }
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
@@ -156,7 +101,6 @@ pub(super) fn handle_preview_pan_zoom_and_scroll(
     parents: Query<&ChildOf>,
     mut state: ResMut<CharacterPreviewState>,
     mut q_stage: Query<(Entity, &ComputedNode, &UiGlobalTransform, &mut EntityCursor), With<CharStageViewport>>,
-    mut scrolls: CharPreviewScrollQueries,
     mut redraw: MessageWriter<RequestRedraw>,
 ) {
     let mut mouse_delta = Vec2::ZERO;
@@ -275,73 +219,8 @@ pub(super) fn handle_preview_pan_zoom_and_scroll(
         state.target_pan = np;
         state.canvas_transform_dirty = true;
         redraw.write(RequestRedraw);
-        return;
     }
-
-    // Scroll compact character roster box first when hovered
-    if let Ok((scroll_entity, scroll_computed, mut scroll_pos)) = scrolls.roster_scroll.single_mut()
-        && is_hovered(scroll_entity)
-    {
-        let viewport_h =
-            (scroll_computed.size().y * scroll_computed.inverse_scale_factor() - 8.0).max(1.0);
-        let content_h = scrolls
-            .roster_body
-            .single()
-            .ok()
-            .map(|b| b.size().y * b.inverse_scale_factor())
-            .unwrap_or(0.0);
-        let max_scroll = (content_h - viewport_h).max(0.0);
-        if max_scroll > 0.5 {
-            let next_y = (scroll_pos.y - delta_y).clamp(0.0, max_scroll);
-            if (next_y - scroll_pos.y).abs() > 0.01 {
-                scroll_pos.y = next_y;
-                state.roster_scroll_y = next_y;
-                redraw.write(RequestRedraw);
-            }
-            return;
-        }
-    }
-
-    // Scroll left roster/pose pane
-    if let Ok((scroll_entity, scroll_computed, mut scroll_pos)) = scrolls.left_scroll.single_mut()
-        && is_hovered(scroll_entity)
-    {
-        let viewport_h =
-            (scroll_computed.size().y * scroll_computed.inverse_scale_factor() - 20.0).max(1.0);
-        let content_h = scrolls
-            .left_body
-            .single()
-            .ok()
-            .map(|b| b.size().y * b.inverse_scale_factor())
-            .unwrap_or(0.0);
-        let max_scroll = (content_h - viewport_h).max(0.0);
-        let next_y = (scroll_pos.y - delta_y).clamp(0.0, max_scroll);
-        if (next_y - scroll_pos.y).abs() > 0.01 {
-            scroll_pos.y = next_y;
-            redraw.write(RequestRedraw);
-        }
-        return;
-    }
-
-    // Scroll right resolved layers pane
-    if let Ok((scroll_entity, scroll_computed, mut scroll_pos)) = scrolls.layers_scroll.single_mut()
-        && is_hovered(scroll_entity)
-    {
-        let viewport_h =
-            (scroll_computed.size().y * scroll_computed.inverse_scale_factor() - 16.0).max(1.0);
-        let content_h = scrolls
-            .layers_body
-            .single()
-            .ok()
-            .map(|b| b.size().y * b.inverse_scale_factor())
-            .unwrap_or(0.0);
-        let max_scroll = (content_h - viewport_h).max(0.0);
-        let next_y = (scroll_pos.y - delta_y).clamp(0.0, max_scroll);
-        if (next_y - scroll_pos.y).abs() > 0.01 {
-            scroll_pos.y = next_y;
-            redraw.write(RequestRedraw);
-        }
-    }
+    // Side lists (roster / pose pane / resolved layers) scroll through their `ScrollContainer`s.
 }
 
 #[derive(SystemParam)]

@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use bevy::prelude::Color;
 use hiraku_script::ast::{Stmt, TypeExpr, TypeExprKind};
 
+use super::authoring::{ExecutionContract, ResultContract, ScriptDomain, engine_catalog};
 use super::command_list::{AsyncExecMode, CommandFields, CommandItem};
 use super::project::EditorProject;
 
@@ -89,9 +90,11 @@ pub fn producer_handle_name(item: &CommandItem) -> Option<&str> {
         CommandFields::FluentCall { handle_name, .. } if !handle_name.trim().is_empty() => {
             Some(handle_name.trim())
         }
-        CommandFields::ActionCall { handle_name, .. } if !handle_name.trim().is_empty() => {
-            Some(handle_name.trim())
-        }
+        CommandFields::Invoke(inv) => inv
+            .binding
+            .as_ref()
+            .map(|b| b.name.trim())
+            .filter(|n| !n.is_empty()),
         CommandFields::Variable { name, .. } if !name.trim().is_empty() => Some(name.trim()),
         _ => None,
     }
@@ -131,7 +134,7 @@ pub fn analyze_task_bindings(commands: &[CommandItem]) -> TaskBindingAnalysis {
                 exec_mode: AsyncExecMode::Handle,
                 ..
             } | CommandFields::FluentCall { .. }
-                | CommandFields::ActionCall { .. }
+                | CommandFields::Invoke(_)
         );
         let Some(handle) = producer_handle_name(item) else {
             continue;
@@ -340,13 +343,98 @@ pub fn next_unique_task_handle(source: &str, prefix: &str) -> String {
     format!("{prefix}_handle")
 }
 
+/// Resolves the [`ExecutionContract`] of a Story command row so `.await()` and
+/// `Split Deferred Await` are strictly gated on awaitable builders/operations.
+pub fn command_execution_contract(item: &CommandItem) -> Option<ExecutionContract> {
+    let catalog = engine_catalog();
+    let awaitable_builder = |builder_type: &str| ExecutionContract {
+        result: ResultContract::Builder {
+            builder_type: builder_type.into(),
+            has_commit: true,
+            has_await: true,
+            has_cancel: true,
+        },
+        requires_trailing_block: false,
+    };
+    match &item.fields {
+        CommandFields::Background { .. } => Some(awaitable_builder("PictureShowBuilder")),
+        CommandFields::Character { .. } => Some(awaitable_builder("ActorBuilder")),
+        CommandFields::Audio { .. } => Some(awaitable_builder("AudioBuilder")),
+        CommandFields::AudioStop { action, .. } => {
+            if action.supports_fade_and_await() {
+                Some(awaitable_builder("AudioStopBuilder"))
+            } else {
+                catalog
+                    .operation_by_callee(ScriptDomain::Story, "audio.stopVoice")
+                    .map(|op| op.execution.clone())
+            }
+        }
+        CommandFields::Wait { .. } => Some(awaitable_builder("DelayBuilder")),
+        CommandFields::AsyncBlock { .. } => Some(ExecutionContract {
+            result: ResultContract::Operation {
+                operation_type: "Task".into(),
+                has_await: true,
+                has_cancel: true,
+            },
+            requires_trailing_block: true,
+        }),
+        CommandFields::FluentCall {
+            root_callee,
+            receiver_is_var,
+            builder_type,
+            modifiers,
+            ..
+        } => {
+            let names: Vec<&str> = modifiers
+                .iter()
+                .map(|m| m.method.as_str())
+                .filter(|&n| n != "await")
+                .collect();
+            if *receiver_is_var {
+                catalog.evaluate_receiver_chain(builder_type, &names)
+            } else {
+                catalog
+                    .evaluate_chain_contract(root_callee, &names)
+                    .or_else(|| catalog.evaluate_receiver_chain(builder_type, &names))
+            }
+        }
+        CommandFields::Invoke(inv) => Some(inv.execution.clone()),
+        _ => None,
+    }
+}
+
+/// True iff `item` produces a builder or operation handle that supports `.await()`.
+pub fn can_await_command(item: &CommandItem) -> bool {
+    command_execution_contract(item).is_some_and(|c| c.allows_await())
+}
+
+/// True iff `item` is an unbound awaitable command that can be split into
+/// `let <handle> = <expr>` + `<handle>.await()`.
+pub fn can_split_deferred(item: &CommandItem) -> bool {
+    let already_bound = match &item.fields {
+        CommandFields::AsyncBlock {
+            exec_mode: AsyncExecMode::Handle,
+            ..
+        } => true,
+        CommandFields::FluentCall { handle_name, .. } => !handle_name.trim().is_empty(),
+        CommandFields::Invoke(inv) => inv.binding.is_some(),
+        _ => false,
+    };
+    !already_bound && command_execution_contract(item).is_some_and(|c| c.allows_deferred_handle())
+}
+
 /// Splits an immediately-awaited or background command into `let <handle> = <expr>` plus a
 /// bound `<handle>.await()` line immediately below it so the user can drag the `await` anywhere.
+///
+/// Refuses (`None`) to split synchronous `Unit` actions, value queries, or already-bound rows.
 pub fn split_command_to_deferred_await(
     source: &str,
     item: &CommandItem,
     handle: &str,
 ) -> Option<String> {
+    if !can_split_deferred(item) {
+        return None;
+    }
     if item.span.start > item.span.end || item.span.end > source.len() {
         return None;
     }
@@ -401,13 +489,14 @@ fn format_type_expr(ty: &TypeExpr) -> String {
     }
 }
 
-/// Collects engine builtin actions + user-defined `fn` / `global fn` signatures from the project.
+/// Collects user-defined `fn` / `global fn` signatures from the project (excluding engine builtins,
+/// which are served authoritatively by [`crate::model::authoring::engine_catalog`]).
 pub fn collect_project_functions(
     project: &EditorProject,
     active_script: Option<&str>,
 ) -> Vec<ProjectFunctionSig> {
-    let mut out = builtin_action_signatures();
-    let mut seen: BTreeSet<String> = out.iter().map(|f| f.call_name.clone()).collect();
+    let mut out = Vec::new();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
 
     // 1. Local functions in active script first.
     if let Some(active) = active_script
@@ -501,102 +590,6 @@ fn collect_fn_sigs_from_source(
     }
 }
 
-fn builtin_action_signatures() -> Vec<ProjectFunctionSig> {
-    let mk = |call_name: &str, params: &[(&str, &str)], return_type: &str| ProjectFunctionSig {
-        call_name: call_name.to_string(),
-        source_path: None,
-        line: None,
-        params: params
-            .iter()
-            .map(|(n, t)| ProjectParamSig {
-                name: (*n).to_string(),
-                type_name: (*t).to_string(),
-            })
-            .collect(),
-        return_type: return_type.to_string(),
-        is_builtin: true,
-    };
-    vec![
-        // Dialogue & Narration
-        mk("say", &[("speaker", "TextTemplate"), ("text", "TextTemplate")], "Unit"),
-        mk("sayLine", &[("speaker", "TextTemplate"), ("text", "TextTemplate")], "Unit"),
-        mk("presentDialogue", &[("speaker", "TextTemplate"), ("text", "TextTemplate")], "Unit"),
-        mk("narrate", &[("text", "TextTemplate")], "Unit"),
-        mk(
-            "sayWithReading",
-            &[
-                ("speaker", "TextTemplate"),
-                ("text", "TextTemplate"),
-                ("reading", "String"),
-                ("language", "String"),
-                ("summary", "String?"),
-            ],
-            "Unit",
-        ),
-        mk(
-            "sayLineWithReading",
-            &[
-                ("speaker", "TextTemplate"),
-                ("text", "TextTemplate"),
-                ("reading", "String"),
-                ("language", "String"),
-                ("summary", "String?"),
-            ],
-            "Unit",
-        ),
-        mk(
-            "presentDialogueWithReading",
-            &[
-                ("speaker", "TextTemplate"),
-                ("text", "TextTemplate"),
-                ("reading", "String"),
-                ("language", "String"),
-                ("summary", "String?"),
-            ],
-            "Unit",
-        ),
-        // UI & Printer
-        mk("ui.set", &[("role", "UiRole"), ("screen", "UiComponent")], "Unit"),
-        mk("ui.open", &[("screen", "UiComponent"), ("args", "Record")], "Any"),
-        mk("ui.mount", &[("screen", "UiComponent"), ("props", "Record")], "UiMountBuilder"),
-        mk("printer.show", &[], "Unit"),
-        mk("printer.hide", &[], "PrinterHideBuilder"),
-        mk("printer.clear", &[], "Unit"),
-        mk("printer.keep", &[], "Unit"),
-        mk("printer.speed", &[("multiplier", "Float")], "Unit"),
-        mk("printer.waitForReveal", &[("count", "Int")], "PrinterRevealOperation"),
-        // Story Control & Input
-        mk("story.input", &[("options", "InputPatch")], "Unit"),
-        mk("story.sceneTitles", &[("titles", "List<String>")], "Unit"),
-        mk("story.markScene", &[], "Unit"),
-        mk("story.markOrigin", &[], "Unit"),
-        // Audio & Playback
-        mk("audio.stopVoice", &[], "Unit"),
-        mk("audio.pauseVoice", &[], "Unit"),
-        mk("audio.resumeVoice", &[], "Unit"),
-        mk("playback.playGuide", &[("name", "String")], "Unit"),
-        // Profile & Storage
-        mk("profile.write", &[("key", "String"), ("value", "Any")], "Unit"),
-        mk("profile.read", &[("key", "String")], "Any?"),
-        mk("storage.save", &[("slot", "String")], "Unit"),
-        mk("storage.load", &[("slot", "String")], "Unit"),
-        mk("storage.delete", &[("slot", "String")], "Unit"),
-        mk("storage.setSuspendSlot", &[("slot", "String")], "Unit"),
-        mk("storage.exists", &[("slot", "String")], "Bool"),
-        mk("storage.thumbnail", &[("slot", "String")], "String?"),
-        mk("storage.problem", &[("slot", "String")], "String?"),
-        // Stage, Scene, Display & System
-        mk("stage.open", &[("path", "String")], "StageLoadBuilder"),
-        mk("scene.startShake", &[("x", "Float"), ("y", "Float"), ("interval", "Duration")], "Unit"),
-        mk("scene.stopShake", &[], "Unit"),
-        mk("display.screenEffects", &[], "Bool"),
-        mk("randomInt", &[("min", "Int"), ("max", "Int")], "Int"),
-        mk("adjustSetting", &[("name", "String"), ("delta", "Float")], "Unit"),
-        mk("exit", &[], "Unit"),
-        mk("log", &[("message", "String")], "Unit"),
-    ]
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -653,35 +646,42 @@ mod tests {
     }
 
     #[test]
-    fn builtin_action_signatures_include_fixed_profile_read_and_story_apis() {
-        let sigs = builtin_action_signatures();
-        let find = |name: &str| {
-            sigs.iter()
-                .find(|s| s.call_name == name)
-                .unwrap_or_else(|| panic!("missing builtin signature `{name}`"))
-        };
-        let profile_read = find("profile.read");
-        assert_eq!(profile_read.params.len(), 1, "B8: profile.read takes 1 arg (key)");
-        assert_eq!(profile_read.params[0].name, "key");
-        assert_eq!(profile_read.return_type, "Any?");
-
-        assert_eq!(find("log").params.len(), 1);
-        assert_eq!(find("exit").params.len(), 0);
-        assert_eq!(find("adjustSetting").params.len(), 2);
-        assert_eq!(find("story.markScene").params.len(), 0);
-        assert_eq!(find("story.markOrigin").params.len(), 0);
-        assert_eq!(find("story.sceneTitles").params.len(), 1);
-        assert_eq!(find("story.input").params.len(), 1);
-        assert_eq!(find("playback.playGuide").params.len(), 1);
-        assert_eq!(find("printer.waitForReveal").params.len(), 1);
-        assert_eq!(find("printer.speed").params[0].name, "multiplier");
-        assert_eq!(find("audio.stopVoice").params.len(), 0);
-        assert_eq!(find("audio.pauseVoice").params.len(), 0);
-        assert_eq!(find("audio.resumeVoice").params.len(), 0);
-        assert_eq!(find("storage.setSuspendSlot").params.len(), 1);
-        assert_eq!(find("display.screenEffects").return_type, "Bool");
-        assert_eq!(find("storage.exists").return_type, "Bool");
-        assert_eq!(find("narrate").params.len(), 1);
-        assert_eq!(find("sayWithReading").params.len(), 5);
+    fn engine_catalog_serves_story_apis_and_project_functions_exclude_builtins() {
+        let catalog = engine_catalog();
+        for name in [
+            "profile.read",
+            "profile.write",
+            "log",
+            "exit",
+            "adjustSetting",
+            "story.markScene",
+            "story.markOrigin",
+            "story.sceneTitles",
+            "story.input",
+            "playback.playGuide",
+            "printer.waitForReveal",
+            "printer.speed",
+            "audio.stopVoice",
+            "audio.pauseVoice",
+            "audio.resumeVoice",
+            "storage.setSuspendSlot",
+            "display.screenEffects",
+            "storage.exists",
+            "narrate",
+            "sayWithReading",
+        ] {
+            assert!(
+                catalog
+                    .operation_by_callee(ScriptDomain::Story, name)
+                    .is_some(),
+                "engine_catalog missing Story operation `{name}`"
+            );
+        }
+        let demo = EditorProject::load_embedded_demo();
+        let user_fns = collect_project_functions(&demo, demo.active_tab.as_deref());
+        assert!(
+            user_fns.iter().all(|f| !f.is_builtin),
+            "collect_project_functions must not mix engine builtins with project functions"
+        );
     }
 }

@@ -1,11 +1,11 @@
 use super::components::{
-    DeletePartAction, DuplicatePartAction, FilterExprPartsSlotAction, FilterPartsSlotAction,
-    PickPartSlotAction, PickPartTexAction, RemoveSlotAction, SelectPartForEditAction,
+    DeletePartAction, DuplicatePartAction, RemoveSlotAction, SelectPartForEditAction,
 };
 use super::state::{CharacterComposerState, PartSourceMode};
 use crate::model::EditorProject;
 use crate::model::character_doc::{CharacterDocument, CharacterExpressionDoc, PartMaskCoverage};
 use crate::ui::character_preview::CharacterPreviewState;
+use crate::ui::widgets::{QuickPickActivated, SegmentSelected};
 use bevy::prelude::*;
 use bevy::ui_widgets::Activate;
 use bevy::window::RequestRedraw;
@@ -99,44 +99,37 @@ pub(super) fn on_toggle_part_source_mode_press(
     redraw.write(RequestRedraw);
 }
 
-pub(super) fn on_pick_part_slot_press(
-    mut press: On<PointerPress>,
-    q: Query<&PickPartSlotAction>,
+pub(super) const SLOT_NONE_ID: &str = "__none__";
+pub(super) const SLOT_ALL_ID: &str = "__all__";
+
+pub(super) fn on_pick_part_slot_selected(
+    ev: On<SegmentSelected>,
     mut composer: ResMut<CharacterComposerState>,
     mut redraw: MessageWriter<RequestRedraw>,
 ) {
-    if press.button != PointerButton::Primary {
-        return;
-    }
-    if let Ok(act) = q.get(press.event_target()) {
-        composer.part_slot = act.0.clone();
-        composer.ui_dirty = true;
-        press.propagate(false);
-        redraw.write(RequestRedraw);
-    }
+    composer.part_slot = if ev.selected_id == SLOT_NONE_ID {
+        String::new()
+    } else {
+        ev.selected_id.clone()
+    };
+    composer.ui_dirty = true;
+    redraw.write(RequestRedraw);
 }
 
-pub(super) fn on_pick_part_tex_press(
-    mut press: On<PointerPress>,
-    q: Query<&PickPartTexAction>,
+pub(super) fn on_pick_part_tex_activated(
+    ev: On<QuickPickActivated>,
     mut composer: ResMut<CharacterComposerState>,
     mut redraw: MessageWriter<RequestRedraw>,
 ) {
-    if press.button != PointerButton::Primary {
-        return;
+    composer.part_source_mode = PartSourceMode::Texture;
+    composer.part_texture = ev.value.clone();
+    if composer.part_id.trim().is_empty() {
+        let tail = ev.value.rsplit('/').next().unwrap_or(&ev.value);
+        composer.part_id = tail.to_string();
     }
-    if let Ok(act) = q.get(press.event_target()) {
-        composer.part_source_mode = PartSourceMode::Texture;
-        composer.part_texture = act.0.clone();
-        if composer.part_id.trim().is_empty() {
-            let tail = act.0.rsplit('/').next().unwrap_or(&act.0);
-            composer.part_id = tail.to_string();
-        }
-        composer.pending_seed_part = true;
-        composer.ui_dirty = true;
-        press.propagate(false);
-        redraw.write(RequestRedraw);
-    }
+    composer.pending_seed_part = true;
+    composer.ui_dirty = true;
+    redraw.write(RequestRedraw);
 }
 
 pub(super) fn on_bulk_add_matching_textures_clicked(
@@ -479,36 +472,23 @@ pub(super) fn on_delete_part_press(
     }
 }
 
-pub(super) fn on_filter_parts_slot_press(
-    mut press: On<PointerPress>,
-    q: Query<&FilterPartsSlotAction>,
+pub(super) fn on_filter_parts_slot_selected(
+    ev: On<SegmentSelected>,
     mut composer: ResMut<CharacterComposerState>,
     mut redraw: MessageWriter<RequestRedraw>,
 ) {
-    if press.button != PointerButton::Primary {
-        return;
-    }
-    if let Ok(act) = q.get(press.event_target()) {
-        composer.parts_slot_filter = act.0.clone();
-        composer.ui_dirty = true;
-        press.propagate(false);
-        redraw.write(RequestRedraw);
-    }
+    composer.parts_slot_filter = (ev.selected_id != SLOT_ALL_ID).then(|| ev.selected_id.clone());
+    composer.ui_dirty = true;
+    redraw.write(RequestRedraw);
 }
 
-pub(super) fn on_filter_expr_parts_slot_press(
-    mut press: On<PointerPress>,
-    q: Query<&FilterExprPartsSlotAction>,
+pub(super) fn on_filter_expr_parts_slot_selected(
+    ev: On<SegmentSelected>,
     mut composer: ResMut<CharacterComposerState>,
     mut redraw: MessageWriter<RequestRedraw>,
 ) {
-    if press.button != PointerButton::Primary {
-        return;
-    }
-    if let Ok(act) = q.get(press.event_target()) {
-        composer.expr_parts_slot_filter = act.0.clone();
-        composer.ui_dirty = true;
-        press.propagate(false);
-        redraw.write(RequestRedraw);
-    }
+    composer.expr_parts_slot_filter =
+        (ev.selected_id != SLOT_ALL_ID).then(|| ev.selected_id.clone());
+    composer.ui_dirty = true;
+    redraw.write(RequestRedraw);
 }

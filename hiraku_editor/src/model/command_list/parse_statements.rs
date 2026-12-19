@@ -1,7 +1,7 @@
 use super::execution::{collect_execution, try_extract_async_block};
 use super::handles::{HandleTypeEnv, record_handle_binding};
 use super::parse::flatten_call_chain;
-use super::parse_calls::{collect_container, collect_fallback, try_parse_action_call};
+use super::parse_calls::{collect_container, collect_fallback, try_parse_invocation};
 use super::parse_dialogue::{collect_dialogue, collect_dialogue_call};
 use super::parse_fluent::{collect_fluent_chain, try_parse_fluent_call};
 use super::source_patch::{LineIndex, collapse_single_line, slice, stmt_span};
@@ -124,11 +124,38 @@ pub(super) fn collect_stmt(
                 return;
             }
 
-            // 4. `let res = ui.open(@...)` / `let t = someFn(...)` -> ActionCall with handle_name
+            // 4. `let res = ui.open(@...)` / `let t = someFn(...)` -> Invoke with ResultBinding.
+            //    Pure value reads (`profile.read`, `storage.{exists,thumbnail,problem}`,
+            //    `display.screenEffects`, `randomInt`) and explicitly annotated `let x: T = ...`
+            //    bindings stay `CommandFields::Variable` so `: T?` and `<T>` are preserved.
+            let is_pure_value_query = matches!(
+                &value.kind,
+                ExprKind::Call { callee, trailing_block: None, .. }
+                    if matches!(
+                        callee_name(callee).as_str(),
+                        "profile.read"
+                            | "storage.exists"
+                            | "storage.thumbnail"
+                            | "storage.problem"
+                            | "display.screenEffects"
+                            | "randomInt"
+                    )
+            );
             if !*mutable
+                && type_annotation.is_none()
+                && !is_pure_value_query
                 && !is_cast_or_module_import
-                && let Some((kind, summary, fields)) =
-                    try_parse_action_call(source, value, Some(name.clone()))
+                && let Some((kind, summary, fields)) = try_parse_invocation(
+                    source,
+                    value,
+                    Some(super::semantic::ResultBinding {
+                        mutable: false,
+                        global: false,
+                        name: name.clone(),
+                        annotation: None,
+                    }),
+                    Some(span.start..span.end),
+                )
             {
                 out.push(CommandItem {
                     id: 0,

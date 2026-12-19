@@ -741,3 +741,92 @@ bg("bg/room").show()
             "expected zoomed image size ~2520×5040, got {img_zoomed:?}"
         );
     }
+
+    #[test]
+    fn nested_roster_scroll_chains_at_edge_persists_offset_and_snippet_drawer_uses_collapsible_section() {
+        use crate::ui::widgets::EditorWidgetsPlugin;
+        use bevy::camera::NormalizedRenderTarget;
+        use bevy::input::touch::TouchPhase;
+        use bevy::picking::backend::HitData;
+        use bevy::picking::events::{Pointer, PointerScroll};
+        use bevy::picking::pointer::{Location, PointerId};
+
+        let mut app = App::new();
+        app.add_plugins(EditorWidgetsPlugin)
+            .init_resource::<CharacterPreviewState>()
+            .add_systems(Update, super::canvas::persist_roster_scroll);
+        app.world_mut().register_component::<Window>();
+
+        let left = app
+            .world_mut()
+            .spawn((
+                CharLeftScrollArea,
+                ScrollContainer {
+                    axis: ScrollAxis::Vertical,
+                    boundary: BoundaryPolicy::Contain,
+                    extent: ScrollExtent::Explicit(Vec2::new(0.0, 120.0)),
+                },
+            ))
+            .id();
+        let roster = app
+            .world_mut()
+            .spawn((
+                ChildOf(left),
+                CharRosterScrollArea,
+                ScrollContainer {
+                    axis: ScrollAxis::Vertical,
+                    boundary: BoundaryPolicy::BubbleAtEdge,
+                    extent: ScrollExtent::Explicit(Vec2::new(0.0, 40.0)),
+                },
+            ))
+            .id();
+        let drawer = app.world_mut().spawn(CharSnippetDrawer).id();
+        let body = app
+            .world_mut()
+            .spawn((ChildOf(drawer), CharSnippetCollapsibleBox))
+            .id();
+        assert!(
+            !app.world()
+                .get::<CollapsibleSection>(drawer)
+                .unwrap()
+                .expanded
+        );
+        assert!(app.world().get::<CollapsibleSectionBody>(body).is_some());
+
+        let mk_scroll = |y: f32| PointerScroll {
+            entity: roster,
+            pointer: Pointer::new(
+                PointerId::Mouse,
+                Location {
+                    target: NormalizedRenderTarget::None {
+                        width: 400,
+                        height: 400,
+                    },
+                    position: Vec2::ZERO,
+                },
+            ),
+            unit: MouseScrollUnit::Pixel,
+            x: 0.0,
+            y,
+            hit: HitData::new(roster, 0.0, None, None),
+            phase: TouchPhase::Moved,
+        };
+
+        // First wheel gesture scrolls the nested roster box without scrolling the outer left pane.
+        app.world_mut().trigger(mk_scroll(-40.0));
+        app.update();
+        assert_eq!(app.world().get::<ScrollPosition>(roster).unwrap().y, 40.0);
+        assert_eq!(app.world().get::<ScrollPosition>(left).unwrap().y, 0.0);
+        assert_eq!(
+            app.world()
+                .resource::<CharacterPreviewState>()
+                .roster_scroll_y,
+            40.0
+        );
+
+        // Once the nested roster hits its bottom edge, BubbleAtEdge chains cleanly into CharLeftScrollArea.
+        app.world_mut().trigger(mk_scroll(-25.0));
+        app.update();
+        assert_eq!(app.world().get::<ScrollPosition>(roster).unwrap().y, 40.0);
+        assert_eq!(app.world().get::<ScrollPosition>(left).unwrap().y, 25.0);
+    }

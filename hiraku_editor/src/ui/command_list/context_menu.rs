@@ -288,7 +288,7 @@ pub(super) fn sync_command_context_menu_ui(
                     | CommandKind::ChoiceOption
                     | CommandKind::Parallel
                     | CommandKind::Sequence
-            ) || matches!(item.fields, CommandFields::ScopedBlock { .. });
+            ) || matches!(item.fields, CommandFields::ScopedBlock(_));
             if is_container {
                 spawn_cmd_ctx_row(
                     &mut commands,
@@ -341,24 +341,8 @@ pub(super) fn sync_command_context_menu_ui(
                 CommandContextMenuItem::MoveDown { cmd_id },
             );
 
-            // Context-aware async task actions
-            let can_split = match &item.fields {
-                CommandFields::AsyncBlock {
-                    exec_mode: AsyncExecMode::WaitHere | AsyncExecMode::Background,
-                    ..
-                } => true,
-                CommandFields::FluentCall {
-                    handle_name,
-                    builder_type,
-                    ..
-                } if handle_name.trim().is_empty() => builder_type != "Unit",
-                CommandFields::ActionCall { handle_name, .. }
-                    if handle_name.trim().is_empty() =>
-                {
-                    true
-                }
-                _ => false,
-            };
+            // Context-aware async task actions gated on ExecutionContract
+            let can_split = crate::model::can_split_deferred(item);
             if can_split {
                 spawn_cmd_ctx_row(
                     &mut commands,
@@ -453,6 +437,25 @@ pub(super) fn sync_command_context_menu_ui(
             commands.entity(overlay_ent).add_child(hdr);
 
             // Quick filter input
+            let init_filter = menu.filter.clone();
+            let filter_input = commands
+                .spawn_scene(bsn! {
+                    @FeathersTextInput
+                    CommandPickerFilterInput
+                    InheritableFont {
+                        font: fonts::REGULAR,
+                        font_size: FontSize::Px(11.5),
+                    }
+                    on(on_command_picker_filter_changed)
+                })
+                .insert((
+                    EditableText::new(init_filter.clone()),
+                    crate::ui::widgets::FieldSync {
+                        last_committed: init_filter,
+                        pending_seed: None,
+                    },
+                ))
+                .id();
             let filter_bar = commands
                 .spawn_scene(bsn! {
                     @FeathersTextInputContainer
@@ -470,17 +473,10 @@ pub(super) fn sync_command_context_menu_ui(
                     BorderColor::all(colors::PANEL_BORDER)
                     Children [
                         @{icons::icon(Icon::Search, 12.0, colors::TEXT_MUTED)}
-                        --
-                        @FeathersTextInput
-                        CommandPickerFilterInput
-                        InheritableFont {
-                            font: fonts::REGULAR,
-                            font_size: FontSize::Px(11.5),
-                        }
-                        on(on_command_picker_filter_changed)
                     ]
                 })
                 .id();
+            commands.entity(filter_bar).add_child(filter_input);
             commands.entity(overlay_ent).add_child(filter_bar);
 
             // Category filter tabs (All + 8 categories)
@@ -526,6 +522,11 @@ pub(super) fn sync_command_context_menu_ui(
                         CommandPickerListContainer
                     ]
                 })
+                .insert(crate::ui::widgets::ScrollContainer {
+                    axis: crate::ui::widgets::ScrollAxis::Vertical,
+                    boundary: crate::ui::widgets::BoundaryPolicy::Contain,
+                    extent: crate::ui::widgets::ScrollExtent::Computed,
+                })
                 .id();
             commands.entity(overlay_ent).add_child(scroll);
             menu.list_dirty = true;
@@ -533,8 +534,47 @@ pub(super) fn sync_command_context_menu_ui(
     }
 }
 
+pub(super) fn sync_command_context_menu_overlay_stack(
+    mut ctx_menu: ResMut<CommandContextMenuState>,
+    mut stack: ResMut<crate::ui::widgets::OverlayStack>,
+    focus: Option<Res<InputFocus>>,
+    entities: Query<()>,
+    mut commands: Commands,
+) {
+    if ctx_menu.open.is_some() {
+        let token_alive = ctx_menu
+            .overlay_token
+            .is_some_and(|e| entities.contains(e) && stack.entries.iter().any(|en| en.entity == e));
+        if !token_alive {
+            let prev = focus.and_then(|f| f.get());
+            let token = commands
+                .spawn_empty()
+                .observe(
+                    |_: On<crate::ui::widgets::OverlayDismissed>,
+                     mut cm: ResMut<CommandContextMenuState>,
+                     mut redraw: MessageWriter<RequestRedraw>| {
+                        cm.open = None;
+                        cm.overlay_token = None;
+                        cm.last_bottom_append_click = None;
+                        redraw.write(RequestRedraw);
+                    },
+                )
+                .id();
+            stack.push(token, prev);
+            ctx_menu.overlay_token = Some(token);
+        }
+    } else if let Some(token) = ctx_menu.overlay_token.take() {
+        commands.queue(move |world: &mut World| {
+            crate::ui::widgets::dismiss_overlay(
+                world,
+                token,
+                crate::ui::widgets::OverlayDismissReason::Programmatic,
+            );
+        });
+    }
+}
+
 pub(super) fn dismiss_command_context_menu(
-    keys: Res<ButtonInput<KeyCode>>,
     mouse: Res<ButtonInput<MouseButton>>,
     hover_map: Res<HoverMap>,
     parents: Query<&ChildOf>,
@@ -547,12 +587,6 @@ pub(super) fn dismiss_command_context_menu(
     };
     if menu.just_opened {
         menu.just_opened = false;
-        return;
-    }
-    if keys.just_pressed(KeyCode::Escape) {
-        ctx_menu.open = None;
-        ctx_menu.last_bottom_append_click = None;
-        redraw.write(RequestRedraw);
         return;
     }
     if mouse.just_pressed(MouseButton::Left) || mouse.just_pressed(MouseButton::Right) {

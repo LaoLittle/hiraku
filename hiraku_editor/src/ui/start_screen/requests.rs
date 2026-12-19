@@ -1,6 +1,5 @@
 use super::*;
 use super::new_project_modal::create_new_project_from_hub;
-use super::state::{HubProjectsScrollArea, HubProjectsListContainer};
 
 pub(super) fn handle_hub_file_dialog_results(
     mut results: MessageReader<FileDialogResult>,
@@ -192,61 +191,19 @@ pub(super) fn handle_return_to_hub_requests(
     redraw.write(RequestRedraw);
 }
 
-pub(super) fn handle_hub_scroll_and_keys(
+/// Enter confirms the New Project modal. Escape and wheel scrolling are handled by the
+/// shared `DialogShell` and native `ScrollArea` widgets respectively.
+pub(super) fn handle_hub_keys(
     view_mode: Res<AppViewMode>,
     keys: Res<ButtonInput<KeyCode>>,
-    mut wheel: MessageReader<MouseWheel>,
-    hover_map: Res<HoverMap>,
-    parents: Query<&ChildOf>,
     file_dialog: Res<FileDialogState>,
     mut hub: ResMut<HubState>,
     mut open_writer: MessageWriter<OpenProjectRequest>,
-    mut q_scroll: Query<(Entity, &mut ScrollPosition, &ComputedNode), With<HubProjectsScrollArea>>,
-    q_list: Query<&ComputedNode, With<HubProjectsListContainer>>,
 ) {
-    if *view_mode != AppViewMode::Hub || file_dialog.open {
-        wheel.clear();
+    if *view_mode != AppViewMode::Hub || file_dialog.open || !hub.new_modal_open {
         return;
     }
-    if hub.new_modal_open {
-        if keys.just_pressed(KeyCode::Escape) {
-            hub.new_modal_open = false;
-            hub.status_message = None;
-            hub.bump();
-            return;
-        }
-        if keys.just_pressed(KeyCode::Enter) || keys.just_pressed(KeyCode::NumpadEnter) {
-            create_new_project_from_hub(&mut hub, &mut open_writer);
-            return;
-        }
+    if keys.just_pressed(KeyCode::Enter) || keys.just_pressed(KeyCode::NumpadEnter) {
+        create_new_project_from_hub(&mut hub, &mut open_writer);
     }
-
-    let mut dy = 0.0f32;
-    for ev in wheel.read() {
-        dy += match ev.unit {
-            MouseScrollUnit::Line => ev.y * 36.0,
-            MouseScrollUnit::Pixel => ev.y,
-        };
-    }
-    if dy.abs() < f32::EPSILON {
-        return;
-    }
-    let Ok((scroll_ent, mut scroll_pos, scroll_comp)) = q_scroll.single_mut() else {
-        return;
-    };
-    let hovered = hover_map.values().any(|map| {
-        map.keys().any(|&ent| {
-            ent == scroll_ent || parents.iter_ancestors(ent).any(|a| a == scroll_ent)
-        })
-    });
-    if !hovered {
-        return;
-    }
-    let vp_h = scroll_comp.size().y * scroll_comp.inverse_scale_factor();
-    let content_h = q_list
-        .single()
-        .map(|c| c.size().y * c.inverse_scale_factor())
-        .unwrap_or(0.0);
-    let max_scroll = (content_h - vp_h).max(0.0);
-    scroll_pos.y = (scroll_pos.y - dy).clamp(0.0, max_scroll);
 }

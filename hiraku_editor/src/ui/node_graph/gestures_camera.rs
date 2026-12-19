@@ -8,6 +8,21 @@ use crate::ui::multi_window::{DetachablePanel, PanelWindowQuery};
 use super::{MAX_ZOOM, MIN_ZOOM};
 use super::components::{GraphNodeAnim, GraphNodeCard, GraphViewport};
 use super::state::{ContextMenuTarget, GraphCanvasView, GraphContextMenuState, GraphSyncState};
+use crate::ui::widgets::Overlay;
+
+/// True when the pointer currently hovers any shared overlay (context menu, dropdown, popover).
+/// Wheel input over an overlay belongs to it and must never zoom the graph behind it.
+pub(super) fn pointer_over_overlay(
+    hover_map: &HoverMap,
+    parents: &Query<&ChildOf>,
+    overlays: &Query<(), With<Overlay>>,
+) -> bool {
+    hover_map.values().any(|map| {
+        map.keys().any(|&ent| {
+            overlays.contains(ent) || parents.iter_ancestors(ent).any(|a| overlays.contains(a))
+        })
+    })
+}
 
 pub(super) fn handle_graph_pan_zoom_and_node_drag(
     view_mode: Option<Res<crate::ui::start_screen::AppViewMode>>,
@@ -17,6 +32,7 @@ pub(super) fn handle_graph_pan_zoom_and_node_drag(
     mut wheel: MessageReader<MouseWheel>,
     panel_win: PanelWindowQuery,
     parents: Query<&ChildOf>,
+    overlays: Query<(), With<Overlay>>,
     q_vp: Query<(Entity, &ComputedNode, &UiGlobalTransform), With<GraphViewport>>,
     mut view: ResMut<GraphCanvasView>,
     mut project: ResMut<EditorProject>,
@@ -182,6 +198,9 @@ pub(super) fn handle_graph_pan_zoom_and_node_drag(
         };
     }
     if scroll_y.abs() < f32::EPSILON {
+        return;
+    }
+    if pointer_over_overlay(&hover_map, &parents, &overlays) {
         return;
     }
 

@@ -1,18 +1,53 @@
 use super::dialog::{
-    active_palette, spawn_bool_toggle_row, spawn_field_label, spawn_labeled_text_row,
-    spawn_muted_note, spawn_section_card, spawn_text_input,
+    active_palette, spawn_action_chips, spawn_bool_toggle_row, spawn_choice_chips,
+    spawn_choice_row, spawn_field_label, spawn_labeled_text_row, spawn_muted_note,
+    spawn_section_card, spawn_text_input,
 };
 use super::observers::{
-    on_add_char_voice_vol_clicked, on_auto_voice_chip_clicked, on_browse_icon_clicked,
-    on_canvas_preset_clicked, on_deband_dither_chip_clicked, on_quick_fill_char_voice_clicked,
-    on_remove_char_voice_vol_clicked, on_startup_script_chip_clicked, on_tonemapping_chip_clicked,
+    on_add_char_voice_vol_clicked, on_browse_icon_clicked, on_remove_char_voice_vol_clicked,
+    quick_fill_char_voice, select_auto_voice, select_canvas_preset, select_deband,
+    select_startup_script, select_tonemapping,
 };
 use super::state::{
-    AutoVoiceCycleChip, CanvasPresetBtn, DebandDitherChip, MAX_STARTUP_SCRIPT_CHIPS,
-    QuickFillCharVoiceChip, RemoveCharVoiceVolBtn, SettingsBoolToggle, SettingsFieldKey,
-    StartupScriptChip, StartupScriptChipsContainer, TonemappingModeChip,
+    MAX_STARTUP_SCRIPT_CHIPS, RemoveCharVoiceVolBtn, SettingsBoolToggle, SettingsFieldKey,
+    StartupScriptChipsContainer,
 };
 use super::*;
+
+pub(super) const TONEMAPPING_CHOICES: [(hiraku_engine::TonemappingMode, &str); 8] = [
+    (hiraku_engine::TonemappingMode::None, "None"),
+    (hiraku_engine::TonemappingMode::AgX, "AgX"),
+    (hiraku_engine::TonemappingMode::TonyMcMapface, "TonyMcMapface"),
+    (hiraku_engine::TonemappingMode::AcesFitted, "ACES Fitted"),
+    (hiraku_engine::TonemappingMode::BlenderFilmic, "Blender Filmic"),
+    (hiraku_engine::TonemappingMode::Reinhard, "Reinhard"),
+    (hiraku_engine::TonemappingMode::ReinhardLuminance, "Reinhard Lum"),
+    (
+        hiraku_engine::TonemappingMode::SomewhatBoringDisplayTransform,
+        "SBDT",
+    ),
+];
+pub(super) const DEBAND_CHOICES: [(Option<bool>, &str); 3] =
+    [(None, "Auto"), (Some(true), "On"), (Some(false), "Off")];
+pub(super) const AUTO_VOICE_CHOICES: [(Option<&str>, &str); 4] = [
+    (None, "Default"),
+    (Some("always"), "always"),
+    (Some("nextVoiced"), "nextVoiced"),
+    (Some("never"), "never"),
+];
+
+/// Stable segment id for a tonemapping mode.
+pub(super) fn tonemapping_id(mode: hiraku_engine::TonemappingMode) -> String {
+    format!("{mode:?}")
+}
+/// Stable segment id for the tri-state deband dither option.
+pub(super) fn deband_id(value: Option<bool>) -> &'static str {
+    match value {
+        None => "auto",
+        Some(true) => "on",
+        Some(false) => "off",
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Tab Builders
@@ -24,16 +59,8 @@ pub(super) fn build_general_tab(
     project: &EditorProject,
     state: &ProjectSettingsPanelState,
     palette: &EditorPalette,
-    spawned_inputs: &mut bool,
 ) {
-    let tab_active_bg = palette.tab_active_bg;
-    let tab_active_border = palette.tab_active_border;
-    let graph_port_bg = palette.graph_port_bg;
-    let panel_border = palette.panel_border;
-    let text_primary = palette.text_primary;
-    let text_muted = palette.text_muted;
-
-    let meta_sec = spawn_section_card(commands, "Project Metadata", palette);
+    let meta_sec = spawn_section_card(commands, parent, "Project Metadata");
     spawn_labeled_text_row(
         commands,
         meta_sec,
@@ -41,7 +68,6 @@ pub(super) fn build_general_tab(
         state.doc.name.as_deref().unwrap_or(""),
         SettingsFieldKey::Name,
         palette,
-        spawned_inputs,
     );
     spawn_labeled_text_row(
         commands,
@@ -50,7 +76,6 @@ pub(super) fn build_general_tab(
         state.doc.id.as_deref().unwrap_or(""),
         SettingsFieldKey::Id,
         palette,
-        spawned_inputs,
     );
 
     // Icon path + Browse Icon button
@@ -70,7 +95,6 @@ pub(super) fn build_general_tab(
         state.doc.icon.as_deref().unwrap_or(""),
         SettingsFieldKey::Icon,
         palette,
-        spawned_inputs,
     );
     let browse_btn = commands
         .spawn_scene(bsn! {
@@ -85,51 +109,19 @@ pub(super) fn build_general_tab(
         .entity(icon_row)
         .add_children(&[icon_lbl, icon_inp, browse_btn]);
     commands.entity(meta_sec).add_child(icon_row);
-    commands.entity(parent).add_child(meta_sec);
 
     // Canvas size section (720p / 1080p / 2160p / Custom)
     let res_title = tr("project_settings.canvas_resolution");
-    let res_sec = spawn_section_card(commands, &res_title, palette);
-    let preset_row = commands
-        .spawn(Node {
-            width: percent(100),
-            display: Display::Flex,
-            flex_direction: FlexDirection::Row,
-            flex_wrap: FlexWrap::Wrap,
-            column_gap: px(6),
-            row_gap: px(6),
-            ..default()
-        })
-        .id();
-    for preset in CanvasSizePreset::ALL {
-        let active = state.canvas_preset == preset;
-        let preset_label = preset.label();
-        let pill = commands
-            .spawn_scene(bsn! {
-                Node {
-                    padding: UiRect::axes(px(11), px(5)),
-                    border: UiRect::all(px(1)),
-                    border_radius: BorderRadius::all(px(5)),
-                }
-                BackgroundColor({if active { tab_active_bg } else { graph_port_bg }})
-                BorderColor::all(if active { tab_active_border } else { panel_border })
-                EntityCursor::System(SystemCursorIcon::Pointer)
-                Children [
-                    Text({preset_label})
-                    TextFont {
-                        font: FontSourceTemplate::Handle(fonts::MONO),
-                        font_size: FontSize::Px(12.0),
-                    }
-                    TextColor({if active { text_primary } else { text_muted }})
-                    Pickable::IGNORE
-                ]
-            })
-            .insert(CanvasPresetBtn(preset))
-            .observe(on_canvas_preset_clicked)
-            .id();
-        commands.entity(preset_row).add_child(pill);
-    }
-    commands.entity(res_sec).add_child(preset_row);
+    let res_sec = spawn_section_card(commands, parent, &res_title);
+    spawn_choice_chips(
+        commands,
+        res_sec,
+        state.canvas_preset.i18n_key(),
+        CanvasSizePreset::ALL
+            .map(|preset| (preset.i18n_key().to_string(), preset.label()))
+            .to_vec(),
+        select_canvas_preset,
+    );
 
     if state.canvas_preset == CanvasSizePreset::Custom {
         let custom_row = commands
@@ -150,7 +142,6 @@ pub(super) fn build_general_tab(
             &state.canvas_w_text,
             SettingsFieldKey::CanvasW,
             palette,
-            spawned_inputs,
         );
         let h_lbl = spawn_field_label(commands, &h_lbl_str, 56.0, palette);
         let h_inp = spawn_text_input(
@@ -158,17 +149,15 @@ pub(super) fn build_general_tab(
             &state.canvas_h_text,
             SettingsFieldKey::CanvasH,
             palette,
-            spawned_inputs,
         );
         commands
             .entity(custom_row)
             .add_children(&[w_lbl, w_inp, h_lbl, h_inp]);
         commands.entity(res_sec).add_child(custom_row);
     }
-    commands.entity(parent).add_child(res_sec);
 
     // 3D Rendering (optional HDR + Tonemapping)
-    let render_sec = spawn_section_card(commands, "3D Rendering (HDR & Tonemapping)", palette);
+    let render_sec = spawn_section_card(commands, parent, "3D Rendering (HDR & Tonemapping)");
     spawn_bool_toggle_row(
         commands,
         render_sec,
@@ -177,108 +166,32 @@ pub(super) fn build_general_tab(
         SettingsBoolToggle::RenderingHdr,
         palette,
     );
-    let tm_row = commands
-        .spawn(Node {
-            width: percent(100),
-            display: Display::Flex,
-            flex_direction: FlexDirection::Row,
-            flex_wrap: FlexWrap::Wrap,
-            align_items: AlignItems::Center,
-            column_gap: px(6),
-            row_gap: px(6),
-            ..default()
-        })
-        .id();
-    let tm_lbl = spawn_field_label(commands, "Tonemapping", 120.0, palette);
-    commands.entity(tm_row).add_child(tm_lbl);
-    for (mode, label) in [
-        (hiraku_engine::TonemappingMode::None, "None"),
-        (hiraku_engine::TonemappingMode::AgX, "AgX"),
-        (hiraku_engine::TonemappingMode::TonyMcMapface, "TonyMcMapface"),
-        (hiraku_engine::TonemappingMode::AcesFitted, "ACES Fitted"),
-        (hiraku_engine::TonemappingMode::BlenderFilmic, "Blender Filmic"),
-        (hiraku_engine::TonemappingMode::Reinhard, "Reinhard"),
-        (hiraku_engine::TonemappingMode::ReinhardLuminance, "Reinhard Lum"),
-        (hiraku_engine::TonemappingMode::SomewhatBoringDisplayTransform, "SBDT"),
-    ] {
-        let active = state.doc.rendering.tonemapping == mode;
-        let lbl = label.to_string();
-        let chip = commands
-            .spawn_scene(bsn! {
-                Node {
-                    padding: UiRect::axes(px(9), px(4)),
-                    border: UiRect::all(px(1)),
-                    border_radius: BorderRadius::all(px(4)),
-                }
-                BackgroundColor({if active { tab_active_bg } else { graph_port_bg }})
-                BorderColor::all(if active { tab_active_border } else { panel_border })
-                EntityCursor::System(SystemCursorIcon::Pointer)
-                Children [
-                    Text({lbl})
-                    TextFont {
-                        font: FontSourceTemplate::Handle(fonts::MONO),
-                        font_size: FontSize::Px(11.5),
-                    }
-                    TextColor({if active { text_primary } else { text_muted }})
-                    Pickable::IGNORE
-                ]
-            })
-            .insert(TonemappingModeChip(mode))
-            .observe(on_tonemapping_chip_clicked)
-            .id();
-        commands.entity(tm_row).add_child(chip);
-    }
-    commands.entity(render_sec).add_child(tm_row);
+    let tm_row = spawn_choice_row(commands, render_sec, "Tonemapping", palette);
+    spawn_choice_chips(
+        commands,
+        tm_row,
+        &tonemapping_id(state.doc.rendering.tonemapping),
+        TONEMAPPING_CHOICES
+            .iter()
+            .map(|(mode, label)| (tonemapping_id(*mode), label.to_string()))
+            .collect(),
+        select_tonemapping,
+    );
 
-    let dither_row = commands
-        .spawn(Node {
-            width: percent(100),
-            display: Display::Flex,
-            flex_direction: FlexDirection::Row,
-            align_items: AlignItems::Center,
-            column_gap: px(6),
-            ..default()
-        })
-        .id();
-    let dither_lbl = spawn_field_label(commands, "Deband Dither", 120.0, palette);
-    commands.entity(dither_row).add_child(dither_lbl);
-    for (value, label) in [(None, "Auto"), (Some(true), "On"), (Some(false), "Off")] {
-        let active = state.doc.rendering.deband_dither == value;
-        let lbl = label.to_string();
-        let chip = commands
-            .spawn_scene(bsn! {
-                Node {
-                    padding: UiRect::axes(px(9), px(4)),
-                    border: UiRect::all(px(1)),
-                    border_radius: BorderRadius::all(px(4)),
-                }
-                BackgroundColor({if active { tab_active_bg } else { graph_port_bg }})
-                BorderColor::all(if active { tab_active_border } else { panel_border })
-                EntityCursor::System(SystemCursorIcon::Pointer)
-                Children [
-                    Text({lbl})
-                    TextFont {
-                        font: FontSourceTemplate::Handle(fonts::MONO),
-                        font_size: FontSize::Px(11.5),
-                    }
-                    TextColor({if active { text_primary } else { text_muted }})
-                    Pickable::IGNORE
-                ]
-            })
-            .insert(DebandDitherChip(value))
-            .observe(on_deband_dither_chip_clicked)
-            .id();
-        commands.entity(dither_row).add_child(chip);
-    }
-    commands.entity(render_sec).add_child(dither_row);
-    commands.entity(parent).add_child(render_sec);
+    let dither_row = spawn_choice_row(commands, render_sec, "Deband Dither", palette);
+    spawn_choice_chips(
+        commands,
+        dither_row,
+        deband_id(state.doc.rendering.deband_dither),
+        DEBAND_CHOICES
+            .iter()
+            .map(|(value, label)| (deband_id(*value).to_string(), label.to_string()))
+            .collect(),
+        select_deband,
+    );
 
     // Startup script picker (any non-UI script, including nested subfolders)
-    let startup_sec = spawn_section_card(
-        commands,
-        "Startup Script (Any Story Script or Subfolder)",
-        palette,
-    );
+    let startup_sec = spawn_section_card(commands, parent, "Startup Script (Any Story Script or Subfolder)");
     let current_startup = state.doc.effective_startup().unwrap_or("");
     spawn_labeled_text_row(
         commands,
@@ -287,7 +200,6 @@ pub(super) fn build_general_tab(
         current_startup,
         SettingsFieldKey::Startup,
         palette,
-        spawned_inputs,
     );
     spawn_labeled_text_row(
         commands,
@@ -296,7 +208,6 @@ pub(super) fn build_general_tab(
         &state.startup_filter,
         SettingsFieldKey::StartupFilter,
         palette,
-        spawned_inputs,
     );
 
     let chips_row = commands
@@ -322,7 +233,6 @@ pub(super) fn build_general_tab(
         palette,
     );
     commands.entity(startup_sec).add_child(chips_row);
-    commands.entity(parent).add_child(startup_sec);
 }
 
 fn populate_startup_script_chips(
@@ -333,15 +243,8 @@ fn populate_startup_script_chips(
     filter: &str,
     palette: &EditorPalette,
 ) {
-    let tab_active_bg = palette.tab_active_bg;
-    let tab_active_border = palette.tab_active_border;
-    let graph_port_bg = palette.graph_port_bg;
-    let panel_border = palette.panel_border;
-    let text_primary = palette.text_primary;
-    let text_muted = palette.text_muted;
-
     let needle = filter.trim().to_ascii_lowercase();
-    let mut shown = 0usize;
+    let mut options = Vec::new();
     let mut hidden = 0usize;
     for (path, doc) in &project.documents {
         if doc.is_ui_script {
@@ -350,38 +253,19 @@ fn populate_startup_script_chips(
         if !needle.is_empty() && !path.to_ascii_lowercase().contains(&needle) {
             continue;
         }
-        if shown >= MAX_STARTUP_SCRIPT_CHIPS {
+        if options.len() >= MAX_STARTUP_SCRIPT_CHIPS {
             hidden += 1;
             continue;
         }
-        let active = current_startup == path.as_str();
-        let path_label = path.clone();
-        let chip = commands
-            .spawn_scene(bsn! {
-                Node {
-                    padding: UiRect::axes(px(8), px(4)),
-                    border: UiRect::all(px(1)),
-                    border_radius: BorderRadius::all(px(4)),
-                }
-                BackgroundColor({if active { tab_active_bg } else { graph_port_bg }})
-                BorderColor::all(if active { tab_active_border } else { panel_border })
-                EntityCursor::System(SystemCursorIcon::Pointer)
-                Children [
-                    Text({path_label})
-                    TextFont {
-                        font: FontSourceTemplate::Handle(fonts::MONO),
-                        font_size: FontSize::Px(11.5),
-                    }
-                    TextColor({if active { text_primary } else { text_muted }})
-                    Pickable::IGNORE
-                ]
-            })
-            .insert(StartupScriptChip(path.clone()))
-            .observe(on_startup_script_chip_clicked)
-            .id();
-        commands.entity(chips_row).add_child(chip);
-        shown += 1;
+        options.push((path.clone(), path.clone()));
     }
+    spawn_choice_chips(
+        commands,
+        chips_row,
+        current_startup,
+        options,
+        select_startup_script,
+    );
     if hidden > 0 {
         let note = spawn_muted_note(
             commands,
@@ -425,13 +309,8 @@ pub(super) fn build_directories_tab(
     parent: Entity,
     state: &ProjectSettingsPanelState,
     palette: &EditorPalette,
-    spawned_inputs: &mut bool,
 ) {
-    let sec = spawn_section_card(
-        commands,
-        "Asset Directory Overrides (leave blank for engine default)",
-        palette,
-    );
+    let sec = spawn_section_card(commands, parent, "Asset Directory Overrides (leave blank for engine default)");
     let rows: &[(&str, Option<&str>, SettingsFieldKey)] = &[
         (
             "texturesDir (textures)",
@@ -487,10 +366,8 @@ pub(super) fn build_directories_tab(
             val.unwrap_or(""),
             key.clone(),
             palette,
-            spawned_inputs,
         );
     }
-    commands.entity(parent).add_child(sec);
 }
 
 pub(super) fn build_preferences_tab(
@@ -499,22 +376,10 @@ pub(super) fn build_preferences_tab(
     project: &EditorProject,
     state: &ProjectSettingsPanelState,
     palette: &EditorPalette,
-    spawned_inputs: &mut bool,
 ) {
-    let tab_active_bg = palette.tab_active_bg;
-    let tab_active_border = palette.tab_active_border;
-    let graph_port_bg = palette.graph_port_bg;
-    let panel_border = palette.panel_border;
-    let text_primary = palette.text_primary;
-    let text_muted = palette.text_muted;
-
     let p = &state.doc.user_preferences;
 
-    let vol_sec = spawn_section_card(
-        commands,
-        "Default Audio Volumes (0.0 - 1.0, blank = default)",
-        palette,
-    );
+    let vol_sec = spawn_section_card(commands, parent, "Default Audio Volumes (0.0 - 1.0, blank = default)");
     spawn_labeled_text_row(
         commands,
         vol_sec,
@@ -522,7 +387,6 @@ pub(super) fn build_preferences_tab(
         &state.pref_master_vol,
         SettingsFieldKey::PrefMasterVol,
         palette,
-        spawned_inputs,
     );
     spawn_labeled_text_row(
         commands,
@@ -531,7 +395,6 @@ pub(super) fn build_preferences_tab(
         &state.pref_bgm_vol,
         SettingsFieldKey::PrefBgmVol,
         palette,
-        spawned_inputs,
     );
     spawn_labeled_text_row(
         commands,
@@ -540,7 +403,6 @@ pub(super) fn build_preferences_tab(
         &state.pref_voice_vol,
         SettingsFieldKey::PrefVoiceVol,
         palette,
-        spawned_inputs,
     );
     spawn_labeled_text_row(
         commands,
@@ -549,7 +411,6 @@ pub(super) fn build_preferences_tab(
         &state.pref_sfx_vol,
         SettingsFieldKey::PrefSfxVol,
         palette,
-        spawned_inputs,
     );
     spawn_labeled_text_row(
         commands,
@@ -558,7 +419,6 @@ pub(super) fn build_preferences_tab(
         &state.pref_movie_vol,
         SettingsFieldKey::PrefMovieVol,
         palette,
-        spawned_inputs,
     );
     spawn_labeled_text_row(
         commands,
@@ -567,7 +427,6 @@ pub(super) fn build_preferences_tab(
         &state.pref_guide_vol,
         SettingsFieldKey::PrefGuideVol,
         palette,
-        spawned_inputs,
     );
     spawn_bool_toggle_row(
         commands,
@@ -584,12 +443,10 @@ pub(super) fn build_preferences_tab(
         &state.pref_duck_bgm_level,
         SettingsFieldKey::PrefDuckBgmLevel,
         palette,
-        spawned_inputs,
     );
-    commands.entity(parent).add_child(vol_sec);
 
     // Default Mute toggles
-    let mute_sec = spawn_section_card(commands, "Default Channel Mutes & Display", palette);
+    let mute_sec = spawn_section_card(commands, parent, "Default Channel Mutes & Display");
     spawn_bool_toggle_row(
         commands,
         mute_sec,
@@ -654,10 +511,9 @@ pub(super) fn build_preferences_tab(
         SettingsBoolToggle::PrefFullscreen,
         palette,
     );
-    commands.entity(parent).add_child(mute_sec);
 
     // Pacing & Reading preferences
-    let pace_sec = spawn_section_card(commands, "Text Pacing & Reading Defaults", palette);
+    let pace_sec = spawn_section_card(commands, parent, "Text Pacing & Reading Defaults");
     spawn_labeled_text_row(
         commands,
         pace_sec,
@@ -665,7 +521,6 @@ pub(super) fn build_preferences_tab(
         &state.pref_text_interval,
         SettingsFieldKey::PrefTextInterval,
         palette,
-        spawned_inputs,
     );
     spawn_labeled_text_row(
         commands,
@@ -674,7 +529,6 @@ pub(super) fn build_preferences_tab(
         &state.pref_auto_delay,
         SettingsFieldKey::PrefAutoDelay,
         palette,
-        spawned_inputs,
     );
     spawn_labeled_text_row(
         commands,
@@ -683,7 +537,6 @@ pub(super) fn build_preferences_tab(
         &state.pref_story_duration_scale,
         SettingsFieldKey::PrefStoryDurationScale,
         palette,
-        spawned_inputs,
     );
     spawn_labeled_text_row(
         commands,
@@ -692,7 +545,6 @@ pub(super) fn build_preferences_tab(
         &state.pref_voice_speed,
         SettingsFieldKey::PrefVoiceSpeed,
         palette,
-        spawned_inputs,
     );
     spawn_bool_toggle_row(
         commands,
@@ -717,7 +569,6 @@ pub(super) fn build_preferences_tab(
         &state.pref_skip_time_scale,
         SettingsFieldKey::PrefSkipTimeScale,
         palette,
-        spawned_inputs,
     );
     spawn_bool_toggle_row(
         commands,
@@ -753,61 +604,20 @@ pub(super) fn build_preferences_tab(
     );
 
     // reading.autoVoice selector
-    let av_row = commands
-        .spawn(Node {
-            width: percent(100),
-            display: Display::Flex,
-            flex_direction: FlexDirection::Row,
-            flex_wrap: FlexWrap::Wrap,
-            align_items: AlignItems::Center,
-            column_gap: px(5),
-            ..default()
-        })
-        .id();
-    let av_lbl = spawn_field_label(commands, "reading.autoVoice", 160.0, palette);
-    commands.entity(av_row).add_child(av_lbl);
-    for (opt_val, label) in [
-        (None, "Default"),
-        (Some("always"), "always"),
-        (Some("nextVoiced"), "nextVoiced"),
-        (Some("never"), "never"),
-    ] {
-        let active = p.reading.auto_voice.as_deref() == opt_val;
-        let av_label = label.to_string();
-        let chip = commands
-            .spawn_scene(bsn! {
-                Node {
-                    padding: UiRect::axes(px(8), px(4)),
-                    border: UiRect::all(px(1)),
-                    border_radius: BorderRadius::all(px(4)),
-                }
-                BackgroundColor({if active { tab_active_bg } else { graph_port_bg }})
-                BorderColor::all(if active { tab_active_border } else { panel_border })
-                EntityCursor::System(SystemCursorIcon::Pointer)
-                Children [
-                    Text({av_label})
-                    TextFont {
-                        font: FontSourceTemplate::Handle(fonts::MONO),
-                        font_size: FontSize::Px(11.5),
-                    }
-                    TextColor({if active { text_primary } else { text_muted }})
-                    Pickable::IGNORE
-                ]
-            })
-            .insert(AutoVoiceCycleChip(opt_val.map(ToString::to_string)))
-            .observe(on_auto_voice_chip_clicked)
-            .id();
-        commands.entity(av_row).add_child(chip);
-    }
-    commands.entity(pace_sec).add_child(av_row);
-    commands.entity(parent).add_child(pace_sec);
+    let av_row = spawn_choice_row(commands, pace_sec, "reading.autoVoice", palette);
+    spawn_choice_chips(
+        commands,
+        av_row,
+        p.reading.auto_voice.as_deref().unwrap_or(""),
+        AUTO_VOICE_CHOICES
+            .iter()
+            .map(|(value, label)| (value.unwrap_or("").to_string(), label.to_string()))
+            .collect(),
+        select_auto_voice,
+    );
 
     // characterVoiceVolumes section
-    let cv_sec = spawn_section_card(
-        commands,
-        "Character Voice Volumes (characterVoiceVolumes)",
-        palette,
-    );
+    let cv_sec = spawn_section_card(commands, parent, "Character Voice Volumes (characterVoiceVolumes)");
     if p.character_voice_volumes.is_empty() {
         let note = spawn_muted_note(
             commands,
@@ -833,7 +643,6 @@ pub(super) fn build_preferences_tab(
                 &format!("{vol}"),
                 SettingsFieldKey::CharVoiceVol(char_id.clone()),
                 palette,
-                spawned_inputs,
             );
             let rm_btn = commands
                 .spawn_scene(bsn! {
@@ -867,14 +676,12 @@ pub(super) fn build_preferences_tab(
         &state.new_char_voice_id,
         SettingsFieldKey::NewCharVoiceId,
         palette,
-        spawned_inputs,
     );
     let new_vol_inp = spawn_text_input(
         commands,
         &state.new_char_voice_vol,
         SettingsFieldKey::NewCharVoiceVol,
         palette,
-        spawned_inputs,
     );
     let add_cv_btn = commands
         .spawn_scene(bsn! {
@@ -901,48 +708,16 @@ pub(super) fn build_preferences_tab(
         .take(12)
         .collect();
     if !quick_chars.is_empty() {
-        let qrow = commands
-            .spawn(Node {
-                width: percent(100),
-                display: Display::Flex,
-                flex_direction: FlexDirection::Row,
-                flex_wrap: FlexWrap::Wrap,
-                align_items: AlignItems::Center,
-                column_gap: px(5),
-                row_gap: px(5),
-                ..default()
-            })
-            .id();
-        let lbl = spawn_muted_note(commands, "Quick add:", palette);
-        commands.entity(qrow).add_child(lbl);
-        for cid in quick_chars {
-            let chip_label = format!("+ {cid}");
-            let chip = commands
-                .spawn_scene(bsn! {
-                    Node {
-                        padding: UiRect::axes(px(8), px(3)),
-                        border: UiRect::all(px(1)),
-                        border_radius: BorderRadius::all(px(4)),
-                    }
-                    BackgroundColor({graph_port_bg})
-                    BorderColor::all(panel_border)
-                    EntityCursor::System(SystemCursorIcon::Pointer)
-                    Children [
-                        Text({chip_label})
-                        TextFont {
-                            font: FontSourceTemplate::Handle(fonts::MONO),
-                            font_size: FontSize::Px(11.5),
-                        }
-                        TextColor({text_primary})
-                        Pickable::IGNORE
-                    ]
-                })
-                .insert(QuickFillCharVoiceChip(cid.to_string()))
-                .observe(on_quick_fill_char_voice_clicked)
-                .id();
-            commands.entity(qrow).add_child(chip);
-        }
-        commands.entity(cv_sec).add_child(qrow);
+        let qrow = spawn_choice_row(commands, cv_sec, "Quick add:", palette);
+        spawn_action_chips(
+            commands,
+            qrow,
+            quick_chars
+                .into_iter()
+                .map(|cid| (cid.to_string(), format!("+ {cid}")))
+                .collect(),
+            quick_fill_char_voice,
+        );
     }
 
     if !p.extra.is_empty() || !p.reading.extra.is_empty() {
@@ -955,5 +730,4 @@ pub(super) fn build_preferences_tab(
         commands.entity(cv_sec).add_child(note);
     }
 
-    commands.entity(parent).add_child(cv_sec);
 }

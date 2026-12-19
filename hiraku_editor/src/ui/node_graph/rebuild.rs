@@ -658,7 +658,7 @@ pub(super) fn rebuild_graph_ui_on_change(
         commands.entity(portal_layer_entity).add_child(dst_pill);
     }
 
-    // 2a. Spawn a Blender-style Reroute Node (circular dot + single trunk wire) for every
+    // 2a. Spawn a merge-junction Reroute Node (circular dot + single trunk wire) for every
     //     target input anchor receiving >= 2 incoming edges.
     //     Parenting `GraphRerouteDot` directly under the target `GraphInputPortAnchor` inside
     //     `GraphWorldLayer` positions it strictly in graph world coordinates (linear zoom scaling

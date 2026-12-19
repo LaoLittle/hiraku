@@ -26,7 +26,9 @@ use crate::model::{
 };
 use crate::theme::colors;
 use crate::ui::node_graph::{GraphCanvasView, GraphViewport};
+use crate::ui::multi_window::DialogOpenUpdateSet;
 use crate::ui::start_screen::AppViewMode;
+use crate::ui::widgets::{OverlayDismissed, OverlayStack, SurfaceToken, WidgetStyle};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RenameTarget {
@@ -191,8 +193,43 @@ impl RenameModalState {
     }
 }
 
+fn modal_backdrop_style() -> WidgetStyle {
+    WidgetStyle {
+        surface: Some(SurfaceToken::Backdrop),
+        ..default()
+    }
+}
+
+/// Palette card keeps its accent selection border; only the surface follows the theme token.
+fn palette_card_style() -> WidgetStyle {
+    WidgetStyle {
+        surface: Some(SurfaceToken::Dialog),
+        ..default()
+    }
+}
+
 #[derive(Component, Default, Clone, Copy)]
+#[require(WidgetStyle = modal_backdrop_style())]
 struct QuickJumpModalRoot;
+
+#[derive(Component, Default, Clone, Copy)]
+#[require(WidgetStyle = palette_card_style())]
+struct QuickJumpPaletteCard;
+
+/// Rename / Create modal cards resolve surface + border from the shared dialog tokens.
+#[derive(Component, Default, Clone, Copy)]
+#[require(WidgetStyle = WidgetStyle::dialog())]
+struct QuickJumpDialogCard;
+
+/// Escape-priority proxy registered in the shared [`OverlayStack`] while a Quick Jump modal is
+/// open, so the topmost open overlay (dropdown, context menu, palette, rename/create modal) is
+/// dismissed first and underlying dialogs never see the same Escape press.
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuickJumpOverlay {
+    Palette,
+    Rename,
+    Create,
+}
 
 #[derive(Component, Default, Clone, Copy)]
 struct QuickJumpInput;
@@ -206,6 +243,7 @@ struct QuickJumpResultRow {
 }
 
 #[derive(Component, Default, Clone, Copy)]
+#[require(WidgetStyle = modal_backdrop_style())]
 struct RenameModalRoot;
 
 #[derive(Component, Default, Clone, Copy)]
@@ -218,6 +256,7 @@ struct RenameModalInput;
 struct RenameModalError;
 
 #[derive(Component, Default, Clone, Copy)]
+#[require(WidgetStyle = modal_backdrop_style())]
 struct CreateModalRoot;
 
 #[derive(Component, Default, Clone, Copy)]
@@ -243,6 +282,7 @@ impl Plugin for QuickJumpPlugin {
                 Update,
                 (
                     handle_quick_jump_shortcuts,
+                    sync_quick_jump_overlay_tokens.before(DialogOpenUpdateSet),
                     sync_quick_jump_modal,
                     sync_rename_modal,
                     sync_create_modal,
@@ -292,6 +332,7 @@ pub fn quick_jump_and_rename_overlays_scene() -> impl Scene {
                 }
                 BackgroundColor({colors::PANEL_BG})
                 BorderColor::all(colors::GRAPH_NODE_SELECTED_BORDER.with_alpha(0.65))
+                QuickJumpPaletteCard
                 Pickable::default()
                 on(on_modal_card_swallow)
                 Children [
@@ -358,6 +399,7 @@ pub fn quick_jump_and_rename_overlays_scene() -> impl Scene {
                 }
                 BackgroundColor({colors::PANEL_BG})
                 BorderColor::all(colors::PANEL_BORDER)
+                QuickJumpDialogCard
                 Pickable::default()
                 on(on_modal_card_swallow)
                 Children [
@@ -452,6 +494,7 @@ pub fn quick_jump_and_rename_overlays_scene() -> impl Scene {
                 }
                 BackgroundColor({colors::PANEL_BG})
                 BorderColor::all(colors::PANEL_BORDER)
+                QuickJumpDialogCard
                 Pickable::default()
                 on(on_modal_card_swallow)
                 Children [
@@ -699,6 +742,7 @@ fn jump_to_hit(
 fn handle_quick_jump_shortcuts(
     view_mode: Res<AppViewMode>,
     keys: Res<ButtonInput<KeyCode>>,
+    overlays: Option<Res<OverlayStack>>,
     q_vp: Query<&ComputedNode, With<GraphViewport>>,
     mut qj: ResMut<QuickJumpState>,
     mut rm: ResMut<RenameModalState>,
@@ -712,9 +756,12 @@ fn handle_quick_jump_shortcuts(
         cm.close();
         return;
     }
+    // With the shared widget layer active, Escape is routed through `OverlayStack` (topmost wins);
+    // the direct fallback only applies to hosts without `EditorWidgetsPlugin`.
+    let escape = overlays.is_none() && keys.just_pressed(KeyCode::Escape);
 
     if cm.kind.is_some() {
-        if keys.just_pressed(KeyCode::Escape) {
+        if escape {
             cm.close();
             return;
         }
@@ -726,7 +773,7 @@ fn handle_quick_jump_shortcuts(
     }
 
     if rm.target.is_some() {
-        if keys.just_pressed(KeyCode::Escape) {
+        if escape {
             rm.close();
             return;
         }
@@ -762,7 +809,7 @@ fn handle_quick_jump_shortcuts(
     if !qj.open {
         return;
     }
-    if keys.just_pressed(KeyCode::Escape) {
+    if escape {
         qj.close();
         return;
     }
@@ -785,6 +832,72 @@ fn handle_quick_jump_shortcuts(
     {
         jump_to_hit(&hit, &mut project, &mut view, &q_vp);
         qj.close();
+    }
+}
+
+fn quick_jump_overlay_open(
+    kind: QuickJumpOverlay,
+    qj: &QuickJumpState,
+    rm: &RenameModalState,
+    cm: &CreateModalState,
+) -> bool {
+    match kind {
+        QuickJumpOverlay::Palette => qj.open,
+        QuickJumpOverlay::Rename => rm.target.is_some(),
+        QuickJumpOverlay::Create => cm.kind.is_some(),
+    }
+}
+
+/// Keeps one [`QuickJumpOverlay`] proxy per open modal registered in [`OverlayStack`].
+/// Runs before `DialogOpenUpdateSet` so freshly spawned proxies exist when Escape is routed.
+fn sync_quick_jump_overlay_tokens(
+    mut commands: Commands,
+    stack: Option<ResMut<OverlayStack>>,
+    focus: Option<Res<InputFocus>>,
+    qj: Res<QuickJumpState>,
+    rm: Res<RenameModalState>,
+    cm: Res<CreateModalState>,
+    tokens: Query<(Entity, &QuickJumpOverlay)>,
+) {
+    let Some(mut stack) = stack else {
+        return;
+    };
+    for kind in [
+        QuickJumpOverlay::Palette,
+        QuickJumpOverlay::Rename,
+        QuickJumpOverlay::Create,
+    ] {
+        let open = quick_jump_overlay_open(kind, &qj, &rm, &cm);
+        let token = tokens.iter().find(|(_, k)| **k == kind).map(|(e, _)| e);
+        match (open, token) {
+            (true, None) => {
+                let entity = commands
+                    .spawn((kind, Name::new("QuickJumpOverlayProxy")))
+                    .observe(on_quick_jump_overlay_dismissed)
+                    .id();
+                stack.push(entity, focus.as_ref().and_then(|f| f.get()));
+            }
+            (false, Some(entity)) => {
+                stack.entries.retain(|entry| entry.entity != entity);
+                commands.entity(entity).despawn();
+            }
+            _ => {}
+        }
+    }
+}
+
+fn on_quick_jump_overlay_dismissed(
+    ev: On<OverlayDismissed>,
+    tokens: Query<&QuickJumpOverlay>,
+    mut qj: ResMut<QuickJumpState>,
+    mut rm: ResMut<RenameModalState>,
+    mut cm: ResMut<CreateModalState>,
+) {
+    match tokens.get(ev.entity) {
+        Ok(QuickJumpOverlay::Palette) => qj.close(),
+        Ok(QuickJumpOverlay::Rename) => rm.close(),
+        Ok(QuickJumpOverlay::Create) => cm.close(),
+        Err(_) => {}
     }
 }
 
@@ -1103,5 +1216,60 @@ fn sync_create_modal(
         editable.queue_edit(TextEdit::SelectAll);
         focus.set(input_e, FocusCause::Navigated);
         cm.pending_seed_focus = false;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::theme::ThemeTokenManaged;
+    use crate::ui::widgets::{EditorWidgetsPlugin, spawn_context_menu};
+    use bevy::window::PrimaryWindow;
+
+    #[test]
+    fn quick_jump_modals_respect_overlay_stack_escape_priority_and_carry_widget_styles() {
+        let mut app = App::new();
+        app.add_plugins((EditorWidgetsPlugin, QuickJumpPlugin))
+            .init_resource::<ButtonInput<KeyCode>>()
+            .insert_resource(AppViewMode::Workbench)
+            .insert_resource(EditorProject::load_embedded_demo())
+            .init_resource::<GraphCanvasView>();
+
+        app.world_mut().spawn((Window::default(), PrimaryWindow));
+        let backdrop = app.world_mut().spawn(QuickJumpModalRoot).id();
+        let card = app.world_mut().spawn(QuickJumpDialogCard).id();
+        assert!(app.world().get::<ThemeTokenManaged>(backdrop).is_some());
+        assert!(app.world().get::<ThemeTokenManaged>(card).is_some());
+        assert_eq!(
+            app.world().get::<WidgetStyle>(card).copied(),
+            Some(WidgetStyle::dialog())
+        );
+
+        // Open Quick Jump palette (`OverlayStack` depth = 1), then open a context menu on top (`depth = 2`).
+        app.world_mut()
+            .resource_mut::<QuickJumpState>()
+            .open_palette("ch".into());
+        app.update();
+        assert_eq!(app.world().resource::<OverlayStack>().entries.len(), 1);
+
+        let anchor = app.world_mut().spawn(Node::default()).id();
+        spawn_context_menu(app.world_mut(), anchor, Vec2::splat(32.0), vec![]);
+        assert_eq!(app.world().resource::<OverlayStack>().entries.len(), 2);
+
+        // First Escape dismisses ONLY the topmost context menu; Quick Jump palette stays open.
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::Escape);
+        app.update();
+        assert!(app.world().resource::<QuickJumpState>().open);
+        assert_eq!(app.world().resource::<OverlayStack>().entries.len(), 1);
+
+        // Second Escape closes Quick Jump palette.
+        let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+        keys.reset_all();
+        keys.press(KeyCode::Escape);
+        app.update();
+        assert!(!app.world().resource::<QuickJumpState>().open);
+        assert!(app.world().resource::<OverlayStack>().entries.is_empty());
     }
 }

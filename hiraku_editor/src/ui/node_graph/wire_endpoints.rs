@@ -330,7 +330,7 @@ pub(super) fn update_wire_endpoints(
     let pad_phys = (if active_motion { 120.0 } else { 24.0 }) * scale_factor;
     let reroute_offset_phys = REROUTE_WORLD_OFFSET_X * world_scale;
 
-    // Pass 0: Locate all Blender-style Reroute dots (one per multi-input target anchor),
+    // Pass 0: Locate all merge-junction Reroute dots (one per multi-input target anchor),
     // reading each world-space `GraphRerouteDot`'s exact same-frame `UiGlobalTransform` center.
     let mut reroute_dot_centers: std::collections::HashMap<(String, String), Vec2> =
         std::collections::HashMap::new();
@@ -491,7 +491,7 @@ pub(super) fn update_wire_endpoints(
     }
 
     // Group truncated edges by target channel `(target_node_id, target_script)`:
-    // - If a target has a Blender-style Reroute dot (`>= 2` incoming edges), the Reroute dot
+    // - If a target has a merge-junction Reroute dot (`>= 2` incoming edges), the Reroute dot
     //   itself displays the channel number `(1)` when collapsed, and clicking it splits out all
     //   incoming portals as fanned large pills curving straight into the Reroute dot!
     let mut target_channels: std::collections::BTreeMap<(String, String), Vec<usize>> =
@@ -538,7 +538,7 @@ pub(super) fn update_wire_endpoints(
 
             if has_reroute {
                 if !is_expanded {
-                    // Collapsed Reroute hub: render the small Blender Reroute dot `●` + trunk wire
+                    // Collapsed Reroute hub: render the small merge Reroute dot `●` + trunk wire
                     // into the card, AND extend a fading incoming stub + compact pill to its left
                     // (matching normal portal wires).
                     meta.accent = base_accent;
@@ -777,7 +777,7 @@ pub(super) fn update_wire_endpoints(
                     }
                     continue;
                 };
-                // Route normal fan-in wires smoothly into the target's Blender Reroute dot when present.
+                // Route normal fan-in wires smoothly into the target's merge Reroute dot when present.
                 let ch_key = (wire.target_node_id.clone(), wire.target_script.clone());
                 let dst_center = reroute_map
                     .get(&ch_key)
@@ -1271,7 +1271,7 @@ pub(super) fn update_wire_endpoints(
         }
     }
 
-    // Pass 4: Style world-space Blender Reroute dots without mutating `Node` after `UiSystems::Layout`
+    // Pass 4: Style world-space merge Reroute dots without mutating `Node` after `UiSystems::Layout`
     // (layout & `UiGlobalTransform` are driven in world space inside `GraphWorldLayer` before layout!).
     for (mut dot, mut bg, mut border, mut cursor, _) in &mut overlays.reroutes {
         let Some(rr) = reroute_map.get(&dot.target_channel_key) else {

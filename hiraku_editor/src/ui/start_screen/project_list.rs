@@ -4,13 +4,13 @@ use super::observers::{
     on_import_project_clicked, on_open_new_modal_clicked, on_project_row_press, on_project_row_over,
     on_project_row_out, on_star_button_press, on_remove_button_press,
 };
-use super::scene::spawn_settings_content;
+use super::settings::spawn_settings_content;
 use super::state::{
     HUB_BLUE_ACCENT, HubSyncState, HubIconCache, HubNavItem, HubProjectsView, HubSettingsView,
     HubStatusBanner, HubStatusBannerLabel, HubProjectsTableHeader, HubProjectsListContainer,
-    HubSettingsContainer, HubNewProjectModal, HubNewCustomCanvasRow, HubNewPreviewLabel,
-    HubNewModalErrorLabel, HubProjectRow, HubStarButton, HubRemoveButton, ModalResolutionChip,
-    active_palette,
+    HubSettingsContainer, HubSettingsKey, HubNewProjectModal, HubNewCustomCanvasRow,
+    HubNewPreviewLabel, HubNewModalErrorLabel, HubNewResolutionChips, HubProjectRow, HubStarButton,
+    HubRemoveButton, active_palette,
 };
 
 #[derive(SystemParam)]
@@ -24,7 +24,6 @@ pub(super) struct HubRebuildQueries<'w, 's> {
         (
             With<HubProjectsView>,
             Without<HubSettingsView>,
-            Without<HubNewProjectModal>,
             Without<HubNewCustomCanvasRow>,
             Without<HubStatusBanner>,
             Without<HubProjectsTableHeader>,
@@ -38,27 +37,13 @@ pub(super) struct HubRebuildQueries<'w, 's> {
         (
             With<HubSettingsView>,
             Without<HubProjectsView>,
-            Without<HubNewProjectModal>,
             Without<HubNewCustomCanvasRow>,
             Without<HubStatusBanner>,
             Without<HubProjectsTableHeader>,
             Without<HubNewModalErrorLabel>,
         ),
     >,
-    q_modal: Query<
-        'w,
-        's,
-        &'static mut Node,
-        (
-            With<HubNewProjectModal>,
-            Without<HubProjectsView>,
-            Without<HubSettingsView>,
-            Without<HubNewCustomCanvasRow>,
-            Without<HubStatusBanner>,
-            Without<HubProjectsTableHeader>,
-            Without<HubNewModalErrorLabel>,
-        ),
-    >,
+    q_modal_shell: Query<'w, 's, &'static mut DialogShell, With<HubNewProjectModal>>,
     q_custom_canvas_row: Query<
         'w,
         's,
@@ -67,7 +52,6 @@ pub(super) struct HubRebuildQueries<'w, 's> {
             With<HubNewCustomCanvasRow>,
             Without<HubProjectsView>,
             Without<HubSettingsView>,
-            Without<HubNewProjectModal>,
             Without<HubStatusBanner>,
             Without<HubProjectsTableHeader>,
             Without<HubNewModalErrorLabel>,
@@ -86,11 +70,9 @@ pub(super) struct HubRebuildQueries<'w, 's> {
             Without<HubNavItem>,
             Without<HubProjectsView>,
             Without<HubSettingsView>,
-            Without<HubNewProjectModal>,
             Without<HubNewCustomCanvasRow>,
             Without<HubProjectsTableHeader>,
             Without<HubNewModalErrorLabel>,
-            Without<ModalResolutionChip>,
         ),
     >,
     q_table_hdr: Query<
@@ -101,7 +83,6 @@ pub(super) struct HubRebuildQueries<'w, 's> {
             With<HubProjectsTableHeader>,
             Without<HubProjectsView>,
             Without<HubSettingsView>,
-            Without<HubNewProjectModal>,
             Without<HubNewCustomCanvasRow>,
             Without<HubStatusBanner>,
             Without<HubNewModalErrorLabel>,
@@ -135,7 +116,6 @@ pub(super) struct HubRebuildQueries<'w, 's> {
             With<HubNewModalErrorLabel>,
             Without<HubProjectsView>,
             Without<HubSettingsView>,
-            Without<HubNewProjectModal>,
             Without<HubNewCustomCanvasRow>,
             Without<HubStatusBanner>,
             Without<HubProjectsTableHeader>,
@@ -150,16 +130,7 @@ pub(super) struct HubRebuildQueries<'w, 's> {
             Without<HubNewPreviewLabel>,
         ),
     >,
-    q_modal_chips: Query<
-        'w,
-        's,
-        (
-            &'static ModalResolutionChip,
-            &'static mut BackgroundColor,
-            &'static mut BorderColor,
-        ),
-        (Without<HubNavItem>, Without<HubStatusBanner>),
-    >,
+    q_resolution_chips: Query<'w, 's, Entity, With<HubNewResolutionChips>>,
     q_list_container: Query<'w, 's, Entity, With<HubProjectsListContainer>>,
     q_settings_container: Query<'w, 's, Entity, With<HubSettingsContainer>>,
 }
@@ -179,6 +150,7 @@ pub(super) fn rebuild_hub_on_change(
 ) {
     if *view_mode != AppViewMode::Hub {
         sync.last_view_mode = Some(*view_mode);
+        sync.settings_key = None;
         return;
     }
     let theme_rev = theme.as_deref().map_or(0, |t| t.revision);
@@ -264,12 +236,11 @@ pub(super) fn rebuild_hub_on_change(
     }
 
     // 4. Sync New Project Modal visibility and dynamic labels.
-    if let Ok(mut modal_node) = ui.q_modal.single_mut() {
-        modal_node.display = if hub.new_modal_open {
-            Display::Flex
-        } else {
-            Display::None
-        };
+    // `sync_dialog_shells` derives the backdrop `Node::display` from `DialogShell::open`.
+    for mut shell in &mut ui.q_modal_shell {
+        if shell.open != hub.new_modal_open {
+            shell.open = hub.new_modal_open;
+        }
     }
     if hub.new_modal_open {
         if let Ok(mut row_node) = ui.q_custom_canvas_row.single_mut() {
@@ -307,18 +278,9 @@ pub(super) fn rebuild_hub_on_change(
                 }
             }
         }
-        for (&ModalResolutionChip(preset), mut bg, mut border) in &mut ui.q_modal_chips {
-            let active = hub.new_canvas_preset == preset;
-            bg.0 = if active {
-                palette.row_selected_bg
-            } else {
-                palette.graph_port_bg
-            };
-            *border = BorderColor::all(if active {
-                palette.row_selected_border
-            } else {
-                palette.panel_border
-            });
+        let selected = hub.new_canvas_preset.id();
+        for group in &ui.q_resolution_chips {
+            commands.queue(move |world: &mut World| set_segment_selection(world, group, selected));
         }
     }
 
@@ -362,12 +324,21 @@ pub(super) fn rebuild_hub_on_change(
         }
     }
 
-    // 6. Rebuild Settings view when active.
-    if hub.tab == HubTab::Settings
-        && let Ok(settings_ent) = ui.q_settings_container.single()
-    {
-        commands.entity(settings_ent).despawn_children();
-        spawn_settings_content(&mut commands, settings_ent, &hub.config, &palette);
+    // 6. Rebuild Settings view only when entering it or when localized / Hub-only inputs change.
+    if hub.tab != HubTab::Settings {
+        sync.settings_key = None;
+    } else if let Ok(settings_ent) = ui.q_settings_container.single() {
+        let key = HubSettingsKey {
+            container: settings_ent,
+            lang_revision: lang.revision,
+            projects_dir: hub.config.default_projects_dir.clone(),
+            canvas: hub.config.default_canvas_size,
+        };
+        if sync.settings_key.as_ref() != Some(&key) {
+            sync.settings_key = Some(key);
+            commands.entity(settings_ent).despawn_children();
+            spawn_settings_content(&mut commands, settings_ent, &hub.config, &palette);
+        }
     }
 }
 

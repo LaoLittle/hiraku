@@ -1,9 +1,10 @@
 use super::persistence::{non_empty_opt, save_settings_to_project, toggle_opt_bool};
 use super::state::{
-    AutoVoiceCycleChip, CanvasPresetBtn, DebandDitherChip, GamepadModeChip, PreferencesSectionBtn,
-    QuickFillCharVoiceChip, RemoveCharVoiceVolBtn, RemoveLangBtn, SetOriginalLangChip,
-    SettingsBoolToggle, SettingsFieldInput, SettingsFieldKey, SettingsTabBtn, StartupScriptChip,
-    TonemappingModeChip,
+    PreferencesSectionBtn, RemoveCharVoiceVolBtn, RemoveLangBtn, SettingsBoolToggle,
+    SettingsFieldInput, SettingsFieldKey, SettingsTab,
+};
+use super::tabs_general_dirs::{
+    AUTO_VOICE_CHOICES, DEBAND_CHOICES, TONEMAPPING_CHOICES, deband_id, tonemapping_id,
 };
 use super::*;
 
@@ -15,10 +16,32 @@ pub(super) fn on_settings_close_clicked(
     _: On<Activate>,
     mut project: ResMut<EditorProject>,
     mut state: ResMut<ProjectSettingsPanelState>,
+    mut shells: Query<&mut DialogShell, With<ProjectSettingsBackdrop>>,
+) {
+    close_preferences(&mut state, &mut project, &mut shells);
+}
+
+/// `DialogShell` close intent (Escape after `OverlayStack`, or programmatic).
+pub(super) fn on_preferences_dialog_close_requested(
+    _: On<DialogCloseRequested>,
+    mut project: ResMut<EditorProject>,
+    mut state: ResMut<ProjectSettingsPanelState>,
+    mut shells: Query<&mut DialogShell, With<ProjectSettingsBackdrop>>,
+) {
+    close_preferences(&mut state, &mut project, &mut shells);
+}
+
+pub(super) fn close_preferences(
+    state: &mut ProjectSettingsPanelState,
+    project: &mut EditorProject,
+    shells: &mut Query<&mut DialogShell, With<ProjectSettingsBackdrop>>,
 ) {
     state.open = false;
     project.show_project_settings = false;
     state.dirty = true;
+    for mut shell in shells {
+        shell.open = false;
+    }
 }
 
 pub(super) fn on_settings_reload_clicked(
@@ -39,22 +62,13 @@ pub(super) fn on_settings_save_clicked(
     save_settings_to_project(&mut state, &mut project);
 }
 
-pub(super) fn on_settings_tab_clicked(
-    mut press: On<PointerPress>,
-    q_tabs: Query<&SettingsTabBtn>,
-    mut state: ResMut<ProjectSettingsPanelState>,
-) {
-    if press.button != PointerButton::Primary {
-        return;
-    }
-    if let Ok(&SettingsTabBtn(tab)) = q_tabs.get(press.event_target()) {
-        if state.active_tab != tab {
-            let _ = state.apply_numeric_buffers();
-            state.active_tab = tab;
-            state.pending_scroll_top = true;
-            state.dirty = true;
-        }
-        press.propagate(false);
+pub(super) fn select_settings_tab(state: &mut ProjectSettingsPanelState, id: &str) {
+    if let Some(tab) = SettingsTab::from_id(id)
+        && state.active_tab != tab
+    {
+        let _ = state.apply_numeric_buffers();
+        state.active_tab = tab;
+        state.pending_scroll_top = true;
     }
 }
 
@@ -92,76 +106,41 @@ pub(super) fn on_preferences_section_clicked(
     }
 }
 
-pub(super) fn on_canvas_preset_clicked(
-    mut press: On<PointerPress>,
-    q_btns: Query<&CanvasPresetBtn>,
-    mut state: ResMut<ProjectSettingsPanelState>,
-) {
-    if press.button != PointerButton::Primary {
-        return;
-    }
-    if let Ok(&CanvasPresetBtn(preset)) = q_btns.get(press.event_target()) {
-        state.canvas_preset = preset;
-        if let Some((w, h)) = preset.dimensions() {
-            state.doc.canvas_size = Some([w, h]);
-            state.canvas_w_text = w.to_string();
-            state.canvas_h_text = h.to_string();
-        }
-        state.dirty = true;
-        press.propagate(false);
-    }
-}
-
-pub(super) fn on_startup_script_chip_clicked(
-    mut press: On<PointerPress>,
-    q_chips: Query<&StartupScriptChip>,
-    mut state: ResMut<ProjectSettingsPanelState>,
-) {
-    if press.button != PointerButton::Primary {
-        return;
-    }
-    if let Ok(StartupScriptChip(path)) = q_chips.get(press.event_target()) {
-        state.doc.startup = Some(path.clone());
-        state.doc.boot_startup = None;
-        state.dirty = true;
-        press.propagate(false);
-    }
-}
-
-pub(super) fn on_gamepad_mode_clicked(
-    mut press: On<PointerPress>,
-    q_chips: Query<&GamepadModeChip>,
-    mut state: ResMut<ProjectSettingsPanelState>,
-) {
-    if press.button != PointerButton::Primary {
-        return;
-    }
-    if let Ok(&mode) = q_chips.get(press.event_target()) {
-        let prev_cfg = state.doc.gamepad_navigation.config_or_default();
-        state.doc.gamepad_navigation = match mode {
-            GamepadModeChip::Disabled => GamepadNavigationDoc::Disabled,
-            GamepadModeChip::EnabledDefault => GamepadNavigationDoc::EnabledDefault,
-            GamepadModeChip::Custom => GamepadNavigationDoc::Custom(prev_cfg),
-        };
-        state.sync_buffers_from_doc();
-        state.dirty = true;
-        press.propagate(false);
-    }
-}
-
-pub(super) fn on_bool_toggle_clicked(
-    mut press: On<PointerPress>,
-    q_toggles: Query<&SettingsBoolToggle>,
-    mut state: ResMut<ProjectSettingsPanelState>,
-) {
-    if press.button != PointerButton::Primary {
-        return;
-    }
-    let Ok(&toggle) = q_toggles.get(press.event_target()) else {
+pub(super) fn select_canvas_preset(state: &mut ProjectSettingsPanelState, id: &str) {
+    let Some(preset) = CanvasSizePreset::ALL
+        .into_iter()
+        .find(|preset| preset.i18n_key() == id)
+    else {
         return;
     };
-    press.propagate(false);
+    state.canvas_preset = preset;
+    if let Some((w, h)) = preset.dimensions() {
+        state.doc.canvas_size = Some([w, h]);
+        state.canvas_w_text = w.to_string();
+        state.canvas_h_text = h.to_string();
+    }
+}
 
+pub(super) fn select_startup_script(state: &mut ProjectSettingsPanelState, path: &str) {
+    state.doc.startup = Some(path.to_string());
+    state.doc.boot_startup = None;
+}
+
+pub(super) fn select_gamepad_mode(state: &mut ProjectSettingsPanelState, id: &str) {
+    let prev_cfg = state.doc.gamepad_navigation.config_or_default();
+    state.doc.gamepad_navigation = match id {
+        "disabled" => GamepadNavigationDoc::Disabled,
+        "default" => GamepadNavigationDoc::EnabledDefault,
+        "custom" => GamepadNavigationDoc::Custom(prev_cfg),
+        _ => return,
+    };
+    state.sync_buffers_from_doc();
+}
+
+pub(super) fn apply_bool_toggle(
+    state: &mut ProjectSettingsPanelState,
+    toggle: SettingsBoolToggle,
+) {
     match toggle {
         SettingsBoolToggle::KeyboardFocus => {
             state.doc.keyboard_focus = !state.doc.keyboard_focus;
@@ -261,53 +240,26 @@ pub(super) fn on_bool_toggle_clicked(
             );
         }
     }
-    state.dirty = true;
 }
 
-pub(super) fn on_tonemapping_chip_clicked(
-    mut press: On<PointerPress>,
-    q_chips: Query<&TonemappingModeChip>,
-    mut state: ResMut<ProjectSettingsPanelState>,
-) {
-    if press.button != PointerButton::Primary {
-        return;
-    }
-    if let Ok(&TonemappingModeChip(mode)) = q_chips.get(press.event_target()) {
-        state.doc.rendering.tonemapping = mode;
-        state.dirty = true;
-        press.propagate(false);
-    }
-}
-
-pub(super) fn on_deband_dither_chip_clicked(
-    mut press: On<PointerPress>,
-    q_chips: Query<&DebandDitherChip>,
-    mut state: ResMut<ProjectSettingsPanelState>,
-) {
-    if press.button != PointerButton::Primary {
-        return;
-    }
-    if let Ok(&DebandDitherChip(value)) = q_chips.get(press.event_target()) {
-        state.doc.rendering.deband_dither = value;
-        state.dirty = true;
-        press.propagate(false);
-    }
-}
-
-pub(super) fn on_set_original_lang_clicked(
-    mut press: On<PointerPress>,
-    q_chips: Query<&SetOriginalLangChip>,
-    mut state: ResMut<ProjectSettingsPanelState>,
-) {
-    if press.button != PointerButton::Primary {
-        return;
-    }
-    if let Ok(SetOriginalLangChip(id)) = q_chips.get(press.event_target())
-        && let Some(ref mut loc) = state.doc.localization
+pub(super) fn select_tonemapping(state: &mut ProjectSettingsPanelState, id: &str) {
+    if let Some((mode, _)) = TONEMAPPING_CHOICES
+        .iter()
+        .find(|(mode, _)| tonemapping_id(*mode) == id)
     {
-        loc.original = id.clone();
-        state.dirty = true;
-        press.propagate(false);
+        state.doc.rendering.tonemapping = *mode;
+    }
+}
+
+pub(super) fn select_deband(state: &mut ProjectSettingsPanelState, id: &str) {
+    if let Some((value, _)) = DEBAND_CHOICES.iter().find(|(value, _)| deband_id(*value) == id) {
+        state.doc.rendering.deband_dither = *value;
+    }
+}
+
+pub(super) fn select_original_language(state: &mut ProjectSettingsPanelState, id: &str) {
+    if let Some(ref mut loc) = state.doc.localization {
+        loc.original = id.to_string();
     }
 }
 
@@ -350,18 +302,12 @@ pub(super) fn on_add_lang_clicked(_: On<Activate>, mut state: ResMut<ProjectSett
     }
 }
 
-pub(super) fn on_auto_voice_chip_clicked(
-    mut press: On<PointerPress>,
-    q_chips: Query<&AutoVoiceCycleChip>,
-    mut state: ResMut<ProjectSettingsPanelState>,
-) {
-    if press.button != PointerButton::Primary {
-        return;
-    }
-    if let Ok(AutoVoiceCycleChip(val)) = q_chips.get(press.event_target()) {
-        state.doc.user_preferences.reading.auto_voice = val.clone();
-        state.dirty = true;
-        press.propagate(false);
+pub(super) fn select_auto_voice(state: &mut ProjectSettingsPanelState, id: &str) {
+    if let Some((value, _)) = AUTO_VOICE_CHOICES
+        .iter()
+        .find(|(value, _)| value.unwrap_or("") == id)
+    {
+        state.doc.user_preferences.reading.auto_voice = value.map(ToString::to_string);
     }
 }
 
@@ -395,23 +341,12 @@ pub(super) fn on_add_char_voice_vol_clicked(_: On<Activate>, mut state: ResMut<P
     state.dirty = true;
 }
 
-pub(super) fn on_quick_fill_char_voice_clicked(
-    mut press: On<PointerPress>,
-    q_chips: Query<&QuickFillCharVoiceChip>,
-    mut state: ResMut<ProjectSettingsPanelState>,
-) {
-    if press.button != PointerButton::Primary {
-        return;
-    }
-    if let Ok(QuickFillCharVoiceChip(cid)) = q_chips.get(press.event_target()) {
-        state
-            .doc
-            .user_preferences
-            .character_voice_volumes
-            .insert(cid.clone(), 1.0);
-        state.dirty = true;
-        press.propagate(false);
-    }
+pub(super) fn quick_fill_char_voice(state: &mut ProjectSettingsPanelState, cid: &str) {
+    state
+        .doc
+        .user_preferences
+        .character_voice_volumes
+        .insert(cid.to_string(), 1.0);
 }
 
 pub(super) fn on_remove_char_voice_vol_clicked(
@@ -429,20 +364,22 @@ pub(super) fn on_remove_char_voice_vol_clicked(
     }
 }
 
-pub(super) fn on_settings_field_changed(
-    change: On<TextEditChange>,
-    focus: Res<InputFocus>,
-    q_inputs: Query<(&EditableText, &SettingsFieldInput)>,
+/// Live text edits from shared `TextField`s (`FieldSync` filters seeding and caret moves).
+pub(super) fn on_settings_field_committed(
+    ev: On<TextFieldCommitted>,
+    q_inputs: Query<&SettingsFieldInput>,
     mut state: ResMut<ProjectSettingsPanelState>,
 ) {
-    if state.pending_seed || focus.get() != Some(change.event_target()) {
-        return;
+    if let Ok(SettingsFieldInput(key)) = q_inputs.get(ev.entity) {
+        apply_settings_field(&mut state, key, ev.value.clone());
     }
-    let Ok((editable, SettingsFieldInput(key))) = q_inputs.get(change.event_target()) else {
-        return;
-    };
-    let val = editable.value().to_string();
+}
 
+pub(super) fn apply_settings_field(
+    state: &mut ProjectSettingsPanelState,
+    key: &SettingsFieldKey,
+    val: String,
+) {
     match key {
         SettingsFieldKey::Name => state.doc.name = non_empty_opt(&val),
         SettingsFieldKey::Id => state.doc.id = non_empty_opt(&val),

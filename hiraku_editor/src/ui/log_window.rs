@@ -12,9 +12,9 @@ use bevy::{
         constants::{fonts, size},
         controls::{ButtonVariant, FeathersToolButton},
     },
-    input::mouse::{MouseMotion, MouseScrollUnit, MouseWheel},
+    input::mouse::MouseMotion,
     input_focus::InputFocus,
-    picking::{cursor::EntityCursor, hover::HoverMap},
+    picking::cursor::EntityCursor,
     prelude::*,
     text::{EditableText, FontSourceTemplate},
     ui_widgets::Activate,
@@ -29,6 +29,7 @@ use crate::ui::multi_window::{
     DetachPanelButton, DetachPanelIcon, DetachablePanel, MultiWindowManager,
     on_toggle_detach_panel_clicked,
 };
+use crate::ui::widgets::{BoundaryPolicy, OverlayStack, ScrollAxis, ScrollContainer, ScrollExtent};
 use hiraku_engine::runtime_control::{RestartState, RuntimeControlStatus};
 
 pub const STATUS_BAR_HEIGHT: f32 = 24.0;
@@ -99,8 +100,18 @@ struct LogsActionsGroup;
 #[derive(Component, Default, Clone, Copy)]
 struct LogWindowFilterIcon;
 
+/// Log list viewport; wheel input is routed by the shared `ScrollContainer` observer.
 #[derive(Component, Default, Clone, Copy)]
+#[require(ScrollContainer = log_list_scroll())]
 struct LogWindowScrollArea;
+
+fn log_list_scroll() -> ScrollContainer {
+    ScrollContainer {
+        axis: ScrollAxis::Vertical,
+        boundary: BoundaryPolicy::Contain,
+        extent: ScrollExtent::Computed,
+    }
+}
 
 #[derive(Component, Default, Clone, Copy)]
 struct LogWindowListBody;
@@ -147,7 +158,7 @@ impl Plugin for LogWindowPlugin {
             Update,
             (
                 handle_log_window_shortcuts,
-                handle_log_window_drag_and_scroll,
+                handle_log_window_drag,
                 sync_status_bar_ui,
                 sync_log_window_ui,
             )
@@ -615,6 +626,7 @@ fn handle_log_window_shortcuts(
     keys: Res<ButtonInput<KeyCode>>,
     focus: Res<InputFocus>,
     editable: Query<(), Or<(With<EditableText>, With<crate::ui::script_editor::CodeEditorSurface>)>>,
+    overlays: Option<Res<OverlayStack>>,
     mut project: ResMut<EditorProject>,
 ) {
     if !project.log_window_open {
@@ -623,29 +635,24 @@ fn handle_log_window_shortcuts(
     if focus.get().is_some_and(|e| editable.contains(e)) {
         return;
     }
+    // An open dropdown / context menu / popover owns Escape first (topmost-only dismissal).
+    if overlays.is_some_and(|stack| stack.escaped_this_frame || !stack.entries.is_empty()) {
+        return;
+    }
     if keys.just_pressed(KeyCode::Escape) {
         project.set_log_window_open(false);
     }
 }
 
-fn handle_log_window_drag_and_scroll(
+fn handle_log_window_drag(
     project: Res<EditorProject>,
     multi_window: Res<MultiWindowManager>,
     mouse_buttons: Res<ButtonInput<MouseButton>>,
     mut motion: MessageReader<MouseMotion>,
-    mut wheel: MessageReader<MouseWheel>,
-    hover_map: Res<HoverMap>,
-    parents: Query<&ChildOf>,
     windows: Query<&Window, With<PrimaryWindow>>,
     mut state: ResMut<LogWindowState>,
     mut q_win: Query<&mut Node, With<FloatingLogWindow>>,
     mut q_header: Query<&mut EntityCursor, With<LogWindowHeader>>,
-    mut q_scroll: Query<
-        (Entity, &ComputedNode, &mut ScrollPosition),
-        With<LogWindowScrollArea>,
-    >,
-    q_body: Query<&ComputedNode, (With<LogWindowListBody>, Without<LogWindowScrollArea>)>,
-    mut redraw: MessageWriter<RequestRedraw>,
 ) {
     let mut mouse_delta = Vec2::ZERO;
     for ev in motion.read() {
@@ -694,45 +701,6 @@ fn handle_log_window_drag_and_scroll(
                 node.left = px(pos.x);
                 node.top = px(pos.y);
             }
-        }
-    }
-
-    if !project.log_window_open {
-        wheel.clear();
-        return;
-    }
-
-    let Ok((scroll_entity, scroll_computed, mut scroll_pos)) = q_scroll.single_mut() else {
-        return;
-    };
-    let mut delta_y = 0.0f32;
-    for ev in wheel.read() {
-        delta_y += match ev.unit {
-            MouseScrollUnit::Line => ev.y * 28.0,
-            MouseScrollUnit::Pixel => ev.y,
-        };
-    }
-    if delta_y.abs() < f32::EPSILON {
-        return;
-    }
-    let hovered = hover_map.values().any(|map| {
-        map.keys().any(|&ent| {
-            ent == scroll_entity || parents.iter_ancestors(ent).any(|a| a == scroll_entity)
-        })
-    });
-    if hovered {
-        let viewport_h =
-            (scroll_computed.size().y * scroll_computed.inverse_scale_factor() - 16.0).max(1.0);
-        let content_h = q_body
-            .single()
-            .ok()
-            .map(|b| b.size().y * b.inverse_scale_factor())
-            .unwrap_or(0.0);
-        let max_scroll = (content_h - viewport_h).max(0.0);
-        let next_y = (scroll_pos.y - delta_y).clamp(0.0, max_scroll);
-        if (next_y - scroll_pos.y).abs() > 0.01 {
-            scroll_pos.y = next_y;
-            redraw.write(RequestRedraw);
         }
     }
 }

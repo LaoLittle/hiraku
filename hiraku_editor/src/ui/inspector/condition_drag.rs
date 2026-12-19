@@ -2,9 +2,10 @@ use super::conditions::{active_condition_tree, commit_condition_tree_edit};
 use super::state::{
     ActiveConditionDrag, ConditionDragGhost, ConditionDragGhostText, ConditionDragHandle,
     ConditionDragState, ConditionDropGroupHighlight, ConditionDropKind, ConditionDropLine,
-    ConditionDropNode, InspectorDropdownState, InspectorState,
+    ConditionDropNode, InspectorState,
 };
 use crate::model::{CommandFields, EditorProject};
+use crate::ui::widgets::{OverlayDismissReason, OverlayStack, dismiss_overlay};
 use bevy::prelude::*;
 use bevy::window::{PrimaryWindow, RequestRedraw};
 
@@ -12,9 +13,10 @@ pub(super) fn on_condition_drag_handle_press(
     mut press: On<PointerPress>,
     q_handles: Query<&ConditionDragHandle>,
     windows: Query<&Window, With<PrimaryWindow>>,
+    stack: Option<Res<OverlayStack>>,
     mut drag: ResMut<ConditionDragState>,
-    mut dropdown: ResMut<InspectorDropdownState>,
     mut redraw: MessageWriter<RequestRedraw>,
+    mut commands: Commands,
 ) {
     if press.button != PointerButton::Primary {
         return;
@@ -30,9 +32,10 @@ pub(super) fn on_condition_drag_handle_press(
         .ok()
         .and_then(Window::cursor_position)
         .unwrap_or(Vec2::ZERO);
-    if dropdown.open {
-        dropdown.open = false;
-        dropdown.revision = dropdown.revision.wrapping_add(1);
+    if let Some(top) = stack.and_then(|s| s.top()) {
+        commands.queue(move |world: &mut World| {
+            dismiss_overlay(world, top, OverlayDismissReason::Programmatic);
+        });
     }
     drag.active = Some(ActiveConditionDrag {
         src_path: handle.path.clone(),

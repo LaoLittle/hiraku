@@ -51,9 +51,12 @@ fn preset_icon(preset: NewCommandPreset) -> Icon {
         NewCommandPreset::Variable
         | NewCommandPreset::GlobalVariable
         | NewCommandPreset::Assign => Icon::SlidersHorizontal,
+        NewCommandPreset::ProfileRead => Icon::FileText,
         NewCommandPreset::ProfileWrite => Icon::Save,
+        NewCommandPreset::SaveSlot => Icon::Save,
         NewCommandPreset::StorageSuspend => Icon::Package,
-        NewCommandPreset::ActionCall => Icon::Sparkles,
+        NewCommandPreset::ProjectFnCall => Icon::Code,
+        NewCommandPreset::SystemLog => Icon::FileText,
         NewCommandPreset::RawCode => Icon::Code,
         NewCommandPreset::CastActor => Icon::User,
         NewCommandPreset::ModuleImport => Icon::Link2,
@@ -69,8 +72,9 @@ fn preset_accent(preset: NewCommandPreset) -> Color {
 }
 
 pub(super) fn on_command_picker_filter_changed(
-    _: On<TextEditChange>,
-    q_input: Query<&EditableText, With<CommandPickerFilterInput>>,
+    ev: On<TextEditChange>,
+    focus: Res<InputFocus>,
+    mut q_input: Query<(&EditableText, &mut crate::ui::widgets::FieldSync), With<CommandPickerFilterInput>>,
     mut ctx_menu: ResMut<CommandContextMenuState>,
     mut redraw: MessageWriter<RequestRedraw>,
 ) {
@@ -80,10 +84,15 @@ pub(super) fn on_command_picker_filter_changed(
     if menu.pending_focus {
         return;
     }
-    let Ok(editable) = q_input.single() else {
+    let target = ev.event_target();
+    let Ok((editable, mut sync)) = q_input.get_mut(target) else {
         return;
     };
-    let val = editable.value().to_string();
+    let Some(val) =
+        crate::ui::widgets::should_emit_text_edit(target, editable, &mut sync, &focus)
+    else {
+        return;
+    };
     if menu.filter != val {
         menu.filter = val;
         menu.list_dirty = true;
@@ -116,7 +125,7 @@ pub(super) fn sync_command_picker_list_ui(
     mut commands: Commands,
     mut focus: ResMut<InputFocus>,
     mut ctx_menu: ResMut<CommandContextMenuState>,
-    mut q_input: Query<(Entity, &mut EditableText), With<CommandPickerFilterInput>>,
+    mut q_input: Query<(Entity, &mut EditableText, &mut crate::ui::widgets::FieldSync), With<CommandPickerFilterInput>>,
     q_cat_bar: Query<Entity, With<CommandPickerCategoryBar>>,
     mut q_scroll: Query<&mut ScrollPosition, With<CommandPickerScrollArea>>,
     q_list: Query<Entity, With<CommandPickerListContainer>>,
@@ -129,10 +138,9 @@ pub(super) fn sync_command_picker_list_ui(
     }
 
     if menu.pending_focus
-        && let Ok((input_e, mut editable)) = q_input.single_mut()
+        && let Ok((input_e, mut editable, mut sync)) = q_input.single_mut()
     {
-        editable.queue_edit(TextEdit::SelectAll);
-        editable.queue_edit(TextEdit::Insert(menu.filter.clone().into()));
+        crate::ui::widgets::seed_text_field(&mut editable, &mut sync, menu.filter.clone());
         focus.set(input_e, FocusCause::Navigated);
         menu.pending_focus = false;
     }
@@ -332,51 +340,5 @@ pub(super) fn sync_command_picker_list_ui(
             })
             .id();
         commands.entity(list_ent).add_child(empty);
-    }
-}
-
-pub(super) fn handle_command_picker_scroll(
-    hover_map: Res<HoverMap>,
-    mut wheel: MessageReader<MouseWheel>,
-    parents: Query<&ChildOf>,
-    mut q_scroll: Query<
-        (Entity, &ComputedNode, &mut ScrollPosition),
-        With<CommandPickerScrollArea>,
-    >,
-    q_list: Query<&ComputedNode, (With<CommandPickerListContainer>, Without<CommandPickerScrollArea>)>,
-    mut redraw: MessageWriter<RequestRedraw>,
-) {
-    let Ok((scroll_ent, scroll_comp, mut scroll_pos)) = q_scroll.single_mut() else {
-        return;
-    };
-    let mut delta_y = 0.0f32;
-    for ev in wheel.read() {
-        delta_y += match ev.unit {
-            MouseScrollUnit::Line => ev.y * 28.0,
-            MouseScrollUnit::Pixel => ev.y,
-        };
-    }
-    if delta_y.abs() < f32::EPSILON {
-        return;
-    }
-    let hovered = hover_map.values().any(|map| {
-        map.keys().any(|&ent| {
-            ent == scroll_ent || parents.iter_ancestors(ent).any(|a| a == scroll_ent)
-        })
-    });
-    if !hovered {
-        return;
-    }
-    let vp_h = (scroll_comp.size().y * scroll_comp.inverse_scale_factor()).max(1.0);
-    let content_h = q_list
-        .single()
-        .ok()
-        .map(|c| c.size().y * c.inverse_scale_factor())
-        .unwrap_or(0.0);
-    let max_scroll = (content_h - vp_h).max(0.0);
-    let next_y = (scroll_pos.y - delta_y).clamp(0.0, max_scroll);
-    if (next_y - scroll_pos.y).abs() > 0.01 {
-        scroll_pos.y = next_y;
-        redraw.write(RequestRedraw);
     }
 }

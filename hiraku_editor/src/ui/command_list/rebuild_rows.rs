@@ -562,7 +562,7 @@ pub(super) fn rebuild_command_list_on_change(
                         | CommandKind::Choice
                         | CommandKind::ChoiceOption
                         | CommandKind::Declaration
-                ) || matches!(item.fields, CommandFields::ScopedBlock { .. })
+                ) || matches!(item.fields, CommandFields::ScopedBlock(_))
                 {
                     active_block_stack.push((item.indent, item.kind));
                 }

@@ -1,7 +1,6 @@
 use super::components::{
-    CodeEditorSurface, FileContextMenuPopup, FileExplorerPane, FileExplorerScrollArea,
-    FileExplorerSearchInput, FileExplorerTreeList, FileTreeFileRow, FileTreeFolderNewFileBtn,
-    FileTreeFolderRow,
+    CodeEditorSurface, FileExplorerPane, FileExplorerSearchInput, FileExplorerTreeList,
+    FileTreeFileRow, FileTreeFolderNewFileBtn, FileTreeFolderRow,
 };
 use super::lsp::{diag_error_warn_counts, scan_project_hson_files};
 use super::state::{FileContextMenuState, ScriptContextMenuState, ScriptEditorState};
@@ -14,16 +13,13 @@ use crate::model::code_buffer::clamp_to_char_boundary;
 use crate::theme::{EditorPalette, ThemeManager, colors};
 use crate::ui::quick_jump::{CreateModalState, suggest_next_folder_path, suggest_next_script_path};
 use bevy::feathers::constants::fonts;
-use bevy::input::mouse::{MouseScrollUnit, MouseWheel};
 use bevy::input_focus::{FocusCause, InputFocus};
 use bevy::picking::cursor::EntityCursor;
-use bevy::picking::hover::HoverMap;
 use bevy::prelude::{
-    AlignItems, BackgroundColor, BorderColor, BorderRadius, ButtonInput, ChildOf, Children, Color,
-    Commands, CommandsSceneExt, ComputedNode, Display, Entity, EntityEvent, FlexDirection,
-    FontSize, JustifyContent, MessageReader, MessageWriter, MouseButton, Node, On, Overflow,
-    Pickable, PointerButton, PointerPress, Query, Res, ResMut, ScrollPosition, Text, TextColor,
-    TextFont, TextLayout, UiRect, Window, With, bsn, on, percent, px,
+    AlignItems, BackgroundColor, BorderColor, BorderRadius, ButtonInput, Children, Color, Commands,
+    CommandsSceneExt, Display, Entity, EntityEvent, FlexDirection, FontSize, JustifyContent,
+    MessageWriter, MouseButton, Node, On, Overflow, Pickable, PointerButton, PointerPress, Query,
+    Res, ResMut, Text, TextColor, TextFont, TextLayout, UiRect, Window, With, bsn, on, percent, px,
 };
 use bevy::text::{EditableText, FontSourceTemplate, TextEditChange};
 use bevy::ui_widgets::Activate;
@@ -591,38 +587,19 @@ pub(super) fn spawn_tree_node(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Handles File Explorer vertical splitter dragging; tree scrolling and context-menu outside-click
+/// dismissal are owned by `ScrollContainer` (`On<PointerScroll>`) and `ui::widgets::overlay`.
 pub(super) fn handle_explorer_splitter_and_scroll(
     workspace_tab: Res<WorkbenchWorkspaceTab>,
     buttons: Res<ButtonInput<MouseButton>>,
-    mut wheel: MessageReader<MouseWheel>,
     windows: Query<&Window, With<PrimaryWindow>>,
-    hover_map: Res<HoverMap>,
-    parents: Query<&ChildOf>,
-    q_ctx: Query<Entity, With<FileContextMenuPopup>>,
     mut q_pane: Query<&mut Node, With<FileExplorerPane>>,
-    mut q_scroll: Query<(Entity, &ComputedNode, &mut ScrollPosition), With<FileExplorerScrollArea>>,
     mut state: ResMut<ScriptEditorState>,
     mut redraw: MessageWriter<RequestRedraw>,
 ) {
     if *workspace_tab != WorkbenchWorkspaceTab::Script {
         state.dragging_splitter = false;
         return;
-    }
-
-    // Dismiss context menu when left-clicking anywhere outside the popup.
-    if state.context_menu.is_some() && buttons.just_pressed(MouseButton::Left) {
-        let over_ctx = q_ctx.single().ok().is_some_and(|ctx_ent| {
-            hover_map.values().any(|hits| {
-                hits.keys()
-                    .any(|&e| e == ctx_ent || parents.iter_ancestors(e).any(|a| a == ctx_ent))
-            })
-        });
-        if !over_ctx {
-            state.context_menu = None;
-            state.context_menu_dirty = true;
-            redraw.write(RequestRedraw);
-        }
     }
 
     if state.dragging_splitter {
@@ -640,35 +617,6 @@ pub(super) fn handle_explorer_splitter_and_scroll(
                 redraw.write(RequestRedraw);
             }
         }
-    }
-
-    let events: Vec<MouseWheel> = wheel.read().copied().collect();
-    if events.is_empty() || state.references_popup.open {
-        return;
-    }
-    let Ok((scroll_ent, computed, mut scroll_pos)) = q_scroll.single_mut() else {
-        return;
-    };
-    let hovered = hover_map.values().any(|hits| {
-        hits.keys()
-            .any(|&e| e == scroll_ent || parents.iter_ancestors(e).any(|a| a == scroll_ent))
-    });
-    if !hovered {
-        return;
-    }
-    let mut dy = 0.0f32;
-    for ev in events {
-        dy += match ev.unit {
-            MouseScrollUnit::Line => ev.y * 34.0,
-            MouseScrollUnit::Pixel => ev.y,
-        };
-    }
-    let inv = computed.inverse_scale_factor();
-    let max_y = ((computed.content_size().y - computed.size().y) * inv).max(0.0);
-    let next_y = (scroll_pos.y - dy).clamp(0.0, max_y);
-    if (next_y - scroll_pos.y).abs() > 0.01 {
-        scroll_pos.y = next_y;
-        redraw.write(RequestRedraw);
     }
 }
 

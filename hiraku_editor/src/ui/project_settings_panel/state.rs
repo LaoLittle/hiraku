@@ -45,6 +45,21 @@ impl SettingsTab {
             Self::Preferences => tr("project_settings.tab_preferences"),
         }
     }
+
+    /// Stable `SegmentChip` id used by the shared tab chips.
+    pub(super) const fn id(self) -> &'static str {
+        match self {
+            Self::General => "general",
+            Self::Directories => "directories",
+            Self::InputPrinter => "input_printer",
+            Self::Localization => "localization",
+            Self::Preferences => "preferences",
+        }
+    }
+
+    pub(super) fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|tab| tab.id() == id)
+    }
 }
 
 /// Resource storing draft edits and active section for the unified Preferences window.
@@ -86,7 +101,6 @@ pub struct ProjectSettingsPanelState {
     pub(super) status_is_error: bool,
     pub dirty: bool,
     pub(super) startup_chips_dirty: bool,
-    pub(super) pending_seed: bool,
     pub(super) pending_scroll_top: bool,
     pub(super) last_synced_icon_revision: u64,
     pub(super) last_hub_revision: u64,
@@ -248,12 +262,6 @@ pub(super) struct ProjectSettingsStatusText;
 #[derive(Component, Default, Clone, Copy)]
 pub(super) struct StartupScriptChipsContainer;
 
-#[derive(Component, Clone, Copy)]
-pub(super) struct SettingsTabBtn(pub(super) SettingsTab);
-
-#[derive(Component, Clone)]
-pub(super) struct InitialSettingsFieldValue(pub(super) String);
-
 #[derive(Component, Clone)]
 pub(super) struct SettingsFieldInput(pub(super) SettingsFieldKey);
 
@@ -303,12 +311,6 @@ pub(super) enum SettingsFieldKey {
 }
 
 #[derive(Component, Clone, Copy)]
-pub(super) struct CanvasPresetBtn(pub(super) CanvasSizePreset);
-
-#[derive(Component, Clone)]
-pub(super) struct StartupScriptChip(pub(super) String);
-
-#[derive(Component, Clone, Copy)]
 pub(super) enum SettingsBoolToggle {
     KeyboardFocus,
     RenderingHdr,
@@ -336,29 +338,8 @@ pub(super) enum SettingsBoolToggle {
 }
 
 #[derive(Component, Clone, Copy)]
-pub(super) struct TonemappingModeChip(pub(super) hiraku_engine::TonemappingMode);
-
-#[derive(Component, Clone, Copy)]
-pub(super) struct DebandDitherChip(pub(super) Option<bool>);
-
-#[derive(Component, Clone, Copy)]
-pub(super) enum GamepadModeChip {
-    Disabled,
-    EnabledDefault,
-    Custom,
-}
-
-#[derive(Component, Clone)]
-pub(super) struct SetOriginalLangChip(pub(super) String);
-
-#[derive(Component, Clone, Copy)]
 pub(super) struct RemoveLangBtn(pub(super) usize);
 
 #[derive(Component, Clone)]
 pub(super) struct RemoveCharVoiceVolBtn(pub(super) String);
 
-#[derive(Component, Clone)]
-pub(super) struct QuickFillCharVoiceChip(pub(super) String);
-
-#[derive(Component, Clone)]
-pub(super) struct AutoVoiceCycleChip(pub(super) Option<String>);

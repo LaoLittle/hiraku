@@ -1,3 +1,5 @@
+use crate::model::authoring::{SignatureSpec, engine_catalog};
+use hiraku_engine::authoring::{ScriptDomain, script_api};
 use hiraku_lsp::{BuiltinLibraryFile, CompletionKind, CompletionSymbol, builtin_uri_for_name};
 use hiraku_script::{FunctionSignature, ScriptType, SymbolManifest};
 use std::collections::{BTreeMap, BTreeSet};
@@ -107,11 +109,50 @@ pub(super) fn format_native_signature(
     }
 }
 
+fn sanitize_catalog_type(raw: &str, mark_optional: bool) -> String {
+    let trimmed = raw.trim();
+    let normalized = if trimmed.starts_with('{') && trimmed.ends_with('}') {
+        "Record".to_string()
+    } else {
+        trimmed.to_string()
+    };
+    if mark_optional && !normalized.ends_with('?') {
+        format!("{normalized}?")
+    } else {
+        normalized
+    }
+}
+
+fn format_catalog_signature(name: &str, sig: &SignatureSpec, trailing_block: bool) -> String {
+    let type_params = if sig.type_parameters.is_empty() {
+        String::new()
+    } else {
+        format!("<{}>", sig.type_parameters.join(", "))
+    };
+    let mut params: Vec<String> = sig
+        .params
+        .iter()
+        .map(|p| sanitize_catalog_type(p.ty.as_str(), p.optional && !p.nullable))
+        .collect();
+    if trailing_block {
+        params.push("() -> ()".to_string());
+    }
+    if let Some(var) = &sig.variadic {
+        params.push(format!("...{}", sanitize_catalog_type(var.as_str(), false)));
+    }
+    let ret = sanitize_catalog_type(sig.return_type.as_str(), false);
+    if ret == "()" || ret == "Unit" {
+        format!("fn {name}{type_params}({})", params.join(", "))
+    } else {
+        format!("fn {name}{type_params}({}) -> {ret}", params.join(", "))
+    }
+}
+
 pub(super) fn build_host_builtin_sources() -> Vec<BuiltinLibraryFile> {
     let mut seen: BTreeSet<String> = BTreeSet::new();
     let mut out = Vec::new();
     for is_ui in [false, true] {
-        let api = hiraku_engine::authoring::script_api(is_ui);
+        let api = script_api(is_ui);
         for src in api.sources {
             let uri = if src.path.ends_with("/ui/widgets.hks") {
                 builtin_uri_for_name("ui.hks")
@@ -134,10 +175,12 @@ pub(super) fn build_host_completion_symbols() -> Vec<CompletionSymbol> {
         map.entry(sym.name.clone()).or_insert(sym);
     }
 
-    // 1. Extract engine Story & UI stdlib `.hks` symbols (with automatically extracted `///`
-    //    and `/** ... */` doc comments) and typed native signatures from the manifest.
+    // 1. Extract engine Story & UI stdlib `.hks` symbols (preserving `///` and `/** ... */` doc
+    //    comments), plus manifest property accessors (`::get#`/`::set#`) and receiver-bound
+    //    helpers (`String.*` and implicit-receiver DSL blocks like `option`) not modeled as
+    //    standalone domain operations in `EngineCatalog`.
     for is_ui in [false, true] {
-        let api = hiraku_engine::authoring::script_api(is_ui);
+        let api = script_api(is_ui);
         for src in &api.sources {
             for sym in hiraku_lsp::completion::exported_symbols_for_module(
                 src.namespace.as_deref(),
@@ -183,30 +226,33 @@ pub(super) fn build_host_completion_symbols() -> Vec<CompletionSymbol> {
             if name.contains('#') || name.contains("::") {
                 continue;
             }
-            if let Some(sig) = api.manifest.signature(id)
-                && matches!(sig.receiver, Some(ScriptType::String))
-            {
-                let qualified = format!("String.{name}");
-                let detail = format_native_signature(&qualified, sig, syms);
-                map.entry(qualified.clone()).or_insert(CompletionSymbol {
-                    name: qualified,
-                    detail,
+            if let Some(sig) = api.manifest.signature(id) {
+                if matches!(sig.receiver, Some(ScriptType::String)) {
+                    let qualified = format!("String.{name}");
+                    let detail = format_native_signature(&qualified, sig, syms);
+                    map.entry(qualified.clone()).or_insert(CompletionSymbol {
+                        name: qualified,
+                        detail,
+                        kind: CompletionKind::Function,
+                        documentation: None,
+                    });
+                } else if sig.receiver.is_some() {
+                    let detail = format_native_signature(name, sig, syms);
+                    map.entry(name.to_string()).or_insert(CompletionSymbol {
+                        name: name.to_string(),
+                        detail,
+                        kind: CompletionKind::Function,
+                        documentation: None,
+                    });
+                }
+            } else {
+                map.entry(name.to_string()).or_insert(CompletionSymbol {
+                    name: name.to_string(),
+                    detail: format!("fn {name}(...)"),
                     kind: CompletionKind::Function,
                     documentation: None,
                 });
-                continue;
             }
-            let detail = api
-                .manifest
-                .signature(id)
-                .map(|sig| format_native_signature(name, sig, syms))
-                .unwrap_or_else(|| format!("fn {name}(...)"));
-            map.entry(name.to_string()).or_insert(CompletionSymbol {
-                name: name.to_string(),
-                detail,
-                kind: CompletionKind::Function,
-                documentation: None,
-            });
         }
         for selector in api.manifest.selectors() {
             if selector.starts_with("intrinsics") || selector.contains('#') {
@@ -217,78 +263,87 @@ pub(super) fn build_host_completion_symbols() -> Vec<CompletionSymbol> {
                     if method.contains('#') || method.contains("::") {
                         continue;
                     }
-                    let qualified = format!("{selector}.{method}");
-                    let detail = api
-                        .manifest
-                        .signature(id)
-                        .map(|sig| format_native_signature(&qualified, sig, syms))
-                        .unwrap_or_else(|| format!("fn {qualified}(...)"));
-                    map.entry(qualified.clone()).or_insert(CompletionSymbol {
-                        name: qualified,
-                        detail,
-                        kind: CompletionKind::Function,
-                        documentation: None,
-                    });
+                    let sig = api.manifest.signature(id);
+                    if sig.is_none_or(|s| s.receiver.is_some()) {
+                        let qualified = format!("{selector}.{method}");
+                        let detail = sig
+                            .map(|s| format_native_signature(&qualified, s, syms))
+                            .unwrap_or_else(|| format!("fn {qualified}(...)"));
+                        map.entry(qualified.clone()).or_insert(CompletionSymbol {
+                            name: qualified,
+                            detail,
+                            kind: CompletionKind::Function,
+                            documentation: None,
+                        });
+                    }
                 }
             }
         }
     }
 
-    // 2. Register fluent constructors and their builder methods (e.g. `char.pose`, `bg.fade`)
-    //    so dot-completion after `char("hero").` or `char("hero").pose("smile").` works out of the box!
-    //    Preserve any doc comments already extracted from `.hks` stdlib declarations (e.g. `Actor.*`).
-    let schema = hiraku_engine::authoring::fluent_api_schema();
-    for ctor in &schema.constructors {
-        let params: Vec<String> = ctor
-            .params
-            .iter()
-            .map(|p| format_fluent_param_type(&p.kind, p.optional))
-            .collect();
-        let detail = format!(
-            "fn {}({}) -> {}",
-            ctor.callee,
-            params.join(", "),
-            ctor.builder_type
-        );
-        let existing_doc = map
-            .get(&ctor.callee)
-            .and_then(|s| s.documentation.clone());
-        let existing_detail = map
-            .get(&ctor.callee)
-            .filter(|s| s.documentation.is_some())
-            .map(|s| s.detail.clone());
-        map.insert(
-            ctor.callee.clone(),
-            CompletionSymbol {
-                name: ctor.callee.clone(),
-                detail: existing_detail.unwrap_or(detail),
-                kind: CompletionKind::Function,
-                documentation: existing_doc,
-            },
-        );
-        if let Some(builder) = schema.builder(&ctor.builder_type) {
-            for m in &builder.methods {
-                let m_params: Vec<String> = m
-                    .params
-                    .iter()
-                    .map(|p| format_fluent_param_type(&p.kind, p.optional))
-                    .collect();
-                let m_detail =
-                    format!("fn {}({}) -> {}", m.name, m_params.join(", "), m.return_type);
-                let qualified = format!("{}.{}", ctor.callee, m.name);
-                // Inherit extracted `.hks` docs from `Actor.<method>` when the constructor is `char`.
-                let inherited = if ctor.callee == "char" {
-                    map.get(&format!("Actor.{}", m.name)).cloned()
-                } else {
-                    None
-                };
-                map.entry(qualified.clone()).or_insert(CompletionSymbol {
-                    name: qualified,
-                    detail: inherited
-                        .as_ref()
-                        .map_or(m_detail, |s| s.detail.clone()),
+    // 2. Delegate all Story & UI domain operations, fluent constructors, and builder methods
+    //    to the shared `model::authoring::engine_catalog()`, preserving extracted `.hks` docs.
+    let catalog = engine_catalog();
+    for domain in [ScriptDomain::Story, ScriptDomain::Ui] {
+        for op in catalog.operations_for_domain(domain) {
+            let detail = format_catalog_signature(
+                &op.callee,
+                &op.signature,
+                op.execution.requires_trailing_block,
+            );
+            if let Some(ctor_id) = op.constructor
+                && let Some(ctor) = catalog.constructor(ctor_id)
+            {
+                let existing_doc = map
+                    .get(&ctor.callee)
+                    .and_then(|s| s.documentation.clone());
+                let existing_detail = map
+                    .get(&ctor.callee)
+                    .filter(|s| s.documentation.is_some())
+                    .map(|s| s.detail.clone());
+                map.insert(
+                    ctor.callee.clone(),
+                    CompletionSymbol {
+                        name: ctor.callee.clone(),
+                        detail: existing_detail.unwrap_or(detail),
+                        kind: CompletionKind::Function,
+                        documentation: existing_doc,
+                    },
+                );
+                if let Some(builder) = catalog.builder_by_name(&ctor.builder_type) {
+                    for m in &builder.methods {
+                        let m_detail = format_catalog_signature(&m.name, &m.signature, false);
+                        let qualified = format!("{}.{}", ctor.callee, m.name);
+                        // Inherit extracted `.hks` docs from `Actor.<method>` when constructor is `char`.
+                        let inherited = if ctor.callee == "char" {
+                            map.get(&format!("Actor.{}", m.name)).cloned()
+                        } else {
+                            None
+                        };
+                        map.entry(qualified.clone()).or_insert(CompletionSymbol {
+                            name: qualified,
+                            detail: inherited
+                                .as_ref()
+                                .map_or_else(|| m_detail.clone(), |s| s.detail.clone()),
+                            kind: CompletionKind::Function,
+                            documentation: inherited.and_then(|s| s.documentation),
+                        });
+                        let builder_qualified = format!("{}.{}", builder.type_name, m.name);
+                        map.entry(builder_qualified.clone())
+                            .or_insert(CompletionSymbol {
+                                name: builder_qualified,
+                                detail: m_detail,
+                                kind: CompletionKind::Function,
+                                documentation: None,
+                            });
+                    }
+                }
+            } else {
+                map.entry(op.callee.clone()).or_insert(CompletionSymbol {
+                    name: op.callee.clone(),
+                    detail,
                     kind: CompletionKind::Function,
-                    documentation: inherited.and_then(|s| s.documentation),
+                    documentation: None,
                 });
             }
         }
@@ -322,32 +377,4 @@ pub(super) fn build_host_completion_symbols() -> Vec<CompletionSymbol> {
     }
 
     map.into_values().collect()
-}
-
-pub(super) fn format_fluent_param_type(
-    kind: &hiraku_engine::authoring::FluentParamKind,
-    optional: bool,
-) -> String {
-    use hiraku_engine::authoring::FluentParamKind;
-    let base: String = match kind {
-        FluentParamKind::String { .. } => "String".into(),
-        FluentParamKind::Float => "Float".into(),
-        FluentParamKind::Int => "Int".into(),
-        FluentParamKind::Bool => "Bool".into(),
-        FluentParamKind::Duration => "Duration".into(),
-        FluentParamKind::Enum { enum_names } => {
-            if enum_names.is_empty() {
-                "Enum".into()
-            } else {
-                enum_names.join(" | ")
-            }
-        }
-        FluentParamKind::Handle { type_name } => type_name.clone(),
-        FluentParamKind::Any => "Any".into(),
-    };
-    if optional {
-        format!("{base}?")
-    } else {
-        base
-    }
 }

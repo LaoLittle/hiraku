@@ -419,20 +419,13 @@ pub(super) fn on_select_motion_press(
     }
 }
 
-pub(super) fn on_select_category_press(
-    mut press: On<PointerPress>,
-    chips: Query<&SelectPoseCategoryChip>,
+pub(super) fn on_select_category_segment(
+    ev: On<SegmentSelected>,
     mut state: ResMut<CharacterPreviewState>,
 ) {
-    if press.button != PointerButton::Primary {
-        return;
-    }
-    if let Ok(chip) = chips.get(press.event_target()) {
-        if state.selected_pose_category != chip.0 {
-            state.selected_pose_category = chip.0.clone();
-            state.ui_dirty = true;
-        }
-        press.propagate(false);
+    if state.selected_pose_category != ev.selected_id {
+        state.selected_pose_category = ev.selected_id.clone();
+        state.ui_dirty = true;
     }
 }
 
@@ -477,30 +470,43 @@ pub(super) fn on_remove_pose_chip_press(
 pub(super) fn on_toggle_char_snippet_drawer(
     mut press: On<PointerPress>,
     mut state: ResMut<CharacterPreviewState>,
-    mut q_box: Query<&mut Node, With<CharSnippetCollapsibleBox>>,
+    mut q_drawer: Query<(Entity, &mut CollapsibleSection), With<CharSnippetDrawer>>,
+    mut q_box: Query<&mut Node, (With<CharSnippetCollapsibleBox>, With<CollapsibleSectionBody>)>,
     mut q_chev: Query<&mut Text, With<CharSnippetChevron>>,
+    mut commands: Commands,
     mut redraw: MessageWriter<RequestRedraw>,
 ) {
     if press.button != PointerButton::Primary {
         return;
     }
-    state.snippet_expanded = !state.snippet_expanded;
+    press.propagate(false);
+    let expanded = match q_drawer.single_mut() {
+        Ok((drawer, mut section)) => {
+            section.expanded = !section.expanded;
+            commands.trigger(SectionToggled {
+                entity: drawer,
+                expanded: section.expanded,
+            });
+            section.expanded
+        }
+        Err(_) => !state.snippet_expanded,
+    };
+    state.snippet_expanded = expanded;
     if let Ok(mut style) = q_box.single_mut() {
-        style.display = if state.snippet_expanded {
+        style.display = if expanded {
             Display::Flex
         } else {
             Display::None
         };
     }
     if let Ok(mut chev) = q_chev.single_mut() {
-        chev.0 = String::from(if state.snippet_expanded {
+        chev.0 = String::from(if expanded {
             Icon::ChevronDown.unicode()
         } else {
             Icon::ChevronRight.unicode()
         });
     }
     redraw.write(RequestRedraw);
-    press.propagate(false);
 }
 
 pub(super) fn on_copy_char_snippet(

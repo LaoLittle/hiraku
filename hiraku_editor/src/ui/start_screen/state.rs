@@ -40,12 +40,30 @@ impl CanvasSizePreset {
     }
 
     pub fn label(self) -> String {
+        tr(self.i18n_key())
+    }
+
+    pub const fn i18n_key(self) -> &'static str {
         match self {
-            Self::P720 => tr("new_project.preset_720p"),
-            Self::P1080 => tr("new_project.preset_1080p"),
-            Self::P2160 => tr("new_project.preset_2160p"),
-            Self::Custom => tr("new_project.preset_custom"),
+            Self::P720 => "new_project.preset_720p",
+            Self::P1080 => "new_project.preset_1080p",
+            Self::P2160 => "new_project.preset_2160p",
+            Self::Custom => "new_project.preset_custom",
         }
+    }
+
+    /// Stable segment id used by segmented chip groups.
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::P720 => "720p",
+            Self::P1080 => "1080p",
+            Self::P2160 => "2160p",
+            Self::Custom => "custom",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|p| p.id() == id)
     }
 }
 
@@ -166,6 +184,18 @@ pub(super) struct HubSyncState {
     pub(super) last_lang_revision: u64,
     pub(super) last_theme_revision: u64,
     pub(super) last_view_mode: Option<AppViewMode>,
+    /// Inputs the Settings view was last built from; `None` forces a rebuild.
+    pub(super) settings_key: Option<HubSettingsKey>,
+}
+
+/// Settings cards are rebuilt only when localized labels or Hub-only values change;
+/// shared preference cards keep themselves in sync otherwise.
+#[derive(Clone, PartialEq)]
+pub(super) struct HubSettingsKey {
+    pub(super) container: Entity,
+    pub(super) lang_revision: u64,
+    pub(super) projects_dir: PathBuf,
+    pub(super) canvas: (u32, u32),
 }
 
 #[derive(Resource, Default)]
@@ -234,8 +264,23 @@ pub(super) struct HubProjectsListContainer;
 #[derive(Component, Default, Clone, Copy)]
 pub(super) struct HubSettingsContainer;
 
+/// New Project backdrop root. Visibility and Escape are owned by [`DialogShell`].
 #[derive(Component, Default, Clone, Copy)]
+#[require(DialogShell = DialogShell {
+    host: DialogHost::InWindow,
+    open: false,
+    close_on_backdrop: false,
+    close_on_escape: true,
+})]
 pub(super) struct HubNewProjectModal;
+
+/// Slot that receives the canvas preset segmented chips once spawned.
+#[derive(Component, Default, Clone, Copy)]
+pub(super) struct HubNewResolutionSlot;
+
+/// Segmented chip group holding the New Project canvas presets.
+#[derive(Component, Default, Clone, Copy)]
+pub(super) struct HubNewResolutionChips;
 
 #[derive(Component, Default, Clone, Copy)]
 pub(super) struct HubNewNameInput;
@@ -269,9 +314,6 @@ pub(super) struct HubStarButton(pub(super) PathBuf);
 
 #[derive(Component, Default, Clone)]
 pub(super) struct HubRemoveButton(pub(super) PathBuf);
-
-#[derive(Component, Default, Clone, Copy)]
-pub(super) struct ModalResolutionChip(pub(super) CanvasSizePreset);
 
 #[derive(Component, Default, Clone, Copy)]
 pub struct SettingsLanguageChip(pub EditorLanguage);

@@ -217,3 +217,176 @@ fn wire_bezier_handles_and_stub_cutoffs_are_strictly_zoom_invariant() {
     assert!((w_max - 3.8).abs() < 1e-4);
     assert!(w_min < w_mid && w_mid < w_max);
 }
+
+#[test]
+fn detached_graph_context_menu_clamps_to_secondary_window_blocks_wheel_zoom_and_consumes_escape() {
+    use super::super::components::{
+        GraphContextMenuOverlay, GraphContextMenuRoot, GraphViewport,
+    };
+    use super::super::context_menu::rebuild_context_menu_on_change;
+    use super::super::gestures_camera::handle_graph_pan_zoom_and_node_drag;
+    use super::super::shortcuts::handle_graph_shortcuts;
+    use super::super::state::{ContextMenuTarget, GraphContextMenuState, GraphSyncState};
+    use crate::model::{EditorProject, GraphScope};
+    use crate::ui::multi_window::{
+        DetachablePanel, DetachedWindowInfo, MultiWindowManager,
+    };
+    use crate::ui::widgets::{EditorWidgetsPlugin, Overlay, OverlayStack, VIEWPORT_MARGIN};
+    use bevy::input::mouse::{MouseMotion, MouseScrollUnit, MouseWheel};
+    use bevy::input::touch::TouchPhase;
+    use bevy::picking::backend::HitData;
+    use bevy::picking::hover::HoverMap;
+    use bevy::picking::pointer::PointerId;
+    use bevy::ui::UiGlobalTransform;
+    use bevy::window::{PrimaryWindow, RequestRedraw, WindowResolution};
+
+    let mut app = App::new();
+    app.add_plugins(EditorWidgetsPlugin)
+        .init_resource::<ButtonInput<KeyCode>>()
+        .init_resource::<ButtonInput<MouseButton>>()
+        .init_resource::<HoverMap>()
+        .init_resource::<Messages<MouseMotion>>()
+        .init_resource::<Messages<MouseWheel>>()
+        .init_resource::<Messages<RequestRedraw>>()
+        .init_resource::<MultiWindowManager>()
+        .init_resource::<GraphCanvasView>()
+        .init_resource::<GraphSyncState>()
+        .init_resource::<GraphContextMenuState>();
+
+    let mut project = EditorProject::load_embedded_demo();
+    let any_script = project.documents.keys().next().cloned().unwrap();
+    project.enter_script_scope(any_script);
+    assert!(matches!(project.graph_scope, GraphScope::Script(_)));
+    app.insert_resource(project);
+
+    // Large primary window (1600x900) vs compact 2.0x HiDPI secondary NodeGraph window (400x300 logical).
+    app.world_mut().spawn((
+        Window {
+            resolution: WindowResolution::new(1600, 900),
+            ..default()
+        },
+        PrimaryWindow,
+    ));
+    let sec_cam = app.world_mut().spawn_empty().id();
+    let sec_win = app
+        .world_mut()
+        .spawn(Window {
+            resolution: WindowResolution::new(800, 600).with_scale_factor_override(2.0),
+            ..default()
+        })
+        .id();
+    let vp = app
+        .world_mut()
+        .spawn((
+            GraphViewport,
+            Node::default(),
+            ComputedNode::default(),
+            UiGlobalTransform::default(),
+            UiTargetCamera(sec_cam),
+        ))
+        .id();
+    let anchor = app
+        .world_mut()
+        .spawn((ChildOf(vp), GraphContextMenuOverlay, Node::default()))
+        .id();
+    app.world_mut()
+        .resource_mut::<MultiWindowManager>()
+        .detached
+        .insert(
+            DetachablePanel::NodeGraph,
+            DetachedWindowInfo {
+                window: sec_win,
+                camera: sec_cam,
+                shell_root: vp,
+                panel_root: vp,
+                transferred_header: None,
+            },
+        );
+
+    app.add_systems(
+        Update,
+        (
+            rebuild_context_menu_on_change,
+            handle_graph_shortcuts,
+            handle_graph_pan_zoom_and_node_drag,
+        )
+            .chain(),
+    );
+
+    // Open a context menu way past the 400x300 logical secondary window bounds.
+    app.world_mut()
+        .resource_mut::<GraphContextMenuState>()
+        .open_at(Vec2::new(395.0, 290.0), Vec2::ZERO, ContextMenuTarget::Canvas);
+    app.update();
+
+    let (menu_root, overlay) = app
+        .world_mut()
+        .query_filtered::<(Entity, &Overlay), With<GraphContextMenuRoot>>()
+        .single(app.world())
+        .expect("graph context menu overlay spawned");
+    let menu_root = menu_root;
+    let panel_ent = overlay.panel;
+    assert_eq!(overlay.anchor, anchor);
+    assert_eq!(
+        app.world().get::<UiTargetCamera>(menu_root).unwrap().0,
+        sec_cam,
+        "detached NodeGraph context menu must target secondary window camera"
+    );
+    let panel_node = app.world().get::<Node>(panel_ent).unwrap();
+    let (Val::Px(left), Val::Px(top), Val::Px(w), Val::Px(h)) = (
+        panel_node.left,
+        panel_node.top,
+        panel_node.width,
+        panel_node.height,
+    ) else {
+        panic!("expected px overlay bounds, got {panel_node:?}");
+    };
+    assert!(
+        left + w <= 400.0 - VIEWPORT_MARGIN + 0.5 && top + h <= 300.0 - VIEWPORT_MARGIN + 0.5,
+        "menu ({left}, {top}, {w}x{h}) must clamp to 400x300 secondary window logical viewport"
+    );
+
+    // Hovering both the viewport and the open context menu overlay while scrolling the wheel
+    // must NEVER zoom the graph behind the menu.
+    {
+        let mut hover = app.world_mut().resource_mut::<HoverMap>();
+        let map = hover.entry(PointerId::Mouse).or_default();
+        map.insert(vp, HitData::new(vp, 0.0, None, None));
+        map.insert(panel_ent, HitData::new(panel_ent, 1.0, None, None));
+    }
+    let zoom_before = app.world().resource::<GraphCanvasView>().target_zoom;
+    app.world_mut()
+        .resource_mut::<Messages<MouseWheel>>()
+        .write(MouseWheel {
+            unit: MouseScrollUnit::Line,
+            x: 0.0,
+            y: 3.0,
+            window: sec_win,
+            phase: TouchPhase::Moved,
+        });
+    app.update();
+    assert_eq!(
+        app.world().resource::<GraphCanvasView>().target_zoom,
+        zoom_before,
+        "wheel scroll over an open context menu must never zoom the graph behind it"
+    );
+    assert!(
+        app.world().resource::<GraphContextMenuState>().open,
+        "wheel scroll over the open menu must not close it"
+    );
+
+    // Pressing Escape dismisses ONLY the context menu via OverlayStack without stepping up scope!
+    app.world_mut()
+        .resource_mut::<ButtonInput<KeyCode>>()
+        .press(KeyCode::Escape);
+    app.update();
+    assert!(app.world().resource::<OverlayStack>().entries.is_empty());
+    assert!(!app.world().resource::<GraphContextMenuState>().open);
+    assert!(
+        matches!(
+            app.world().resource::<EditorProject>().graph_scope,
+            GraphScope::Script(_)
+        ),
+        "first Escape must only dismiss the context menu, keeping Script scope intact"
+    );
+}

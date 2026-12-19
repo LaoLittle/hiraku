@@ -1,4 +1,4 @@
-use super::parse_calls::try_parse_action_call;
+use super::parse_calls::try_parse_invocation;
 use super::parse_fluent::try_parse_fluent_call;
 use super::parse_statements::ExprContext;
 use super::source_patch::slice;
@@ -186,7 +186,9 @@ pub(super) fn collect_dialogue_call(
                     });
                     return None;
                 }
-                if let Some((_, summary, fields)) = try_parse_action_call(source, expr, None) {
+                if let Some((_, summary, fields)) =
+                    try_parse_invocation(source, expr, None, None)
+                {
                     out.push(CommandItem {
                         id: 0,
                         indent,
@@ -251,7 +253,9 @@ pub(super) fn collect_dialogue_call(
                         return None;
                     }
                 }
-                if let Some((_, summary, fields)) = try_parse_action_call(source, expr, None) {
+                if let Some((_, summary, fields)) =
+                    try_parse_invocation(source, expr, None, None)
+                {
                     out.push(CommandItem {
                         id: 0,
                         indent,
@@ -300,7 +304,7 @@ pub(super) fn collect_dialogue_call(
                     });
                     return None;
                 }
-                if let Some((_, _, fields)) = try_parse_action_call(source, expr, None) {
+                if let Some((_, _, fields)) = try_parse_invocation(source, expr, None, None) {
                     out.push(CommandItem {
                         id: 0,
                         indent,

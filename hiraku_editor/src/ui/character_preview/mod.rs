@@ -83,23 +83,28 @@ use crate::ui::character_composer::{CharRightMode, CharacterComposerState, Compo
 use crate::ui::character_preview_gltf::GltfCharacterPreviewPlugin;
 use crate::ui::character_preview_video::VideoCharacterPreviewPlugin;
 use crate::ui::start_screen::AppViewMode;
+use crate::ui::widgets::{
+    BoundaryPolicy, CollapsibleSection, CollapsibleSectionBody, PillBadgeSpec, PillTone,
+    ScrollAxis, ScrollContainer, ScrollExtent, SectionToggled, SegmentOption, SegmentSelected,
+    spawn_pill_badge, spawn_segmented_chips,
+};
 
 use self::canvas::{
     animate_character_canvas_transform, consume_preview_requests,
-    handle_preview_pan_zoom_and_scroll, handle_preview_shortcuts,
+    handle_preview_pan_zoom_and_scroll, handle_preview_shortcuts, persist_roster_scroll,
     sync_character_preview_target, sync_characters_workspace_ui,
     sync_live_character_preview_canvas,
 };
-pub(crate) use self::components::CharLayersScrollArea;
+pub(crate) use self::components::{CharLayersScrollArea, contained_side_scroll};
 use self::components::{
     CharAnimControlsRow, CharBackdropLabel, CharCanvasImage, CharCopyBtnLabel, CharEmptyLabel,
     CharLayersBody, CharLayersHeaderLabel, CharLeftBody, CharLeftScrollArea, CharMetaLabel,
     CharOptAtLabel, CharOptScaleLabel, CharOptShowLabel, CharPlayPauseIcon, CharPoseSearchInput,
     CharRosterBody, CharRosterScrollArea, CharRosterSearchInput, CharSnippetChevron,
-    CharSnippetCollapsibleBox, CharSnippetDrawerToggle, CharSnippetLabel, CharStageViewport,
+    CharSnippetCollapsibleBox, CharSnippetDrawer, CharSnippetDrawerToggle, CharSnippetLabel, CharStageViewport,
     CharZoomLabel, LightboxCopyBtnLabel, LightboxEmptyLabel, LightboxImageNode, LightboxMetaLabel,
     LightboxSnippetLabel, LightboxTitleLabel, RemovePoseAtIndex, SelectCharacterChip,
-    SelectMotionChip, SelectPoseCategoryChip, TogglePoseChip,
+    SelectMotionChip, TogglePoseChip,
 };
 pub use self::components::{CharactersWorkspaceRoot, TexturePreviewLightbox};
 pub use self::composite::{
@@ -115,7 +120,7 @@ use self::observers::{
     on_insert_char_snippet, on_insert_lightbox_snippet, on_lightbox_backdrop_press,
     on_pose_search_changed, on_reload_catalog, on_remove_pose_chip_press, on_replay_preview_motion,
     on_reset_poses, on_roster_search_changed, on_save_stack_as_expr_clicked,
-    on_select_category_press, on_select_character_press, on_select_motion_press,
+    on_select_category_segment, on_select_character_press, on_select_motion_press,
     on_stage_pan_press, on_toggle_char_snippet_drawer, on_toggle_opt_show, on_toggle_pose_press,
     on_toggle_preview_paused, on_zoom_fit, on_zoom_in, on_zoom_out, step_coupled_preview_zoom,
 };
@@ -168,6 +173,7 @@ impl Plugin for CharacterPreviewPlugin {
                     handle_character_preview_file_dialog_results,
                     handle_preview_shortcuts,
                     handle_preview_pan_zoom_and_scroll,
+                    persist_roster_scroll,
                     sync_characters_workspace_ui,
                     sync_character_preview_target,
                 )

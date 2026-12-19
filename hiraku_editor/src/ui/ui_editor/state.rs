@@ -1,6 +1,7 @@
 use super::{MAX_UI_PREVIEW_TEXTURE_DIM, MAX_UI_TEXTURE_CACHE};
 use crate::layout::WorkbenchWorkspaceTab;
 use crate::model::EditorProject;
+use crate::model::authoring::AuthoringIndex;
 use crate::model::ui_document::{
     UiDocumentModel, UiModifierCategory, UiWidgetKind, parse_ui_document_entry,
 };
@@ -96,6 +97,7 @@ pub struct UiEditorState {
     pub(super) texture_handles: HashMap<String, Option<Handle<BevyImage>>>,
     pub(super) texture_cache_order: VecDeque<String>,
     pub(super) canvas_scale: f32,
+    pub(super) authoring_index: AuthoringIndex,
 }
 
 impl Default for UiEditorState {
@@ -144,11 +146,22 @@ impl Default for UiEditorState {
             texture_handles: HashMap::new(),
             texture_cache_order: VecDeque::new(),
             canvas_scale: 0.35,
+            authoring_index: AuthoringIndex::default(),
         }
     }
 }
 
 impl UiEditorState {
+    pub(super) fn effective_index<'a>(&'a self, project: &'a EditorProject) -> &'a AuthoringIndex {
+        if self.authoring_index.index_generation >= project.authoring_index.index_generation
+            && !self.authoring_index.documents.is_empty()
+        {
+            &self.authoring_index
+        } else {
+            &project.authoring_index
+        }
+    }
+
     pub(super) fn invalidate_textures(&mut self) {
         self.catalog = None;
         self.catalog_root = None;
@@ -350,6 +363,7 @@ pub(super) fn sync_ui_editor_model(
 
     if project_changed || doc_changed || tab_changed {
         state.last_project_revision = project.revision;
+        state.authoring_index.sync_project(&project);
         if project_changed {
             state.left_dirty = true;
         }
@@ -442,6 +456,8 @@ pub(super) fn apply_ui_source_edit(project: &mut EditorProject, state: &mut UiEd
     );
     state.last_doc_source_hash = quick_hash(&new_source);
     project.update_raw_source(&path, new_source);
+    project.sync_authoring_index();
+    state.authoring_index.sync_project(project);
     state.left_dirty = true;
     state.canvas_dirty = true;
     state.inspector_dirty = true;

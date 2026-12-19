@@ -22,7 +22,7 @@ use bevy::{
     },
     input_focus::tab_navigation::TabGroup,
     math::FloatOrd,
-    picking::{cursor::EntityCursor, hover::HoverMap},
+    picking::{cursor::EntityCursor, events::PointerClick, hover::HoverMap},
     prelude::*,
     text::FontSourceTemplate,
     ui_widgets::Activate,
@@ -44,12 +44,15 @@ use crate::ui::{
     about_window, asset_browser, autocomplete, character_preview, command_list, file_dialog,
     inspector, log_window,
     multi_window::{
-        DetachPanelButton, DetachablePanel, DetachedTabPlaceholder, MultiWindowManager,
-        PanelWindowQuery, on_dock_panel_clicked,
+        DetachPanelButton, DetachablePanel, DetachedTabPlaceholder, DialogOpenUpdateSet,
+        MultiWindowManager, PanelWindowQuery, on_dock_panel_clicked,
     },
     node_graph, project_settings_panel, quick_jump, script_editor,
     start_screen::{self, AppViewMode, HubRootNode, ReturnToHubRequest},
     toolbar, ui_editor, viewport,
+    widgets::{
+        DialogCloseReason, DialogCloseRequested, DialogHost, DialogShell, sync_dialog_shells,
+    },
 };
 
 pub const EDITOR_RENDER_LAYER: usize = 31;
@@ -340,6 +343,13 @@ struct DraftRecoveryLabel;
 #[derive(Component, Default, Clone, Copy)]
 struct UnsavedLeaveModal;
 
+const UNSAVED_LEAVE_DIALOG_SHELL: DialogShell = DialogShell {
+    host: DialogHost::InWindow,
+    open: false,
+    close_on_backdrop: true,
+    close_on_escape: true,
+};
+
 #[derive(Component, Default, Clone, Copy)]
 struct UnsavedLeaveSummary;
 
@@ -374,9 +384,14 @@ impl Plugin for EditorLayoutPlugin {
                     persist_editor_metadata_debounced,
                     tick_async_draft_autosave,
                     sync_draft_recovery_banner,
-                    sync_unsaved_leave_modal,
                     update_hover_tooltip,
                 ),
+            )
+            .add_systems(
+                Update,
+                sync_unsaved_leave_modal
+                    .in_set(DialogOpenUpdateSet)
+                    .before(sync_dialog_shells),
             );
         #[cfg(not(target_arch = "wasm32"))]
         app.add_systems(Update, attach_editor_cjk_fallback_fonts);
@@ -783,10 +798,13 @@ fn editor_root_scene(editor_camera: Entity) -> impl Scene {
                     justify_content: JustifyContent::Center,
                     align_items: AlignItems::Center,
                 }
-                ZIndex(110)
+                ZIndex(120)
                 UnsavedLeaveModal
+                ~{UNSAVED_LEAVE_DIALOG_SHELL}
                 BackgroundColor({Color::srgba(0.03, 0.035, 0.045, 0.68)})
                 Pickable::default()
+                on(on_unsaved_leave_backdrop_click)
+                on(on_unsaved_leave_close_requested)
                 Children [
                     Node {
                         width: px(400),
@@ -1402,6 +1420,35 @@ fn sync_draft_recovery_banner(
     }
 }
 
+fn on_unsaved_leave_backdrop_click(
+    mut ev: On<PointerClick>,
+    dialogs: Query<&DialogShell, With<UnsavedLeaveModal>>,
+    mut commands: Commands,
+) {
+    ev.propagate(false);
+    if ev.original_event_target() == ev.entity
+        && dialogs
+            .get(ev.entity)
+            .is_ok_and(|s| s.open && s.close_on_backdrop)
+    {
+        commands.trigger(DialogCloseRequested {
+            entity: ev.entity,
+            reason: DialogCloseReason::BackdropClick,
+        });
+    }
+}
+
+fn on_unsaved_leave_close_requested(
+    _: On<DialogCloseRequested>,
+    mut guard: ResMut<UnsavedLeaveGuard>,
+    mut q_modal: Query<&mut DialogShell, With<UnsavedLeaveModal>>,
+) {
+    guard.pending_return_to_hub = false;
+    for mut shell in &mut q_modal {
+        shell.open = false;
+    }
+}
+
 fn on_leave_cancel_clicked(_: On<Activate>, mut guard: ResMut<UnsavedLeaveGuard>) {
     guard.pending_return_to_hub = false;
 }
@@ -1448,19 +1495,14 @@ fn on_leave_save_clicked(
 fn sync_unsaved_leave_modal(
     guard: Res<UnsavedLeaveGuard>,
     project: Res<EditorProject>,
-    mut q_modal: Query<&mut Node, With<UnsavedLeaveModal>>,
+    mut q_modal: Query<&mut DialogShell, With<UnsavedLeaveModal>>,
     mut q_summary: Query<&mut Text, With<UnsavedLeaveSummary>>,
 ) {
-    let Ok(mut style) = q_modal.single_mut() else {
+    let Ok(mut shell) = q_modal.single_mut() else {
         return;
     };
-    let desired = if guard.pending_return_to_hub {
-        Display::Flex
-    } else {
-        Display::None
-    };
-    if style.display != desired {
-        style.display = desired;
+    if shell.open != guard.pending_return_to_hub {
+        shell.open = guard.pending_return_to_hub;
     }
     if guard.pending_return_to_hub
         && let Ok(mut text) = q_summary.single_mut()
@@ -1966,6 +2008,99 @@ mod tests {
         assert_eq!(
             app.world().get::<Node>(overlay).unwrap().display,
             Display::Flex
+        );
+    }
+
+    #[test]
+    fn unsaved_leave_modal_uses_dialog_shell_and_yields_escape_to_overlay_stack() {
+        use crate::ui::widgets::{
+            EditorWidgetsPlugin, OverlayStack, PopoverPlacement, spawn_anchored_popover,
+        };
+
+        let mut app = App::new();
+        app.add_plugins((EditorWidgetsPlugin,))
+            .insert_resource(EditorProject::load_embedded_demo())
+            .init_resource::<UnsavedLeaveGuard>()
+            .init_resource::<ButtonInput<KeyCode>>()
+            .add_systems(
+                Update,
+                sync_unsaved_leave_modal
+                    .in_set(DialogOpenUpdateSet)
+                    .before(sync_dialog_shells),
+            );
+
+        let modal = app
+            .world_mut()
+            .spawn((
+                Node {
+                    display: Display::None,
+                    ..default()
+                },
+                ZIndex(120),
+                UnsavedLeaveModal,
+                UNSAVED_LEAVE_DIALOG_SHELL,
+            ))
+            .observe(on_unsaved_leave_backdrop_click)
+            .observe(on_unsaved_leave_close_requested)
+            .id();
+        app.world_mut()
+            .spawn((Text::new(""), UnsavedLeaveSummary, ChildOf(modal)));
+
+        // Opening the guard syncs DialogShell.open and Display::Flex on the same frame.
+        app.world_mut()
+            .resource_mut::<UnsavedLeaveGuard>()
+            .pending_return_to_hub = true;
+        app.update();
+        assert_eq!(
+            app.world().get::<DialogShell>(modal).map(|s| s.open),
+            Some(true)
+        );
+        assert_eq!(
+            app.world().get::<Node>(modal).map(|n| n.display),
+            Some(Display::Flex)
+        );
+
+        // Push a popover onto OverlayStack: first Escape dismisses ONLY the popover.
+        let overlay = spawn_anchored_popover(
+            app.world_mut(),
+            modal,
+            Vec2::new(140.0, 60.0),
+            PopoverPlacement::BottomStart,
+            4.0,
+        );
+        assert_eq!(app.world().resource::<OverlayStack>().top(), Some(overlay.root));
+
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::Escape);
+        app.update();
+        {
+            let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+            keys.clear_just_pressed(KeyCode::Escape);
+            keys.release(KeyCode::Escape);
+        }
+        assert!(
+            app.world().get_entity(overlay.root).is_err(),
+            "First Escape must dismiss topmost OverlayStack entry"
+        );
+        assert!(
+            app.world().resource::<UnsavedLeaveGuard>().pending_return_to_hub,
+            "UnsavedLeaveModal must stay open when Escape was consumed by OverlayStack"
+        );
+        assert_eq!(
+            app.world().get::<Node>(modal).map(|n| n.display),
+            Some(Display::Flex)
+        );
+
+        // Second Escape reaches UnsavedLeaveModal's DialogShell and cancels leaving.
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::Escape);
+        app.update();
+        assert!(!app.world().resource::<UnsavedLeaveGuard>().pending_return_to_hub);
+        assert_eq!(
+            app.world().get::<Node>(modal).map(|n| n.display),
+            Some(Display::None)
         );
     }
 }

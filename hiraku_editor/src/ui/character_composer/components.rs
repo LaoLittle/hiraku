@@ -1,5 +1,6 @@
 use super::state::{CharComposerTab, CharRightMode};
 use crate::model::character_doc::ActorKind;
+use crate::ui::widgets::ScrollContainer;
 use bevy::prelude::*;
 
 // ---------------------------------------------------------------------------
@@ -144,6 +145,7 @@ pub(super) enum ComposerDynamicContainer {
 }
 
 #[derive(Component, Default, Clone, Copy)]
+#[require(ScrollContainer = crate::ui::character_preview::contained_side_scroll())]
 pub(super) struct CharComposerScrollArea;
 
 #[derive(Component, Default, Clone, Copy)]
@@ -153,12 +155,6 @@ pub(super) struct CharComposerScrollContent;
 pub(super) struct RemoveSlotAction(pub(super) String);
 
 #[derive(Component, Clone, Default)]
-pub(super) struct PickPartSlotAction(pub(super) String);
-
-#[derive(Component, Clone, Default)]
-pub(super) struct PickPartTexAction(pub(super) String);
-
-#[derive(Component, Clone, Default)]
 pub(super) struct SelectPartForEditAction(pub(super) String);
 
 #[derive(Component, Clone, Default)]
@@ -166,12 +162,6 @@ pub(super) struct DuplicatePartAction(pub(super) String);
 
 #[derive(Component, Clone, Default)]
 pub(super) struct DeletePartAction(pub(super) String);
-
-#[derive(Component, Clone, Default)]
-pub(super) struct FilterPartsSlotAction(pub(super) Option<String>);
-
-#[derive(Component, Clone, Default)]
-pub(super) struct FilterExprPartsSlotAction(pub(super) Option<String>);
 
 #[derive(Component, Clone, Default)]
 pub(super) struct SelectExprAction(pub(super) String);

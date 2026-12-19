@@ -15,6 +15,7 @@ use super::{
 use crate::layout::WorkbenchWorkspaceTab;
 use crate::model::EditorProject;
 use crate::model::code_buffer::CodeBuffer;
+use crate::ui::widgets::Overlay;
 use bevy::input::mouse::{MouseScrollUnit, MouseWheel};
 use bevy::input_focus::{FocusCause, InputFocus};
 use bevy::picking::hover::HoverMap;
@@ -640,6 +641,7 @@ pub(super) fn handle_code_editor_mouse_drag_and_scroll(
     windows: Query<&Window, With<PrimaryWindow>>,
     hover_map: Res<HoverMap>,
     parents: Query<&ChildOf>,
+    overlays: Query<(), With<Overlay>>,
     q_surface: Query<Entity, With<CodeEditorSurface>>,
     q_tracks: Query<
         (
@@ -811,6 +813,14 @@ pub(super) fn handle_code_editor_mouse_drag_and_scroll(
 
     let events: Vec<MouseWheel> = wheel.read().copied().collect();
     if events.is_empty() || state.references_popup.open {
+        return;
+    }
+    let over_overlay = hover_map.values().any(|hits| {
+        hits.keys().any(|&e| {
+            overlays.contains(e) || parents.iter_ancestors(e).any(|a| overlays.contains(a))
+        })
+    });
+    if over_overlay {
         return;
     }
     let Ok(surface_ent) = q_surface.single() else {

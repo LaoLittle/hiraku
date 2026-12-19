@@ -1,760 +1,3145 @@
-use super::conditions::active_condition_tree;
-use super::operations::default_action_arg_expr;
-use super::panel::truncate_multiline;
-use super::persistence::collect_script_variables;
-use super::schema::format_rgba_channel;
-use super::state::{
-    ActionArgFieldBinding, ActionArgSourceModeBtn, AudioLoopedChip, AudioStopActionChip,
-    AudioVolumeTargetChip, ConditionDraftCache, ConditionLivePreviewText, ConditionTextBinding,
-    DialogueModeChip, FieldBinding, FluentDurationBinding, FluentDurationUnitToggleBtn,
-    FluentFieldBinding, FluentPointAxisBinding, FluentPointKindToggleBtn, InspectorSourcePreview,
-    InspectorState, QuickPickChip, RgbaPresetChip, ScopedArgFieldBinding,
+use bevy::prelude::*;
+
+use crate::model::authoring::{
+    AuthoringIndex, ExecutionContract, ProfileValueKind, TypeRef, validate_profile_key,
+    validate_save_slot_key,
+};
+use crate::model::command_list::expand_compact_fluent_view;
+use crate::model::command_list::semantic::{
+    AssignmentCommand, AudioActionCommand, BoundInvocation, CallArg, CompletionMode, LiteralValue,
+    Operation, PrinterCommand, ProfileCommand, ProfileFallback, ProfileRead, ProjectFnCall,
+    ResultBinding, SaveSlotCommand, SaveSlotQueryKind, SceneActionCommand, ScopedCommand,
+    SemanticStatement, SourcePatch, StoryCommand, SuspendPolicy, SystemCommand, TypeSelection,
+    UiCommand, ValueExpr, VariableCommand, EditPlan, plan_statement_edit, profile_kind_from_hks,
+    semantic_statement_at,
 };
 use crate::model::{
-    AsyncExecMode, CommandFields, ConditionNode, DurationUnit, EditorProject, NewCommandPreset,
-    PointKind, ValueSourceMode, classify_value_expr, collect_project_functions,
-    format_duration_expr, format_point_expr, parse_duration_expr, parse_point_expr,
-    serialize_condition_tree,
+    AsyncExecMode, CommandFields, ConditionNode, ConditionOp, DurationUnit, EditorProject,
+    FluentModifierCall, NewCommandPreset, PointKind, ValueSourceMode, format_duration_expr,
+    format_input_patch_expr, format_point_expr, parse_duration_expr, parse_input_patch_expr,
+    parse_point_expr, serialize_condition_tree, story_fluent_schema,
 };
-use bevy::input_focus::InputFocus;
-use bevy::prelude::*;
-use bevy::text::{EditableText, TextEditChange};
-use bevy::ui::Checked;
-use bevy::ui_widgets::{Activate, ValueChange};
+use crate::ui::widgets::{
+    PickerKind, PropertyEdit, PropertyEdited, ValidationState, mount_or_reconcile_property_form,
+    validate_number_raw,
+};
 
-#[allow(clippy::type_complexity)]
-pub(super) fn on_field_text_changed(
-    change: On<TextEditChange>,
-    focus: Res<InputFocus>,
-    q_all: Query<(
-        &EditableText,
-        Option<&FieldBinding>,
-        Option<&FluentFieldBinding>,
-        Option<&ActionArgFieldBinding>,
-        Option<&ScopedArgFieldBinding>,
-        Option<&ConditionTextBinding>,
-        Option<&FluentPointAxisBinding>,
-        Option<&FluentDurationBinding>,
-    )>,
-    mut q_preview: Query<&mut Text, With<InspectorSourcePreview>>,
-    mut q_cond_preview: Query<
-        &mut Text,
-        (
-            With<ConditionLivePreviewText>,
-            Without<InspectorSourcePreview>,
-        ),
-    >,
-    mut state: ResMut<InspectorState>,
-    mut project: ResMut<EditorProject>,
-) {
-    // Only commit live auto-save when the user is actively typing in this focused field;
-    // ignore programmatic `seed_initial_text_inputs` edits so multi-line or initial text never mutates disk.
-    if state.pending_text_seed || focus.get() != Some(change.event_target()) {
-        return;
+use super::conditions::{active_condition_tree, commit_condition_tree_edit};
+use super::fluent::{
+    default_fluent_method_args, insert_fluent_modifier_smart, set_fluent_exclusive_group_modifier,
+    switch_fluent_family_call,
+};
+use super::operations::{
+    apply_input_patch_field, default_typed_value_expr, resolve_invocation_with_project,
+};
+use super::panel::truncate_multiline;
+use super::persistence::{
+    collect_script_variables, format_key_validation_error, parse_snippet_value,
+};
+use super::pickers::infer_actor_character_id;
+use super::schema::{
+    build_command_inspector_schema, format_rgba_channel, parse_audio_stop_action_id,
+    parse_dialogue_mode_id, rgba_channel_spec,
+};
+use super::state::{
+    AddSceneTitleBtn, DropdownTarget, InspectorField, InspectorFormRoot, InspectorSourcePreview,
+    InspectorState, RemoveSceneTitleBtn,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ApplyOutcome {
+    NoOp,
+    ValidationOnly,
+    AppliedInPlace,
+    AppliedStructural,
+}
+
+pub(super) fn validate_hks_expr_draft(raw: &str) -> Result<(), ValidationState> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ValidationState::Incomplete);
     }
-    let Ok((
-        editable,
-        field_binding,
-        fluent_binding,
-        action_binding,
-        scoped_binding,
-        cond_binding,
-        point_binding,
-        dur_binding,
-    )) = q_all.get(change.event_target())
-    else {
+    let probe = format!("let __hiraku_probe = {trimmed}\n");
+    if hiraku_script::parse_program(&probe).is_ok() {
+        Ok(())
+    } else {
+        Err(ValidationState::Incomplete)
+    }
+}
+
+fn validate_hks_stmt_draft(raw: &str) -> Result<(), ValidationState> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ValidationState::Incomplete);
+    }
+    let probe = format!("{trimmed}\n");
+    if hiraku_script::parse_program(&probe).is_ok() {
+        Ok(())
+    } else {
+        Err(ValidationState::Incomplete)
+    }
+}
+
+fn refresh_drafts_after_patch(state: &mut InspectorState, project: &mut EditorProject) {
+    project.sync_authoring_index();
+    let Some(active) = project.active_tab.clone() else {
         return;
     };
-    let val = editable.value().to_string();
-    let mut changed = false;
-    let mut updated_condition_expr: Option<String> = None;
-    if let Some(cond_b) = cond_binding {
-        let Some(cond_snapshot) = state.draft.as_ref().and_then(|d| match d {
-            CommandFields::If { condition, .. } | CommandFields::While { condition } => {
-                Some(condition.clone())
+    let Some(sel) = project.selected_command else {
+        return;
+    };
+    let Some(doc) = project.documents.get(&active) else {
+        return;
+    };
+    let Some(item) = doc.commands.get(sel) else {
+        return;
+    };
+    let next_fields = item.fields.clone();
+    let src = doc.source.clone();
+    let span_start = item.span.start;
+    let ctx = project.semantic_context(&active);
+    state.semantic_draft = semantic_statement_at(&ctx, &src, span_start);
+    state.draft = Some(next_fields);
+}
+
+fn default_literal_for_selection(ty: &TypeSelection) -> LiteralValue {
+    match ty {
+        TypeSelection::Explicit(ProfileValueKind::Int) => LiteralValue::Int("0".into()),
+        TypeSelection::Explicit(ProfileValueKind::Float) => LiteralValue::Float("0.0".into()),
+        TypeSelection::Explicit(ProfileValueKind::String) => LiteralValue::String(String::new()),
+        _ => LiteralValue::Bool(false),
+    }
+}
+
+fn convert_duration_unit(num_str: &str, to_unit: DurationUnit) -> String {
+    match to_unit {
+        DurationUnit::Ms => num_str
+            .parse::<f64>()
+            .map(|v| format!("{}", (v * 1000.0).round() as i64))
+            .unwrap_or_else(|_| num_str.to_string()),
+        DurationUnit::Sec => num_str
+            .parse::<f64>()
+            .map(|v| {
+                let s = v / 1000.0;
+                let formatted = format!("{s:.3}");
+                formatted
+                    .trim_end_matches('0')
+                    .trim_end_matches('.')
+                    .to_string()
+            })
+            .unwrap_or_else(|_| num_str.to_string()),
+    }
+}
+
+fn parse_hex_preset(hex: &str) -> Option<[f32; 4]> {
+    let h = hex.trim().strip_prefix('#')?;
+    if h.len() != 8 {
+        return None;
+    }
+    let r = u8::from_str_radix(&h[0..2], 16).ok()? as f32 / 255.0;
+    let g = u8::from_str_radix(&h[2..4], 16).ok()? as f32 / 255.0;
+    let b = u8::from_str_radix(&h[4..6], 16).ok()? as f32 / 255.0;
+    let a = u8::from_str_radix(&h[6..8], 16).ok()? as f32 / 255.0;
+    Some([r, g, b, a])
+}
+
+fn replace_current_statement_hks(project: &mut EditorProject, replacement: String) -> bool {
+    let Some(active) = project.active_tab.clone() else {
+        return false;
+    };
+    let Some(sel) = project.selected_command else {
+        return false;
+    };
+    let Some(span) = project
+        .documents
+        .get(&active)
+        .and_then(|d| d.commands.get(sel))
+        .map(|c| c.span.clone())
+    else {
+        return false;
+    };
+    let plan = EditPlan {
+        patches: vec![SourcePatch::replace(span, replacement)],
+    };
+    project.apply_edit_plan_and_save(&plan)
+}
+
+fn apply_semantic_value_edit(
+    key: &InspectorField,
+    edit: &PropertyEdit,
+    current_val: &ValueExpr,
+    state: &mut InspectorState,
+    project: &mut EditorProject,
+) -> Result<(Option<ValueExpr>, bool), ApplyOutcome> {
+    let get_or_default_read = || match current_val {
+        ValueExpr::ProfileRead(r) => r.clone(),
+        _ => ProfileRead::new(
+            "cleared",
+            TypeSelection::Explicit(ProfileValueKind::Bool),
+            ProfileFallback::Literal(LiteralValue::Bool(false)),
+        ),
+    };
+
+    match (key, edit) {
+        (InspectorField::ValueSourceKind, PropertyEdit::Select(mode_id)) => {
+            state.invalid_drafts.clear();
+            state.value_mode_override = Some(mode_id.clone());
+            let next_val = match mode_id.as_str() {
+                "profile" => match current_val {
+                    ValueExpr::ProfileRead(_) => return Ok((None, true)),
+                    _ => ValueExpr::ProfileRead(get_or_default_read()),
+                },
+                "slot" => match current_val {
+                    ValueExpr::SaveSlotQuery { .. } => return Ok((None, true)),
+                    _ => ValueExpr::SaveSlotQuery {
+                        kind: SaveSlotQueryKind::Exists,
+                        slot: Box::new(ValueExpr::string("continue")),
+                    },
+                },
+                "variable" => match current_val {
+                    ValueExpr::Variable(_) => return Ok((None, true)),
+                    _ => {
+                        let first = collect_script_variables(project)
+                            .into_iter()
+                            .next()
+                            .map(|(n, _)| n)
+                            .unwrap_or_else(|| "flag".into());
+                        ValueExpr::Variable(first)
+                    }
+                },
+                "module" => match current_val {
+                    ValueExpr::ModuleRef(_) => return Ok((None, true)),
+                    _ => ValueExpr::ModuleRef("@startup".into()),
+                },
+                "function" => match current_val {
+                    ValueExpr::InlineCall(_) => return Ok((None, true)),
+                    _ => {
+                        let call = crate::model::collect_project_functions(
+                            project,
+                            project.active_tab.as_deref(),
+                        )
+                        .into_iter()
+                        .find(|s| s.return_type != "Unit")
+                        .map(|s| {
+                            let args = s
+                                .params
+                                .iter()
+                                .map(|p| {
+                                    default_typed_value_expr(&TypeRef(p.type_name.clone()))
+                                        .to_hks()
+                                })
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            format!("{}({args})", s.call_name)
+                        })
+                        .unwrap_or_else(|| "false".into());
+                        parse_snippet_value(&call, project)
+                    }
+                },
+                "literal" => match current_val {
+                    ValueExpr::Literal(_) => return Ok((None, true)),
+                    _ => ValueExpr::Literal(LiteralValue::Bool(false)),
+                },
+                _ => return Ok((None, true)),
+            };
+            Ok((Some(next_val), true))
+        }
+        (
+            InspectorField::ProfileReadKey | InspectorField::ProfileReadKeyPicker,
+            PropertyEdit::Text(k) | PropertyEdit::QuickPick(k) | PropertyEdit::Select(k),
+        ) => {
+            if let Err(err) = validate_profile_key(k) {
+                state.invalid_drafts.insert(
+                    InspectorField::ProfileReadKey,
+                    (
+                        k.clone(),
+                        ValidationState::Error(format_key_validation_error(err, false)),
+                    ),
+                );
+                return Err(ApplyOutcome::ValidationOnly);
             }
-            _ => None,
-        }) else {
-            return;
-        };
-        let mut tree = active_condition_tree(&state, &project, &cond_snapshot);
-        if let Some(node) = tree.node_mut(&cond_b.path) {
-            match node {
-                ConditionNode::Atom(atom) => {
-                    if cond_b.is_rhs {
-                        atom.rhs = val;
-                    } else {
-                        atom.lhs = val;
+            state.invalid_drafts.remove(&InspectorField::ProfileReadKey);
+            let mut read = get_or_default_read();
+            read.key = Box::new(ValueExpr::string(k));
+            Ok((Some(ValueExpr::ProfileRead(read)), false))
+        }
+        (InspectorField::ProfileReadType, PropertyEdit::Select(ty_id)) => {
+            let mut read = get_or_default_read();
+            read.ty = match ty_id.as_str() {
+                "inferred" => TypeSelection::Inferred,
+                "custom" => TypeSelection::Explicit(ProfileValueKind::Custom("CustomType".into())),
+                other => TypeSelection::Explicit(profile_kind_from_hks(other)),
+            };
+            if let ProfileFallback::Literal(lit) = &read.fallback
+                && let TypeSelection::Explicit(ref explicit_k) = read.ty
+                && lit.kind().as_ref() != Some(explicit_k)
+            {
+                read.fallback = ProfileFallback::Literal(default_literal_for_selection(&read.ty));
+            }
+            Ok((Some(ValueExpr::ProfileRead(read)), true))
+        }
+        (InspectorField::ProfileReadCustomType, PropertyEdit::Text(custom)) => {
+            if custom.trim().is_empty() {
+                state.invalid_drafts.insert(
+                    InspectorField::ProfileReadCustomType,
+                    (custom.clone(), ValidationState::Incomplete),
+                );
+                return Err(ApplyOutcome::ValidationOnly);
+            }
+            state
+                .invalid_drafts
+                .remove(&InspectorField::ProfileReadCustomType);
+            let mut read = get_or_default_read();
+            read.ty = TypeSelection::Explicit(ProfileValueKind::Custom(custom.trim().to_string()));
+            Ok((Some(ValueExpr::ProfileRead(read)), false))
+        }
+        (InspectorField::ProfileReadFallbackMode, PropertyEdit::Select(fb_mode)) => {
+            let mut read = get_or_default_read();
+            read.fallback = match fb_mode.as_str() {
+                "optional" => ProfileFallback::NoneOptional,
+                "default" => ProfileFallback::Literal(default_literal_for_selection(&read.ty)),
+                _ => ProfileFallback::Expr(Box::new(ValueExpr::Literal(LiteralValue::Bool(false)))),
+            };
+            Ok((Some(ValueExpr::ProfileRead(read)), true))
+        }
+        (InspectorField::ProfileReadFallbackValue, edit) => {
+            let mut read = get_or_default_read();
+            match (&read.fallback, edit) {
+                (_, PropertyEdit::Select(s)) if matches!(s.as_str(), "true" | "false") => {
+                    state
+                        .invalid_drafts
+                        .remove(&InspectorField::ProfileReadFallbackValue);
+                    read.fallback = ProfileFallback::Literal(LiteralValue::Bool(s == "true"));
+                }
+                (_, PropertyEdit::Bool(b)) => {
+                    state
+                        .invalid_drafts
+                        .remove(&InspectorField::ProfileReadFallbackValue);
+                    read.fallback = ProfileFallback::Literal(LiteralValue::Bool(*b));
+                }
+                (ProfileFallback::Literal(lit), PropertyEdit::Text(raw)) => {
+                    let effective_kind = match &read.ty {
+                        TypeSelection::Explicit(k) => Some(k.clone()),
+                        TypeSelection::Inferred => lit.kind(),
+                    };
+                    let next_lit = match effective_kind {
+                        Some(ProfileValueKind::Int) => {
+                            let v = validate_number_raw(raw, false, None, None);
+                            if v != ValidationState::Valid {
+                                state
+                                    .invalid_drafts
+                                    .insert(InspectorField::ProfileReadFallbackValue, (raw.clone(), v));
+                                return Err(ApplyOutcome::ValidationOnly);
+                            }
+                            LiteralValue::Int(raw.trim().to_string())
+                        }
+                        Some(ProfileValueKind::Float) => {
+                            let v = validate_number_raw(raw, true, None, None);
+                            if v != ValidationState::Valid {
+                                state
+                                    .invalid_drafts
+                                    .insert(InspectorField::ProfileReadFallbackValue, (raw.clone(), v));
+                                return Err(ApplyOutcome::ValidationOnly);
+                            }
+                            LiteralValue::Float(raw.trim().to_string())
+                        }
+                        Some(ProfileValueKind::Bool) => {
+                            LiteralValue::Bool(raw.trim() == "true")
+                        }
+                        _ => LiteralValue::String(raw.clone()),
+                    };
+                    state
+                        .invalid_drafts
+                        .remove(&InspectorField::ProfileReadFallbackValue);
+                    read.fallback = ProfileFallback::Literal(next_lit);
+                }
+                (ProfileFallback::Expr(_), PropertyEdit::Text(raw)) => {
+                    if let Err(v) = validate_hks_expr_draft(raw) {
+                        state
+                            .invalid_drafts
+                            .insert(InspectorField::ProfileReadFallbackValue, (raw.clone(), v));
+                        return Err(ApplyOutcome::ValidationOnly);
+                    }
+                    state
+                        .invalid_drafts
+                        .remove(&InspectorField::ProfileReadFallbackValue);
+                    read.fallback =
+                        ProfileFallback::Expr(Box::new(parse_snippet_value(raw, project)));
+                }
+                _ => return Err(ApplyOutcome::NoOp),
+            }
+            Ok((Some(ValueExpr::ProfileRead(read)), false))
+        }
+        (InspectorField::SaveSlotQueryKindField, PropertyEdit::Select(k_id)) => {
+            let slot = match current_val {
+                ValueExpr::SaveSlotQuery { slot, .. } => slot.clone(),
+                _ => Box::new(ValueExpr::string("continue")),
+            };
+            let kind = match k_id.as_str() {
+                "thumbnail" => SaveSlotQueryKind::Thumbnail,
+                "problem" => SaveSlotQueryKind::Problem,
+                _ => SaveSlotQueryKind::Exists,
+            };
+            Ok((Some(ValueExpr::SaveSlotQuery { kind, slot }), false))
+        }
+        (
+            InspectorField::SaveSlotQuerySlot | InspectorField::SaveSlotQueryPicker,
+            PropertyEdit::Text(s) | PropertyEdit::QuickPick(s) | PropertyEdit::Select(s),
+        ) => {
+            if let Err(err) = validate_save_slot_key(s) {
+                state.invalid_drafts.insert(
+                    InspectorField::SaveSlotQuerySlot,
+                    (
+                        s.clone(),
+                        ValidationState::Error(format_key_validation_error(err, true)),
+                    ),
+                );
+                return Err(ApplyOutcome::ValidationOnly);
+            }
+            state
+                .invalid_drafts
+                .remove(&InspectorField::SaveSlotQuerySlot);
+            let kind = match current_val {
+                ValueExpr::SaveSlotQuery { kind, .. } => *kind,
+                _ => SaveSlotQueryKind::Exists,
+            };
+            Ok((
+                Some(ValueExpr::SaveSlotQuery {
+                    kind,
+                    slot: Box::new(ValueExpr::string(s)),
+                }),
+                false,
+            ))
+        }
+        (InspectorField::ValueFnPicker, PropertyEdit::Select(fn_name)) => {
+            let sig = crate::model::collect_project_functions(
+                project,
+                project.active_tab.as_deref(),
+            )
+            .into_iter()
+            .find(|s| s.call_name == *fn_name);
+            let call_str = match sig {
+                Some(s) => {
+                    let args = s
+                        .params
+                        .iter()
+                        .map(|p| {
+                            default_typed_value_expr(&TypeRef(p.type_name.clone())).to_hks()
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    format!("{}({args})", s.call_name)
+                }
+                None => format!("{fn_name}()"),
+            };
+            state.invalid_drafts.remove(&InspectorField::ValueExprInput);
+            Ok((Some(parse_snippet_value(&call_str, project)), false))
+        }
+        (InspectorField::ValueModulePicker, PropertyEdit::Select(mod_ref)) => {
+            state.invalid_drafts.remove(&InspectorField::ValueExprInput);
+            Ok((Some(ValueExpr::ModuleRef(mod_ref.clone())), false))
+        }
+        (
+            InspectorField::ValueExprInput,
+            PropertyEdit::Text(raw) | PropertyEdit::QuickPick(raw),
+        ) => {
+            if let Err(v) = validate_hks_expr_draft(raw) {
+                state
+                    .invalid_drafts
+                    .insert(InspectorField::ValueExprInput, (raw.clone(), v));
+                return Err(ApplyOutcome::ValidationOnly);
+            }
+            state.invalid_drafts.remove(&InspectorField::ValueExprInput);
+            Ok((Some(parse_snippet_value(raw, project)), false))
+        }
+        _ => Err(ApplyOutcome::NoOp),
+    }
+}
+
+fn apply_typed_arg_edit(
+    key: &InspectorField,
+    ty: &TypeRef,
+    old_val: &ValueExpr,
+    edit: &PropertyEdit,
+    state: &mut InspectorState,
+    project: &EditorProject,
+) -> Result<(ValueExpr, bool), ApplyOutcome> {
+    let cur_mode = state.arg_mode_overrides.get(key).copied().unwrap_or_else(|| {
+        match old_val {
+            ValueExpr::Literal(_) | ValueExpr::ModuleRef(_) => ValueSourceMode::Literal,
+            ValueExpr::Variable(_) => ValueSourceMode::Variable,
+            ValueExpr::InlineCall(_) => ValueSourceMode::FunctionCall,
+            _ => ValueSourceMode::Expression,
+        }
+    });
+
+    match edit {
+        PropertyEdit::SourceMode(next_mode) => {
+            state.invalid_drafts.remove(key);
+            state.arg_mode_overrides.insert(key.clone(), *next_mode);
+            let converted = match next_mode {
+                ValueSourceMode::Literal => default_typed_value_expr(ty),
+                ValueSourceMode::Variable => {
+                    let first = collect_script_variables(project)
+                        .into_iter()
+                        .next()
+                        .map(|(n, _)| n)
+                        .unwrap_or_else(|| "value".into());
+                    ValueExpr::Variable(first)
+                }
+                ValueSourceMode::FunctionCall | ValueSourceMode::Expression => old_val.clone(),
+            };
+            Ok((converted, true))
+        }
+        PropertyEdit::Select(sel) if cur_mode == ValueSourceMode::Literal => {
+            state.invalid_drafts.remove(key);
+            let v = match ty.as_str() {
+                "Bool" => ValueExpr::Literal(LiteralValue::Bool(sel == "true")),
+                "Module" => ValueExpr::ModuleRef(sel.clone()),
+                other if story_fluent_schema().enum_schema(other).is_some() => {
+                    ValueExpr::Literal(LiteralValue::EnumSymbol(sel.trim_start_matches('.').into()))
+                }
+                _ => parse_snippet_value(sel, project),
+            };
+            Ok((v, false))
+        }
+        PropertyEdit::Bool(b) if cur_mode == ValueSourceMode::Literal => {
+            state.invalid_drafts.remove(key);
+            Ok((ValueExpr::Literal(LiteralValue::Bool(*b)), false))
+        }
+        PropertyEdit::DurationUnit(next_unit) if cur_mode == ValueSourceMode::Literal => {
+            state.invalid_drafts.remove(key);
+            let raw = old_val.to_hks();
+            let (mag, cur_unit) =
+                parse_duration_expr(&raw).unwrap_or_else(|| ("0.5".into(), DurationUnit::Sec));
+            let next_mag = if cur_unit != *next_unit {
+                convert_duration_unit(&mag, *next_unit)
+            } else {
+                mag
+            };
+            Ok((
+                ValueExpr::Literal(LiteralValue::Duration(format_duration_expr(
+                    &next_mag, *next_unit,
+                ))),
+                false,
+            ))
+        }
+        PropertyEdit::QuickPick(q) => {
+            state.invalid_drafts.remove(key);
+            Ok((parse_snippet_value(q, project), false))
+        }
+        PropertyEdit::Text(raw) => {
+            if cur_mode == ValueSourceMode::Literal {
+                match ty.as_str() {
+                    "String" => {
+                        state.invalid_drafts.remove(key);
+                        Ok((ValueExpr::string(raw), false))
+                    }
+                    "Int" => {
+                        let v = validate_number_raw(raw, false, None, None);
+                        if v != ValidationState::Valid {
+                            state.invalid_drafts.insert(key.clone(), (raw.clone(), v));
+                            return Err(ApplyOutcome::ValidationOnly);
+                        }
+                        state.invalid_drafts.remove(key);
+                        Ok((
+                            ValueExpr::Literal(LiteralValue::Int(raw.trim().to_string())),
+                            false,
+                        ))
+                    }
+                    "Float" => {
+                        let v = validate_number_raw(raw, true, None, None);
+                        if v != ValidationState::Valid {
+                            state.invalid_drafts.insert(key.clone(), (raw.clone(), v));
+                            return Err(ApplyOutcome::ValidationOnly);
+                        }
+                        state.invalid_drafts.remove(key);
+                        Ok((
+                            ValueExpr::Literal(LiteralValue::Float(raw.trim().to_string())),
+                            false,
+                        ))
+                    }
+                    "Duration" => {
+                        let v = validate_number_raw(raw, true, Some(0.0), None);
+                        if v != ValidationState::Valid {
+                            state.invalid_drafts.insert(key.clone(), (raw.clone(), v));
+                            return Err(ApplyOutcome::ValidationOnly);
+                        }
+                        state.invalid_drafts.remove(key);
+                        let cur_unit = parse_duration_expr(&old_val.to_hks())
+                            .map(|(_, u)| u)
+                            .unwrap_or(DurationUnit::Sec);
+                        Ok((
+                            ValueExpr::Literal(LiteralValue::Duration(format_duration_expr(
+                                raw.trim(),
+                                cur_unit,
+                            ))),
+                            false,
+                        ))
+                    }
+                    _ => {
+                        if let Err(v) = validate_hks_expr_draft(raw) {
+                            state.invalid_drafts.insert(key.clone(), (raw.clone(), v));
+                            return Err(ApplyOutcome::ValidationOnly);
+                        }
+                        state.invalid_drafts.remove(key);
+                        Ok((parse_snippet_value(raw, project), false))
                     }
                 }
-                ConditionNode::Raw(expr) => {
-                    *expr = val;
+            } else {
+                if let Err(v) = validate_hks_expr_draft(raw) {
+                    state.invalid_drafts.insert(key.clone(), (raw.clone(), v));
+                    return Err(ApplyOutcome::ValidationOnly);
                 }
-                ConditionNode::Group { .. } => return,
-            }
-            let next_cond = serialize_condition_tree(&tree);
-            state.condition_draft = Some(ConditionDraftCache {
-                script: project.active_tab.clone(),
-                cmd_idx: project.selected_command,
-                synced_hks: next_cond.clone(),
-                tree,
-            });
-            if let Some(CommandFields::If { condition, .. } | CommandFields::While { condition }) =
-                state.draft.as_mut()
-                && *condition != next_cond
-            {
-                *condition = next_cond.clone();
-                updated_condition_expr = Some(next_cond);
-                changed = true;
+                state.invalid_drafts.remove(key);
+                Ok((parse_snippet_value(raw, project), false))
             }
         }
-    } else if let Some(draft) = state.draft.as_mut() {
-        if let Some(pt_b) = point_binding {
-        if let CommandFields::FluentCall {
-            root_args,
-            modifiers,
-            ..
-        } = draft
-        {
-            let slot = match pt_b.mod_index {
-                None => root_args.get_mut(pt_b.arg_index),
-                Some(m) => modifiers
-                    .get_mut(m)
-                    .and_then(|entry| entry.args.get_mut(pt_b.arg_index)),
-            };
-            if let Some(slot) = slot
-                && let Some((kind, mut x, mut y)) = parse_point_expr(slot)
-            {
-                if pt_b.is_y {
-                    y = val;
-                } else {
-                    x = val;
-                }
-                let formatted = format_point_expr(kind, &x, &y);
-                if *slot != formatted {
-                    *slot = formatted;
-                    changed = true;
-                }
-            }
-        }
-    } else if let Some(dur_b) = dur_binding {
-        if let CommandFields::FluentCall {
-            root_args,
-            modifiers,
-            ..
-        } = draft
-        {
-            let slot = match dur_b.mod_index {
-                None => root_args.get_mut(dur_b.arg_index),
-                Some(m) => modifiers
-                    .get_mut(m)
-                    .and_then(|entry| entry.args.get_mut(dur_b.arg_index)),
-            };
-            if let Some(slot) = slot {
-                let unit = parse_duration_expr(slot)
-                    .map(|(_, u)| u)
-                    .unwrap_or(DurationUnit::Sec);
-                let formatted = format_duration_expr(&val, unit);
-                if *slot != formatted {
-                    *slot = formatted;
-                    changed = true;
-                }
-            }
-        }
-    } else if let Some(scoped_b) = scoped_binding {
-        if let CommandFields::ScopedBlock { args, .. } = draft {
-            while args.len() <= scoped_b.arg_index {
-                args.push(String::new());
-            }
-            if args[scoped_b.arg_index] != val {
-                args[scoped_b.arg_index] = val;
-                changed = true;
-            }
-        }
-    } else if let Some(action_b) = action_binding {
-        if let CommandFields::ActionCall { args, .. } = draft
-            && let Some(slot) = args.get_mut(action_b.arg_index)
-            && *slot != val
-        {
-            *slot = val;
-            changed = true;
-        }
-    } else if let Some(fluent_b) = fluent_binding {
-        if let CommandFields::FluentCall {
-            root_args,
-            modifiers,
-            ..
-        } = draft
-        {
-            let slot = match fluent_b.mod_index {
-                None => root_args.get_mut(fluent_b.arg_index),
-                Some(m) => modifiers
-                    .get_mut(m)
-                    .and_then(|entry| entry.args.get_mut(fluent_b.arg_index)),
-            };
-            if let Some(slot) = slot
-                && *slot != val
-            {
-                *slot = val;
-                changed = true;
-            }
-        }
-    } else if let Some(&binding) = field_binding {
-        let slot = match (draft, binding) {
-            (CommandFields::Comment { text }, FieldBinding::TextA) => text,
-            (CommandFields::Dialogue { speaker, .. }, FieldBinding::TextA) => speaker,
-            (CommandFields::Dialogue { text, .. }, FieldBinding::TextB) => text,
-            (CommandFields::Dialogue { reading, .. }, FieldBinding::TextC) => reading,
-            (CommandFields::Dialogue { language, .. }, FieldBinding::TextD) => language,
-            (CommandFields::Dialogue { reading_summary, .. }, FieldBinding::TextE) => {
-                reading_summary
-            }
-            (CommandFields::Background { asset, .. }, FieldBinding::TextA) => asset,
-            (CommandFields::Background { transition, .. }, FieldBinding::TextB) => transition,
-            (CommandFields::Background { duration, .. }, FieldBinding::TextC) => duration,
-            (CommandFields::Background { frame, .. }, FieldBinding::TextD) => frame,
-            (CommandFields::Character { name, .. }, FieldBinding::TextA) => name,
-            (CommandFields::Character { pose, .. }, FieldBinding::TextB) => pose,
-            (CommandFields::Character { slot, .. }, FieldBinding::TextC) => slot,
-            (CommandFields::Character { duration, .. }, FieldBinding::TextD) => duration,
-            (CommandFields::Audio { track, .. }, FieldBinding::TextA) => track,
-            (CommandFields::Audio { channel, .. }, FieldBinding::TextB) => channel,
-            (CommandFields::Audio { volume, .. }, FieldBinding::TextC) => volume,
-            (CommandFields::Audio { duration, .. }, FieldBinding::TextD) => duration,
-            (CommandFields::AudioStop { channel, .. }, FieldBinding::TextA) => channel,
-            (CommandFields::AudioStop { duration, .. }, FieldBinding::TextB) => duration,
-            (CommandFields::Choice { prompt }, FieldBinding::TextA) => prompt,
-            (CommandFields::ChoiceOption { label, .. }, FieldBinding::TextA) => label,
-            (CommandFields::ChoiceOption { enable, .. }, FieldBinding::TextB) => enable,
-            (CommandFields::ChoiceOption { params, .. }, FieldBinding::TextC) => params,
-            (CommandFields::If { condition, .. }, FieldBinding::TextA) => condition,
-            (CommandFields::While { condition }, FieldBinding::TextA) => condition,
-            (CommandFields::Wait { duration, .. }, FieldBinding::TextA) => duration,
-            (CommandFields::Navigate { target, .. }, FieldBinding::TextA) => target,
-            (CommandFields::Navigate { reset, .. }, FieldBinding::TextB) => reset,
-            (CommandFields::Variable { name, .. }, FieldBinding::TextA) => name,
-            (CommandFields::Variable { expr, .. }, FieldBinding::TextB) => expr,
-            (CommandFields::Variable { type_annotation, .. }, FieldBinding::TextC) => type_annotation,
-            (CommandFields::Assign { target, .. }, FieldBinding::TextA) => target,
-            (CommandFields::Assign { expr, .. }, FieldBinding::TextB) => expr,
-            (CommandFields::AsyncBlock { handle_name, .. }, FieldBinding::TextA) => handle_name,
-            (CommandFields::AwaitTask { handle, .. }, FieldBinding::TextA) => handle,
-            (CommandFields::ActionCall { callee, .. }, FieldBinding::TextA) => callee,
-            (CommandFields::ActionCall { handle_name, .. }, FieldBinding::TextB) => handle_name,
-            (CommandFields::FluentCall { handle_name, .. }, FieldBinding::TextA) => handle_name,
-            (CommandFields::Raw { code }, FieldBinding::TextA) => code,
-            _ => return,
+        _ => Err(ApplyOutcome::NoOp),
+    }
+}
+
+pub(super) fn apply_property_edit(
+    key: InspectorField,
+    edit: PropertyEdit,
+    state: &mut InspectorState,
+    project: &mut EditorProject,
+) -> ApplyOutcome {
+    project.sync_authoring_index();
+
+    // Ensure semantic_draft is current for Variable / Assign / Invoke commands.
+    if state.semantic_draft.is_none()
+        && let Some(active) = project.active_tab.clone()
+        && let Some(sel) = project.selected_command
+        && let Some(doc) = project.documents.get(&active)
+        && let Some(item) = doc.commands.get(sel)
+    {
+        let src = doc.source.clone();
+        let start = item.span.start;
+        let ctx = project.semantic_context(&active);
+        state.semantic_draft = semantic_statement_at(&ctx, &src, start);
+    }
+
+    // 1. Semantic Variable statement (`let` / `var` / `global`)
+    if matches!(state.draft, Some(CommandFields::Variable { .. }))
+        && let Some(SemanticStatement::Variable(old_var)) = state.semantic_draft.clone()
+    {
+        return apply_semantic_variable_edit(key, edit, &old_var, state, project);
+    }
+
+    // 2. Semantic Assignment statement (`target = value`)
+    if matches!(state.draft, Some(CommandFields::Assign { .. }))
+        && let Some(SemanticStatement::Assign(old_assign)) = state.semantic_draft.clone()
+    {
+        return apply_semantic_assignment_edit(key, edit, &old_assign, state, project);
+    }
+
+    // 3. Semantic Invocation statement (`CommandFields::Invoke`)
+    if let Some(CommandFields::Invoke(draft_inv)) = state.draft.clone() {
+        let base_inv = match &state.semantic_draft {
+            Some(SemanticStatement::Invoke(sem_inv)) => sem_inv.clone(),
+            _ => draft_inv,
         };
-        if *slot != val {
-            *slot = val;
-            changed = true;
-        }
-        }
+        let resolved_inv = resolve_invocation_with_project(&base_inv, project);
+        return apply_semantic_invocation_edit(key, edit, &resolved_inv, state, project);
     }
 
-    if !changed {
-        return;
-    }
-    if let Some(updated) = state.draft.clone()
-        && project.apply_inspector_edit_and_save(updated)
+    // 4. Unified Printer switcher when currently on a fluent `printer.hide()` or `printer.waitForReveal(...)`
+    if key == InspectorField::PrinterAction
+        && let PropertyEdit::Select(action_id) = &edit
+        && matches!(state.draft, Some(CommandFields::FluentCall { .. }))
     {
-        // Keep focus & cursor inside the active FeathersTextInput without rebuilding InspectorBody or PopoutBody.
-        state.last_revision = project.revision;
-        state.last_popout_revision = project.revision;
-        if let Some(expr_text) = updated_condition_expr {
-            for mut cond_preview in &mut q_cond_preview {
-                cond_preview.0 = expr_text.clone();
-            }
+        let replacement = match action_id.as_str() {
+            "show" => "printer.show()",
+            "hide" => "printer.hide()",
+            "clear" => "printer.clear()",
+            "keep" => "printer.keep()",
+            "speed" => "printer.speed(1.0)",
+            "waitForReveal" => "printer.waitForReveal(8)",
+            _ => return ApplyOutcome::NoOp,
+        };
+        if replace_current_statement_hks(project, replacement.to_string()) {
+            state.reset_command_transient_state();
+            refresh_drafts_after_patch(state, project);
+            return ApplyOutcome::AppliedStructural;
         }
-        if let Ok(mut preview) = q_preview.single_mut()
-            && let Some(item) = project.selected_command_item()
-        {
-            preview.0 = truncate_multiline(&item.raw_source, 8, 480);
-        }
+        return ApplyOutcome::NoOp;
     }
+
+    // 5. Tier-1 & structural CommandFields (`Dialogue`, `Background`, `Character`, `Audio`, `Wait`, `Navigate`, `FluentCall`, `ScopedBlock`, `AsyncBlock`, `AwaitTask`, `ConditionRawExpr`, `Raw`)
+    apply_tier1_draft_edit(key, edit, state, project)
 }
 
-pub(super) fn on_field_bool_changed(
-    change: On<ValueChange<bool>>,
-    q_checks: Query<&FieldBinding>,
-    mut q_preview: Query<&mut Text, With<InspectorSourcePreview>>,
-    mut state: ResMut<InspectorState>,
-    mut project: ResMut<EditorProject>,
-    mut commands: Commands,
-) {
-    let Ok(&binding) = q_checks.get(change.source) else {
-        return;
+fn commit_semantic_statement(
+    old_stmt: &SemanticStatement,
+    new_stmt: &SemanticStatement,
+    structural_hint: bool,
+    state: &mut InspectorState,
+    project: &mut EditorProject,
+) -> ApplyOutcome {
+    let Some(active) = project.active_tab.clone() else {
+        return ApplyOutcome::NoOp;
     };
-    if !matches!(
-        binding,
-        FieldBinding::BoolFlag | FieldBinding::BoolFlagB | FieldBinding::BoolFlagC
-    ) {
-        return;
+    let Some(source) = project.documents.get(&active).map(|d| d.source.clone()) else {
+        return ApplyOutcome::NoOp;
+    };
+    let outcome = plan_statement_edit(&source, old_stmt, new_stmt);
+    let Some(plan) = outcome.plan() else {
+        return if structural_hint {
+            ApplyOutcome::AppliedInPlace
+        } else {
+            ApplyOutcome::NoOp
+        };
+    };
+    if plan.is_empty() {
+        return ApplyOutcome::NoOp;
     }
-    if change.value {
-        commands.entity(change.source).insert(Checked);
+    let is_structural =
+        structural_hint || matches!(outcome, crate::model::command_list::semantic::EditOutcome::StructureChanged(_));
+    if project.apply_edit_plan_and_save(plan) {
+        refresh_drafts_after_patch(state, project);
+        if is_structural {
+            ApplyOutcome::AppliedStructural
+        } else {
+            ApplyOutcome::AppliedInPlace
+        }
     } else {
-        commands.entity(change.source).remove::<Checked>();
+        ApplyOutcome::NoOp
     }
-    let Some(draft) = state.draft.as_mut() else {
-        return;
-    };
-    let flag = match (draft, binding) {
-        (CommandFields::Background { awaited, .. }, FieldBinding::BoolFlag) => awaited,
-        (CommandFields::Character { awaited, .. }, FieldBinding::BoolFlag) => awaited,
-        (CommandFields::Audio { awaited, .. }, FieldBinding::BoolFlag) => awaited,
-        (CommandFields::AudioStop { awaited, .. }, FieldBinding::BoolFlag) => awaited,
-        (CommandFields::Wait { unscaled, .. }, FieldBinding::BoolFlag) => unscaled,
-        (CommandFields::Wait { interruptible, .. }, FieldBinding::BoolFlagB) => interruptible,
-        (CommandFields::Wait { awaited, .. }, FieldBinding::BoolFlagC) => awaited,
-        (CommandFields::Navigate { is_call, .. }, FieldBinding::BoolFlag) => is_call,
-        (CommandFields::Variable { mutable, .. }, FieldBinding::BoolFlag) => mutable,
-        (CommandFields::Variable { global, .. }, FieldBinding::BoolFlagB) => global,
-        (CommandFields::ActionCall { awaited, .. }, FieldBinding::BoolFlag) => awaited,
-        (CommandFields::AwaitTask { is_cancel, .. }, FieldBinding::BoolFlag) => is_cancel,
-        _ => return,
-    };
-    if *flag == change.value {
-        return;
-    }
-    *flag = change.value;
-    if let Some(updated) = state.draft.clone()
-        && project.apply_inspector_edit_and_save(updated)
-    {
-        state.last_revision = project.revision;
-        if let Ok(mut preview) = q_preview.single_mut()
-            && let Some(item) = project.selected_command_item()
-        {
-            preview.0 = truncate_multiline(&item.raw_source, 8, 480);
+}
+
+fn apply_semantic_variable_edit(
+    key: InspectorField,
+    edit: PropertyEdit,
+    old_var: &VariableCommand,
+    state: &mut InspectorState,
+    project: &mut EditorProject,
+) -> ApplyOutcome {
+    let mut new_var = old_var.clone();
+    let mut structural = false;
+    match (&key, &edit) {
+        (InspectorField::VarGlobal, PropertyEdit::Bool(b)) => {
+            new_var.binding.global = *b;
+            structural = true;
         }
-    }
-}
-
-pub(super) fn on_add_choice_option_clicked(_: On<Activate>, mut project: ResMut<EditorProject>) {
-    project.add_option_to_selected_choice();
-}
-
-pub(super) fn on_add_option_dialogue_clicked(_: On<Activate>, mut project: ResMut<EditorProject>) {
-    project.insert_command_inside_selected_block(NewCommandPreset::Dialogue);
-}
-
-pub(super) fn on_add_option_goto_clicked(_: On<Activate>, mut project: ResMut<EditorProject>) {
-    project.insert_command_inside_selected_block(NewCommandPreset::Navigate);
-}
-
-pub(super) fn on_add_else_branch_clicked(_: On<Activate>, mut project: ResMut<EditorProject>) {
-    project.add_else_to_selected_if();
-}
-
-pub(super) fn on_quick_pick_chip_press(
-    mut press: On<PointerPress>,
-    chips: Query<&QuickPickChip>,
-    mut state: ResMut<InspectorState>,
-    mut project: ResMut<EditorProject>,
-) {
-    if press.button != PointerButton::Primary {
-        return;
-    }
-    let Ok(chip) = chips.get(press.event_target()) else {
-        return;
-    };
-    let Some(draft) = state.draft.as_mut() else {
-        return;
-    };
-    let text = chip.value.clone();
-    match (draft, chip.binding) {
-        (CommandFields::Dialogue { speaker, .. }, FieldBinding::TextA) => *speaker = text,
-        (CommandFields::Dialogue { language, .. }, FieldBinding::TextD) => *language = text,
-        (CommandFields::Background { asset, .. }, FieldBinding::TextA) => *asset = text,
-        (CommandFields::Background { frame, .. }, FieldBinding::ModeSelect) => *frame = text,
-        (CommandFields::ChoiceOption { params, .. }, FieldBinding::TextC) => *params = text,
-        (CommandFields::Character { name, .. }, FieldBinding::TextA) => *name = text,
-        (CommandFields::Character { visibility, .. }, FieldBinding::ModeSelect) => {
-            *visibility = text;
+        (InspectorField::VarMutable, PropertyEdit::Bool(b)) => {
+            new_var.binding.mutable = *b;
+            structural = true;
         }
-        (CommandFields::Audio { kind, duration, looped, .. }, FieldBinding::ModeSelect) => {
-            if text == "voice" {
-                duration.clear();
-                *looped = None;
+        (InspectorField::VarName, PropertyEdit::Text(name)) => {
+            let trimmed = name.trim();
+            if trimmed.is_empty()
+                || !trimmed
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || c == '_')
+                || trimmed.chars().next().is_some_and(|c| c.is_ascii_digit())
+            {
+                state.invalid_drafts.insert(
+                    InspectorField::VarName,
+                    (name.clone(), ValidationState::Incomplete),
+                );
+                return ApplyOutcome::ValidationOnly;
             }
-            *kind = text;
+            state.invalid_drafts.remove(&InspectorField::VarName);
+            new_var.binding.name = trimmed.to_string();
         }
-        (CommandFields::Audio { track, .. }, FieldBinding::TextA) => *track = text,
-        (CommandFields::Navigate { target, .. }, FieldBinding::TextA) => *target = text,
-        (CommandFields::Navigate { reset, .. }, FieldBinding::TextB) => *reset = text,
-        (CommandFields::Variable { expr, .. }, FieldBinding::TextB) => *expr = text,
-        (CommandFields::Assign { target, .. }, FieldBinding::TextA) => *target = text,
-        (CommandFields::Assign { expr, .. }, FieldBinding::TextB) => *expr = text,
+        (InspectorField::VarTypeAnnotation, PropertyEdit::Text(ann)) => {
+            let trimmed = ann.trim();
+            if trimmed.is_empty() {
+                state
+                    .invalid_drafts
+                    .remove(&InspectorField::VarTypeAnnotation);
+                new_var.binding.annotation = None;
+            } else {
+                let probe = format!("let __x: {trimmed} = null\n");
+                if hiraku_script::parse_program(&probe).is_err() {
+                    state.invalid_drafts.insert(
+                        InspectorField::VarTypeAnnotation,
+                        (ann.clone(), ValidationState::Incomplete),
+                    );
+                    return ApplyOutcome::ValidationOnly;
+                }
+                state
+                    .invalid_drafts
+                    .remove(&InspectorField::VarTypeAnnotation);
+                new_var.binding.annotation = Some(trimmed.to_string());
+            }
+        }
+        _ => {
+            let cur_val = old_var
+                .value
+                .clone()
+                .unwrap_or_else(|| ValueExpr::Literal(LiteralValue::Null));
+            match apply_semantic_value_edit(&key, &edit, &cur_val, state, project) {
+                Ok((Some(next_val), is_mode_change)) => {
+                    new_var.value = Some(next_val);
+                    structural = is_mode_change;
+                }
+                Ok((None, _)) => return ApplyOutcome::AppliedInPlace,
+                Err(out) => return out,
+            }
+        }
+    }
+
+    commit_semantic_statement(
+        &SemanticStatement::Variable(old_var.clone()),
+        &SemanticStatement::Variable(new_var),
+        structural,
+        state,
+        project,
+    )
+}
+
+fn apply_semantic_assignment_edit(
+    key: InspectorField,
+    edit: PropertyEdit,
+    old_assign: &AssignmentCommand,
+    state: &mut InspectorState,
+    project: &mut EditorProject,
+) -> ApplyOutcome {
+    let mut new_assign = old_assign.clone();
+    let mut structural = false;
+    match (&key, &edit) {
+        (
+            InspectorField::AssignTarget,
+            PropertyEdit::Text(t) | PropertyEdit::QuickPick(t),
+        ) => {
+            if let Err(v) = validate_hks_expr_draft(t) {
+                state
+                    .invalid_drafts
+                    .insert(InspectorField::AssignTarget, (t.clone(), v));
+                return ApplyOutcome::ValidationOnly;
+            }
+            state.invalid_drafts.remove(&InspectorField::AssignTarget);
+            new_assign.target = t.trim().to_string();
+        }
+        _ => match apply_semantic_value_edit(&key, &edit, &old_assign.value, state, project) {
+            Ok((Some(next_val), is_mode_change)) => {
+                new_assign.value = next_val;
+                structural = is_mode_change;
+            }
+            Ok((None, _)) => return ApplyOutcome::AppliedInPlace,
+            Err(out) => return out,
+        },
+    }
+
+    commit_semantic_statement(
+        &SemanticStatement::Assign(old_assign.clone()),
+        &SemanticStatement::Assign(new_assign),
+        structural,
+        state,
+        project,
+    )
+}
+
+fn apply_semantic_invocation_edit(
+    key: InspectorField,
+    edit: PropertyEdit,
+    old_inv: &BoundInvocation,
+    state: &mut InspectorState,
+    project: &mut EditorProject,
+) -> ApplyOutcome {
+    let mut new_inv = old_inv.clone();
+    let mut structural = false;
+
+    // ExecutionContract-gated result binding & completion
+    match (&key, &edit) {
+        (InspectorField::CompletionAwait, PropertyEdit::Bool(awaited)) => {
+            if !old_inv.can_await() {
+                return ApplyOutcome::NoOp;
+            }
+            new_inv.completion = if *awaited {
+                CompletionMode::Await
+            } else {
+                CompletionMode::Direct
+            };
+            structural = true;
+            return commit_semantic_statement(
+                &SemanticStatement::Invoke(old_inv.clone()),
+                &SemanticStatement::Invoke(new_inv),
+                structural,
+                state,
+                project,
+            );
+        }
+        (InspectorField::ResultBindingEnabled, PropertyEdit::Bool(enabled)) => {
+            if *enabled {
+                if !old_inv.can_bind_result() {
+                    return ApplyOutcome::NoOp;
+                }
+                let default_name = if old_inv.execution.allows_deferred_handle() {
+                    "task_1"
+                } else {
+                    "result"
+                };
+                new_inv.binding = Some(ResultBinding {
+                    mutable: false,
+                    global: false,
+                    name: default_name.into(),
+                    annotation: None,
+                });
+                if old_inv.execution.allows_deferred_handle() {
+                    new_inv.completion = CompletionMode::Direct;
+                }
+            } else {
+                new_inv.binding = None;
+            }
+            structural = true;
+            return commit_semantic_statement(
+                &SemanticStatement::Invoke(old_inv.clone()),
+                &SemanticStatement::Invoke(new_inv),
+                structural,
+                state,
+                project,
+            );
+        }
+        (InspectorField::ResultBindingMutable, PropertyEdit::Bool(m)) => {
+            if let Some(b) = new_inv.binding.as_mut() {
+                b.mutable = *m;
+                structural = true;
+            }
+            return commit_semantic_statement(
+                &SemanticStatement::Invoke(old_inv.clone()),
+                &SemanticStatement::Invoke(new_inv),
+                structural,
+                state,
+                project,
+            );
+        }
+        (InspectorField::ResultBindingName, PropertyEdit::Text(name)) => {
+            let trimmed = name.trim();
+            if trimmed.is_empty()
+                || !trimmed.chars().all(|c| c.is_alphanumeric() || c == '_')
+                || trimmed.chars().next().is_some_and(|c| c.is_ascii_digit())
+            {
+                state.invalid_drafts.insert(
+                    InspectorField::ResultBindingName,
+                    (name.clone(), ValidationState::Incomplete),
+                );
+                return ApplyOutcome::ValidationOnly;
+            }
+            state
+                .invalid_drafts
+                .remove(&InspectorField::ResultBindingName);
+            if let Some(b) = new_inv.binding.as_mut() {
+                b.name = trimmed.to_string();
+                structural = true;
+            }
+            return commit_semantic_statement(
+                &SemanticStatement::Invoke(old_inv.clone()),
+                &SemanticStatement::Invoke(new_inv),
+                structural,
+                state,
+                project,
+            );
+        }
+        _ => {}
+    }
+
+    match &mut new_inv.operation {
+        Operation::Profile(ProfileCommand::Write {
+            key: k_expr,
+            value,
+            ty,
+        }) => match (&key, &edit) {
+            (
+                InspectorField::ProfileWriteKey | InspectorField::ProfileWriteKeyPicker,
+                PropertyEdit::Text(k) | PropertyEdit::QuickPick(k) | PropertyEdit::Select(k),
+            ) => {
+                if let Err(err) = validate_profile_key(k) {
+                    state.invalid_drafts.insert(
+                        InspectorField::ProfileWriteKey,
+                        (
+                            k.clone(),
+                            ValidationState::Error(format_key_validation_error(err, false)),
+                        ),
+                    );
+                    return ApplyOutcome::ValidationOnly;
+                }
+                state.invalid_drafts.remove(&InspectorField::ProfileWriteKey);
+                *k_expr = ValueExpr::string(k);
+            }
+            (InspectorField::ProfileWriteType, PropertyEdit::Select(type_id)) => {
+                state
+                    .invalid_drafts
+                    .remove(&InspectorField::ProfileWriteValue);
+                match type_id.as_str() {
+                    "Bool" => {
+                        *value = ValueExpr::Literal(LiteralValue::Bool(false));
+                        if matches!(ty, TypeSelection::Explicit(_)) {
+                            *ty = TypeSelection::Explicit(ProfileValueKind::Bool);
+                        }
+                    }
+                    "Int" => {
+                        *value = ValueExpr::Literal(LiteralValue::Int("0".into()));
+                        if matches!(ty, TypeSelection::Explicit(_)) {
+                            *ty = TypeSelection::Explicit(ProfileValueKind::Int);
+                        }
+                    }
+                    "Float" => {
+                        *value = ValueExpr::Literal(LiteralValue::Float("0.0".into()));
+                        if matches!(ty, TypeSelection::Explicit(_)) {
+                            *ty = TypeSelection::Explicit(ProfileValueKind::Float);
+                        }
+                    }
+                    "String" => {
+                        *value = ValueExpr::string("");
+                        if matches!(ty, TypeSelection::Explicit(_)) {
+                            *ty = TypeSelection::Explicit(ProfileValueKind::String);
+                        }
+                    }
+                    _ => {
+                        let first_var = collect_script_variables(project)
+                            .into_iter()
+                            .next()
+                            .map(|(n, _)| n)
+                            .unwrap_or_else(|| "flag".into());
+                        *value = ValueExpr::Variable(first_var);
+                    }
+                }
+                structural = true;
+            }
+            (InspectorField::ProfileWriteCustomType, PropertyEdit::Text(custom)) => {
+                if custom.trim().is_empty() {
+                    state.invalid_drafts.insert(
+                        InspectorField::ProfileWriteCustomType,
+                        (custom.clone(), ValidationState::Incomplete),
+                    );
+                    return ApplyOutcome::ValidationOnly;
+                }
+                state
+                    .invalid_drafts
+                    .remove(&InspectorField::ProfileWriteCustomType);
+                *ty = TypeSelection::Explicit(ProfileValueKind::Custom(custom.trim().to_string()));
+                structural = true;
+            }
+            (InspectorField::ProfileWriteValue, edit) => match (&*value, edit) {
+                (_, PropertyEdit::Select(s)) if matches!(s.as_str(), "true" | "false") => {
+                    state
+                        .invalid_drafts
+                        .remove(&InspectorField::ProfileWriteValue);
+                    *value = ValueExpr::Literal(LiteralValue::Bool(s == "true"));
+                }
+                (_, PropertyEdit::Bool(b)) => {
+                    state
+                        .invalid_drafts
+                        .remove(&InspectorField::ProfileWriteValue);
+                    *value = ValueExpr::Literal(LiteralValue::Bool(*b));
+                }
+                (ValueExpr::Literal(LiteralValue::Int(_)), PropertyEdit::Text(raw)) => {
+                    let v = validate_number_raw(raw, false, None, None);
+                    if v != ValidationState::Valid {
+                        state
+                            .invalid_drafts
+                            .insert(InspectorField::ProfileWriteValue, (raw.clone(), v));
+                        return ApplyOutcome::ValidationOnly;
+                    }
+                    state
+                        .invalid_drafts
+                        .remove(&InspectorField::ProfileWriteValue);
+                    *value = ValueExpr::Literal(LiteralValue::Int(raw.trim().to_string()));
+                }
+                (ValueExpr::Literal(LiteralValue::Float(_)), PropertyEdit::Text(raw)) => {
+                    let v = validate_number_raw(raw, true, None, None);
+                    if v != ValidationState::Valid {
+                        state
+                            .invalid_drafts
+                            .insert(InspectorField::ProfileWriteValue, (raw.clone(), v));
+                        return ApplyOutcome::ValidationOnly;
+                    }
+                    state
+                        .invalid_drafts
+                        .remove(&InspectorField::ProfileWriteValue);
+                    *value = ValueExpr::Literal(LiteralValue::Float(raw.trim().to_string()));
+                }
+                (ValueExpr::Literal(LiteralValue::String(_)), PropertyEdit::Text(raw)) => {
+                    state
+                        .invalid_drafts
+                        .remove(&InspectorField::ProfileWriteValue);
+                    *value = ValueExpr::string(raw);
+                }
+                (_, PropertyEdit::Text(raw) | PropertyEdit::QuickPick(raw)) => {
+                    if let Err(v) = validate_hks_expr_draft(raw) {
+                        state
+                            .invalid_drafts
+                            .insert(InspectorField::ProfileWriteValue, (raw.clone(), v));
+                        return ApplyOutcome::ValidationOnly;
+                    }
+                    state
+                        .invalid_drafts
+                        .remove(&InspectorField::ProfileWriteValue);
+                    *value = parse_snippet_value(raw, project);
+                }
+                _ => return ApplyOutcome::NoOp,
+            },
+            _ => return ApplyOutcome::NoOp,
+        },
+        Operation::SaveSlot(cmd) => {
+            let cur_slot = match &*cmd {
+                SaveSlotCommand::Save { slot }
+                | SaveSlotCommand::Load { slot }
+                | SaveSlotCommand::Delete { slot }
+                | SaveSlotCommand::Suspend(SuspendPolicy::Slot(slot)) => slot.clone(),
+                _ => ValueExpr::string("continue"),
+            };
+            match (&key, &edit) {
+                (InspectorField::SaveSlotAction, PropertyEdit::Select(act)) => {
+                    state.invalid_drafts.remove(&InspectorField::SaveSlotName);
+                    *cmd = match act.as_str() {
+                        "save" => SaveSlotCommand::Save { slot: cur_slot },
+                        "load" => SaveSlotCommand::Load { slot: cur_slot },
+                        "delete" => SaveSlotCommand::Delete { slot: cur_slot },
+                        "suspend" => SaveSlotCommand::Suspend(SuspendPolicy::Slot(cur_slot)),
+                        _ => return ApplyOutcome::NoOp,
+                    };
+                    structural = true;
+                }
+                (InspectorField::SuspendMode, PropertyEdit::NullableSet(is_null)) => {
+                    state.invalid_drafts.remove(&InspectorField::SaveSlotName);
+                    *cmd = SaveSlotCommand::Suspend(if *is_null {
+                        SuspendPolicy::Disabled
+                    } else {
+                        SuspendPolicy::Slot(cur_slot)
+                    });
+                    structural = true;
+                }
+                (
+                    InspectorField::SaveSlotName | InspectorField::SaveSlotPicker,
+                    PropertyEdit::Text(s) | PropertyEdit::QuickPick(s) | PropertyEdit::Select(s),
+                ) => {
+                    if let Err(err) = validate_save_slot_key(s) {
+                        state.invalid_drafts.insert(
+                            InspectorField::SaveSlotName,
+                            (
+                                s.clone(),
+                                ValidationState::Error(format_key_validation_error(err, true)),
+                            ),
+                        );
+                        return ApplyOutcome::ValidationOnly;
+                    }
+                    state.invalid_drafts.remove(&InspectorField::SaveSlotName);
+                    let next_slot = ValueExpr::string(s);
+                    match cmd {
+                        SaveSlotCommand::Save { slot }
+                        | SaveSlotCommand::Load { slot }
+                        | SaveSlotCommand::Delete { slot }
+                        | SaveSlotCommand::SaveTitled { slot, .. }
+                        | SaveSlotCommand::SetComment { slot, .. } => *slot = next_slot,
+                        SaveSlotCommand::Suspend(policy) => {
+                            *policy = SuspendPolicy::Slot(next_slot);
+                        }
+                        SaveSlotCommand::Copy { from, .. } | SaveSlotCommand::Move { from, .. } => {
+                            *from = next_slot;
+                        }
+                    }
+                }
+                (
+                    InspectorField::SaveSlotTargetName,
+                    PropertyEdit::Text(s) | PropertyEdit::QuickPick(s),
+                ) => {
+                    if let Err(err) = validate_save_slot_key(s) {
+                        state.invalid_drafts.insert(
+                            InspectorField::SaveSlotTargetName,
+                            (
+                                s.clone(),
+                                ValidationState::Error(format_key_validation_error(err, true)),
+                            ),
+                        );
+                        return ApplyOutcome::ValidationOnly;
+                    }
+                    state
+                        .invalid_drafts
+                        .remove(&InspectorField::SaveSlotTargetName);
+                    if let SaveSlotCommand::Copy { to, .. } | SaveSlotCommand::Move { to, .. } = cmd
+                    {
+                        *to = ValueExpr::string(s);
+                    }
+                }
+                (InspectorField::SaveSlotExtraText, PropertyEdit::Text(t)) => match cmd {
+                    SaveSlotCommand::SaveTitled { title, .. } => *title = ValueExpr::string(t),
+                    SaveSlotCommand::SetComment { comment, .. } => *comment = ValueExpr::string(t),
+                    _ => return ApplyOutcome::NoOp,
+                },
+                _ => return ApplyOutcome::NoOp,
+            }
+        }
+        Operation::Ui(cmd) => match (&key, &edit) {
+            (InspectorField::UiAction, PropertyEdit::Select(act)) => {
+                let default_screen = project
+                    .assets
+                    .ui_scripts
+                    .first()
+                    .map(|rel| {
+                        format!(
+                            "@ui.{}.view",
+                            rel.trim_start_matches("ui/")
+                                .trim_end_matches(".hks")
+                                .replace('/', ".")
+                        )
+                    })
+                    .unwrap_or_else(|| "@ui.dialogue.view".into());
+                *cmd = if act == "open" {
+                    UiCommand::Open {
+                        target: ValueExpr::Literal(LiteralValue::EnumSymbol("menu".into())),
+                        props: None,
+                    }
+                } else {
+                    UiCommand::SetRole {
+                        role: ValueExpr::Literal(LiteralValue::EnumSymbol("dialogue".into())),
+                        screen: ValueExpr::ModuleRef(default_screen),
+                    }
+                };
+                structural = true;
+            }
+            (InspectorField::UiRole, PropertyEdit::Text(r) | PropertyEdit::QuickPick(r)) => {
+                if let Err(v) = validate_hks_expr_draft(r) {
+                    state
+                        .invalid_drafts
+                        .insert(InspectorField::UiRole, (r.clone(), v));
+                    return ApplyOutcome::ValidationOnly;
+                }
+                state.invalid_drafts.remove(&InspectorField::UiRole);
+                if let UiCommand::SetRole { role, .. } = cmd {
+                    *role = parse_snippet_value(r, project);
+                }
+            }
+            (
+                InspectorField::UiScreen | InspectorField::UiScreenPicker,
+                PropertyEdit::Text(s) | PropertyEdit::QuickPick(s) | PropertyEdit::Select(s),
+            ) => {
+                if let Err(v) = validate_hks_expr_draft(s) {
+                    state
+                        .invalid_drafts
+                        .insert(InspectorField::UiScreen, (s.clone(), v));
+                    return ApplyOutcome::ValidationOnly;
+                }
+                state.invalid_drafts.remove(&InspectorField::UiScreen);
+                let parsed = parse_snippet_value(s, project);
+                match cmd {
+                    UiCommand::SetRole { screen, .. } => *screen = parsed,
+                    UiCommand::Open { target, .. } => *target = parsed,
+                }
+            }
+            (InspectorField::UiPropsEnabled, PropertyEdit::NullableSet(is_omitted)) => {
+                if let UiCommand::Open { props, .. } = cmd {
+                    *props = if *is_omitted {
+                        None
+                    } else {
+                        Some(ValueExpr::RawExpr(".{}".into()))
+                    };
+                    structural = true;
+                }
+            }
+            (InspectorField::UiPropsExpr, PropertyEdit::Text(p)) => {
+                if let Err(v) = validate_hks_expr_draft(p) {
+                    state
+                        .invalid_drafts
+                        .insert(InspectorField::UiPropsExpr, (p.clone(), v));
+                    return ApplyOutcome::ValidationOnly;
+                }
+                state.invalid_drafts.remove(&InspectorField::UiPropsExpr);
+                if let UiCommand::Open { props, .. } = cmd {
+                    *props = Some(parse_snippet_value(p, project));
+                }
+            }
+            _ => return ApplyOutcome::NoOp,
+        },
+        Operation::Printer(cmd) => match (&key, &edit) {
+            (InspectorField::PrinterAction, PropertyEdit::Select(act)) => match act.as_str() {
+                "show" => {
+                    *cmd = PrinterCommand::Show;
+                    structural = true;
+                }
+                "clear" => {
+                    *cmd = PrinterCommand::Clear;
+                    structural = true;
+                }
+                "keep" => {
+                    *cmd = PrinterCommand::Keep;
+                    structural = true;
+                }
+                "speed" => {
+                    *cmd = PrinterCommand::Speed(ValueExpr::Literal(LiteralValue::Float(
+                        "1.0".into(),
+                    )));
+                    structural = true;
+                }
+                "hide" | "waitForReveal" => {
+                    let repl = if act == "hide" {
+                        "printer.hide()"
+                    } else {
+                        "printer.waitForReveal(8)"
+                    };
+                    if replace_current_statement_hks(project, repl.to_string()) {
+                        state.reset_command_transient_state();
+                        refresh_drafts_after_patch(state, project);
+                        return ApplyOutcome::AppliedStructural;
+                    }
+                    return ApplyOutcome::NoOp;
+                }
+                _ => return ApplyOutcome::NoOp,
+            },
+            (
+                InspectorField::PrinterValue,
+                PropertyEdit::Text(raw) | PropertyEdit::QuickPick(raw),
+            ) => {
+                let v = validate_number_raw(raw, true, Some(0.05), Some(20.0));
+                if v != ValidationState::Valid {
+                    state
+                        .invalid_drafts
+                        .insert(InspectorField::PrinterValue, (raw.clone(), v));
+                    return ApplyOutcome::ValidationOnly;
+                }
+                state.invalid_drafts.remove(&InspectorField::PrinterValue);
+                *cmd =
+                    PrinterCommand::Speed(ValueExpr::Literal(LiteralValue::Float(raw.trim().into())));
+            }
+            _ => return ApplyOutcome::NoOp,
+        },
+        Operation::Story(cmd) => match (&key, &edit) {
+            (InspectorField::StoryAction, PropertyEdit::Select(act)) => {
+                *cmd = match act.as_str() {
+                    "goto" => StoryCommand::Goto {
+                        target: match cmd {
+                            StoryCommand::Call { target, .. } => target.clone(),
+                            _ => ValueExpr::ModuleRef("@startup".into()),
+                        },
+                        options: None,
+                    },
+                    "call" => StoryCommand::Call {
+                        target: match cmd {
+                            StoryCommand::Goto { target, .. } => target.clone(),
+                            _ => ValueExpr::ModuleRef("@startup".into()),
+                        },
+                        options: None,
+                    },
+                    "sceneTitles" => {
+                        StoryCommand::SceneTitles(ValueExpr::StringList(vec!["Chapter 1".into()]))
+                    }
+                    "input" => {
+                        let mut patch = crate::model::InputPatchModel::default();
+                        patch.enabled = Some(false);
+                        StoryCommand::Input(ValueExpr::InputPatch(patch))
+                    }
+                    "markScene" => StoryCommand::MarkScene,
+                    "markOrigin" => StoryCommand::MarkOrigin,
+                    _ => return ApplyOutcome::NoOp,
+                };
+                structural = true;
+            }
+            (
+                InspectorField::StoryTarget | InspectorField::StoryTargetPicker,
+                PropertyEdit::Text(t) | PropertyEdit::QuickPick(t) | PropertyEdit::Select(t),
+            ) => {
+                if let Err(v) = validate_hks_expr_draft(t) {
+                    state
+                        .invalid_drafts
+                        .insert(InspectorField::StoryTarget, (t.clone(), v));
+                    return ApplyOutcome::ValidationOnly;
+                }
+                state.invalid_drafts.remove(&InspectorField::StoryTarget);
+                if let StoryCommand::Goto { target, .. } | StoryCommand::Call { target, .. } = cmd {
+                    *target = parse_snippet_value(t, project);
+                }
+            }
+            (
+                InspectorField::StoryOptions,
+                PropertyEdit::Text(o) | PropertyEdit::QuickPick(o),
+            ) => {
+                if o.trim().is_empty() {
+                    state.invalid_drafts.remove(&InspectorField::StoryOptions);
+                    if let StoryCommand::Goto { options, .. }
+                    | StoryCommand::Call { options, .. } = cmd
+                    {
+                        *options = None;
+                        structural = true;
+                    }
+                } else {
+                    if let Err(v) = validate_hks_expr_draft(o) {
+                        state
+                            .invalid_drafts
+                            .insert(InspectorField::StoryOptions, (o.clone(), v));
+                        return ApplyOutcome::ValidationOnly;
+                    }
+                    state.invalid_drafts.remove(&InspectorField::StoryOptions);
+                    if let StoryCommand::Goto { options, .. }
+                    | StoryCommand::Call { options, .. } = cmd
+                    {
+                        let was_none = options.is_none();
+                        *options = Some(parse_snippet_value(o, project));
+                        structural = was_none;
+                    }
+                }
+            }
+            (InspectorField::SceneTitleItem(idx), PropertyEdit::Text(text)) => {
+                if let StoryCommand::SceneTitles(ValueExpr::StringList(titles)) = cmd
+                    && let Some(slot) = titles.get_mut(*idx)
+                {
+                    *slot = text.clone();
+                }
+            }
+            (
+                InspectorField::SceneTitlesRaw,
+                PropertyEdit::Text(raw) | PropertyEdit::QuickPick(raw),
+            ) => {
+                if let Err(v) = validate_hks_expr_draft(raw) {
+                    state
+                        .invalid_drafts
+                        .insert(InspectorField::SceneTitlesRaw, (raw.clone(), v));
+                    return ApplyOutcome::ValidationOnly;
+                }
+                state.invalid_drafts.remove(&InspectorField::SceneTitlesRaw);
+                *cmd = StoryCommand::SceneTitles(parse_snippet_value(raw, project));
+                structural = true;
+            }
+            (InspectorField::InputPatchPreset, PropertyEdit::QuickPick(preset_expr)) => {
+                if let Some(patch) = parse_input_patch_expr(preset_expr) {
+                    *cmd = StoryCommand::Input(ValueExpr::InputPatch(patch));
+                }
+            }
+            (InspectorField::InputPatchToggle(field), PropertyEdit::Select(sel)) => {
+                let next_opt = match sel.as_str() {
+                    "true" => Some(true),
+                    "false" => Some(false),
+                    _ => None,
+                };
+                if let StoryCommand::Input(val) = cmd {
+                    let mut patch = match &*val {
+                        ValueExpr::InputPatch(p) => p.clone(),
+                        other => parse_input_patch_expr(&other.to_hks()).unwrap_or_default(),
+                    };
+                    apply_input_patch_field(&mut patch, *field, next_opt);
+                    *val = ValueExpr::InputPatch(patch);
+                }
+            }
+            _ => return ApplyOutcome::NoOp,
+        },
+        Operation::AudioAction(cmd) => match (&key, &edit) {
+            (InspectorField::AudioActionKind, PropertyEdit::Select(act)) => {
+                *cmd = match act.as_str() {
+                    "stopVoice" => AudioActionCommand::StopVoice,
+                    "pauseVoice" => AudioActionCommand::PauseVoice,
+                    "resumeVoice" => AudioActionCommand::ResumeVoice,
+                    "playGuide" => AudioActionCommand::PlayGuide(ValueExpr::string("guide")),
+                    _ => return ApplyOutcome::NoOp,
+                };
+                structural = true;
+            }
+            (InspectorField::AudioActionGuide, PropertyEdit::Text(t)) => {
+                *cmd = AudioActionCommand::PlayGuide(ValueExpr::string(t));
+            }
+            _ => return ApplyOutcome::NoOp,
+        },
+        Operation::SceneAction(cmd) => match (&key, &edit) {
+            (InspectorField::SceneActionKind, PropertyEdit::Select(act)) => {
+                *cmd = if act == "startShake" {
+                    SceneActionCommand::StartShake {
+                        x: ValueExpr::Literal(LiteralValue::Float("6.0".into())),
+                        y: ValueExpr::Literal(LiteralValue::Float("6.0".into())),
+                        interval: ValueExpr::Literal(LiteralValue::Duration("40ms".into())),
+                    }
+                } else {
+                    SceneActionCommand::StopShake
+                };
+                structural = true;
+            }
+            (InspectorField::SceneShakeX, PropertyEdit::Text(raw)) => {
+                let v = validate_number_raw(raw, true, Some(0.0), None);
+                if v != ValidationState::Valid {
+                    state
+                        .invalid_drafts
+                        .insert(InspectorField::SceneShakeX, (raw.clone(), v));
+                    return ApplyOutcome::ValidationOnly;
+                }
+                state.invalid_drafts.remove(&InspectorField::SceneShakeX);
+                if let SceneActionCommand::StartShake { x, .. } = cmd {
+                    *x = ValueExpr::Literal(LiteralValue::Float(raw.trim().into()));
+                }
+            }
+            (InspectorField::SceneShakeY, PropertyEdit::Text(raw)) => {
+                let v = validate_number_raw(raw, true, Some(0.0), None);
+                if v != ValidationState::Valid {
+                    state
+                        .invalid_drafts
+                        .insert(InspectorField::SceneShakeY, (raw.clone(), v));
+                    return ApplyOutcome::ValidationOnly;
+                }
+                state.invalid_drafts.remove(&InspectorField::SceneShakeY);
+                if let SceneActionCommand::StartShake { y, .. } = cmd {
+                    *y = ValueExpr::Literal(LiteralValue::Float(raw.trim().into()));
+                }
+            }
+            (InspectorField::SceneShakeInterval, PropertyEdit::Text(raw)) => {
+                let v = validate_number_raw(raw, true, Some(0.0), None);
+                if v != ValidationState::Valid {
+                    state
+                        .invalid_drafts
+                        .insert(InspectorField::SceneShakeInterval, (raw.clone(), v));
+                    return ApplyOutcome::ValidationOnly;
+                }
+                state
+                    .invalid_drafts
+                    .remove(&InspectorField::SceneShakeInterval);
+                if let SceneActionCommand::StartShake { interval, .. } = cmd {
+                    let unit = parse_duration_expr(&interval.to_hks())
+                        .map(|(_, u)| u)
+                        .unwrap_or(DurationUnit::Ms);
+                    *interval = ValueExpr::Literal(LiteralValue::Duration(format_duration_expr(
+                        raw.trim(),
+                        unit,
+                    )));
+                }
+            }
+            (InspectorField::SceneShakeInterval, PropertyEdit::DurationUnit(next_unit)) => {
+                if let SceneActionCommand::StartShake { interval, .. } = cmd {
+                    let (mag, cur_unit) = parse_duration_expr(&interval.to_hks())
+                        .unwrap_or_else(|| ("40".into(), DurationUnit::Ms));
+                    let next_mag = if cur_unit != *next_unit {
+                        convert_duration_unit(&mag, *next_unit)
+                    } else {
+                        mag
+                    };
+                    *interval = ValueExpr::Literal(LiteralValue::Duration(format_duration_expr(
+                        &next_mag, *next_unit,
+                    )));
+                }
+            }
+            _ => return ApplyOutcome::NoOp,
+        },
+        Operation::System(cmd) => match (&key, &edit) {
+            (InspectorField::SystemAction, PropertyEdit::Select(act)) => {
+                *cmd = match act.as_str() {
+                    "log" => SystemCommand::Log(ValueExpr::string("checkpoint")),
+                    "adjustSetting" => SystemCommand::AdjustSetting {
+                        name: ValueExpr::string("masterVolume"),
+                        delta: ValueExpr::Literal(LiteralValue::Float("0.1".into())),
+                    },
+                    "randomInt" => SystemCommand::RandomInt {
+                        min: ValueExpr::Literal(LiteralValue::Int("0".into())),
+                        max: ValueExpr::Literal(LiteralValue::Int("10".into())),
+                    },
+                    "screenEffects" => SystemCommand::ScreenEffects,
+                    "exit" => SystemCommand::Exit,
+                    _ => return ApplyOutcome::NoOp,
+                };
+                structural = true;
+            }
+            (InspectorField::SystemArgA, PropertyEdit::Text(raw)) => match cmd {
+                SystemCommand::Log(msg) => {
+                    if msg.as_str_literal().is_some() {
+                        *msg = ValueExpr::string(raw);
+                    } else {
+                        if let Err(v) = validate_hks_expr_draft(raw) {
+                            state
+                                .invalid_drafts
+                                .insert(InspectorField::SystemArgA, (raw.clone(), v));
+                            return ApplyOutcome::ValidationOnly;
+                        }
+                        state.invalid_drafts.remove(&InspectorField::SystemArgA);
+                        *msg = parse_snippet_value(raw, project);
+                    }
+                }
+                SystemCommand::AdjustSetting { name, .. } => {
+                    *name = ValueExpr::string(raw);
+                }
+                SystemCommand::RandomInt { min, .. } => {
+                    let v = validate_number_raw(raw, false, None, None);
+                    if v != ValidationState::Valid {
+                        state
+                            .invalid_drafts
+                            .insert(InspectorField::SystemArgA, (raw.clone(), v));
+                        return ApplyOutcome::ValidationOnly;
+                    }
+                    state.invalid_drafts.remove(&InspectorField::SystemArgA);
+                    *min = ValueExpr::Literal(LiteralValue::Int(raw.trim().into()));
+                }
+                _ => return ApplyOutcome::NoOp,
+            },
+            (InspectorField::SystemArgB, PropertyEdit::Text(raw)) => match cmd {
+                SystemCommand::AdjustSetting { delta, .. } => {
+                    let v = validate_number_raw(raw, true, None, None);
+                    if v != ValidationState::Valid {
+                        state
+                            .invalid_drafts
+                            .insert(InspectorField::SystemArgB, (raw.clone(), v));
+                        return ApplyOutcome::ValidationOnly;
+                    }
+                    state.invalid_drafts.remove(&InspectorField::SystemArgB);
+                    *delta = ValueExpr::Literal(LiteralValue::Float(raw.trim().into()));
+                }
+                SystemCommand::RandomInt { max, .. } => {
+                    let v = validate_number_raw(raw, false, None, None);
+                    if v != ValidationState::Valid {
+                        state
+                            .invalid_drafts
+                            .insert(InspectorField::SystemArgB, (raw.clone(), v));
+                        return ApplyOutcome::ValidationOnly;
+                    }
+                    state.invalid_drafts.remove(&InspectorField::SystemArgB);
+                    *max = ValueExpr::Literal(LiteralValue::Int(raw.trim().into()));
+                }
+                _ => return ApplyOutcome::NoOp,
+            },
+            _ => return ApplyOutcome::NoOp,
+        },
+        Operation::ProjectFn(f) => match (&key, &edit) {
+            (InspectorField::ProjectFnTarget, PropertyEdit::Select(target_name)) => {
+                if let Some(switched) = build_switched_project_fn(target_name, Some(f), project) {
+                    new_inv.operation = Operation::ProjectFn(switched.0);
+                    new_inv.execution = switched.1;
+                    if !new_inv.can_await() {
+                        new_inv.completion = CompletionMode::Direct;
+                    }
+                    state.reset_command_transient_state();
+                    structural = true;
+                } else {
+                    return ApplyOutcome::NoOp;
+                }
+            }
+            (InspectorField::ProjectFnParam(idx), _) => {
+                let Some(param_sig) = f.params.get(*idx).cloned() else {
+                    return ApplyOutcome::NoOp;
+                };
+                let str_ty = TypeRef("String".into());
+                while f.args.len() <= *idx {
+                    let p_ty = f
+                        .params
+                        .get(f.args.len())
+                        .map(|p| &p.ty)
+                        .unwrap_or(&str_ty);
+                    f.args.push(CallArg::positional(default_typed_value_expr(p_ty)));
+                }
+                let old_arg = f.args[*idx].value.clone();
+                match apply_typed_arg_edit(&key, &param_sig.ty, &old_arg, &edit, state, project) {
+                    Ok((next_val, mode_changed)) => {
+                        f.args[*idx].value = next_val;
+                        structural = mode_changed;
+                    }
+                    Err(out) => return out,
+                }
+            }
+            _ => return ApplyOutcome::NoOp,
+        },
+        Operation::Dynamic(_) => match (&key, &edit) {
+            (InspectorField::DynamicSwitchToProjectFn, PropertyEdit::Select(target_name)) => {
+                if let Some(switched) = build_switched_project_fn(target_name, None, project) {
+                    new_inv.operation = Operation::ProjectFn(switched.0);
+                    new_inv.execution = switched.1;
+                    state.reset_command_transient_state();
+                    structural = true;
+                } else {
+                    return ApplyOutcome::NoOp;
+                }
+            }
+            (InspectorField::DynamicRawCall, PropertyEdit::Text(raw)) => {
+                if let Err(v) = validate_hks_expr_draft(raw) {
+                    state
+                        .invalid_drafts
+                        .insert(InspectorField::DynamicRawCall, (raw.clone(), v));
+                    return ApplyOutcome::ValidationOnly;
+                }
+                state.invalid_drafts.remove(&InspectorField::DynamicRawCall);
+                let mut full = old_inv
+                    .binding
+                    .as_ref()
+                    .map(ResultBinding::to_hks_prefix)
+                    .unwrap_or_default();
+                full.push_str(raw.trim());
+                if old_inv.completion == CompletionMode::Await && !raw.trim().ends_with(".await()")
+                {
+                    full.push_str(".await()");
+                }
+                if replace_current_statement_hks(project, full) {
+                    refresh_drafts_after_patch(state, project);
+                    return ApplyOutcome::AppliedInPlace;
+                }
+                return ApplyOutcome::NoOp;
+            }
+            _ => return ApplyOutcome::NoOp,
+        },
+        Operation::Catalog(cat) => {
+            if let InspectorField::CatalogArg(idx) = &key {
+                let entry = crate::model::authoring::engine_catalog().operation(cat.operation);
+                let param_ty = entry
+                    .and_then(|e| e.signature.params.get(*idx))
+                    .map(|p| p.ty.clone())
+                    .unwrap_or_else(|| TypeRef("Any".into()));
+                while cat.args.len() <= *idx {
+                    cat.args
+                        .push(CallArg::positional(default_typed_value_expr(&param_ty)));
+                }
+                let old_arg = cat.args[*idx].value.clone();
+                match apply_typed_arg_edit(&key, &param_ty, &old_arg, &edit, state, project) {
+                    Ok((next_val, mode_changed)) => {
+                        cat.args[*idx].value = next_val;
+                        structural = mode_changed;
+                    }
+                    Err(out) => return out,
+                }
+            } else {
+                return ApplyOutcome::NoOp;
+            }
+        }
+        Operation::Fluent(_) => return ApplyOutcome::NoOp,
+    }
+
+    commit_semantic_statement(
+        &SemanticStatement::Invoke(old_inv.clone()),
+        &SemanticStatement::Invoke(new_inv),
+        structural,
+        state,
+        project,
+    )
+}
+
+fn build_switched_project_fn(
+    target_name: &str,
+    prev: Option<&ProjectFnCall>,
+    project: &EditorProject,
+) -> Option<(ProjectFnCall, ExecutionContract)> {
+    let active_script = project.active_tab.as_deref().unwrap_or("startup.hks");
+    let mut index = AuthoringIndex::default();
+    if !project.authoring_index.functions.declarations.is_empty() {
+        index = project.authoring_index.clone();
+    }
+    index.sync_project(project);
+    let entry = index
+        .functions
+        .resolve_project_call(active_script, target_name)
+        .or_else(|| index.functions.resolve_global_export(target_name))?;
+    let args = entry
+        .params
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            if i == 0
+                && let Some(prev_fn) = prev
+                && prev_fn.params.first().map(|pp| &pp.ty) == Some(&p.ty)
+                && let Some(existing) = prev_fn.args.first()
+            {
+                return CallArg::positional(existing.value.clone());
+            }
+            CallArg::positional(default_typed_value_expr(&p.ty))
+        })
+        .collect();
+    Some((
+        ProjectFnCall {
+            callee: target_name.to_string(),
+            definition_path: entry.path.clone(),
+            definition_line: entry.line,
+            params: entry.params.clone(),
+            return_type: entry.return_type.clone(),
+            type_arguments: Vec::new(),
+            args,
+        },
+        entry.execution.clone(),
+    ))
+}
+
+fn update_duration_string(slot: &mut String, edit: &PropertyEdit) -> Result<bool, ValidationState> {
+    match edit {
+        PropertyEdit::Text(raw) => {
+            if raw.trim().is_empty() {
+                let changed = !slot.is_empty();
+                slot.clear();
+                return Ok(changed);
+            }
+            if parse_duration_expr(raw).is_some() {
+                let changed = *slot != raw.trim();
+                *slot = raw.trim().to_string();
+                return Ok(changed);
+            }
+            let v = validate_number_raw(raw, true, Some(0.0), None);
+            if v != ValidationState::Valid {
+                return Err(v);
+            }
+            let unit = parse_duration_expr(slot)
+                .map(|(_, u)| u)
+                .unwrap_or(DurationUnit::Sec);
+            let next = format_duration_expr(raw.trim(), unit);
+            let changed = *slot != next;
+            *slot = next;
+            Ok(changed)
+        }
+        PropertyEdit::DurationUnit(next_unit) => {
+            let (mag, cur_unit) =
+                parse_duration_expr(slot).unwrap_or_else(|| ("0.5".into(), DurationUnit::Sec));
+            let next_mag = if cur_unit != *next_unit {
+                convert_duration_unit(&mag, *next_unit)
+            } else {
+                mag
+            };
+            let next = format_duration_expr(&next_mag, *next_unit);
+            let changed = *slot != next;
+            *slot = next;
+            Ok(changed)
+        }
+        _ => Ok(false),
+    }
+}
+
+fn apply_fluent_slot_edit(
+    callee_or_method: &str,
+    args: &mut Vec<String>,
+    arg_index: usize,
+    key: &InspectorField,
+    edit: &PropertyEdit,
+    state: &mut InspectorState,
+) -> Result<bool, ApplyOutcome> {
+    if let Some(spec) = rgba_channel_spec(callee_or_method, args)
+        && arg_index == spec.start_arg
+    {
+        match edit {
+            PropertyEdit::RgbaChannel { index, text } => {
+                let v = validate_number_raw(
+                    text,
+                    !spec.is_byte_range,
+                    Some(0.0),
+                    Some(if spec.is_byte_range { 255.0 } else { 1.0 }),
+                );
+                if v != ValidationState::Valid {
+                    state.invalid_drafts.insert(key.clone(), (text.clone(), v));
+                    return Err(ApplyOutcome::ValidationOnly);
+                }
+                state.invalid_drafts.remove(key);
+                let slot_idx = spec.start_arg + *index;
+                while args.len() <= slot_idx {
+                    args.push(format_rgba_channel(1.0, spec.is_byte_range));
+                }
+                let next = text.trim().to_string();
+                let changed = args[slot_idx] != next;
+                args[slot_idx] = next;
+                return Ok(changed);
+            }
+            PropertyEdit::QuickPick(hex) => {
+                if let Some(rgba) = parse_hex_preset(hex) {
+                    state.invalid_drafts.remove(key);
+                    let count = if spec.has_alpha { 4 } else { 3 };
+                    while args.len() < spec.start_arg + count {
+                        args.push(format_rgba_channel(1.0, spec.is_byte_range));
+                    }
+                    for i in 0..count {
+                        args[spec.start_arg + i] =
+                            format_rgba_channel(rgba[i], spec.is_byte_range);
+                    }
+                    return Ok(true);
+                }
+            }
+            PropertyEdit::RgbaPreset(rgba) => {
+                state.invalid_drafts.remove(key);
+                let count = if spec.has_alpha { 4 } else { 3 };
+                while args.len() < spec.start_arg + count {
+                    args.push(format_rgba_channel(1.0, spec.is_byte_range));
+                }
+                for i in 0..count {
+                    args[spec.start_arg + i] = format_rgba_channel(rgba[i], spec.is_byte_range);
+                }
+                return Ok(true);
+            }
+            _ => {}
+        }
+    }
+
+    while args.len() <= arg_index {
+        args.push(String::new());
+    }
+    let slot = &mut args[arg_index];
+    match edit {
+        PropertyEdit::PointKind(next_kind) => {
+            let (_, x, y) =
+                parse_point_expr(slot).unwrap_or((PointKind::Pos, "0".into(), "0".into()));
+            let next = format_point_expr(*next_kind, &x, &y);
+            let changed = *slot != next;
+            *slot = next;
+            state.invalid_drafts.remove(key);
+            Ok(changed)
+        }
+        PropertyEdit::PointAxis { is_y, text } => {
+            let v = validate_number_raw(text, true, None, None);
+            if v != ValidationState::Valid {
+                state.invalid_drafts.insert(key.clone(), (text.clone(), v));
+                return Err(ApplyOutcome::ValidationOnly);
+            }
+            state.invalid_drafts.remove(key);
+            let (kind, mut x, mut y) =
+                parse_point_expr(slot).unwrap_or((PointKind::Pos, "0".into(), "0".into()));
+            if *is_y {
+                y = text.trim().to_string();
+            } else {
+                x = text.trim().to_string();
+            }
+            let next = format_point_expr(kind, &x, &y);
+            let changed = *slot != next;
+            *slot = next;
+            Ok(changed)
+        }
+        PropertyEdit::DurationUnit(_) => match update_duration_string(slot, edit) {
+            Ok(changed) => {
+                state.invalid_drafts.remove(key);
+                Ok(changed)
+            }
+            Err(v) => {
+                state.invalid_drafts.insert(key.clone(), (slot.clone(), v));
+                Err(ApplyOutcome::ValidationOnly)
+            }
+        },
+        PropertyEdit::Bool(b) => {
+            state.invalid_drafts.remove(key);
+            let next = b.to_string();
+            let changed = *slot != next;
+            *slot = next;
+            Ok(changed)
+        }
+        PropertyEdit::Select(s) | PropertyEdit::QuickPick(s) => {
+            state.invalid_drafts.remove(key);
+            let changed = *slot != *s;
+            *slot = s.clone();
+            Ok(changed)
+        }
+        PropertyEdit::Text(raw) => {
+            if parse_duration_expr(slot).is_some() {
+                match update_duration_string(slot, edit) {
+                    Ok(changed) => {
+                        state.invalid_drafts.remove(key);
+                        return Ok(changed);
+                    }
+                    Err(v) => {
+                        state.invalid_drafts.insert(key.clone(), (raw.clone(), v));
+                        return Err(ApplyOutcome::ValidationOnly);
+                    }
+                }
+            }
+            if let Err(v) = validate_hks_expr_draft(raw) {
+                state.invalid_drafts.insert(key.clone(), (raw.clone(), v));
+                return Err(ApplyOutcome::ValidationOnly);
+            }
+            state.invalid_drafts.remove(key);
+            let changed = *slot != *raw;
+            *slot = raw.clone();
+            Ok(changed)
+        }
+        _ => Ok(false),
+    }
+}
+
+fn apply_tier1_draft_edit(
+    key: InspectorField,
+    edit: PropertyEdit,
+    state: &mut InspectorState,
+    project: &mut EditorProject,
+) -> ApplyOutcome {
+    let Some(mut draft) = state.draft.clone() else {
+        return ApplyOutcome::NoOp;
+    };
+    let mut structural = false;
+    let mut changed = false;
+
+    match (&mut draft, &key, &edit) {
+        (CommandFields::Comment { text }, InspectorField::CommentText, PropertyEdit::Text(v)) => {
+            if *text != *v {
+                *text = v.clone();
+                changed = true;
+            }
+        }
+        (
+            CommandFields::Dialogue {
+                mode,
+                speaker,
+                speaker_is_ident,
+                language,
+                ..
+            },
+            InspectorField::DialogueMode,
+            PropertyEdit::Select(id),
+        ) => {
+            if let Some(next_mode) = parse_dialogue_mode_id(id)
+                && *mode != next_mode
+            {
+                *mode = next_mode;
+                if next_mode.is_actor_chain() {
+                    *speaker_is_ident = true;
+                    if speaker.trim().is_empty() {
+                        *speaker = "actor.pose(\"smile\")".into();
+                    }
+                } else if next_mode.has_reading() && language.trim().is_empty() {
+                    *language = "ja".into();
+                }
+                changed = true;
+                structural = true;
+            }
+        }
+        (
+            CommandFields::Dialogue { speaker, .. },
+            InspectorField::DialogueSpeaker | InspectorField::DialogueSpeakerPicker,
+            PropertyEdit::Text(v) | PropertyEdit::QuickPick(v) | PropertyEdit::Select(v),
+        ) => {
+            if *speaker != *v {
+                *speaker = v.clone();
+                changed = true;
+            }
+        }
+        (
+            CommandFields::Dialogue {
+                speaker_is_ident, ..
+            },
+            InspectorField::DialogueSpeakerKind,
+            PropertyEdit::Select(id),
+        ) => {
+            let next_ident = id == "ident";
+            if *speaker_is_ident != next_ident {
+                *speaker_is_ident = next_ident;
+                changed = true;
+            }
+        }
+        (CommandFields::Dialogue { text, .. }, InspectorField::DialogueText, PropertyEdit::Text(v)) => {
+            if *text != *v {
+                *text = v.clone();
+                changed = true;
+            }
+        }
+        (
+            CommandFields::Dialogue { reading, .. },
+            InspectorField::DialogueReading,
+            PropertyEdit::Text(v),
+        ) => {
+            if *reading != *v {
+                *reading = v.clone();
+                changed = true;
+            }
+        }
+        (
+            CommandFields::Dialogue { language, .. },
+            InspectorField::DialogueLanguage,
+            PropertyEdit::Text(v) | PropertyEdit::QuickPick(v),
+        ) => {
+            if *language != *v {
+                *language = v.clone();
+                changed = true;
+            }
+        }
+        (
+            CommandFields::Dialogue {
+                reading_summary, ..
+            },
+            InspectorField::DialogueSummary,
+            PropertyEdit::Text(v),
+        ) => {
+            if *reading_summary != *v {
+                *reading_summary = v.clone();
+                changed = true;
+            }
+        }
+        (
+            CommandFields::Background { asset, .. },
+            InspectorField::BackgroundAsset | InspectorField::BackgroundAssetPicker,
+            PropertyEdit::Text(v) | PropertyEdit::QuickPick(v) | PropertyEdit::Select(v),
+        ) => {
+            if *asset != *v {
+                *asset = v.clone();
+                changed = true;
+            }
+        }
+        (
+            CommandFields::Background { frame, .. },
+            InspectorField::BackgroundFraming,
+            PropertyEdit::Select(id),
+        ) => {
+            let next_frame = match id.as_str() {
+                "fit" => "",
+                "cover" => "50, 50, 1.125, 0, 1",
+                _ => frame.as_str(),
+            };
+            if frame != next_frame {
+                *frame = next_frame.to_string();
+                changed = true;
+            }
+        }
+        (CommandFields::Background { frame, .. }, InspectorField::BackgroundFrame, PropertyEdit::Text(v)) => {
+            if *frame != *v {
+                *frame = v.clone();
+                changed = true;
+            }
+        }
+        (
+            CommandFields::Background { transition, .. },
+            InspectorField::BackgroundTransition | InspectorField::BackgroundTransitionPicker,
+            PropertyEdit::Text(v) | PropertyEdit::Select(v),
+        ) => {
+            if *transition != *v {
+                *transition = v.clone();
+                changed = true;
+            }
+        }
+        (CommandFields::Background { duration, .. }, InspectorField::BackgroundDuration, _) => {
+            match update_duration_string(duration, &edit) {
+                Ok(c) => {
+                    state.invalid_drafts.remove(&key);
+                    changed = c;
+                }
+                Err(v) => {
+                    if let PropertyEdit::Text(raw) = edit {
+                        state.invalid_drafts.insert(key, (raw, v));
+                    }
+                    return ApplyOutcome::ValidationOnly;
+                }
+            }
+        }
+        (
+            CommandFields::Background { awaited, .. },
+            InspectorField::BackgroundAwait,
+            PropertyEdit::Bool(b),
+        ) => {
+            if *awaited != *b {
+                *awaited = *b;
+                changed = true;
+            }
+        }
+        (
+            CommandFields::Character { name, .. },
+            InspectorField::CharacterName | InspectorField::CharacterNamePicker,
+            PropertyEdit::Text(v) | PropertyEdit::QuickPick(v) | PropertyEdit::Select(v),
+        ) => {
+            if *name != *v {
+                *name = v.clone();
+                changed = true;
+            }
+        }
+        (
+            CommandFields::Character { visibility, .. },
+            InspectorField::CharacterVisibility,
+            PropertyEdit::Select(id),
+        ) => {
+            let next_vis = match id.as_str() {
+                "show" => "show",
+                "hide" => "hide",
+                _ => "",
+            };
+            if visibility != next_vis {
+                *visibility = next_vis.to_string();
+                changed = true;
+            }
+        }
+        (CommandFields::Character { pose, .. }, InspectorField::CharacterPose, PropertyEdit::Text(v)) => {
+            if *pose != *v {
+                *pose = v.clone();
+                changed = true;
+            }
+        }
+        (
+            CommandFields::Character { slot, .. },
+            InspectorField::CharacterPosition,
+            PropertyEdit::Text(v) | PropertyEdit::QuickPick(v),
+        ) => {
+            if *slot != *v {
+                *slot = v.clone();
+                changed = true;
+            }
+        }
+        (CommandFields::Character { duration, .. }, InspectorField::CharacterDuration, _) => {
+            match update_duration_string(duration, &edit) {
+                Ok(c) => {
+                    state.invalid_drafts.remove(&key);
+                    changed = c;
+                }
+                Err(v) => {
+                    if let PropertyEdit::Text(raw) = edit {
+                        state.invalid_drafts.insert(key, (raw, v));
+                    }
+                    return ApplyOutcome::ValidationOnly;
+                }
+            }
+        }
+        (
+            CommandFields::Character { awaited, .. },
+            InspectorField::CharacterAwait,
+            PropertyEdit::Bool(b),
+        ) => {
+            if *awaited != *b {
+                *awaited = *b;
+                changed = true;
+            }
+        }
+        (
+            CommandFields::Audio {
+                kind,
+                duration,
+                looped,
+                ..
+            },
+            InspectorField::AudioKind,
+            PropertyEdit::Select(id),
+        ) => {
+            if kind != id {
+                if id == "voice" {
+                    duration.clear();
+                    *looped = None;
+                }
+                *kind = id.clone();
+                changed = true;
+                structural = true;
+            }
+        }
+        (
+            CommandFields::Audio { track, .. },
+            InspectorField::AudioTrack | InspectorField::AudioTrackPicker,
+            PropertyEdit::Text(v) | PropertyEdit::QuickPick(v) | PropertyEdit::Select(v),
+        ) => {
+            if *track != *v {
+                *track = v.clone();
+                changed = true;
+            }
+        }
+        (CommandFields::Audio { channel, .. }, InspectorField::AudioChannel, PropertyEdit::Text(v)) => {
+            if *channel != *v {
+                *channel = v.clone();
+                changed = true;
+            }
+        }
+        (CommandFields::Audio { volume, .. }, InspectorField::AudioVolume, PropertyEdit::Text(v)) => {
+            if *volume != *v {
+                *volume = v.clone();
+                changed = true;
+            }
+        }
+        (CommandFields::Audio { duration, .. }, InspectorField::AudioDuration, _) => {
+            match update_duration_string(duration, &edit) {
+                Ok(c) => {
+                    state.invalid_drafts.remove(&key);
+                    changed = c;
+                }
+                Err(v) => {
+                    if let PropertyEdit::Text(raw) = edit {
+                        state.invalid_drafts.insert(key, (raw, v));
+                    }
+                    return ApplyOutcome::ValidationOnly;
+                }
+            }
+        }
+        (
+            CommandFields::Audio {
+                kind,
+                channel,
+                looped,
+                ..
+            },
+            InspectorField::AudioLooped,
+            PropertyEdit::Select(id),
+        ) => {
+            let next_loop = match id.as_str() {
+                "true" => Some(true),
+                "false" => Some(false),
+                _ => None,
+            };
+            if *looped != next_loop {
+                *looped = next_loop;
+                if next_loop.is_some() && kind == "sfx" && channel.trim().is_empty() {
+                    *channel = "se1".into();
+                }
+                changed = true;
+            }
+        }
+        (CommandFields::Audio { awaited, .. }, InspectorField::AudioAwait, PropertyEdit::Bool(b)) => {
+            if *awaited != *b {
+                *awaited = *b;
+                changed = true;
+            }
+        }
+        (
+            CommandFields::AudioStop {
+                action,
+                channel,
+                duration,
+                awaited,
+            },
+            InspectorField::AudioStopAction,
+            PropertyEdit::Select(id),
+        ) => {
+            if let Some(next_act) = parse_audio_stop_action_id(id)
+                && *action != next_act
+            {
+                *action = next_act;
+                if next_act.uses_channel() && channel.trim().is_empty() {
+                    *channel = "se1".into();
+                }
+                if !next_act.supports_fade_and_await() {
+                    duration.clear();
+                    *awaited = false;
+                }
+                changed = true;
+                structural = true;
+            }
+        }
+        (
+            CommandFields::AudioStop { channel, .. },
+            InspectorField::AudioStopChannel,
+            PropertyEdit::Text(v),
+        ) => {
+            if *channel != *v {
+                *channel = v.clone();
+                changed = true;
+            }
+        }
+        (CommandFields::AudioStop { duration, .. }, InspectorField::AudioStopDuration, _) => {
+            match update_duration_string(duration, &edit) {
+                Ok(c) => {
+                    state.invalid_drafts.remove(&key);
+                    changed = c;
+                }
+                Err(v) => {
+                    if let PropertyEdit::Text(raw) = edit {
+                        state.invalid_drafts.insert(key, (raw, v));
+                    }
+                    return ApplyOutcome::ValidationOnly;
+                }
+            }
+        }
+        (
+            CommandFields::AudioStop { awaited, .. },
+            InspectorField::AudioStopAwait,
+            PropertyEdit::Bool(b),
+        ) => {
+            if *awaited != *b {
+                *awaited = *b;
+                changed = true;
+            }
+        }
+        (CommandFields::Choice { prompt }, InspectorField::ChoicePrompt, PropertyEdit::Text(v)) => {
+            if *prompt != *v {
+                *prompt = v.clone();
+                changed = true;
+            }
+        }
+        (
+            CommandFields::ChoiceOption { label, .. },
+            InspectorField::ChoiceOptionLabel,
+            PropertyEdit::Text(v),
+        ) => {
+            if *label != *v {
+                *label = v.clone();
+                changed = true;
+            }
+        }
+        (
+            CommandFields::ChoiceOption { enable, .. },
+            InspectorField::ChoiceOptionEnable,
+            PropertyEdit::Text(v),
+        ) => {
+            if !v.trim().is_empty()
+                && let Err(val_err) = validate_hks_expr_draft(v)
+            {
+                state.invalid_drafts.insert(key, (v.clone(), val_err));
+                return ApplyOutcome::ValidationOnly;
+            }
+            state.invalid_drafts.remove(&key);
+            if *enable != *v {
+                *enable = v.clone();
+                changed = true;
+            }
+        }
+        (
+            CommandFields::ChoiceOption { params, .. },
+            InspectorField::ChoiceOptionParams,
+            PropertyEdit::Text(v) | PropertyEdit::QuickPick(v),
+        ) => {
+            if !v.trim().is_empty()
+                && let Err(val_err) = validate_hks_expr_draft(v)
+            {
+                state.invalid_drafts.insert(key, (v.clone(), val_err));
+                return ApplyOutcome::ValidationOnly;
+            }
+            state.invalid_drafts.remove(&key);
+            if *params != *v {
+                *params = v.clone();
+                changed = true;
+            }
+        }
+        (
+            CommandFields::If { condition, .. } | CommandFields::While { condition },
+            InspectorField::ConditionRawExpr,
+            PropertyEdit::Text(v),
+        ) => {
+            if let Err(val_err) = validate_hks_expr_draft(v) {
+                state.invalid_drafts.insert(key, (v.clone(), val_err));
+                return ApplyOutcome::ValidationOnly;
+            }
+            state.invalid_drafts.remove(&key);
+            if *condition != *v {
+                *condition = v.clone();
+                state.condition_draft = None;
+                changed = true;
+            }
+        }
+        (CommandFields::Wait { duration, .. }, InspectorField::WaitDuration, _) => {
+            match update_duration_string(duration, &edit) {
+                Ok(c) => {
+                    state.invalid_drafts.remove(&key);
+                    changed = c;
+                }
+                Err(v) => {
+                    if let PropertyEdit::Text(raw) = edit {
+                        state.invalid_drafts.insert(key, (raw, v));
+                    }
+                    return ApplyOutcome::ValidationOnly;
+                }
+            }
+        }
+        (
+            CommandFields::Wait { unscaled, .. },
+            InspectorField::WaitUnscaled,
+            PropertyEdit::Bool(b),
+        ) => {
+            if *unscaled != *b {
+                *unscaled = *b;
+                changed = true;
+            }
+        }
+        (
+            CommandFields::Wait { interruptible, .. },
+            InspectorField::WaitInterruptible,
+            PropertyEdit::Bool(b),
+        ) => {
+            if *interruptible != *b {
+                *interruptible = *b;
+                changed = true;
+            }
+        }
+        (CommandFields::Wait { awaited, .. }, InspectorField::WaitAwait, PropertyEdit::Bool(b)) => {
+            if *awaited != *b {
+                *awaited = *b;
+                changed = true;
+            }
+        }
+        (
+            CommandFields::Navigate { is_call, .. },
+            InspectorField::NavigateIsCall,
+            PropertyEdit::Bool(b),
+        ) => {
+            if *is_call != *b {
+                *is_call = *b;
+                changed = true;
+                structural = true;
+            }
+        }
+        (
+            CommandFields::Navigate { target, .. },
+            InspectorField::NavigateTarget | InspectorField::NavigateTargetPicker,
+            PropertyEdit::Text(v) | PropertyEdit::QuickPick(v) | PropertyEdit::Select(v),
+        ) => {
+            if !v.trim().is_empty()
+                && let Err(val_err) = validate_hks_expr_draft(v)
+            {
+                state.invalid_drafts.insert(key, (v.clone(), val_err));
+                return ApplyOutcome::ValidationOnly;
+            }
+            state.invalid_drafts.remove(&key);
+            if *target != *v {
+                *target = v.clone();
+                changed = true;
+            }
+        }
+        (
+            CommandFields::Navigate { reset, .. },
+            InspectorField::NavigateOptions,
+            PropertyEdit::Text(v) | PropertyEdit::QuickPick(v),
+        ) => {
+            if !v.trim().is_empty()
+                && let Err(val_err) = validate_hks_expr_draft(v)
+            {
+                state.invalid_drafts.insert(key, (v.clone(), val_err));
+                return ApplyOutcome::ValidationOnly;
+            }
+            state.invalid_drafts.remove(&key);
+            if *reset != *v {
+                *reset = v.clone();
+                changed = true;
+            }
+        }
+        (CommandFields::ScopedBlock(scoped), _, _) => match (scoped, &key, &edit) {
+            (
+                ScopedCommand::ClickSkip { enabled },
+                InspectorField::ScopedClickSkipMode,
+                PropertyEdit::Select(id),
+            ) => {
+                let next = match id.as_str() {
+                    "true" => Some(true),
+                    "false" => Some(false),
+                    _ => None,
+                };
+                if *enabled != next {
+                    *enabled = next;
+                    changed = true;
+                }
+            }
+            (
+                ScopedCommand::WithInput { patch },
+                InspectorField::ScopedInputPatchPreset,
+                PropertyEdit::QuickPick(expr),
+            ) => {
+                if let Some(next_patch) = parse_input_patch_expr(expr)
+                    && *patch != next_patch
+                {
+                    *patch = next_patch;
+                    changed = true;
+                }
+            }
+            (
+                ScopedCommand::WithInput { patch },
+                InspectorField::ScopedInputPatchToggle(field),
+                PropertyEdit::Select(sel),
+            ) => {
+                let val = match sel.as_str() {
+                    "true" => Some(true),
+                    "false" => Some(false),
+                    _ => None,
+                };
+                apply_input_patch_field(patch, *field, val);
+                changed = true;
+            }
+            (
+                ScopedCommand::WithUiRole { role, .. },
+                InspectorField::ScopedUiRole,
+                PropertyEdit::Text(v) | PropertyEdit::QuickPick(v),
+            ) => {
+                if let Err(val_err) = validate_hks_expr_draft(v) {
+                    state.invalid_drafts.insert(key, (v.clone(), val_err));
+                    return ApplyOutcome::ValidationOnly;
+                }
+                state.invalid_drafts.remove(&key);
+                *role = parse_snippet_value(v, project);
+                changed = true;
+            }
+            (
+                ScopedCommand::WithUiRole { screen, .. },
+                InspectorField::ScopedUiScreen | InspectorField::ScopedUiScreenPicker,
+                PropertyEdit::Text(v) | PropertyEdit::QuickPick(v) | PropertyEdit::Select(v),
+            ) => {
+                if let Err(val_err) = validate_hks_expr_draft(v) {
+                    state.invalid_drafts.insert(key, (v.clone(), val_err));
+                    return ApplyOutcome::ValidationOnly;
+                }
+                state.invalid_drafts.remove(&key);
+                *screen = parse_snippet_value(v, project);
+                changed = true;
+            }
+            (
+                ScopedCommand::Custom { args, .. },
+                InspectorField::ScopedCustomArg(idx),
+                PropertyEdit::Text(v),
+            ) => {
+                if let Err(val_err) = validate_hks_expr_draft(v) {
+                    state.invalid_drafts.insert(key, (v.clone(), val_err));
+                    return ApplyOutcome::ValidationOnly;
+                }
+                state.invalid_drafts.remove(&key);
+                if let Some(slot) = args.get_mut(*idx) {
+                    slot.value = parse_snippet_value(v, project);
+                    changed = true;
+                }
+            }
+            _ => return ApplyOutcome::NoOp,
+        },
         (
             CommandFields::AsyncBlock {
                 is_par,
                 exec_mode,
                 handle_name,
             },
-            FieldBinding::ModeSelect,
-        ) => match text.as_str() {
-            "par" => *is_par = true,
-            "seq" => *is_par = false,
-            "wait" => *exec_mode = AsyncExecMode::WaitHere,
-            "bg" => *exec_mode = AsyncExecMode::Background,
-            "handle" => {
-                if handle_name.trim().is_empty() {
-                    *handle_name = "task_1".to_string();
+            _,
+            _,
+        ) => match (&key, &edit) {
+            (InspectorField::AsyncGroupKind, PropertyEdit::Select(id)) => {
+                let next_par = id == "par";
+                if *is_par != next_par {
+                    *is_par = next_par;
+                    changed = true;
+                    structural = true;
                 }
-                *exec_mode = AsyncExecMode::Handle;
             }
-            _ => {}
+            (InspectorField::AsyncTiming, PropertyEdit::Select(id)) => {
+                let next_mode = match id.as_str() {
+                    "bg" => AsyncExecMode::Background,
+                    "handle" => {
+                        if handle_name.trim().is_empty() {
+                            *handle_name = "task_1".into();
+                        }
+                        AsyncExecMode::Handle
+                    }
+                    _ => AsyncExecMode::WaitHere,
+                };
+                if *exec_mode != next_mode {
+                    *exec_mode = next_mode;
+                    changed = true;
+                    structural = true;
+                }
+            }
+            (InspectorField::AsyncHandleName, PropertyEdit::Text(v)) => {
+                let trimmed = v.trim();
+                if trimmed.is_empty()
+                    || !trimmed.chars().all(|c| c.is_alphanumeric() || c == '_')
+                {
+                    state
+                        .invalid_drafts
+                        .insert(key, (v.clone(), ValidationState::Incomplete));
+                    return ApplyOutcome::ValidationOnly;
+                }
+                state.invalid_drafts.remove(&key);
+                if handle_name != trimmed {
+                    *handle_name = trimmed.to_string();
+                    changed = true;
+                }
+            }
+            _ => return ApplyOutcome::NoOp,
         },
-        (CommandFields::AwaitTask { is_cancel, .. }, FieldBinding::ModeSelect) => {
-            *is_cancel = text == "cancel";
-        }
-        (CommandFields::AwaitTask { handle, .. }, FieldBinding::TextA) => {
-            *handle = text;
-        }
-        _ => return,
-    }
-    if let Some(updated) = state.draft.clone() {
-        project.apply_inspector_edit_and_save(updated);
-    }
-    press.propagate(false);
-}
-
-pub(super) fn on_toggle_dialogue_speaker_mode(
-    mut press: On<PointerPress>,
-    mut state: ResMut<InspectorState>,
-    mut project: ResMut<EditorProject>,
-) {
-    if press.button != PointerButton::Primary {
-        return;
-    }
-    let Some(CommandFields::Dialogue {
-        speaker_is_ident, ..
-    }) = state.draft.as_mut()
-    else {
-        return;
-    };
-    *speaker_is_ident = !*speaker_is_ident;
-    if let Some(updated) = state.draft.clone() {
-        project.apply_inspector_edit_and_save(updated);
-    }
-    press.propagate(false);
-}
-
-pub(super) fn on_action_arg_source_mode_press(
-    mut press: On<PointerPress>,
-    q_btns: Query<&ActionArgSourceModeBtn>,
-    mut state: ResMut<InspectorState>,
-    mut project: ResMut<EditorProject>,
-) {
-    if press.button != PointerButton::Primary {
-        return;
-    }
-    let Ok(&btn) = q_btns.get(press.event_target()) else {
-        return;
-    };
-    let Some(CommandFields::ActionCall { callee, args, .. }) = state.draft.as_mut() else {
-        return;
-    };
-    let Some(slot) = args.get_mut(btn.arg_index) else {
-        return;
-    };
-    let callee_copy = callee.clone();
-    match btn.mode {
-        0 => {
-            let type_hint = collect_project_functions(&project, project.active_tab.as_deref())
-                .into_iter()
-                .find(|s| s.call_name == callee_copy.trim())
-                .and_then(|s| s.params.get(btn.arg_index).map(|p| p.type_name.clone()))
-                .unwrap_or_default();
-            *slot = default_action_arg_expr(&type_hint);
-        }
-        1 => {
-            if classify_value_expr(slot) != ValueSourceMode::Variable {
-                *slot = collect_script_variables(&project)
-                    .into_iter()
-                    .next()
-                    .map(|(n, _)| n)
-                    .unwrap_or_else(|| "flag".to_string());
+        (CommandFields::AwaitTask { handle, is_cancel }, _, _) => match (&key, &edit) {
+            (InspectorField::AwaitTaskMode, PropertyEdit::Select(id)) => {
+                let next_cancel = id == "cancel";
+                if *is_cancel != next_cancel {
+                    *is_cancel = next_cancel;
+                    changed = true;
+                    structural = true;
+                }
+            }
+            (
+                InspectorField::AwaitTaskHandle | InspectorField::AwaitTaskTargetPicker,
+                PropertyEdit::Text(v) | PropertyEdit::Select(v) | PropertyEdit::QuickPick(v),
+            ) => {
+                let trimmed = v.trim();
+                if trimmed.is_empty() {
+                    state
+                        .invalid_drafts
+                        .insert(key, (v.clone(), ValidationState::Incomplete));
+                    return ApplyOutcome::ValidationOnly;
+                }
+                state.invalid_drafts.remove(&key);
+                if handle != trimmed {
+                    *handle = trimmed.to_string();
+                    changed = true;
+                }
+            }
+            _ => return ApplyOutcome::NoOp,
+        },
+        (CommandFields::FluentCall { .. }, _, _) => {
+            match apply_fluent_draft_edit(&mut draft, &key, &edit, state, project) {
+                Ok((c, s)) => {
+                    changed = c;
+                    structural = s;
+                }
+                Err(out) => return out,
             }
         }
-        2 => {
-            if classify_value_expr(slot) != ValueSourceMode::FunctionCall {
-                *slot = "fn_name()".to_string();
+        (CommandFields::Raw { code }, InspectorField::RawCode, PropertyEdit::Text(v)) => {
+            if let Err(val_err) = validate_hks_stmt_draft(v) {
+                state.invalid_drafts.insert(key, (v.clone(), val_err));
+                return ApplyOutcome::ValidationOnly;
+            }
+            state.invalid_drafts.remove(&key);
+            if *code != *v {
+                *code = v.clone();
+                changed = true;
             }
         }
-        _ => {
-            if classify_value_expr(slot) != ValueSourceMode::Expression {
-                *slot = format!("({slot})");
-            }
-        }
+        _ => return ApplyOutcome::NoOp,
     }
-    if let Some(updated) = state.draft.clone() {
-        project.apply_inspector_edit_and_save(updated);
-    }
-    press.propagate(false);
-}
 
-pub(super) fn on_fluent_point_kind_toggle(
-    mut press: On<PointerPress>,
-    q_btns: Query<&FluentPointKindToggleBtn>,
-    mut state: ResMut<InspectorState>,
-    mut project: ResMut<EditorProject>,
-) {
-    if press.button != PointerButton::Primary {
-        return;
+    if !changed {
+        return ApplyOutcome::NoOp;
     }
-    let Ok(&btn) = q_btns.get(press.event_target()) else {
-        return;
-    };
-    let Some(CommandFields::FluentCall {
-        root_args,
-        modifiers,
-        ..
-    }) = state.draft.as_mut()
-    else {
-        return;
-    };
-    let slot = match btn.mod_index {
-        None => root_args.get_mut(btn.arg_index),
-        Some(m) => modifiers
-            .get_mut(m)
-            .and_then(|entry| entry.args.get_mut(btn.arg_index)),
-    };
-    if let Some(slot) = slot
-        && let Some((kind, x, y)) = parse_point_expr(slot)
-    {
-        let next_kind = match kind {
-            PointKind::Pos => PointKind::Rel,
-            PointKind::Rel => PointKind::Pos,
-        };
-        *slot = format_point_expr(next_kind, &x, &y);
-        if let Some(updated) = state.draft.clone() {
-            project.apply_inspector_edit_and_save(updated);
-        }
-    }
-    press.propagate(false);
-}
-
-pub(super) fn on_fluent_duration_unit_toggle(
-    mut press: On<PointerPress>,
-    q_btns: Query<&FluentDurationUnitToggleBtn>,
-    mut state: ResMut<InspectorState>,
-    mut project: ResMut<EditorProject>,
-) {
-    if press.button != PointerButton::Primary {
-        return;
-    }
-    let Ok(&btn) = q_btns.get(press.event_target()) else {
-        return;
-    };
-    let Some(CommandFields::FluentCall {
-        root_args,
-        modifiers,
-        ..
-    }) = state.draft.as_mut()
-    else {
-        return;
-    };
-    let slot = match btn.mod_index {
-        None => root_args.get_mut(btn.arg_index),
-        Some(m) => modifiers
-            .get_mut(m)
-            .and_then(|entry| entry.args.get_mut(btn.arg_index)),
-    };
-    if let Some(slot) = slot
-        && let Some((num_str, unit)) = parse_duration_expr(slot)
-    {
-        let (next_num, next_unit) = match unit {
-            DurationUnit::Sec => {
-                let converted = num_str
-                    .parse::<f64>()
-                    .map(|v| format!("{}", (v * 1000.0).round() as i64))
-                    .unwrap_or(num_str);
-                (converted, DurationUnit::Ms)
-            }
-            DurationUnit::Ms => {
-                let converted = num_str
-                    .parse::<f64>()
-                    .map(|v| {
-                        let s = v / 1000.0;
-                        let formatted = format!("{s:.3}");
-                        formatted
-                            .trim_end_matches('0')
-                            .trim_end_matches('.')
-                            .to_string()
-                    })
-                    .unwrap_or(num_str);
-                (converted, DurationUnit::Sec)
-            }
-        };
-        *slot = format_duration_expr(&next_num, next_unit);
-        if let Some(updated) = state.draft.clone() {
-            project.apply_inspector_edit_and_save(updated);
-        }
-    }
-    press.propagate(false);
-}
-
-pub(super) fn on_rgba_preset_chip_press(
-    mut press: On<PointerPress>,
-    q_chips: Query<&RgbaPresetChip>,
-    mut state: ResMut<InspectorState>,
-    mut project: ResMut<EditorProject>,
-) {
-    if press.button != PointerButton::Primary {
-        return;
-    }
-    let Ok(chip) = q_chips.get(press.event_target()) else {
-        return;
-    };
-    let Some(CommandFields::FluentCall {
-        root_args,
-        modifiers,
-        ..
-    }) = state.draft.as_mut()
-    else {
-        return;
-    };
-    let args = match chip.mod_index {
-        None => Some(root_args),
-        Some(idx) => modifiers.get_mut(idx).map(|m| &mut m.args),
-    };
-    if let Some(args) = args {
-        let count = if chip.has_alpha { 4 } else { 3 };
-        while args.len() < chip.start_arg + count {
-            args.push(format_rgba_channel(1.0, chip.is_byte_range));
-        }
-        for i in 0..count {
-            args[chip.start_arg + i] = format_rgba_channel(chip.rgba[i], chip.is_byte_range);
-        }
-        if let Some(updated) = state.draft.clone() {
-            project.apply_inspector_edit_and_save(updated);
-        }
-    }
-    press.propagate(false);
-}
-
-pub(super) fn on_dialogue_mode_chip_press(
-    mut press: On<PointerPress>,
-    q_chips: Query<&DialogueModeChip>,
-    mut state: ResMut<InspectorState>,
-    mut project: ResMut<EditorProject>,
-) {
-    if press.button != PointerButton::Primary {
-        return;
-    }
-    let Ok(&DialogueModeChip(next_mode)) = q_chips.get(press.event_target()) else {
-        return;
-    };
-    if let Some(CommandFields::Dialogue {
-        mode,
-        speaker,
-        speaker_is_ident,
-        language,
-        ..
-    }) = state.draft.as_mut()
-    {
-        *mode = next_mode;
-        if next_mode.is_actor_chain() {
-            *speaker_is_ident = true;
-            if speaker.trim().is_empty() {
-                *speaker = "actor.pose(\"smile\")".to_string();
-            }
-        } else if next_mode.has_reading() && language.trim().is_empty() {
-            *language = "ja".to_string();
-        }
-        if let Some(updated) = state.draft.clone() {
-            project.apply_inspector_edit_and_save(updated);
-        }
-    }
-    press.propagate(false);
-}
-
-pub(super) fn on_audio_looped_chip_press(
-    mut press: On<PointerPress>,
-    q_chips: Query<&AudioLoopedChip>,
-    mut state: ResMut<InspectorState>,
-    mut project: ResMut<EditorProject>,
-) {
-    if press.button != PointerButton::Primary {
-        return;
-    }
-    let Ok(&AudioLoopedChip(val)) = q_chips.get(press.event_target()) else {
-        return;
-    };
-    if let Some(CommandFields::Audio {
-        kind,
-        channel,
-        looped,
-        ..
-    }) = state.draft.as_mut()
-    {
-        *looped = val;
-        if val.is_some() && kind == "sfx" && channel.trim().is_empty() {
-            *channel = "se1".to_string();
-        }
-        if let Some(updated) = state.draft.clone() {
-            project.apply_inspector_edit_and_save(updated);
-        }
-    }
-    press.propagate(false);
-}
-
-pub(super) fn on_audio_stop_action_chip_press(
-    mut press: On<PointerPress>,
-    q_chips: Query<&AudioStopActionChip>,
-    mut state: ResMut<InspectorState>,
-    mut project: ResMut<EditorProject>,
-) {
-    if press.button != PointerButton::Primary {
-        return;
-    }
-    let Ok(&AudioStopActionChip(next_action)) = q_chips.get(press.event_target()) else {
-        return;
-    };
-    if let Some(CommandFields::AudioStop {
-        action,
-        channel,
-        duration,
-        awaited,
-    }) = state.draft.as_mut()
-    {
-        *action = next_action;
-        if next_action.uses_channel() && channel.trim().is_empty() {
-            *channel = "se1".to_string();
-        }
-        if !next_action.supports_fade_and_await() {
-            duration.clear();
-            *awaited = false;
-        }
-        if let Some(updated) = state.draft.clone() {
-            project.apply_inspector_edit_and_save(updated);
-        }
-    }
-    press.propagate(false);
-}
-
-pub(super) fn on_audio_volume_target_chip_press(
-    mut press: On<PointerPress>,
-    q_chips: Query<&AudioVolumeTargetChip>,
-    mut state: ResMut<InspectorState>,
-    mut project: ResMut<EditorProject>,
-) {
-    if press.button != PointerButton::Primary {
-        return;
-    }
-    let Ok(chip) = q_chips.get(press.event_target()) else {
-        return;
-    };
-    if let Some(CommandFields::FluentCall { root_args, .. }) = state.draft.as_mut() {
-        if root_args.is_empty() {
-            root_args.push(chip.value.clone());
+    if project.apply_inspector_edit_and_save(draft) {
+        refresh_drafts_after_patch(state, project);
+        if structural {
+            ApplyOutcome::AppliedStructural
         } else {
-            root_args[0] = chip.value.clone();
+            ApplyOutcome::AppliedInPlace
         }
-        if let Some(updated) = state.draft.clone() {
-            project.apply_inspector_edit_and_save(updated);
+    } else {
+        ApplyOutcome::NoOp
+    }
+}
+
+fn apply_fluent_draft_edit(
+    draft: &mut CommandFields,
+    key: &InspectorField,
+    edit: &PropertyEdit,
+    state: &mut InspectorState,
+    project: &EditorProject,
+) -> Result<(bool, bool), ApplyOutcome> {
+    if matches!(key, InspectorField::FluentFamily)
+        && let PropertyEdit::Select(target) = edit
+    {
+        let is_var = matches!(
+            draft,
+            CommandFields::FluentCall {
+                receiver_is_var: true,
+                ..
+            }
+        );
+        let c = switch_fluent_family_call(draft, target, is_var, project);
+        return Ok((c, true));
+    }
+
+    let CommandFields::FluentCall {
+        root_callee,
+        receiver_is_var,
+        builder_type,
+        root_args,
+        modifiers,
+        handle_name,
+    } = draft
+    else {
+        return Ok((false, false));
+    };
+
+    match (key, edit) {
+        (
+            InspectorField::FluentReceiverHandle,
+            PropertyEdit::Select(h) | PropertyEdit::QuickPick(h) | PropertyEdit::Text(h),
+        ) => {
+            if root_callee != h {
+                *root_callee = h.clone();
+                return Ok((true, false));
+            }
+            Ok((false, false))
+        }
+        (
+            InspectorField::FluentRootArg(idx) | InspectorField::FluentRootArgPicker(idx),
+            _,
+        ) => {
+            let callee_copy = root_callee.clone();
+            let c = apply_fluent_slot_edit(&callee_copy, root_args, *idx, key, edit, state)?;
+            Ok((c, false))
+        }
+        (
+            InspectorField::FluentModifierArg {
+                mod_index,
+                arg_index,
+            }
+            | InspectorField::FluentModifierArgPicker {
+                mod_index,
+                arg_index,
+            },
+            _,
+        ) => {
+            let Some(m) = modifiers.get(*mod_index) else {
+                return Ok((false, false));
+            };
+            // 0-param modifier toggle off removes the modifier
+            if m.args.is_empty() && matches!(edit, PropertyEdit::Bool(false)) {
+                modifiers.remove(*mod_index);
+                return Ok((true, true));
+            }
+            let entry = &mut modifiers[*mod_index];
+            let method_copy = entry.method.clone();
+            let c = apply_fluent_slot_edit(&method_copy, &mut entry.args, *arg_index, key, edit, state)?;
+            Ok((c, false))
+        }
+        (InspectorField::FluentExclusiveGroup(group_key), PropertyEdit::Select(selected)) => {
+            let schema = story_fluent_schema();
+            let Some(builder) = schema.builder(builder_type) else {
+                return Ok((false, false));
+            };
+            let group_methods: Vec<String> = builder
+                .methods
+                .iter()
+                .filter(|m| {
+                    matches!(
+                        m.property.cardinality,
+                        hiraku_engine::authoring::FluentCardinality::ExclusiveGroup(gk)
+                            if gk == group_key.as_str()
+                    )
+                })
+                .map(|m| m.name.clone())
+                .collect();
+            let replacement = if selected == "__default__" {
+                None
+            } else {
+                builder
+                    .methods
+                    .iter()
+                    .find(|m| m.name == *selected)
+                    .map(|ms| {
+                        let actor_hint = infer_actor_character_id(
+                            project,
+                            root_callee,
+                            *receiver_is_var,
+                            root_args,
+                        );
+                        FluentModifierCall {
+                            method: ms.name.clone(),
+                            args: default_fluent_method_args(ms, project, actor_hint.as_deref()),
+                        }
+                    })
+            };
+            set_fluent_exclusive_group_modifier(modifiers, &group_methods, replacement);
+            Ok((true, true))
+        }
+        (InspectorField::CompletionAwait, PropertyEdit::Bool(awaited)) => {
+            let has_await = modifiers.iter().any(|m| m.method == "await");
+            if *awaited && !has_await {
+                modifiers.push(FluentModifierCall {
+                    method: "await".into(),
+                    args: Vec::new(),
+                });
+                return Ok((true, true));
+            } else if !*awaited && has_await {
+                modifiers.retain(|m| m.method != "await");
+                return Ok((true, true));
+            }
+            Ok((false, false))
+        }
+        (InspectorField::FluentHandleName, PropertyEdit::Text(h)) => {
+            let trimmed = h.trim();
+            if trimmed.is_empty() || !trimmed.chars().all(|c| c.is_alphanumeric() || c == '_') {
+                state
+                    .invalid_drafts
+                    .insert(key.clone(), (h.clone(), ValidationState::Incomplete));
+                return Err(ApplyOutcome::ValidationOnly);
+            }
+            state.invalid_drafts.remove(key);
+            if handle_name != trimmed {
+                *handle_name = trimmed.to_string();
+                return Ok((true, false));
+            }
+            Ok((false, false))
+        }
+        _ => Ok((false, false)),
+    }
+}
+
+pub(super) fn reconcile_inspector_form_in_place(
+    commands: &mut Commands,
+    q_form_root: &Query<Entity, With<InspectorFormRoot>>,
+    q_preview: &mut Query<&mut Text, With<InspectorSourcePreview>>,
+    state: &InspectorState,
+    project: &EditorProject,
+) {
+    if let Ok(mut preview) = q_preview.single_mut()
+        && let Some(item) = project.selected_command_item()
+    {
+        preview.0 = truncate_multiline(&item.raw_source, 8, 480);
+    }
+    let Ok(form_root) = q_form_root.single() else {
+        return;
+    };
+    let Some(item) = project.selected_command_item() else {
+        return;
+    };
+    let Some(draft) = state.draft.as_ref() else {
+        return;
+    };
+    let (_header, form) = build_command_inspector_schema(
+        item,
+        draft,
+        state.semantic_draft.as_ref(),
+        state,
+        project,
+    );
+    let form_gen = state.form_generation;
+    commands.queue(move |world: &mut World| {
+        if world.get_entity(form_root).is_ok() {
+            mount_or_reconcile_property_form(world, form_root, form_gen, form);
+        }
+    });
+}
+
+pub(super) fn on_inspector_property_edited(
+    ev: On<PropertyEdited<InspectorField>>,
+    q_form_root: Query<Entity, With<InspectorFormRoot>>,
+    mut q_preview: Query<&mut Text, With<InspectorSourcePreview>>,
+    mut state: ResMut<InspectorState>,
+    mut project: ResMut<EditorProject>,
+    mut commands: Commands,
+) {
+    if ev.form_generation != state.form_generation {
+        return;
+    }
+    let outcome = apply_property_edit(ev.key.clone(), ev.edit.clone(), &mut state, &mut project);
+    match outcome {
+        ApplyOutcome::NoOp => {}
+        ApplyOutcome::ValidationOnly => {
+            reconcile_inspector_form_in_place(
+                &mut commands,
+                &q_form_root,
+                &mut q_preview,
+                &state,
+                &project,
+            );
+        }
+        ApplyOutcome::AppliedInPlace => {
+            // Keep focus & cursor inside active input without despawning InspectorBody.
+            state.last_revision = project.revision;
+            reconcile_inspector_form_in_place(
+                &mut commands,
+                &q_form_root,
+                &mut q_preview,
+                &state,
+                &project,
+            );
+        }
+        ApplyOutcome::AppliedStructural => {
+            // Leave state.last_revision != project.revision so rebuild_inspector_on_change
+            // refreshes header/extras while reconciling PropertyForm cleanly.
         }
     }
+}
+
+pub(super) fn apply_dropdown_selection(
+    target: DropdownTarget,
+    option_id: String,
+    state: &mut InspectorState,
+    project: &mut EditorProject,
+    commands: &mut Commands,
+) {
+    match target {
+        DropdownTarget::None => {}
+        DropdownTarget::PropertyPicker { key, kind } => {
+            let edit = match kind {
+                PickerKind::ProfileKey | PickerKind::SaveSlot => PropertyEdit::Select(option_id),
+                _ => PropertyEdit::Select(option_id),
+            };
+            let _ = apply_property_edit(key, edit, state, project);
+        }
+        DropdownTarget::CharacterQuickMotion | DropdownTarget::CharacterQuickPlay => {
+            let is_play = matches!(target, DropdownTarget::CharacterQuickPlay);
+            if let Some(draft) = state.draft.as_mut() {
+                if let Some(expanded) = expand_compact_fluent_view(draft) {
+                    *draft = expanded;
+                }
+                if let CommandFields::FluentCall { modifiers, .. } = draft {
+                    let new_mod = if !is_play && option_id == "__stopMotion__" {
+                        FluentModifierCall {
+                            method: "stopMotion".into(),
+                            args: Vec::new(),
+                        }
+                    } else {
+                        FluentModifierCall {
+                            method: if is_play { "play" } else { "motion" }.into(),
+                            args: vec![option_id],
+                        }
+                    };
+                    insert_fluent_modifier_smart(modifiers, new_mod, false);
+                    if let Some(updated) = state.draft.clone() {
+                        project.apply_inspector_edit_and_save(updated);
+                        refresh_drafts_after_patch(state, project);
+                    }
+                }
+            }
+        }
+        DropdownTarget::FluentModifierArg {
+            mod_index,
+            arg_index,
+        } => {
+            let _ = apply_property_edit(
+                InspectorField::FluentModifierArg {
+                    mod_index,
+                    arg_index,
+                },
+                PropertyEdit::Select(option_id),
+                state,
+                project,
+            );
+        }
+        DropdownTarget::AddFluentModifier { current_builder } => {
+            let schema = story_fluent_schema();
+            if let Some(builder) = schema.builder(&current_builder)
+                && let Some(ms) = builder.methods.iter().find(|m| m.name == option_id)
+                && let Some(draft) = state.draft.as_mut()
+            {
+                if !matches!(draft, CommandFields::FluentCall { .. })
+                    && let Some(expanded) = expand_compact_fluent_view(draft)
+                {
+                    *draft = expanded;
+                }
+                if let CommandFields::FluentCall {
+                    root_callee,
+                    receiver_is_var,
+                    root_args,
+                    modifiers,
+                    ..
+                } = draft
+                {
+                    let actor_hint = infer_actor_character_id(
+                        project,
+                        root_callee,
+                        *receiver_is_var,
+                        root_args,
+                    );
+                    let default_args =
+                        default_fluent_method_args(ms, project, actor_hint.as_deref());
+                    insert_fluent_modifier_smart(
+                        modifiers,
+                        FluentModifierCall {
+                            method: ms.name.clone(),
+                            args: default_args,
+                        },
+                        ms.property.cardinality
+                            == hiraku_engine::authoring::FluentCardinality::OrderedList,
+                    );
+                    if let Some(updated) = state.draft.clone() {
+                        project.apply_inspector_edit_and_save(updated);
+                        refresh_drafts_after_patch(state, project);
+                    }
+                }
+            }
+        }
+        DropdownTarget::AddFluentListItem { method, .. } => {
+            if let Some(CommandFields::FluentCall { modifiers, .. }) = state.draft.as_mut() {
+                insert_fluent_modifier_smart(
+                    modifiers,
+                    FluentModifierCall {
+                        method,
+                        args: vec![option_id],
+                    },
+                    true,
+                );
+                if let Some(updated) = state.draft.clone() {
+                    project.apply_inspector_edit_and_save(updated);
+                    refresh_drafts_after_patch(state, project);
+                }
+            }
+        }
+        DropdownTarget::AwaitTaskTarget => {
+            let _ = apply_property_edit(
+                InspectorField::AwaitTaskHandle,
+                PropertyEdit::Select(option_id),
+                state,
+                project,
+            );
+        }
+        DropdownTarget::ConditionLhs { path } => {
+            if let Some(cond_snapshot) = state.draft.as_ref().and_then(|d| match d {
+                CommandFields::If { condition, .. } | CommandFields::While { condition } => {
+                    Some(condition.clone())
+                }
+                _ => None,
+            }) {
+                let mut tree = active_condition_tree(state, project, &cond_snapshot);
+                if let Some(ConditionNode::Atom(atom)) = tree.node_mut(&path) {
+                    atom.set_lhs_value(parse_snippet_value(&option_id, project));
+                    commit_condition_tree_edit(state, project, tree, true);
+                }
+            }
+        }
+        DropdownTarget::ConditionOp { path } => {
+            if let Some(cond_snapshot) = state.draft.as_ref().and_then(|d| match d {
+                CommandFields::If { condition, .. } | CommandFields::While { condition } => {
+                    Some(condition.clone())
+                }
+                _ => None,
+            }) {
+                let mut tree = active_condition_tree(state, project, &cond_snapshot);
+                if let Some(ConditionNode::Atom(atom)) = tree.node_mut(&path)
+                    && let Some(next_op) =
+                        ConditionOp::ALL.into_iter().find(|o| o.label() == option_id)
+                {
+                    let was_rhs = atom.op.takes_rhs();
+                    atom.op = next_op;
+                    atom.original = None;
+                    if !was_rhs && next_op.takes_rhs() && atom.rhs.trim().is_empty() {
+                        atom.set_rhs_value(Some(ValueExpr::Literal(LiteralValue::Bool(true))));
+                    }
+                    commit_condition_tree_edit(state, project, tree, true);
+                }
+            }
+        }
+        DropdownTarget::ConditionRhs { path } => {
+            if let Some(cond_snapshot) = state.draft.as_ref().and_then(|d| match d {
+                CommandFields::If { condition, .. } | CommandFields::While { condition } => {
+                    Some(condition.clone())
+                }
+                _ => None,
+            }) {
+                let mut tree = active_condition_tree(state, project, &cond_snapshot);
+                if let Some(ConditionNode::Atom(atom)) = tree.node_mut(&path) {
+                    atom.set_rhs_value(Some(parse_snippet_value(&option_id, project)));
+                    commit_condition_tree_edit(state, project, tree, true);
+                }
+            }
+        }
+    }
+    let _ = commands;
+    let _ = format_input_patch_expr;
+    let _ = serialize_condition_tree;
+}
+
+pub(super) fn on_add_choice_option_clicked(_: On<bevy::ui_widgets::Activate>, mut project: ResMut<EditorProject>) {
+    project.add_option_to_selected_choice();
+}
+
+pub(super) fn on_add_option_dialogue_clicked(_: On<bevy::ui_widgets::Activate>, mut project: ResMut<EditorProject>) {
+    project.insert_command_inside_selected_block(NewCommandPreset::Dialogue);
+}
+
+pub(super) fn on_add_option_goto_clicked(_: On<bevy::ui_widgets::Activate>, mut project: ResMut<EditorProject>) {
+    project.insert_command_inside_selected_block(NewCommandPreset::Navigate);
+}
+
+pub(super) fn on_add_else_branch_clicked(_: On<bevy::ui_widgets::Activate>, mut project: ResMut<EditorProject>) {
+    project.add_else_to_selected_if();
+}
+
+pub(super) fn on_add_scene_title_press(
+    mut press: On<PointerPress>,
+    mut state: ResMut<InspectorState>,
+    mut project: ResMut<EditorProject>,
+) {
+    if press.button != PointerButton::Primary {
+        return;
+    }
     press.propagate(false);
+    project.sync_authoring_index();
+    let Some(SemanticStatement::Invoke(old_inv)) = state.semantic_draft.clone() else {
+        return;
+    };
+    let mut new_inv = old_inv.clone();
+    if let Operation::Story(StoryCommand::SceneTitles(val)) = &mut new_inv.operation {
+        match val {
+            ValueExpr::StringList(titles) => {
+                titles.push(format!("Subtitle {}", titles.len() + 1));
+            }
+            _ => {
+                *val = ValueExpr::StringList(vec!["Chapter 1".into()]);
+            }
+        }
+        let _ = commit_semantic_statement(
+            &SemanticStatement::Invoke(old_inv),
+            &SemanticStatement::Invoke(new_inv),
+            true,
+            &mut state,
+            &mut project,
+        );
+    }
+    let _ = AddSceneTitleBtn;
+}
+
+pub(super) fn on_remove_scene_title_press(
+    mut press: On<PointerPress>,
+    q_btn: Query<&RemoveSceneTitleBtn>,
+    mut state: ResMut<InspectorState>,
+    mut project: ResMut<EditorProject>,
+) {
+    if press.button != PointerButton::Primary {
+        return;
+    }
+    let Ok(btn) = q_btn.get(press.event_target()) else {
+        return;
+    };
+    press.propagate(false);
+    project.sync_authoring_index();
+    let Some(SemanticStatement::Invoke(old_inv)) = state.semantic_draft.clone() else {
+        return;
+    };
+    let mut new_inv = old_inv.clone();
+    if let Operation::Story(StoryCommand::SceneTitles(ValueExpr::StringList(titles))) =
+        &mut new_inv.operation
+        && btn.0 < titles.len()
+    {
+        titles.remove(btn.0);
+        let _ = commit_semantic_statement(
+            &SemanticStatement::Invoke(old_inv),
+            &SemanticStatement::Invoke(new_inv),
+            true,
+            &mut state,
+            &mut project,
+        );
+    }
 }

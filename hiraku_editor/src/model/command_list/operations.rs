@@ -5,11 +5,9 @@ use super::types::{AudioStopAction, CommandFields};
 use hiraku_engine::authoring::{FluentMethodSchema, FluentParamKind, FluentParamSchema};
 use hiraku_script::ast::Stmt;
 
-/// Upgrades a simple structured command (`Background`, `Character`, `Audio`, `AudioStop`, `Wait`)
-/// into a schema-driven [`CommandFields::FluentCall`] so any engine modifier
-/// (`colorGrade`, `grayscaleGamma`, `blur`, `tint`, `scale`, `rotation`, `easing`, `clip`,
-/// `depth`, `oscillate`, `jitter`, `dissolve`, `looped`, `voices`, etc.) can be added visually.
-pub fn promote_to_fluent_call(fields: &CommandFields) -> Option<CommandFields> {
+/// Expands a compact pinned Inspector view (`Background`, `Character`, `Audio`, `AudioStop`, `Wait`)
+/// into its canonical [`CommandFields::FluentCall`] view when adding non-pinned builder modifiers.
+pub fn expand_compact_fluent_view(fields: &CommandFields) -> Option<CommandFields> {
     if matches!(fields, CommandFields::FluentCall { .. }) {
         return Some(fields.clone());
     }

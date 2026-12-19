@@ -8,18 +8,16 @@ use super::state::ScriptEditorState;
 use crate::layout::WorkbenchWorkspaceTab;
 use crate::model::EditorProject;
 use crate::theme::ThemeManager;
+use crate::ui::widgets::{DialogCloseReason, DialogCloseRequested, DialogShell, OverlayStack};
 use bevy::feathers::constants::fonts;
-use bevy::input::mouse::{MouseScrollUnit, MouseWheel};
 use bevy::input_focus::{FocusCause, InputFocus};
 use bevy::picking::cursor::EntityCursor;
-use bevy::picking::hover::HoverMap;
 use bevy::prelude::{
-    AlignItems, AssetServer, BackgroundColor, BorderColor, BorderRadius, ButtonInput, ChildOf,
-    Children, Color, Commands, CommandsSceneExt, ComputedNode, Display, Entity, EntityEvent,
-    FlexDirection, Font, FontSize, JustifyContent, KeyCode, MessageReader, MessageWriter, Node, On,
-    Pickable, PointerButton, PointerOut, PointerOver, PointerPress, Query, Res, ResMut,
-    ScrollPosition, Text, TextColor, TextFont, TextLayout, TextSpan, UiRect, With, Without, bsn,
-    default, on, percent, px,
+    AlignItems, AssetServer, BackgroundColor, BorderColor, BorderRadius, ButtonInput, Children,
+    Color, Commands, CommandsSceneExt, Display, Entity, EntityEvent, FlexDirection, Font, FontSize,
+    JustifyContent, KeyCode, MessageWriter, Node, On, Pickable, PointerButton, PointerOut,
+    PointerOver, PointerPress, Query, Res, ResMut, ScrollPosition, Text, TextColor, TextFont,
+    TextLayout, TextSpan, UiRect, With, Without, bsn, default, on, percent, px,
 };
 use bevy::text::{FontSource, FontSourceTemplate};
 use bevy::window::{RequestRedraw, SystemCursorIcon};
@@ -28,14 +26,50 @@ use bevy::window::{RequestRedraw, SystemCursorIcon};
 // Floating / Modal Go to References Popup
 // ---------------------------------------------------------------------------
 
-pub(super) fn on_references_backdrop_press(
-    mut press: On<PointerPress>,
+pub(super) fn sync_references_dialog_shell(
+    workspace_tab: Res<WorkbenchWorkspaceTab>,
+    state: Res<ScriptEditorState>,
+    mut q_shell: Query<&mut DialogShell, With<CodeEditorReferencesBackdrop>>,
+) {
+    let open = *workspace_tab == WorkbenchWorkspaceTab::Script && state.references_popup.open;
+    if let Ok(mut shell) = q_shell.single_mut()
+        && shell.open != open
+    {
+        shell.open = open;
+    }
+}
+
+pub(super) fn on_references_dialog_close_requested(
+    ev: On<DialogCloseRequested>,
+    q_surface: Query<Entity, With<CodeEditorSurface>>,
     mut state: ResMut<ScriptEditorState>,
+    mut focus: ResMut<InputFocus>,
     mut redraw: MessageWriter<RequestRedraw>,
 ) {
     if state.references_popup.open {
         state.references_popup.close();
+        state.references_popup_consumed_input = true;
+        if ev.reason == DialogCloseReason::EscapeKey
+            && let Ok(surface) = q_surface.single()
+        {
+            focus.set(surface, FocusCause::Navigated);
+        }
         redraw.write(RequestRedraw);
+    }
+}
+
+pub(super) fn on_references_backdrop_press(
+    mut press: On<PointerPress>,
+    q_backdrop: Query<Entity, With<CodeEditorReferencesBackdrop>>,
+    mut commands: Commands,
+) {
+    if press.button == PointerButton::Primary
+        && let Ok(entity) = q_backdrop.single()
+    {
+        commands.trigger(DialogCloseRequested {
+            entity,
+            reason: DialogCloseReason::BackdropClick,
+        });
         press.propagate(false);
     }
 }
@@ -66,12 +100,16 @@ pub(super) fn on_references_close_out(
 
 pub(super) fn on_references_close_press(
     mut press: On<PointerPress>,
-    mut state: ResMut<ScriptEditorState>,
-    mut redraw: MessageWriter<RequestRedraw>,
+    q_backdrop: Query<Entity, With<CodeEditorReferencesBackdrop>>,
+    mut commands: Commands,
 ) {
-    if press.button == PointerButton::Primary {
-        state.references_popup.close();
-        redraw.write(RequestRedraw);
+    if press.button == PointerButton::Primary
+        && let Ok(entity) = q_backdrop.single()
+    {
+        commands.trigger(DialogCloseRequested {
+            entity,
+            reason: DialogCloseReason::CloseButton,
+        });
         press.propagate(false);
     }
 }
@@ -193,25 +231,22 @@ pub(super) fn split_preview_match<'a>(preview: &'a str, symbol_name: &str) -> (&
     }
 }
 
+/// Handles keyboard navigation inside the Go to References modal (`ArrowUp`, `ArrowDown`, `Enter`).
+/// Wheel scrolling is routed via `ScrollContainer` (`On<PointerScroll>`) on
+/// `CodeEditorReferencesScrollArea`, and Escape priority is coordinated via `OverlayStack` ->
+/// `DialogShell` (with a direct fallback for headless unit tests without `EditorWidgetsPlugin`).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn handle_references_popup_input(
     workspace_tab: Res<WorkbenchWorkspaceTab>,
     keys: Res<ButtonInput<KeyCode>>,
-    mut wheel: MessageReader<MouseWheel>,
-    hover_map: Res<HoverMap>,
-    parents: Query<&ChildOf>,
+    overlays: Option<Res<OverlayStack>>,
     q_surface: Query<Entity, With<CodeEditorSurface>>,
-    mut q_scroll: Query<
-        (Entity, &ComputedNode, &mut ScrollPosition),
-        With<CodeEditorReferencesScrollArea>,
-    >,
     mut project: ResMut<EditorProject>,
     mut state: ResMut<ScriptEditorState>,
     mut focus: ResMut<InputFocus>,
     mut redraw: MessageWriter<RequestRedraw>,
 ) {
     if *workspace_tab != WorkbenchWorkspaceTab::Script || !state.references_popup.open {
-        wheel.read().for_each(drop);
         return;
     }
 
@@ -219,7 +254,7 @@ pub(super) fn handle_references_popup_input(
     // close it and refocus `CodeEditorSurface`) from leaking into the code editor on this frame.
     state.references_popup_consumed_input = true;
 
-    if keys.just_pressed(KeyCode::Escape) {
+    if overlays.is_none() && keys.just_pressed(KeyCode::Escape) {
         state.references_popup.close();
         if let Ok(surface) = q_surface.single() {
             focus.set(surface, FocusCause::Navigated);
@@ -245,36 +280,6 @@ pub(super) fn handle_references_popup_input(
             }
             redraw.write(RequestRedraw);
         }
-        return;
-    }
-
-    let events: Vec<MouseWheel> = wheel.read().copied().collect();
-    if events.is_empty() {
-        return;
-    }
-    let Ok((scroll_ent, computed, mut scroll_pos)) = q_scroll.single_mut() else {
-        return;
-    };
-    let hovered = hover_map.values().any(|hits| {
-        hits.keys()
-            .any(|&e| e == scroll_ent || parents.iter_ancestors(e).any(|a| a == scroll_ent))
-    });
-    if !hovered {
-        return;
-    }
-    let mut dy = 0.0f32;
-    for ev in events {
-        dy += match ev.unit {
-            MouseScrollUnit::Line => ev.y * 34.0,
-            MouseScrollUnit::Pixel => ev.y,
-        };
-    }
-    let inv = computed.inverse_scale_factor();
-    let max_y = ((computed.content_size().y - computed.size().y) * inv).max(0.0);
-    let next_y = (scroll_pos.y - dy).clamp(0.0, max_y);
-    if (next_y - scroll_pos.y).abs() > 0.01 {
-        scroll_pos.y = next_y;
-        redraw.write(RequestRedraw);
     }
 }
 

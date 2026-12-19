@@ -499,7 +499,7 @@ pub(super) fn try_parse_fluent_call(
         if !callee_str.is_empty()
             && let Some(ctor) = schema.constructor(&callee_str)
         {
-            // B2 safety guard: non-builder Unit/Never namespace calls belong in ActionCall, never FluentCall.
+            // B2 safety guard: non-builder Unit/Never namespace calls belong in Invoke, never FluentCall.
             if matches!(ctor.builder_type.as_str(), "Unit" | "Never") {
                 return None;
             }

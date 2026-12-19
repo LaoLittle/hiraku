@@ -1,3 +1,4 @@
+use super::semantic::{BoundInvocation, ScopedCommand};
 use hiraku_engine::authoring::{FluentApiSchema, fluent_api_schema};
 use std::ops::Range;
 use std::sync::LazyLock;
@@ -307,20 +308,12 @@ pub enum CommandFields {
         exec_mode: AsyncExecMode,
         handle_name: String,
     },
-    ScopedBlock {
-        callee: String,
-        args: Vec<String>,
-    },
+    ScopedBlock(ScopedCommand),
     AwaitTask {
         handle: String,
         is_cancel: bool,
     },
-    ActionCall {
-        callee: String,
-        args: Vec<String>,
-        awaited: bool,
-        handle_name: String,
-    },
+    Invoke(BoundInvocation),
     Raw {
         code: String,
     },

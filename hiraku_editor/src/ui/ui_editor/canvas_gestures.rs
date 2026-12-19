@@ -1,16 +1,12 @@
-use super::components::{
-    UiCanvasWidgetBox, UiCodeEditorInput, UiDraftField, UiDraftInput, UiInspectorBody,
-    UiInspectorScrollArea, UiLeftBody, UiLeftScrollArea,
-};
+use super::components::{UiCanvasWidgetBox, UiCodeEditorInput, UiDraftField, UiDraftInput};
 use super::state::{UiDragKind, UiEditorState, apply_ui_source_edit};
 use crate::layout::WorkbenchWorkspaceTab;
 use crate::model::EditorProject;
 use crate::model::ui_document::update_widget_rect;
-use crate::ui::multi_window::{DetachablePanel, MultiWindowManager, PanelWindowQuery};
-use crate::ui::start_screen::AppViewMode;
-use bevy::input::mouse::{MouseMotion, MouseScrollUnit, MouseWheel};
+use crate::ui::multi_window::{DetachablePanel, PanelWindowQuery};
+use crate::ui::widgets::{FieldSync, should_emit_text_edit};
+use bevy::input::mouse::MouseMotion;
 use bevy::input_focus::InputFocus;
-use bevy::picking::hover::HoverMap;
 use bevy::prelude::*;
 use bevy::text::{EditableText, TextEditChange};
 use bevy::ui_widgets::Activate;
@@ -47,39 +43,41 @@ pub(super) fn on_toggle_code_mode_clicked(_: On<Activate>, mut state: ResMut<UiE
 pub(super) fn on_ui_code_changed(
     change: On<TextEditChange>,
     focus: Res<InputFocus>,
-    q_input: Query<&EditableText, With<UiCodeEditorInput>>,
+    mut q_input: Query<(&EditableText, &mut FieldSync), With<UiCodeEditorInput>>,
     mut project: ResMut<EditorProject>,
-    state: Res<UiEditorState>,
+    mut state: ResMut<UiEditorState>,
 ) {
-    if !state.code_mode || focus.get() != Some(change.event_target()) {
+    if !state.code_mode {
         return;
     }
-    if let Ok(editable) = q_input.get(change.event_target()) {
-        let new_src = editable.value().to_string();
-        if let Some(path) = state.active_doc.clone()
-            && project
-                .documents
-                .get(&path)
-                .is_some_and(|d| d.source != new_src)
-        {
-            project.update_raw_source(&path, new_src);
-        }
+    let target = change.event_target();
+    if let Ok((editable, mut sync)) = q_input.get_mut(target)
+        && let Some(new_src) = should_emit_text_edit(target, editable, &mut sync, &focus)
+        && let Some(path) = state.active_doc.clone()
+        && project
+            .documents
+            .get(&path)
+            .is_some_and(|d| d.source != new_src)
+    {
+        project.update_raw_source(&path, new_src);
+        project.sync_authoring_index();
+        state.authoring_index.sync_project(&project);
     }
 }
 
 pub(super) fn on_ui_draft_input_changed(
     change: On<TextEditChange>,
     focus: Res<InputFocus>,
-    q_inputs: Query<(&UiDraftInput, &EditableText)>,
+    mut q_inputs: Query<(&UiDraftInput, &EditableText, &mut FieldSync)>,
     mut state: ResMut<UiEditorState>,
 ) {
-    if focus.get() != Some(change.event_target()) {
-        return;
-    }
-    let Ok((field, editable)) = q_inputs.get(change.event_target()) else {
+    let target = change.event_target();
+    let Ok((field, editable, mut sync)) = q_inputs.get_mut(target) else {
         return;
     };
-    let val = editable.value().to_string();
+    let Some(val) = should_emit_text_edit(target, editable, &mut sync, &focus) else {
+        return;
+    };
     match field.0 {
         UiDraftField::CustomScreenName => state.custom_screen_name = val,
         UiDraftField::TextureFilter => {
@@ -179,86 +177,5 @@ pub(super) fn handle_ui_canvas_drag(
         if updated != source {
             apply_ui_source_edit(&mut project, &mut state, updated);
         }
-    }
-}
-
-pub(super) fn handle_ui_editor_scroll(
-    view_mode: Res<AppViewMode>,
-    workspace_tab: Res<WorkbenchWorkspaceTab>,
-    multi_window: Res<MultiWindowManager>,
-    mut wheel: MessageReader<MouseWheel>,
-    hover_map: Res<HoverMap>,
-    parents: Query<&ChildOf>,
-    mut q_left: Query<
-        (Entity, &ComputedNode, &mut ScrollPosition),
-        (With<UiLeftScrollArea>, Without<UiInspectorScrollArea>),
-    >,
-    q_left_body: Query<
-        &ComputedNode,
-        (
-            With<UiLeftBody>,
-            Without<UiLeftScrollArea>,
-            Without<UiInspectorScrollArea>,
-        ),
-    >,
-    mut q_insp: Query<
-        (Entity, &ComputedNode, &mut ScrollPosition),
-        (With<UiInspectorScrollArea>, Without<UiLeftScrollArea>),
-    >,
-    q_insp_body: Query<
-        &ComputedNode,
-        (
-            With<UiInspectorBody>,
-            Without<UiInspectorScrollArea>,
-            Without<UiLeftScrollArea>,
-        ),
-    >,
-    mut redraw: MessageWriter<RequestRedraw>,
-) {
-    let ui_active = *workspace_tab == WorkbenchWorkspaceTab::Ui
-        || multi_window.is_detached(DetachablePanel::UiEditor);
-    if *view_mode != AppViewMode::Workbench || !ui_active {
-        wheel.clear();
-        return;
-    }
-    let mut dy = 0.0f32;
-    for ev in wheel.read() {
-        dy += match ev.unit {
-            MouseScrollUnit::Line => ev.y * 28.0,
-            MouseScrollUnit::Pixel => ev.y,
-        };
-    }
-    if dy.abs() < f32::EPSILON {
-        return;
-    }
-    let is_hovered = |root: Entity| {
-        hover_map.values().any(|m| {
-            m.keys()
-                .any(|&e| e == root || parents.iter_ancestors(e).any(|a| a == root))
-        })
-    };
-    if let Ok((ent, comp, mut sp)) = q_left.single_mut()
-        && is_hovered(ent)
-    {
-        let vh = (comp.size().y * comp.inverse_scale_factor() - 12.0).max(1.0);
-        let ch = q_left_body
-            .single()
-            .ok()
-            .map(|b| b.size().y * b.inverse_scale_factor())
-            .unwrap_or(0.0);
-        sp.y = (sp.y - dy).clamp(0.0, (ch - vh).max(0.0));
-        redraw.write(RequestRedraw);
-    }
-    if let Ok((ent, comp, mut sp)) = q_insp.single_mut()
-        && is_hovered(ent)
-    {
-        let vh = (comp.size().y * comp.inverse_scale_factor() - 12.0).max(1.0);
-        let ch = q_insp_body
-            .single()
-            .ok()
-            .map(|b| b.size().y * b.inverse_scale_factor())
-            .unwrap_or(0.0);
-        sp.y = (sp.y - dy).clamp(0.0, (ch - vh).max(0.0));
-        redraw.write(RequestRedraw);
     }
 }

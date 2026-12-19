@@ -80,9 +80,18 @@ fn condition_tree_supports_arbitrary_nesting_negated_groups_null_ops_and_drag_mo
 }
 
 #[test]
-fn normalizes_bool_equality_and_classifies_value_sources() {
-    let tree = parse_condition_tree("flag == false && hasKey(\"a\")").expect("parse");
-    assert_eq!(serialize_condition_tree(&tree), "!flag && hasKey(\"a\")");
+fn preserves_untouched_bool_equality_and_classifies_value_sources() {
+    // Untouched `flag == false` must NOT be silently rewritten into `!flag` when a sibling atom changes!
+    let mut tree = parse_condition_tree("flag == false && hasKey(\"a\")").expect("parse");
+    assert_eq!(serialize_condition_tree(&tree), "flag == false && hasKey(\"a\")");
+    if let Some(ConditionNode::Atom(second)) = tree.node_mut(&[1]) {
+        second.lhs = "hasKey(\"b\")".into();
+        second.original = None;
+    }
+    assert_eq!(
+        serialize_condition_tree(&tree),
+        "flag == false && hasKey(\"b\")"
+    );
     assert_eq!(classify_value_expr("\"hello\""), ValueSourceMode::Literal);
     assert_eq!(classify_value_expr("500ms"), ValueSourceMode::Literal);
     assert_eq!(classify_value_expr(".center"), ValueSourceMode::Literal);
@@ -278,4 +287,44 @@ fn screen_effects_and_storage_exists_helpers_roundtrip_cleanly() {
     );
     let reparsed = parse_condition_tree(&serialized).expect("reparse");
     assert_eq!(reparsed, combined);
+}
+
+#[test]
+fn precedence_exact_elvis_on_lhs_rhs_and_negation_roundtrips_valid_hks() {
+    use crate::model::authoring::ProfileValueKind;
+    use crate::model::command_list::semantic::{
+        LiteralValue, ProfileFallback, ProfileRead, TypeSelection, ValueExpr,
+    };
+
+    // Mandatory Wave 3A test 5:
+    // (a) `(profile.read<Int>("score") ?: 0) >= 10`
+    // (b) `score > (profile.read<Int>("min") ?: 0)` (RHS Elvis!)
+    // (c) `!(profile.read<Bool>("cleared") ?: false)`
+    for expr in [
+        r#"(profile.read<Int>("score") ?: 0) >= 10"#,
+        r#"score > (profile.read<Int>("min") ?: 0)"#,
+        r#"!(profile.read<Bool>("cleared") ?: false)"#,
+    ] {
+        let tree = parse_condition_tree(expr).unwrap_or_else(|| panic!("parse `{expr}`"));
+        assert_eq!(serialize_condition_tree(&tree), expr);
+    }
+
+    // Editing the RHS Elvis key programmatically MUST preserve valid `( ... )` around RHS Elvis!
+    let mut rhs_tree =
+        parse_condition_tree(r#"score > (profile.read<Int>("min") ?: 0)"#).expect("parse rhs elvis");
+    let ConditionNode::Atom(atom) = &mut rhs_tree.root else {
+        panic!("expected single atom");
+    };
+    assert_eq!(atom.operand_kind(), ConditionOperandKind::StoryVariable);
+    atom.set_rhs_value(Some(ValueExpr::ProfileRead(ProfileRead::new(
+        "threshold",
+        TypeSelection::Explicit(ProfileValueKind::Int),
+        ProfileFallback::Literal(LiteralValue::Int("5".into())),
+    ))));
+    let updated = serialize_condition_tree(&rhs_tree);
+    assert_eq!(updated, r#"score > (profile.read<Int>("threshold") ?: 5)"#);
+    assert!(
+        hiraku_script::parse_program(&format!("if {updated} {{}}\n")).is_ok(),
+        "serialized RHS Elvis condition must parse as valid HKS: {updated}"
+    );
 }

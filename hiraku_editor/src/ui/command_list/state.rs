@@ -40,6 +40,7 @@ impl OpenCommandContextMenu {
 #[derive(Resource, Default)]
 pub(super) struct CommandContextMenuState {
     pub(super) open: Option<OpenCommandContextMenu>,
+    pub(super) overlay_token: Option<Entity>,
     pub(super) last_bottom_append_click: Option<f64>,
 }
 

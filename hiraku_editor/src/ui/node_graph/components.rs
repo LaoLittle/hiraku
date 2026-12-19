@@ -233,8 +233,18 @@ pub(super) fn truncate_portal_label(s: &str, max_chars: usize) -> String {
     }
 }
 
+/// In-viewport anchor that resolves the hosting OS window / camera for the shared menu overlay.
 #[derive(Component, Default, Clone, Copy)]
 pub(super) struct GraphContextMenuOverlay;
+
+/// Root of the live shared `ui::widgets::context_menu` overlay for the graph.
+#[derive(Component, Clone)]
+pub(super) struct GraphContextMenuRoot {
+    /// `GraphContextMenuState::revision` this menu was built for.
+    pub(super) revision: u64,
+    /// Actions addressed by the row id (`index.to_string()`).
+    pub(super) actions: Vec<GraphContextAction>,
+}
 
 #[derive(Component, Default, Clone)]
 pub(super) enum GraphContextAction {

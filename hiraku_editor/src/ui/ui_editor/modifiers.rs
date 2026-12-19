@@ -1,9 +1,8 @@
 use super::actions::ON_CHANGE_PRESETS;
 use super::components::{
-    AddUiModifierChip, QuickModifierPresetChip, RemoveUiModifierBtn, SelectModifierCategoryBtn,
-    UiFieldSeed, UiModifierValueInput,
+    AddUiModifierChip, QuickModifierPresetChip, RemoveUiModifierBtn, UiModifierValueInput,
 };
-use super::inspector::spawn_section_title;
+use super::inspector::{init_seeded_input, spawn_section_title};
 use super::state::{UiEditorState, apply_ui_source_edit, quick_hash};
 use crate::layout::Tooltip;
 use crate::model::EditorProject;
@@ -12,6 +11,9 @@ use crate::model::ui_document::{
     ui_modifier_spec, upsert_widget_modifier, upsert_widget_modifier_at,
 };
 use crate::theme::colors;
+use crate::ui::widgets::{
+    FieldSync, SegmentOption, SegmentSelected, should_emit_text_edit, spawn_segmented_chips,
+};
 use bevy::feathers::constants::fonts;
 use bevy::feathers::controls::{FeathersTextInput, FeathersTextInputContainer};
 use bevy::input_focus::InputFocus;
@@ -20,18 +22,17 @@ use bevy::prelude::*;
 use bevy::text::{EditableText, FontSourceTemplate, TextEditChange};
 use bevy::window::SystemCursorIcon;
 
-pub(super) fn on_select_modifier_category_press(
-    mut press: On<PointerPress>,
-    q_btns: Query<&SelectModifierCategoryBtn>,
+pub(super) fn on_modifier_category_selected(
+    ev: On<SegmentSelected>,
     mut state: ResMut<UiEditorState>,
 ) {
-    if press.button != PointerButton::Primary {
-        return;
-    }
-    if let Ok(btn) = q_btns.get(press.event_target()) {
-        state.modifier_category = btn.0;
+    if let Some(&cat) = UiModifierCategory::all()
+        .iter()
+        .find(|c| c.label() == ev.selected_id)
+        && state.modifier_category != cat
+    {
+        state.modifier_category = cat;
         state.inspector_dirty = true;
-        press.propagate(false);
     }
 }
 
@@ -144,14 +145,15 @@ pub(super) fn on_quick_modifier_preset_press(
 pub(super) fn on_ui_modifier_value_changed(
     change: On<TextEditChange>,
     focus: Res<InputFocus>,
-    q_inputs: Query<(&UiModifierValueInput, &EditableText)>,
+    mut q_inputs: Query<(&UiModifierValueInput, &EditableText, &mut FieldSync)>,
     mut project: ResMut<EditorProject>,
     mut state: ResMut<UiEditorState>,
 ) {
-    if focus.get() != Some(change.event_target()) {
+    let target = change.event_target();
+    let Ok((input, editable, mut sync)) = q_inputs.get_mut(target) else {
         return;
-    }
-    let Ok((input, editable)) = q_inputs.get(change.event_target()) else {
+    };
+    let Some(val) = should_emit_text_edit(target, editable, &mut sync, &focus) else {
         return;
     };
     let Some(path) = state.active_doc.clone() else {
@@ -171,7 +173,6 @@ pub(super) fn on_ui_modifier_value_changed(
     let Some(source) = project.documents.get(&path).map(|d| d.source.clone()) else {
         return;
     };
-    let val = editable.value().to_string();
     let updated = upsert_widget_modifier_at(&source, &modifier, &val);
     if updated != source && hiraku_script::parse_program(&updated).is_ok() {
         state.model = parse_ui_document_entry(
@@ -181,6 +182,8 @@ pub(super) fn on_ui_modifier_value_changed(
         );
         state.last_doc_source_hash = quick_hash(&updated);
         project.update_raw_source(&path, updated);
+        project.sync_authoring_index();
+        state.authoring_index.sync_project(&project);
         state.canvas_dirty = true;
         state.diag_dirty = true;
     }
@@ -210,6 +213,22 @@ pub(super) fn spawn_modifiers_section(
         let method_lbl = format!(".{}", m.method);
         let cat_lbl = m.category.label();
         let edit_seed = m.edit_value();
+        let mod_input_box = commands
+            .spawn_scene(bsn! {
+                @FeathersTextInputContainer
+                Node {
+                    width: percent(100),
+                    height: px(23),
+                    align_items: AlignItems::Center,
+                }
+                Children [
+                    @FeathersTextInput
+                    UiModifierValueInput(mod_idx)
+                    on(on_ui_modifier_value_changed)
+                ]
+            })
+            .id();
+        init_seeded_input(commands, mod_input_box, edit_seed);
         let mod_card = commands
             .spawn_scene(bsn! {
                 Node {
@@ -263,21 +282,9 @@ pub(super) fn spawn_modifiers_section(
                             Pickable::IGNORE
                         ]
                     ]
-                    --
-                    @FeathersTextInputContainer
-                    Node {
-                        width: percent(100),
-                        height: px(23),
-                        align_items: AlignItems::Center,
-                    }
-                    Children [
-                        @FeathersTextInput
-                        UiModifierValueInput(mod_idx)
-                        UiFieldSeed({edit_seed})
-                        on(on_ui_modifier_value_changed)
-                    ]
                 ]
             })
+            .add_child(mod_input_box)
             .id();
 
         // Structured quick presets for common event & state modifiers
@@ -348,48 +355,33 @@ pub(super) fn spawn_modifiers_section(
         commands.entity(insp_ent).add_child(mod_card);
     }
 
-    // 2. Categorized `+ ADD MODIFIER` picker
+    // 2. Categorized `+ ADD MODIFIER` picker via shared `SegmentedChips`
     let add_hdr = spawn_section_title(commands, "+ ADD MODIFIER");
     commands.entity(insp_ent).add_child(add_hdr);
 
-    let cat_row = commands
-        .spawn_scene(bsn! {
-            Node {
-                width: percent(100),
-                display: Display::Flex,
-                flex_direction: FlexDirection::Row,
-                flex_wrap: FlexWrap::Wrap,
-                column_gap: px(3),
-                row_gap: px(3),
-            }
+    let cat_host = commands
+        .spawn(Node {
+            width: percent(100),
+            display: Display::Flex,
+            ..default()
         })
         .id();
-    for &cat in UiModifierCategory::all() {
-        let active = state.modifier_category == cat;
-        let lbl = cat.label();
-        let btn = commands
-            .spawn_scene(bsn! {
-                Node {
-                    padding: UiRect::axes(px(5), px(2)),
-                    border: UiRect::all(px(1)),
-                    border_radius: BorderRadius::all(px(3)),
-                }
-                BackgroundColor({if active { colors::TAB_ACTIVE_BG } else { colors::GRAPH_PORT_BG }})
-                BorderColor::all(if active { colors::TAB_ACTIVE_BORDER } else { colors::PANEL_BORDER })
-                SelectModifierCategoryBtn(cat)
-                EntityCursor::System(SystemCursorIcon::Pointer)
-                on(on_select_modifier_category_press)
-                Children [
-                    Text(lbl)
-                    TextFont { font: FontSourceTemplate::Handle(fonts::REGULAR), font_size: FontSize::Px(9.5) }
-                    TextColor({if active { colors::TEXT_PRIMARY } else { colors::TEXT_MUTED }})
-                    Pickable::IGNORE
-                ]
-            })
-            .id();
-        commands.entity(cat_row).add_child(btn);
-    }
-    commands.entity(insp_ent).add_child(cat_row);
+    commands.entity(insp_ent).add_child(cat_host);
+    let selected_cat = state.modifier_category.label().to_string();
+    let cat_options: Vec<SegmentOption> = UiModifierCategory::all()
+        .iter()
+        .map(|cat| SegmentOption {
+            id: cat.label().into(),
+            label: cat.label().into(),
+            ..default()
+        })
+        .collect();
+    commands.queue(move |world: &mut World| {
+        if world.get_entity(cat_host).is_ok() {
+            let group = spawn_segmented_chips(world, cat_host, &selected_cat, &cat_options);
+            world.entity_mut(group).observe(on_modifier_category_selected);
+        }
+    });
 
     let specs_wrap = commands
         .spawn_scene(bsn! {

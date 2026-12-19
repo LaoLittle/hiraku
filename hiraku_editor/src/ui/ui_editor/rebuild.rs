@@ -13,12 +13,14 @@ use crate::model::ui_document::UiWidgetKind;
 use crate::theme::colors;
 use crate::ui::multi_window::{DetachablePanel, MultiWindowManager};
 use crate::ui::start_screen::AppViewMode;
+use crate::ui::widgets::{FieldSync, seed_text_field};
 use bevy::ecs::system::SystemParam;
 use bevy::feathers::constants::fonts;
 use bevy::image::Image as BevyImage;
+use bevy::input_focus::InputFocus;
 use bevy::picking::cursor::EntityCursor;
 use bevy::prelude::*;
-use bevy::text::{EditableText, FontSourceTemplate, TextEdit};
+use bevy::text::{EditableText, FontSourceTemplate};
 use bevy::window::{RequestRedraw, SystemCursorIcon};
 
 // ---------------------------------------------------------------------------
@@ -627,14 +629,22 @@ pub(super) fn rebuild_center_canvas(
 
 pub(super) fn seed_ui_editor_inputs(
     project: Res<EditorProject>,
+    focus: Res<InputFocus>,
     mut state: ResMut<UiEditorState>,
-    mut q_code: Query<&mut EditableText, (With<UiCodeEditorInput>, Without<UiFieldSeed>)>,
-    mut q_fields: Query<(Entity, &UiFieldSeed, &mut EditableText), Without<UiCodeEditorInput>>,
+    mut q_code: Query<
+        (Entity, &mut EditableText, &mut FieldSync),
+        (With<UiCodeEditorInput>, Without<UiFieldSeed>),
+    >,
+    mut q_fields: Query<
+        (Entity, &UiFieldSeed, &mut EditableText, &mut FieldSync),
+        Without<UiCodeEditorInput>,
+    >,
     mut commands: Commands,
 ) {
     if state.code_mode
         && state.pending_code_seed
-        && let Ok(mut editable) = q_code.single_mut()
+        && let Ok((code_ent, mut editable, mut sync)) = q_code.single_mut()
+        && focus.get() != Some(code_ent)
     {
         let src = state
             .active_doc
@@ -642,17 +652,15 @@ pub(super) fn seed_ui_editor_inputs(
             .and_then(|p| project.documents.get(p))
             .map(|d| d.source.clone())
             .unwrap_or_default();
-        editable.queue_edit(TextEdit::SelectAll);
-        editable.queue_edit(TextEdit::Insert(src.into()));
-        editable.queue_edit(TextEdit::LineStart(false));
+        seed_text_field(&mut editable, &mut sync, src);
         state.pending_code_seed = false;
     }
 
     let mut any = false;
-    for (ent, seed, mut editable) in &mut q_fields {
-        editable.queue_edit(TextEdit::SelectAll);
-        editable.queue_edit(TextEdit::Insert(seed.0.clone().into()));
-        editable.queue_edit(TextEdit::LineStart(false));
+    for (ent, seed, mut editable, mut sync) in &mut q_fields {
+        if focus.get() != Some(ent) {
+            seed_text_field(&mut editable, &mut sync, seed.0.clone());
+        }
         commands.entity(ent).remove::<UiFieldSeed>();
         any = true;
     }

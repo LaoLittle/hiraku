@@ -411,24 +411,23 @@ sfx("rain").channel("amb").voices(4)
                     && modifiers.iter().any(|m| m.method == "dissolve")
         ));
 
-        // 7: sayLine -> structured Dialogue ActionCall
+        // 7: sayLine -> structured Dialogue Invoke
         assert_eq!(items[7].kind, CommandKind::Dialogue);
         assert!(matches!(
             &items[7].fields,
-            CommandFields::ActionCall { callee, args, awaited: false, .. }
-                if callee == "sayLine" && args.len() == 2
+            CommandFields::Invoke(inv)
+                if inv.operation.callee() == "sayLine" && inv.completion == CompletionMode::Direct
         ));
-        let say_out = apply_command_edit(
-            src,
-            &items[7],
-            &CommandFields::ActionCall {
-                callee: "sayLine".into(),
-                args: vec!["\"Guide\"".into(), "\"Welcome!\"".into()],
-                awaited: false,
-                handle_name: String::new(),
-            },
-        )
-        .unwrap();
+        let mut updated_say = items[7].fields.clone();
+        if let CommandFields::Invoke(ref mut inv) = updated_say
+            && let Operation::Catalog(ref mut cat) = inv.operation
+        {
+            cat.args = vec![
+                CallArg::positional(ValueExpr::string("Guide")),
+                CallArg::positional(ValueExpr::string("Welcome!")),
+            ];
+        }
+        let say_out = apply_command_edit(src, &items[7], &updated_say).unwrap();
         assert!(say_out.contains("sayLine(\"Guide\", \"Welcome!\")"));
     }
 
@@ -555,10 +554,10 @@ sfx("rain").channel("amb").voices(4)
         assert_eq!(items[11].kind, CommandKind::Ui);
         assert_eq!(
             items[11].fields,
-            CommandFields::ScopedBlock {
-                callee: "ui.withRole".into(),
-                args: vec![".dialogue".into(), "@ui.custom.view".into()],
-            }
+            CommandFields::ScopedBlock(ScopedCommand::WithUiRole {
+                role: ValueExpr::Literal(LiteralValue::EnumSymbol("dialogue".into())),
+                screen: ValueExpr::ModuleRef("@ui.custom.view".into()),
+            })
         );
 
         // `return` classified as ControlFlow

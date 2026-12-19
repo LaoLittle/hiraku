@@ -20,7 +20,7 @@ mod tests;
 use bevy::prelude::*;
 
 use self::rebuild::{
-    handle_composer_scroll, rebuild_character_composer_ui, seed_composer_inputs,
+    rebuild_character_composer_ui, seed_composer_inputs,
     sync_character_composer_doc,
 };
 pub use self::scene::{
@@ -35,7 +35,6 @@ pub fn register_character_composer(app: &mut App) {
     app.init_resource::<CharacterComposerState>().add_systems(
         Update,
         (
-            handle_composer_scroll,
             sync_character_composer_doc,
             seed_composer_inputs,
             rebuild_character_composer_ui,

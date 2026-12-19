@@ -1,54 +1,71 @@
-use super::parse::{parse_condition_tree, strip_outer_parens};
+use super::command_list::semantic::{
+    LiteralValue, ValueExpr,
+    precedence::{AND, COMPARISON, EQUALITY, OR, UNARY, wrap_operand},
+};
+use super::parse::parse_condition_tree;
 use super::tree::{
     ConditionAtom, ConditionCombinator, ConditionNode, ConditionOp, ConditionTree, DurationUnit,
     PointKind,
 };
 
-fn serialize_atom(atom: &ConditionAtom, in_compound: bool) -> String {
-    let raw_lhs = strip_outer_parens(atom.lhs.trim());
-    let lhs = if raw_lhs.is_empty() { "flag" } else { raw_lhs };
-    let lhs_has_elvis = lhs.contains("?:");
+fn op_precedence(op: ConditionOp) -> u8 {
+    match op {
+        ConditionOp::Truthy => 0,
+        ConditionOp::Eq | ConditionOp::Ne | ConditionOp::IsNull | ConditionOp::IsNotNull => {
+            EQUALITY
+        }
+        ConditionOp::Gt | ConditionOp::Ge | ConditionOp::Lt | ConditionOp::Le => COMPARISON,
+    }
+}
+
+fn serialize_atom(atom: &ConditionAtom, parent_min_prec: u8) -> String {
+    if atom.is_untouched()
+        && let Some(orig) = &atom.original
+        && !orig.raw.is_empty()
+    {
+        return if parent_min_prec > 0 {
+            wrap_operand(&orig.raw, parent_min_prec)
+        } else {
+            orig.raw.clone()
+        };
+    }
+
+    let lhs_val = atom.lhs_value();
     match atom.op {
         ConditionOp::Truthy => {
             if atom.negated {
-                if lhs.contains(' ') {
-                    format!("!({lhs})")
-                } else {
-                    format!("!{lhs}")
-                }
-            } else if in_compound && lhs_has_elvis {
-                format!("({lhs})")
+                format!("!{}", lhs_val.to_hks_min(UNARY))
+            } else if parent_min_prec > 0 {
+                lhs_val.to_hks_min(parent_min_prec)
             } else {
-                lhs.to_string()
+                lhs_val.to_hks()
             }
         }
         ConditionOp::IsNull | ConditionOp::IsNotNull => {
-            let lhs_fmt = if lhs_has_elvis {
-                format!("({lhs})")
-            } else {
-                lhs.to_string()
-            };
+            let min = EQUALITY + 1;
+            let lhs_fmt = lhs_val.to_hks_min(min);
             let core = format!("{lhs_fmt} {} null", atom.op.code());
             if atom.negated {
                 format!("!({core})")
+            } else if parent_min_prec > EQUALITY {
+                format!("({core})")
             } else {
                 core
             }
         }
         op => {
-            let rhs = if atom.rhs.trim().is_empty() {
-                "0"
-            } else {
-                atom.rhs.trim()
-            };
-            let lhs_fmt = if lhs_has_elvis {
-                format!("({lhs})")
-            } else {
-                lhs.to_string()
-            };
-            let core = format!("{lhs_fmt} {} {rhs}", op.code());
+            let prec = op_precedence(op);
+            let min = prec + 1;
+            let lhs_fmt = lhs_val.to_hks_min(min);
+            let rhs_val = atom
+                .rhs_value()
+                .unwrap_or_else(|| ValueExpr::Literal(LiteralValue::Int("0".into())));
+            let rhs_fmt = rhs_val.to_hks_min(min);
+            let core = format!("{lhs_fmt} {} {rhs_fmt}", op.code());
             if atom.negated {
                 format!("!({core})")
+            } else if parent_min_prec > prec {
+                format!("({core})")
             } else {
                 core
             }
@@ -56,9 +73,16 @@ fn serialize_atom(atom: &ConditionAtom, in_compound: bool) -> String {
     }
 }
 
-fn serialize_node_opt(node: &ConditionNode, parent_compound: bool) -> Option<String> {
+fn combinator_precedence(combinator: ConditionCombinator) -> u8 {
+    match combinator {
+        ConditionCombinator::All => AND,
+        ConditionCombinator::Any => OR,
+    }
+}
+
+fn serialize_node_opt(node: &ConditionNode, parent_min_prec: u8) -> Option<String> {
     match node {
-        ConditionNode::Atom(atom) => Some(serialize_atom(atom, parent_compound)),
+        ConditionNode::Atom(atom) => Some(serialize_atom(atom, parent_min_prec)),
         ConditionNode::Group {
             combinator,
             negated,
@@ -77,17 +101,20 @@ fn serialize_node_opt(node: &ConditionNode, parent_compound: bool) -> Option<Str
                     if let ConditionNode::Atom(a) = only {
                         let mut flipped = a.clone();
                         flipped.negated = !flipped.negated;
-                        return Some(serialize_atom(&flipped, parent_compound));
+                        flipped.original = None;
+                        return Some(serialize_atom(&flipped, parent_min_prec));
                     }
-                    let inner = serialize_node_opt(only, false)?;
+                    let inner = serialize_node_opt(only, 0)?;
                     return Some(format!("!({inner})"));
                 }
-                return serialize_node_opt(only, parent_compound);
+                return serialize_node_opt(only, parent_min_prec);
             }
+            let own_prec = combinator_precedence(*combinator);
+            let child_min = own_prec + 1;
             let joiner = format!(" {} ", combinator.op_str());
             let parts: Vec<String> = effective
                 .into_iter()
-                .filter_map(|c| serialize_node_opt(c, true))
+                .filter_map(|c| serialize_node_opt(c, child_min))
                 .collect();
             if parts.is_empty() {
                 return None;
@@ -96,7 +123,7 @@ fn serialize_node_opt(node: &ConditionNode, parent_compound: bool) -> Option<Str
             let inner = parts.join(&joiner);
             if *negated {
                 Some(format!("!({inner})"))
-            } else if parent_compound && is_multi {
+            } else if parent_min_prec > 0 && is_multi {
                 Some(format!("({inner})"))
             } else {
                 Some(inner)
@@ -106,8 +133,8 @@ fn serialize_node_opt(node: &ConditionNode, parent_compound: bool) -> Option<Str
             let r = raw.trim();
             if r.is_empty() {
                 None
-            } else if parent_compound && (r.contains("||") || r.contains("&&")) {
-                Some(format!("({r})"))
+            } else if parent_min_prec > 0 {
+                Some(wrap_operand(r, parent_min_prec))
             } else {
                 Some(r.to_string())
             }
@@ -118,7 +145,7 @@ fn serialize_node_opt(node: &ConditionNode, parent_compound: bool) -> Option<Str
 /// Serializes a visual [`ConditionTree`] back into clean `.hks` boolean syntax.
 /// Empty temporary draft containers are automatically omitted so `.hks` output stays valid.
 pub fn serialize_condition_tree(tree: &ConditionTree) -> String {
-    serialize_node_opt(&tree.root, false).unwrap_or_else(|| "true".to_string())
+    serialize_node_opt(&tree.root, 0).unwrap_or_else(|| "true".to_string())
 }
 
 fn humanize_node(node: &ConditionNode, parent_compound: bool) -> String {

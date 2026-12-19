@@ -1,19 +1,20 @@
 use super::canvas_gestures::on_ui_draft_input_changed;
 use super::components::{
     AddEntryParamBtn, AddHelperFnBtn, AddModuleImportBtn, AddStateVarBtn, RemoveEntryParamBtn,
-    RemoveOutlineSpanBtn, SetCloseCallbackBtn, ToggleScreenDrawerBtn, UiDraftField, UiDraftInput,
-    UiFieldSeed,
+    RemoveOutlineSpanBtn, UiDraftField, UiDraftInput,
 };
-use super::inspector::spawn_section_title;
+use super::inspector::{init_seeded_input, spawn_section_title};
 use super::state::{UiEditorState, apply_ui_source_edit};
-use crate::icons;
-use crate::icons::Icon;
 use crate::model::EditorProject;
 use crate::model::ui_document::{
     add_helper_function, add_module_import, add_module_state_var, remove_entry_param,
     remove_outline_span, set_entry_close_callback, upsert_entry_param,
 };
 use crate::theme::colors;
+use crate::ui::widgets::{
+    SectionToggled, SegmentOption, SegmentSelected, spawn_collapsible_section,
+    spawn_segmented_chips,
+};
 use bevy::feathers::constants::fonts;
 use bevy::feathers::controls::{FeathersTextInput, FeathersTextInputContainer};
 use bevy::picking::cursor::EntityCursor;
@@ -26,32 +27,20 @@ use std::ops::Range;
 // Screen Header, State & Helpers Drawer Observers
 // ---------------------------------------------------------------------------
 
-pub(super) fn on_toggle_screen_drawer_press(
-    mut press: On<PointerPress>,
+const CLOSE_MODE_NONE: &str = "__none__";
+
+pub(super) fn on_screen_drawer_toggled(
+    ev: On<SectionToggled>,
     mut state: ResMut<UiEditorState>,
 ) {
-    if press.button != PointerButton::Primary {
-        return;
-    }
-    state.screen_drawer_open = !state.screen_drawer_open;
-    state.inspector_dirty = true;
-    state.pending_field_seed = true;
-    press.propagate(false);
+    state.screen_drawer_open = ev.expanded;
 }
 
-pub(super) fn on_set_close_callback_press(
-    mut press: On<PointerPress>,
-    q_btns: Query<&SetCloseCallbackBtn>,
+pub(super) fn on_close_callback_selected(
+    ev: On<SegmentSelected>,
     mut project: ResMut<EditorProject>,
     mut state: ResMut<UiEditorState>,
 ) {
-    if press.button != PointerButton::Primary {
-        return;
-    }
-    let Ok(btn) = q_btns.get(press.event_target()) else {
-        return;
-    };
-    press.propagate(false);
     let Some(path) = state.active_doc.clone() else {
         return;
     };
@@ -61,7 +50,8 @@ pub(super) fn on_set_close_callback_press(
     let Some(source) = project.documents.get(&path).map(|d| d.source.clone()) else {
         return;
     };
-    let updated = set_entry_close_callback(&source, &entry, btn.0.as_deref());
+    let target = (ev.selected_id != CLOSE_MODE_NONE).then_some(ev.selected_id.as_str());
+    let updated = set_entry_close_callback(&source, &entry, target);
     if updated != source {
         apply_ui_source_edit(&mut project, &mut state, updated);
     }
@@ -257,48 +247,21 @@ pub(super) fn spawn_screen_outline_drawer(
 ) {
     let outline = &state.model.outline;
     let is_open = state.screen_drawer_open;
-    let chevron = if is_open {
-        Icon::ChevronDown
-    } else {
-        Icon::ChevronRight
-    };
     let summary = format!(
         "SCREEN HEADER & STATE ({}v · {}fn)",
         outline.state_vars.len(),
         outline.helpers.len()
     );
-    let header_btn = commands
-        .spawn_scene(bsn! {
-            Node {
-                width: percent(100),
-                display: Display::Flex,
-                flex_direction: FlexDirection::Row,
-                align_items: AlignItems::Center,
-                column_gap: px(5),
-                padding: UiRect::axes(px(7), px(5)),
-                border: UiRect::all(px(1)),
-                border_radius: BorderRadius::all(px(4)),
-            }
-            BackgroundColor({colors::PANEL_HEADER_BG})
-            BorderColor::all(if is_open { colors::TAB_ACTIVE_BORDER } else { colors::PANEL_BORDER })
-            ToggleScreenDrawerBtn
-            EntityCursor::System(SystemCursorIcon::Pointer)
-            on(on_toggle_screen_drawer_press)
-            Children [
-                @{icons::icon(chevron, 11.5, colors::CALL_CYAN)}
-                --
-                Text({summary})
-                TextFont { font: FontSourceTemplate::Handle(fonts::BOLD), font_size: FontSize::Px(10.0) }
-                TextColor({colors::TEXT_PRIMARY})
-                Pickable::IGNORE
-            ]
+
+    let drawer_host = commands
+        .spawn(Node {
+            width: percent(100),
+            display: Display::Flex,
+            flex_direction: FlexDirection::Column,
+            ..default()
         })
         .id();
-    commands.entity(insp_ent).add_child(header_btn);
-
-    if !state.screen_drawer_open {
-        return;
-    }
+    commands.entity(insp_ent).add_child(drawer_host);
 
     let card = commands
         .spawn_scene(bsn! {
@@ -318,53 +281,51 @@ pub(super) fn spawn_screen_outline_drawer(
 
     // 1. Entry Point Signature & Close Callback
     if let Some(entry) = outline.active_entry() {
-        let sig_title = spawn_section_title(commands, &format!("ENTRY: global fn {}(...)", entry.name));
+        let sig_title =
+            spawn_section_title(commands, &format!("ENTRY: global fn {}(...)", entry.name));
         commands.entity(card).add_child(sig_title);
 
-        let close_row = commands
-            .spawn_scene(bsn! {
-                Node {
-                    width: percent(100),
-                    display: Display::Flex,
-                    flex_direction: FlexDirection::Row,
-                    flex_wrap: FlexWrap::Wrap,
-                    align_items: AlignItems::Center,
-                    column_gap: px(4),
-                    row_gap: px(4),
-                }
+        let close_host = commands
+            .spawn(Node {
+                width: percent(100),
+                display: Display::Flex,
+                ..default()
             })
             .id();
-        let close_modes: [(&str, Option<&str>); 4] = [
-            ("Non-Modal", None),
-            ("Close: Unit", Some("Unit")),
-            ("Close: String", Some("String")),
-            ("Close: Bool", Some("Bool")),
+        commands.entity(card).add_child(close_host);
+        let selected_close = entry
+            .close_return_type
+            .clone()
+            .unwrap_or_else(|| CLOSE_MODE_NONE.to_string());
+        let close_options = vec![
+            SegmentOption {
+                id: CLOSE_MODE_NONE.into(),
+                label: "Non-Modal".into(),
+                ..default()
+            },
+            SegmentOption {
+                id: "Unit".into(),
+                label: "Close: Unit".into(),
+                ..default()
+            },
+            SegmentOption {
+                id: "String".into(),
+                label: "Close: String".into(),
+                ..default()
+            },
+            SegmentOption {
+                id: "Bool".into(),
+                label: "Close: Bool".into(),
+                ..default()
+            },
         ];
-        for (lbl, target) in close_modes {
-            let active = entry.close_return_type.as_deref() == target;
-            let chip = commands
-                .spawn_scene(bsn! {
-                    Node {
-                        padding: UiRect::axes(px(5), px(2)),
-                        border: UiRect::all(px(1)),
-                        border_radius: BorderRadius::all(px(3)),
-                    }
-                    BackgroundColor({if active { colors::TAB_ACTIVE_BG } else { colors::GRAPH_PORT_BG }})
-                    BorderColor::all(if active { colors::TAB_ACTIVE_BORDER } else { colors::PANEL_BORDER })
-                    SetCloseCallbackBtn({target.map(str::to_string)})
-                    EntityCursor::System(SystemCursorIcon::Pointer)
-                    on(on_set_close_callback_press)
-                    Children [
-                        Text({lbl})
-                        TextFont { font: FontSourceTemplate::Handle(fonts::REGULAR), font_size: FontSize::Px(9.5) }
-                        TextColor({if active { colors::TEXT_PRIMARY } else { colors::TEXT_MUTED }})
-                        Pickable::IGNORE
-                    ]
-                })
-                .id();
-            commands.entity(close_row).add_child(chip);
-        }
-        commands.entity(card).add_child(close_row);
+        commands.queue(move |world: &mut World| {
+            if world.get_entity(close_host).is_ok() {
+                let group =
+                    spawn_segmented_chips(world, close_host, &selected_close, &close_options);
+                world.entity_mut(group).observe(on_close_callback_selected);
+            }
+        });
 
         // Existing params (excluding `close`, which has its own picker above)
         for p in entry.params.iter().filter(|p| p.name != "close") {
@@ -469,8 +430,11 @@ pub(super) fn spawn_screen_outline_drawer(
             .as_deref()
             .map(|v| format!(" = {v}"))
             .unwrap_or_default();
-        let row =
-            spawn_removable_outline_row(commands, format!("{kw} {}{ty}{val}", sv.name), sv.span.clone());
+        let row = spawn_removable_outline_row(
+            commands,
+            format!("{kw} {}{ty}{val}", sv.name),
+            sv.span.clone(),
+        );
         commands.entity(card).add_child(row);
     }
     let var_name_type = spawn_compact_two_draft_row(
@@ -543,7 +507,19 @@ pub(super) fn spawn_screen_outline_drawer(
         .entity(card)
         .add_children(&[fn_name_params, fn_ret_body.0]);
 
-    commands.entity(insp_ent).add_child(card);
+    commands.queue(move |world: &mut World| {
+        if world.get_entity(drawer_host).is_ok() && world.get_entity(card).is_ok() {
+            let parts = spawn_collapsible_section(
+                world,
+                drawer_host,
+                "ui_screen_drawer",
+                &summary,
+                is_open,
+            );
+            world.entity_mut(parts.root).observe(on_screen_drawer_toggled);
+            world.entity_mut(parts.body).add_child(card);
+        }
+    });
 }
 
 pub(super) fn spawn_removable_outline_row(
@@ -588,6 +564,28 @@ pub(super) fn spawn_removable_outline_row(
         .id()
 }
 
+fn spawn_draft_box(commands: &mut Commands, field: UiDraftField, seed: String) -> Entity {
+    let box_ent = commands
+        .spawn_scene(bsn! {
+            @FeathersTextInputContainer
+            Node {
+                flex_grow: 1.0,
+                flex_basis: px(0),
+                min_width: px(0),
+                height: px(22),
+                align_items: AlignItems::Center,
+            }
+            Children [
+                @FeathersTextInput
+                UiDraftInput(field)
+                on(on_ui_draft_input_changed)
+            ]
+        })
+        .id();
+    init_seeded_input(commands, box_ent, seed);
+    box_ent
+}
+
 pub(super) fn spawn_compact_two_draft_row(
     commands: &mut Commands,
     f1: UiDraftField,
@@ -595,6 +593,8 @@ pub(super) fn spawn_compact_two_draft_row(
     f2: UiDraftField,
     s2: String,
 ) -> Entity {
+    let b1 = spawn_draft_box(commands, f1, s1);
+    let b2 = spawn_draft_box(commands, f2, s2);
     commands
         .spawn_scene(bsn! {
             Node {
@@ -603,38 +603,8 @@ pub(super) fn spawn_compact_two_draft_row(
                 flex_direction: FlexDirection::Row,
                 column_gap: px(4),
             }
-            Children [
-                @FeathersTextInputContainer
-                Node {
-                    flex_grow: 1.0,
-                    flex_basis: px(0),
-                    min_width: px(0),
-                    height: px(22),
-                    align_items: AlignItems::Center,
-                }
-                Children [
-                    @FeathersTextInput
-                    UiDraftInput(f1)
-                    UiFieldSeed({s1})
-                    on(on_ui_draft_input_changed)
-                ]
-                --
-                @FeathersTextInputContainer
-                Node {
-                    flex_grow: 1.0,
-                    flex_basis: px(0),
-                    min_width: px(0),
-                    height: px(22),
-                    align_items: AlignItems::Center,
-                }
-                Children [
-                    @FeathersTextInput
-                    UiDraftInput(f2)
-                    UiFieldSeed({s2})
-                    on(on_ui_draft_input_changed)
-                ]
-            ]
         })
+        .add_children(&[b1, b2])
         .id()
 }
 
@@ -646,6 +616,8 @@ pub(super) fn spawn_compact_two_draft_add_row(
     s2: String,
     btn_label: &'static str,
 ) -> (Entity, Entity) {
+    let b1 = spawn_draft_box(commands, f1, s1);
+    let b2 = spawn_draft_box(commands, f2, s2);
     let btn = commands
         .spawn_scene(bsn! {
             Node {
@@ -674,39 +646,8 @@ pub(super) fn spawn_compact_two_draft_add_row(
                 align_items: AlignItems::Center,
                 column_gap: px(4),
             }
-            Children [
-                @FeathersTextInputContainer
-                Node {
-                    flex_grow: 1.0,
-                    flex_basis: px(0),
-                    min_width: px(0),
-                    height: px(22),
-                    align_items: AlignItems::Center,
-                }
-                Children [
-                    @FeathersTextInput
-                    UiDraftInput(f1)
-                    UiFieldSeed({s1})
-                    on(on_ui_draft_input_changed)
-                ]
-                --
-                @FeathersTextInputContainer
-                Node {
-                    flex_grow: 1.0,
-                    flex_basis: px(0),
-                    min_width: px(0),
-                    height: px(22),
-                    align_items: AlignItems::Center,
-                }
-                Children [
-                    @FeathersTextInput
-                    UiDraftInput(f2)
-                    UiFieldSeed({s2})
-                    on(on_ui_draft_input_changed)
-                ]
-            ]
         })
-        .add_child(btn)
+        .add_children(&[b1, b2, btn])
         .id();
     (row, btn)
 }
@@ -717,6 +658,7 @@ pub(super) fn spawn_compact_one_draft_add_row(
     s1: String,
     btn_label: &'static str,
 ) -> (Entity, Entity) {
+    let b1 = spawn_draft_box(commands, f1, s1);
     let btn = commands
         .spawn_scene(bsn! {
             Node {
@@ -745,24 +687,8 @@ pub(super) fn spawn_compact_one_draft_add_row(
                 align_items: AlignItems::Center,
                 column_gap: px(4),
             }
-            Children [
-                @FeathersTextInputContainer
-                Node {
-                    flex_grow: 1.0,
-                    flex_basis: px(0),
-                    min_width: px(0),
-                    height: px(22),
-                    align_items: AlignItems::Center,
-                }
-                Children [
-                    @FeathersTextInput
-                    UiDraftInput(f1)
-                    UiFieldSeed({s1})
-                    on(on_ui_draft_input_changed)
-                ]
-            ]
         })
-        .add_child(btn)
+        .add_children(&[b1, btn])
         .id();
     (row, btn)
 }

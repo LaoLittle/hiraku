@@ -142,7 +142,6 @@ pub fn ui_editor_workspace_scene() -> impl Scene {
                     },
                 }
                 UiLeftScrollArea
-                ScrollPosition::default()
                 Children [
                     Node {
                         width: percent(100),
@@ -535,7 +534,6 @@ pub fn ui_editor_workspace_scene() -> impl Scene {
                     },
                 }
                 UiInspectorScrollArea
-                ScrollPosition::default()
                 Children [
                     Node {
                         width: percent(100),

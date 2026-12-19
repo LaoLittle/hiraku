@@ -1,13 +1,252 @@
-use crate::model::{
-    AudioStopAction, CommandFields, ConditionCombinator, DialogueMode, NewCommandPreset,
-};
+use std::collections::HashMap;
+
 use bevy::prelude::*;
+
+use crate::icons::Icon;
+use crate::model::command_list::semantic::SemanticStatement;
+use crate::model::{CommandFields, ConditionCombinator, NewCommandPreset, ValueSourceMode};
+use crate::ui::widgets::{PickerKind, ValidationState};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum InspectorTab {
     #[default]
     Command,
     Project,
+}
+
+#[derive(Component, Default, Clone, Copy)]
+pub struct InspectorScrollArea;
+
+#[derive(Component, Default, Clone, Copy)]
+pub struct InspectorBody;
+
+#[derive(Component, Default, Clone, Copy)]
+pub(super) struct InspectorHeaderRoot;
+
+#[derive(Component, Default, Clone, Copy)]
+pub(super) struct InspectorFormRoot;
+
+#[derive(Component, Default, Clone, Copy)]
+pub(super) struct InspectorExtrasRoot;
+
+#[derive(Component, Default, Clone, Copy)]
+pub(super) struct InspectorFooterRoot;
+
+#[derive(Component, Default, Clone, Copy)]
+pub(super) struct InspectorSourcePreview;
+
+#[derive(Component, Default, Clone, Copy)]
+pub struct ConditionPopoutModalRoot;
+
+#[derive(Component, Default, Clone, Copy)]
+pub(super) struct ConditionPopoutScrollArea;
+
+#[derive(Component, Default, Clone, Copy)]
+pub(super) struct ConditionPopoutBody;
+
+#[derive(Component, Default, Clone, Copy)]
+pub(super) struct ConditionLivePreviewText;
+
+#[derive(Component, Default, Clone, Copy)]
+pub struct InspectorDropdownRoot;
+
+#[derive(Clone, Debug)]
+pub(super) struct InspectorHeaderMeta {
+    pub(super) title: String,
+    pub(super) subtitle: Option<String>,
+    pub(super) badge: Option<String>,
+    pub(super) icon: Icon,
+    pub(super) accent: Color,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum InputPatchField {
+    #[default]
+    Enabled,
+    FastForward,
+    Auto,
+    PermAdvance,
+    PermPause,
+    PermFastForward,
+    PermSkipMovie,
+    PermAuto,
+    PermVisibility,
+    PermHistory,
+    PermRollback,
+}
+
+/// Deterministic domain-keyed identifier for every declarative control in `PropertyForm<InspectorField>`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum InspectorField {
+    CommentText,
+
+    DialogueMode,
+    DialogueSpeaker,
+    DialogueSpeakerKind,
+    DialogueSpeakerPicker,
+    DialogueText,
+    DialogueReading,
+    DialogueLanguage,
+    DialogueSummary,
+
+    BackgroundAsset,
+    BackgroundAssetPicker,
+    BackgroundFraming,
+    BackgroundFrame,
+    BackgroundTransition,
+    BackgroundTransitionPicker,
+    BackgroundDuration,
+    BackgroundAwait,
+
+    CharacterName,
+    CharacterNamePicker,
+    CharacterVisibility,
+    CharacterPose,
+    CharacterPosition,
+    CharacterDuration,
+    CharacterAwait,
+
+    AudioKind,
+    AudioTrack,
+    AudioTrackPicker,
+    AudioChannel,
+    AudioVolume,
+    AudioDuration,
+    AudioLooped,
+    AudioAwait,
+
+    AudioStopAction,
+    AudioStopChannel,
+    AudioStopDuration,
+    AudioStopAwait,
+
+    ChoicePrompt,
+    ChoiceOptionLabel,
+    ChoiceOptionEnable,
+    ChoiceOptionParams,
+
+    ConditionRawExpr,
+
+    WaitDuration,
+    WaitUnscaled,
+    WaitInterruptible,
+    WaitAwait,
+
+    NavigateIsCall,
+    NavigateTarget,
+    NavigateTargetPicker,
+    NavigateOptions,
+
+    // Variable & Assignment + Structured Value Source
+    VarGlobal,
+    VarMutable,
+    VarName,
+    VarTypeAnnotation,
+    AssignTarget,
+    ValueSourceKind,
+    ValueExprInput,
+    ValueFnPicker,
+    ValueModulePicker,
+    ProfileReadKey,
+    ProfileReadKeyPicker,
+    ProfileReadType,
+    ProfileReadCustomType,
+    ProfileReadFallbackMode,
+    ProfileReadFallbackValue,
+    SaveSlotQueryKindField,
+    SaveSlotQuerySlot,
+    SaveSlotQueryPicker,
+
+    // Persistent Profile Write
+    ProfileWriteKey,
+    ProfileWriteKeyPicker,
+    ProfileWriteType,
+    ProfileWriteCustomType,
+    ProfileWriteValue,
+
+    // Save Slot & Suspend Policy
+    SaveSlotAction,
+    SaveSlotName,
+    SaveSlotPicker,
+    SaveSlotTargetName,
+    SaveSlotExtraText,
+    SuspendMode,
+
+    // UI Operations
+    UiAction,
+    UiRole,
+    UiScreen,
+    UiScreenPicker,
+    UiPropsEnabled,
+    UiPropsExpr,
+
+    // Dialogue Printer Operations
+    PrinterAction,
+    PrinterValue,
+
+    // Story Operations
+    StoryAction,
+    StoryTarget,
+    StoryTargetPicker,
+    StoryOptions,
+    SceneTitleItem(usize),
+    SceneTitlesRaw,
+    InputPatchPreset,
+    InputPatchToggle(InputPatchField),
+
+    // Audio / Scene / System / Catalog Operations
+    AudioActionKind,
+    AudioActionGuide,
+    SceneActionKind,
+    SceneShakeX,
+    SceneShakeY,
+    SceneShakeInterval,
+    SystemAction,
+    SystemArgA,
+    SystemArgB,
+    CatalogArg(usize),
+
+    // Project Function & Unresolved Dynamic Escape Hatch
+    ProjectFnTarget,
+    ProjectFnParam(usize),
+    DynamicSwitchToProjectFn,
+    DynamicRawCall,
+
+    // ExecutionContract-gated Result Binding & Completion
+    ResultBindingEnabled,
+    ResultBindingMutable,
+    ResultBindingName,
+    CompletionAwait,
+
+    // Scoped Containers
+    ScopedClickSkipMode,
+    ScopedUiRole,
+    ScopedUiScreen,
+    ScopedUiScreenPicker,
+    ScopedCustomArg(usize),
+    ScopedInputPatchPreset,
+    ScopedInputPatchToggle(InputPatchField),
+
+    // Async Blocks & Deferred Task Handles
+    AsyncGroupKind,
+    AsyncTiming,
+    AsyncHandleName,
+    AwaitTaskMode,
+    AwaitTaskTargetPicker,
+    AwaitTaskHandle,
+
+    // Fluent Builder Chains
+    FluentFamily,
+    FluentReceiverHandle,
+    FluentRootArg(usize),
+    FluentRootArgPicker(usize),
+    FluentModifierArg { mod_index: usize, arg_index: usize },
+    FluentModifierArgPicker { mod_index: usize, arg_index: usize },
+    FluentExclusiveGroup(String),
+    FluentHandleName,
+
+    // Fallback single-line raw source
+    RawCode,
 }
 
 #[derive(Clone, Debug)]
@@ -25,10 +264,13 @@ pub(super) struct InspectorState {
     pub(super) last_tab: InspectorTab,
     pub(super) last_active_script: Option<String>,
     pub(super) last_selected_command: Option<usize>,
+    pub(super) form_generation: u64,
     pub(super) draft: Option<CommandFields>,
-    pub(super) pending_text_seed: bool,
+    pub(super) semantic_draft: Option<SemanticStatement>,
+    pub(super) invalid_drafts: HashMap<InspectorField, (String, ValidationState)>,
+    pub(super) value_mode_override: Option<String>,
+    pub(super) arg_mode_overrides: HashMap<InspectorField, ValueSourceMode>,
     pub(super) source_preview_expanded: bool,
-    pub(super) last_source_preview_expanded: bool,
     pub(super) raw_condition_mode: bool,
     pub(super) last_raw_condition_mode: bool,
     pub(super) condition_popout_open: bool,
@@ -42,114 +284,13 @@ pub(super) struct InspectorState {
     pub(super) last_popout_draft_revision: u64,
 }
 
-#[derive(Component, Default, Clone, Copy)]
-pub struct InspectorScrollArea;
-
-#[derive(Component, Default, Clone, Copy)]
-pub struct InspectorBody;
-
-#[derive(Component, Default, Clone, Copy)]
-pub(super) struct InspectorSourcePreview;
-
-#[derive(Component, Clone, Copy, Default, PartialEq, Eq)]
-pub(super) enum FieldBinding {
-    #[default]
-    TextA,
-    TextB,
-    TextC,
-    TextD,
-    TextE,
-    BoolFlag,
-    BoolFlagB,
-    BoolFlagC,
-    ModeSelect,
-}
-
-#[derive(Component, Clone, Copy, Default)]
-pub(super) struct ScopedArgFieldBinding {
-    pub(super) arg_index: usize,
-}
-
-#[derive(Component, Clone, Copy, Default)]
-pub(super) struct DialogueModeChip(pub(super) DialogueMode);
-
-#[derive(Component, Clone, Copy, Default)]
-pub(super) struct AudioLoopedChip(pub(super) Option<bool>);
-
-#[derive(Component, Clone, Copy)]
-pub(super) struct AudioStopActionChip(pub(super) AudioStopAction);
-
-impl Default for AudioStopActionChip {
-    fn default() -> Self {
-        Self(AudioStopAction::StopBgm)
+impl InspectorState {
+    pub(super) fn reset_command_transient_state(&mut self) {
+        self.form_generation = self.form_generation.wrapping_add(1);
+        self.invalid_drafts.clear();
+        self.value_mode_override = None;
+        self.arg_mode_overrides.clear();
     }
-}
-
-#[derive(Component, Clone, Default)]
-pub(super) struct ScopedArgPresetChip {
-    pub(super) arg_index: usize,
-    pub(super) value: String,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum InputPatchTarget {
-    ActionArg(usize),
-    ScopedArg(usize),
-}
-
-impl Default for InputPatchTarget {
-    fn default() -> Self {
-        Self::ActionArg(0)
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) enum InputPatchField {
-    #[default]
-    Enabled,
-    FastForward,
-    Auto,
-    PermAdvance,
-    PermPause,
-    PermFastForward,
-    PermSkipMovie,
-    PermAuto,
-    PermVisibility,
-    PermHistory,
-    PermRollback,
-}
-
-#[derive(Component, Clone, Copy, Default)]
-pub(super) struct InputPatchToggleBtn {
-    pub(super) target: InputPatchTarget,
-    pub(super) field: InputPatchField,
-    pub(super) value: Option<bool>,
-}
-
-#[derive(Component, Clone, Default)]
-pub(super) struct InputPatchPresetBtn {
-    pub(super) target: InputPatchTarget,
-    pub(super) expr: String,
-}
-
-#[derive(Component, Clone, Default)]
-pub(super) struct RgbaPresetChip {
-    pub(super) mod_index: Option<usize>,
-    pub(super) start_arg: usize,
-    pub(super) has_alpha: bool,
-    pub(super) is_byte_range: bool,
-    pub(super) rgba: [f32; 4],
-}
-
-#[derive(Component, Clone, Default)]
-pub(super) struct AudioVolumeTargetChip {
-    pub(super) value: String,
-}
-
-#[derive(Component, Clone, Default)]
-pub(super) struct FluentFamilySwitchChip {
-    pub(super) target: String,
-    pub(super) is_var_method: bool,
 }
 
 pub(super) const UI_ROLE_PRESETS: &[(&str, &str)] = &[
@@ -173,31 +314,16 @@ pub(super) const PRINTER_SPEED_PRESETS: &[(&str, &str)] = &[
     ("4.0", "4x (Very Fast)"),
 ];
 
-#[derive(Component, Clone, Default)]
-pub(super) struct InitialFieldValue(pub(super) String);
-
-#[derive(Component, Clone, Default)]
-pub(super) struct OpenProjectScriptRow {
-    pub(super) path: String,
-}
-
-#[derive(Component, Clone, Default)]
-pub(super) struct QuickPickChip {
-    pub(super) binding: FieldBinding,
-    pub(super) value: String,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub(super) enum DropdownTarget {
     #[default]
     None,
-    BackgroundTransition,
-    DialogueSpeaker,
+    PropertyPicker {
+        key: InspectorField,
+        kind: PickerKind,
+    },
     CharacterQuickMotion,
     CharacterQuickPlay,
-    FluentRootArg {
-        arg_index: usize,
-    },
     FluentModifierArg {
         mod_index: usize,
         arg_index: usize,
@@ -210,22 +336,6 @@ pub(super) enum DropdownTarget {
         method: String,
     },
     AwaitTaskTarget,
-    ActionCallee,
-    ActionArgVar {
-        arg_index: usize,
-    },
-    ActionArgFn {
-        arg_index: usize,
-    },
-    ActionArgUiScreen {
-        arg_index: usize,
-    },
-    ScopedArgUiScreen {
-        arg_index: usize,
-    },
-    FluentReceiverHandle {
-        builder_type: String,
-    },
     ConditionLhs {
         path: Vec<usize>,
     },
@@ -245,56 +355,13 @@ pub(super) struct DropdownOption {
     pub(super) selected: bool,
 }
 
-#[derive(Resource, Default)]
-pub(super) struct InspectorDropdownState {
-    pub(super) open: bool,
-    pub(super) just_opened: bool,
-    pub(super) revision: u64,
-    pub(super) last_built_revision: u64,
-    pub(super) list_revision: u64,
-    pub(super) last_built_list_revision: u64,
-    pub(super) filter: String,
-    pub(super) anchor_below: Vec2,
-    pub(super) anchor_above_y: f32,
-    pub(super) anchor_width: f32,
-    pub(super) target: DropdownTarget,
-    pub(super) items: Vec<DropdownOption>,
-    pub(super) last_project_revision: u64,
-    pub(super) last_selected_command: Option<usize>,
-    pub(super) last_active_script: Option<String>,
-    pub(super) last_tab: InspectorTab,
-}
-
-#[derive(Component, Default, Clone, Copy)]
-pub struct InspectorDropdownRoot;
-
-#[derive(Component, Default, Clone, Copy)]
-pub(super) struct InspectorDropdownFilterRow;
-
-#[derive(Component, Default, Clone, Copy)]
-pub(super) struct InspectorDropdownFilterInput;
-
-#[derive(Component, Default, Clone, Copy)]
-pub(super) struct InspectorDropdownScrollArea;
-
-#[derive(Component, Default, Clone, Copy)]
-pub(super) struct InspectorDropdownListBody;
-
 #[derive(Component, Clone, Default)]
 pub(super) struct DropdownTrigger {
     pub(super) target: DropdownTarget,
 }
 
-#[derive(Component, Clone, Copy, Default)]
-pub(super) struct DropdownOptionItem {
-    pub(super) index: usize,
-}
-
-#[derive(Component, Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub(super) struct FluentFieldBinding {
-    pub(super) mod_index: Option<usize>,
-    pub(super) arg_index: usize,
-}
+#[derive(Component, Clone)]
+pub(super) struct ActiveInspectorDropdownTarget(pub(super) DropdownTarget);
 
 #[derive(Component, Clone, Copy, Default)]
 pub(super) struct RemoveFluentModifierBtn(pub(super) usize);
@@ -312,37 +379,9 @@ pub(super) struct SwapFluentModifiersBtn {
 }
 
 #[derive(Component, Clone, Default)]
-pub(super) struct SetFluentExclusiveGroupBtn {
-    pub(super) builder_type: String,
-    pub(super) group_methods: Vec<String>,
-    pub(super) selected_method: Option<String>,
+pub(super) struct OrderedListItemInput {
+    pub(super) mod_index: usize,
 }
-
-#[derive(Component, Default, Clone, Copy)]
-pub(super) struct ToggleDialogueSpeakerModeBtn;
-
-#[derive(Component, Default, Clone, Copy)]
-pub(super) struct ToggleSourcePreviewBtn;
-
-#[derive(Component, Default, Clone, Copy)]
-pub(super) struct ActionArgFieldBinding {
-    pub(super) arg_index: usize,
-}
-
-#[derive(Component, Default, Clone, Copy)]
-pub(super) struct RemoveActionArgBtn(pub(super) usize);
-
-#[derive(Component, Default, Clone, Copy)]
-pub(super) struct AddActionArgBtn;
-
-#[derive(Component, Clone, Default)]
-pub(super) struct ActionArgPresetChip {
-    pub(super) arg_index: usize,
-    pub(super) value: String,
-}
-
-#[derive(Component, Clone, Default)]
-pub(super) struct ActionCalleePresetChip(pub(super) String);
 
 #[derive(Component, Clone, Copy)]
 pub(super) struct AddInsideBlockBtn(pub(super) NewCommandPreset);
@@ -354,7 +393,18 @@ impl Default for AddInsideBlockBtn {
 }
 
 #[derive(Component, Default, Clone, Copy)]
+pub(super) struct AddSceneTitleBtn;
+
+#[derive(Component, Default, Clone, Copy)]
+pub(super) struct RemoveSceneTitleBtn(pub(super) usize);
+
+#[derive(Component, Default, Clone, Copy)]
 pub(super) struct OpenFullProjectSettingsBtn;
+
+#[derive(Component, Clone, Default)]
+pub(super) struct OpenProjectScriptRow {
+    pub(super) path: String,
+}
 
 #[derive(Component, Default, Clone, Copy)]
 pub(super) struct SplitDeferredAwaitBtn;
@@ -379,22 +429,60 @@ pub(super) struct ToggleConditionPopoutBtn;
 #[derive(Component, Default, Clone, Copy)]
 pub(super) struct CloseConditionPopoutBtn;
 
-#[derive(Component, Default, Clone, Copy)]
-pub struct ConditionPopoutModalRoot;
-
-#[derive(Component, Default, Clone, Copy)]
-pub(super) struct ConditionPopoutScrollArea;
-
-#[derive(Component, Default, Clone, Copy)]
-pub(super) struct ConditionPopoutBody;
-
-#[derive(Component, Default, Clone, Copy)]
-pub(super) struct ConditionLivePreviewText;
-
 #[derive(Component, Clone, Default)]
-pub(super) struct ConditionTextBinding {
+pub(super) struct ConditionAtomInputBinding {
     pub(super) path: Vec<usize>,
     pub(super) is_rhs: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum ConditionSourceKind {
+    #[default]
+    Variable,
+    Profile,
+    SaveSlot,
+    DisplayPref,
+    ProjectFn,
+    RawFx,
+}
+
+impl ConditionSourceKind {
+    pub(super) const ALL: [Self; 6] = [
+        Self::Variable,
+        Self::Profile,
+        Self::SaveSlot,
+        Self::DisplayPref,
+        Self::ProjectFn,
+        Self::RawFx,
+    ];
+
+    pub(super) fn short_label(self) -> &'static str {
+        match self {
+            Self::Variable => "Var",
+            Self::Profile => "Profile",
+            Self::SaveSlot => "Slot",
+            Self::DisplayPref => "Pref",
+            Self::ProjectFn => "Fn",
+            Self::RawFx => "fx",
+        }
+    }
+
+    pub(super) fn tooltip(self) -> &'static str {
+        match self {
+            Self::Variable => "Story Variable",
+            Self::Profile => "Persistent Profile Flag",
+            Self::SaveSlot => "Save Slot Exists",
+            Self::DisplayPref => "Display Preference",
+            Self::ProjectFn => "Project Function",
+            Self::RawFx => "Expression (fx)",
+        }
+    }
+}
+
+#[derive(Component, Clone, Default)]
+pub(super) struct ConditionSourceKindBtn {
+    pub(super) path: Vec<usize>,
+    pub(super) kind: ConditionSourceKind,
 }
 
 #[derive(Component, Clone)]
@@ -474,35 +562,4 @@ pub(super) struct ActiveConditionDrag {
 #[derive(Resource, Default)]
 pub(super) struct ConditionDragState {
     pub(super) active: Option<ActiveConditionDrag>,
-}
-
-#[derive(Component, Clone, Copy, Default)]
-pub(super) struct ActionArgSourceModeBtn {
-    pub(super) arg_index: usize,
-    pub(super) mode: u8, // 0=Val, 1=Var, 2=Fn, 3=fx
-}
-
-#[derive(Component, Clone, Copy, Default)]
-pub(super) struct FluentPointAxisBinding {
-    pub(super) mod_index: Option<usize>,
-    pub(super) arg_index: usize,
-    pub(super) is_y: bool,
-}
-
-#[derive(Component, Clone, Copy, Default)]
-pub(super) struct FluentPointKindToggleBtn {
-    pub(super) mod_index: Option<usize>,
-    pub(super) arg_index: usize,
-}
-
-#[derive(Component, Clone, Copy, Default)]
-pub(super) struct FluentDurationBinding {
-    pub(super) mod_index: Option<usize>,
-    pub(super) arg_index: usize,
-}
-
-#[derive(Component, Clone, Copy, Default)]
-pub(super) struct FluentDurationUnitToggleBtn {
-    pub(super) mod_index: Option<usize>,
-    pub(super) arg_index: usize,
 }

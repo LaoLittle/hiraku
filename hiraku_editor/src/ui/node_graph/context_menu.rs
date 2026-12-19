@@ -1,50 +1,87 @@
-use bevy::feathers::constants::fonts;
-use bevy::picking::cursor::EntityCursor;
 use bevy::prelude::*;
-use bevy::text::FontSourceTemplate;
-use bevy::window::{RequestRedraw, SystemCursorIcon};
-use crate::icons;
+use bevy::ui::UiGlobalTransform;
+use bevy::window::RequestRedraw;
 use crate::icons::Icon;
 use crate::model::{EditorProject, GraphScope};
-use crate::theme::colors;
 use crate::ui::quick_jump::{
     CreateModalState, RenameModalState, suggest_next_folder_path, suggest_next_script_path,
 };
 use crate::ui::toolbar::PreviewLaunchRequest;
 use crate::ui::viewport::ViewportPlaybackState;
+use crate::ui::widgets::{
+    ContextMenuActionSelected, ContextMenuItem, OverlayDismissReason, OverlayDismissed,
+    dismiss_overlay, spawn_context_menu,
+};
 use super::MIN_ZOOM;
-use super::components::{GraphContextAction, GraphContextMenuOverlay, GraphViewport};
+use super::components::{
+    GraphContextAction, GraphContextMenuOverlay, GraphContextMenuRoot, GraphViewport,
+};
 use super::rebuild::active_display_graph;
 use super::state::{ContextMenuTarget, GraphCanvasView, GraphContextMenuState};
 
+/// Converts the viewport-local menu anchor into window-logical coordinates for the shared
+/// overlay layer (which clamps against the OS window hosting the graph, primary or detached).
+pub(super) fn viewport_to_window_logical(
+    vp: Option<(&ComputedNode, &UiGlobalTransform)>,
+    local: Vec2,
+) -> Vec2 {
+    vp.map(|(computed, tf)| {
+        let inv = computed.inverse_scale_factor();
+        (tf.to_scale_angle_translation().2 - computed.size() * 0.5) * inv
+    })
+    .unwrap_or(Vec2::ZERO)
+        + local
+}
+
+/// Mirrors [`GraphContextMenuState`] into one shared `ui::widgets::context_menu` overlay.
+/// The overlay registers in `OverlayStack` (topmost Escape / outside-click dismissal), resolves
+/// its OS window through `PanelWindowQuery` from the in-viewport [`GraphContextMenuOverlay`]
+/// anchor, and blocks picking beneath it so wheel input never zooms the graph behind it.
 pub(super) fn rebuild_context_menu_on_change(
     project: Res<EditorProject>,
     mut menu: ResMut<GraphContextMenuState>,
-    q_vp: Query<&ComputedNode, With<GraphViewport>>,
-    mut q_overlay: Query<(Entity, &mut Node), With<GraphContextMenuOverlay>>,
+    q_vp: Query<(&ComputedNode, &UiGlobalTransform), With<GraphViewport>>,
+    q_anchor: Query<Entity, With<GraphContextMenuOverlay>>,
+    q_open: Query<Entity, With<GraphContextMenuRoot>>,
     mut redraw: MessageWriter<RequestRedraw>,
     mut commands: Commands,
 ) {
     if menu.last_built_revision == menu.revision {
         return;
     }
-    let Ok((overlay_ent, mut style)) = q_overlay.single_mut() else {
+    let Ok(anchor) = q_anchor.single() else {
         return;
     };
     menu.last_built_revision = menu.revision;
     redraw.write(RequestRedraw);
 
-    commands.entity(overlay_ent).despawn_children();
+    for root in &q_open {
+        commands.queue(move |world: &mut World| {
+            dismiss_overlay(world, root, OverlayDismissReason::Programmatic)
+        });
+    }
     if !menu.open {
-        style.display = Display::None;
         return;
     }
 
-    let vp_logical = q_vp
-        .single()
-        .map(|c| c.size() * c.inverse_scale_factor())
-        .unwrap_or(Vec2::new(720.0, 340.0));
+    let (items, actions) = build_graph_menu_items(&menu.target, &project);
+    let position = viewport_to_window_logical(q_vp.single().ok(), menu.screen_pos);
+    let revision = menu.revision;
+    commands.queue(move |world: &mut World| {
+        let overlay = spawn_context_menu(world, anchor, position, items);
+        world
+            .entity_mut(overlay.root)
+            .insert(GraphContextMenuRoot { revision, actions })
+            .observe(on_graph_menu_action_selected)
+            .observe(on_graph_menu_dismissed);
+    });
+}
 
+/// Builds shared context-menu rows plus the index-addressed [`GraphContextAction`] table.
+pub(super) fn build_graph_menu_items(
+    target: &ContextMenuTarget,
+    project: &EditorProject,
+) -> (Vec<ContextMenuItem>, Vec<GraphContextAction>) {
     enum MenuItemSpec {
         Action {
             icon: Icon,
@@ -56,7 +93,7 @@ pub(super) fn rebuild_context_menu_on_change(
     }
 
     let mut items: Vec<MenuItemSpec> = Vec::new();
-    match &menu.target {
+    match target {
         ContextMenuTarget::Canvas => match &project.graph_scope {
             GraphScope::Root => {
                 items.push(MenuItemSpec::Action {
@@ -312,108 +349,51 @@ pub(super) fn rebuild_context_menu_on_change(
         }
     }
 
-    let approx_h = items
-        .iter()
-        .map(|it| match it {
-            MenuItemSpec::Action { .. } => 30.0,
-            MenuItemSpec::Divider => 9.0,
-        })
-        .sum::<f32>()
-        + 12.0;
-    let clamped_x = menu.screen_pos.x.clamp(6.0, (vp_logical.x - 204.0).max(6.0));
-    let clamped_y = menu.screen_pos.y.clamp(6.0, (vp_logical.y - approx_h - 6.0).max(6.0));
-    style.left = px(clamped_x);
-    style.top = px(clamped_y);
-    style.display = Display::Flex;
-
-    for item in items {
-        let child = match item {
-            MenuItemSpec::Divider => commands
-                .spawn_scene(bsn! {
-                    Node {
-                        width: percent(100),
-                        height: px(1),
-                        margin: UiRect::vertical(px(3)),
-                    }
-                    BackgroundColor({colors::PANEL_BORDER})
-                    Pickable::IGNORE
-                })
-                .id(),
+    let mut actions = Vec::new();
+    let rows = items
+        .into_iter()
+        .map(|item| match item {
+            MenuItemSpec::Divider => ContextMenuItem::Separator,
             MenuItemSpec::Action {
                 icon,
                 label,
                 action,
                 danger,
             } => {
-                let fg = if danger {
-                    colors::ERROR_RED
-                } else {
-                    colors::TEXT_PRIMARY
-                };
-                let icon_color = if danger {
-                    colors::ERROR_RED
-                } else {
-                    colors::TEXT_MUTED
-                };
-                commands
-                    .spawn_scene(bsn! {
-                        Node {
-                            width: percent(100),
-                            height: px(28),
-                            display: Display::Flex,
-                            flex_direction: FlexDirection::Row,
-                            align_items: AlignItems::Center,
-                            padding: UiRect::horizontal(px(8)),
-                            column_gap: px(8),
-                            border_radius: BorderRadius::all(px(4)),
-                        }
-                        BackgroundColor({Color::NONE})
-                        action
-                        EntityCursor::System(SystemCursorIcon::Pointer)
-                        on(on_context_action_press)
-                        on(on_context_action_over)
-                        on(on_context_action_out)
-                        Children [
-                            @{icons::icon(icon, 13.0, icon_color)}
-                            --
-                            Text({label})
-                            TextFont {
-                                font: FontSourceTemplate::Handle(fonts::REGULAR),
-                                font_size: FontSize::Px(12.0),
-                            }
-                            TextColor({fg})
-                            Pickable::IGNORE
-                        ]
-                    })
-                    .id()
+                actions.push(action);
+                ContextMenuItem::Action {
+                    id: (actions.len() - 1).to_string(),
+                    label,
+                    shortcut: None,
+                    icon: Some(icon),
+                    disabled: false,
+                    danger,
+                }
             }
-        };
-        commands.entity(overlay_ent).add_child(child);
-    }
+        })
+        .collect();
+    (rows, actions)
 }
 
-pub(super) fn on_context_action_over(
-    over: On<PointerOver>,
-    mut q: Query<&mut BackgroundColor, With<GraphContextAction>>,
+/// Keeps [`GraphContextMenuState`] in sync when the shared overlay layer dismisses the menu
+/// (Escape, outside click). Stale roots from a superseded revision never close a newer menu.
+fn on_graph_menu_dismissed(
+    ev: On<OverlayDismissed>,
+    roots: Query<&GraphContextMenuRoot>,
+    mut menu: ResMut<GraphContextMenuState>,
 ) {
-    if let Ok(mut bg) = q.get_mut(over.event_target()) {
-        bg.0 = colors::ROW_HOVER;
-    }
-}
-
-pub(super) fn on_context_action_out(
-    out: On<PointerOut>,
-    mut q: Query<&mut BackgroundColor, With<GraphContextAction>>,
-) {
-    if let Ok(mut bg) = q.get_mut(out.event_target()) {
-        bg.0 = Color::NONE;
+    if roots
+        .get(ev.entity)
+        .is_ok_and(|root| root.revision == menu.last_built_revision)
+    {
+        menu.close();
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn on_context_action_press(
-    mut press: On<PointerPress>,
-    actions: Query<&GraphContextAction>,
+pub(super) fn on_graph_menu_action_selected(
+    ev: On<ContextMenuActionSelected>,
+    roots: Query<&GraphContextMenuRoot>,
     q_vp: Query<&ComputedNode, With<GraphViewport>>,
     mut project: ResMut<EditorProject>,
     mut view: ResMut<GraphCanvasView>,
@@ -423,13 +403,14 @@ pub(super) fn on_context_action_press(
     mut playback: ResMut<ViewportPlaybackState>,
     mut preview_req: MessageWriter<PreviewLaunchRequest>,
 ) {
-    if press.button != PointerButton::Primary {
-        return;
-    }
-    let Ok(action) = actions.get(press.event_target()).cloned() else {
+    let Some(action) = roots.get(ev.entity).ok().and_then(|root| {
+        ev.action_id
+            .parse::<usize>()
+            .ok()
+            .and_then(|index| root.actions.get(index).cloned())
+    }) else {
         return;
     };
-    press.propagate(false);
     let world_pos = menu.world_pos;
     menu.close();
 

@@ -43,7 +43,6 @@ pub enum NewCommandPreset {
     WithInput,
     Wait,
     Countdown,
-    ActionCall,
     Navigate,
     Call,
     SceneTitles,
@@ -57,8 +56,12 @@ pub enum NewCommandPreset {
     Variable,
     GlobalVariable,
     Assign,
+    ProfileRead,
     ProfileWrite,
+    SaveSlot,
     StorageSuspend,
+    ProjectFnCall,
+    SystemLog,
     CastActor,
     ModuleImport,
     Function,
@@ -67,7 +70,7 @@ pub enum NewCommandPreset {
 }
 
 impl NewCommandPreset {
-    pub const ALL: [Self; 62] = [
+    pub const ALL: [Self; 65] = [
         // Story
         Self::Dialogue,
         Self::ContinueDialogue,
@@ -130,9 +133,12 @@ impl NewCommandPreset {
         Self::Variable,
         Self::GlobalVariable,
         Self::Assign,
+        Self::ProfileRead,
         Self::ProfileWrite,
+        Self::SaveSlot,
         Self::StorageSuspend,
-        Self::ActionCall,
+        Self::ProjectFnCall,
+        Self::SystemLog,
         Self::RawCode,
         // Declarations
         Self::CastActor,
@@ -193,9 +199,12 @@ impl NewCommandPreset {
             Self::Variable
             | Self::GlobalVariable
             | Self::Assign
+            | Self::ProfileRead
             | Self::ProfileWrite
+            | Self::SaveSlot
             | Self::StorageSuspend
-            | Self::ActionCall
+            | Self::ProjectFnCall
+            | Self::SystemLog
             | Self::RawCode => CommandCategory::DataAndState,
             Self::CastActor | Self::ModuleImport | Self::Function => CommandCategory::Declarations,
         }
@@ -244,7 +253,6 @@ impl NewCommandPreset {
             Self::WithInput => "Input Scope",
             Self::Wait => "Wait / Delay",
             Self::Countdown => "Countdown Timer",
-            Self::ActionCall => "Action / Call Fn",
             Self::Navigate => "Goto Script",
             Self::Call => "Call Script",
             Self::SceneTitles => "Scene Titles",
@@ -255,11 +263,15 @@ impl NewCommandPreset {
             Self::PrinterHide => "Printer Hide",
             Self::PrinterClear => "Printer Clear",
             Self::WaitForReveal => "Wait For Reveal",
-            Self::Variable => "Variable",
+            Self::Variable => "Story Variable",
             Self::GlobalVariable => "Global Variable",
             Self::Assign => "Set Variable",
-            Self::ProfileWrite => "Profile Write",
-            Self::StorageSuspend => "Storage Suspend",
+            Self::ProfileRead => "Read Persistent Profile",
+            Self::ProfileWrite => "Write Persistent Profile",
+            Self::SaveSlot => "Save / Load Slot",
+            Self::StorageSuspend => "Suspend Checkpoint",
+            Self::ProjectFnCall => "Project Function Call",
+            Self::SystemLog => "Write Log",
             Self::CastActor => "Cast Actor",
             Self::ModuleImport => "Module Import",
             Self::Function => "Function",
@@ -276,8 +288,12 @@ impl NewCommandPreset {
             Self::Background => "bg(\"bg/default\").time(500ms)",
             Self::Cg => "cg(\"cg/default\").time(500ms)",
             Self::Character => "char(\"Hero\").pose(\"neutral\").show().time(300ms)",
-            Self::Picture => "scene.picture(\"pic1\", \"bg/default\").at(.rel(50, 50)).time(500ms)",
-            Self::TransformPicture => "scene.transformPicture(\"pic1\").at(.rel(50, 50)).time(500ms)",
+            Self::Picture => {
+                "scene.picture(\"pic1\", \"bg/default\").at(.rel(50, 50)).time(500ms)"
+            }
+            Self::TransformPicture => {
+                "scene.transformPicture(\"pic1\").at(.rel(50, 50)).time(500ms)"
+            }
             Self::HidePicture => "scene.hidePicture(\"pic1\").time(500ms)",
             Self::TintPicture => "scene.tintPicture(\"pic1\", 255, 255, 255, 255).time(500ms)",
             Self::NoisePicture => "scene.noisePicture(\"pic1\", 64, 64, 50ms)",
@@ -315,7 +331,6 @@ impl NewCommandPreset {
             }
             Self::Wait => "delay().time(500ms).await()",
             Self::Countdown => "let timer = clock.countdown().time(10s)",
-            Self::ActionCall => "log(\"checkpoint\")",
             Self::Navigate => "story.goto(\"\")",
             Self::Call => "story.call(\"\")",
             Self::SceneTitles => "story.sceneTitles([\"Chapter 1\"])",
@@ -331,8 +346,12 @@ impl NewCommandPreset {
             Self::Variable => "let flag = true",
             Self::GlobalVariable => "global var flag = false",
             Self::Assign => "flag = true",
+            Self::ProfileRead => "let cleared = profile.read<Bool>(\"cleared\") ?: false",
             Self::ProfileWrite => "profile.write(\"flag\", true)",
+            Self::SaveSlot => "storage.save(\"continue\")",
             Self::StorageSuspend => "storage.setSuspendSlot(\"continue\")",
+            Self::ProjectFnCall => "helper()",
+            Self::SystemLog => "log(\"checkpoint\")",
             Self::CastActor => "let hero = char(\"Hero\")",
             Self::ModuleImport => "let route = @root.route",
             Self::Function => "fn helper() {\n    delay().time(100ms).await()\n}",
@@ -381,9 +400,11 @@ impl NewCommandPreset {
             | Self::PrinterHide
             | Self::PrinterClear
             | Self::WaitForReveal => CommandKind::Ui,
-            Self::Variable | Self::GlobalVariable | Self::Assign => CommandKind::Variable,
-            Self::ProfileWrite | Self::StorageSuspend => CommandKind::Storage,
-            Self::ActionCall => CommandKind::Action,
+            Self::Variable | Self::GlobalVariable | Self::Assign | Self::ProfileRead => {
+                CommandKind::Variable
+            }
+            Self::ProfileWrite | Self::SaveSlot | Self::StorageSuspend => CommandKind::Storage,
+            Self::ProjectFnCall | Self::SystemLog => CommandKind::Action,
             Self::CastActor | Self::ModuleImport | Self::Function => CommandKind::Declaration,
             Self::RawCode => CommandKind::Raw,
         }
