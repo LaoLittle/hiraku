@@ -63,6 +63,8 @@ impl HirArena {
 
 #[derive(Debug)]
 pub struct HirProgram<'hir> {
+    /// Non-fatal diagnostics in source order, collected only during final lowering.
+    pub warnings: Vec<CompileWarning>,
     pub global_types: Vec<SymbolId>,
     pub symbols: SymbolManifest,
     pub types: TypeTable,
@@ -99,6 +101,47 @@ pub struct TranslatableTextCollector {
     /// Source path to its literals in source order.
     pub modules: BTreeMap<String, Vec<TranslatableText>>,
     current: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompileWarning {
+    pub message: String,
+    pub span: Option<Span>,
+}
+
+impl CompileWarning {
+    pub fn diagnostic(&self, source: crate::SourceId) -> crate::Diagnostic {
+        let mut diagnostic = crate::Diagnostic::warning(&self.message).with_code("HKS-MUST-USE");
+        if let Some(span) = self.span {
+            diagnostic =
+                diagnostic.with_label(crate::DiagnosticLabel::primary(source, span.range()));
+        }
+        diagnostic
+    }
+}
+
+/// Collect final lowering warnings by source path during project compilation.
+#[derive(Default, Debug)]
+pub struct CompileWarningCollector {
+    pub modules: BTreeMap<String, Vec<CompileWarning>>,
+    current: String,
+}
+
+impl crate::hir::HirPass for CompileWarningCollector {
+    fn begin_module(&mut self, path: &str) {
+        path.clone_into(&mut self.current);
+    }
+
+    fn run<'hir>(
+        &mut self,
+        _arena: &'hir HirArena,
+        program: &mut HirProgram<'hir>,
+        _manifest: &BuiltinManifest,
+    ) -> Result<(), Vec<crate::CompileError>> {
+        self.modules
+            .insert(self.current.clone(), program.warnings.clone());
+        Ok(())
+    }
 }
 
 impl crate::hir::HirPass for TranslatableTextCollector {
@@ -516,7 +559,9 @@ pub(crate) fn collect_project_exports(
             .saturating_mul(std::mem::size_of::<SymbolId>())
             .saturating_add(2 * std::mem::size_of::<usize>())
             .saturating_add(type_map_bytes::<Arc<[SymbolId]>>(1).unwrap_or(usize::MAX));
-        let set_entries = usize::from(receiver) + usize::from(function.statement_commit);
+        let set_entries = usize::from(receiver)
+            + usize::from(function.statement_commit)
+            + usize::from(function.must_use);
         let metadata_bytes = parameter_bytes.saturating_add(
             set_entries.saturating_mul(type_map_bytes::<()>(1).unwrap_or(usize::MAX)),
         );
@@ -540,6 +585,9 @@ pub(crate) fn collect_project_exports(
             })?;
         if receiver {
             Arc::make_mut(&mut interface.receiver_functions).insert(symbol);
+        }
+        if function.must_use {
+            Arc::make_mut(&mut interface.must_use_functions).insert(symbol);
         }
         if function.statement_commit {
             Arc::make_mut(&mut interface.statement_hooks).insert(symbol);
@@ -571,6 +619,7 @@ pub(crate) fn lower_with_project_interface<'hir>(
     lowerer.external_receiver_functions = interface.receiver_functions.clone();
     lowerer.external_types = interface.types.clone();
     lowerer.external_nominal_origins = interface.nominal_origins.clone();
+    lowerer.external_must_use = interface.must_use_functions.clone();
     lowerer.external_statement_hooks = interface.statement_hooks.clone();
     lowerer.external_globals = interface.global_view();
     lowerer.external_type_parameters = interface.type_parameters.clone();
@@ -578,8 +627,24 @@ pub(crate) fn lower_with_project_interface<'hir>(
     lowerer.lower(&program)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StatementPosition {
+    Discard,
+    // Complete tail if/else branches return directly from their callable.
+    Return,
+    // Untyped trailing closures return the value after statement hooks run.
+    CommittedTail,
+}
+
+impl StatementPosition {
+    fn callable(is_tail: bool) -> Self {
+        if is_tail { Self::Return } else { Self::Discard }
+    }
+}
+
 struct FunctionDeclaration {
     compiler_intrinsics: bool,
+    must_use: bool,
     statement_commit: bool,
     name: SymbolId,
     exported: bool,
@@ -615,6 +680,8 @@ struct Lowerer<'hir, 'manifest> {
     external_nominal_origins: Arc<BTreeMap<String, String>>,
     source_origin: Option<String>,
     external_globals: crate::project::GlobalView,
+    warnings: Option<Vec<CompileWarning>>,
+    external_must_use: Arc<BTreeSet<SymbolId>>,
     external_statement_hooks: Arc<BTreeSet<SymbolId>>,
     external_type_parameters: Arc<BTreeMap<SymbolId, Arc<[SymbolId]>>>,
     lowered_functions: Vec<HirFunction<'hir>>,
@@ -719,6 +786,8 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                         .map(str::to_owned)
                 }),
             external_globals: Default::default(),
+            warnings: None,
+            external_must_use: Arc::default(),
             external_statement_hooks: Arc::default(),
             external_type_parameters: Arc::default(),
             lowered_functions: Vec::new(),
@@ -765,6 +834,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
 
     fn lower(mut self, source: &Program) -> Result<HirProgram<'hir>, Vec<LoweringError>> {
         self.solve_inference(source)?;
+        self.warnings = Some(Vec::new());
         self.declare_types(source);
         self.declare_globals(source);
         self.declare_functions(source);
@@ -785,6 +855,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
             }),
             Span::new(0, source_end(source) as u32),
             false,
+            StatementPosition::Discard,
         );
         self.resolve_text_ids(&mut entry);
         if !self.errors.is_empty() {
@@ -902,7 +973,10 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
             .skip(base_symbol_count)
             .map(|name| name.to_string())
             .collect();
+        let mut warnings = self.warnings.take().unwrap_or_default();
+        warnings.sort_by_key(|warning| warning.span.map(|span| span.start));
         let program = HirProgram {
+            warnings,
             global_types,
             symbols: finalized_symbols,
             types: self.types,
@@ -967,6 +1041,22 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
             }
         }
         for statement in &program.statements {
+            if let Stmt::Struct { attributes, .. } = statement {
+                for attribute in attributes {
+                    if matches!(
+                        attribute.name.as_str(),
+                        "inline" | "trackCaller" | "statementCommit"
+                    ) {
+                        self.error(
+                            format!(
+                                "@:{} applies only to functions and methods, not structs",
+                                attribute.name
+                            ),
+                            attribute.span,
+                        );
+                    }
+                }
+            }
             let (name, exported, span) = match statement {
                 Stmt::Enum {
                     name,
@@ -1240,7 +1330,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                         .is_some_and(|ty| ty == &ScriptType::Any || ty.has_type_parameters()))
             {
                 self.error(
-                    "@statementCommit requires one concrete typed parameter and a concrete result",
+                    "@:statementCommit requires one concrete typed parameter and a concrete result",
                     *span,
                 );
             }
@@ -1250,7 +1340,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                 })
             {
                 self.error(
-                    "a statement type can have only one @statementCommit handler",
+                    "a statement type can have only one @:statementCommit handler",
                     *span,
                 );
             }
@@ -1260,6 +1350,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                 .collect::<Vec<_>>();
             self.functions.push(FunctionDeclaration {
                 compiler_intrinsics: *compiler_intrinsics,
+                must_use: attributes.iter().any(|attribute| attribute.name == "mustUse"),
                 statement_commit,
                 name: symbol,
                 exported: *exported,
@@ -1351,7 +1442,10 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                         kind: HirStmtKind::Expr(value),
                         span: expression.span,
                     }) as &HirStmt<'hir>);
-                } else if let Some(statement) = self.lower_statement(statement) {
+                } else if let Some(statement) = self.lower_statement_in_position(
+                    statement,
+                    StatementPosition::callable(index + 1 == body.statements.len()),
+                ) {
                     statements.push(statement);
                 }
             }
@@ -1362,7 +1456,12 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
         } else if return_type.is_none() && !statement_commit {
             self.lower_value_block(body, false)
         } else {
-            self.lower_block(body, false)
+            self.lower_statements(
+                body.statements.iter(),
+                body.span,
+                false,
+                StatementPosition::Discard,
+            )
         };
         self.implicit_receiver = saved_implicit_receiver;
         self.loop_depth = saved_loop_depth;
@@ -1410,6 +1509,52 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
         self.type_parameters.pop();
         self.witness_locals.clear();
         self.current_auto_bounds.clear();
+    }
+
+    fn check_discarded_value(&mut self, value: &HirExpr<'_>, span: Span) {
+        // Provisional inference can lower a statement several times.
+        if self.warnings.is_none() {
+            return;
+        }
+        let ty = self.expression_type(value);
+        if matches!(ty, ScriptType::Unit | ScriptType::Never) {
+            return;
+        }
+        let function = match value.kind {
+            HirExprKind::Call {
+                function: ResolvedFunction::User(id),
+                ..
+            } => {
+                let declaration = &self.functions[id.0 as usize];
+                declaration.must_use.then_some(declaration.name)
+            }
+            HirExprKind::Call {
+                function: ResolvedFunction::External(name),
+                ..
+            } if self.external_must_use.contains(&name) => Some(name),
+            _ => None,
+        };
+        let message = if let Some(name) = function {
+            format!(
+                "unused result of @:mustUse function `{}`",
+                self.symbols.resolve(name).unwrap()
+            )
+        } else if let ScriptType::Struct { name, .. } = ty
+            && let Some(name) = self.symbols.resolve(*name)
+            && let Some(Stmt::Struct { attributes, .. }) =
+                self.type_declaration(name).map(Arc::as_ref)
+            && attributes
+                .iter()
+                .any(|attribute| attribute.name == "mustUse")
+        {
+            format!("unused value of @:mustUse struct `{name}`")
+        } else {
+            return;
+        };
+        self.warnings.as_mut().unwrap().push(CompileWarning {
+            message,
+            span: Some(span),
+        });
     }
 
     /// Both native and script hooks participate in the same lookup. Native
@@ -1614,10 +1759,6 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
         self.type_parameters.push(values);
     }
 
-    fn lower_block(&mut self, block: &Block, scoped: bool) -> &'hir HirBlock<'hir> {
-        self.lower_statements(block.statements.iter(), block.span, scoped)
-    }
-
     fn lower_value_block(&mut self, block: &Block, scoped: bool) -> &'hir HirBlock<'hir> {
         if scoped {
             self.scopes.push(BTreeMap::new());
@@ -1632,7 +1773,10 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                     kind: HirStmtKind::Expr(value),
                     span: expression.span,
                 }) as &HirStmt<'hir>);
-            } else if let Some(statement) = self.lower_statement(statement) {
+            } else if let Some(statement) = self.lower_statement_in_position(
+                statement,
+                StatementPosition::callable(index + 1 == block.statements.len()),
+            ) {
                 statements.push(statement);
             }
         }
@@ -1649,9 +1793,11 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
         &mut self,
         block: &Block,
         refinements: BTreeMap<HirLocalId, ScriptType>,
+        return_tail: bool,
     ) -> &'hir HirBlock<'hir> {
         self.refinements.push(refinements);
-        let lowered = self.lower_block(block, true);
+        let tail = StatementPosition::callable(return_tail);
+        let lowered = self.lower_statements(block.statements.iter(), block.span, true, tail);
         self.refinements.pop();
         lowered
     }
@@ -1661,14 +1807,23 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
         statements: impl IntoIterator<Item = &'source Stmt>,
         span: Span,
         scoped: bool,
+        tail: StatementPosition,
     ) -> &'hir HirBlock<'hir> {
         if scoped {
             self.scopes.push(BTreeMap::new());
         }
-        let statements = statements
-            .into_iter()
-            .filter_map(|statement| self.lower_statement(statement))
-            .collect::<Vec<_>>();
+        let mut source = statements.into_iter().peekable();
+        let mut statements = Vec::new();
+        while let Some(statement) = source.next() {
+            let position = if source.peek().is_none() {
+                tail
+            } else {
+                StatementPosition::Discard
+            };
+            if let Some(statement) = self.lower_statement_in_position(statement, position) {
+                statements.push(statement);
+            }
+        }
         if scoped {
             self.scopes.pop();
         }
@@ -1677,16 +1832,28 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
     }
 
     fn lower_statement(&mut self, statement: &Stmt) -> Option<&'hir HirStmt<'hir>> {
+        self.lower_statement_in_position(statement, StatementPosition::Discard)
+    }
+
+    fn lower_statement_in_position(
+        &mut self,
+        statement: &Stmt,
+        position: StatementPosition,
+    ) -> Option<&'hir HirStmt<'hir>> {
         let span = crate::cst::statement_span(statement);
         if !self.enter_lowering(span) {
             return None;
         }
-        let result = self.lower_statement_inner(statement);
+        let result = self.lower_statement_inner(statement, position);
         self.lower_depth -= 1;
         result
     }
 
-    fn lower_statement_inner(&mut self, statement: &Stmt) -> Option<&'hir HirStmt<'hir>> {
+    fn lower_statement_inner(
+        &mut self,
+        statement: &Stmt,
+        position: StatementPosition,
+    ) -> Option<&'hir HirStmt<'hir>> {
         let (kind, span) = match statement {
             Stmt::Return { value, span } => {
                 let expected = self.return_context.last().cloned().flatten();
@@ -2008,6 +2175,18 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                 }
                 (HirStmtKind::Assign { target, value }, *span)
             }
+            Stmt::Expr(expression) if position == StatementPosition::Return => {
+                let expected = self.return_context.last().cloned().flatten();
+                let value = self.lower_expression_expected(expression, expected.as_ref());
+                if let Some(expected) = expected {
+                    self.check_assignment(
+                        &expected,
+                        &self.expression_type(value).clone(),
+                        expression.span,
+                    );
+                }
+                (HirStmtKind::Return(Some(value)), expression.span)
+            }
             Stmt::Expr(expression) => {
                 let inside_hook = self
                     .current_function
@@ -2055,6 +2234,9 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                     );
                 }
                 let value = self.statement_commit_call(value).unwrap_or(value);
+                if position == StatementPosition::Discard {
+                    self.check_discarded_value(value, expression.span);
+                }
                 (HirStmtKind::Expr(value), expression.span)
             }
             Stmt::If {
@@ -2074,10 +2256,11 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                         condition.span,
                     );
                 }
-                let then_block = self.lower_refined_block(then_block, truthy);
+                let return_tail = position == StatementPosition::Return && else_block.is_some();
+                let then_block = self.lower_refined_block(then_block, truthy, return_tail);
                 let else_block = else_block
                     .as_ref()
-                    .map(|block| self.lower_refined_block(block, falsy));
+                    .map(|block| self.lower_refined_block(block, falsy, return_tail));
                 (
                     HirStmtKind::If {
                         condition,
@@ -2104,7 +2287,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                     );
                 }
                 self.loop_depth += 1;
-                let body = self.lower_refined_block(body, truthy);
+                let body = self.lower_refined_block(body, truthy, false);
                 self.loop_depth -= 1;
                 (HirStmtKind::While { condition, body }, *span)
             }
@@ -4537,7 +4720,12 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
         self.return_context.push(None);
         let saved_loop_depth = std::mem::replace(&mut self.loop_depth, 0);
         let saved_implicit_receiver = self.implicit_receiver.take();
-        let block = self.lower_block(block, true);
+        let block = self.lower_statements(
+            block.statements.iter(),
+            block.span,
+            true,
+            StatementPosition::CommittedTail,
+        );
         self.implicit_receiver = saved_implicit_receiver;
         self.loop_depth = saved_loop_depth;
         self.return_context.pop();
@@ -4753,7 +4941,12 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                         kind: HirStmtKind::Expr(value),
                         span: value.span,
                     }) as &HirStmt<'hir>);
-                } else if let Some(statement) = self.lower_statement(statement) {
+                } else if let Some(statement) = self.lower_statement_in_position(
+                    statement,
+                    StatementPosition::callable(
+                        index + 1 == body.statements.len() && **result != ScriptType::Unit,
+                    ),
+                ) {
                     statements.push(statement);
                 }
             }

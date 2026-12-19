@@ -100,6 +100,7 @@ pub enum Stmt {
         span: Span,
     },
     Struct {
+        attributes: Vec<Attribute>,
         exported: bool,
         name: String,
         type_parameters: Vec<String>,

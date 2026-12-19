@@ -333,6 +333,31 @@ impl LanguageService {
         }
     }
 
+    fn document_diagnostics(&self, uri: &str, tree: &SyntaxTree) -> Vec<Diagnostic> {
+        let indexed = self
+            .module_sources
+            .iter()
+            .filter_map(|(path, (namespace, source))| {
+                (!self.documents.contains_key(path)).then_some((
+                    path.as_str(),
+                    namespace.as_deref(),
+                    source.as_ref(),
+                ))
+            });
+        let open = self.documents.iter().filter_map(|(path, doc)| {
+            (doc.kind == DocumentKind::Hks).then_some((
+                path.as_str(),
+                doc.canonical_module.as_deref(),
+                doc.tree.source.as_ref(),
+            ))
+        });
+        let namespace = self
+            .module_sources
+            .get(uri)
+            .and_then(|(name, _)| name.as_deref());
+        analysis::document_diagnostics(tree, uri, namespace, indexed.chain(open))
+    }
+
     /// Parses and caches an open document buffer, returning its diagnostics, syntax
     /// highlights, document symbols, and folding ranges in a single pass.
     pub fn open_or_update(
@@ -345,7 +370,7 @@ impl LanguageService {
             DocumentKind::Hks => {
                 let tree = SyntaxTree::parse(source);
                 let snapshot = DocumentSnapshot {
-                    diagnostics: analysis::diagnostics(&tree),
+                    diagnostics: self.document_diagnostics(uri, &tree),
                     highlights: highlight::highlight_tree(&tree),
                     symbols: extract_document_symbols(&tree),
                     folding_ranges: extract_folding_ranges(&tree),
@@ -381,8 +406,7 @@ impl LanguageService {
         snapshot
     }
 
-    /// Single-pass editor update: parses once, updates cross-module exports directly from the
-    /// already-parsed [`SyntaxTree`] (zero second parse), skips unused outline/folding passes,
+    /// Updates cross-module exports from the parsed [`SyntaxTree`], skips unused outline/folding passes,
     /// and returns a borrowed `&DocumentSnapshot` without cloning the highlight token buffer.
     pub fn update_for_editor(
         &mut self,
@@ -401,7 +425,7 @@ impl LanguageService {
                     self.record_module_source(uri, canonical_module, tree.source.clone());
                 }
                 let snapshot = DocumentSnapshot {
-                    diagnostics: analysis::diagnostics(&tree),
+                    diagnostics: self.document_diagnostics(uri, &tree),
                     highlights: highlight::highlight_tree(&tree),
                     symbols: Vec::new(),
                     folding_ranges: Vec::new(),
@@ -1109,6 +1133,40 @@ pub fn extract_folding_ranges(tree: &SyntaxTree) -> Vec<FoldingRange> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn imported_must_use_results_warn() {
+        let mut service = LanguageService::new();
+        service.set_project_module_source("lib.hks", Some("lib"),
+            "@:mustUse\nglobal fn answer() -> Int { 42 }\n@:mustUse\nglobal struct Ticket { id: Int }\nglobal fn make() -> Ticket { .{ id: 1 } }");
+        let snapshot =
+            service.open_or_update("main.hks", DocumentKind::Hks, "@lib.answer()\n@lib.make()");
+        assert_eq!(snapshot.diagnostics.len(), 2);
+        assert!(
+            snapshot
+                .diagnostics
+                .iter()
+                .all(|d| d.severity == crate::analysis::Severity::Warning)
+        );
+    }
+
+    #[test]
+    fn discarded_results_warn_until_consumed() {
+        let mut service = LanguageService::new();
+        let declarations =
+            "@:mustUse\nfn answer() -> Int { 42 }\n@:mustUse\nstruct Ticket { id: Int }\n";
+        let uri = "main.hks";
+        for (prefix, count) in [("", 2), ("let _ = ", 0)] {
+            let source = format!("{declarations}{prefix}answer()\n{prefix}Ticket.{{ id: 1 }}");
+            service.open_or_update(uri, DocumentKind::Hks, &source);
+            let diagnostics = service.diagnostics(uri);
+            assert_eq!(diagnostics.len(), count, "{diagnostics:?}");
+            for diagnostic in diagnostics {
+                assert_eq!(diagnostic.severity, crate::analysis::Severity::Warning);
+                assert!(diagnostic.message.contains("@:mustUse"));
+            }
+        }
+    }
 
     #[test]
     fn service_provides_highlights_diagnostics_completion_and_formatting_in_process() {

@@ -168,6 +168,11 @@ impl<'a> Admission<'a> {
                     } => {
                         push!(Text, name);
                         many!(Text, type_parameters);
+                        if let Stmt::Struct { attributes, .. } = statement {
+                            for attribute in attributes {
+                                self.push(Node::LocatedText(&attribute.name, attribute.span), depth)?;
+                            }
+                        }
                         push!(Type, ty);
                     }
                     Stmt::Function {

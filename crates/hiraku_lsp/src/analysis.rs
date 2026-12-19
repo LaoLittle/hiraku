@@ -21,6 +21,15 @@ pub struct Diagnostic {
 }
 
 pub fn diagnostics(tree: &SyntaxTree) -> Vec<Diagnostic> {
+    document_diagnostics(tree, "", None, std::iter::empty())
+}
+
+pub(crate) fn document_diagnostics<'a>(
+    tree: &'a SyntaxTree,
+    path: &'a str,
+    namespace: Option<&'a str>,
+    modules: impl Iterator<Item = (&'a str, Option<&'a str>, &'a str)> + Clone,
+) -> Vec<Diagnostic> {
     let mut result: Vec<_> = tree
         .errors
         .iter()
@@ -38,8 +47,65 @@ pub fn diagnostics(tree: &SyntaxTree) -> Vec<Diagnostic> {
             code: "HKS-SYNTAX",
             message: warning.message.clone(),
         }));
+        let modules = modules.filter(|(other, _, _)| *other != path);
+        let project_warnings = if tree.tokens.iter().any(|token| {
+            token.kind == hiraku_script::lex::TokenKind::At
+                && !tree.source[token.span.end..].starts_with(':')
+        }) && modules
+            .clone()
+            .any(|(_, _, source)| source.contains("@:mustUse"))
+        {
+            imported_warnings(tree, path, namespace, modules)
+        } else {
+            None
+        };
+        // Keep local diagnostics available while another module is incomplete.
+        let warnings = project_warnings.or_else(|| {
+            if !tree.source.contains("@:mustUse") {
+                return None;
+            }
+            let arena = hiraku_script::HirArena::new();
+            hiraku_script::lower_to_hir(&arena, ast, None)
+                .ok()
+                .map(|hir| hir.warnings)
+        });
+        result.extend(warnings.into_iter().flatten().map(|warning| Diagnostic {
+            span: warning.span.unwrap_or(Span::new(0, 0)),
+            severity: Severity::Warning,
+            code: "HKS-MUST-USE",
+            message: warning.message,
+        }));
     }
     result
+}
+
+fn imported_warnings<'a>(
+    tree: &'a SyntaxTree,
+    path: &'a str,
+    namespace: Option<&'a str>,
+    modules: impl Iterator<Item = (&'a str, Option<&'a str>, &'a str)>,
+) -> Option<Vec<hiraku_script::CompileWarning>> {
+    use hiraku_script::{BuiltinId, BuiltinManifest, CompileWarningCollector, ScriptSource};
+    // Sibling file URIs share a module root even without an indexed workspace.
+    let root = path
+        .strip_prefix("file://")
+        .and_then(|_| path.rsplit_once('/').map(|(dir, _)| dir));
+    let sources = modules
+        .chain(std::iter::once((path, namespace, tree.source.as_ref())))
+        .map(|(path, namespace, source)| ScriptSource {
+            path: path.into(),
+            namespace: namespace.map(str::to_owned).or_else(|| {
+                let relative = path.strip_prefix(root?)?.strip_prefix('/')?;
+                hiraku_script::project::canonical_module_name(relative).ok()
+            }),
+            source: source.into(),
+        })
+        .collect();
+    let mut collector = CompileWarningCollector::default();
+    let manifest = BuiltinManifest::new(Vec::<(String, BuiltinId)>::new());
+    hiraku_script::project::compile_project_with_hir_pass(sources, &manifest, &mut collector)
+        .ok()?;
+    collector.modules.remove(path)
 }
 
 /// Parse once and optionally format on a worker, returning only UI-facing data.

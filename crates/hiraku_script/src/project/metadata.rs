@@ -109,6 +109,15 @@ impl Budget {
                 .saturating_add(name.len().saturating_mul(2))
                 .saturating_add(slice_bytes::<String>(parameters.len())),
         )?;
+        if let Stmt::Struct { attributes, .. } = declaration {
+            admitted.charge(
+                attributes.len(),
+                slice_bytes::<crate::ast::Attribute>(attributes.len()),
+            )?;
+            for attribute in attributes {
+                admitted.charge(0, attribute.name.len())?;
+            }
+        }
         for parameter in parameters {
             admitted.charge(0, parameter.len())?;
         }

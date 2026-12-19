@@ -90,6 +90,8 @@ pub struct ProjectInterface {
     pub(crate) receiver_functions: Arc<std::collections::BTreeSet<SymbolId>>,
     pub(crate) types: Arc<BTreeMap<String, Arc<crate::Stmt>>>,
     pub(crate) nominal_origins: Arc<BTreeMap<String, String>>,
+    // Source attributes travel alongside signatures without changing the runtime ABI.
+    pub(crate) must_use_functions: Arc<std::collections::BTreeSet<SymbolId>>,
     pub(crate) statement_hooks: Arc<std::collections::BTreeSet<SymbolId>>,
     pub(crate) type_parameters: Arc<BTreeMap<SymbolId, Arc<[SymbolId]>>>,
     pub(crate) symbols: SymbolManifest,

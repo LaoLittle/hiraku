@@ -855,7 +855,7 @@ mod tests {
     const PRELUDE: &str = r#"
         struct Builder { value: Int }
         struct Operation { value: Int }
-        @statementCommit
+        @:statementCommit
         fn commit(builder: Builder) -> Operation {
             Operation.{ value: builder.value + builder.value }
         }
@@ -964,7 +964,7 @@ mod tests {
         rejects(
             r#"
             struct OtherBuilder { value: Int }
-            @statementCommit fn commitOther(value: OtherBuilder) -> Builder { make() }
+            @:statementCommit fn commitOther(value: OtherBuilder) -> Builder { make() }
         "#,
         );
     }

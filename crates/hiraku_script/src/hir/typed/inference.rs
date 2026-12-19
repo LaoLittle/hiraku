@@ -36,6 +36,8 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
             external_nominal_origins: self.external_nominal_origins,
             source_origin: self.source_origin,
             external_globals: self.external_globals,
+            warnings: self.warnings,
+            external_must_use: self.external_must_use,
             external_statement_hooks: self.external_statement_hooks,
             external_type_parameters: self.external_type_parameters,
             lowered_functions: Vec::new(),

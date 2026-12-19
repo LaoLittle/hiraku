@@ -937,7 +937,7 @@ mod tests {
                 }
                 fn clone(self, name: String) -> Builder { self.alias(name) }
             }
-            @statementCommit
+            @:statementCommit
             fn onCommit(value: Builder) { construct() }
         "#;
         for initializer in [

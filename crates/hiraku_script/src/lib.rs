@@ -104,6 +104,7 @@ pub mod debug;
 pub mod project;
 pub use project::{
     CompiledProject, ProjectError, ProjectLinkPolicy, ScriptSource, TypeOrigins, compile_project,
+    compile_project_with_hir_pass,
     compile_project_with_policy, compile_project_with_policy_and_hir_pass,
 };
 pub mod parse;
@@ -126,6 +127,7 @@ pub use blocks::{
     parse_block_document,
 };
 pub use hir::{
+    CompileWarning, CompileWarningCollector,
     HirArena, HirArgument, HirBlock, HirExpr, HirExprKind, HirFunction, HirFunctionId, HirGlobal,
     HirGlobalId, HirLiteral, HirLocal, HirLocalId, HirPlace, HirProgram, HirStmt, HirStmtKind,
     HirWhenArm, LoweringError, ResolvedFunction, ScriptType, StatementValue, TranslatableText,

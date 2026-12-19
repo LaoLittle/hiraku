@@ -340,9 +340,14 @@ fn highlight_slice_tokens(source: &str, tokens: &[SyntaxToken]) -> Vec<Highlight
                 });
             }
             TokenKind::At => {
+                let kind = if cur_nt_pos.is_some_and(|p| is_attribute_start(&non_trivia, p)) {
+                    HighlightKind::Keyword
+                } else {
+                    HighlightKind::Module
+                };
                 out.push(HighlightToken {
                     span: token.span,
-                    kind: HighlightKind::Module,
+                    kind,
                 });
             }
             TokenKind::OpenParen
@@ -359,8 +364,21 @@ fn highlight_slice_tokens(source: &str, tokens: &[SyntaxToken]) -> Vec<Highlight
                     kind: HighlightKind::Punctuation,
                 });
             }
-            TokenKind::Colon
-            | TokenKind::Eq
+            TokenKind::Colon => {
+                let kind = if cur_nt_pos
+                    .and_then(|p| p.checked_sub(1))
+                    .is_some_and(|p| is_attribute_start(&non_trivia, p))
+                {
+                    HighlightKind::Keyword
+                } else {
+                    HighlightKind::Operator
+                };
+                out.push(HighlightToken {
+                    span: token.span,
+                    kind,
+                });
+            }
+            TokenKind::Eq
             | TokenKind::Bang
             | TokenKind::Lt
             | TokenKind::Gt
@@ -401,6 +419,23 @@ fn is_trivia(kind: TokenKind) -> bool {
             | TokenKind::LineComment { .. }
             | TokenKind::BlockComment { .. }
     )
+}
+
+fn is_attribute_start(non_trivia: &[&SyntaxToken], at_pos: usize) -> bool {
+    let Some(at) = non_trivia.get(at_pos) else {
+        return false;
+    };
+    let Some(colon) = non_trivia.get(at_pos + 1) else {
+        return false;
+    };
+    let Some(ident) = non_trivia.get(at_pos + 2) else {
+        return false;
+    };
+    at.kind == TokenKind::At
+        && colon.kind == TokenKind::Colon
+        && ident.kind == TokenKind::Ident
+        && at.span.end == colon.span.start
+        && colon.span.end == ident.span.start
 }
 
 fn is_in_at_module_chain(
@@ -474,6 +509,13 @@ fn classify_ident(
     pos: Option<usize>,
     non_trivia: &[&SyntaxToken],
 ) -> HighlightKind {
+    if pos
+        .and_then(|p| p.checked_sub(2))
+        .is_some_and(|p| is_attribute_start(non_trivia, p))
+    {
+        return HighlightKind::Keyword;
+    }
+
     if let Some(p) = pos
         && is_in_at_module_chain(source, non_trivia, p)
     {
@@ -740,5 +782,39 @@ mod tests {
             .filter(|t| t.span.start >= win2_start && t.span.end <= win2_end)
             .collect();
         assert_eq!(range_in_win, full_in_win);
+    }
+
+    #[test]
+    fn highlights_at_colon_attributes_distinct_from_module_paths() {
+        let src = "@:inline\nfn jump() { story.goto(@scripts.ch01) }\n";
+        let tokens = highlight(src);
+        let at_attr = tokens
+            .iter()
+            .filter(|t| t.span.end <= "@:inline".len())
+            .map(|t| (&src[t.span.start..t.span.end], t.kind))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            at_attr,
+            vec![
+                ("@", HighlightKind::Keyword),
+                (":", HighlightKind::Keyword),
+                ("inline", HighlightKind::Keyword),
+            ]
+        );
+
+        let mod_start = src.find("@scripts").unwrap();
+        let mod_end = mod_start + "@scripts".len();
+        let mod_tokens = tokens
+            .iter()
+            .filter(|t| t.span.start >= mod_start && t.span.end <= mod_end)
+            .map(|t| (&src[t.span.start..t.span.end], t.kind))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            mod_tokens,
+            vec![
+                ("@", HighlightKind::Module),
+                ("scripts", HighlightKind::Module),
+            ]
+        );
     }
 }

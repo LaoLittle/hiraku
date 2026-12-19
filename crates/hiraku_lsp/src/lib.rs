@@ -343,7 +343,10 @@ impl Server {
     }
     fn diagnostics(&self, uri: &str) -> Value {
         let doc = &self.documents[uri];
-        let diagnostics: Vec<_> = analysis::diagnostics(&doc.tree).into_iter().map(|diagnostic| {
+        let modules = self.documents.iter().map(|(path, doc)| {
+            (path.as_str(), None, doc.tree.source.as_ref())
+        });
+        let diagnostics: Vec<_> = analysis::document_diagnostics(&doc.tree, uri, None, modules).into_iter().map(|diagnostic| {
             let severity = match diagnostic.severity { analysis::Severity::Error => 1, analysis::Severity::Warning => 2 };
             json!({"range":range(&doc.tree.source,diagnostic.span),"severity":severity,"code":diagnostic.code,"source":"hiraku","message":diagnostic.message})
         }).collect();
@@ -445,6 +448,19 @@ mod tests {
         );
         s.handle(json!({"jsonrpc":"2.0","method":"textDocument/didClose","params":{"textDocument":{"uri":uri}}}));
         assert!(s.documents.is_empty());
+    }
+
+    #[test]
+    fn must_use_is_published_as_a_warning() {
+        let mut server = server();
+        let source = "@:mustUse\nfn answer() -> Int { 42 }\nanswer()";
+        let published = server.handle(json!({
+            "jsonrpc": "2.0", "method": "textDocument/didOpen",
+            "params": {"textDocument": {"uri": "untitled:test.hks", "version": 1, "text": source}}
+        }));
+        let warning = &published[0]["params"]["diagnostics"][0];
+        assert_eq!(warning["severity"], 2);
+        assert_eq!(warning["range"]["start"]["line"], 2);
     }
 
     #[test]

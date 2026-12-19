@@ -30,7 +30,7 @@ pub struct HoverInfo {
 /// Extracts outer documentation comments (`/// ...` or `/** ... */`) immediately preceding
 /// a declaration starting at byte offset `decl_start`.
 ///
-/// Automatically skips leading attributes such as `@inline` or `@trackCaller` attached to the
+/// Automatically skips leading attributes such as `@:inline` or `@:trackCaller` attached to the
 /// declaration, and stops at blank lines or non-doc comments.
 pub fn extract_doc_comment(
     source: &str,
@@ -45,7 +45,7 @@ pub fn extract_doc_comment(
     let mut anchor = tokens.partition_point(|t| t.span.start < decl_start);
 
     // Walk backward past any immediately preceding declaration modifiers (`global`, `auto`)
-    // and attributes (`@inline`, `@trackCaller`, `@attr(...)`) that belong to this declaration.
+    // and attributes (`@:inline`, `@:trackCaller`, `@:attr(...)`) that belong to this declaration.
     loop {
         let Some(prev_start) = find_preceding_modifier_or_attribute_start(source, tokens, anchor)
         else {
@@ -187,9 +187,14 @@ fn find_preceding_modifier_or_attribute_start(
                         i -= 1;
                     }
                 }
-                if tokens[i].kind == TokenKind::Ident && i > 0 && tokens[i - 1].kind == TokenKind::At
+                if tokens[i].kind == TokenKind::Ident
+                    && i >= 2
+                    && tokens[i - 1].kind == TokenKind::Colon
+                    && tokens[i - 2].kind == TokenKind::At
+                    && tokens[i - 2].span.end == tokens[i - 1].span.start
+                    && tokens[i - 1].span.end == tokens[i].span.start
                 {
-                    return Some(i - 1);
+                    return Some(i - 2);
                 }
                 return None;
             }
@@ -1228,10 +1233,14 @@ mod tests {
 // Ordinary comment (ignored)
 fn undocumented() {}
 
+/// Admission token.
+@:mustUse
+global struct Ticket { id: Int }
+
 /// First line of doc.
 ///
 /// Second paragraph.
-@trackCaller
+@:trackCaller
 fn with_line_doc(msg: String) -> Never { panic(msg) }
 
 /**
@@ -1239,7 +1248,7 @@ fn with_line_doc(msg: String) -> Never { panic(msg) }
  *
  * Returns a formatted string.
  */
-@inline
+@:inline
 global fn greet(name: String) -> String { name }
 
 /// Detached doc separated by blank line (ignored).
@@ -1258,13 +1267,18 @@ fn detached() {}
                 .statements
                 .iter()
                 .find_map(|s| match s {
-                    Stmt::Function { name, span, .. } if name == target => Some(*span),
+                    Stmt::Function { name, span, .. } | Stmt::Struct { name, span, .. }
+                        if name == target =>
+                    {
+                        Some(*span)
+                    }
                     _ => None,
                 })
                 .expect("fn exists");
             extract_doc_comment(src, &tree.tokens, span.start)
         };
 
+        assert_eq!(doc_of("Ticket").as_deref(), Some("Admission token."));
         assert_eq!(doc_of("undocumented"), None);
         assert_eq!(
             doc_of("with_line_doc").as_deref(),

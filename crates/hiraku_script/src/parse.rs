@@ -752,7 +752,7 @@ impl Parser {
     fn parse_statement_budgeted(&mut self) -> Stmt {
         // Select before calling: declaration-specific scratch must not remain
         // on every nested expression/block's native stack.
-        let parse: fn(&mut Self) -> Stmt = if self.at_attributed_declaration() {
+        let parse: fn(&mut Self) -> Stmt = if self.at_attribute() {
             Self::parse_attributed_statement
         } else if let TokenKind::Ident(name) = &self.current().kind {
             match name.as_str() {
@@ -785,58 +785,11 @@ impl Parser {
         parse(self)
     }
 
-    fn at_attributed_declaration(&self) -> bool {
-        if !self.at(TokenKind::At) || self.at_text_id() {
-            return false;
-        }
-        let Some(Token {
-            kind: TokenKind::Ident(first),
-            ..
-        }) = self.tokens.get(self.index + 1)
-        else {
-            return false;
-        };
-        if first == "getter" {
-            return true;
-        }
-        let mut pos = self.index + 2;
-        // `@mod.member` or `@mod(...)` is always an expression, never an attribute.
-        if matches!(
-            self.tokens.get(pos).map(|token| &token.kind),
-            Some(TokenKind::Dot | TokenKind::LParen)
-        ) {
-            return false;
-        }
-        loop {
-            while matches!(
-                self.tokens.get(pos).map(|token| &token.kind),
-                Some(TokenKind::Newline | TokenKind::Semi)
-            ) {
-                pos += 1;
-            }
-            if matches!(
-                self.tokens.get(pos).map(|token| &token.kind),
-                Some(TokenKind::At)
-            ) && matches!(
-                self.tokens.get(pos + 1).map(|token| &token.kind),
-                Some(TokenKind::Ident(_))
-            ) && !matches!(
-                self.tokens.get(pos + 2).map(|token| &token.kind),
-                Some(TokenKind::Dot | TokenKind::LParen)
-            ) {
-                pos += 2;
-                continue;
-            }
-            break;
-        }
-        matches!(
-            self.tokens.get(pos).map(|token| &token.kind),
-            Some(TokenKind::Ident(kw))
-                if matches!(
-                    kw.as_str(),
-                    "fn" | "global" | "struct" | "enum" | "protocol" | "extend" | "type"
-                )
-        )
+    fn at_attribute(&self) -> bool {
+        self.at(TokenKind::At)
+            && self.tokens.get(self.index + 1).is_some_and(|next| {
+                next.kind == TokenKind::Colon && next.span.start == self.current().span.end
+            })
     }
 
     fn parse_removed_module(&mut self) -> Stmt {
@@ -941,15 +894,26 @@ impl Parser {
 
     fn parse_attributed_statement(&mut self) -> Stmt {
         let mut attributes = Vec::new();
-        while self.at(TokenKind::At) {
+        while self.at_attribute() {
             let start = self.advance().span;
+            let colon = self.advance().span;
             let token = self.advance();
             let name = match token.kind {
-                TokenKind::Ident(name) => name,
+                TokenKind::Ident(name) => {
+                    if token.span.start != colon.end {
+                        self.errors.push(ParseError {
+                            kind: ParseErrorKind::Syntax,
+                            message: "whitespace is not allowed between `@:` and attribute name"
+                                .to_string(),
+                            span: Span::join(&start, &token.span),
+                        });
+                    }
+                    name
+                }
                 _ => {
                     self.errors.push(ParseError {
                         kind: ParseErrorKind::Syntax,
-                        message: "expected attribute name after `@`".to_string(),
+                        message: "expected attribute name after `@:`".to_string(),
                         span: token.span,
                     });
                     "<error>".to_string()
@@ -959,7 +923,7 @@ impl Parser {
                 self.errors.push(ParseError {
                     kind: ParseErrorKind::Syntax,
                     message:
-                        "@getter has been removed; declare a var property with get() or get(self)"
+                        "@:getter has been removed; declare a var property with get() or get(self)"
                             .into(),
                     span: token.span,
                 });
@@ -974,12 +938,11 @@ impl Parser {
 
         let mut statement = self.parse_statement();
         match &mut statement {
-            Stmt::Function {
-                attributes: target, ..
-            } => *target = attributes,
+            Stmt::Function { attributes: target, .. }
+            | Stmt::Struct { attributes: target, .. } => *target = attributes,
             _ => self.errors.push(ParseError {
                 kind: ParseErrorKind::Syntax,
-                message: "attributes are currently supported only on functions".to_string(),
+                message: "attributes are currently supported only on functions and structs".to_string(),
                 span: attributes
                     .first()
                     .map(|attribute| attribute.span)
@@ -1119,7 +1082,7 @@ impl Parser {
             if !self.enter_syntax(1, 0) {
                 break;
             }
-            if self.at(TokenKind::At) {
+            if self.at_attribute() {
                 let method = self.parse_attributed_statement();
                 if !matches!(method, Stmt::Function { .. }) {
                     self.error_here("extension attributes must annotate a function");
@@ -1531,6 +1494,7 @@ impl Parser {
         let ty = self.parse_record_type_contents(start);
         let span = ty.span;
         Stmt::Struct {
+            attributes: Vec::new(),
             exported: false,
             name,
             type_parameters,
@@ -2689,16 +2653,6 @@ impl Parser {
         }
     }
 
-    /// `@id(` starts an expression annotation, not declaration attributes.
-    fn at_text_id(&self) -> bool {
-        self.at(TokenKind::At)
-            && matches!(&self.peek().kind, TokenKind::Ident(name) if name == "id")
-            && matches!(
-                self.tokens.get(self.index + 2).map(|token| &token.kind),
-                Some(TokenKind::LParen)
-            )
-    }
-
     fn parse_module_ref(&mut self, start: Span) -> Expr {
         let token = self.advance();
         let TokenKind::Ident(ident) = token.kind else {
@@ -3181,7 +3135,7 @@ mod tests {
 
     #[test]
     fn parses_function_attributes_without_embedding_ui_semantics() {
-        let program = parse_program("@entry\nglobal fn app(title: String) -> String { title }")
+        let program = parse_program("@:entry\nglobal fn app(title: String) -> String { title }")
             .expect("a function attribute must parse");
         let Stmt::Function {
             attributes,
@@ -3196,6 +3150,83 @@ mod tests {
         assert_eq!(name, "app");
         assert_eq!(attributes.len(), 1);
         assert_eq!(attributes[0].name, "entry");
+    }
+
+    #[test]
+    fn must_use_targets_functions_methods_and_structs() {
+        for declaration in ["fn f() {}", "struct S {}"] {
+            for prefix in ["", "global "] {
+                let source = format!("@:mustUse\n{prefix}{declaration}");
+                let program = parse_program(&source).unwrap();
+                let (Stmt::Function {
+                    attributes,
+                    exported,
+                    ..
+                }
+                | Stmt::Struct {
+                    attributes,
+                    exported,
+                    ..
+                }) = &program.statements[0]
+                else {
+                    panic!("unexpected target");
+                };
+                assert_eq!(*exported, !prefix.is_empty());
+                assert_eq!(attributes[0].name, "mustUse");
+            }
+        }
+        let program = parse_program("extend Int { @:mustUse fn f(self) {} }").unwrap();
+        let Stmt::Extend { methods, .. } = &program.statements[0] else {
+            panic!("expected extension");
+        };
+        assert!(
+            matches!(&methods[0], Stmt::Function { attributes, .. } if attributes[0].name == "mustUse")
+        );
+        assert!(parse_program("extend Int { @:mustUse struct S {} }").is_err());
+    }
+
+    #[test]
+    fn parses_stacked_attributes_and_enforces_at_colon_syntax() {
+        let program = parse_program("@:inline\n@:trackCaller\nfn helper() {}")
+            .expect("stacked @: attributes must parse");
+        let Stmt::Function { attributes, .. } = &program.statements[0] else {
+            panic!("expected an attributed function")
+        };
+        let names: Vec<&str> = attributes.iter().map(|attr| attr.name.as_str()).collect();
+        assert_eq!(names, vec!["inline", "trackCaller"]);
+
+        let non_fn_errors =
+            parse_program("@:inline\nlet x = 1").expect_err("attribute on let must fail");
+        assert!(
+            non_fn_errors.iter().any(|err| err
+                .message
+                .contains("attributes are currently supported only on functions and structs")),
+            "{non_fn_errors:?}"
+        );
+
+        let spaced_name = parse_program("@: inline\nfn helper() {}")
+            .expect_err("whitespace after @: must fail");
+        assert!(
+            spaced_name
+                .iter()
+                .any(|err| err.message.contains("whitespace is not allowed between `@:`")),
+            "{spaced_name:?}"
+        );
+
+        assert!(
+            parse_program("@ :inline\nfn helper() {}").is_err(),
+            "whitespace between @ and : must fail"
+        );
+
+        // Bare `@entry` before `fn` is a module expression statement, not an attribute.
+        let bare_mod = parse_program("@entry\nfn helper() {}")
+            .expect("bare @entry followed by fn parses as module expr + unattributed fn");
+        assert_eq!(bare_mod.statements.len(), 2);
+        assert!(matches!(bare_mod.statements[0], Stmt::Expr(_)));
+        let Stmt::Function { attributes, .. } = &bare_mod.statements[1] else {
+            panic!("expected unattributed function")
+        };
+        assert!(attributes.is_empty());
     }
 
     #[test]
