@@ -194,6 +194,7 @@ pub fn build_editor_app_with_options(opts: EditorLaunchOptions) -> App {
                 }),
             ScheduleRunnerPlugin::run_loop(Duration::from_millis(16)),
             FeathersPlugins,
+            hiraku_petals::PetalsPlugin,
         ));
         let rt = {
             let mut images = app.world_mut().resource_mut::<Assets<Image>>();
@@ -214,6 +215,7 @@ pub fn build_editor_app_with_options(opts: EditorLaunchOptions) -> App {
                     ..default()
                 }),
             FeathersPlugins,
+            hiraku_petals::PetalsPlugin,
         ))
         .insert_resource(std::cfg_select! {
             target_arch = "wasm32" => { WinitSettings::game() }
@@ -267,7 +269,7 @@ pub fn build_editor_app_with_options(opts: EditorLaunchOptions) -> App {
     // Embed GPU shaders & Lucide icon font at crate root so URIs resolve to `embedded://hiraku_editor/...`.
     bevy::asset::embedded_asset!(&mut app, "shaders/connection.wesl");
     bevy::asset::embedded_asset!(&mut app, "shaders/graph_grid.wesl");
-    bevy::asset::embedded_asset!(&mut app, "fonts/lucide.ttf");
+    // Lucide icon font is registered by `hiraku_petals::PetalsPlugin` from `lucide_icons::LUCIDE_FONT_BYTES`.
 
     // Editor workbench & Start Screen plugins.
     app.add_plugins((

@@ -10,17 +10,12 @@ use bevy::{
     prelude::*,
     text::{FontSize, FontSourceTemplate},
 };
-pub use lucide_icons::Icon;
+pub use hiraku_petals::icons::{Icon, LucideIconGlyph};
 
 use crate::model::CommandKind;
 
-/// Embedded asset URI registered via `embedded_asset!(&mut app, "fonts/lucide.ttf")` in `src/lib.rs`.
-pub const LUCIDE_FONT: &str = "embedded://hiraku_editor/fonts/lucide.ttf";
-
-/// Marker component placed on every Lucide glyph so the CJK fallback font system
-/// skips it and never replaces Private Use Area codepoints with system symbols.
-#[derive(Component, Default, Clone, Copy)]
-pub struct LucideIconGlyph;
+/// Embedded asset URI registered by `hiraku_petals::PetalsPlugin` from `lucide_icons::LUCIDE_FONT_BYTES`.
+pub const LUCIDE_FONT: &str = hiraku_petals::icons::PETALS_LUCIDE_FONT;
 
 /// Renders a standalone Lucide icon glyph with an explicit color.
 pub fn icon(glyph: Icon, size: f32, color: Color) -> impl Scene {
@@ -105,15 +100,12 @@ pub fn command_icon(kind: CommandKind) -> Icon {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bevy::asset::embedded_path;
 
     #[test]
     fn lucide_font_path_matches_embedded_registration() {
-        let expected = std::path::PathBuf::from(
-            LUCIDE_FONT
-                .strip_prefix("embedded://")
-                .expect("LUCIDE_FONT uses embedded://"),
-        );
-        assert_eq!(embedded_path!("fonts/lucide.ttf"), expected);
+        let expected = LUCIDE_FONT
+            .strip_prefix("embedded://")
+            .expect("LUCIDE_FONT uses embedded://");
+        assert_eq!(expected, hiraku_petals::icons::PETALS_LUCIDE_EMBEDDED_PATH);
     }
 }

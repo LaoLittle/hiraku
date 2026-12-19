@@ -326,7 +326,7 @@ fn preferences_editor_tab_delegates_toggles_to_shared_preferences_and_syncs_proj
 
     let toggle_btn = app
         .world_mut()
-        .query_filtered::<(Entity, &PropertyBinding<EditorSetting>), With<bevy::ui_widgets::Button>>()
+        .query_filtered::<(Entity, &PropertyBinding<EditorSetting>), With<bevy::ui_widgets::Checkbox>>()
         .iter(app.world())
         .find(|(_, b)| b.key == EditorSetting::CallWires)
         .map(|(e, _)| e)

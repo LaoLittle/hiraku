@@ -98,7 +98,14 @@ mod tests {
         })
         .insert_resource(hub)
         .init_resource::<ThemeManager>()
-        .add_plugins((EditorWidgetsPlugin, EditorPreferencesPlugin));
+        .add_plugins((
+            MinimalPlugins,
+            AssetPlugin::default(),
+            bevy::scene::ScenePlugin,
+            hiraku_petals::PetalsPlugin,
+            EditorWidgetsPlugin,
+            EditorPreferencesPlugin,
+        ));
         let root = app.world_mut().spawn(Node::default()).id();
         (app, root)
     }
@@ -149,7 +156,7 @@ mod tests {
         let controls: Vec<_> = world
             .query_filtered::<Entity, (
                 With<PropertyBinding<EditorSetting>>,
-                With<bevy::ui_widgets::Button>,
+                With<bevy::ui_widgets::Checkbox>,
             )>()
             .iter(world)
             .collect();

@@ -21,10 +21,11 @@ use bevy::{
     picking::{cursor::EntityCursor, hover::HoverMap},
     prelude::*,
     text::{EditableText, FontSourceTemplate, TextEdit, TextEditChange},
-    ui::InteractionDisabled,
-    ui_widgets::Activate,
+    ui::{Checked, InteractionDisabled},
+    ui_widgets::{Activate, ValueChange},
     window::{RequestRedraw, SystemCursorIcon},
 };
+use hiraku_petals::controls::PetalsCheckbox;
 use hiraku_engine::{
     HirakuCanvas,
     input::{HirakuAction, HirakuActionInput},
@@ -36,12 +37,12 @@ use hiraku_hdp::{
 };
 
 use crate::i18n::LocalizedText;
-use crate::icons::{self, Icon, icon};
+use crate::icons::{self, Icon};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::ipc_host::{EngineProcessState, EngineRestartRequest, EngineStepFrameRequest};
 use crate::layout::{EditorLayoutState, Tooltip, UnsavedLeaveGuard, WorkbenchWorkspaceTab};
 use crate::model::EditorProject;
-use crate::theme::{ThemeLockedColor, colors};
+use crate::theme::colors;
 use crate::ui::about_window::OpenAboutWindowRequest;
 use crate::ui::file_dialog::{FileDialogMode, FileDialogPurpose, FileDialogResult, OpenFileDialogRequest};
 use crate::ui::multi_window::{DialogOpenUpdateSet, MultiWindowManager, PanelWindowQuery};
@@ -226,13 +227,7 @@ struct BuildCompressionPill(BuildCompressionPreset);
 struct BuildUastcCheckbox;
 
 #[derive(Component, Default, Clone, Copy)]
-struct BuildUastcCheckmark;
-
-#[derive(Component, Default, Clone, Copy)]
 struct BuildBytecodeCheckbox;
-
-#[derive(Component, Default, Clone, Copy)]
-struct BuildBytecodeCheckmark;
 
 #[derive(Component, Default, Clone, Copy)]
 struct BuildVolumeDropdownButton;
@@ -523,99 +518,37 @@ pub fn build_popover_overlay_scene() -> impl Scene {
                     ]
                 ]
                 --
-                // Enable UASTC (right-aligned checkbox)
-                Node {
-                    width: percent(100),
-                    display: Display::Flex,
-                    flex_direction: FlexDirection::Row,
-                    align_items: AlignItems::Center,
-                    justify_content: JustifyContent::SpaceBetween,
-                    column_gap: px(8),
-                    padding: UiRect::vertical(px(2)),
-                }
-                EntityCursor::System(SystemCursorIcon::Pointer)
-                on(on_build_uastc_toggle_press)
-                Children [
-                    Text("Enable UASTC")
-                    TextFont {
-                        font: FontSourceTemplate::Handle(fonts::BOLD),
-                        font_size: FontSize::Px(11.5),
-                    }
-                    TextColor({colors::TEXT_PRIMARY})
-                    Pickable::IGNORE
-                    --
-                    Node {
-                        width: px(16),
-                        height: px(16),
-                        flex_shrink: 0.0,
-                        align_items: AlignItems::Center,
-                        justify_content: JustifyContent::Center,
-                        border: UiRect::all(px(1)),
-                        border_radius: BorderRadius::all(px(4)),
-                    }
-                    BuildUastcCheckbox
-                    BackgroundColor({colors::GRAPH_PORT_BG.with_alpha(0.45)})
-                    BorderColor::all(colors::PANEL_BORDER)
-                    ThemeLockedColor
-                    Pickable::IGNORE
-                    Children [
-                        Node {
-                            display: Display::None,
+                // Enable UASTC (PetalsCheckbox, right-aligned)
+                @PetalsCheckbox {
+                    @align_trailing: true,
+                    @caption: bsn! {
+                        Text("Enable UASTC")
+                        TextFont {
+                            font: FontSourceTemplate::Handle(fonts::BOLD),
+                            font_size: FontSize::Px(11.5),
                         }
-                        BuildUastcCheckmark
+                        TextColor({colors::TEXT_PRIMARY})
                         Pickable::IGNORE
-                        Children [
-                            @icon(Icon::Check, 11.0, Color::WHITE)
-                        ]
-                    ]
-                ]
+                    },
+                }
+                BuildUastcCheckbox
+                on(on_build_uastc_toggle_changed)
                 --
-                // Compile Bytecode (right-aligned checkbox)
-                Node {
-                    width: percent(100),
-                    display: Display::Flex,
-                    flex_direction: FlexDirection::Row,
-                    align_items: AlignItems::Center,
-                    justify_content: JustifyContent::SpaceBetween,
-                    column_gap: px(8),
-                    padding: UiRect::vertical(px(2)),
-                }
-                EntityCursor::System(SystemCursorIcon::Pointer)
-                on(on_build_bytecode_toggle_press)
-                Children [
-                    Text("Compile Bytecode")
-                    TextFont {
-                        font: FontSourceTemplate::Handle(fonts::BOLD),
-                        font_size: FontSize::Px(11.5),
-                    }
-                    TextColor({colors::TEXT_PRIMARY})
-                    Pickable::IGNORE
-                    --
-                    Node {
-                        width: px(16),
-                        height: px(16),
-                        flex_shrink: 0.0,
-                        align_items: AlignItems::Center,
-                        justify_content: JustifyContent::Center,
-                        border: UiRect::all(px(1)),
-                        border_radius: BorderRadius::all(px(4)),
-                    }
-                    BuildBytecodeCheckbox
-                    BackgroundColor({colors::GRAPH_PORT_BG.with_alpha(0.45)})
-                    BorderColor::all(colors::PANEL_BORDER)
-                    ThemeLockedColor
-                    Pickable::IGNORE
-                    Children [
-                        Node {
-                            display: Display::None,
+                // Compile Bytecode (PetalsCheckbox, right-aligned)
+                @PetalsCheckbox {
+                    @align_trailing: true,
+                    @caption: bsn! {
+                        Text("Compile Bytecode")
+                        TextFont {
+                            font: FontSourceTemplate::Handle(fonts::BOLD),
+                            font_size: FontSize::Px(11.5),
                         }
-                        BuildBytecodeCheckmark
+                        TextColor({colors::TEXT_PRIMARY})
                         Pickable::IGNORE
-                        Children [
-                            @icon(Icon::Check, 11.0, Color::WHITE)
-                        ]
-                    ]
-                ]
+                    },
+                }
+                BuildBytecodeCheckbox
+                on(on_build_bytecode_toggle_changed)
                 --
                 // Volume size dropdown (+ optional Custom MiB integer input)
                 Node {
@@ -1716,31 +1649,23 @@ fn on_build_compression_press(
     }
 }
 
-fn on_build_uastc_toggle_press(
-    mut press: On<PointerPress>,
+fn on_build_uastc_toggle_changed(
+    ev: On<ValueChange<bool>>,
     mut popover: ResMut<BuildPopoverState>,
     mut redraw: MessageWriter<RequestRedraw>,
 ) {
-    if press.button != PointerButton::Primary {
-        return;
-    }
-    popover.enable_uastc = !popover.enable_uastc;
+    popover.enable_uastc = ev.value;
     popover.volume_dropdown_open = false;
-    press.propagate(false);
     redraw.write(RequestRedraw);
 }
 
-fn on_build_bytecode_toggle_press(
-    mut press: On<PointerPress>,
+fn on_build_bytecode_toggle_changed(
+    ev: On<ValueChange<bool>>,
     mut popover: ResMut<BuildPopoverState>,
     mut redraw: MessageWriter<RequestRedraw>,
 ) {
-    if press.button != PointerButton::Primary {
-        return;
-    }
-    popover.compile_bytecode = !popover.compile_bytecode;
+    popover.compile_bytecode = ev.value;
     popover.volume_dropdown_open = false;
-    press.propagate(false);
     redraw.write(RequestRedraw);
 }
 
@@ -2148,8 +2073,6 @@ struct BuildPopoverQueries<'w, 's> {
             With<BuildPopoverOverlay>,
             Without<BuildVolumeDropdownMenu>,
             Without<BuildCustomVolumeWrapper>,
-            Without<BuildUastcCheckmark>,
-            Without<BuildBytecodeCheckmark>,
         ),
     >,
     build_btn: Query<
@@ -2167,8 +2090,6 @@ struct BuildPopoverQueries<'w, 's> {
             With<BuildVolumeDropdownMenu>,
             Without<BuildPopoverOverlay>,
             Without<BuildCustomVolumeWrapper>,
-            Without<BuildUastcCheckmark>,
-            Without<BuildBytecodeCheckmark>,
         ),
     >,
     custom_wrap: Query<
@@ -2179,8 +2100,6 @@ struct BuildPopoverQueries<'w, 's> {
             With<BuildCustomVolumeWrapper>,
             Without<BuildPopoverOverlay>,
             Without<BuildVolumeDropdownMenu>,
-            Without<BuildUastcCheckmark>,
-            Without<BuildBytecodeCheckmark>,
         ),
     >,
     output_input: Query<
@@ -2224,68 +2143,18 @@ struct BuildPopoverQueries<'w, 's> {
             &'static mut BorderColor,
         ),
         (
-            Without<BuildUastcCheckbox>,
-            Without<BuildBytecodeCheckbox>,
             Without<BuildVideoPill>,
             Without<BuildVolumeOption>,
         ),
     >,
-    uastc_checkbox: Query<
-        'w,
-        's,
-        (&'static mut BackgroundColor, &'static mut BorderColor),
-        (
-            With<BuildUastcCheckbox>,
-            Without<BuildCompressionPill>,
-            Without<BuildBytecodeCheckbox>,
-            Without<BuildVideoPill>,
-            Without<BuildVolumeOption>,
-        ),
-    >,
-    uastc_checkmark: Query<
-        'w,
-        's,
-        &'static mut Node,
-        (
-            With<BuildUastcCheckmark>,
-            Without<BuildPopoverOverlay>,
-            Without<BuildVolumeDropdownMenu>,
-            Without<BuildCustomVolumeWrapper>,
-            Without<BuildBytecodeCheckmark>,
-        ),
-    >,
-    bytecode_checkbox: Query<
-        'w,
-        's,
-        (&'static mut BackgroundColor, &'static mut BorderColor),
-        (
-            With<BuildBytecodeCheckbox>,
-            Without<BuildCompressionPill>,
-            Without<BuildUastcCheckbox>,
-            Without<BuildVideoPill>,
-            Without<BuildVolumeOption>,
-        ),
-    >,
-    bytecode_checkmark: Query<
-        'w,
-        's,
-        &'static mut Node,
-        (
-            With<BuildBytecodeCheckmark>,
-            Without<BuildPopoverOverlay>,
-            Without<BuildVolumeDropdownMenu>,
-            Without<BuildCustomVolumeWrapper>,
-            Without<BuildUastcCheckmark>,
-        ),
-    >,
+    uastc_checkbox: Query<'w, 's, (Entity, Has<Checked>), With<BuildUastcCheckbox>>,
+    bytecode_checkbox: Query<'w, 's, (Entity, Has<Checked>), With<BuildBytecodeCheckbox>>,
     vol_opts: Query<
         'w,
         's,
         (&'static BuildVolumeOption, &'static mut BackgroundColor),
         (
             Without<BuildCompressionPill>,
-            Without<BuildUastcCheckbox>,
-            Without<BuildBytecodeCheckbox>,
             Without<BuildVideoPill>,
         ),
     >,
@@ -2299,8 +2168,6 @@ struct BuildPopoverQueries<'w, 's> {
         ),
         (
             Without<BuildCompressionPill>,
-            Without<BuildUastcCheckbox>,
-            Without<BuildBytecodeCheckbox>,
             Without<BuildVolumeOption>,
         ),
     >,
@@ -2449,48 +2316,18 @@ fn sync_build_popover_ui(
     for (pill, mut bg, mut border) in &mut ui.comp_pills {
         style_pill(pill.0 == popover.compression, &mut bg, &mut border);
     }
-    let style_checkbox = |checked: bool, bg: &mut BackgroundColor, border: &mut BorderColor| {
-        let next_bg = if checked {
-            Color::srgb(0.24, 0.52, 0.94)
-        } else {
-            colors::GRAPH_PORT_BG.with_alpha(0.45)
-        };
-        let next_border = BorderColor::all(if checked {
-            Color::srgb(0.24, 0.52, 0.94)
-        } else {
-            colors::PANEL_BORDER
-        });
-        if bg.0 != next_bg {
-            bg.0 = next_bg;
-        }
-        if *border != next_border {
-            *border = next_border;
-        }
-    };
-    if let Ok((mut bg, mut border)) = ui.uastc_checkbox.single_mut() {
-        style_checkbox(popover.enable_uastc, &mut bg, &mut border);
-    }
-    if let Ok(mut mark) = ui.uastc_checkmark.single_mut() {
-        let desired = if popover.enable_uastc {
-            Display::Flex
-        } else {
-            Display::None
-        };
-        if mark.display != desired {
-            mark.display = desired;
+    if let Ok((ent, is_checked)) = ui.uastc_checkbox.single() {
+        if popover.enable_uastc && !is_checked {
+            commands.entity(ent).insert(Checked);
+        } else if !popover.enable_uastc && is_checked {
+            commands.entity(ent).remove::<Checked>();
         }
     }
-    if let Ok((mut bg, mut border)) = ui.bytecode_checkbox.single_mut() {
-        style_checkbox(popover.compile_bytecode, &mut bg, &mut border);
-    }
-    if let Ok(mut mark) = ui.bytecode_checkmark.single_mut() {
-        let desired = if popover.compile_bytecode {
-            Display::Flex
-        } else {
-            Display::None
-        };
-        if mark.display != desired {
-            mark.display = desired;
+    if let Ok((ent, is_checked)) = ui.bytecode_checkbox.single() {
+        if popover.compile_bytecode && !is_checked {
+            commands.entity(ent).insert(Checked);
+        } else if !popover.compile_bytecode && is_checked {
+            commands.entity(ent).remove::<Checked>();
         }
     }
     for (opt, mut bg) in &mut ui.vol_opts {

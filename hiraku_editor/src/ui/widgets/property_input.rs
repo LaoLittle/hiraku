@@ -2,11 +2,11 @@ use super::value_controls::{Action, Part, TextRole, parts};
 use super::*;
 use bevy::{
     input_focus::InputFocus,
-    picking::cursor::EntityCursor,
     text::{EditableText, TextReadWriteMode},
-    ui_widgets::Activate,
-    window::SystemCursorIcon,
+    ui::Checked,
+    ui_widgets::{Activate, ValueChange},
 };
+use hiraku_petals::controls::{PetalsCheckbox, PetalsSwitch};
 use std::collections::HashMap;
 
 pub(super) struct MountedInput {
@@ -55,6 +55,15 @@ fn activate<K: PropertyKey>(
                 current: current.clone(),
             }),
         }
+    }
+}
+fn value_change_bool<K: PropertyKey>(
+    ev: On<ValueChange<bool>>,
+    bindings: Query<&PropertyBinding<K>, Without<InteractionDisabled>>,
+    mut commands: Commands,
+) {
+    if let Ok(b) = bindings.get(ev.source) {
+        emit(&mut commands, b, ev.source, PropertyEdit::Bool(ev.value));
     }
 }
 fn select<K: PropertyKey>(
@@ -191,123 +200,50 @@ pub(super) fn reconcile_inputs<K: PropertyKey>(
             }
             Part::Switch { checked, action } => {
                 let e = existing.unwrap_or_else(|| {
-                    let track = world
-                        .spawn((
-                            ChildOf(parent),
-                            bevy::ui_widgets::Button,
-                            TabIndex(0),
-                            EntityCursor::System(SystemCursorIcon::Pointer),
-                            Node {
-                                width: px(36),
-                                height: px(20),
-                                margin: UiRect::left(Val::Auto),
-                                flex_shrink: 0.,
-                                border: UiRect::all(px(1)),
-                                border_radius: BorderRadius::all(px(10)),
-                                ..default()
-                            },
-                            WidgetStyle::frame(SurfaceToken::SwitchOff, BorderToken::Chip),
-                        ))
+                    let switch = world
+                        .spawn_scene(bsn! {
+                            @PetalsSwitch
+                        })
+                        .expect("spawn PetalsSwitch")
                         .id();
-                    world.spawn((
-                        ChildOf(track),
-                        Node {
-                            position_type: PositionType::Absolute,
-                            top: px(2),
-                            left: px(2),
-                            width: px(14),
-                            height: px(14),
-                            border_radius: BorderRadius::all(px(7)),
-                            ..default()
-                        },
-                        WidgetStyle {
-                            surface: Some(SurfaceToken::SwitchKnobOff),
-                            ..default()
-                        },
-                        Pickable::IGNORE,
-                    ));
-                    world.entity_mut(track).observe(activate::<K>);
-                    track
+                    world.entity_mut(switch).insert(ChildOf(parent));
+                    world.get_mut::<Node>(switch).unwrap().margin = UiRect::left(Val::Auto);
+                    world
+                        .entity_mut(switch)
+                        .observe(value_change_bool::<K>)
+                        .observe(activate::<K>);
+                    switch
                 });
-                let knob = world.get::<Children>(e).unwrap()[0];
-                world.get_mut::<Node>(knob).unwrap().left = px(if checked { 18. } else { 2. });
-                world.entity_mut(knob).insert(WidgetStyle {
-                    surface: Some(if checked {
-                        SurfaceToken::SwitchKnobOn
-                    } else {
-                        SurfaceToken::SwitchKnobOff
-                    }),
-                    ..default()
-                });
-                world.entity_mut(e).insert((
-                    action,
-                    WidgetStyle::frame(
-                        if checked {
-                            SurfaceToken::SwitchOn
-                        } else {
-                            SurfaceToken::SwitchOff
-                        },
-                        if checked {
-                            BorderToken::SwitchOn
-                        } else {
-                            BorderToken::Chip
-                        },
-                    ),
-                ));
+                if checked {
+                    world.entity_mut(e).insert(Checked);
+                } else {
+                    world.entity_mut(e).remove::<Checked>();
+                }
+                world.entity_mut(e).insert(action);
                 set_disabled(world, e, disabled);
                 e
             }
             Part::Checkbox { checked, action } => {
                 let e = existing.unwrap_or_else(|| {
                     let box_ent = world
-                        .spawn((
-                            ChildOf(parent),
-                            bevy::ui_widgets::Button,
-                            TabIndex(0),
-                            EntityCursor::System(SystemCursorIcon::Pointer),
-                            Node {
-                                width: px(16),
-                                height: px(16),
-                                align_items: AlignItems::Center,
-                                justify_content: JustifyContent::Center,
-                                flex_shrink: 0.,
-                                border: UiRect::all(px(1)),
-                                border_radius: BorderRadius::all(px(4)),
-                                ..default()
-                            },
-                            WidgetStyle::frame(SurfaceToken::SwitchOff, BorderToken::Chip),
-                        ))
+                        .spawn_scene(bsn! {
+                            @PetalsCheckbox
+                        })
+                        .expect("spawn PetalsCheckbox")
                         .id();
-                    let icon_font = font_from(world, crate::icons::LUCIDE_FONT, 11.0);
-                    world.spawn((
-                        ChildOf(box_ent),
-                        Text::new(String::from(crate::icons::Icon::Check.unicode())),
-                        icon_font,
-                        TextColor(Color::WHITE),
-                        crate::icons::LucideIconGlyph,
-                        crate::theme::ThemeLockedColor,
-                        Pickable::IGNORE,
-                    ));
-                    world.entity_mut(box_ent).observe(activate::<K>);
+                    world.entity_mut(box_ent).insert(ChildOf(parent));
+                    world
+                        .entity_mut(box_ent)
+                        .observe(value_change_bool::<K>)
+                        .observe(activate::<K>);
                     box_ent
                 });
-                let mark = world.get::<Children>(e).unwrap()[0];
-                world.get_mut::<Node>(mark).unwrap().display = visible(checked);
-                world.entity_mut(e).insert((
-                    action,
-                    WidgetStyle::frame(
-                        if checked {
-                            SurfaceToken::SwitchOn
-                        } else {
-                            SurfaceToken::SwitchOff
-                        },
-                        if checked {
-                            BorderToken::SwitchOn
-                        } else {
-                            BorderToken::Chip
-                        },
-                    ),
-                ));
+                if checked {
+                    world.entity_mut(e).insert(Checked);
+                } else {
+                    world.entity_mut(e).remove::<Checked>();
+                }
+                world.entity_mut(e).insert(action);
                 set_disabled(world, e, disabled);
                 e
             }

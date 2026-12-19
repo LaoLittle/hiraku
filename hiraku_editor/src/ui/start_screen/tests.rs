@@ -289,7 +289,7 @@ fn hub_settings_mounts_shared_preferences_cards_and_syncs_hub_state() {
     let call_wires_toggle = {
         let world = app.world_mut();
         let toggles: Vec<(Entity, EditorSetting)> = world
-            .query_filtered::<(Entity, &PropertyBinding<EditorSetting>), With<bevy::ui_widgets::Button>>()
+            .query_filtered::<(Entity, &PropertyBinding<EditorSetting>), With<bevy::ui_widgets::Checkbox>>()
             .iter(world)
             .map(|(e, b)| (e, b.key))
             .collect();

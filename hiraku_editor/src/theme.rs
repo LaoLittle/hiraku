@@ -811,6 +811,7 @@ fn sync_editor_theme_colors(
     mut tracker: ResMut<ThemeSyncTracker>,
     mut ui_theme: ResMut<UiTheme>,
     mut clear_color: ResMut<ClearColor>,
+    mut petals_palette: Option<ResMut<hiraku_petals::PetalsPalette>>,
     q_inheritable_text: Query<(Entity, &InheritableThemeTextColor, Option<&ThemeContext>)>,
     mut p_bg: ParamSet<(
         Query<
@@ -819,6 +820,7 @@ fn sync_editor_theme_colors(
                 Without<ThemeBackgroundColor>,
                 Without<ThemeLockedColor>,
                 Without<ThemeTokenManaged>,
+                Without<hiraku_petals::PetalsThemeManaged>,
             ),
         >,
         Query<
@@ -828,6 +830,7 @@ fn sync_editor_theme_colors(
                 Without<ThemeBackgroundColor>,
                 Without<ThemeLockedColor>,
                 Without<ThemeTokenManaged>,
+                Without<hiraku_petals::PetalsThemeManaged>,
             ),
         >,
     )>,
@@ -838,6 +841,7 @@ fn sync_editor_theme_colors(
                 Without<ThemeBorderColor>,
                 Without<ThemeLockedColor>,
                 Without<ThemeTokenManaged>,
+                Without<hiraku_petals::PetalsThemeManaged>,
             ),
         >,
         Query<
@@ -847,6 +851,7 @@ fn sync_editor_theme_colors(
                 Without<ThemeBorderColor>,
                 Without<ThemeLockedColor>,
                 Without<ThemeTokenManaged>,
+                Without<hiraku_petals::PetalsThemeManaged>,
             ),
         >,
     )>,
@@ -858,6 +863,7 @@ fn sync_editor_theme_colors(
                 Without<ThemedText>,
                 Without<ThemeLockedColor>,
                 Without<ThemeTokenManaged>,
+                Without<hiraku_petals::PetalsThemeManaged>,
             ),
         >,
         Query<
@@ -868,6 +874,7 @@ fn sync_editor_theme_colors(
                 Without<ThemedText>,
                 Without<ThemeLockedColor>,
                 Without<ThemeTokenManaged>,
+                Without<hiraku_petals::PetalsThemeManaged>,
             ),
         >,
     )>,
@@ -878,6 +885,16 @@ fn sync_editor_theme_colors(
         tracker.last_revision = theme.revision;
         ui_theme.0 = theme.active.to_feathers_theme();
         clear_color.0 = theme.active.workspace_bg;
+        if let Some(petals) = petals_palette.as_deref_mut() {
+            let p = &theme.active;
+            petals.track_off = p.graph_port_bg;
+            petals.track_off_hover = p.row_hover;
+            petals.border_off = p.panel_border;
+            petals.border_off_hover = p.tab_active_border;
+            petals.knob_off = p.text_muted;
+            petals.text_primary = p.text_primary;
+            petals.text_muted = p.text_muted;
+        }
 
         // `bevy_feathers::theme::update_theme` refreshes `ThemeBackgroundColor`,
         // `ThemeBorderColor`, and `ThemeTextColor`, but does NOT re-propagate
