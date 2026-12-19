@@ -1241,12 +1241,18 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
             self.push_type_parameters(type_parameters);
             let parameter_types: Vec<ScriptType> = parameters
                 .iter()
-                .map(|parameter| {
-                    parameter
-                        .ty
-                        .as_ref()
-                        .and_then(|ty| self.type_from_ast(ty))
-                        .unwrap_or(ScriptType::Any)
+                .map(|parameter| match parameter.ty.as_ref() {
+                    Some(ty) => self.type_from_ast(ty).unwrap_or(ScriptType::Any),
+                    None => {
+                        self.error(
+                            format!(
+                                "function parameter `{}` requires an explicit type annotation",
+                                parameter.name
+                            ),
+                            parameter.span,
+                        );
+                        ScriptType::Any
+                    }
                 })
                 .collect();
             if let Some((owner_name, method)) = name.split_once("::") {
@@ -1293,15 +1299,16 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
             let statement_commit = attributes
                 .iter()
                 .any(|attribute| attribute.name == "statementCommit");
-            let result = return_type
-                .as_ref()
-                .and_then(|ty| self.type_from_ast(ty))
-                .or_else(|| self.inferred_functions.get(name).cloned())
-                .unwrap_or(if statement_commit {
-                    ScriptType::Unit
-                } else {
-                    ScriptType::Any
-                });
+            let synthetic_const_getter = return_type.is_none() && name.contains("::get#");
+            let result = match return_type {
+                Some(ty) => self.type_from_ast(ty).unwrap_or(ScriptType::Any),
+                None if synthetic_const_getter => self
+                    .inferred_functions
+                    .get(name)
+                    .cloned()
+                    .unwrap_or(ScriptType::Any),
+                None => ScriptType::Unit,
+            };
             let witnesses = witnesses
                 .iter()
                 .map(|witness| {
@@ -1434,17 +1441,15 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
             self.witness_locals.push((witness, local));
         }
         let expected_result = self.functions[function_id.0 as usize].result.clone();
-        let statement_commit = self.functions[function_id.0 as usize].statement_commit;
+        let synthetic_const_getter = return_type.is_none() && name.contains("::get#");
         self.return_context
-            .push((return_type.is_some() || statement_commit).then(|| expected_result.clone()));
+            .push((!synthetic_const_getter).then(|| expected_result.clone()));
         let saved_loop_depth = std::mem::replace(&mut self.loop_depth, 0);
         let saved_implicit_receiver = self.implicit_receiver.take();
-        let tail = if return_type.is_some()
-            && !matches!(expected_result, ScriptType::Unit | ScriptType::Never)
-        {
-            StatementPosition::Value(Some(&expected_result))
-        } else if return_type.is_none() && !statement_commit {
+        let tail = if synthetic_const_getter {
             StatementPosition::InferredTail
+        } else if !matches!(expected_result, ScriptType::Unit | ScriptType::Never) {
+            StatementPosition::Value(Some(&expected_result))
         } else {
             StatementPosition::Discard
         };
@@ -1452,13 +1457,12 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
         self.implicit_receiver = saved_implicit_receiver;
         self.loop_depth = saved_loop_depth;
         self.return_context.pop();
-        let inferred_result =
-            self.checked_callable_result(body, return_type.as_ref().map(|_| &expected_result));
-        if return_type.is_some() && expected_result != ScriptType::Unit {
+        if synthetic_const_getter {
+            self.functions[function_id.0 as usize].result =
+                self.checked_callable_result(body, None);
+        } else if !matches!(expected_result, ScriptType::Unit | ScriptType::Never) {
+            let inferred_result = self.checked_callable_result(body, Some(&expected_result));
             self.check_assignment(&expected_result, &inferred_result, body.span);
-        }
-        if return_type.is_none() && !statement_commit {
-            self.functions[function_id.0 as usize].result = inferred_result;
         }
         if self.functions[function_id.0 as usize].result == ScriptType::Never
             && !body.flow(&self.types).diverges()

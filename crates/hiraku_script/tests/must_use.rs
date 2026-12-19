@@ -41,6 +41,7 @@ fn both() -> Ticket { make() }
 @:mustUse
 struct Parcel<T> { item: T }
 fn parcel() -> Parcel<Int> { .{ item: 1 } }
+fn unannotatedProcedure() { answer() }
 answer()
 Ticket.{ id: 2 }
 make()
@@ -51,6 +52,7 @@ parcel()
     assert_eq!(
         warnings(source),
         [
+            "answer()",
             "answer()",
             "Ticket.{ id: 2 }",
             "make()",
@@ -74,12 +76,11 @@ y = answer()
 take(answer())
 fn explicit() -> Int { return answer() }
 fn implicit() -> Int { answer() }
-fn inferred() { answer() }
 fn choose(flag: Bool) -> Int {
     if flag { return answer() }
     answer()
 }
-fn inferredReturnBranch(flag: Bool) {
+fn returnBranch(flag: Bool) -> Int {
     if flag { return answer() } else { return answer() }
 }
 fn branch(flag: Bool) -> Int {

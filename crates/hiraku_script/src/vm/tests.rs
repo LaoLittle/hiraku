@@ -142,7 +142,7 @@ fn if_values_propagate_expected_types_smart_casts_and_diverging_paths() {
 fn if_operands_preserve_return_break_and_continue_targets() {
     let code = compile(
         r#"
-        fn number(flag: Bool) {
+        fn number(flag: Bool) -> Int {
             let x = 1 + if flag { return 5 } else { 2 }
             x
         }

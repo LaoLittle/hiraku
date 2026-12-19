@@ -36,7 +36,7 @@ fn if_value_requires_complete_compatible_branches_and_a_boolean_condition() {
         ("let x = if true { 1 } else { false }", "incompatible `if` branch types"),
         ("let x = if 0 { 1 } else { 2 }", "condition expects Bool"),
         ("let x: Int = if true { false } else { false }", "expected Int"),
-        (r#"fn f(a: Bool) { let v = 1 + if a { return "bad" } else { 1 }; v }"#, "expected String"),
+        (r#"fn f(a: Bool) -> String { let v = 1 + if a { return "bad" } else { 1 }; v }"#, "expected String"),
         ("fn f(a: Bool) -> Int { while true { let v = if a { break } else { 1 } } }", "expected Int"),
     ] {
         let syntax = parse_program(source).unwrap();
@@ -44,6 +44,56 @@ fn if_value_requires_complete_compatible_branches_and_a_boolean_condition() {
         let errors = lower_to_hir(&arena, &syntax, None).unwrap_err();
         assert!(errors.iter().any(|e| e.message.contains(diagnostic)), "{source}: {errors:?}");
     }
+}
+
+#[test]
+fn functions_require_typed_parameters_and_default_omitted_return_type_to_unit() {
+    for (source, expected) in [
+        ("fn f(x) {}", "function parameter `x` requires an explicit type annotation"),
+        ("global fn f(a: Int, b) {}", "function parameter `b` requires an explicit type annotation"),
+        ("fn f(self) {}", "function parameter `self` requires an explicit type annotation"),
+        (
+            "struct Box { value: Int }\nextend Box { fn add(self, delta) {} }",
+            "function parameter `delta` requires an explicit type annotation",
+        ),
+        ("fn f() { return 1 }", "expected Unit, got Int"),
+        ("fn f() { 1 }\nlet x: Int = f()", "expected Int, got Unit"),
+    ] {
+        let syntax = parse_program(source).unwrap();
+        let arena = HirArena::new();
+        let errors = lower_to_hir(&arena, &syntax, None).unwrap_err();
+        assert!(
+            errors.iter().any(|e| e.message.contains(expected)),
+            "{source}: {errors:?}"
+        );
+    }
+
+    // Valid cases: implicit `self` in `extend`, contextual lambda parameter inference,
+    // omitted return type defaulting to Unit (with bare `return` / trailing expression / `()`),
+    // and unannotated `extend` `let` constants still inferring their constant type.
+    let valid = r#"
+struct Counter { value: Int }
+extend Counter {
+    let ZERO = 0
+    fn bump(self, delta: Int) {
+        if delta <= 0 { return }
+        let _ = self.value + delta
+    }
+}
+fn proc() {
+    let x = 1
+    x
+}
+fn procUnit() { () }
+let inc: (Int) -> Int = { x -> x + 1 }
+let zero: Int = Counter.ZERO
+let u: Unit = proc()
+procUnit()
+let two: Int = inc(1)
+"#;
+    let syntax = parse_program(valid).unwrap();
+    let arena = HirArena::new();
+    lower_to_hir(&arena, &syntax, None).expect("typed functions, self, lambdas, and Unit procedures compile");
 }
 
 #[test]
