@@ -376,3 +376,201 @@ fn scroll_is_clamped_and_contained_even_at_edge() {
     w.trigger(scroll(MouseScrollUnit::Pixel, -10.));
     assert_eq!(w.get::<ScrollPosition>(root).unwrap().y, 10.);
 }
+
+#[test]
+fn context_menu_uses_compact_borderless_rows_divider_and_hover_highlight() {
+    use crate::theme::{ThemeManager, ThemePreference, colors};
+    use bevy::picking::{
+        cursor::EntityCursor,
+        events::{PointerOut, PointerOver},
+    };
+    use bevy::window::SystemCursorIcon;
+    use context_menu::{
+        CONTEXT_MENU_DARK_BG, CONTEXT_MENU_ICON_SIZE, CONTEXT_MENU_LABEL_SIZE,
+        CONTEXT_MENU_MIN_WIDTH, CONTEXT_MENU_ROW_HEIGHT, CONTEXT_MENU_SHORTCUT_MIN_WIDTH,
+        CONTEXT_MENU_SHORTCUT_SIZE, ContextMenuRow, ContextMenuSeparator,
+    };
+
+    let (mut app, root) = setup();
+    let w = app.world_mut();
+    w.spawn((Window::default(), PrimaryWindow));
+
+    // File-tree style menu without shortcuts stays compact at 164px min width.
+    let compact = spawn_context_menu(
+        w,
+        root,
+        Vec2::splat(20.0),
+        vec![
+            ContextMenuItem::Action {
+                id: "open".into(),
+                label: "Open".into(),
+                shortcut: None,
+                icon: Some(Icon::FileCode),
+                disabled: false,
+                danger: false,
+            },
+            ContextMenuItem::Action {
+                id: "delete".into(),
+                label: "Delete".into(),
+                shortcut: None,
+                icon: Some(Icon::Trash2),
+                disabled: false,
+                danger: true,
+            },
+        ],
+    );
+    let panel_node = w.get::<Node>(compact.panel).unwrap();
+    assert_eq!(panel_node.min_width, px(CONTEXT_MENU_MIN_WIDTH));
+    assert_eq!(panel_node.width, px(CONTEXT_MENU_MIN_WIDTH));
+    assert_eq!(panel_node.padding, UiRect::all(px(4)));
+    assert_eq!(panel_node.row_gap, px(2));
+    assert_eq!(panel_node.border, UiRect::all(px(1)));
+    assert_eq!(panel_node.border_radius, BorderRadius::all(px(5)));
+    assert_eq!(
+        w.get::<BackgroundColor>(compact.panel).unwrap().0,
+        CONTEXT_MENU_DARK_BG
+    );
+    assert_eq!(
+        *w.get::<BorderColor>(compact.panel).unwrap(),
+        BorderColor::all(colors::PANEL_BORDER)
+    );
+    assert!(
+        w.get::<ScrollContainer>(compact.panel).is_none()
+            && w.get::<Children>(compact.panel)
+                .unwrap()
+                .iter()
+                .all(|c| w.get::<ScrollContainer>(c).is_none()),
+        "context menu must not wrap items in a nested scroll container"
+    );
+    dismiss_overlay(w, compact.root, OverlayDismissReason::Programmatic);
+
+    // Code-editor style menu with shortcuts, separator, and hover transitions.
+    let code_menu = spawn_context_menu(
+        w,
+        root,
+        Vec2::splat(24.0),
+        vec![
+            ContextMenuItem::Action {
+                id: "def".into(),
+                label: "Go to Definition".into(),
+                shortcut: Some("Ln 12  F12".into()),
+                icon: Some(Icon::ArrowRight),
+                disabled: false,
+                danger: false,
+            },
+            ContextMenuItem::Separator,
+            ContextMenuItem::Action {
+                id: "del".into(),
+                label: "Delete".into(),
+                shortcut: None,
+                icon: Some(Icon::Trash2),
+                disabled: false,
+                danger: true,
+            },
+        ],
+    );
+    let code_panel_node = w.get::<Node>(code_menu.panel).unwrap();
+    if let Val::Px(width_px) = code_panel_node.width {
+        assert!(width_px >= CONTEXT_MENU_SHORTCUT_MIN_WIDTH);
+    } else {
+        panic!("expected Val::Px width on context menu panel");
+    }
+
+    let children: Vec<Entity> = w.get::<Children>(code_menu.panel).unwrap().to_vec();
+    assert_eq!(children.len(), 3);
+    let (def_row, sep_ent, del_row) = (children[0], children[1], children[2]);
+
+    let row_node = w.get::<Node>(def_row).unwrap();
+    assert_eq!(row_node.height, px(CONTEXT_MENU_ROW_HEIGHT));
+    assert_eq!(row_node.padding, UiRect::horizontal(px(8)));
+    assert_eq!(row_node.column_gap, px(12));
+    assert_eq!(row_node.border, UiRect::default());
+    assert_eq!(row_node.border_radius, BorderRadius::all(px(4)));
+    assert_eq!(w.get::<BackgroundColor>(def_row).unwrap().0, Color::NONE);
+    assert_eq!(
+        w.get::<EntityCursor>(def_row),
+        Some(&EntityCursor::System(SystemCursorIcon::Pointer))
+    );
+    assert!(w.get::<ContextMenuRow>(def_row).is_some());
+
+    // Verify 12px icon, 11.5px primary label, and 10px monospace muted shortcut badge.
+    let row_children: Vec<Entity> = w.get::<Children>(def_row).unwrap().to_vec();
+    assert_eq!(row_children.len(), 2);
+    let left_children: Vec<Entity> = w.get::<Children>(row_children[0]).unwrap().to_vec();
+    assert_eq!(left_children.len(), 2);
+    assert_eq!(
+        w.get::<TextFont>(left_children[0]).unwrap().font_size,
+        FontSize::Px(CONTEXT_MENU_ICON_SIZE)
+    );
+    assert_eq!(
+        w.get::<TextColor>(left_children[0]).unwrap().0,
+        colors::TEXT_PRIMARY
+    );
+    assert_eq!(
+        w.get::<TextFont>(left_children[1]).unwrap().font_size,
+        FontSize::Px(CONTEXT_MENU_LABEL_SIZE)
+    );
+    assert_eq!(
+        w.get::<TextFont>(row_children[1]).unwrap().font_size,
+        FontSize::Px(CONTEXT_MENU_SHORTCUT_SIZE)
+    );
+    assert_eq!(
+        w.get::<TextColor>(row_children[1]).unwrap().0,
+        colors::TEXT_MUTED
+    );
+
+    // Danger action uses ERROR_RED on both icon and label.
+    let del_left: Vec<Entity> = w
+        .get::<Children>(w.get::<Children>(del_row).unwrap()[0])
+        .unwrap()
+        .to_vec();
+    assert_eq!(w.get::<TextColor>(del_left[0]).unwrap().0, colors::ERROR_RED);
+    assert_eq!(w.get::<TextColor>(del_left[1]).unwrap().0, colors::ERROR_RED);
+
+    // Separator is 1px tall with 3px vertical margin and PANEL_BORDER fill.
+    assert!(w.get::<ContextMenuSeparator>(sep_ent).is_some());
+    let sep_node = w.get::<Node>(sep_ent).unwrap();
+    assert_eq!(sep_node.height, px(1));
+    assert_eq!(sep_node.margin, UiRect::vertical(px(3)));
+    assert_eq!(
+        w.get::<BackgroundColor>(sep_ent).unwrap().0,
+        colors::PANEL_BORDER
+    );
+
+    // Hover highlights smoothly to row_hover and resets to Color::NONE on PointerOut.
+    let pointer_loc = Location {
+        target: NormalizedRenderTarget::None {
+            width: 800,
+            height: 600,
+        },
+        position: Vec2::splat(30.0),
+    };
+    w.trigger(PointerOver {
+        entity: def_row,
+        pointer: Pointer::new(PointerId::Mouse, pointer_loc.clone()),
+        hit: HitData::new(def_row, 0.0, None, None),
+    });
+    assert_eq!(
+        w.get::<BackgroundColor>(def_row).unwrap().0,
+        colors::ROW_HOVER
+    );
+    w.trigger(PointerOut {
+        entity: def_row,
+        pointer: Pointer::new(PointerId::Mouse, pointer_loc),
+        hit: HitData::new(def_row, 0.0, None, None),
+    });
+    assert_eq!(w.get::<BackgroundColor>(def_row).unwrap().0, Color::NONE);
+
+    // Bright theme uses palette.panel_bg and palette.panel_border.
+    w.insert_resource(ThemeManager::new(ThemePreference::Bright));
+    let bright_pal = w.resource::<ThemeManager>().active.clone();
+    let bright_menu = spawn_context_menu(w, root, Vec2::splat(20.0), vec![]);
+    assert_eq!(
+        w.get::<BackgroundColor>(bright_menu.panel).unwrap().0,
+        bright_pal.panel_bg
+    );
+    assert_eq!(
+        *w.get::<BorderColor>(bright_menu.panel).unwrap(),
+        BorderColor::all(bright_pal.panel_border)
+    );
+}
