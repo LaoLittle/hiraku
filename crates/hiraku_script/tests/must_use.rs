@@ -79,11 +79,14 @@ fn choose(flag: Bool) -> Int {
     if flag { return answer() }
     answer()
 }
-fn inferredBranch(flag: Bool) {
-    if flag { answer() } else { answer() }
+fn inferredReturnBranch(flag: Bool) {
+    if flag { return answer() } else { return answer() }
 }
 fn branch(flag: Bool) -> Int {
     if flag { answer() } else { answer() }
+}
+fn elseIfBranch(a: Bool, b: Bool) -> Int {
+    if a { answer() } else if b { answer() } else { answer() }
 }
 enum Choice { first, second }
 fn select(choice: Choice) -> Int {
@@ -180,4 +183,65 @@ fn discard() -> Unit { value() }
 stop()
 "#;
     assert_eq!(warnings(source), ["value()"]);
+}
+
+#[test]
+fn unannotated_tail_if_remains_a_statement_and_commits_builders() {
+    let source = r#"
+struct Receipt { id: Int }
+struct Builder { value: Int }
+global var committed: Int = 0
+@:statementCommit
+fn commit(builder: Builder) {
+    committed = committed + builder.value
+}
+fn writeUnit() {}
+fn deleteReceipt() -> Receipt { .{ id: 1 } }
+fn makeBuilder(v: Int) -> Builder { .{ value: v } }
+fn removeSlot(flag: Bool) {
+    if flag { writeUnit() }
+    else { deleteReceipt() }
+}
+fn applyTint(mode: Int) {
+    if mode == 1 {
+        makeBuilder(2)
+    } else if mode == 2 {
+        makeBuilder(3)
+    }
+}
+fn applyEither(flag: Bool) {
+    if flag { makeBuilder(5) } else { makeBuilder(7) }
+}
+removeSlot(true)
+removeSlot(false)
+applyTint(1)
+applyTint(2)
+applyEither(true)
+applyEither(false)
+"#;
+    assert!(warnings(source).is_empty());
+
+    let program = parse_program(source).unwrap();
+    let bytecode = compile_with_manifest(&program, 0, &manifest()).unwrap();
+    let mut vm = hiraku_script::Vm::new(bytecode).unwrap();
+    while !matches!(
+        vm.step().unwrap(),
+        Some(hiraku_script::VmEvent::Completed(_))
+    ) {}
+    assert_eq!(
+        vm.global("committed"),
+        Some(hiraku_script::Value::Int(2 + 3 + 5 + 7))
+    );
+}
+
+#[test]
+fn unannotated_tail_if_warns_on_discarded_must_use_values() {
+    let source = r#"
+@:mustUse
+fn answer() -> Int { 42 }
+fn inferredBranch(flag: Bool) {
+    if flag { answer() } else { answer() }
+}
+"#;
+    assert_eq!(warnings(source), ["answer()", "answer()"]);
 }

@@ -1773,10 +1773,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                     kind: HirStmtKind::Expr(value),
                     span: expression.span,
                 }) as &HirStmt<'hir>);
-            } else if let Some(statement) = self.lower_statement_in_position(
-                statement,
-                StatementPosition::callable(index + 1 == block.statements.len()),
-            ) {
+            } else if let Some(statement) = self.lower_statement(statement) {
                 statements.push(statement);
             }
         }
@@ -2256,7 +2253,8 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                         condition.span,
                     );
                 }
-                let return_tail = position == StatementPosition::Return && else_block.is_some();
+                let return_tail = position == StatementPosition::Return
+                    && has_complete_else(else_block.as_ref());
                 let then_block = self.lower_refined_block(then_block, truthy, return_tail);
                 let else_block = else_block
                     .as_ref()
@@ -7183,6 +7181,16 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
             message: message.into(),
             span,
         });
+    }
+}
+
+fn has_complete_else(else_block: Option<&Block>) -> bool {
+    let Some(block) = else_block else {
+        return false;
+    };
+    match block.statements.as_slice() {
+        [Stmt::If { else_block, .. }] => has_complete_else(else_block.as_ref()),
+        _ => true,
     }
 }
 
