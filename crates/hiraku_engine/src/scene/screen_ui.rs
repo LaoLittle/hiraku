@@ -852,28 +852,58 @@ pub(crate) fn recompose_screen_ui(
                 composition.renderer.clone()
             };
             if renderer.requires_io() {
-                if !retained { commands.entity(root).insert(RetainedProjection); }
-                if !crate::storage::storage_ready() { continue; }
-                match recomposition::PendingRecomposition::start(
-                    generation, &local.0, renderer.clone(), textures.clone(), terms.clone(),
-                ) {
-                    Ok(job) => { jobs.pending.insert(root, job); }
-                    Err(error) => {
-                        composition.rendered = local.0.clone();
-                        composition.renderer = renderer.failed_render();
-                        crate::script::emit_ui_diagnostic("UI recomposition failed", Some(&composition.renderer.path), &error);
+                let mut cached_screen = None;
+                if renderer.can_try_sync_cached_recompose()
+                    && matches!(
+                        hiraku_storage::runtime_status(),
+                        hiraku_storage::RuntimeStorageStatus::Ready
+                            | hiraku_storage::RuntimeStorageStatus::Writing
+                    )
+                {
+                    match renderer.render_cached(&local.0, &textures, &terms) {
+                        Ok(screen) => {
+                            composition.rendered = local.0.clone();
+                            cached_screen = Some(screen);
+                        }
+                        Err(crate::script::ui::UiVmError::Preparing) => {}
+                        Err(error) => {
+                            composition.rendered = local.0.clone();
+                            composition.renderer = renderer.failed_render();
+                            error.report_property(&format!(
+                                "UI recomposition failed in `{}`",
+                                composition.renderer.path
+                            ));
+                            continue;
+                        }
                     }
                 }
-                continue;
-            }
-            // A failed input is attempted only once; leave its visible subtree.
-            composition.rendered = local.0.clone();
-            match renderer.render(&local.0, &textures, &terms) {
-                Ok(screen) => screen,
-                Err(error) => {
-                    composition.renderer = renderer.failed_render();
-                    error.report_property(&format!("UI recomposition failed in `{}`", composition.renderer.path));
+                if let Some(screen) = cached_screen {
+                    screen
+                } else {
+                    if !retained { commands.entity(root).insert(RetainedProjection); }
+                    if !crate::storage::storage_ready() { continue; }
+                    match recomposition::PendingRecomposition::start(
+                        generation, &local.0, renderer.clone(), textures.clone(), terms.clone(),
+                    ) {
+                        Ok(job) => { jobs.pending.insert(root, job); }
+                        Err(error) => {
+                            composition.rendered = local.0.clone();
+                            composition.renderer = renderer.failed_render();
+                            crate::script::emit_ui_diagnostic("UI recomposition failed", Some(&composition.renderer.path), &error);
+                        }
+                    }
                     continue;
+                }
+            } else {
+                // A failed input is attempted only once; leave its visible subtree.
+                composition.rendered = local.0.clone();
+                match renderer.render(&local.0, &textures, &terms) {
+                    Ok(screen) => screen,
+                    Err(error) => {
+                        composition.renderer = renderer.failed_render();
+                        error.report_property(&format!("UI recomposition failed in `{}`", composition.renderer.path));
+                        continue;
+                    }
                 }
             }
         };
@@ -1767,3 +1797,376 @@ mod dependency_tests;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod sync_profile_recompose_tests {
+    use super::*;
+    use crate::{
+        script::ui::{UiContext, evaluate_ui_component_named_with_args},
+        state::StoredValue,
+    };
+    use std::path::PathBuf;
+
+    struct IsolatedStorageGuard {
+        root: PathBuf,
+        previous: PathBuf,
+    }
+
+    impl Drop for IsolatedStorageGuard {
+        fn drop(&mut self) {
+            let _ = futures_lite::future::block_on(hiraku_storage::wait_for_durability());
+            let _ = std::env::set_current_dir(&self.previous);
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn setup_recompose_app() -> App {
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, bevy::asset::AssetPlugin::default()))
+            .init_resource::<TextureCatalog>()
+            .init_resource::<TermCatalog>()
+            .init_resource::<UiStyle>()
+            .init_resource::<UiModels>()
+            .init_resource::<crate::input::HirakuTextFocus>()
+            .insert_resource(UiFonts {
+                regular: Handle::default(),
+                _fonts: vec![],
+            })
+            .add_systems(Update, recompose_screen_ui);
+        app
+    }
+
+    fn texts_for_root(app: &mut App) -> Vec<String> {
+        let mut query = app.world_mut().query::<&Text>();
+        query
+            .iter(app.world())
+            .map(|text| text.0.clone())
+            .collect()
+    }
+
+    fn spawn_screen(app: &mut App, source: &str) -> Entity {
+        let screen = evaluate_ui_component_named_with_args(
+            "memory://profile_sync.hks",
+            source,
+            UiContext::default(),
+            &TextureCatalog::default(),
+            &TermCatalog::default(),
+            &[StoredValue::Map(BTreeMap::new())],
+        )
+        .expect("screen evaluates");
+        let renderer = screen.composition.expect("composition");
+        app.world_mut()
+            .spawn((
+                Node::default(),
+                crate::scene::widgets::UiLocalState(renderer.globals.clone()),
+                ScreenComposition {
+                    rendered: renderer.globals.clone(),
+                    renderer,
+                },
+            ))
+            .id()
+    }
+
+    fn run_isolated(env_key: &str, test_fn: &str, body: impl FnOnce()) {
+        if std::env::var_os(env_key).is_none() {
+            let exact = format!(
+                "{}::{test_fn}",
+                module_path!().split_once("::").unwrap().1
+            );
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &exact, "--nocapture", "--test-threads=1"])
+                .env(env_key, "1")
+                .status()
+                .expect("spawn isolated sync profile recompose test");
+            assert!(status.success(), "isolated test `{exact}` failed");
+            return;
+        }
+        let root = std::env::temp_dir()
+            .join(format!("hiraku-sync-profile-recompose-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("saves")).unwrap();
+        let previous = std::env::current_dir().unwrap();
+        std::env::set_current_dir(&root).unwrap();
+        let _guard = IsolatedStorageGuard {
+            root: root.clone(),
+            previous,
+        };
+        crate::storage::set_storage_base_path(Some(root));
+        crate::storage::initialize_runtime_storage_for_namespace("sync-profile-recompose-test");
+        body();
+    }
+
+    #[test]
+    fn profile_read_screen_recomposes_synchronously_when_warm_even_while_storage_writing() {
+        run_isolated(
+            "HIRAKU_SYNC_PROFILE_WARM_CHILD",
+            "profile_read_screen_recomposes_synchronously_when_warm_even_while_storage_writing",
+            || {
+                crate::storage::profile::warm().expect("warm profile cache");
+                crate::storage::profile::write_object(
+                    "label",
+                    &hiraku_script::Value::String("initial".into()),
+                    &Default::default(),
+                )
+                .expect("write initial label");
+
+                let mut app = setup_recompose_app();
+                let root = spawn_screen(
+                    &mut app,
+                    r#"
+                    global var step = 0
+                    canvas {
+                        let label = profile.read("label") ?: "missing"
+                        if step > 0 {
+                            text("1:${label}")
+                        } else {
+                            text("0:${label}")
+                        }
+                    }
+                    "#,
+                );
+
+                // Hold a RuntimeActivity lease so `storage_ready()` is `false` (`Writing`),
+                // matching the state during background `fsync` or async storage activity.
+                let lease = hiraku_storage::begin_runtime_activity().expect("activity lease");
+                assert!(
+                    !crate::storage::storage_ready(),
+                    "storage_ready() must be false while RuntimeActivity lease is active"
+                );
+
+                // 1. Update profile in RAM while storage is busy writing: must commit in 1 frame.
+                crate::storage::profile::write_object(
+                    "label",
+                    &hiraku_script::Value::String("updated".into()),
+                    &Default::default(),
+                )
+                .expect("write updated label");
+                app.world_mut()
+                    .resource_mut::<UiModels>()
+                    .invalidate_service("profile");
+                app.update();
+
+                assert!(
+                    !crate::storage::storage_ready(),
+                    "lease is still held during in-frame recomposition"
+                );
+                assert!(
+                    app.world().get::<RetainedProjection>(root).is_none(),
+                    "warm profile.read recomposition must not spawn PendingRecomposition"
+                );
+                assert_eq!(texts_for_root(&mut app), vec!["0:updated".to_string()]);
+
+                // 2. Toggle local structural state while storage is still busy writing: also 1 frame.
+                app.world_mut()
+                    .get_mut::<crate::scene::widgets::UiLocalState>(root)
+                    .unwrap()
+                    .0
+                    .insert("profile_sync.step".into(), hiraku_script::Value::Int(1));
+                app.update();
+
+                assert!(
+                    app.world().get::<RetainedProjection>(root).is_none(),
+                    "local state toggle on profile.read screen must recompose synchronously"
+                );
+                assert_eq!(texts_for_root(&mut app), vec!["1:updated".to_string()]);
+
+                // 3. Real runtime error (type mismatch) on warm cache reports failure cleanly
+                //    without leaving RetainedProjection stuck.
+                crate::storage::profile::write_object(
+                    "bad_num",
+                    &hiraku_script::Value::String("not-an-int".into()),
+                    &Default::default(),
+                )
+                .expect("write mismatched type");
+                let bad_root = spawn_screen(
+                    &mut app,
+                    r#"
+                    global var trigger = false
+                    canvas {
+                        if trigger {
+                            let n: Int = profile.read("bad_num") ?: 0
+                            text("${n}")
+                        }
+                    }
+                    "#,
+                );
+                app.world_mut()
+                    .get_mut::<crate::scene::widgets::UiLocalState>(bad_root)
+                    .unwrap()
+                    .0
+                    .insert("profile_sync.trigger".into(), hiraku_script::Value::Bool(true));
+                app.update();
+                assert!(
+                    app.world().get::<RetainedProjection>(bad_root).is_none(),
+                    "real render_cached errors must not fall back to async PendingRecomposition"
+                );
+
+                drop(lease);
+            },
+        );
+    }
+
+    #[test]
+    fn cold_profile_cache_falls_back_cleanly_to_async_recomposition() {
+        run_isolated(
+            "HIRAKU_SYNC_PROFILE_COLD_CHILD",
+            "cold_profile_cache_falls_back_cleanly_to_async_recomposition",
+            || {
+                crate::storage::profile::warm().expect("warm profile");
+                crate::storage::profile::write_object(
+                    "label",
+                    &hiraku_script::Value::String("from-disk".into()),
+                    &Default::default(),
+                )
+                .expect("write profile");
+                futures_lite::future::block_on(hiraku_storage::wait_for_durability())
+                    .expect("profile flush durable");
+
+                let mut app = setup_recompose_app();
+                let root = spawn_screen(
+                    &mut app,
+                    r#"
+                    global var show = false
+                    canvas {
+                        if show {
+                            text(profile.read("label") ?: "missing")
+                        }
+                    }
+                    "#,
+                );
+
+                // Force a genuinely cold profile cache (`cached_record` -> `WouldBlock` -> `Preparing`).
+                crate::storage::profile::invalidate_cache_for_test();
+                assert!(crate::storage::storage_ready());
+                app.world_mut()
+                    .get_mut::<crate::scene::widgets::UiLocalState>(root)
+                    .unwrap()
+                    .0
+                    .insert("profile_sync.show".into(), hiraku_script::Value::Bool(true));
+
+                // Frame 1: `render_cached` returns `Preparing` and falls back to `PendingRecomposition`.
+                app.update();
+                assert!(
+                    app.world().get::<RetainedProjection>(root).is_some(),
+                    "cold cache must gracefully fall back to PendingRecomposition"
+                );
+                assert!(
+                    texts_for_root(&mut app).is_empty(),
+                    "old subtree stays mounted until async recomposition completes"
+                );
+
+                // Pump frames until the background worker warms the cache and commits the tree.
+                let mut completed = false;
+                for _ in 0..200 {
+                    std::thread::sleep(Duration::from_millis(5));
+                    app.update();
+                    if app.world().get::<RetainedProjection>(root).is_none()
+                        && texts_for_root(&mut app) == vec!["from-disk".to_string()]
+                    {
+                        completed = true;
+                        break;
+                    }
+                }
+                assert!(
+                    completed,
+                    "async fallback must complete and install the new tree (texts={:?})",
+                    texts_for_root(&mut app)
+                );
+
+                // Now that the async worker warmed the cache, the next toggle is synchronous in 1 frame.
+                let lease = hiraku_storage::begin_runtime_activity().expect("activity lease");
+                app.world_mut()
+                    .get_mut::<crate::scene::widgets::UiLocalState>(root)
+                    .unwrap()
+                    .0
+                    .insert("profile_sync.show".into(), hiraku_script::Value::Bool(false));
+                app.update();
+                assert!(app.world().get::<RetainedProjection>(root).is_none());
+                assert!(texts_for_root(&mut app).is_empty());
+                drop(lease);
+            },
+        );
+    }
+
+    #[test]
+    fn mutating_profile_write_and_storage_queries_in_composition_stay_async() {
+        run_isolated(
+            "HIRAKU_SYNC_PROFILE_ASYNC_ONLY_CHILD",
+            "mutating_profile_write_and_storage_queries_in_composition_stay_async",
+            || {
+                crate::storage::profile::warm().expect("warm profile");
+                let mut app = setup_recompose_app();
+
+                let writer_root = spawn_screen(
+                    &mut app,
+                    r#"
+                    global var step = 0
+                    canvas {
+                        if step > 0 {
+                            profile.write("written_in_comp", step)
+                            text("wrote:${step}")
+                        }
+                    }
+                    "#,
+                );
+                let storage_root = spawn_screen(
+                    &mut app,
+                    r#"
+                    global var step = 0
+                    canvas {
+                        if step > 0 {
+                            if storage.exists("slot1") { text("occupied") } else { text("empty") }
+                        }
+                    }
+                    "#,
+                );
+
+                // While storage is busy (`!storage_ready()`), neither screen may recompose synchronously.
+                let lease = hiraku_storage::begin_runtime_activity().expect("activity lease");
+                for root in [writer_root, storage_root] {
+                    app.world_mut()
+                        .get_mut::<crate::scene::widgets::UiLocalState>(root)
+                        .unwrap()
+                        .0
+                        .insert("profile_sync.step".into(), hiraku_script::Value::Int(1));
+                }
+                app.update();
+                assert!(
+                    app.world().get::<RetainedProjection>(writer_root).is_some(),
+                    "profile.write in composition must stay on async path"
+                );
+                assert!(
+                    app.world().get::<RetainedProjection>(storage_root).is_some(),
+                    "storage.exists in composition must stay on async path"
+                );
+                assert!(
+                    texts_for_root(&mut app).is_empty(),
+                    "neither async screen should commit while storage_ready() is false"
+                );
+
+                // Releasing the lease allows both to start `PendingRecomposition` on frame 1
+                // (still async, not committed on the start frame), then finish on subsequent frames.
+                drop(lease);
+                assert!(crate::storage::storage_ready());
+                app.update();
+                assert!(app.world().get::<RetainedProjection>(writer_root).is_some());
+                assert!(app.world().get::<RetainedProjection>(storage_root).is_some());
+
+                let mut completed = false;
+                for _ in 0..200 {
+                    std::thread::sleep(Duration::from_millis(5));
+                    app.update();
+                    if app.world().get::<RetainedProjection>(writer_root).is_none()
+                        && app.world().get::<RetainedProjection>(storage_root).is_none()
+                    {
+                        completed = true;
+                        break;
+                    }
+                }
+                assert!(completed, "both async recompositions must complete");
+                let mut texts = texts_for_root(&mut app);
+                texts.sort();
+                assert_eq!(texts, vec!["empty".to_string(), "wrote:1".to_string()]);
+            },
+        );
+    }
+}

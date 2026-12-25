@@ -374,14 +374,38 @@ impl UiComposition {
             .is_some_and(|(_, relative)| relative == allowed)
     }
 
+    fn is_io_native_call(name: &str) -> bool {
+        name.starts_with("profile.")
+            || matches!(
+                name,
+                "storage.exists" | "storage.thumbnail" | "storage.problem" | "storage.details"
+            )
+    }
+
     pub(crate) fn requires_io(&self) -> bool {
-        self.document.plan.composition_native_calls.iter().any(|name| {
-            name.starts_with("profile.")
-                || matches!(
-                    name.as_str(),
-                    "storage.exists" | "storage.thumbnail" | "storage.problem" | "storage.details"
-                )
-        })
+        self.document
+            .plan
+            .composition_native_calls
+            .iter()
+            .any(|name| Self::is_io_native_call(name))
+    }
+
+    /// True when composition-time I/O consists solely of read-only `profile.read_raw`
+    /// queries, which can be satisfied synchronously from `profile`'s RAM cache
+    /// without waiting for background write durability or spawning an async worker.
+    pub(crate) fn can_try_sync_cached_recompose(&self) -> bool {
+        let mut saw_profile_read = false;
+        for name in &self.document.plan.composition_native_calls {
+            if !Self::is_io_native_call(name) {
+                continue;
+            }
+            if name == "profile.read_raw" {
+                saw_profile_read = true;
+            } else {
+                return false;
+            }
+        }
+        saw_profile_read
     }
 
     pub(crate) fn observes_service(&self, service: &str) -> bool {
@@ -478,6 +502,37 @@ impl UiComposition {
         textures: &TextureCatalog,
         terms: &TermCatalog,
     ) -> Result<ScreenSpec, UiVmError> {
+        self.render_with_read_mode(
+            globals,
+            textures,
+            terms,
+            crate::storage::ui_queries::ReadMode::Blocking,
+        )
+    }
+
+    /// Attempts a zero-I/O synchronous render using `ReadMode::Cached`.
+    /// Returns `Err(UiVmError::Preparing)` if any cached query misses (`WouldBlock`).
+    pub(crate) fn render_cached(
+        &self,
+        globals: &BTreeMap<String, Value>,
+        textures: &TextureCatalog,
+        terms: &TermCatalog,
+    ) -> Result<ScreenSpec, UiVmError> {
+        self.render_with_read_mode(
+            globals,
+            textures,
+            terms,
+            crate::storage::ui_queries::ReadMode::Cached,
+        )
+    }
+
+    fn render_with_read_mode(
+        &self,
+        globals: &BTreeMap<String, Value>,
+        textures: &TextureCatalog,
+        terms: &TermCatalog,
+        read_mode: crate::storage::ui_queries::ReadMode,
+    ) -> Result<ScreenSpec, UiVmError> {
         let symbols = &self.document.program.modules[self.document.entry.0 as usize]
             .execution_bytecode()
             .symbols;
@@ -509,6 +564,7 @@ impl UiComposition {
         let materialize_program = self.document.program.clone();
         let mut context =
             UiVmContext::new(self.values.clone(), terms.clone()).with_navigation_origin(&self.path);
+        context.read_mode = read_mode;
         context.profile_reads = Some(Default::default());
         context.manifest = Some(self.document.program.native_manifest.clone());
         context.program = Some(self.document.program.clone());
@@ -1303,7 +1359,10 @@ fn collect_nodes(
             committed_node = context.next_node;
         },
     )
-    .map_err(|error| UiVmError::Runtime(error.to_string()))?;
+    .map_err(|error| match error {
+        hiraku_ui::CompositionError::Native(NativeError::WouldBlock) => UiVmError::Preparing,
+        error => UiVmError::Runtime(error.to_string()),
+    })?;
     for (name, value) in state {
         if context.library_names.contains(&name) {
             context.library_globals.insert(name, value);
@@ -1598,4 +1657,163 @@ pub(crate) fn evaluate_ui_reactive_binding(
     models: &crate::ui::UiModels,
 ) -> Result<Value, UiVmError> {
     UiPropertyEvaluator::default().evaluate(binding, models)
+}
+
+#[cfg(test)]
+mod sync_cached_recompose_tests {
+    use super::*;
+    use crate::ui::ScreenNode;
+
+    fn mount(source: &str) -> ScreenSpec {
+        evaluate_ui_component_named_with_args(
+            "memory://sync_cached.hks",
+            source,
+            UiContext::default(),
+            &TextureCatalog::default(),
+            &TermCatalog::default(),
+            &[StoredValue::Map(BTreeMap::new())],
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn can_try_sync_cached_recompose_matches_only_readonly_profile_reads() {
+        let pure = mount(r#"global var n = 0; canvas { if n > 0 { text("hi") } }"#)
+            .composition
+            .unwrap();
+        assert!(!pure.requires_io());
+        assert!(!pure.can_try_sync_cached_recompose());
+
+        let callback_only = mount(
+            r#"
+            global var n = 0
+            canvas {
+                button { text("save") }.onClick { profile.write("n", n) }
+            }
+            "#,
+        )
+        .composition
+        .unwrap();
+        assert!(!callback_only.requires_io());
+        assert!(!callback_only.can_try_sync_cached_recompose());
+
+        let readonly_profile = mount(
+            r#"
+            global var show = false
+            canvas { if show { text(profile.read("lang") ?: "en") } }
+            "#,
+        )
+        .composition
+        .unwrap();
+        assert!(readonly_profile.requires_io());
+        assert!(readonly_profile.can_try_sync_cached_recompose());
+
+        let mutating_profile = mount(
+            r#"
+            global var show = false
+            canvas {
+                if show {
+                    profile.write("lang", "ja")
+                    text(profile.read("lang") ?: "en")
+                }
+            }
+            "#,
+        )
+        .composition
+        .unwrap();
+        assert!(mutating_profile.requires_io());
+        assert!(!mutating_profile.can_try_sync_cached_recompose());
+
+        for storage_expr in [
+            r#"storage.exists("slot1")"#,
+            r#"storage.thumbnail("slot1") != null"#,
+            r#"storage.problem("slot1") != null"#,
+            r#"storage.details("slot1").title != """#,
+        ] {
+            let source = format!(
+                r#"
+                global var show = false
+                canvas {{
+                    if show {{
+                        let _ = profile.read("lang") ?: "en"
+                        if {storage_expr} {{ text("yes") }}
+                    }}
+                }}
+                "#
+            );
+            let comp = mount(&source).composition.unwrap();
+            assert!(comp.requires_io(), "{storage_expr} requires IO");
+            assert!(
+                !comp.can_try_sync_cached_recompose(),
+                "{storage_expr} must stay on async IO path"
+            );
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn render_cached_returns_preparing_when_cold_and_succeeds_when_warm() {
+        const CHILD: &str = "HIRAKU_UI_RENDER_CACHED_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let root = std::env::temp_dir()
+                .join(format!("hiraku-ui-render-cached-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir(&root).unwrap();
+            let test = format!(
+                "{}::render_cached_returns_preparing_when_cold_and_succeeds_when_warm",
+                module_path!().split_once("::").unwrap().1
+            );
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &test, "--nocapture"])
+                .current_dir(&root)
+                .env(CHILD, "1")
+                .status();
+            let _ = std::fs::remove_dir_all(&root);
+            assert!(status.unwrap().success());
+            return;
+        }
+
+        let initial = mount(
+            r#"
+            global var show = false
+            canvas {
+                if show {
+                    text(profile.read("greeting") ?: "fallback")
+                }
+            }
+            "#,
+        )
+        .composition
+        .unwrap();
+        assert!(initial.can_try_sync_cached_recompose());
+
+        // Cold cache must return Preparing (WouldBlock) without blocking or erroring.
+        crate::storage::profile::invalidate_cache_for_test();
+        let local = BTreeMap::from([("sync_cached.show".into(), Value::Bool(true))]);
+        let cold = initial.render_cached(
+            &local,
+            &TextureCatalog::default(),
+            &TermCatalog::default(),
+        );
+        assert!(
+            matches!(cold, Err(UiVmError::Preparing)),
+            "expected Preparing on cold profile cache, got {cold:?}"
+        );
+
+        // Warm cache + write succeeds synchronously in-frame and records profile reads.
+        crate::storage::profile::warm().unwrap();
+        crate::storage::profile::write_object(
+            "greeting",
+            &Value::String("hello-cached".into()),
+            &Default::default(),
+        )
+        .unwrap();
+        let warm = initial
+            .render_cached(&local, &TextureCatalog::default(), &TermCatalog::default())
+            .expect("warm profile cache must render synchronously");
+        assert!(
+            matches!(&warm.children[..], [ScreenNode::Text(node)] if node.text == "hello-cached"),
+            "unexpected children: {:?}",
+            warm.children
+        );
+    }
 }

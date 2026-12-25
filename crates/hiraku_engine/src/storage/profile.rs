@@ -100,6 +100,11 @@ pub(crate) fn warm() -> Result<(), StorageError> {
     with_document(backend(), |_, _, _| Ok(()))
 }
 
+#[cfg(test)]
+pub(crate) fn invalidate_cache_for_test() {
+    backend().invalidate_cache();
+}
+
 /// A UI frame never waits for a writer, a cold read, or document decoding.
 pub(super) fn cached_record(
     store: &PlatformStorage,

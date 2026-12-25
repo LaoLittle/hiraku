@@ -69,6 +69,11 @@ pub(crate) fn prepare_from_vfs_with_storage(
     let printer = recover(vfs.printer_settings(), "failed to read printer settings", &mut diagnostics);
     let fonts = recover(vfs.load_font_paths(), "failed to enumerate fonts directory:", &mut diagnostics);
     let characters = recover(load_character_catalog(vfs), "failed to load character catalog", &mut diagnostics);
+    // When `storage_root` is `None` (normal startup and same-project restarts),
+    // `ACTIVE_STORAGE_BASE` is already configured so we warm the profile cache
+    // here unconditionally. Project switches pass `Some(root)` on a background
+    // compile thread before `ACTIVE_STORAGE_BASE` switches; `apply_reloaded_world`
+    // and `rollback_failed_switch` warm the profile right after switching roots.
     if storage_root.is_none()
         && let Err(error) = crate::storage::profile::warm()
     {
