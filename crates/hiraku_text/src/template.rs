@@ -388,4 +388,50 @@ mod tests {
             assert!(Template::parse(source).is_err(), "template should reject {source:?}");
         }
     }
+
+    #[test]
+    fn list_and_enum_prefixed_templates_extract_id_and_env_paths_cleanly() {
+        let choice = Template::parse("- Attack #env.target.name (#env.dmg DMG)#id[choice.attack]")
+            .expect("list-prefixed template with id and env");
+        assert_eq!(choice.source(), "- Attack #env.target.name (#env.dmg DMG)");
+        assert_eq!(
+            choice.id(),
+            Some(&TextIdSpec::Explicit("choice.attack".into()))
+        );
+        assert_eq!(
+            choice.env_paths().collect::<Vec<_>>(),
+            ["target.name", "dmg"]
+        );
+        let snap = snapshot([
+            ("target.name", TextValue::String("Slime".into())),
+            ("dmg", TextValue::Int(42)),
+        ]);
+        assert_eq!(
+            choice.render(&snap).expect("render list choice").text,
+            "- Attack Slime (42 DMG)"
+        );
+
+        let ep = Template::parse("01. *#env.chapter.title*#id[ep.01]")
+            .expect("zero-padded enum template with id and env");
+        assert_eq!(ep.source(), "01. *#env.chapter.title*");
+        assert_eq!(ep.id(), Some(&TextIdSpec::Explicit("ep.01".into())));
+        assert_eq!(ep.env_paths().collect::<Vec<_>>(), ["chapter.title"]);
+        let ep_snap = snapshot([("chapter.title", TextValue::String("夏日重现".into()))]);
+        let ep_doc = ep.render(&ep_snap).expect("render ep");
+        assert_eq!(ep_doc.text, "01. 夏日重现");
+        assert!(!ep_doc.styles[0].bold);
+        assert!(ep_doc.styles[4].bold);
+
+        let term = Template::parse("/ HP: #color(red)[#env.hp] / #env.max_hp#id[hud.hp]")
+            .expect("term-item template");
+        assert_eq!(term.id(), Some(&TextIdSpec::Explicit("hud.hp".into())));
+        assert_eq!(term.env_paths().collect::<Vec<_>>(), ["hp", "max_hp"]);
+        let term_snap = snapshot([("hp", TextValue::Int(10)), ("max_hp", TextValue::Int(100))]);
+        let term_doc = term.render(&term_snap).expect("render term");
+        assert_eq!(term_doc.text, "/ HP: 10 / 100");
+        assert_eq!(term_doc.styles[6].color, Some([0xff, 0x41, 0x36, 0xff]));
+
+        // Nested `#id[...]` inside styled spans within a list item must still be rejected!
+        assert!(Template::parse("- *你好#id[k]*").is_err());
+    }
 }

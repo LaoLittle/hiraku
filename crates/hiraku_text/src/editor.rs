@@ -114,10 +114,10 @@ const TEMPLATE_COMMANDS: &[TemplateCommandDoc] = &[
     },
     TemplateCommandDoc {
         name: "color",
-        signature: "#color(\"#RRGGBB\")[body]",
+        signature: "#color(color)[body]",
         insert_text: "color(\"#\")[]",
         detail: "Inline text color",
-        doc: "Overrides the text color for `body` using `#RRGGBB` or `#RRGGBBAA` hex notation.",
+        doc: "Overrides the text color for `body` using `#RRGGBB[AA]` hex notation or a Typst color (`red`, `rgb(...)`, `luma(...)`, `oklab(...)`, `oklch(...)`).",
     },
     TemplateCommandDoc {
         name: "family",
@@ -191,10 +191,115 @@ const TEMPLATE_COMMANDS: &[TemplateCommandDoc] = &[
     },
     TemplateCommandDoc {
         name: "text",
-        signature: "#text(value)",
+        signature: "#text(size: ..., fill: ..., font: ..., weight: ..., style: ..., baseline: ...)[body]",
         insert_text: "text()",
-        detail: "Render scalar or content",
-        doc: "Converts a scalar value or content expression to inline text.",
+        detail: "Styled inline text or scalar conversion",
+        doc: "Styles `body` (`fill`, `font`, `weight`, `style`, relative `size`, `baseline`) or converts a single scalar/symbol argument to inline text.",
+    },
+    TemplateCommandDoc {
+        name: "list",
+        signature: "#list(..items, marker: \"• \", indent: \"\")",
+        insert_text: "list([])",
+        detail: "Explicit bullet list",
+        doc: "Renders variadic items prefixed by `indent + marker` on separate lines.",
+    },
+    TemplateCommandDoc {
+        name: "enum",
+        signature: "#enum(..items, start: 1, numbering: \"1.\", indent: \"\")",
+        insert_text: "enum([])",
+        detail: "Explicit numbered list",
+        doc: "Renders variadic numbered items (`\"1.\"`, zero-padded `\"01.\"`, `\"1)\"`, `\"a.\"`, `\"I.\"`) on separate lines.",
+    },
+    TemplateCommandDoc {
+        name: "sub",
+        signature: "#sub[body]",
+        insert_text: "sub[]",
+        detail: "Subscript text",
+        doc: "Renders `body` at reduced font scale (`0.7em`) with a downward baseline shift (`+0.2em`).",
+    },
+    TemplateCommandDoc {
+        name: "super",
+        signature: "#super[body]",
+        insert_text: "super[]",
+        detail: "Superscript text",
+        doc: "Renders `body` at reduced font scale (`0.7em`) with an upward baseline shift (`-0.35em`).",
+    },
+    TemplateCommandDoc {
+        name: "highlight",
+        signature: "#highlight(fill: color)[body]",
+        insert_text: "highlight[]",
+        detail: "Inline background highlight",
+        doc: "Highlights `body` with an inline background color (defaulting to soft yellow `#fffd11a0`).",
+    },
+    TemplateCommandDoc {
+        name: "overline",
+        signature: "#overline[body]",
+        insert_text: "overline[]",
+        detail: "Overline decoration",
+        doc: "Draws an overline above `body`.",
+    },
+    TemplateCommandDoc {
+        name: "smallcaps",
+        signature: "#smallcaps[body]",
+        insert_text: "smallcaps[]",
+        detail: "Small capitals",
+        doc: "Styles lowercase letters in `body` as small capitals while preserving original text characters.",
+    },
+    TemplateCommandDoc {
+        name: "upper",
+        signature: "#upper[body]",
+        insert_text: "upper[]",
+        detail: "Uppercase transform",
+        doc: "Transforms text inside `body` to uppercase while preserving nested styles and ruby.",
+    },
+    TemplateCommandDoc {
+        name: "lower",
+        signature: "#lower[body]",
+        insert_text: "lower[]",
+        detail: "Lowercase transform",
+        doc: "Transforms text inside `body` to lowercase while preserving nested styles and ruby.",
+    },
+    TemplateCommandDoc {
+        name: "h",
+        signature: "#h(amount)",
+        insert_text: "h(1em)",
+        detail: "Inline horizontal spacing",
+        doc: "Inserts proportional Unicode inline spacing (`1em`, `0.5em`, `0.2em`, or an integer space count).",
+    },
+    TemplateCommandDoc {
+        name: "rgb",
+        signature: "#rgb(\"#RRGGBB\") / #rgb(r, g, b, a)",
+        insert_text: "rgb(\"#\")",
+        detail: "sRGB color constructor",
+        doc: "Constructs an sRGB color from a hex string or 3–4 integer (`0..=255`), percentage (`0%..=100%`), or float (`0.0..=1.0`) channels.",
+    },
+    TemplateCommandDoc {
+        name: "luma",
+        signature: "#luma(lightness)",
+        insert_text: "luma()",
+        detail: "Grayscale color constructor",
+        doc: "Constructs a grayscale color from lightness (and optional alpha).",
+    },
+    TemplateCommandDoc {
+        name: "oklab",
+        signature: "#oklab(l, a, b, alpha)",
+        insert_text: "oklab()",
+        detail: "Oklab perceptual color",
+        doc: "Constructs a perceptual Oklab color and converts it to sRGB.",
+    },
+    TemplateCommandDoc {
+        name: "oklch",
+        signature: "#oklch(l, c, h, alpha)",
+        insert_text: "oklch()",
+        detail: "Oklch perceptual color",
+        doc: "Constructs a perceptual Oklch color (`h` in `deg` or `rad`) and converts it to sRGB.",
+    },
+    TemplateCommandDoc {
+        name: "sym",
+        signature: "#sym.<name>",
+        insert_text: "sym.",
+        detail: "Typst Unicode symbol module",
+        doc: "Inserts a named Typst Unicode symbol such as `#sym.dash.em`, `#sym.heart`, `#sym.music`, or `#sym.dots`.",
     },
 ];
 
@@ -268,7 +373,17 @@ pub fn template_hover_target(source: &str, byte_offset: usize) -> Option<Templat
             end: span.end,
         }),
         TemplateHighlightKind::Command => {
-            let name = text.strip_prefix('#').unwrap_or(text);
+            let inner = text
+                .strip_prefix("#(")
+                .and_then(|s| s.strip_suffix(')'))
+                .or_else(|| text.strip_prefix('#'))
+                .unwrap_or(text)
+                .trim();
+            let name = if inner == "sym" || inner.starts_with("sym.") {
+                "sym"
+            } else {
+                inner
+            };
             if template_command_doc(name).is_some() {
                 Some(TemplateHoverTarget::Command {
                     name: name.to_string(),
@@ -318,7 +433,7 @@ fn walk_markup(
                     kind: TemplateHighlightKind::Escape,
                 });
             }
-            SyntaxKind::Strong | SyntaxKind::Emph => {
+            SyntaxKind::Strong | SyntaxKind::Emph | SyntaxKind::Raw => {
                 walk_delimited_markup(child, start, source, out);
             }
             SyntaxKind::Hash => {
@@ -361,7 +476,7 @@ fn walk_delimited_markup(
         let start = offset;
         let end = start + child.len();
         match child.kind() {
-            SyntaxKind::Star | SyntaxKind::Underscore => {
+            SyntaxKind::Star | SyntaxKind::Underscore | SyntaxKind::RawDelim => {
                 out.push(TemplateHighlightSpan {
                     start,
                     end,
@@ -417,7 +532,7 @@ fn handle_hash_expr(
                 });
                 return true;
             }
-            if library::contains(name) {
+            if library::is_func(name) || name == "br" || name == "sym" {
                 out.push(TemplateHighlightSpan {
                     start: hash_start,
                     end: expr_end,
@@ -436,6 +551,14 @@ fn handle_hash_expr(
                 });
                 return true;
             }
+            if is_sym_field_chain(expr, expr_start, source) {
+                out.push(TemplateHighlightSpan {
+                    start: hash_start,
+                    end: expr_end,
+                    kind: TemplateHighlightKind::Command,
+                });
+                return true;
+            }
             false
         }
         SyntaxKind::Parenthesized => {
@@ -444,6 +567,14 @@ fn handle_hash_expr(
                     start: hash_start,
                     end: expr_end,
                     kind: TemplateHighlightKind::EnvRef,
+                });
+                return true;
+            }
+            if contains_sym_field_chain(expr, expr_start, source) {
+                out.push(TemplateHighlightSpan {
+                    start: hash_start,
+                    end: expr_end,
+                    kind: TemplateHighlightKind::Command,
                 });
                 return true;
             }
@@ -470,7 +601,7 @@ fn handle_hash_expr(
                     });
                     return true;
                 }
-                if library::contains(name) {
+                if library::is_func(name) {
                     out.push(TemplateHighlightSpan {
                         start: hash_start,
                         end: callee_end,
@@ -537,6 +668,35 @@ fn walk_code(
             });
             return;
         }
+        SyntaxKind::FieldAccess if is_sym_field_chain(node, base, source) => {
+            out.push(TemplateHighlightSpan {
+                start: base,
+                end: base + node.len(),
+                kind: TemplateHighlightKind::Command,
+            });
+            return;
+        }
+        SyntaxKind::FuncCall => {
+            let mut offset = base;
+            for (idx, child) in node.children().enumerate() {
+                let c_start = offset;
+                let c_end = c_start + child.len();
+                if idx == 0 && child.kind() == SyntaxKind::Ident {
+                    let name = &source[c_start..c_end];
+                    if library::is_func(name) {
+                        out.push(TemplateHighlightSpan {
+                            start: c_start,
+                            end: c_end,
+                            kind: TemplateHighlightKind::Command,
+                        });
+                    }
+                } else {
+                    walk_code(child, c_start, source, out);
+                }
+                offset = c_end;
+            }
+            return;
+        }
         SyntaxKind::Str => {
             out.push(TemplateHighlightSpan {
                 start: base,
@@ -545,7 +705,7 @@ fn walk_code(
             });
             return;
         }
-        SyntaxKind::Int | SyntaxKind::Float => {
+        SyntaxKind::Int | SyntaxKind::Float | SyntaxKind::Numeric => {
             out.push(TemplateHighlightSpan {
                 start: base,
                 end: base + node.len(),
@@ -558,6 +718,7 @@ fn walk_code(
         | SyntaxKind::LeftBracket
         | SyntaxKind::RightBracket
         | SyntaxKind::Comma
+        | SyntaxKind::Colon
         | SyntaxKind::Semicolon => {
             out.push(TemplateHighlightSpan {
                 start: base,
@@ -579,17 +740,38 @@ fn walk_code(
 }
 
 fn is_env_field_chain(node: &SyntaxNode, base: usize, source: &str) -> bool {
+    is_rooted_field_chain(node, base, source, "env")
+}
+
+fn is_sym_field_chain(node: &SyntaxNode, base: usize, source: &str) -> bool {
+    is_rooted_field_chain(node, base, source, "sym")
+}
+
+fn is_rooted_field_chain(node: &SyntaxNode, base: usize, source: &str, root: &str) -> bool {
     match node.kind() {
-        SyntaxKind::Ident => &source[base..base + node.len()] == "env",
+        SyntaxKind::Ident => &source[base..base + node.len()] == root,
         SyntaxKind::FieldAccess => node
             .children()
             .next()
-            .is_some_and(|first| is_env_field_chain(first, base, source)),
+            .is_some_and(|first| is_rooted_field_chain(first, base, source, root)),
         _ => false,
     }
 }
 
 fn contains_env_field_chain(paren: &SyntaxNode, base: usize, source: &str) -> bool {
+    contains_rooted_field_chain(paren, base, source, "env")
+}
+
+fn contains_sym_field_chain(paren: &SyntaxNode, base: usize, source: &str) -> bool {
+    contains_rooted_field_chain(paren, base, source, "sym")
+}
+
+fn contains_rooted_field_chain(
+    paren: &SyntaxNode,
+    base: usize,
+    source: &str,
+    root: &str,
+) -> bool {
     let mut found = false;
     let mut offset = base;
     for child in paren.children() {
@@ -597,8 +779,10 @@ fn contains_env_field_chain(paren: &SyntaxNode, base: usize, source: &str) -> bo
         let end = start + child.len();
         match child.kind() {
             SyntaxKind::LeftParen | SyntaxKind::RightParen | SyntaxKind::Space => {}
-            SyntaxKind::FieldAccess if is_env_field_chain(child, start, source) => found = true,
-            SyntaxKind::Ident if &source[start..end] == "env" => found = true,
+            SyntaxKind::FieldAccess if is_rooted_field_chain(child, start, source, root) => {
+                found = true
+            }
+            SyntaxKind::Ident if &source[start..end] == root => found = true,
             _ => return false,
         }
         offset = end;
@@ -653,12 +837,50 @@ fn is_escaped_at(source: &str, idx: usize) -> bool {
 
 fn detect_family_arg_context(source: &str, cursor: usize) -> Option<TemplateCursorContext> {
     let before = &source[..cursor];
-    let call_pos = before.rfind("#family(")?;
+    // Support both `#family("...")` and `#text(..., font: "...")`
+    if let Some(ctx) = detect_quoted_arg_after(source, before, cursor, "#family(") {
+        return Some(ctx);
+    }
+    if let Some(call_pos) = before.rfind("#text(")
+        && !is_escaped_at(source, call_pos)
+    {
+        let after_text = &before[call_pos + "#text(".len()..];
+        if !after_text.contains(')')
+            && let Some(font_rel) = after_text.rfind("font:")
+        {
+            let prefix_end = call_pos + "#text(".len() + font_rel + "font:".len();
+            let after_font = &before[prefix_end..];
+            let trimmed = after_font.trim_start();
+            let quote_rel = after_font.len() - trimmed.len();
+            if trimmed.starts_with('"') {
+                let arg_start = prefix_end + quote_rel + 1;
+                if arg_start <= cursor && !source[arg_start..cursor].contains('"') {
+                    let replace_end = source[cursor..]
+                        .find(['"', ')', '\n'])
+                        .map_or(cursor, |rel| cursor + rel);
+                    return Some(TemplateCursorContext::FamilyArg {
+                        replace_start: arg_start,
+                        replace_end,
+                        prefix: source[arg_start..cursor].to_string(),
+                    });
+                }
+            }
+        }
+    }
+    None
+}
+
+fn detect_quoted_arg_after(
+    source: &str,
+    before: &str,
+    cursor: usize,
+    needle: &str,
+) -> Option<TemplateCursorContext> {
+    let call_pos = before.rfind(needle)?;
     if is_escaped_at(source, call_pos) {
         return None;
     }
-    let after_open = &before[call_pos + "#family(".len()..];
-    // Reject if the call already closed before the cursor.
+    let after_open = &before[call_pos + needle.len()..];
     if after_open.contains(')') {
         return None;
     }
@@ -667,16 +889,14 @@ fn detect_family_arg_context(source: &str, cursor: usize) -> Option<TemplateCurs
     if !trimmed.starts_with('"') {
         return None;
     }
-    let arg_start = call_pos + "#family(".len() + quote_rel + 1;
+    let arg_start = call_pos + needle.len() + quote_rel + 1;
     if arg_start > cursor {
         return None;
     }
-    // Reject if a closing quote already appeared before cursor.
     let inside = &source[arg_start..cursor];
     if inside.contains('"') {
         return None;
     }
-    // Extend replace_end to the closing quote if one exists right ahead.
     let replace_end = source[cursor..]
         .find(['"', ')', '\n'])
         .map_or(cursor, |rel| cursor + rel);
@@ -878,28 +1098,62 @@ mod tests {
     }
 
     #[test]
-    fn command_catalog_covers_all_scope_items() {
-        for name in [
-            "env",
-            "id",
-            "ruby",
-            "color",
-            "family",
-            "strong",
-            "emph",
-            "underline",
-            "strike",
-            "br",
-            "linebreak",
-            "layoutbreak",
-            "compact",
-            "singleline",
-            "text",
-        ] {
+    fn all_library_commands_have_docs() {
+        for &name in crate::library::BUILTIN_FUNCTIONS
+            .iter()
+            .chain(["env", "br", "sym"].iter())
+        {
             assert!(
                 template_command_doc(name).is_some(),
                 "missing template_command_doc for {name}"
             );
         }
+    }
+
+    #[test]
+    fn highlights_and_hovers_new_stdlib_commands_sym_and_named_args() {
+        let src = r##"#sym.dash.em #color(rgb("#ff0000"))[HP] #text(size: 1.25em, font: "Noto")[Hi] `*raw*`"##;
+        let spans = highlight_template(src);
+        let slice = |s: &TemplateHighlightSpan| &src[s.start..s.end];
+
+        assert!(
+            spans
+                .iter()
+                .any(|s| s.kind == TemplateHighlightKind::Command && slice(s) == "#sym.dash.em")
+        );
+        assert!(
+            spans
+                .iter()
+                .any(|s| s.kind == TemplateHighlightKind::Command && slice(s) == "rgb")
+        );
+        assert!(
+            spans
+                .iter()
+                .any(|s| s.kind == TemplateHighlightKind::ArgNumber && slice(s) == "1.25em")
+        );
+        assert!(
+            spans
+                .iter()
+                .any(|s| s.kind == TemplateHighlightKind::MarkupDelimiter && slice(s) == "`")
+        );
+
+        let sym_hover = template_hover_target(src, 6).expect("hover #sym.dash.em");
+        assert!(matches!(sym_hover, TemplateHoverTarget::Command { ref name, .. } if name == "sym"));
+
+        let rgb_pos = src.find("rgb").unwrap() + 1;
+        let rgb_hover = template_hover_target(src, rgb_pos).expect("hover nested rgb");
+        assert!(matches!(rgb_hover, TemplateHoverTarget::Command { ref name, .. } if name == "rgb"));
+
+        assert_eq!(
+            template_cursor_context(
+                r#"#text(size: 1.2em, font: "Noto")[Hi]"#,
+                r#"#text(size: 1.2em, font: "No"#.len()
+            ),
+            TemplateCursorContext::FamilyArg {
+                replace_start: r#"#text(size: 1.2em, font: ""#.len(),
+                replace_end: r#"#text(size: 1.2em, font: "Noto"#.len(),
+                prefix: "No".into(),
+            }
+        );
     }
 }

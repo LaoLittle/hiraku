@@ -1,8 +1,25 @@
 use bevy::{
+    math::Affine2,
     prelude::*,
     render::{Extract, ExtractSchedule, RenderApp},
-    ui_render::{ExtractedGlyph, ExtractedUiItem, ExtractedUiNodes},
+    sprite::BorderRect,
+    ui::{CalculatedClip, ComputedNode, ComputedStackIndex, ComputedUiTargetCamera, ResolvedBorderRadius, UiGlobalTransform},
+    ui_render::{
+        ExtractedGlyph, ExtractedUiItem, ExtractedUiNode, ExtractedUiNodes, NodeType, UiCameraMap,
+        stack_z_offsets,
+    },
 };
+
+/// Marks a `TextSpan` that should render an overline stroke above its shaped run bounds.
+#[derive(Component, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TextOverline;
+
+pub(crate) fn overline_rect(run: &bevy::text::RunGeometry) -> (Vec2, Vec2) {
+    let thickness = run.underline_thickness.max(1.0);
+    let center = Vec2::new(run.bounds.center().x, run.bounds.min.y + 0.5 * thickness);
+    let size = Vec2::new(run.bounds.size().x, thickness);
+    (center, size)
+}
 
 #[derive(Clone, PartialEq)]
 pub(crate) struct GlyphWipe {
@@ -18,9 +35,14 @@ pub(crate) fn register(app: &mut App) {
     if let Some(render) = app.get_sub_app_mut(RenderApp) {
         render.add_systems(
             ExtractSchedule,
-            extract_wipes
-                .after(bevy::ui_render::extract_text_sections)
-                .after(bevy::ui_render::extract_text_shadows),
+            (
+                extract_wipes
+                    .after(bevy::ui_render::extract_text_sections)
+                    .after(bevy::ui_render::extract_text_shadows),
+                extract_overlines
+                    .after(bevy::ui_render::extract_text_decorations)
+                    .after(bevy::ui_render::extract_text_shadows),
+            ),
         );
     }
 }
@@ -115,9 +137,154 @@ fn extract_wipes(wipes: Extract<Query<(Entity, &TextWipe)>>, mut nodes: ResMut<E
     }
 }
 
+fn extract_overlines(
+    mut commands: Commands,
+    extracted_uinodes: ResMut<ExtractedUiNodes>,
+    uinode_query: Extract<
+        Query<(
+            Entity,
+            &ComputedNode,
+            &ComputedStackIndex,
+            &bevy::text::ComputedTextBlock,
+            &UiGlobalTransform,
+            &InheritedVisibility,
+            Option<&CalculatedClip>,
+            &ComputedUiTargetCamera,
+            &bevy::text::TextLayoutInfo,
+            Option<&TextShadow>,
+        )>,
+    >,
+    overlines: Extract<Query<&TextColor, With<TextOverline>>>,
+    camera_map: Extract<UiCameraMap>,
+) {
+    if overlines.is_empty() {
+        return;
+    }
+    let extracted_uinodes = extracted_uinodes.into_inner();
+    let mut camera_mapper = camera_map.get_mapper();
+
+    for (
+        entity,
+        uinode,
+        stack_index,
+        computed_block,
+        global_transform,
+        inherited_visibility,
+        maybe_clip,
+        camera,
+        text_layout_info,
+        maybe_shadow,
+    ) in extracted_uinodes
+        .changed
+        .iter()
+        .flat_map(|main_entity| uinode_query.get(main_entity.entity()).ok())
+    {
+        if !inherited_visibility.get() || uinode.is_empty() {
+            continue;
+        }
+        let Some(extracted_camera_entity) = camera_mapper.map(camera) else {
+            continue;
+        };
+        let base_transform =
+            Affine2::from(*global_transform) * Affine2::from_translation(uinode.content_box().min);
+
+        for run in &text_layout_info.run_geometry {
+            let Some(section_entity) = computed_block
+                .entities()
+                .get(run.section_index as usize)
+                .map(|t| t.entity)
+            else {
+                continue;
+            };
+            let Ok(text_color) = overlines.get(section_entity) else {
+                continue;
+            };
+            let (overline_pos, overline_size) = overline_rect(run);
+            if overline_size.x <= 0.0 || overline_size.y <= 0.0 {
+                continue;
+            }
+
+            if let Some(shadow) = maybe_shadow {
+                let shadow_offset = shadow.offset / uinode.inverse_scale_factor();
+                extracted_uinodes
+                    .uinodes
+                    .entry(entity.into())
+                    .or_insert_with(|| (extracted_camera_entity, Default::default()))
+                    .1
+                    .insert(
+                        commands.spawn_empty().id(),
+                        ExtractedUiNode {
+                            z_order: stack_index.0 as f32 + stack_z_offsets::TEXT,
+                            clip: maybe_clip.cloned(),
+                            image: AssetId::default(),
+                            transform: base_transform
+                                * Affine2::from_translation(shadow_offset + overline_pos),
+                            item: ExtractedUiItem::Node {
+                                color: shadow.color.into(),
+                                rect: Rect {
+                                    min: Vec2::ZERO,
+                                    max: overline_size,
+                                },
+                                atlas_scaling: None,
+                                flip_x: false,
+                                flip_y: false,
+                                border: BorderRect::ZERO,
+                                border_radius: ResolvedBorderRadius::ZERO,
+                                node_type: NodeType::Rect,
+                            },
+                        },
+                    );
+            }
+
+            extracted_uinodes
+                .uinodes
+                .entry(entity.into())
+                .or_insert_with(|| (extracted_camera_entity, Default::default()))
+                .1
+                .insert(
+                    commands.spawn_empty().id(),
+                    ExtractedUiNode {
+                        z_order: stack_index.0 as f32 + stack_z_offsets::TEXT_STRIKETHROUGH,
+                        clip: maybe_clip.cloned(),
+                        image: AssetId::default(),
+                        transform: base_transform * Affine2::from_translation(overline_pos),
+                        item: ExtractedUiItem::Node {
+                            color: text_color.0.to_linear(),
+                            rect: Rect {
+                                min: Vec2::ZERO,
+                                max: overline_size,
+                            },
+                            atlas_scaling: None,
+                            flip_x: false,
+                            flip_y: false,
+                            border: BorderRect::ZERO,
+                            border_radius: ResolvedBorderRadius::ZERO,
+                            node_type: NodeType::Rect,
+                        },
+                    },
+                );
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overline_rect_places_stroke_along_top_edge_of_run_bounds() {
+        let run = bevy::text::RunGeometry {
+            section_index: 1,
+            bounds: Rect::new(10.0, 4.0, 50.0, 34.0),
+            strikethrough_y: 19.0,
+            strikethrough_thickness: 2.0,
+            underline_y: 32.0,
+            underline_thickness: 2.0,
+        };
+        let (center, size) = overline_rect(&run);
+        assert_eq!(center, Vec2::new(30.0, 5.0));
+        assert_eq!(size, Vec2::new(40.0, 2.0));
+    }
 
     #[test]
     fn wipe_splits_one_glyph_and_preserves_atlas_geometry_and_tint() {

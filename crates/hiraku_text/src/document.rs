@@ -1,5 +1,8 @@
 use serde::{Deserialize, Serialize};
-use std::{num::NonZeroU32, sync::Arc};
+use std::{
+    num::{NonZeroU16, NonZeroU32},
+    sync::Arc,
+};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TextStyle {
@@ -11,6 +14,40 @@ pub struct TextStyle {
     /// One-based index into the document's family table, or inherit the UI font.
     #[serde(default)]
     pub family: Option<NonZeroU32>,
+    /// Inline background highlight color `[r, g, b, a]` in sRGB (`#highlight[...]`).
+    #[serde(default)]
+    pub highlight: Option<[u8; 4]>,
+    /// Overline decoration (`#overline[...]`).
+    #[serde(default)]
+    pub overline: bool,
+    /// Small-capitals styling (`#smallcaps[...]`); `Document::text` preserves original character case.
+    #[serde(default)]
+    pub smallcaps: bool,
+    /// Relative font size scale in thousandths (`1000` = `1.0em`, clamped to `250..=4000`),
+    /// or `None` for the default `1.0em` (`1000`).
+    #[serde(default)]
+    pub size_scale_permille: Option<NonZeroU16>,
+    /// Vertical baseline offset in thousandths of the root `em` (`0` = normal baseline).
+    /// Matches Typst's `baseline` and screen `+Y`-down sign convention:
+    /// negative shifts **upward** (`#super` = `-350`), positive shifts **downward** (`#sub` = `+200`).
+    #[serde(default)]
+    pub baseline_permille: i16,
+}
+
+impl TextStyle {
+    /// Effective font size multiplier relative to the base UI font (`1.0` when unscaled).
+    pub const fn size_scale(self) -> f32 {
+        match self.size_scale_permille {
+            Some(permille) => permille.get() as f32 / 1000.0,
+            None => 1.0,
+        }
+    }
+
+    /// Effective baseline Y offset in multiples of the base UI font size (`0.0` when unshifted;
+    /// negative = upward / superscript, positive = downward / subscript).
+    pub const fn baseline_em(self) -> f32 {
+        self.baseline_permille as f32 / 1000.0
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -110,6 +147,8 @@ impl Document {
                 (style.italic, "emph"),
                 (style.strike, "strike"),
                 (style.underline, "underline"),
+                (style.overline, "overline"),
+                (style.smallcaps, "smallcaps"),
             ] {
                 if enabled {
                     output.push('#');
@@ -118,10 +157,48 @@ impl Document {
                     wrappers += 1;
                 }
             }
+            if let Some([r, g, b, a]) = style.highlight {
+                use std::fmt::Write;
+                write!(output, "#highlight(fill: \"#{r:02x}{g:02x}{b:02x}{a:02x}\")[")
+                    .expect("String write");
+                wrappers += 1;
+            }
             if let Some([r, g, b, a]) = style.color {
                 use std::fmt::Write;
-                write!(output, "#color(\"#{r:02x}{g:02x}{b:02x}{a:02x}\")[").expect("String write");
+                write!(output, "#color(\"#{r:02x}{g:02x}{b:02x}{a:02x}\")[")
+                    .expect("String write");
                 wrappers += 1;
+            }
+            let size_permille = style
+                .size_scale_permille
+                .map(NonZeroU16::get)
+                .filter(|&s| s != 1000);
+            match (size_permille, style.baseline_permille) {
+                (None, 0) => {}
+                (Some(700), -350) => {
+                    output.push_str("#super[");
+                    wrappers += 1;
+                }
+                (Some(700), 200) => {
+                    output.push_str("#sub[");
+                    wrappers += 1;
+                }
+                (size, baseline) => {
+                    output.push_str("#text(");
+                    if let Some(s) = size {
+                        output.push_str("size: ");
+                        write_permille_em(output, i32::from(s));
+                        if baseline != 0 {
+                            output.push_str(", ");
+                        }
+                    }
+                    if baseline != 0 {
+                        output.push_str("baseline: ");
+                        write_permille_em(output, i32::from(baseline));
+                    }
+                    output.push_str(")[");
+                    wrappers += 1;
+                }
             }
             output.push_str("#text(");
             quoted(output, &chars[index..next].iter().collect::<String>());
@@ -161,6 +238,25 @@ pub fn with_family(family: &str, body: &str) -> String {
     output.push_str(body);
     output.push(']');
     output
+}
+
+fn write_permille_em(output: &mut String, permille: i32) {
+    use std::fmt::Write;
+    if permille < 0 {
+        output.push('-');
+    }
+    let abs = permille.unsigned_abs();
+    let whole = abs / 1000;
+    let frac = abs % 1000;
+    if frac == 0 {
+        write!(output, "{whole}em").expect("String write");
+    } else if frac % 100 == 0 {
+        write!(output, "{whole}.{}em", frac / 100).expect("String write");
+    } else if frac % 10 == 0 {
+        write!(output, "{whole}.{:02}em", frac / 10).expect("String write");
+    } else {
+        write!(output, "{whole}.{frac:03}em").expect("String write");
+    }
 }
 
 fn quoted(output: &mut String, value: &str) {

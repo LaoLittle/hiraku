@@ -1,144 +1,49 @@
-use std::{collections::HashMap, num::NonZeroU32, ops::Range, sync::LazyLock};
-
-use comemo::Track;
-use typst_library::{
-    Library, LibraryBuilder, World,
-    diag::{FileError, FileResult, bail},
-    engine::{Route, Sink, Traced},
-    foundations::{
-        Binding, Bytes, Content, Datetime, Duration, Module, NativeRuleMap, Scope, SequenceElem,
-    },
-    model::{EmphElem, StrongElem},
-    routines::Routines,
-    text::{Font, FontBook, LinebreakElem, StrikeElem, TextElem, UnderlineElem},
-};
-use typst_syntax::{DiagSpanKind, FileId, Source, Span};
-use typst_utils::LazyHash;
-
-use crate::{
-    Document, Ruby, TextError, TextStyle,
-    library::{ColorElem, CompactElem, FamilyElem, LayoutBreakElem, RubyElem, SingleLineElem},
+use std::{
+    borrow::Cow,
+    collections::HashMap,
+    num::{NonZeroU16, NonZeroU32},
 };
 
-static ROUTINES: Routines = Routines {
-    rules: NativeRuleMap::new,
-    eval_string: typst_eval::eval_string,
-    eval_closure: typst_eval::eval_closure,
-    realize: |_, _, _, _, _, _| bail!(Span::detached(), "VN text does not support Typst layout"),
-    layout_frame: |_, _, _, _, _| bail!(Span::detached(), "VN text does not support Typst layout"),
-    html_module: || Module::anonymous(Scope::new()),
-    html_mathml_body: |_, _| None,
-    html_span_filled: |content, _| content,
-};
+use crate::{Document, Ruby, TextError, TextStyle, library::ContentNode};
 
-static LIBRARY: LazyLock<Library> = LazyLock::new(|| {
-    let mut library = LibraryBuilder::from_routines(&ROUTINES).build();
-    library.global = Module::anonymous(crate::library::SCOPE.clone());
-    library.math = Module::anonymous(Scope::new());
-    library.std = Binding::detached(Module::anonymous(Scope::new()));
-    library
-});
+const MAX_BYTES: usize = 64 * 1024;
+const MAX_DEPTH: usize = 64;
 
-struct InlineWorld {
-    library: LazyHash<Library>,
-    book: LazyHash<FontBook>,
-    source: Source,
-}
-
-impl World for InlineWorld {
-    fn library(&self) -> &LazyHash<Library> {
-        &self.library
-    }
-    fn book(&self) -> &LazyHash<FontBook> {
-        &self.book
-    }
-    fn main(&self) -> FileId {
-        self.source.id()
-    }
-    fn source(&self, id: FileId) -> FileResult<Source> {
-        if id == self.source.id() {
-            Ok(self.source.clone())
-        } else {
-            Err(FileError::AccessDenied)
-        }
-    }
-    fn file(&self, _id: FileId) -> FileResult<Bytes> {
-        Err(FileError::AccessDenied)
-    }
-    fn font(&self, _index: usize) -> Option<Font> {
-        None
-    }
-    fn today(&self, _offset: Option<Duration>) -> Option<Datetime> {
-        None
-    }
-}
-
-pub(crate) fn evaluate(
-    code: String,
-    scope: Scope,
-    mappings: &[(Range<usize>, Range<usize>)],
-) -> Result<Document, TextError> {
-    let mut library = LIBRARY.clone();
-    library.global = Module::anonymous(scope);
-    let world = InlineWorld {
-        library: LazyHash::new(library),
-        book: LazyHash::new(FontBook::new()),
-        source: Source::detached(code),
-    };
-    let traced = Traced::default();
-    let route = Route::default();
-    let mut sink = Sink::new();
-    let world_ref: &dyn World = &world;
-    let result = typst_eval::eval(
-        world_ref.track(),
-        &world.library,
-        traced.track(),
-        sink.track_mut(),
-        route.track(),
-        &world.source,
-    );
-    comemo::evict(1);
-    let module = result.map_err(|errors| {
-        let error = &errors[0];
-        let range = match error.span.get() {
-            DiagSpanKind::Number { num, sub_range, .. } => world.source.range(num, sub_range),
-            _ => None,
-        }
-        .unwrap_or(0..0);
-        TextError::new(error.message.to_string(), original_range(range, mappings))
-    })?;
-    document(&module.content()).map_err(|mut error| {
-        error.range = original_range(error.range, mappings);
-        error
-    })
-}
-
-fn original_range(range: Range<usize>, mappings: &[(Range<usize>, Range<usize>)]) -> Range<usize> {
-    mappings
-        .iter()
-        .find(|(generated, _)| generated.start <= range.start && range.start < generated.end)
-        .map(|(_, original)| original.clone())
-        .unwrap_or(0..0)
-}
-
-fn document(content: &Content) -> Result<Document, TextError> {
+pub(crate) fn render_document(content: &ContentNode) -> Result<Document, TextError> {
     let mut output = Document::default();
     append_content(
         content,
         0,
-        TextStyle::default(),
-        None,
-        LineFlow::default(),
+        RenderCtx::default(),
         &mut Expansion::default(),
         &mut output,
     )?;
     Ok(output)
 }
 
-#[derive(Clone, Copy, Default)]
-struct LineFlow {
+#[derive(Clone, Copy)]
+struct RenderCtx<'a> {
+    style: TextStyle,
+    family: Option<&'a str>,
+    scale: f64,
+    baseline_em: f64,
+    case_upper: Option<bool>,
     compact_from: Option<usize>,
     single_line: bool,
+}
+
+impl Default for RenderCtx<'_> {
+    fn default() -> Self {
+        Self {
+            style: TextStyle::default(),
+            family: None,
+            scale: 1.0,
+            baseline_em: 0.0,
+            case_upper: None,
+            compact_from: None,
+            single_line: false,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -150,139 +55,204 @@ struct Expansion<'a> {
 impl Expansion<'_> {
     fn charge(&mut self, bytes: usize) -> Result<(), TextError> {
         self.bytes += bytes;
-        if self.bytes > 64 * 1024 {
-            return Err(TextError::new("expanded rich text exceeds the 64 KiB limit", 0..0));
+        if self.bytes > MAX_BYTES {
+            return Err(TextError::new(
+                "expanded rich text exceeds the 64 KiB limit",
+                0..0,
+            ));
         }
         Ok(())
     }
 }
 
 fn append_content<'a>(
-    content: &'a Content,
+    content: &'a ContentNode,
     depth: usize,
-    mut style: TextStyle,
-    family: Option<&'a str>,
-    mut flow: LineFlow,
+    mut ctx: RenderCtx<'a>,
     state: &mut Expansion<'a>,
     output: &mut Document,
 ) -> Result<(), TextError> {
-    if depth > 64 {
+    if depth > MAX_DEPTH {
         return Err(TextError::new("rich text nesting limit exceeded", 0..0));
     }
-    if content.is_empty() {
-        return Ok(());
-    }
-    if let Some(sequence) = content.to_packed::<SequenceElem>() {
-        for child in &sequence.children {
-            append_content(child, depth + 1, style, family, flow, state, output)?;
-        }
-        return Ok(());
-    }
-    if let Some(elem) = content.to_packed::<LayoutBreakElem>() {
-        state.charge(elem.count as usize)?;
-        if flow.compact_from.is_none() {
-            let index = output.styles.len() as u32;
-            if let Some((_, count)) = output.layout_breaks.last_mut().filter(|(at, _)| *at == index) {
-                *count += elem.count as u32;
-            } else {
-                output.layout_breaks.push((index, elem.count as u32));
+    match content {
+        ContentNode::Empty | ContentNode::Placeholder => Ok(()),
+        ContentNode::Sequence(children) => {
+            for child in children {
+                append_content(child, depth + 1, ctx, state, output)?;
             }
+            Ok(())
         }
-        return Ok(());
-    }
-    let text = if let Some(elem) = content.to_packed::<TextElem>() {
-        Some(elem.text.as_str())
-    } else if content.to_packed::<LinebreakElem>().is_some() {
-        Some("\n")
-    } else {
-        None
-    };
-    if let Some(text) = text {
-        state.charge(text.len())?;
-        let count = if (flow.single_line || flow.compact_from.is_some()) && text.contains('\n') {
-            let mut count = 0;
-            for ch in text.chars() {
-                if ch == '\n' && (flow.single_line || flow.compact_from.is_some_and(|start|
-                    output.text.len() > start && output.text.ends_with('\n'))) {
-                    continue;
+        ContentNode::LayoutBreak(count) => {
+            state.charge(*count as usize)?;
+            if ctx.compact_from.is_none() {
+                let index = output.styles.len() as u32;
+                if let Some((_, existing)) = output
+                    .layout_breaks
+                    .last_mut()
+                    .filter(|(at, _)| *at == index)
+                {
+                    *existing += *count;
+                } else {
+                    output.layout_breaks.push((index, *count));
                 }
-                output.text.push(ch);
-                count += 1;
             }
-            count
-        } else {
-            output.text.push_str(text);
-            text.chars().count()
-        };
-        if count != 0 {
-            style.family = family.map(|name| {
-                *state.families.entry(name).or_insert_with(|| {
-                    output.families.push(name.into());
-                    NonZeroU32::new(output.families.len() as u32)
-                        .expect("one family per character at most")
-                })
+            Ok(())
+        }
+        ContentNode::Text(raw) => emit_leaf_text(raw.as_str(), ctx, state, output),
+        ContentNode::Linebreak => emit_leaf_text("\n", ctx, state, output),
+        ContentNode::Compact(body) => {
+            ctx.compact_from.get_or_insert(output.text.len());
+            append_content(body, depth + 1, ctx, state, output)
+        }
+        ContentNode::SingleLine(body) => {
+            ctx.single_line = true;
+            append_content(body, depth + 1, ctx, state, output)
+        }
+        ContentNode::Strong(body) => {
+            ctx.style.bold = true;
+            append_content(body, depth + 1, ctx, state, output)
+        }
+        ContentNode::Emph(body) => {
+            ctx.style.italic = true;
+            append_content(body, depth + 1, ctx, state, output)
+        }
+        ContentNode::Strike(body) => {
+            ctx.style.strike = true;
+            append_content(body, depth + 1, ctx, state, output)
+        }
+        ContentNode::Underline(body) => {
+            ctx.style.underline = true;
+            append_content(body, depth + 1, ctx, state, output)
+        }
+        ContentNode::Overline(body) => {
+            ctx.style.overline = true;
+            append_content(body, depth + 1, ctx, state, output)
+        }
+        ContentNode::Smallcaps(body) => {
+            ctx.style.smallcaps = true;
+            append_content(body, depth + 1, ctx, state, output)
+        }
+        ContentNode::Highlight { rgba, body } => {
+            ctx.style.highlight = *rgba;
+            append_content(body, depth + 1, ctx, state, output)
+        }
+        ContentNode::Color { rgba, body } => {
+            ctx.style.color = Some(*rgba);
+            append_content(body, depth + 1, ctx, state, output)
+        }
+        ContentNode::Family { name, body } => {
+            ctx.family = Some(name.as_str());
+            append_content(body, depth + 1, ctx, state, output)
+        }
+        ContentNode::StyledText {
+            fill,
+            font,
+            bold,
+            italic,
+            size_factor,
+            baseline_em,
+            body,
+        } => {
+            if let Some(fill) = fill {
+                ctx.style.color = *fill;
+            }
+            if let Some(font) = font {
+                ctx.family = Some(font.as_str());
+            }
+            if let Some(bold) = bold {
+                ctx.style.bold = *bold;
+            }
+            if let Some(italic) = italic {
+                ctx.style.italic = *italic;
+            }
+            let outer_scale = ctx.scale;
+            if let Some(shift) = baseline_em {
+                ctx.baseline_em = (ctx.baseline_em + outer_scale * shift).clamp(-4.0, 4.0);
+                let permille = (ctx.baseline_em * 1000.0).round().clamp(-4000.0, 4000.0) as i16;
+                ctx.style.baseline_permille = permille;
+            }
+            if let Some(factor) = size_factor {
+                ctx.scale = (outer_scale * factor).clamp(0.25, 4.0);
+                let permille = (ctx.scale * 1000.0).round().clamp(250.0, 4000.0) as u16;
+                ctx.style.size_scale_permille = if permille == 1000 {
+                    None
+                } else {
+                    NonZeroU16::new(permille)
+                };
+            }
+            append_content(body, depth + 1, ctx, state, output)
+        }
+        ContentNode::Case { upper, body } => {
+            ctx.case_upper = Some(*upper);
+            append_content(body, depth + 1, ctx, state, output)
+        }
+        ContentNode::Ruby {
+            reading,
+            body,
+            range,
+        } => {
+            let start = output.styles.len() as u32;
+            let byte_start = output.text.len();
+            let ruby_count = output.ruby.len();
+            append_content(body, depth + 1, ctx, state, output)?;
+            let base = &output.text[byte_start..];
+            if base.is_empty() || base.contains(['\n', '\r']) || output.ruby.len() != ruby_count {
+                return Err(TextError::new(
+                    "ruby requires nonempty single-line base; nested ruby is disabled",
+                    range.clone(),
+                ));
+            }
+            output.ruby.push(Ruby {
+                start,
+                end: output.styles.len() as u32,
+                reading: reading.clone(),
             });
-            output.styles.extend(std::iter::repeat_n(style, count));
+            Ok(())
         }
-        return Ok(());
     }
-    let body = if let Some(elem) = content.to_packed::<CompactElem>() {
-        flow.compact_from.get_or_insert(output.text.len());
-        &elem.body
-    } else if let Some(elem) = content.to_packed::<SingleLineElem>() {
-        flow.single_line = true;
-        &elem.body
-    } else if let Some(elem) = content.to_packed::<StrongElem>() {
-        style.bold = true;
-        &elem.body
-    } else if let Some(elem) = content.to_packed::<EmphElem>() {
-        style.italic = true;
-        &elem.body
-    } else if let Some(elem) = content.to_packed::<StrikeElem>() {
-        style.strike = true;
-        &elem.body
-    } else if let Some(elem) = content.to_packed::<UnderlineElem>() {
-        style.underline = true;
-        &elem.body
-    } else if let Some(elem) = content.to_packed::<FamilyElem>() {
-        return append_content(
-            &elem.body,
-            depth + 1,
-            style,
-            Some(elem.name.as_str()),
-            flow,
-            state,
-            output,
-        );
-    } else if let Some(elem) = content.to_packed::<RubyElem>() {
-        let start = output.styles.len() as u32;
-        let byte_start = output.text.len();
-        let ruby_count = output.ruby.len();
-        append_content(&elem.body, depth + 1, style, family, flow, state, output)?;
-        let base = &output.text[byte_start..];
-        if base.is_empty() || base.contains(['\n', '\r']) || output.ruby.len() != ruby_count {
-            return Err(TextError::new(
-                "ruby requires nonempty single-line base; nested ruby is disabled",
-                0..0,
-            ));
-        }
-        output.ruby.push(Ruby {
-            start,
-            end: output.styles.len() as u32,
-            reading: elem.reading.to_string(),
-        });
-        return Ok(());
-    } else if let Some(elem) = content.to_packed::<ColorElem>() {
-        let hex = &elem.rgba[1..];
-        let mut color = [255; 4];
-        for (i, channel) in color.iter_mut().enumerate().take(hex.len() / 2) {
-            *channel = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16)
-                .map_err(|_| TextError::new("invalid color", 0..0))?;
-        }
-        style.color = Some(color);
-        &elem.body
-    } else {
-        return Err(TextError::new("unsupported Typst content in VN text", 0..0));
+}
+
+fn emit_leaf_text<'a>(
+    raw: &str,
+    mut ctx: RenderCtx<'a>,
+    state: &mut Expansion<'a>,
+    output: &mut Document,
+) -> Result<(), TextError> {
+    let text: Cow<'_, str> = match ctx.case_upper {
+        None => Cow::Borrowed(raw),
+        Some(true) => Cow::Owned(raw.to_uppercase()),
+        Some(false) => Cow::Owned(raw.to_lowercase()),
     };
-    append_content(body, depth + 1, style, family, flow, state, output)
+    state.charge(text.len())?;
+    let count = if (ctx.single_line || ctx.compact_from.is_some()) && text.contains('\n') {
+        let mut count = 0;
+        for ch in text.chars() {
+            if ch == '\n'
+                && (ctx.single_line
+                    || ctx.compact_from.is_some_and(|start| {
+                        output.text.len() > start && output.text.ends_with('\n')
+                    }))
+            {
+                continue;
+            }
+            output.text.push(ch);
+            count += 1;
+        }
+        count
+    } else {
+        output.text.push_str(&text);
+        text.chars().count()
+    };
+    if count != 0 {
+        ctx.style.family = ctx.family.map(|name| {
+            *state.families.entry(name).or_insert_with(|| {
+                output.families.push(name.into());
+                NonZeroU32::new(output.families.len() as u32)
+                    .expect("one family per character at most")
+            })
+        });
+        output.styles.extend(std::iter::repeat_n(ctx.style, count));
+    }
+    Ok(())
 }
