@@ -619,6 +619,64 @@ pub(crate) struct DialogueRevealState {
     pub(crate) animation_id: Option<crate::script::story::AnimationId>,
 }
 
+impl DialogueRevealState {
+    /// Seconds per revealed character after applying the reader's text-speed
+    /// preference. `interval` is authored relative to the default speed.
+    pub(crate) fn effective_interval(&self, settings: &UserSettings) -> f32 {
+        settings.text_interval * (UserSettings::DEFAULT_TEXT_CPS * self.interval)
+    }
+
+    /// Elapsed fraction of the next character, on the same clock that
+    /// `animate_dialogue_text_reveal` uses to advance whole characters.
+    pub(crate) fn sub_character_progress(&self, settings: &UserSettings) -> Option<f32> {
+        let interval = self.effective_interval(settings);
+        (interval > 0.0 && interval.is_finite())
+            .then(|| (self.accumulator / interval).clamp(0.0, 1.0))
+    }
+}
+
+#[cfg(test)]
+mod reveal_rate_tests {
+    use super::{DialogueRevealState, UserSettings};
+
+    fn reveal(accumulator: f32, interval: f32) -> DialogueRevealState {
+        DialogueRevealState {
+            spans: Vec::new(),
+            total_chars: 10,
+            next_index: 2,
+            accumulator,
+            interval,
+            fade_seconds: 0.0,
+            animation_id: None,
+        }
+    }
+
+    #[test]
+    fn sub_character_wipe_follows_text_speed_preference() {
+        let base = 1.0 / UserSettings::DEFAULT_TEXT_CPS;
+        let default = UserSettings::default();
+        // Default speed keeps the historical progress exactly.
+        let state = reveal(base * 0.25, base);
+        assert!((state.sub_character_progress(&default).unwrap() - 0.25).abs() < 1e-5);
+        // A slower reader setting stretches the same elapsed time.
+        let slow = UserSettings { text_interval: base * 4.0, ..UserSettings::default() };
+        let state = reveal(base, base);
+        assert!((state.effective_interval(&slow) - base * 4.0).abs() < 1e-6);
+        assert!((state.sub_character_progress(&slow).unwrap() - 0.25).abs() < 1e-5);
+        // A faster setting completes the wipe sooner, never overshooting.
+        let fast = UserSettings { text_interval: base * 0.5, ..UserSettings::default() };
+        let state = reveal(base * 0.25, base);
+        assert!((state.sub_character_progress(&fast).unwrap() - 0.5).abs() < 1e-5);
+        assert_eq!(reveal(base * 3.0, base).sub_character_progress(&fast), Some(1.0));
+        // Script speed multipliers stay relative to the reader preference.
+        let state = reveal(base, base * 2.0);
+        assert!((state.sub_character_progress(&slow).unwrap() - 0.125).abs() < 1e-5);
+        // Instant text has no partial character to wipe.
+        let instant = UserSettings { text_interval: 0.0, ..UserSettings::default() };
+        assert_eq!(reveal(0.1, base).sub_character_progress(&instant), None);
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct DialogueTextEffect {
     pub(crate) mode: DialogueTextEffectMode,
@@ -713,7 +771,7 @@ pub(crate) fn advance_dialogue_on_input(
             && advance_surfaces.contains(click.entity);
     }
     if screen_state.interface_hidden {
-        if choice_state.waiting.is_some() || screen_state.active_root.is_some() || screen_state.pending_root.is_some() {
+        if choice_state.waiting.is_some() || screen_state.has_modal() {
             // A script-initiated choice or modal must not open under the player's temporary mask.
             screen_state.interface_hidden = false;
         } else {
@@ -746,82 +804,70 @@ pub(crate) fn advance_dialogue_on_input(
 
     // Host-driven command-level seek (e.g. editor "Play from Line N"): fast-forward
     // through earlier statements/dialogues until landing on target_line.
-    if let Some(seek_res) = host_seek.as_mut()
-        && let Some(seek) = seek_res.0.as_mut()
-    {
-        if !crate::storage::storage_ready()
-            || dependencies.as_ref().is_some_and(|d| d.loading)
-            || runtime.as_ref().is_some_and(|r| r.restore_pending)
-        {
-            redraw.request();
-            return;
-        }
-        let cur_script = runtime.as_deref().and_then(|r| r.current_script.as_deref());
-        let story_ref = runtime.as_deref().and_then(|r| r.story());
-        let cur_line = story_ref.and_then(|s| s.current_line());
-        let in_call = story_ref.is_some_and(|s| s.has_active_calls());
-        if cur_script == Some(seek.target_script.as_str()) {
-            seek.seen_target_script = true;
-        }
-        let arrived = cur_script == Some(seek.target_script.as_str())
-            && cur_line.is_some_and(|l| l >= seek.target_line);
-        let left_script = seek.seen_target_script
-            && !in_call
-            && cur_script.is_some_and(|s| s != seek.target_script.as_str());
-        let blocked_or_done = runtime.as_ref().is_some_and(|r| r.is_failed())
-            || choice_state.waiting.is_some()
-            || screen_state.active_root.is_some()
-            || screen_state.pending_root.is_some()
-            || (seek.seen_target_script && story_ref.is_none())
-            || seek.frames_remaining == 0;
-        if arrived || left_script || blocked_or_done {
-            seek_res.0 = None;
-            if let Some(pacing) = pacing.as_mut() {
-                pacing.active = false;
-                pacing.duration_scale = 1.0;
-                pacing.interruptible = false;
+    if let Some(seek_res) = host_seek.as_mut() {
+        match seek_res.evaluate_step(
+            crate::storage::storage_ready(),
+            dependencies.as_ref().is_some_and(|d| d.loading),
+            runtime.as_deref(),
+            dialogue_state.waiting.is_some(),
+            choice_state.waiting.is_some(),
+            screen_state.has_modal(),
+            true,
+        ) {
+            crate::runtime_control::HostSeekStep::Idle => {}
+            crate::runtime_control::HostSeekStep::WaitingForReady => {
+                redraw.request();
+                return;
             }
-            redraw.request();
-            return;
-        }
-        seek.frames_remaining = seek.frames_remaining.saturating_sub(1);
-        if dialogue_state.waiting.is_some() {
-            reveal_all_dialogue_chars(&mut dialogue_state, &mut dialogue_chars);
-            if advance_dialogue(
-                &mut dialogue_state,
-                &mut animations,
-                &mut dialogue_chars,
-                &mut responses,
-            ) {
-                finish_dialogue_advance(
-                    &mut commands,
-                    &mut dialogue_state,
-                    scene.as_deref_mut(),
-                    runtime.as_deref_mut(),
-                    clear_on_advance,
-                );
-            }
-        } else {
-            let _ = runtime
-                .as_mut()
-                .and_then(|r| r.story_mut())
-                .is_some_and(|s| s.click_skip_foreground());
-            if let Some(request) = runtime
-                .as_ref()
-                .and_then(|r| r.foreground_wait_request())
-                && let Some(wait) = waits.as_mut().and_then(|w| w.interrupt(request))
-            {
-                if let Some(id) = wait.animation_id {
-                    animations.completed.insert(id);
+            crate::runtime_control::HostSeekStep::Finished(_) => {
+                if let Some(pacing) = pacing.as_mut() {
+                    pacing.active = false;
+                    pacing.duration_scale = 1.0;
+                    pacing.interruptible = false;
                 }
-                responses.write(ScriptResponseMessage {
-                    request: wait.done,
-                    response: ScriptResponse::Continue,
-                });
+                redraw.request();
+                return;
+            }
+            crate::runtime_control::HostSeekStep::ContinueFastForward => {
+                if dialogue_state.waiting.is_some() {
+                    reveal_all_dialogue_chars(&mut dialogue_state, &mut dialogue_chars);
+                    if advance_dialogue(
+                        &mut dialogue_state,
+                        &mut animations,
+                        &mut dialogue_chars,
+                        &mut responses,
+                    ) {
+                        finish_dialogue_advance(
+                            &mut commands,
+                            &mut dialogue_state,
+                            scene.as_deref_mut(),
+                            runtime.as_deref_mut(),
+                            clear_on_advance,
+                        );
+                    }
+                } else {
+                    let _ = runtime
+                        .as_mut()
+                        .and_then(|r| r.story_mut())
+                        .is_some_and(|s| s.click_skip_foreground());
+                    if let Some(request) = runtime
+                        .as_ref()
+                        .and_then(|r| r.foreground_wait_request())
+                        && let Some(wait) = waits.as_mut().and_then(|w| w.interrupt(request))
+                    {
+                        if let Some(id) = wait.animation_id {
+                            animations.completed.insert(id);
+                        }
+                        responses.write(ScriptResponseMessage {
+                            request: wait.done,
+                            response: ScriptResponse::Continue,
+                        });
+                    }
+                }
+                redraw.request();
+                return;
             }
         }
-        redraw.request();
-        return;
     }
 
     // Always drain both readers above so input produced while a modal is open
@@ -835,8 +881,7 @@ pub(crate) fn advance_dialogue_on_input(
         || !crate::storage::storage_ready()
         || dependencies.is_some_and(|d| d.loading)
         || choice_state.waiting.is_some()
-        || screen_state.active_root.is_some()
-        || screen_state.pending_root.is_some()
+        || screen_state.has_modal()
     {
         dialogue_state.auto_elapsed = 0.0;
         return;
@@ -1048,7 +1093,7 @@ pub(crate) fn animate_dialogue_text_reveal(
         reveal.next_index = reveal.total_chars;
         0.0
     } else {
-        preferences.text_interval * (UserSettings::DEFAULT_TEXT_CPS * reveal.interval)
+        reveal.effective_interval(&preferences)
     };
     reveal.accumulator += delta;
     while reveal.next_index < reveal.total_chars && reveal.accumulator >= interval {

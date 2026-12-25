@@ -18,6 +18,12 @@ pub(crate) struct SavePreview {
     activity: Option<hiraku_storage::RuntimeActivity>,
 }
 
+impl SavePreview {
+    pub(crate) fn is_capturing(&self) -> bool {
+        self.capture.is_some()
+    }
+}
+
 pub(crate) fn capture(commands: &mut Commands, canvas: &crate::HirakuCanvas, preview: &mut SavePreview) {
     if let Some(previous) = preview.capture.take() {
         commands.entity(previous).try_despawn();

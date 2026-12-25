@@ -560,7 +560,7 @@ impl StoryRuntime {
 
     pub(crate) fn pop_pending(&mut self) -> Result<Option<StoryRuntimeEvent>, StoryRuntimeError> {
         if self.boundary.is_some()
-            && self.pending.front().is_some_and(|(_, event)| {
+            && self.pending.front().is_some_and(|(_, event, _)| {
                 matches!(
                     event,
                     StoryRuntimeEvent::Wait(_)
@@ -572,9 +572,10 @@ impl StoryRuntime {
         {
             return Ok(None);
         }
-        let Some((execution, event)) = self.pending.pop_front() else {
+        let Some((execution, event, provenance)) = self.pending.pop_front() else {
             return Ok(None);
         };
+        self.last_event_provenance = provenance;
         self.mark_host_boundary(&event, execution)?;
         self.suspend_navigation_for(&event, execution);
         Ok(Some(event))

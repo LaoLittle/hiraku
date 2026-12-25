@@ -290,6 +290,18 @@ impl PendingScriptCommands {
         )
     }
 
+    pub(in crate::scene) fn has_pending_screen_ui(&self) -> bool {
+        self.items.iter().any(|queued| {
+            matches!(
+                &queued.command,
+                QueuedSceneCommand::Ui(QueuedUi {
+                    placement: UiPlacement::Screen { .. },
+                    ..
+                }) | QueuedSceneCommand::Script(ScriptCommand::Ui(UiCommand::ShowScreen { .. }))
+            )
+        })
+    }
+
     pub(super) fn cancel_ui_preparations(&mut self) {
         if self.queued_ui == 0 {
             return;
@@ -315,6 +327,8 @@ impl PendingScriptCommands {
             sequence,
             command,
             host_requested,
+            host_navigation_ticket,
+            provenance,
         } = self.items.pop_front().expect("inspected queue head");
         let QueuedSceneCommand::Ui(mut request) = command else {
             unreachable!("inspected UI queue head")
@@ -342,6 +356,8 @@ impl PendingScriptCommands {
                     sequence,
                     command: QueuedSceneCommand::Ui(request),
                     host_requested,
+                    host_navigation_ticket,
+                    provenance,
                 });
                 None
             }
@@ -381,6 +397,8 @@ impl PendingScriptCommands {
                     sequence,
                     command: QueuedSceneCommand::Script(ScriptCommand::Ui(command)),
                     host_requested,
+                    host_navigation_ticket,
+                    provenance,
                 });
                 Some(prepared.activities)
             }

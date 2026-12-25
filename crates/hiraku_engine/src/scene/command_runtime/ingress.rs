@@ -161,10 +161,13 @@ pub(crate) fn drive_story_runtime(
     mut shared_state: ResMut<SceneSharedState>,
     mut history: ResMut<DialogueHistoryState>,
     mut playback: Option<ResMut<DialogueState>>,
-    (save_captures, exit, stage): (
+    (save_captures, exit, stage, mut host_seek, host_pause, scene_clock): (
         Query<(), With<crate::scene::save_preview::PendingSlotMutation>>,
         Option<Res<crate::runtime_control::ExitDrain>>,
         Option<Res<crate::scene::StageState>>,
+        Option<ResMut<crate::runtime_control::HostSeekTarget>>,
+        Option<Res<crate::stage_inspect::HostPauseState>>,
+        Option<Res<Time<crate::scene::clock::SceneClock>>>,
     ),
 ) {
     if runtime.is_failed() || runtime.needs_failure_cleanup() {
@@ -194,9 +197,25 @@ pub(crate) fn drive_story_runtime(
     }
 
     runtime.synchronize_input_mode(&shared_state.0.input_mode);
+    let is_paused = host_pause.as_ref().map_or_else(
+        || scene_clock.as_ref().is_some_and(|c| c.context().paused),
+        |p| p.paused,
+    );
+    if !is_paused
+        && let Some(seek) = host_seek.as_deref_mut()
+    {
+        seek.paused_barrier = None;
+        seek.clear_paused_settle();
+    }
     if let Some(story) = runtime.story_mut() {
         story.set_screen_effects(user_settings.screen_effects);
         story.set_localization(models.localization.clone());
+        let barrier = host_seek
+            .as_deref()
+            .filter(|_| is_paused)
+            .and_then(|s| s.paused_barrier.as_ref())
+            .map(|b| (b.target_script.as_str(), b.target_line));
+        story.sync_paused_line_barrier(barrier);
     }
 
     if !runtime.story().is_some_and(StoryRuntime::navigation_pending) {
@@ -259,6 +278,8 @@ pub(crate) fn drive_story_runtime(
             history.pending_sources.drain(..discard);
         }
         record_native_progress(&mut runtime);
+        pending_script_commands.current_provenance =
+            runtime.story().and_then(StoryRuntime::last_event_provenance);
         if let Some(event) = event {
             let effect_instance = match &event {
                 StoryRuntimeEvent::TaskEffect { instance, .. } => Some(*instance),
@@ -1077,6 +1098,7 @@ pub(crate) fn drive_story_runtime(
                 StoryRuntimeEvent::Completed(_) => { history.seek.forward.take(); }
 
             }
+            pending_script_commands.current_provenance = None;
             if runtime.is_failed() {
                 pending_script_commands.discard_failed_story_commands();
                 return;
@@ -1087,6 +1109,7 @@ pub(crate) fn drive_story_runtime(
             }
             return;
         }
+        pending_script_commands.current_provenance = None;
         if instruction_allowance == 0 || (runtime.story().is_some_and(StoryRuntime::has_pending_native_io)
             && !hiraku_storage::has_runtime_waker()) {
             redraw.request();

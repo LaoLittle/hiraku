@@ -103,7 +103,7 @@ pub fn build_editor_app_with_options(opts: EditorLaunchOptions) -> App {
             project.graph.edges.len(),
             load_ms,
         );
-        (AppViewMode::Workbench, project, false, summary)
+        (AppViewMode::Workbench, project, true, summary)
     };
     #[cfg(not(target_arch = "wasm32"))]
     let (initial_view_mode, project, initial_paused, startup_summary) =
@@ -129,7 +129,7 @@ pub fn build_editor_app_with_options(opts: EditorLaunchOptions) -> App {
                 project.graph.edges.len(),
                 load_ms,
             );
-            (AppViewMode::Workbench, project, false, summary)
+            (AppViewMode::Workbench, project, true, summary)
         } else {
             let standby = ensure_silent_standby_project();
             let project = EditorProject::load_directory(&standby);

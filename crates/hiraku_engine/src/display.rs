@@ -12,13 +12,17 @@ use std::time::Duration;
 pub(crate) struct DesignHeight;
 
 #[derive(Resource)]
-pub(crate) struct ExtendedCanvas { source: HirakuCanvas, camera: Entity, sprite: Entity }
+pub(crate) struct ExtendedCanvas {
+    pub(crate) source: HirakuCanvas,
+    camera: Entity,
+    sprite: Entity,
+}
 
 #[derive(Component, Clone, Copy, bevy::render::extract_component::ExtractComponent)]
 #[extract_app(bevy::render::RenderApp)]
 pub(crate) struct ExtendedStage;
 #[derive(Component)]
-struct CompositeCamera;
+pub(crate) struct CompositeCamera;
 
 #[derive(SystemParam)]
 pub(crate) struct SceneCanvas<'w> {

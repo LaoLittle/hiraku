@@ -354,10 +354,166 @@ struct UnsavedLeaveSummary;
 #[derive(Resource, Default)]
 pub struct DraftAutosaveWorkerRes(pub AsyncDraftWorker);
 
-/// Tracks whether the user attempted to leave the Workbench with unsaved changes.
+/// Destination the user attempted to navigate to while the Workbench held unsaved changes.
+#[derive(Clone, Debug)]
+pub enum PendingLeaveDestination {
+    /// Return to the Hiraku Hub start screen (replaces the project with the silent standby).
+    ReturnToHub,
+    /// Replace the active project with another project directory.
+    OpenProject(start_screen::OpenProjectRequest),
+}
+
+/// Tracks the pending Save / Discard / Cancel decision when the user attempts to leave the
+/// Workbench (Back to Projects, Open Project Directory, or any other project replacement) with
+/// unsaved `.hks` / `.hson` edits. The requested destination is retained until saving succeeds
+/// or the user explicitly discards the changes.
 #[derive(Resource, Default)]
 pub struct UnsavedLeaveGuard {
-    pub pending_return_to_hub: bool,
+    pub pending: Option<PendingLeaveDestination>,
+    /// Last failed save attempt (shown in the prompt; the prompt stays open and nothing is lost).
+    pub last_error: Option<String>,
+}
+
+impl UnsavedLeaveGuard {
+    pub fn is_open(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    pub fn open_for(&mut self, destination: PendingLeaveDestination) {
+        self.pending = Some(destination);
+        self.last_error = None;
+    }
+
+    pub fn cancel(&mut self) {
+        self.pending = None;
+        self.last_error = None;
+    }
+}
+
+/// Flushes debounced `.hks` typing and dirty `.hson` buffers into `EditorProject`, then reports
+/// whether the project or any editor buffer still holds unsaved changes.
+pub fn flush_and_detect_unsaved_changes(
+    project: &mut EditorProject,
+    script_editor: Option<&mut script_editor::ScriptEditorState>,
+) -> bool {
+    let mut dirty_buffers = false;
+    if let Some(se) = script_editor {
+        se.flush_pending_edits(project);
+        if let Err(err) = se.flush_dirty_hson_to_project(project) {
+            project.log_error(err);
+            project.bump();
+        }
+        dirty_buffers = se.has_dirty_hson_buffers();
+    }
+    project.has_unsaved_changes() || dirty_buffers
+}
+
+/// Routes a project replacement through the unsaved-change guard.
+///
+/// Returns `Some(destination)` when navigation may proceed immediately (nothing unsaved);
+/// otherwise opens the Save / Discard / Cancel prompt retaining `destination` and returns `None`.
+pub fn guard_workbench_leave(
+    project: &mut EditorProject,
+    script_editor: Option<&mut script_editor::ScriptEditorState>,
+    guard: &mut UnsavedLeaveGuard,
+    destination: PendingLeaveDestination,
+) -> Option<PendingLeaveDestination> {
+    if flush_and_detect_unsaved_changes(project, script_editor) {
+        guard.open_for(destination);
+        None
+    } else {
+        Some(destination)
+    }
+}
+
+/// Emits the navigation message for an authorized leave destination.
+pub fn dispatch_leave_destination(
+    destination: PendingLeaveDestination,
+    return_hub: &mut MessageWriter<ReturnToHubRequest>,
+    open_project: &mut MessageWriter<start_screen::OpenProjectRequest>,
+) {
+    match destination {
+        PendingLeaveDestination::ReturnToHub => {
+            return_hub.write(ReturnToHubRequest);
+        }
+        PendingLeaveDestination::OpenProject(req) => {
+            open_project.write(req);
+        }
+    }
+}
+
+/// **Save**: flushes pending `.hks` / `.hson` typing, saves every dirty document, and returns the
+/// retained destination ONLY when everything saved successfully. On failure the prompt stays open,
+/// all dirty buffers stay intact, and the error is surfaced (logs drawer + prompt summary).
+pub fn perform_leave_save(
+    layout: &EditorLayoutState,
+    guard: &mut UnsavedLeaveGuard,
+    project: &mut EditorProject,
+    mut script_editor: Option<&mut script_editor::ScriptEditorState>,
+) -> Result<Option<PendingLeaveDestination>, String> {
+    let result = (|| -> Result<(), String> {
+        if let Some(se) = script_editor.as_deref_mut() {
+            se.flush_pending_edits(project);
+            se.flush_dirty_hson_to_project(project)?;
+            se.save_dirty_hson_buffers(project)?;
+        }
+        if project.has_unsaved_changes() {
+            project.save_all_dirty()?;
+        }
+        if script_editor
+            .as_deref()
+            .is_some_and(script_editor::ScriptEditorState::has_dirty_hson_buffers)
+        {
+            return Err("Some editor buffers still have unsaved changes after saving".to_string());
+        }
+        Ok(())
+    })();
+    if let Err(err) = result {
+        let msg = format!("Save failed; staying in the current project: {err}");
+        project.log_error(msg.clone());
+        project.open_logs_drawer();
+        project.bump();
+        guard.last_error = Some(err.clone());
+        return Err(err);
+    }
+    if let Some(se) = script_editor.as_deref_mut() {
+        se.sync_all_hson_saved_state_from_project(project);
+    }
+    project.persist_metadata_and_session(
+        layout.left_width,
+        layout.right_width,
+        layout.viewport_ratio,
+    );
+    guard.last_error = None;
+    Ok(guard.pending.take())
+}
+
+/// **Discard**: explicitly authorized discard of every unsaved change; returns the retained
+/// destination so navigation proceeds.
+pub fn perform_leave_discard(
+    guard: &mut UnsavedLeaveGuard,
+    project: &mut EditorProject,
+    script_editor: Option<&mut script_editor::ScriptEditorState>,
+    worker: Option<&AsyncDraftWorker>,
+) -> Option<PendingLeaveDestination> {
+    let destination = guard.pending.take();
+    guard.last_error = None;
+    destination.as_ref()?;
+    if let Some(worker) = worker {
+        worker.enqueue_clear(project.structure.drafts_dir());
+    }
+    project.pending_deletes.clear();
+    project.metadata_dirty = false;
+    for doc in project.documents.values_mut() {
+        doc.dirty = false;
+    }
+    for hdoc in project.hson_documents.values_mut() {
+        hdoc.dirty = false;
+    }
+    if let Some(se) = script_editor {
+        se.discard_all_dirty_buffers();
+    }
+    destination
 }
 
 pub struct EditorLayoutPlugin;
@@ -1440,53 +1596,49 @@ fn on_unsaved_leave_close_requested(
     mut guard: ResMut<UnsavedLeaveGuard>,
     mut q_modal: Query<&mut DialogShell, With<UnsavedLeaveModal>>,
 ) {
-    guard.pending_return_to_hub = false;
+    guard.cancel();
     for mut shell in &mut q_modal {
         shell.open = false;
     }
 }
 
-fn on_leave_cancel_clicked(_: On<Activate>, mut guard: ResMut<UnsavedLeaveGuard>) {
-    guard.pending_return_to_hub = false;
+pub(crate) fn on_leave_cancel_clicked(_: On<Activate>, mut guard: ResMut<UnsavedLeaveGuard>) {
+    guard.cancel();
 }
 
-fn on_leave_discard_clicked(
+pub(crate) fn on_leave_discard_clicked(
     _: On<Activate>,
     mut guard: ResMut<UnsavedLeaveGuard>,
     mut project: ResMut<EditorProject>,
-    worker: Res<DraftAutosaveWorkerRes>,
+    mut script_editor: Option<ResMut<crate::ui::script_editor::ScriptEditorState>>,
+    worker: Option<Res<DraftAutosaveWorkerRes>>,
     mut return_hub: MessageWriter<ReturnToHubRequest>,
+    mut open_project: MessageWriter<start_screen::OpenProjectRequest>,
 ) {
-    guard.pending_return_to_hub = false;
-    worker.0.enqueue_clear(project.structure.drafts_dir());
-    project.pending_deletes.clear();
-    project.metadata_dirty = false;
-    for doc in project.documents.values_mut() {
-        doc.dirty = false;
+    if let Some(destination) = perform_leave_discard(
+        &mut guard,
+        &mut project,
+        script_editor.as_deref_mut(),
+        worker.as_deref().map(|w| &w.0),
+    ) {
+        dispatch_leave_destination(destination, &mut return_hub, &mut open_project);
     }
-    return_hub.write(ReturnToHubRequest);
 }
 
-fn on_leave_save_clicked(
+pub(crate) fn on_leave_save_clicked(
     _: On<Activate>,
     layout: Res<EditorLayoutState>,
     mut guard: ResMut<UnsavedLeaveGuard>,
     mut project: ResMut<EditorProject>,
+    mut script_editor: Option<ResMut<crate::ui::script_editor::ScriptEditorState>>,
     mut return_hub: MessageWriter<ReturnToHubRequest>,
+    mut open_project: MessageWriter<start_screen::OpenProjectRequest>,
 ) {
-    if let Err(err) = project.save_all_dirty() {
-        project.log_error(err);
-        project.bump();
-        guard.pending_return_to_hub = false;
-        return;
+    if let Ok(Some(destination)) =
+        perform_leave_save(&layout, &mut guard, &mut project, script_editor.as_deref_mut())
+    {
+        dispatch_leave_destination(destination, &mut return_hub, &mut open_project);
     }
-    project.persist_metadata_and_session(
-        layout.left_width,
-        layout.right_width,
-        layout.viewport_ratio,
-    );
-    guard.pending_return_to_hub = false;
-    return_hub.write(ReturnToHubRequest);
 }
 
 fn sync_unsaved_leave_modal(
@@ -1498,16 +1650,25 @@ fn sync_unsaved_leave_modal(
     let Ok(mut shell) = q_modal.single_mut() else {
         return;
     };
-    if shell.open != guard.pending_return_to_hub {
-        shell.open = guard.pending_return_to_hub;
+    if shell.open != guard.is_open() {
+        shell.open = guard.is_open();
     }
-    if guard.pending_return_to_hub
+    if let Some(destination) = guard.pending.as_ref()
         && let Ok(mut text) = q_summary.single_mut()
     {
         let n = project.unsaved_change_count();
-        let next = format!(
-            "You have {n} unsaved change(s) in memory. Save them into project/ before returning to Projects?"
+        let where_to = match destination {
+            PendingLeaveDestination::ReturnToHub => "returning to Projects".to_string(),
+            PendingLeaveDestination::OpenProject(req) => {
+                format!("opening {}", req.dir.display())
+            }
+        };
+        let mut next = format!(
+            "You have {n} unsaved change(s) in memory. Save them into project/ before {where_to}?"
         );
+        if let Some(err) = guard.last_error.as_deref() {
+            next.push_str(&format!("\n\nSave failed: {err}"));
+        }
         if text.0 != next {
             text.0 = next;
         }
@@ -2046,7 +2207,7 @@ mod tests {
         // Opening the guard syncs DialogShell.open and Display::Flex on the same frame.
         app.world_mut()
             .resource_mut::<UnsavedLeaveGuard>()
-            .pending_return_to_hub = true;
+            .open_for(PendingLeaveDestination::ReturnToHub);
         app.update();
         assert_eq!(
             app.world().get::<DialogShell>(modal).map(|s| s.open),
@@ -2081,7 +2242,7 @@ mod tests {
             "First Escape must dismiss topmost OverlayStack entry"
         );
         assert!(
-            app.world().resource::<UnsavedLeaveGuard>().pending_return_to_hub,
+            app.world().resource::<UnsavedLeaveGuard>().is_open(),
             "UnsavedLeaveModal must stay open when Escape was consumed by OverlayStack"
         );
         assert_eq!(
@@ -2094,7 +2255,7 @@ mod tests {
             .resource_mut::<ButtonInput<KeyCode>>()
             .press(KeyCode::Escape);
         app.update();
-        assert!(!app.world().resource::<UnsavedLeaveGuard>().pending_return_to_hub);
+        assert!(!app.world().resource::<UnsavedLeaveGuard>().is_open());
         assert_eq!(
             app.world().get::<Node>(modal).map(|n| n.display),
             Some(Display::None)

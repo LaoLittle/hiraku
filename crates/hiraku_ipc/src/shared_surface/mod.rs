@@ -187,6 +187,19 @@ impl ExportedSharedSurface {
         Ok([slot0, slot1])
     }
 
+    /// Allocates a double-buffered pair explicitly backed by [`SharedSurfaceBackend::ShmFallback`]
+    /// (used when recovering from a zero-copy GPU surface import failure on the host).
+    pub fn create_double_buffered_shm_fallback(
+        device: &wgpu::Device,
+        width: u32,
+        height: u32,
+        format: SharedPixelFormat,
+    ) -> Result<[Self; 2], IpcError> {
+        let slot0 = Self::create_shm_fallback(device, width, height, format)?;
+        let slot1 = Self::create_shm_fallback(device, width, height, format)?;
+        Ok([slot0, slot1])
+    }
+
     /// Explicitly allocates a shared-memory fallback surface (useful for testing or software
     /// adapters).
     pub fn create_shm_fallback(

@@ -33,6 +33,7 @@ use crate::model::{
 use crate::theme::{colors, command_accent};
 use crate::ui::quick_jump::{CreateModalState, suggest_next_script_path};
 use crate::ui::toolbar::PreviewLaunchRequest;
+use crate::ui::viewport::ViewportPlaybackState;
 
 mod components;
 mod context_menu;

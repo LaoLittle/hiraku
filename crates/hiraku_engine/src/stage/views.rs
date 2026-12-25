@@ -12,7 +12,7 @@ pub(crate) fn spatial_layer() -> RenderLayers {
 }
 
 #[derive(Component)]
-pub(super) struct ViewCamera;
+pub(crate) struct ViewCamera;
 
 #[derive(Component)]
 pub(super) struct ViewSurface;
@@ -24,7 +24,7 @@ struct ViewEntities {
 }
 
 #[derive(Resource, Default)]
-pub(super) struct StageViews {
+pub(crate) struct StageViews {
     owner: Option<(u64, String)>,
     root: Option<Entity>,
     views: BTreeMap<String, ViewEntities>,
@@ -42,7 +42,7 @@ impl StageViews {
     }
 }
 
-pub(super) fn sync(
+pub(crate) fn sync(
     mut commands: Commands,
     shared: Res<crate::state::SceneSharedState>,
     stage: Res<super::runtime::StageRuntime>,

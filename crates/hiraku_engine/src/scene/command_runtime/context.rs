@@ -46,6 +46,7 @@ pub(crate) struct RenderAssetCommandContext<'w> {
     pub(crate) canvas: crate::display::SceneCanvas<'w>,
     pub(crate) preview: ResMut<'w, crate::scene::save_preview::SavePreview>,
     pub(crate) images: Res<'w, Assets<Image>>,
+    pub(crate) uploaded_images: Option<Res<'w, crate::scene::screen_ui::deferred_image::UploadedImages>>,
     pub(crate) characters: Res<'w, CharacterCatalog>,
     pub(crate) meshes: ResMut<'w, Assets<Mesh>>,
     pub(crate) alpha_mask_materials: ResMut<'w, Assets<AlphaMaskMaterial>>,
@@ -78,4 +79,6 @@ pub(crate) struct SceneCommandContext<'w, 's> {
     pub(crate) save_captures:
         Query<'w, 's, (), With<crate::scene::save_preview::PendingSlotMutation>>,
     pub(crate) exit: Option<Res<'w, crate::runtime_control::ExitDrain>>,
+    pub(crate) stage_provenance: Option<ResMut<'w, crate::stage_inspect::StageProvenanceTable>>,
+    pub(crate) stage_overrides: Option<ResMut<'w, crate::stage_inspect::StageOverrideState>>,
 }

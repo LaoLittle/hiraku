@@ -460,6 +460,7 @@ pub(crate) fn update_ui_geometry(
     models: Res<UiModels>,
     parents: Query<&ChildOf>,
     states: Query<&crate::scene::widgets::UiLocalState>,
+    retained: Query<&super::ScreenComposition, With<super::RetainedProjection>>,
     mut nodes: Query<(
         Entity,
         &mut UiReactiveGeometry,
@@ -469,11 +470,35 @@ pub(crate) fn update_ui_geometry(
     )>,
     mut redraw: crate::redraw::Redraw,
 ) {
+    let retained_structural = |mut entity: Entity| -> Option<&super::ScreenComposition> {
+        loop {
+            if let Ok(composition) = retained.get(entity) {
+                return Some(composition);
+            }
+            let Ok(parent) = parents.get(entity) else {
+                return None;
+            };
+            entity = parent.parent();
+        }
+    };
     for (entity, mut geometry, mut node, mut button, interaction) in &mut nodes {
         let preserve_width = geometry.preserve_width;
+        let retained_composition = retained_structural(entity);
         geometry
             .properties
             .retain_mut(|(size, expression, revision)| {
+                if let Some(composition) = retained_composition
+                    && expression.dependencies.iter().any(|name| {
+                        composition
+                            .renderer
+                            .document
+                            .plan
+                            .structural_globals
+                            .contains(name)
+                    })
+                {
+                    return true;
+                }
                 let changed = refresh_local_binding(entity, expression, &parents, &states);
                 if *revision == models.revision() && !changed {
                     return true;

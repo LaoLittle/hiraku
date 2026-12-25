@@ -153,7 +153,7 @@ impl Targets<'_, '_> {
     fn owner(&self, gesture: Gesture) -> Option<Entity> {
         let screens = self.screens.as_ref()?;
         let overlays = self.overlays.as_ref()?;
-        if screens.interface_hidden || screens.closing_root.is_some() || screens.pending_root.is_some() { return None; }
+        if screens.interface_hidden || screens.closing_root.is_some() || screens.is_transitioning() { return None; }
         let eligible = |root| {
             let (handlers, layer, node, visible) = self.roots.get(root).ok()?;
             handlers.get(gesture)?;

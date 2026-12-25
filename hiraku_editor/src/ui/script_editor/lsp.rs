@@ -44,21 +44,29 @@ pub(super) fn document_kind_for_path(rel_path: &str) -> DocumentKind {
 }
 
 pub(super) fn load_file_source(project: &EditorProject, rel_path: &str, kind: DocumentKind) -> String {
+    let Ok(safe_rel) = project.validate_project_rel_path(rel_path) else {
+        return String::new();
+    };
     if kind == DocumentKind::Hks
-        && let Some(doc) = project.documents.get(rel_path)
+        && let Some(doc) = project.documents.get(&safe_rel)
     {
         return doc.source.clone();
     }
+    if kind == DocumentKind::Hson
+        && let Ok(text) = project.read_hson_text(&safe_rel)
+    {
+        return text;
+    }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let full = project.root.join(rel_path);
+        let full = project.root.join(&safe_rel);
         if let Ok(text) = std::fs::read_to_string(&full) {
             return text;
         }
     }
     #[cfg(target_arch = "wasm32")]
     {
-        if let Some(bytes) = project.psd_overlay.files.get(rel_path)
+        if let Some(bytes) = project.psd_overlay.files.get(&safe_rel)
             && let Ok(text) = std::str::from_utf8(bytes)
         {
             return text.to_string();
@@ -67,12 +75,43 @@ pub(super) fn load_file_source(project: &EditorProject, rel_path: &str, kind: Do
     String::new()
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_LSP_HSON_SCAN_DEPTH: usize = 16;
+
 pub(super) fn scan_project_hson_files(project: &EditorProject) -> Vec<String> {
     let mut found = BTreeSet::new();
+    for key in project.hson_documents.keys() {
+        if key.ends_with(".hson")
+            && let Ok(valid) = project.validate_project_rel_path(key)
+        {
+            found.insert(valid);
+        }
+    }
+    for key in project.psd_overlay.files.keys() {
+        if key.ends_with(".hson")
+            && let Ok(valid) = project.validate_project_rel_path(key)
+        {
+            found.insert(valid);
+        }
+    }
     #[cfg(not(target_arch = "wasm32"))]
+    if !project.root.as_os_str().is_empty()
+        && project.root.is_dir()
+        && let Ok(canon_root) = std::fs::canonicalize(&project.root)
     {
-        let root = &project.root;
-        fn walk(root: &std::path::Path, dir: &std::path::Path, out: &mut BTreeSet<String>) {
+        #[allow(clippy::too_many_arguments)]
+        fn walk(
+            root: &std::path::Path,
+            canon_root: &std::path::Path,
+            dir: &std::path::Path,
+            depth: usize,
+            visited: &mut std::collections::HashSet<std::path::PathBuf>,
+            out: &mut BTreeSet<String>,
+            project: &EditorProject,
+        ) {
+            if depth > MAX_LSP_HSON_SCAN_DEPTH {
+                return;
+            }
             let Ok(entries) = std::fs::read_dir(dir) else {
                 return;
             };
@@ -80,23 +119,59 @@ pub(super) fn scan_project_hson_files(project: &EditorProject) -> Vec<String> {
                 let path = entry.path();
                 let name = entry.file_name();
                 let name_str = name.to_string_lossy();
-                if name_str.starts_with('.') || name_str == "temp" || name_str == "target" || name_str == "build" {
+                if name_str.starts_with('.')
+                    || matches!(name_str.as_ref(), "temp" | "target" | "build")
+                {
                     continue;
                 }
-                if path.is_dir() {
-                    walk(root, &path, out);
-                } else if path.extension().and_then(|e| e.to_str()) == Some("hson")
+                let Ok(ft) = entry.file_type() else {
+                    continue;
+                };
+                if ft.is_symlink() || ft.is_dir() {
+                    let Ok(canon_entry) = std::fs::canonicalize(&path) else {
+                        continue;
+                    };
+                    if !canon_entry.starts_with(canon_root) {
+                        continue;
+                    }
+                    if canon_entry.is_dir() {
+                        if depth < MAX_LSP_HSON_SCAN_DEPTH && visited.insert(canon_entry) {
+                            walk(root, canon_root, &path, depth + 1, visited, out, project);
+                        }
+                    } else if canon_entry.is_file()
+                        && path.extension().and_then(|e| e.to_str()) == Some("hson")
+                        && let Ok(rel) = path.strip_prefix(root)
+                    {
+                        let rel_str = rel.to_string_lossy().replace('\\', "/");
+                        if let Ok(valid) = project.validate_project_rel_path(&rel_str) {
+                            out.insert(valid);
+                        }
+                    }
+                } else if ft.is_file()
+                    && path.extension().and_then(|e| e.to_str()) == Some("hson")
                     && let Ok(rel) = path.strip_prefix(root)
                 {
-                    out.insert(rel.to_string_lossy().replace('\\', "/"));
+                    let rel_str = rel.to_string_lossy().replace('\\', "/");
+                    if let Ok(valid) = project.validate_project_rel_path(&rel_str) {
+                        out.insert(valid);
+                    }
                 }
             }
         }
-        walk(root, root, &mut found);
+        let mut visited = std::collections::HashSet::new();
+        visited.insert(canon_root.clone());
+        walk(
+            &project.root,
+            &canon_root,
+            &project.root,
+            0,
+            &mut visited,
+            &mut found,
+            project,
+        );
     }
     #[cfg(target_arch = "wasm32")]
     {
-        let _ = project;
         found.insert("project.hson".to_string());
     }
     found.into_iter().collect()
@@ -124,6 +199,15 @@ pub(super) fn sync_lsp_and_project_files(
 ) {
     if *view_mode != AppViewMode::Workbench {
         return;
+    }
+
+    // CRITICAL (P0-C): Rebind/clear `ScriptEditorState` BEFORE the `!on_script_tab` early return
+    // so dirty `.hson` / `.hks` buffers from Project A can NEVER survive into Project B when
+    // switching projects while on the Story / Characters / UI workspace tab!
+    if state.bound_project_root != project.root
+        || state.indexed_project_root.as_ref() != Some(&project.root)
+    {
+        state.rebind_to_project(&project);
     }
 
     if let Some(hub) = hub.as_deref()
@@ -172,32 +256,6 @@ pub(super) fn sync_lsp_and_project_files(
 
     if !state.host_symbols_loaded {
         state.load_host_catalog();
-    }
-
-    // Reset state if the user opened a different project.
-    if state.indexed_project_root.as_ref() != Some(&project.root) {
-        state.indexed_project_root = Some(project.root.clone());
-        state.indexed_project_revision = u64::MAX;
-        state.hson_scan_revision = u64::MAX;
-        state.open_tabs.clear();
-        state.active_file = None;
-        state.buffers.clear();
-        state.collapsed_folders.clear();
-        for folder in ["textures", "bgm", "sfx", "voices", "movies", "fonts"] {
-            state.collapsed_folders.insert(folder.to_string());
-        }
-        state.selected_folder = None;
-        state.completion.close();
-        state.context_menu = None;
-        state.references_popup.close();
-        state.pending_lsp_refresh = None;
-        state.pending_project_refresh = None;
-        state.service.clear_project_modules();
-        state.tree_dirty = true;
-        state.tabs_dirty = true;
-        state.banner_dirty = true;
-        state.content_dirty = true;
-        state.overlay_dirty = true;
     }
 
     // Incrementally re-index only changed project modules when `EditorProject` changes.
@@ -320,5 +378,79 @@ pub(super) fn sync_lsp_and_project_files(
         if let Some(path) = candidate {
             state.open_file(&project, &path, None);
         }
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use bevy::prelude::{App, Update};
+
+    #[test]
+    fn switching_projects_on_story_tab_clears_stale_hson_and_scan_rejects_out_of_root_symlinks() {
+        let id = bevy::asset::uuid::Uuid::new_v4();
+        let base = std::env::temp_dir().join(format!("hiraku-lsp-scope-{id}"));
+        let ws_a = base.join("proj_a");
+        let ws_b = base.join("proj_b");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(ws_a.join("project")).unwrap();
+        std::fs::create_dir_all(ws_b.join("project")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(ws_a.join("project/startup.hks"), "\"A\": \"Hi\"\n").unwrap();
+        std::fs::write(ws_a.join("project/data.hson"), ".{ owner: \"A\" }\n").unwrap();
+        std::fs::write(ws_b.join("project/startup.hks"), "\"B\": \"Hi\"\n").unwrap();
+        std::fs::write(ws_b.join("project/data.hson"), ".{ owner: \"B\" }\n").unwrap();
+        std::fs::write(outside.join("secret.hson"), ".{ secret: true }\n").unwrap();
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(
+                outside.join("secret.hson"),
+                ws_b.join("project/escaped_file.hson"),
+            )
+            .unwrap();
+            std::os::unix::fs::symlink(&outside, ws_b.join("project/escaped_dir")).unwrap();
+            std::os::unix::fs::symlink(ws_b.join("project"), ws_b.join("project/self_loop"))
+                .unwrap();
+        }
+
+        let mut proj_a = EditorProject::load_directory(&ws_a);
+        let proj_b = EditorProject::load_directory(&ws_b);
+
+        let scanned_b = scan_project_hson_files(&proj_b);
+        assert!(scanned_b.contains(&"data.hson".to_string()));
+        #[cfg(unix)]
+        {
+            assert!(
+                !scanned_b.iter().any(|p| p.contains("escaped") || p.contains("secret")),
+                "scan_project_hson_files must reject out-of-root symlinks, got: {scanned_b:?}"
+            );
+        }
+
+        let mut editor = ScriptEditorState::default();
+        editor.edit_file_for_test(&mut proj_a, "data.hson", ".{ owner: \"A_DIRTY\" }\n");
+        editor.close_tab("data.hson");
+        assert!(editor.has_dirty_hson_buffers());
+
+        // Run `sync_lsp_and_project_files` while on `WorkbenchWorkspaceTab::Story` (NOT `Script`!)
+        // after swapping `EditorProject` to Project B -> MUST clear Project A's retained HSON buffer!
+        let mut app = App::new();
+        app.insert_resource(AppViewMode::Workbench)
+            .insert_resource(WorkbenchWorkspaceTab::Story)
+            .insert_resource(proj_b)
+            .insert_resource(editor)
+            .add_systems(Update, sync_lsp_and_project_files);
+        app.update();
+
+        let editor_after = app.world().resource::<ScriptEditorState>();
+        let proj_b_after = app.world().resource::<EditorProject>();
+        assert!(!editor_after.has_dirty_hson_buffers());
+        assert_eq!(editor_after.bound_project_root, proj_b_after.root);
+        assert_eq!(
+            proj_b_after.read_hson_text("data.hson").unwrap(),
+            ".{ owner: \"B\" }\n"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -44,11 +44,26 @@ pub(super) fn rgba_channel_spec(
             has_alpha: true,
             is_byte_range: true,
         }),
-        "color" if args.len() == 3 || args.len() == 4 => Some(RgbaChannelSpec {
-            start_arg: 0,
-            has_alpha: args.len() == 4,
-            is_byte_range: true,
-        }),
+        "color" if args.len() == 3 || args.len() == 4 => {
+            let has_float_syntax = args
+                .iter()
+                .take(args.len().min(4))
+                .any(|a| a.trim().contains('.'));
+            Some(RgbaChannelSpec {
+                start_arg: 0,
+                has_alpha: args.len() == 4,
+                is_byte_range: !has_float_syntax,
+            })
+        }
+        "surface" | "hoveredSurface" | "overlay" | "borderColor"
+            if args.len() == 3 || args.len() == 4 =>
+        {
+            Some(RgbaChannelSpec {
+                start_arg: 0,
+                has_alpha: args.len() == 4,
+                is_byte_range: false,
+            })
+        }
         "scene.tintPicture" if args.len() >= 4 => Some(RgbaChannelSpec {
             start_arg: 1,
             has_alpha: args.len() >= 5,
@@ -102,7 +117,7 @@ pub(super) fn format_rgba_channel(val: f32, is_byte_range: bool) -> String {
         ((val * 255.0).round() as i32).clamp(0, 255).to_string()
     } else {
         let clamped = val.clamp(0.0, 1.0);
-        let s = format!("{clamped:.2}");
+        let s = format!("{clamped:.3}");
         let trimmed = s.trim_end_matches('0');
         if trimmed.ends_with('.') {
             format!("{trimmed}0")
@@ -767,11 +782,21 @@ pub(super) fn build_command_inspector_schema(
                 row(
                     InspectorField::AudioVolume,
                     "Volume",
-                    PropertyControl::Text {
-                        value: volume.clone(),
-                        mono: true,
-                        placeholder: "1.0".into(),
-                        autocomplete: None,
+                    if !volume.trim().is_empty() && volume.trim().parse::<f64>().is_ok() {
+                        PropertyControl::Number {
+                            raw_text: volume.clone(),
+                            allow_float: true,
+                            min: Some(0.0),
+                            max: Some(2.0),
+                            step: Some(0.05),
+                        }
+                    } else {
+                        PropertyControl::Text {
+                            value: volume.clone(),
+                            mono: true,
+                            placeholder: "1.0".into(),
+                            autocomplete: None,
+                        }
                     },
                 ),
             ];

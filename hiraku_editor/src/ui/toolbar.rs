@@ -38,7 +38,10 @@ use crate::i18n::LocalizedText;
 use crate::icons::{self, Icon};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::ipc_host::{EngineProcessState, EngineRestartRequest, EngineStepFrameRequest};
-use crate::layout::{EditorLayoutState, Tooltip, UnsavedLeaveGuard, WorkbenchWorkspaceTab};
+use crate::layout::{
+    EditorLayoutState, PendingLeaveDestination, Tooltip, UnsavedLeaveGuard, WorkbenchWorkspaceTab,
+    dispatch_leave_destination, guard_workbench_leave,
+};
 use crate::model::{EditorProject, UastcQualityPreset};
 use crate::theme::colors;
 use crate::ui::about_window::OpenAboutWindowRequest;
@@ -48,6 +51,7 @@ use crate::ui::project_settings_panel::{OpenPreferencesRequest, PreferencesSecti
 use crate::ui::script_editor::{CodeEditorSurface, ScriptEditorState};
 use crate::ui::start_screen::{AppViewMode, OpenProjectRequest, ReturnToHubRequest};
 use crate::ui::viewport::{ViewportPlaybackState, ViewportSeekFreezeState};
+use crate::ui::viewport_gizmo::ViewportGizmoState;
 use crate::ui::widgets::{
     OverlayDismissReason, OverlayDismissed, OverlayStack, PopoverPlacement,
     clamp_overlay, compute_popover_position, dismiss_overlay,
@@ -98,15 +102,29 @@ struct WorkspaceTabLabel(WorkbenchWorkspaceTab);
 struct RuntimeFeedbackTracker {
     last_restart: RestartState,
     last_diag_count: usize,
+    last_seek_outcome: Option<hiraku_engine::runtime_control::SeekOutcome>,
+    last_switch_failed: bool,
+    last_seeking: bool,
+    last_settling: bool,
+    last_error: Option<String>,
 }
 
 /// Requests launching or restarting live preview, automatically using `temp/preview_stage/`
 /// when unsaved in-memory edits exist so `project/` is never modified before explicit Save.
 #[derive(Message, Clone, Debug)]
 pub struct PreviewLaunchRequest {
+    /// `EditorProject::root` that authored this preview request; mismatched requests queued
+    /// before a project switch are rejected so old requests never acquire a new project's epoch.
+    pub origin_project_root: std::path::PathBuf,
+    /// Immutable `EditorProject::session_id` of the session that authored this request. Requests
+    /// from an earlier session are rejected even when the exact same directory was reopened.
+    pub origin_project_epoch: u64,
     pub script_path: Option<String>,
     /// Optional 1-based line number inside `script_path` to fast-forward to (command-level jump).
     pub target_line: Option<usize>,
+    /// When `true`, preserves `playback.paused` instead of forcing live unpaused playback
+    /// (used when clicking Command List rows in Pre-Play / Paused Edit mode).
+    pub preserve_pause: bool,
 }
 
 pub struct ToolbarPlugin;
@@ -1335,14 +1353,19 @@ pub fn toolbar_scene() -> impl Scene {
 
 fn on_back_to_hub_clicked(
     _: On<Activate>,
-    project: Res<EditorProject>,
+    mut project: ResMut<EditorProject>,
+    mut script_editor: Option<ResMut<ScriptEditorState>>,
     mut guard: ResMut<UnsavedLeaveGuard>,
     mut return_hub: MessageWriter<ReturnToHubRequest>,
+    mut open_project: MessageWriter<OpenProjectRequest>,
 ) {
-    if project.has_unsaved_changes() {
-        guard.pending_return_to_hub = true;
-    } else {
-        return_hub.write(ReturnToHubRequest);
+    if let Some(destination) = guard_workbench_leave(
+        &mut project,
+        script_editor.as_deref_mut(),
+        &mut guard,
+        PendingLeaveDestination::ReturnToHub,
+    ) {
+        dispatch_leave_destination(destination, &mut return_hub, &mut open_project);
     }
 }
 
@@ -1360,19 +1383,43 @@ fn on_open_project_clicked(
     });
 }
 
+/// Routes the toolbar **Open Project Directory** result through the unsaved-change guard so a
+/// dirty `.hks` / `.hson` Workbench is NEVER replaced without an explicit Save / Discard decision.
 fn handle_toolbar_file_dialog_results(
     mut results: MessageReader<FileDialogResult>,
+    mut project: ResMut<EditorProject>,
+    mut script_editor: Option<ResMut<ScriptEditorState>>,
+    guard: Option<ResMut<UnsavedLeaveGuard>>,
+    mut return_hub: MessageWriter<ReturnToHubRequest>,
     mut open_writer: MessageWriter<OpenProjectRequest>,
 ) {
+    let mut guard = guard;
+    let mut latest = None;
     for res in results.read() {
         if res.purpose == FileDialogPurpose::ToolbarOpenProject
             && let Some(dir) = res.paths.first().cloned()
         {
-            open_writer.write(OpenProjectRequest {
+            latest = Some(OpenProjectRequest {
                 dir,
                 initial_script: None,
             });
         }
+    }
+    let Some(req) = latest else {
+        return;
+    };
+    let destination = PendingLeaveDestination::OpenProject(req);
+    let proceed = match guard.as_deref_mut() {
+        Some(guard) => guard_workbench_leave(
+            &mut project,
+            script_editor.as_deref_mut(),
+            guard,
+            destination,
+        ),
+        None => Some(destination),
+    };
+    if let Some(destination) = proceed {
+        dispatch_leave_destination(destination, &mut return_hub, &mut open_writer);
     }
 }
 
@@ -1390,10 +1437,32 @@ fn on_search_changed(
 
 fn on_play_pause_clicked(
     _: On<Activate>,
+    runtime_status: Option<Res<RuntimeControlStatus>>,
     mut playback: ResMut<ViewportPlaybackState>,
     mut project: ResMut<EditorProject>,
     mut redraw: MessageWriter<RequestRedraw>,
 ) {
+    if playback.paused
+        && runtime_status
+            .as_deref()
+            .is_some_and(RuntimeControlStatus::is_switch_quarantined)
+    {
+        let status = runtime_status.as_deref();
+        if status.is_some_and(|s| s.switch_failed) {
+            let detail = status
+                .and_then(|s| s.last_error.as_deref())
+                .unwrap_or("runtime failed to switch to the active project");
+            project.log_error(format!(
+                "Cannot start playback while project switch failed ({detail}). Press Restart (F5) to retry."
+            ));
+        } else {
+            project.log_warn("Cannot start playback while the project switch is still pending");
+        }
+        project.open_logs_drawer();
+        project.bump();
+        redraw.write(RequestRedraw);
+        return;
+    }
     playback.paused = !playback.paused;
     if playback.paused {
         project.log_info("Preview paused");
@@ -1406,11 +1475,29 @@ fn on_play_pause_clicked(
 #[cfg(not(target_arch = "wasm32"))]
 fn on_step_clicked(
     _: On<Activate>,
+    runtime_status: Option<Res<RuntimeControlStatus>>,
     playback: Res<ViewportPlaybackState>,
+    mut project: ResMut<EditorProject>,
     mut actions: MessageWriter<HirakuActionInput>,
     mut step_frame: MessageWriter<EngineStepFrameRequest>,
     mut redraw: MessageWriter<RequestRedraw>,
 ) {
+    if runtime_status
+        .as_deref()
+        .is_some_and(|status| status.switch_failed)
+    {
+        let detail = runtime_status
+            .as_deref()
+            .and_then(|s| s.last_error.as_deref())
+            .unwrap_or("runtime failed to switch to the active project");
+        project.log_error(format!(
+            "Cannot step runtime while project switch failed ({detail}). Press Restart (F5) to retry."
+        ));
+        project.open_logs_drawer();
+        project.bump();
+        redraw.write(RequestRedraw);
+        return;
+    }
     if playback.paused {
         step_frame.write(EngineStepFrameRequest);
     } else {
@@ -1422,22 +1509,56 @@ fn on_step_clicked(
 #[cfg(target_arch = "wasm32")]
 fn on_step_clicked(
     _: On<Activate>,
+    runtime_status: Option<Res<RuntimeControlStatus>>,
     mut playback: ResMut<ViewportPlaybackState>,
+    mut project: ResMut<EditorProject>,
     mut actions: MessageWriter<HirakuActionInput>,
     mut redraw: MessageWriter<RequestRedraw>,
 ) {
+    if runtime_status
+        .as_deref()
+        .is_some_and(|status| status.switch_failed)
+    {
+        let detail = runtime_status
+            .as_deref()
+            .and_then(|s| s.last_error.as_deref())
+            .unwrap_or("runtime failed to switch to the active project");
+        project.log_error(format!(
+            "Cannot step runtime while project switch failed ({detail}). Press Restart (F5) to retry."
+        ));
+        project.open_logs_drawer();
+        project.bump();
+        redraw.write(RequestRedraw);
+        return;
+    }
     playback.paused = false;
     actions.write(HirakuActionInput(HirakuAction::NextDialogue));
     redraw.write(RequestRedraw);
+}
+
+/// Returns `true` only when `req` was authored by the exact live `EditorProject` session
+/// (matching both root and immutable session ID), so requests queued before any project
+/// replacement — including reopening the very same directory — are dropped (P0-A).
+pub fn preview_request_matches_session(req: &PreviewLaunchRequest, project: &EditorProject) -> bool {
+    req.origin_project_epoch == project.session_id && req.origin_project_root == project.root
+}
+
+/// Returns `true` while the runtime has not reconciled the active project (failed or still pending
+/// switch, epoch mismatch, or a runner that is not yet ready to accept lifecycle requests), so
+/// playback must stay paused and the old runner project can never start playing under B's identity.
+pub fn runtime_switch_blocks_playback(status: &RuntimeControlStatus) -> bool {
+    status.is_switch_quarantined() || !status.ready
 }
 
 #[allow(clippy::too_many_arguments)]
 fn handle_preview_launch_requests(
     mut requests: MessageReader<PreviewLaunchRequest>,
     canvas: Option<Res<HirakuCanvas>>,
+    status: Option<Res<RuntimeControlStatus>>,
     mut project: ResMut<EditorProject>,
     mut script_editor: Option<ResMut<ScriptEditorState>>,
     mut playback: ResMut<ViewportPlaybackState>,
+    mut gizmo: Option<ResMut<ViewportGizmoState>>,
     mut freeze: ResMut<ViewportSeekFreezeState>,
     mut images: ResMut<Assets<Image>>,
     mut control: MessageWriter<RuntimeControl>,
@@ -1446,19 +1567,39 @@ fn handle_preview_launch_requests(
 ) {
     let mut latest = None;
     for req in requests.read() {
-        latest = Some(req.clone());
+        // Strictly reject delayed requests queued for a different project root (P0-A) so an old
+        // preview can NEVER acquire the newly opened project's identity or epoch!
+        if preview_request_matches_session(req, &project) {
+            latest = Some(req.clone());
+        }
     }
     let Some(req) = latest else {
         return;
     };
+    // Never unpause while the runtime has not reconciled the active project (failed or still
+    // pending switch): the old runner project would otherwise start playing under B's identity.
+    let switch_blocks_playback = status
+        .as_deref()
+        .is_some_and(runtime_switch_blocks_playback);
 
     if let Some(se) = script_editor.as_deref_mut() {
         se.flush_pending_edits(&mut project);
+        if let Err(err) = se.flush_dirty_hson_to_project(&mut project) {
+            project.log_error(err);
+            project.bump();
+        }
     }
-    playback.paused = false;
+    if !req.preserve_pause && !switch_blocks_playback {
+        playback.paused = false;
+        if let Some(g) = gizmo.as_deref_mut() {
+            g.clear_for_play();
+        }
+    } else if let Some(g) = gizmo.as_deref_mut() {
+        g.reset_transient_for_launch();
+    }
     project.mark_preview_synced();
     let target_script = req.script_path;
-    let target_line = req.target_line.filter(|&l| l > 1);
+    let target_line = req.target_line.filter(|&l| l > 0);
 
     let is_dirty = project.has_dirty_documents();
     let overlay = project.build_vfs_overlay();
@@ -1497,6 +1638,7 @@ fn handle_preview_launch_requests(
     // For command-level jumps (`target_line > 1`), freeze the Game Preview on the previous frame
     // while fast-forwarding silently in the background, then cut straight to the destination frame.
     if let Some(label) = seek_label {
+        freeze.record_launch_status_baseline(status.as_deref());
         freeze.begin_seek(
             &mut commands,
             canvas.as_deref(),
@@ -1531,14 +1673,18 @@ fn on_run_active_script_clicked(
         return;
     }
     preview_req.write(PreviewLaunchRequest {
+        origin_project_root: project.root.clone(),
+        origin_project_epoch: project.session_id,
         script_path: Some(path),
         target_line: None,
+        preserve_pause: false,
     });
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 fn on_restart_clicked(
     _: On<Activate>,
+    project: Res<EditorProject>,
     process_state: Option<Res<EngineProcessState>>,
     mut engine_restarts: MessageWriter<EngineRestartRequest>,
     mut preview_req: MessageWriter<PreviewLaunchRequest>,
@@ -1550,31 +1696,58 @@ fn on_restart_clicked(
         return;
     }
     preview_req.write(PreviewLaunchRequest {
+        origin_project_root: project.root.clone(),
+        origin_project_epoch: project.session_id,
         script_path: None,
         target_line: None,
+        preserve_pause: false,
     });
 }
 
 #[cfg(target_arch = "wasm32")]
 fn on_restart_clicked(
     _: On<Activate>,
+    project: Res<EditorProject>,
     mut preview_req: MessageWriter<PreviewLaunchRequest>,
 ) {
     preview_req.write(PreviewLaunchRequest {
+        origin_project_root: project.root.clone(),
+        origin_project_epoch: project.session_id,
         script_path: None,
         target_line: None,
+        preserve_pause: false,
     });
 }
 
-fn on_undo_clicked(_: On<Activate>, mut project: ResMut<EditorProject>) {
-    if project.can_undo_active() {
-        project.undo_active();
+fn on_undo_clicked(
+    _: On<Activate>,
+    mut project: ResMut<EditorProject>,
+    mut script_editor: Option<ResMut<ScriptEditorState>>,
+) {
+    if let Some(se) = script_editor.as_deref_mut() {
+        se.flush_pending_edits(&mut project);
+    }
+    if project.can_undo_active()
+        && let Some(target) = project.undo_active_with_target()
+        && let Some(se) = script_editor.as_deref_mut()
+    {
+        se.sync_undo_target_from_project(&project, &target);
     }
 }
 
-fn on_redo_clicked(_: On<Activate>, mut project: ResMut<EditorProject>) {
-    if project.can_redo_active() {
-        project.redo_active();
+fn on_redo_clicked(
+    _: On<Activate>,
+    mut project: ResMut<EditorProject>,
+    mut script_editor: Option<ResMut<ScriptEditorState>>,
+) {
+    if let Some(se) = script_editor.as_deref_mut() {
+        se.flush_pending_edits(&mut project);
+    }
+    if project.can_redo_active()
+        && let Some(target) = project.redo_active_with_target()
+        && let Some(se) = script_editor.as_deref_mut()
+    {
+        se.sync_undo_target_from_project(&project, &target);
     }
 }
 
@@ -1586,16 +1759,23 @@ fn on_save_clicked(
 ) {
     if let Some(se) = script_editor.as_deref_mut() {
         se.flush_pending_edits(&mut project);
+        if let Err(err) = se.flush_dirty_hson_to_project(&mut project) {
+            project.log_error(err);
+            project.bump();
+        }
+        if let Err(err) = se.save_dirty_hson_buffers(&mut project) {
+            project.log_error(err);
+            project.bump();
+        }
     }
-    if let Err(err) = project.save_all_dirty() {
-        project.log_error(err);
-        project.bump();
-    }
-    if let Some(se) = script_editor.as_deref_mut()
-        && let Err(err) = se.save_dirty_hson_buffers(&mut project)
+    if project.has_unsaved_changes()
+        && let Err(err) = project.save_all_dirty()
     {
         project.log_error(err);
         project.bump();
+    }
+    if let Some(se) = script_editor.as_deref_mut() {
+        se.sync_all_hson_saved_state_from_project(&project);
     }
     project.persist_metadata_and_session(
         layout.left_width,
@@ -1826,14 +2006,18 @@ fn on_build_video_press(
 
 fn save_project_before_build(
     project: &mut EditorProject,
-    script_editor: Option<&mut ScriptEditorState>,
+    mut script_editor: Option<&mut ScriptEditorState>,
 ) -> Result<(), String> {
-    if let Some(se) = script_editor {
+    if let Some(se) = script_editor.as_deref_mut() {
         se.flush_pending_edits(project);
+        se.flush_dirty_hson_to_project(project)?;
         se.save_dirty_hson_buffers(project)?;
     }
     if project.has_unsaved_changes() {
         project.save_all_dirty()?;
+    }
+    if let Some(se) = script_editor {
+        se.sync_all_hson_saved_state_from_project(project);
     }
     Ok(())
 }
@@ -2630,16 +2814,23 @@ fn handle_editor_shortcuts(
     if cmd && keys.just_pressed(KeyCode::KeyS) {
         if let Some(se) = script_editor.as_deref_mut() {
             se.flush_pending_edits(&mut project);
+            if let Err(err) = se.flush_dirty_hson_to_project(&mut project) {
+                project.log_error(err);
+                project.bump();
+            }
+            if let Err(err) = se.save_dirty_hson_buffers(&mut project) {
+                project.log_error(err);
+                project.bump();
+            }
         }
-        if let Err(err) = project.save_all_dirty() {
-            project.log_error(err);
-            project.bump();
-        }
-        if let Some(se) = script_editor.as_deref_mut()
-            && let Err(err) = se.save_dirty_hson_buffers(&mut project)
+        if project.has_unsaved_changes()
+            && let Err(err) = project.save_all_dirty()
         {
             project.log_error(err);
             project.bump();
+        }
+        if let Some(se) = script_editor.as_deref_mut() {
+            se.sync_all_hson_saved_state_from_project(&project);
         }
         project.persist_metadata_and_session(
             layout.left_width,
@@ -2663,13 +2854,19 @@ fn handle_editor_shortcuts(
         {
             let target_line = project.selected_command_item().map(|c| c.line);
             preview_req.write(PreviewLaunchRequest {
+                origin_project_root: project.root.clone(),
+                origin_project_epoch: project.session_id,
                 script_path: Some(path),
                 target_line,
+                preserve_pause: false,
             });
         } else {
             preview_req.write(PreviewLaunchRequest {
+                origin_project_root: project.root.clone(),
+                origin_project_epoch: project.session_id,
                 script_path: None,
                 target_line: None,
+                preserve_pause: false,
             });
         }
         return;
@@ -2741,10 +2938,18 @@ fn handle_editor_shortcuts(
     }
 
     if cmd && keys.just_pressed(KeyCode::KeyZ) {
-        if shift {
-            project.redo_active();
+        if let Some(se) = script_editor.as_deref_mut() {
+            se.flush_pending_edits(&mut project);
+        }
+        let target = if shift {
+            project.redo_active_with_target()
         } else {
-            project.undo_active();
+            project.undo_active_with_target()
+        };
+        if let Some(target) = target
+            && let Some(se) = script_editor.as_deref_mut()
+        {
+            se.sync_undo_target_from_project(&project, &target);
         }
     }
 }
@@ -2754,19 +2959,57 @@ fn sync_runtime_feedback(
     mut tracker: ResMut<RuntimeFeedbackTracker>,
     mut project: ResMut<EditorProject>,
 ) {
+    use hiraku_engine::runtime_control::SeekOutcome;
+
     let Some(status) = runtime_status else {
         return;
     };
     if !status.is_changed() {
         return;
-    }
+    };
     let state = status.restart;
     let diag_count = status.diagnostics.len();
-    if state == tracker.last_restart && diag_count == tracker.last_diag_count {
+    let seek_outcome = status.seek_outcome;
+    let switch_failed = status.switch_failed;
+    let seeking = status.seeking;
+    let settling = status.settling;
+    let last_error = status.last_error.clone();
+    if state == tracker.last_restart
+        && diag_count == tracker.last_diag_count
+        && seek_outcome == tracker.last_seek_outcome
+        && switch_failed == tracker.last_switch_failed
+        && seeking == tracker.last_seeking
+        && settling == tracker.last_settling
+        && last_error == tracker.last_error
+    {
         return;
     }
     tracker.last_restart = state;
     tracker.last_diag_count = diag_count;
+    tracker.last_seek_outcome = seek_outcome;
+    tracker.last_switch_failed = switch_failed;
+    tracker.last_seeking = seeking;
+    tracker.last_settling = settling;
+    tracker.last_error = last_error;
+
+    if switch_failed {
+        let detail = status
+            .last_error
+            .as_deref()
+            .unwrap_or("runtime retained previous project");
+        project.log_error(format!(
+            "Project switch failed: {detail} (press Restart / F5 to retry)"
+        ));
+        project.open_logs_drawer();
+        project.bump();
+        return;
+    }
+
+    let where_at = match (status.current_script.as_deref(), status.current_line) {
+        (Some(script), Some(line)) => format!(" ({script}:{line})"),
+        (Some(script), None) => format!(" ({script})"),
+        _ => String::new(),
+    };
 
     match state {
         RestartState::Compiling => {
@@ -2780,7 +3023,44 @@ fn sync_runtime_feedback(
                 project.apply_runtime_diagnostics(&status.diagnostics, None);
             } else if state == RestartState::Restarted {
                 project.diagnostics.clear();
-                project.log_info("Live runtime ready");
+                match seek_outcome {
+                    Some(SeekOutcome::BlockedByChoice) => {
+                        project.log_warn(format!(
+                            "Seek blocked by choice prompt{where_at} — select an option to continue"
+                        ));
+                    }
+                    Some(SeekOutcome::BlockedByModal) => {
+                        project.log_warn(format!(
+                            "Seek blocked by interactive modal screen{where_at}"
+                        ));
+                    }
+                    Some(SeekOutcome::Unreachable) => {
+                        project.log_warn(format!(
+                            "Seek target line was unreachable on current execution path{where_at}"
+                        ));
+                    }
+                    Some(SeekOutcome::TimedOut) => {
+                        project.log_warn(format!(
+                            "Seek timed out before reaching target line{where_at}"
+                        ));
+                    }
+                    Some(SeekOutcome::Failed) => {
+                        let detail = status
+                            .last_error
+                            .as_deref()
+                            .map(|e| format!(": {e}"))
+                            .unwrap_or_default();
+                        project.log_error(format!("Seek failed{where_at}{detail}"));
+                    }
+                    None | Some(SeekOutcome::Arrived) => {
+                        // A blocked or in-flight seek (or unfinished settling) has no terminal
+                        // outcome yet: never report a stale "ready" for that restarted request.
+                        if seeking || settling {
+                            return;
+                        }
+                        project.log_info("Live runtime ready");
+                    }
+                }
                 project.bump();
             }
         }
@@ -3281,5 +3561,444 @@ mod tests {
         assert_eq!(help_node.display, Display::Flex);
         assert_eq!(help_node.left, px(180.0));
         assert_eq!(help_node.top, px(42.0));
+    }
+
+    #[test]
+    fn stale_origin_preview_dropped_switch_failed_blocks_play_and_blocked_seek_reports_warning() {
+        use hiraku_engine::runtime_control::SeekOutcome;
+
+        let (_workspace, project, editor) = dirty_project();
+        let active_root = project.root.clone();
+        let active_epoch = project.session_id;
+        let mut app = App::new();
+        app.insert_resource(project)
+            .insert_resource(editor)
+            .insert_resource(ViewportPlaybackState {
+                paused: true,
+                focused: false,
+                hovered: false,
+            })
+            .insert_resource(RuntimeControlStatus {
+                ready: true,
+                restart: RestartState::Restarted,
+                switch_failed: true,
+                last_error: Some("failed compiling Project B".to_string()),
+                ..Default::default()
+            })
+            .init_resource::<RuntimeFeedbackTracker>()
+            .init_resource::<ViewportSeekFreezeState>()
+            .init_resource::<Assets<Image>>()
+            .add_message::<PreviewLaunchRequest>()
+            .add_message::<RuntimeControl>()
+            .add_message::<RequestRedraw>()
+            .add_observer(on_play_pause_clicked)
+            .add_systems(
+                Update,
+                (handle_preview_launch_requests, sync_runtime_feedback),
+            );
+
+        // 1. Stale `PreviewLaunchRequest` originating from Project A MUST be dropped when Project B is active!
+        app.world_mut().write_message(PreviewLaunchRequest {
+            origin_project_root: PathBuf::from("/tmp/stale-project-a/project"),
+            origin_project_epoch: active_epoch,
+            script_path: Some("startup.hks".to_string()),
+            target_line: Some(10),
+            preserve_pause: true,
+        });
+        app.update();
+        assert!(
+            app.world_mut()
+                .resource_mut::<Messages<RuntimeControl>>()
+                .drain()
+                .next()
+                .is_none(),
+            "PreviewLaunchRequest with mismatched origin_project_root must NEVER be forwarded to RuntimeControl!"
+        );
+
+        // Valid `PreviewLaunchRequest` matching `active_root` IS forwarded!
+        app.world_mut().write_message(PreviewLaunchRequest {
+            origin_project_root: active_root,
+            origin_project_epoch: active_epoch,
+            script_path: None,
+            target_line: None,
+            preserve_pause: true,
+        });
+        app.update();
+        assert_eq!(
+            app.world_mut()
+                .resource_mut::<Messages<RuntimeControl>>()
+                .drain()
+                .count(),
+            1
+        );
+
+        // 2. Clicking Play while `status.switch_failed == true` MUST keep `playback.paused == true`!
+        let play_btn = app.world_mut().spawn_empty().id();
+        app.world_mut().trigger(Activate { entity: play_btn });
+        assert!(
+            app.world().resource::<ViewportPlaybackState>().paused,
+            "Play button must NOT unpause old Runner project while switch_failed is true!"
+        );
+        assert!(
+            app.world()
+                .resource::<EditorProject>()
+                .logs
+                .iter()
+                .any(|e| e.message.contains("Cannot start playback while project switch failed")),
+            "must surface explicit project switch failure message"
+        );
+
+        // 3. `SeekOutcome::BlockedByChoice` reports an explicit warning instead of `"Live runtime ready"`!
+        app.world_mut().resource_mut::<EditorProject>().logs.clear();
+        {
+            let mut st = app.world_mut().resource_mut::<RuntimeControlStatus>();
+            st.switch_failed = false;
+            st.last_error = None;
+            st.restart = RestartState::Restarted;
+            st.current_script = Some("startup.hks".to_string());
+            st.current_line = Some(15);
+            st.seek_outcome = Some(SeekOutcome::BlockedByChoice);
+        }
+        app.update();
+        let logs = &app.world().resource::<EditorProject>().logs;
+        assert!(
+            logs.iter()
+                .any(|e| e.message.contains("Seek blocked by choice prompt")),
+            "expected blocked-by-choice warning, got: {logs:?}"
+        );
+        assert!(
+            !logs.iter().any(|e| e.message == "Live runtime ready"),
+            "blocked seek must NOT report 'Live runtime ready'"
+        );
+    }
+
+    #[test]
+    fn preview_from_earlier_session_of_same_root_is_dropped_and_pending_switch_never_unpauses() {
+        let (_workspace, project, editor) = dirty_project();
+        let root = project.root.clone();
+        let old_session = project.session_id;
+        // Reopen the EXACT same directory: a brand-new session with the same root.
+        let reopened = EditorProject::load_directory(project.workspace_root.clone());
+        assert_eq!(reopened.root, root);
+        assert_ne!(reopened.session_id, old_session);
+        let new_session = reopened.session_id;
+
+        let mut app = App::new();
+        app.insert_resource(reopened)
+            .insert_resource(editor)
+            .insert_resource(ViewportPlaybackState {
+                paused: true,
+                focused: false,
+                hovered: false,
+            })
+            .insert_resource(RuntimeControlStatus {
+                ready: true,
+                restart: RestartState::Restarted,
+                switch_pending: true,
+                ..Default::default()
+            })
+            .init_resource::<RuntimeFeedbackTracker>()
+            .init_resource::<ViewportSeekFreezeState>()
+            .init_resource::<Assets<Image>>()
+            .add_message::<PreviewLaunchRequest>()
+            .add_message::<RuntimeControl>()
+            .add_message::<RequestRedraw>()
+            .add_systems(Update, (handle_preview_launch_requests, sync_runtime_feedback));
+
+        // 1. Request authored by the earlier session of the same root is dropped.
+        app.world_mut().write_message(PreviewLaunchRequest {
+            origin_project_root: root.clone(),
+            origin_project_epoch: old_session,
+            script_path: None,
+            target_line: None,
+            preserve_pause: false,
+        });
+        app.update();
+        assert_eq!(
+            app.world_mut()
+                .resource_mut::<Messages<RuntimeControl>>()
+                .drain()
+                .count(),
+            0,
+            "preview from an earlier session of the same directory must be dropped"
+        );
+        assert!(app.world().resource::<ViewportPlaybackState>().paused);
+
+        // 2. Current-session request is forwarded but must NOT unpause while the switch is pending.
+        app.world_mut().write_message(PreviewLaunchRequest {
+            origin_project_root: root.clone(),
+            origin_project_epoch: new_session,
+            script_path: None,
+            target_line: None,
+            preserve_pause: false,
+        });
+        app.update();
+        assert_eq!(
+            app.world_mut()
+                .resource_mut::<Messages<RuntimeControl>>()
+                .drain()
+                .count(),
+            1
+        );
+        assert!(
+            app.world().resource::<ViewportPlaybackState>().paused,
+            "pending project switch must never flip playback.paused = false"
+        );
+
+        // 3. Switch failed: still never unpauses.
+        {
+            let mut st = app.world_mut().resource_mut::<RuntimeControlStatus>();
+            st.switch_pending = false;
+            st.switch_failed = true;
+        }
+        app.world_mut().write_message(PreviewLaunchRequest {
+            origin_project_root: root.clone(),
+            origin_project_epoch: new_session,
+            script_path: None,
+            target_line: None,
+            preserve_pause: false,
+        });
+        app.update();
+        assert!(app.world().resource::<ViewportPlaybackState>().paused);
+
+        // 4. Reconciled runtime: the same request now starts playback.
+        {
+            let mut st = app.world_mut().resource_mut::<RuntimeControlStatus>();
+            st.switch_failed = false;
+        }
+        app.world_mut().write_message(PreviewLaunchRequest {
+            origin_project_root: root,
+            origin_project_epoch: new_session,
+            script_path: None,
+            target_line: None,
+            preserve_pause: false,
+        });
+        app.update();
+        assert!(!app.world().resource::<ViewportPlaybackState>().paused);
+    }
+
+    #[test]
+    fn in_flight_seek_never_reports_stale_live_runtime_ready_toast() {
+        let (_workspace, project, editor) = dirty_project();
+        let mut app = App::new();
+        app.insert_resource(project)
+            .insert_resource(editor)
+            .insert_resource(RuntimeControlStatus {
+                ready: true,
+                restart: RestartState::Compiling,
+                ..Default::default()
+            })
+            .init_resource::<RuntimeFeedbackTracker>()
+            .add_systems(Update, sync_runtime_feedback);
+        app.update();
+        // Restarted while the seek is still fast-forwarding: no "ready" toast.
+        {
+            let mut st = app.world_mut().resource_mut::<RuntimeControlStatus>();
+            st.restart = RestartState::Restarted;
+            st.seeking = true;
+            st.seek_outcome = None;
+        }
+        app.update();
+        assert!(
+            !app.world()
+                .resource::<EditorProject>()
+                .logs
+                .iter()
+                .any(|e| e.message == "Live runtime ready"),
+            "in-flight seek must not report 'Live runtime ready'"
+        );
+        // Seek finishes (only `seeking` flips): the tracker notices and reports ready exactly then.
+        app.world_mut().resource_mut::<RuntimeControlStatus>().seeking = false;
+        app.update();
+        assert!(
+            app.world()
+                .resource::<EditorProject>()
+                .logs
+                .iter()
+                .any(|e| e.message == "Live runtime ready"),
+            "seek completion must be observed through the seeking flag"
+        );
+    }
+
+    #[test]
+    fn workbench_open_project_directory_prompts_save_discard_cancel_and_aborts_on_save_error() {
+        use crate::layout::{
+            PendingLeaveDestination, on_leave_cancel_clicked, on_leave_discard_clicked,
+            on_leave_save_clicked,
+        };
+
+        let (_workspace, mut project, mut editor) = dirty_project();
+        let root_a = project.root.clone();
+        // Dirty `.hks` typing still pending in the Script editor buffer + dirty new `.hson` buffer.
+        let edited_hks = "// edited in project A\n";
+        editor.edit_file_for_test(&mut project, SCRIPT, edited_hks);
+        assert!(editor.has_dirty_hson_buffers());
+
+        let workspace_b = Workspace(
+            std::env::temp_dir().join(format!("hiraku-open-b-{}", bevy::asset::uuid::Uuid::new_v4())),
+        );
+        fs::create_dir_all(workspace_b.0.join("project")).unwrap();
+        fs::write(workspace_b.0.join("project/startup.hks"), "// project B\n").unwrap();
+        let dir_b = workspace_b.0.clone();
+
+        let mut app = App::new();
+        app.insert_resource(project)
+            .insert_resource(editor)
+            .insert_resource(EditorLayoutState::default())
+            .init_resource::<UnsavedLeaveGuard>()
+            .add_message::<FileDialogResult>()
+            .add_message::<OpenProjectRequest>()
+            .add_message::<ReturnToHubRequest>()
+            .add_message::<RequestRedraw>()
+            .add_systems(Update, handle_toolbar_file_dialog_results);
+        let cancel_btn = app.world_mut().spawn_empty().observe(on_leave_cancel_clicked).id();
+        let save_btn = app.world_mut().spawn_empty().observe(on_leave_save_clicked).id();
+        let discard_btn = app.world_mut().spawn_empty().observe(on_leave_discard_clicked).id();
+
+        let pick_project_b = |app: &mut App| {
+            app.world_mut().write_message(FileDialogResult {
+                purpose: FileDialogPurpose::ToolbarOpenProject,
+                paths: vec![dir_b.clone()],
+            });
+            app.update();
+        };
+        let drain_open = |app: &mut App| -> Vec<OpenProjectRequest> {
+            app.world_mut()
+                .resource_mut::<Messages<OpenProjectRequest>>()
+                .drain()
+                .collect()
+        };
+        let assert_still_dirty_in_a = |app: &App, ctx: &str| {
+            let project = app.world().resource::<EditorProject>();
+            assert_eq!(project.root, root_a, "{ctx}: must stay in project A");
+            assert_eq!(project.documents[SCRIPT].source, edited_hks, "{ctx}");
+            assert!(project.documents[SCRIPT].dirty, "{ctx}: dirty .hks must be preserved");
+            assert!(
+                app.world().resource::<ScriptEditorState>().has_dirty_hson_buffers(),
+                "{ctx}: dirty .hson buffer must be preserved"
+            );
+            assert_eq!(
+                fs::read_to_string(root_a.join(SCRIPT)).unwrap(),
+                "// original",
+                "{ctx}: disk must be untouched"
+            );
+        };
+
+        // 1. Open Project Directory with dirty HKS + HSON: prompt opens, NO project replacement.
+        pick_project_b(&mut app);
+        assert!(drain_open(&mut app).is_empty(), "dirty workbench must not dispatch OpenProjectRequest");
+        assert!(matches!(
+            app.world().resource::<UnsavedLeaveGuard>().pending,
+            Some(PendingLeaveDestination::OpenProject(ref req)) if req.dir == dir_b
+        ));
+        assert_still_dirty_in_a(&app, "prompt");
+
+        // 2. Cancel: prompt closes, still in A with every dirty edit preserved.
+        app.world_mut().trigger(Activate { entity: cancel_btn });
+        app.update();
+        assert!(!app.world().resource::<UnsavedLeaveGuard>().is_open());
+        assert!(drain_open(&mut app).is_empty());
+        assert_still_dirty_in_a(&app, "cancel");
+
+        // 3a. Save error on `.hks`: block BOTH `SCRIPT` and `DATA`; Save must abort on the very
+        //     first dirty file, keep the prompt open with the destination retained, surface the
+        //     error, preserve BOTH dirty `.hks` and dirty `.hson` buffers, and NEVER switch.
+        pick_project_b(&mut app);
+        assert!(app.world().resource::<UnsavedLeaveGuard>().is_open());
+        let script_disk_path = root_a.join(SCRIPT);
+        fs::remove_file(&script_disk_path).unwrap();
+        fs::create_dir(&script_disk_path).unwrap();
+        let blocker = root_a.join(DATA);
+        fs::create_dir(&blocker).unwrap();
+        app.world_mut().trigger(Activate { entity: save_btn });
+        app.update();
+        assert!(drain_open(&mut app).is_empty(), "failed .hks save must abort the project switch");
+        {
+            let guard = app.world().resource::<UnsavedLeaveGuard>();
+            assert!(guard.is_open(), "prompt must stay open after a failed .hks save");
+            assert!(matches!(
+                guard.pending,
+                Some(PendingLeaveDestination::OpenProject(ref req)) if req.dir == dir_b
+            ));
+            assert!(guard.last_error.as_deref().is_some_and(|e| e.contains(SCRIPT)));
+            let project = app.world().resource::<EditorProject>();
+            assert_eq!(project.root, root_a);
+            assert_eq!(project.documents[SCRIPT].source, edited_hks);
+            assert!(project.documents[SCRIPT].dirty, "failed .hks save must keep .hks dirty");
+            assert!(
+                app.world().resource::<ScriptEditorState>().has_dirty_hson_buffers(),
+                "failed .hks save must keep .hson buffer dirty"
+            );
+        }
+
+        // 3b. Save error on `.hson`: restore `SCRIPT` on disk while keeping `DATA` blocked; Save
+        //     must still abort when `.hson` fails, retain the prompt + destination, and preserve
+        //     the dirty `.hson` working copy in Project A.
+        fs::remove_dir(&script_disk_path).unwrap();
+        fs::write(&script_disk_path, "// original").unwrap();
+        app.world_mut().trigger(Activate { entity: save_btn });
+        app.update();
+        assert!(drain_open(&mut app).is_empty(), "failed .hson save must abort the project switch");
+        {
+            let guard = app.world().resource::<UnsavedLeaveGuard>();
+            assert!(guard.is_open(), "prompt must stay open after a failed .hson save");
+            assert!(matches!(
+                guard.pending,
+                Some(PendingLeaveDestination::OpenProject(ref req)) if req.dir == dir_b
+            ));
+            assert!(guard.last_error.as_deref().is_some_and(|e| e.contains(DATA)));
+        }
+        assert!(
+            app.world()
+                .resource::<EditorProject>()
+                .logs
+                .iter()
+                .any(|e| e.level == crate::model::LogLevel::Error && e.message.contains("Save failed"))
+        );
+        assert_eq!(app.world().resource::<EditorProject>().root, root_a);
+        assert!(app.world().resource::<EditorProject>().has_unsaved_changes());
+        assert!(
+            app.world().resource::<ScriptEditorState>().has_dirty_hson_buffers(),
+            "failed .hson save must preserve dirty .hson buffer"
+        );
+
+        // 4. Save succeeds once unblocked: edits land on disk, THEN the switch proceeds.
+        fs::remove_dir(&blocker).unwrap();
+        app.world_mut().trigger(Activate { entity: save_btn });
+        app.update();
+        let opened = drain_open(&mut app);
+        assert_eq!(opened.len(), 1, "successful save must proceed with OpenProjectRequest");
+        assert_eq!(opened[0].dir, dir_b);
+        assert!(!app.world().resource::<UnsavedLeaveGuard>().is_open());
+        assert_eq!(fs::read_to_string(root_a.join(SCRIPT)).unwrap(), edited_hks);
+        assert_eq!(fs::read_to_string(root_a.join(DATA)).unwrap(), "{}");
+        assert!(!app.world().resource::<EditorProject>().has_unsaved_changes());
+        assert!(!app.world().resource::<ScriptEditorState>().has_dirty_hson_buffers());
+
+        // 5. Discard: new dirty edits, prompt, explicit discard proceeds without writing to disk.
+        {
+            let world = app.world_mut();
+            world.resource_scope(|world, mut editor: Mut<ScriptEditorState>| {
+                let mut project = world.resource_mut::<EditorProject>();
+                editor.edit_file_for_test(&mut project, SCRIPT, "// discarded edit\n");
+                editor.edit_file_for_test(&mut project, DATA, "{ discarded: true }");
+            });
+        }
+        pick_project_b(&mut app);
+        assert!(drain_open(&mut app).is_empty());
+        assert!(app.world().resource::<UnsavedLeaveGuard>().is_open());
+        app.world_mut().trigger(Activate { entity: discard_btn });
+        app.update();
+        let opened = drain_open(&mut app);
+        assert_eq!(opened.len(), 1, "explicit discard must proceed with OpenProjectRequest");
+        assert_eq!(opened[0].dir, dir_b);
+        assert!(!app.world().resource::<UnsavedLeaveGuard>().is_open());
+        assert_eq!(fs::read_to_string(root_a.join(SCRIPT)).unwrap(), edited_hks);
+        assert_eq!(fs::read_to_string(root_a.join(DATA)).unwrap(), "{}");
+
+        // 6. Clean workbench: Open Project Directory proceeds immediately without a prompt.
+        pick_project_b(&mut app);
+        assert_eq!(drain_open(&mut app).len(), 1);
+        assert!(!app.world().resource::<UnsavedLeaveGuard>().is_open());
     }
 }

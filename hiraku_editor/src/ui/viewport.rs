@@ -8,6 +8,7 @@
 
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::{Arc, Condvar, Mutex};
+use std::{collections::HashMap, time::Duration};
 
 #[cfg(target_arch = "wasm32")]
 use bevy::{
@@ -17,11 +18,9 @@ use bevy::{
         view::screenshot::{Screenshot, ScreenshotCaptured},
     },
 };
+use bevy::platform::time::Instant as BevyInstant;
 #[cfg(not(target_arch = "wasm32"))]
-use bevy::{
-    platform::time::Instant as BevyInstant,
-    winit::{EventLoopProxyWrapper, WinitUserEvent},
-};
+use bevy::winit::{EventLoopProxyWrapper, WinitUserEvent};
 use bevy::{
     feathers::constants::{fonts, size},
     input::mouse::MouseScrollUnit,
@@ -39,7 +38,7 @@ use hiraku_petals::{PetalsButtonVariant, PetalsToolButton, petals_label_dim};
 #[cfg(not(target_arch = "wasm32"))]
 use hiraku_engine::RuntimeRedrawDeadline;
 use hiraku_engine::{
-    HirakuCanvas, SceneClock,
+    HirakuCanvas, HostPauseState, SceneClock,
     input::{
         HirakuAction, HirakuActionInput, HirakuPointerId, HirakuPointerInput, HirakuPointerPhase,
         HirakuScrollInput, HirakuScrollUnit,
@@ -58,12 +57,55 @@ use crate::ui::multi_window::{
 };
 use crate::ui::script_editor::CodeEditorSurface;
 use crate::ui::start_screen::AppViewMode;
+use crate::ui::viewport_gizmo::{
+    ViewportGizmoPlugin, ViewportGizmoState, gizmo_captures_viewport_pointer,
+    is_paused_interactive_ui_screen, viewport_gizmo_bars_scene, viewport_gizmo_overlay_scene,
+};
+
+/// Maximum Host update frames `ViewportSeekFreezeState` will wait before force-unfreezing a stuck Runner.
+pub const SEEK_FREEZE_MAX_WAIT_FRAMES: u16 = 1500;
+/// Maximum monotonic wall-clock duration `ViewportSeekFreezeState` will wait before force-unfreezing.
+pub const SEEK_FREEZE_MAX_WAIT_DURATION: Duration = Duration::from_secs(12);
+/// Maximum frames to wait in Phase 3 for a verified post-settle presented GPU frame before unfreezing.
+pub const SEEK_FREEZE_MAX_PRESENT_WAIT_FRAMES: u16 = 120;
 
 #[derive(Resource, Default)]
 pub struct ViewportPlaybackState {
     pub paused: bool,
     pub focused: bool,
     pub hovered: bool,
+}
+
+/// Tracks active pressed canvas pointers forwarded to the game runtime so entering `Paused` mode
+/// or activating Gizmo pointer capture immediately emits `HirakuPointerPhase::Cancel` for every
+/// held pointer ID (preventing stuck pressed buttons/sliders in the Runner).
+#[derive(Resource, Default, Debug)]
+pub struct ViewportPointerTracker {
+    pub pressed: HashMap<HirakuPointerId, Vec2>,
+    pub was_paused: bool,
+    pub was_gizmo_capturing: bool,
+}
+
+impl ViewportPointerTracker {
+    pub fn cancel_all_active(&mut self, out: &mut MessageWriter<HirakuPointerInput>) {
+        for (pointer, uv) in std::mem::take(&mut self.pressed) {
+            out.write(HirakuPointerInput {
+                pointer,
+                uv,
+                phase: HirakuPointerPhase::Cancel,
+            });
+        }
+    }
+}
+
+/// Tracks in-process `HostPauseState` and temporary `Time<SceneClock>` unpause windows during
+/// initial Pre-Play boot, active paused `RuntimeControl` seeks, and 4 post-seek transition-settle
+/// frames (mirroring `RunnerControlState` in `ipc_runner.rs` without pausing `Time<Virtual>`).
+#[derive(Resource, Default, Debug)]
+struct ViewportScenePauseTracker {
+    pending_control_frames: u8,
+    post_seek_settle_frames: u8,
+    effective_paused: bool,
 }
 
 #[derive(Clone)]
@@ -75,23 +117,71 @@ pub struct PendingSeekLaunch {
 /// Freezes the Game Preview `ImageNode` on a captured snapshot of the previous frame while
 /// the runtime silently fast-forwards to an arbitrary target command line, then swaps
 /// cleanly back to the live `HirakuCanvas` once the destination frame is rendered.
-#[derive(Resource, Default)]
+#[derive(Resource)]
 pub struct ViewportSeekFreezeState {
     pub pending_launch: Option<PendingSeekLaunch>,
     pub capture_entity: Option<Entity>,
     pub frozen_frame: Option<Handle<Image>>,
     pub awaiting_seek_finish: bool,
+    pub awaiting_target_present: bool,
     pub observed_seek_active: bool,
     pub wait_frames: u16,
+    pub present_wait_frames: u16,
     pub unfreeze_countdown: u8,
+    pub started_at: Option<BevyInstant>,
+    pub timeout_duration: Duration,
+    pub launch_project_epoch: u64,
+    pub launch_control_request_id: u64,
+    pub launch_dispatched_request_id: u64,
+    pub expected_project_epoch: u64,
+    pub expected_request_id: u64,
+    pub captured_dispatched_request_id: bool,
+    pub launch_presented_frame_seq: u64,
+    pub post_settle_presented_frame_seq: u64,
     pub seeking_label: Option<String>,
+}
+
+impl Default for ViewportSeekFreezeState {
+    fn default() -> Self {
+        Self {
+            pending_launch: None,
+            capture_entity: None,
+            frozen_frame: None,
+            awaiting_seek_finish: false,
+            awaiting_target_present: false,
+            observed_seek_active: false,
+            wait_frames: 0,
+            present_wait_frames: 0,
+            unfreeze_countdown: 0,
+            started_at: None,
+            timeout_duration: SEEK_FREEZE_MAX_WAIT_DURATION,
+            launch_project_epoch: 0,
+            launch_control_request_id: 0,
+            launch_dispatched_request_id: 0,
+            expected_project_epoch: 0,
+            expected_request_id: 0,
+            captured_dispatched_request_id: false,
+            launch_presented_frame_seq: 0,
+            post_settle_presented_frame_seq: 0,
+            seeking_label: None,
+        }
+    }
 }
 
 impl ViewportSeekFreezeState {
     pub fn is_frozen(&self) -> bool {
         self.pending_launch.is_some()
             || self.awaiting_seek_finish
+            || self.awaiting_target_present
             || self.unfreeze_countdown > 0
+    }
+
+    pub fn has_exceeded_safety_cap(&self) -> bool {
+        if self.wait_frames >= SEEK_FREEZE_MAX_WAIT_FRAMES {
+            return true;
+        }
+        self.started_at
+            .is_some_and(|t0| t0.elapsed() >= self.timeout_duration)
     }
 
     pub fn clear(&mut self, commands: &mut Commands, images: &mut Assets<Image>) {
@@ -112,10 +202,50 @@ impl ViewportSeekFreezeState {
         }
         self.pending_launch = None;
         self.awaiting_seek_finish = false;
+        self.awaiting_target_present = false;
         self.observed_seek_active = false;
         self.wait_frames = 0;
+        self.present_wait_frames = 0;
         self.unfreeze_countdown = 0;
+        self.started_at = None;
+        self.launch_project_epoch = 0;
+        self.launch_control_request_id = 0;
+        self.launch_dispatched_request_id = 0;
+        self.expected_project_epoch = 0;
+        self.expected_request_id = 0;
+        self.captured_dispatched_request_id = false;
+        self.launch_presented_frame_seq = 0;
+        self.post_settle_presented_frame_seq = 0;
         self.seeking_label = None;
+    }
+
+    /// Snapshots the active `project_epoch`, `control_request_id`, `dispatched_control_request_id`,
+    /// and `presented_frame_seq` at seek launch so unfreezing verifies an actual post-seek GPU
+    /// frame produced by this specific control request of the active project.
+    pub fn record_launch_status_baseline(&mut self, status: Option<&RuntimeControlStatus>) {
+        if let Some(st) = status {
+            self.launch_project_epoch = st.project_epoch;
+            self.launch_control_request_id = st.control_request_id;
+            self.launch_dispatched_request_id =
+                st.dispatched_control_request_id.max(st.control_request_id);
+            self.expected_project_epoch = st.project_epoch;
+            self.expected_request_id = if self.launch_dispatched_request_id > 0 {
+                self.launch_dispatched_request_id + 1
+            } else {
+                0
+            };
+            self.captured_dispatched_request_id = false;
+            self.launch_presented_frame_seq = st.presented_frame_seq;
+        } else {
+            self.launch_project_epoch = 0;
+            self.launch_control_request_id = 0;
+            self.launch_dispatched_request_id = 0;
+            self.expected_project_epoch = 0;
+            self.expected_request_id = 0;
+            self.captured_dispatched_request_id = false;
+            self.launch_presented_frame_seq = 0;
+        }
+        self.post_settle_presented_frame_seq = self.launch_presented_frame_seq;
     }
 
     /// Holds the current live `HirakuCanvas` frame on screen and dispatches `command`:
@@ -131,9 +261,12 @@ impl ViewportSeekFreezeState {
         redraw: &mut MessageWriter<RequestRedraw>,
     ) {
         self.seeking_label = Some(label);
+        self.awaiting_target_present = false;
         self.unfreeze_countdown = 0;
         self.observed_seek_active = false;
         self.wait_frames = 0;
+        self.present_wait_frames = 0;
+        self.started_at = Some(BevyInstant::now());
 
         // If we already hold a valid frozen frame (e.g. rapid consecutive jumps), dispatch right away!
         if self.frozen_frame.is_some() {
@@ -238,15 +371,66 @@ pub struct ViewportCrashSummaryText;
 #[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ViewportSyncSet;
 
+/// End-to-end acknowledgment of what `GameViewportImage` is ACTUALLY displaying.
+///
+/// `drawing_live_canvas` is `true` only when the image node shows the live `HirakuCanvas` texture
+/// (never while the frozen seek/switch snapshot is on screen), and the `presented_*` identity is the
+/// runtime frame identity visible at that moment. Seek/switch verification and automation must use
+/// this rather than host-side presentation bookkeeping alone.
+#[derive(Resource, Clone, Debug, Default, PartialEq, Eq)]
+pub struct ViewportPresentationAck {
+    pub drawing_live_canvas: bool,
+    pub presented_project_epoch: u64,
+    pub presented_request_id: u64,
+    pub presented_frame_seq: u64,
+}
+
+/// Computes the next [`ViewportPresentationAck`]: the runtime presentation identity is only
+/// acknowledged as drawn while `GameViewportImage` actually displays the live canvas; while the
+/// frozen snapshot is displayed the previously drawn identity is retained with
+/// `drawing_live_canvas = false`.
+pub fn presentation_ack_for(
+    displaying_live_canvas: bool,
+    status: Option<&RuntimeControlStatus>,
+    previous: &ViewportPresentationAck,
+) -> ViewportPresentationAck {
+    if !displaying_live_canvas {
+        return ViewportPresentationAck {
+            drawing_live_canvas: false,
+            ..previous.clone()
+        };
+    }
+    match status {
+        Some(st) => ViewportPresentationAck {
+            drawing_live_canvas: true,
+            presented_project_epoch: st.presented_project_epoch,
+            presented_request_id: st.presented_request_id,
+            presented_frame_seq: st.presented_frame_seq,
+        },
+        None => ViewportPresentationAck {
+            drawing_live_canvas: true,
+            ..previous.clone()
+        },
+    }
+}
+
 pub struct ViewportPlugin;
 
 impl Plugin for ViewportPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<ViewportPlaybackState>()
+            .init_resource::<ViewportPointerTracker>()
             .init_resource::<ViewportSeekFreezeState>()
+            .init_resource::<ViewportPresentationAck>()
+            .init_resource::<ViewportScenePauseTracker>()
+            .init_resource::<HostPauseState>()
+            .add_plugins(ViewportGizmoPlugin)
+            .add_systems(First, sync_editor_pause_tracker)
             .add_systems(
                 Update,
                 (
+                    cancel_active_pointers_on_pause_or_capture
+                        .in_set(hiraku_engine::input::HirakuHostInput),
                     tick_seek_freeze_state,
                     sync_canvas_image_and_aspect,
                     sync_viewport_header_badges,
@@ -469,6 +653,8 @@ pub fn viewport_panel_scene() -> impl Scene {
                 ]
             ]
             --
+            @viewport_gizmo_bars_scene()
+            --
             // Centered letterboxed live canvas surface
             Node {
                 width: percent(100),
@@ -501,6 +687,8 @@ pub fn viewport_panel_scene() -> impl Scene {
                 on(on_canvas_release)
                 on(on_canvas_cancel)
                 on(on_canvas_scroll)
+                --
+                @viewport_gizmo_overlay_scene()
                 --
                 @crash_recovery_banner_scene()
             ]
@@ -559,7 +747,7 @@ fn compute_image_uv(
     (uv.x >= 0.0 && uv.x <= 1.0 && uv.y >= 0.0 && uv.y <= 1.0).then_some(uv)
 }
 
-fn to_hiraku_pointer_id(id: PointerId) -> Option<HirakuPointerId> {
+pub(crate) fn to_hiraku_pointer_id(id: PointerId) -> Option<HirakuPointerId> {
     match id {
         PointerId::Mouse => Some(HirakuPointerId::Pointer(0)),
         PointerId::Touch(id) => Some(HirakuPointerId::Touch(id)),
@@ -567,11 +755,42 @@ fn to_hiraku_pointer_id(id: PointerId) -> Option<HirakuPointerId> {
     }
 }
 
-fn on_canvas_move(
-    mut ev: On<PointerMove>,
-    q_img: Query<(&ComputedNode, &UiGlobalTransform), With<GameViewportImage>>,
+fn cancel_active_pointers_on_pause_or_capture(
+    view_mode: Option<Res<AppViewMode>>,
+    playback: Res<ViewportPlaybackState>,
+    gizmo: Option<Res<ViewportGizmoState>>,
+    snapshot: Option<Res<hiraku_engine::StageInspectSnapshot>>,
+    status: Option<Res<RuntimeControlStatus>>,
+    mut pointers: ResMut<ViewportPointerTracker>,
     mut out: MessageWriter<HirakuPointerInput>,
 ) {
+    let in_hub = view_mode.as_deref() == Some(&AppViewMode::Hub);
+    let gizmo_capturing = gizmo_captures_viewport_pointer(
+        &playback,
+        gizmo.as_deref(),
+        snapshot.as_deref(),
+        status.as_deref(),
+    );
+    let entered_pause = !pointers.was_paused && playback.paused;
+    let entered_gizmo_capture = !pointers.was_gizmo_capturing && gizmo_capturing;
+    if in_hub || entered_pause || entered_gizmo_capture || playback.paused || gizmo_capturing {
+        pointers.cancel_all_active(&mut out);
+    }
+    pointers.was_paused = playback.paused;
+    pointers.was_gizmo_capturing = gizmo_capturing;
+}
+
+pub(crate) fn on_canvas_move(
+    mut ev: On<PointerMove>,
+    q_img: Query<(&ComputedNode, &UiGlobalTransform), With<GameViewportImage>>,
+    playback: Res<ViewportPlaybackState>,
+    mut pointers: Option<ResMut<ViewportPointerTracker>>,
+    mut out: MessageWriter<HirakuPointerInput>,
+) {
+    if playback.paused {
+        ev.propagate(false);
+        return;
+    }
     let Ok((computed, tf)) = q_img.get(ev.event_target()) else {
         return;
     };
@@ -581,6 +800,11 @@ fn on_canvas_move(
     ) else {
         return;
     };
+    if let Some(tracker) = pointers.as_deref_mut()
+        && let Some(slot) = tracker.pressed.get_mut(&pointer)
+    {
+        *slot = uv;
+    }
     out.write(HirakuPointerInput {
         pointer,
         uv,
@@ -589,10 +813,15 @@ fn on_canvas_move(
     ev.propagate(false);
 }
 
-fn on_canvas_press(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn on_canvas_press(
     mut ev: On<PointerPress>,
     q_img: Query<(&ComputedNode, &UiGlobalTransform), With<GameViewportImage>>,
     mut state: ResMut<ViewportPlaybackState>,
+    mut pointers: Option<ResMut<ViewportPointerTracker>>,
+    gizmo: Option<Res<ViewportGizmoState>>,
+    snapshot: Option<Res<hiraku_engine::StageInspectSnapshot>>,
+    status: Option<Res<RuntimeControlStatus>>,
     mut focus: ResMut<InputFocus>,
     mut out: MessageWriter<HirakuPointerInput>,
 ) {
@@ -601,6 +830,18 @@ fn on_canvas_press(
     }
     state.focused = true;
     focus.clear();
+    if gizmo_captures_viewport_pointer(
+        &state,
+        gizmo.as_deref(),
+        snapshot.as_deref(),
+        status.as_deref(),
+    ) {
+        if let Some(tracker) = pointers.as_deref_mut() {
+            tracker.cancel_all_active(&mut out);
+        }
+        ev.propagate(false);
+        return;
+    }
 
     let Ok((computed, tf)) = q_img.get(ev.event_target()) else {
         return;
@@ -611,6 +852,27 @@ fn on_canvas_press(
     ) else {
         return;
     };
+    if state.paused {
+        // Only auto-unpause and forward clicks when paused on a settled interactive Modal / Title UI
+        // screen (§4.1 & §4.2). If the user merely disabled the Gizmo toggle while paused on a normal
+        // story scene (or while the runtime is still settling), stay paused!
+        if !is_paused_interactive_ui_screen(snapshot.as_deref(), status.as_deref()) {
+            ev.propagate(false);
+            return;
+        }
+        state.paused = false;
+        if let Some(tracker) = pointers.as_deref_mut() {
+            tracker.was_paused = false;
+        }
+        out.write(HirakuPointerInput {
+            pointer,
+            uv,
+            phase: HirakuPointerPhase::Move,
+        });
+    }
+    if let Some(tracker) = pointers.as_deref_mut() {
+        tracker.pressed.insert(pointer, uv);
+    }
     out.write(HirakuPointerInput {
         pointer,
         uv,
@@ -619,21 +881,40 @@ fn on_canvas_press(
     ev.propagate(false);
 }
 
-fn on_canvas_release(
+pub(crate) fn on_canvas_release(
     mut ev: On<PointerRelease>,
     q_img: Query<(&ComputedNode, &UiGlobalTransform), With<GameViewportImage>>,
+    playback: Res<ViewportPlaybackState>,
+    mut pointers: Option<ResMut<ViewportPointerTracker>>,
     mut out: MessageWriter<HirakuPointerInput>,
 ) {
     if ev.button != PointerButton::Primary {
         return;
     }
-    let Ok((computed, tf)) = q_img.get(ev.event_target()) else {
+    let Some(pointer) = to_hiraku_pointer_id(ev.pointer.id) else {
         return;
     };
-    let (Some(pointer), Some(uv)) = (
-        to_hiraku_pointer_id(ev.pointer.id),
-        compute_image_uv(ev.pointer.position, computed, tf),
-    ) else {
+    let tracked_uv = pointers
+        .as_deref_mut()
+        .and_then(|t| t.pressed.remove(&pointer));
+    let computed_uv = q_img
+        .get(ev.event_target())
+        .ok()
+        .and_then(|(computed, tf)| compute_image_uv(ev.pointer.position, computed, tf));
+    if playback.paused {
+        if let Some(uv) = computed_uv.or(tracked_uv)
+            && tracked_uv.is_some()
+        {
+            out.write(HirakuPointerInput {
+                pointer,
+                uv,
+                phase: HirakuPointerPhase::Cancel,
+            });
+        }
+        ev.propagate(false);
+        return;
+    }
+    let Some(uv) = computed_uv.or(tracked_uv) else {
         return;
     };
     out.write(HirakuPointerInput {
@@ -647,15 +928,26 @@ fn on_canvas_release(
 fn on_canvas_cancel(
     mut ev: On<PointerCancel>,
     q_img: Query<(&ComputedNode, &UiGlobalTransform), With<GameViewportImage>>,
+    playback: Res<ViewportPlaybackState>,
+    mut pointers: Option<ResMut<ViewportPointerTracker>>,
     mut out: MessageWriter<HirakuPointerInput>,
 ) {
-    let Ok((computed, tf)) = q_img.get(ev.event_target()) else {
+    let Some(pointer) = to_hiraku_pointer_id(ev.pointer.id) else {
         return;
     };
-    let (Some(pointer), Some(uv)) = (
-        to_hiraku_pointer_id(ev.pointer.id),
-        compute_image_uv(ev.pointer.position, computed, tf),
-    ) else {
+    let tracked_uv = pointers
+        .as_deref_mut()
+        .and_then(|t| t.pressed.remove(&pointer));
+    let computed_uv = q_img
+        .get(ev.event_target())
+        .ok()
+        .and_then(|(computed, tf)| compute_image_uv(ev.pointer.position, computed, tf));
+    if playback.paused && tracked_uv.is_none() {
+        ev.propagate(false);
+        return;
+    }
+    let Some(uv) = computed_uv.or(tracked_uv) else {
+        ev.propagate(false);
         return;
     };
     out.write(HirakuPointerInput {
@@ -729,6 +1021,19 @@ fn tick_seek_freeze_state(
     // Phase 2: Waiting for the engine to compile & finish fast-forwarding to the target line.
     if freeze.awaiting_seek_finish {
         freeze.wait_frames = freeze.wait_frames.saturating_add(1);
+        if freeze.started_at.is_none() {
+            freeze.started_at = Some(BevyInstant::now());
+        }
+
+        // CRITICAL (§5.4): Evaluate frame-count and monotonic wall-clock safety cap BEFORE any
+        // `seeking` / `settling` / `Compiling` / `Applying` early-return so a stuck Runner can
+        // NEVER permanently lock the Game Viewport on a frozen snapshot!
+        if freeze.has_exceeded_safety_cap() {
+            freeze.clear(&mut commands, &mut images);
+            redraw.write(RequestRedraw);
+            return;
+        }
+
         let Some(status) = status.as_deref() else {
             if freeze.wait_frames > 30 {
                 freeze.clear(&mut commands, &mut images);
@@ -736,13 +1041,48 @@ fn tick_seek_freeze_state(
             return;
         };
 
-        if status.restart == RestartState::Failed {
+        if status.restart == RestartState::Failed || status.switch_failed {
             freeze.clear(&mut commands, &mut images);
             redraw.write(RequestRedraw);
             return;
         }
 
+        // Capture the exact `control_request_id` allocated by `ipc_host` when forwarding this seek.
+        // Bound exactly ONCE per seek: later unrelated requests never retarget this freeze (a new
+        // seek/switch re-records the baseline via `record_launch_status_baseline` / `clear`).
+        if !freeze.captured_dispatched_request_id
+            && status.dispatched_control_request_id > freeze.launch_dispatched_request_id
+        {
+            freeze.expected_request_id = freeze
+                .launch_dispatched_request_id
+                .saturating_add(1)
+                .min(status.dispatched_control_request_id);
+            freeze.captured_dispatched_request_id = true;
+        }
+
+        // Ignore stale status snapshots from an older project epoch!
+        if freeze.launch_project_epoch > 0 && status.project_epoch < freeze.launch_project_epoch {
+            redraw.write(RequestRedraw);
+            return;
+        }
+
+        let has_request_tracking = freeze.expected_request_id > 0
+            || status.control_request_id > 0
+            || status.dispatched_control_request_id > 0
+            || status.presented_request_id > 0;
+
+        // Ignore status snapshots from an earlier control request (e.g. consecutive rapid seeks
+        // in the same project where Seek 1 finished before the Runner received Seek 2!).
+        if has_request_tracking
+            && freeze.expected_request_id > 0
+            && status.control_request_id < freeze.expected_request_id
+        {
+            redraw.write(RequestRedraw);
+            return;
+        }
+
         if status.seeking
+            || status.settling
             || matches!(status.restart, RestartState::Compiling | RestartState::Applying)
         {
             freeze.observed_seek_active = true;
@@ -750,21 +1090,82 @@ fn tick_seek_freeze_state(
             return;
         }
 
-        let finished_normally =
-            freeze.observed_seek_active && !status.seeking && status.restart == RestartState::Restarted;
-        let timed_out_idle = !freeze.observed_seek_active && freeze.wait_frames >= 25;
-        let safety_cap = freeze.wait_frames >= 1500;
+        // Strict correlation: ONLY the exact request produced by this seek/switch completes it; a
+        // later unrelated request in the same epoch can never satisfy the release predicate.
+        let completed_request = if freeze.expected_request_id > 0 {
+            status.control_request_id == freeze.expected_request_id
+        } else {
+            freeze.observed_seek_active
+                || (freeze.launch_control_request_id > 0
+                    && status.control_request_id > freeze.launch_control_request_id)
+        };
+        let finished_normally = completed_request
+            && !status.seeking
+            && !status.settling
+            && status.restart == RestartState::Restarted;
+        let timed_out_idle = !has_request_tracking && !completed_request && freeze.wait_frames >= 25;
 
-        if finished_normally || timed_out_idle || safety_cap {
+        if finished_normally || timed_out_idle {
             freeze.awaiting_seek_finish = false;
-            // Let HirakuCanvas render 2 clean GPU frames of the destination scene before swapping back.
-            freeze.unfreeze_countdown = 2;
+            let uses_ipc_frame_tracking = status.project_epoch > 0
+                || status.presented_frame_seq > 0
+                || has_request_tracking;
+            if uses_ipc_frame_tracking {
+                freeze.expected_project_epoch = status.project_epoch;
+                if freeze.expected_request_id == 0 && status.control_request_id > 0 {
+                    freeze.expected_request_id = status.control_request_id;
+                }
+                freeze.post_settle_presented_frame_seq = status.presented_frame_seq;
+                freeze.present_wait_frames = 0;
+                freeze.awaiting_target_present = true;
+            } else {
+                // In-process / wasm32 path without IPC shared-surface frame sequence counters.
+                freeze.unfreeze_countdown = 2;
+            }
         }
         redraw.write(RequestRedraw);
         return;
     }
 
-    // Phase 3: Destination settle countdown before revealing the live canvas cleanly.
+    // Phase 3: Destination settle / verified GPU frame presentation before revealing the live canvas.
+    if freeze.awaiting_target_present {
+        freeze.wait_frames = freeze.wait_frames.saturating_add(1);
+        freeze.present_wait_frames = freeze.present_wait_frames.saturating_add(1);
+        if freeze.has_exceeded_safety_cap()
+            || freeze.present_wait_frames >= SEEK_FREEZE_MAX_PRESENT_WAIT_FRAMES
+        {
+            freeze.clear(&mut commands, &mut images);
+            redraw.write(RequestRedraw);
+            return;
+        }
+        if let Some(st) = status.as_deref()
+            && !freeze.captured_dispatched_request_id
+            && st.dispatched_control_request_id > freeze.launch_dispatched_request_id
+        {
+            freeze.expected_request_id = freeze
+                .launch_dispatched_request_id
+                .saturating_add(1)
+                .min(st.dispatched_control_request_id);
+            freeze.captured_dispatched_request_id = true;
+        }
+        let verified_present = status.as_deref().is_some_and(|st| {
+            let epoch_matches = freeze.expected_project_epoch == 0
+                || st.presented_project_epoch == freeze.expected_project_epoch;
+            let request_matches = freeze.expected_request_id == 0
+                || st.presented_request_id == freeze.expected_request_id;
+            let post_settle_frame_ready =
+                st.presented_frame_seq > freeze.post_settle_presented_frame_seq;
+            let same_tick_settled_frame_ready = freeze.present_wait_frames >= 2
+                && st.presented_frame_seq > freeze.launch_presented_frame_seq;
+            epoch_matches && request_matches && (post_settle_frame_ready || same_tick_settled_frame_ready)
+        });
+        if verified_present {
+            freeze.clear(&mut commands, &mut images);
+        }
+        redraw.write(RequestRedraw);
+        return;
+    }
+
     if freeze.unfreeze_countdown > 0 {
         freeze.unfreeze_countdown -= 1;
         if freeze.unfreeze_countdown == 0 {
@@ -778,6 +1179,8 @@ fn sync_canvas_image_and_aspect(
     canvas: Option<Res<HirakuCanvas>>,
     playback: Res<ViewportPlaybackState>,
     freeze: Res<ViewportSeekFreezeState>,
+    status: Option<Res<RuntimeControlStatus>>,
+    ack: Option<ResMut<ViewportPresentationAck>>,
     q_frame: Query<&ComputedNode, With<GameViewportFrame>>,
     mut q_img: Query<(&mut ImageNode, &mut Node, &mut BorderColor), With<GameViewportImage>>,
     mut redraw: MessageWriter<RequestRedraw>,
@@ -808,6 +1211,16 @@ fn sync_canvas_image_and_aspect(
         image_node.image = display_image.clone();
         redraw.write(RequestRedraw);
     }
+    if let Some(mut ack) = ack {
+        let next = presentation_ack_for(
+            image_node.image == canvas.image,
+            status.as_deref(),
+            &ack,
+        );
+        if *ack != next {
+            *ack = next;
+        }
+    }
 
     let Ok(frame) = q_frame.single() else {
         return;
@@ -824,11 +1237,17 @@ fn sync_canvas_image_and_aspect(
     };
     let desired_w = px(w.floor());
     let desired_h = px(h.floor());
+    let mut resized = false;
     if node.width != desired_w {
         node.width = desired_w;
+        resized = true;
     }
     if node.height != desired_h {
         node.height = desired_h;
+        resized = true;
+    }
+    if resized {
+        redraw.write(RequestRedraw);
     }
 }
 
@@ -881,12 +1300,67 @@ fn sync_viewport_header_badges(
     }
 }
 
+fn sync_editor_pause_tracker(
+    playback: Res<ViewportPlaybackState>,
+    freeze: Res<ViewportSeekFreezeState>,
+    status: Option<Res<RuntimeControlStatus>>,
+    control_msgs: Option<Res<Messages<RuntimeControl>>>,
+    mut control_cursor: Local<bevy::ecs::message::MessageCursor<RuntimeControl>>,
+    mut tracker: ResMut<ViewportScenePauseTracker>,
+    mut host_pause: Option<ResMut<HostPauseState>>,
+) {
+    if let Some(ref mut hp) = host_pause {
+        hp.paused = playback.paused;
+    }
+
+    let queued_control = control_msgs
+        .as_deref()
+        .is_some_and(|msgs| control_cursor.read(msgs).count() > 0);
+    if queued_control || freeze.pending_launch.is_some() {
+        tracker.pending_control_frames = 3;
+    }
+
+    let status_seeking = status.as_deref().is_some_and(|s| {
+        !s.ready
+            || s.settling
+            || s.seeking
+            || matches!(s.restart, RestartState::Compiling | RestartState::Applying)
+    });
+    if tracker.pending_control_frames > 0 {
+        tracker.pending_control_frames -= 1;
+    }
+    if status_seeking {
+        tracker.post_seek_settle_frames = 4;
+    }
+    let seek_unpause = tracker.pending_control_frames > 0
+        || status_seeking
+        || tracker.post_seek_settle_frames > 0;
+    if !status_seeking
+        && tracker.pending_control_frames == 0
+        && tracker.post_seek_settle_frames > 0
+    {
+        tracker.post_seek_settle_frames -= 1;
+    }
+
+    if playback.paused {
+        tracker.effective_paused = !seek_unpause;
+    } else {
+        tracker.post_seek_settle_frames = 0;
+        tracker.effective_paused = false;
+    }
+}
+
 fn apply_editor_pause_to_scene_clock(
     playback: Res<ViewportPlaybackState>,
+    tracker: Res<ViewportScenePauseTracker>,
+    mut host_pause: Option<ResMut<HostPauseState>>,
     mut clock: Option<ResMut<Time<SceneClock>>>,
 ) {
+    if let Some(ref mut hp) = host_pause {
+        hp.paused = playback.paused;
+    }
     if let Some(ref mut clock) = clock
-        && playback.paused
+        && tracker.effective_paused
     {
         clock.context_mut().paused = true;
         clock.advance_by(std::time::Duration::ZERO);
@@ -1102,5 +1576,501 @@ fn forward_focused_keyboard_to_hiraku(
         if keys.just_pressed(key) {
             actions.write(HirakuActionInput(HirakuAction::Choice(index)));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn pause_tracker_syncs_host_pause_and_unpauses_scene_clock_during_boot_and_paused_seeks() {
+        let mut app = App::new();
+        app.insert_resource(ViewportPlaybackState {
+            paused: true,
+            focused: false,
+            hovered: false,
+        })
+        .init_resource::<ViewportSeekFreezeState>()
+        .init_resource::<ViewportScenePauseTracker>()
+        .init_resource::<HostPauseState>()
+        .init_resource::<RuntimeControlStatus>()
+        .init_resource::<Time<SceneClock>>()
+        .add_message::<RuntimeControl>()
+        .add_systems(First, sync_editor_pause_tracker)
+        .add_systems(
+            PreUpdate,
+            |mut clock: ResMut<Time<SceneClock>>| {
+                clock.context_mut().paused = false;
+                clock.advance_by(Duration::from_millis(16));
+            },
+        )
+        .add_systems(Update, apply_editor_pause_to_scene_clock);
+
+        // 1. Pre-Play boot (`!status.ready`): `HostPauseState.paused` is immediately `true`
+        //    so `boot_runtime` arms transition settling, while `Time<SceneClock>` advances!
+        app.update();
+        assert!(app.world().resource::<HostPauseState>().paused);
+        assert!(
+            !app.world().resource::<Time<SceneClock>>().context().paused,
+            "SceneClock must advance during initial Pre-Play boot before status.ready"
+        );
+        assert_eq!(
+            app.world().resource::<Time<SceneClock>>().delta(),
+            Duration::from_millis(16)
+        );
+
+        // 2. Runtime becomes ready -> settles 4 post-boot frames, then pauses SceneClock.
+        app.world_mut().resource_mut::<RuntimeControlStatus>().ready = true;
+        for _ in 0..4 {
+            app.update();
+            assert!(!app.world().resource::<Time<SceneClock>>().context().paused);
+        }
+        app.update();
+        assert!(app.world().resource::<HostPauseState>().paused);
+        assert!(app.world().resource::<Time<SceneClock>>().context().paused);
+        assert_eq!(
+            app.world().resource::<Time<SceneClock>>().delta(),
+            Duration::ZERO
+        );
+
+        // 3. Paused Command List seek (`RuntimeControl` queued -> `status.seeking = true`):
+        //    `HostPauseState.paused` stays `true`, while `SceneClock` unpauses during seek + 4 settle frames!
+        app.world_mut()
+            .resource_mut::<Messages<RuntimeControl>>()
+            .write(RuntimeControl::RestartSavedProject);
+        app.update();
+        assert!(app.world().resource::<HostPauseState>().paused);
+        assert!(!app.world().resource::<Time<SceneClock>>().context().paused);
+
+        app.world_mut()
+            .resource_mut::<RuntimeControlStatus>()
+            .seeking = true;
+        app.update();
+        assert!(!app.world().resource::<Time<SceneClock>>().context().paused);
+
+        // Seek finishes -> 4 post-seek settle frames advance `SceneClock`, then pause re-engages!
+        app.world_mut()
+            .resource_mut::<RuntimeControlStatus>()
+            .seeking = false;
+        for _ in 0..4 {
+            app.update();
+            assert!(!app.world().resource::<Time<SceneClock>>().context().paused);
+        }
+        app.update();
+        assert!(app.world().resource::<HostPauseState>().paused);
+        assert!(app.world().resource::<Time<SceneClock>>().context().paused);
+        assert_eq!(
+            app.world().resource::<Time<SceneClock>>().delta(),
+            Duration::ZERO
+        );
+
+        // 4. Unpausing (`Play`) clears `HostPauseState.paused` and lets `SceneClock` run live.
+        app.world_mut()
+            .resource_mut::<ViewportPlaybackState>()
+            .paused = false;
+        app.update();
+        assert!(!app.world().resource::<HostPauseState>().paused);
+        assert!(!app.world().resource::<Time<SceneClock>>().context().paused);
+        assert_eq!(
+            app.world().resource::<Time<SceneClock>>().delta(),
+            Duration::from_millis(16)
+        );
+    }
+
+    #[test]
+    fn seek_stuck_settling_times_out() {
+        let mut app = App::new();
+        app.insert_resource(AppViewMode::Workbench)
+            .init_resource::<ViewportSeekFreezeState>()
+            .insert_resource(RuntimeControlStatus {
+                ready: true,
+                restart: RestartState::Applying,
+                current_script: Some("scripts/ch01.hks".to_string()),
+                current_line: Some(12),
+                seeking: true,
+                settling: true,
+                diagnostics: Vec::new(),
+                last_error: None,
+                ..Default::default()
+            })
+            .init_resource::<Assets<Image>>()
+            .add_message::<RuntimeControl>()
+            .add_message::<RequestRedraw>()
+            .add_systems(Update, tick_seek_freeze_state);
+
+        // Case A: Frame-count safety cap (`SEEK_FREEZE_MAX_WAIT_FRAMES = 1500`) MUST be reachable
+        // even while Runner stays permanently stuck in `seeking: true, settling: true, Applying`!
+        let dummy_handle = app
+            .world_mut()
+            .resource_mut::<Assets<Image>>()
+            .add(Image::default());
+        {
+            let mut freeze = app.world_mut().resource_mut::<ViewportSeekFreezeState>();
+            freeze.frozen_frame = Some(dummy_handle.clone());
+            freeze.awaiting_seek_finish = true;
+            freeze.seeking_label = Some("scripts/ch01.hks:99".to_string());
+            freeze.timeout_duration = Duration::from_secs(3600);
+        }
+
+        for _ in 0..(SEEK_FREEZE_MAX_WAIT_FRAMES - 1) {
+            app.update();
+        }
+        assert!(
+            app.world().resource::<ViewportSeekFreezeState>().is_frozen(),
+            "should still be frozen 1 frame before SEEK_FREEZE_MAX_WAIT_FRAMES"
+        );
+        app.update();
+        assert!(
+            !app.world().resource::<ViewportSeekFreezeState>().is_frozen(),
+            "stuck settling/seeking Runner MUST exit freeze at SEEK_FREEZE_MAX_WAIT_FRAMES!"
+        );
+        assert!(
+            app.world()
+                .resource::<ViewportSeekFreezeState>()
+                .frozen_frame
+                .is_none()
+        );
+
+        // Case B: Monotonic wall-clock timeout exits freeze even if reactive Winit only ticks a few frames!
+        {
+            let dummy2 = app
+                .world_mut()
+                .resource_mut::<Assets<Image>>()
+                .add(Image::default());
+            let mut freeze = app.world_mut().resource_mut::<ViewportSeekFreezeState>();
+            freeze.frozen_frame = Some(dummy2);
+            freeze.awaiting_seek_finish = true;
+            freeze.wait_frames = 0;
+            freeze.started_at = Some(BevyInstant::now());
+            freeze.timeout_duration = Duration::from_millis(5);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+        app.update();
+        assert!(
+            !app.world().resource::<ViewportSeekFreezeState>().is_frozen(),
+            "monotonic wall-clock timeout must exit freeze even when Runner remains settling"
+        );
+
+        // Case C: Verified target-frame unfreeze waits for an actual presented GPU frame of the
+        // active `project_epoch` (`presented_project_epoch == project_epoch` and `presented_frame_seq` advances)!
+        let dummy3 = app
+            .world_mut()
+            .resource_mut::<Assets<Image>>()
+            .add(Image::default());
+        {
+            let mut st = app.world_mut().resource_mut::<RuntimeControlStatus>();
+            st.project_epoch = 4;
+            st.control_request_id = 10;
+            st.presented_project_epoch = 3; // stale previous epoch!
+            st.presented_frame_seq = 20;
+            st.seeking = true;
+            st.settling = true;
+            st.restart = RestartState::Applying;
+        }
+        {
+            let baseline = app.world().resource::<RuntimeControlStatus>().clone();
+            let mut freeze = app.world_mut().resource_mut::<ViewportSeekFreezeState>();
+            freeze.frozen_frame = Some(dummy3);
+            freeze.awaiting_seek_finish = true;
+            freeze.timeout_duration = Duration::from_secs(60);
+            freeze.record_launch_status_baseline(Some(&baseline));
+        }
+        app.update();
+        assert!(app.world().resource::<ViewportSeekFreezeState>().is_frozen());
+
+        // Runner finishes seek & settle for epoch 4, but Host has NOT yet presented a frame for epoch 4!
+        {
+            let mut st = app.world_mut().resource_mut::<RuntimeControlStatus>();
+            st.control_request_id = 11;
+            st.seeking = false;
+            st.settling = false;
+            st.restart = RestartState::Restarted;
+        }
+        app.update();
+        app.update();
+        assert!(
+            app.world().resource::<ViewportSeekFreezeState>().is_frozen(),
+            "must stay frozen while presented_project_epoch (3) != active project_epoch (4)"
+        );
+
+        // Even if `presented_frame_seq` advances on stale epoch 3, must NOT unfreeze!
+        app.world_mut()
+            .resource_mut::<RuntimeControlStatus>()
+            .presented_frame_seq = 21;
+        app.update();
+        assert!(
+            app.world().resource::<ViewportSeekFreezeState>().is_frozen(),
+            "stale epoch frame must not unfreeze new project seek"
+        );
+
+        // Once Host imports & presents a post-settle GPU frame for active epoch 4 AND request 11 (`seq = 22`), unfreezes!
+        {
+            let mut st = app.world_mut().resource_mut::<RuntimeControlStatus>();
+            st.presented_project_epoch = 4;
+            st.presented_request_id = 10; // still older request 10 -> must NOT unfreeze request 11!
+            st.presented_frame_seq = 22;
+        }
+        app.update();
+        assert!(
+            app.world().resource::<ViewportSeekFreezeState>().is_frozen(),
+            "older presented_request_id (10) must NOT unfreeze newer seek (11) in same project_epoch"
+        );
+        app.world_mut()
+            .resource_mut::<RuntimeControlStatus>()
+            .presented_request_id = 11;
+        app.update();
+        assert!(
+            !app.world().resource::<ViewportSeekFreezeState>().is_frozen(),
+            "must unfreeze once a verified post-settle GPU frame of active project_epoch AND expected_request_id is presented"
+        );
+
+        // Case D: Consecutive rapid seeks in the same project (`req 11` superseded by `req 12` in epoch 4)
+        // must NEVER unfreeze when `req 11` finishes settling or presents its frame!
+        let dummy4 = app
+            .world_mut()
+            .resource_mut::<Assets<Image>>()
+            .add(Image::default());
+        {
+            let mut st = app.world_mut().resource_mut::<RuntimeControlStatus>();
+            st.project_epoch = 4;
+            st.dispatched_control_request_id = 11; // Seek 1 already dispatched
+            st.control_request_id = 11;
+            st.presented_project_epoch = 4;
+            st.presented_request_id = 10;
+            st.presented_frame_seq = 22;
+            st.seeking = true;
+            st.settling = true;
+            st.restart = RestartState::Applying;
+        }
+        {
+            // User immediately launches Seek 2 while Seek 1 (`req 11`) is still running!
+            let baseline = app.world().resource::<RuntimeControlStatus>().clone();
+            let mut freeze = app.world_mut().resource_mut::<ViewportSeekFreezeState>();
+            freeze.frozen_frame = Some(dummy4);
+            freeze.awaiting_seek_finish = true;
+            freeze.timeout_duration = Duration::from_secs(60);
+            freeze.record_launch_status_baseline(Some(&baseline));
+        }
+        // `ipc_host` forwards Seek 2 as `dispatched_control_request_id = 12`, while Runner finishes
+        // Seek 1 (`control_request_id = 11`, `presented_request_id = 11`, `presented_frame_seq = 25`)!
+        {
+            let mut st = app.world_mut().resource_mut::<RuntimeControlStatus>();
+            st.dispatched_control_request_id = 12;
+            st.control_request_id = 11;
+            st.presented_request_id = 11;
+            st.presented_frame_seq = 25;
+            st.seeking = false;
+            st.settling = false;
+            st.restart = RestartState::Restarted;
+        }
+        for _ in 0..5 {
+            app.update();
+        }
+        assert!(
+            app.world().resource::<ViewportSeekFreezeState>().is_frozen(),
+            "Seek 1's settled status & frame (req 11) must NEVER unfreeze superseded Seek 2 (req 12)!"
+        );
+
+        // Runner now finishes Seek 2 (`control_request_id = 12`) and Host presents Seek 2's frame (`presented_request_id = 12`)!
+        {
+            let mut st = app.world_mut().resource_mut::<RuntimeControlStatus>();
+            st.control_request_id = 12;
+            st.presented_request_id = 12;
+            st.presented_frame_seq = 26;
+        }
+        app.update();
+        app.update();
+        app.update();
+        assert!(
+            !app.world().resource::<ViewportSeekFreezeState>().is_frozen(),
+            "Seek 2 must unfreeze once presented_request_id >= 12 is presented"
+        );
+    }
+
+    #[test]
+    fn paused_story_scene_with_gizmo_off_stays_paused_and_entering_pause_cancels_active_pointers() {
+        let mut app = App::new();
+        app.insert_resource(AppViewMode::Workbench)
+            .insert_resource(ViewportPlaybackState {
+                paused: false,
+                focused: true,
+                hovered: true,
+            })
+            .insert_resource(ViewportGizmoState {
+                enabled: false,
+                ..Default::default()
+            })
+            .insert_resource(hiraku_engine::StageInspectSnapshot {
+                revision: 3,
+                canvas_size: [1920, 1080],
+                elements: vec![hiraku_engine::stage_inspect::StageInspectElement {
+                    target: hiraku_engine::stage_inspect::StageInspectTarget::Background,
+                    visible: true,
+                    ..Default::default()
+                }],
+                active_modal_ui: false,
+                has_interactive_screen: false,
+                has_editable_stage_elements: true,
+                ..Default::default()
+            })
+            .insert_resource(RuntimeControlStatus {
+                ready: true,
+                restart: RestartState::Restarted,
+                current_script: Some("scripts/entry.hks".to_string()),
+                current_line: Some(10),
+                seeking: false,
+                settling: false,
+                ..Default::default()
+            })
+            .init_resource::<ViewportPointerTracker>()
+            .init_resource::<InputFocus>()
+            .add_message::<HirakuPointerInput>()
+            .add_systems(Update, cancel_active_pointers_on_pause_or_capture);
+
+        // 1. Simulate an active held pointer while playing (`paused = false`).
+        app.world_mut()
+            .resource_mut::<ViewportPointerTracker>()
+            .pressed
+            .insert(HirakuPointerId::Pointer(0), Vec2::new(0.4, 0.6));
+        app.update();
+        assert!(
+            app.world_mut()
+                .resource_mut::<Messages<HirakuPointerInput>>()
+                .drain()
+                .next()
+                .is_none(),
+            "held pointer must stay active while unpaused"
+        );
+
+        // 2. Transition `playback.paused: false -> true` -> MUST immediately emit `HirakuPointerPhase::Cancel`!
+        app.world_mut()
+            .resource_mut::<ViewportPlaybackState>()
+            .paused = true;
+        app.update();
+
+        let events: Vec<HirakuPointerInput> = app
+            .world_mut()
+            .resource_mut::<Messages<HirakuPointerInput>>()
+            .drain()
+            .collect();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].pointer, HirakuPointerId::Pointer(0));
+        assert_eq!(events[0].phase, HirakuPointerPhase::Cancel);
+        assert!(
+            app.world()
+                .resource::<ViewportPointerTracker>()
+                .pressed
+                .is_empty()
+        );
+
+        // 3. While paused on a normal story scene (`active_modal_ui = false`, `has_editable_stage_elements = true`)
+        //    with Gizmo toggled OFF (`gizmo.enabled = false`), `is_paused_interactive_ui_screen` is FALSE
+        //    so canvas clicks must NEVER silently flip `paused = false`!
+        let snap = app.world().resource::<hiraku_engine::StageInspectSnapshot>();
+        let status = app.world().resource::<RuntimeControlStatus>();
+        assert!(!is_paused_interactive_ui_screen(Some(snap), Some(status)));
+    }
+    #[test]
+    fn seek_freeze_correlates_exact_request_and_acks_only_live_canvas_draws() {
+        let mut app = App::new();
+        app.insert_resource(AppViewMode::Workbench)
+            .init_resource::<ViewportSeekFreezeState>()
+            .insert_resource(RuntimeControlStatus {
+                ready: true,
+                project_epoch: 7,
+                control_request_id: 20,
+                dispatched_control_request_id: 20,
+                presented_project_epoch: 7,
+                presented_request_id: 20,
+                presented_frame_seq: 100,
+                restart: RestartState::Restarted,
+                ..Default::default()
+            })
+            .init_resource::<Assets<Image>>()
+            .add_message::<RuntimeControl>()
+            .add_message::<RequestRedraw>()
+            .add_systems(Update, tick_seek_freeze_state);
+        let frozen = app
+            .world_mut()
+            .resource_mut::<Assets<Image>>()
+            .add(Image::default());
+        {
+            let baseline = app.world().resource::<RuntimeControlStatus>().clone();
+            let mut freeze = app.world_mut().resource_mut::<ViewportSeekFreezeState>();
+            freeze.frozen_frame = Some(frozen.clone());
+            freeze.awaiting_seek_finish = true;
+            freeze.timeout_duration = Duration::from_secs(60);
+            freeze.record_launch_status_baseline(Some(&baseline));
+        }
+        // Our seek (21) and an unrelated later request (22) are both dispatched before the freeze
+        // system observes the status: the freeze must bind to 21 exactly, never to 22.
+        {
+            let mut st = app.world_mut().resource_mut::<RuntimeControlStatus>();
+            st.dispatched_control_request_id = 22;
+            st.seeking = true;
+            st.restart = RestartState::Applying;
+        }
+        app.update();
+        assert_eq!(
+            app.world().resource::<ViewportSeekFreezeState>().expected_request_id,
+            21
+        );
+        // The unrelated later request 22 settles and presents: must NOT release the freeze.
+        {
+            let mut st = app.world_mut().resource_mut::<RuntimeControlStatus>();
+            st.control_request_id = 22;
+            st.presented_request_id = 22;
+            st.presented_frame_seq = 110;
+            st.seeking = false;
+            st.settling = false;
+            st.restart = RestartState::Restarted;
+        }
+        for _ in 0..5 {
+            app.update();
+        }
+        assert!(
+            app.world().resource::<ViewportSeekFreezeState>().is_frozen(),
+            "a later unrelated request (22) must never satisfy the seek's (21) release predicate"
+        );
+        assert_eq!(
+            app.world().resource::<ViewportSeekFreezeState>().expected_request_id,
+            21,
+            "unrelated requests must never retarget the freeze"
+        );
+        // The exact seek request settles and its frame is presented: release.
+        {
+            let mut st = app.world_mut().resource_mut::<RuntimeControlStatus>();
+            st.control_request_id = 21;
+        }
+        app.update();
+        {
+            let mut st = app.world_mut().resource_mut::<RuntimeControlStatus>();
+            st.presented_request_id = 21;
+            st.presented_frame_seq = 120;
+        }
+        app.update();
+        app.update();
+        assert!(!app.world().resource::<ViewportSeekFreezeState>().is_frozen());
+
+        // Drawn acknowledgment: only a live-canvas display acknowledges the presented identity.
+        let status = app.world().resource::<RuntimeControlStatus>().clone();
+        let prev = ViewportPresentationAck {
+            drawing_live_canvas: true,
+            presented_project_epoch: 7,
+            presented_request_id: 20,
+            presented_frame_seq: 100,
+        };
+        let while_frozen = presentation_ack_for(false, Some(&status), &prev);
+        assert!(!while_frozen.drawing_live_canvas);
+        assert_eq!(
+            while_frozen.presented_request_id, 20,
+            "frozen texture on screen must NOT acknowledge the new request as drawn"
+        );
+        let live = presentation_ack_for(true, Some(&status), &while_frozen);
+        assert!(live.drawing_live_canvas);
+        assert_eq!(live.presented_request_id, 21);
+        assert_eq!(live.presented_frame_seq, 120);
     }
 }

@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 /// Wire protocol version verified during the initial [`HostToRunner::Hello`] handshake.
-pub const IPC_PROTOCOL_VERSION: u32 = 2;
+pub const IPC_PROTOCOL_VERSION: u32 = 4;
 
 /// Messages sent from the Editor host process to the headless Engine runner process.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -17,7 +17,16 @@ pub enum HostToRunner {
         token: String,
     },
     /// Lifecycle / script control command forwarded to `hiraku_engine::runtime_control::RuntimeControl`.
-    RuntimeControl(IpcRuntimeControl),
+    RuntimeControl {
+        request_id: u64,
+        project_epoch: u64,
+        command: IpcRuntimeControl,
+    },
+    /// Viewport gizmo picking, non-destructive transform override, or 3D edit overlay flag update.
+    StageEdit {
+        project_epoch: u64,
+        command: IpcStageEditCommand,
+    },
     /// Pause or resume the engine simulation clock.
     SetPaused(bool),
     /// Advance a single frame while paused, then pause again.
@@ -41,6 +50,12 @@ pub enum HostToRunner {
         surface_generation: u64,
         slot: u8,
         frame_seq: u64,
+    },
+    /// Notifies the runner that importing `generation` failed on the host GPU, requesting bounded
+    /// recreation / fallback to [`SharedSurfaceBackend::ShmFallback`].
+    SurfaceImportFailed {
+        generation: u64,
+        reason: String,
     },
     /// Requests graceful runner termination.
     Shutdown,
@@ -97,12 +112,32 @@ pub enum IpcAction {
 }
 
 /// Messages sent from the headless Engine runner process to the Editor host process.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum RunnerToHost {
     /// Runner completed startup and IPC authentication.
     Ready {
         pid: u32,
         backend: SharedSurfaceBackend,
+    },
+    /// Confirms that a project switch committed VFS, storage, catalogs, and startup script on the runner.
+    ProjectApplied {
+        request_id: u64,
+        project_epoch: u64,
+        active_root: PathBuf,
+        storage_root: Option<PathBuf>,
+        entry_script: String,
+        canvas_size: [u32; 2],
+    },
+    /// Reports that a project switch failed during compilation/loading, leaving the runner on
+    /// `active_project_epoch` and `active_root`.
+    ProjectSwitchFailed {
+        request_id: u64,
+        failed_project_epoch: u64,
+        active_project_epoch: u64,
+        active_root: PathBuf,
+        active_storage_root: Option<PathBuf>,
+        error: String,
+        diagnostics: Vec<IpcRuntimeDiagnostic>,
     },
     /// Announces a newly allocated double-buffered shared GPU surface pair.
     ///
@@ -122,9 +157,17 @@ pub enum RunnerToHost {
         width: u32,
         height: u32,
         frame_seq: u64,
+        #[serde(default)]
+        project_epoch: u64,
+        #[serde(default)]
+        applied_request_id: u64,
     },
     /// Runtime control, script cursor, canvas size, and pause state snapshot.
     StatusUpdate(IpcRuntimeStatus),
+    /// Live stage scene inspection snapshot for Viewport Gizmo overlays.
+    StageInspect(IpcStageInspectSnapshot),
+    /// Response to an [`IpcStageEditCommand::PickAt`] viewport hit-test query.
+    StagePickResult(IpcStagePickResult),
     /// Structured log line emitted by the runner process.
     LogLine {
         level: IpcLogLevel,
@@ -137,6 +180,125 @@ pub enum RunnerToHost {
     Error(String),
 }
 
+/// Serializable counterpart to `hiraku_engine::stage_inspect::StageInspectTarget`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum IpcStageInspectTarget {
+    #[default]
+    Background,
+    Character { id: String },
+    Picture { id: String },
+    StageAnchor { id: String },
+    StageCamera,
+}
+
+/// Serializable counterpart to `hiraku_engine::stage_inspect::StageProvenance`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IpcStageProvenance {
+    pub script_path: String,
+    pub line: usize,
+    pub span: Option<[usize; 2]>,
+    pub in_helper_call: bool,
+}
+
+/// Serializable counterpart to `hiraku_engine::stage_inspect::StageInspectElement`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct IpcStageInspectElement {
+    pub target: IpcStageInspectTarget,
+    pub label: String,
+    pub z_order: f32,
+    pub is_3d: bool,
+    pub visible: bool,
+    pub has_override: bool,
+    pub position_norm: [f32; 2],
+    pub stage_pos_px: [f32; 2],
+    pub stage_rel_pct: [f32; 2],
+    pub offset_px: [f32; 2],
+    pub pivot_uv: [f32; 2],
+    pub bounds_uv: [f32; 4],
+    pub unrotated_bounds_uv: [f32; 4],
+    pub quad_corners_uv: [[f32; 2]; 4],
+    pub size_px: [f32; 2],
+    pub scale: f32,
+    pub rotation_deg: f32,
+    pub world_pos: [f32; 3],
+    pub world_rot_quat: [f32; 4],
+    pub world_scale: [f32; 3],
+    pub provenance: Option<IpcStageProvenance>,
+    #[serde(default)]
+    pub stage_asset_path: Option<String>,
+    #[serde(default)]
+    pub camera_id: Option<String>,
+    #[serde(default)]
+    pub gizmo_pivot_3d: Option<[f32; 3]>,
+}
+
+/// Serializable counterpart to `hiraku_engine::stage_inspect::StageCamera3dSnapshot`.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct IpcStageCamera3dSnapshot {
+    pub view_proj: [f32; 16],
+    pub camera_pos: [f32; 3],
+    pub fov_deg: f32,
+}
+
+/// Serializable counterpart to `hiraku_engine::stage_inspect::StageInspectSnapshot`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct IpcStageInspectSnapshot {
+    pub revision: u64,
+    #[serde(default)]
+    pub project_epoch: u64,
+    #[serde(default)]
+    pub control_request_id: u64,
+    pub canvas_size: [u32; 2],
+    pub elements: Vec<IpcStageInspectElement>,
+    pub camera_3d: Option<IpcStageCamera3dSnapshot>,
+    #[serde(default)]
+    pub active_modal_ui: bool,
+    #[serde(default)]
+    pub has_interactive_screen: bool,
+    #[serde(default)]
+    pub has_editable_stage_elements: bool,
+}
+
+/// Serializable counterpart to `hiraku_engine::stage_inspect::StageEditCommand`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum IpcStageEditCommand {
+    PickAt {
+        request_id: u64,
+        uv: [f32; 2],
+    },
+    SetTransform2dOverride {
+        target: IpcStageInspectTarget,
+        position_norm: Option<[f32; 2]>,
+        offset_px: Option<[f32; 2]>,
+        scale: Option<f32>,
+        rotation_deg: Option<f32>,
+    },
+    SetTransform3dOverride {
+        target: IpcStageInspectTarget,
+        world_pos: Option<[f32; 3]>,
+        world_rot_quat: Option<[f32; 4]>,
+        world_scale: Option<[f32; 3]>,
+    },
+    ClearTransformOverride {
+        target: Option<IpcStageInspectTarget>,
+    },
+    SetEditOverlayFlags {
+        show_3d_grid: bool,
+        show_3d_anchors: bool,
+    },
+}
+
+/// Serializable counterpart to `hiraku_engine::stage_inspect::StagePickResult`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IpcStagePickResult {
+    pub request_id: u64,
+    #[serde(default)]
+    pub project_epoch: u64,
+    #[serde(default)]
+    pub control_request_id: u64,
+    pub hit: Option<IpcStageInspectTarget>,
+}
+
 /// Mirror of `hiraku_engine::runtime_control::RestartState`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum IpcRestartState {
@@ -145,6 +307,17 @@ pub enum IpcRestartState {
     Compiling,
     Applying,
     Restarted,
+    Failed,
+}
+
+/// Mirror of `hiraku_engine::runtime_control::SeekOutcome`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum IpcSeekOutcome {
+    Arrived,
+    BlockedByChoice,
+    BlockedByModal,
+    Unreachable,
+    TimedOut,
     Failed,
 }
 
@@ -162,6 +335,10 @@ pub struct IpcRuntimeDiagnostic {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IpcRuntimeStatus {
     #[serde(default)]
+    pub project_epoch: u64,
+    #[serde(default)]
+    pub control_request_id: u64,
+    #[serde(default)]
     pub ready: bool,
     pub restart_state: IpcRestartState,
     pub current_script: Option<String>,
@@ -170,6 +347,12 @@ pub struct IpcRuntimeStatus {
     #[serde(default)]
     pub diagnostics: Vec<IpcRuntimeDiagnostic>,
     pub seek_active: bool,
+    #[serde(default)]
+    pub seek_outcome: Option<IpcSeekOutcome>,
+    #[serde(default)]
+    pub settling: bool,
+    #[serde(default)]
+    pub settle_wait_reason: Option<String>,
     pub canvas_size: [u32; 2],
     pub paused: bool,
     pub pending_count: usize,

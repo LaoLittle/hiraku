@@ -284,15 +284,32 @@ pub(super) fn handle_code_editor_keyboard_and_ime(
             continue;
         }
 
-        // Save shortcut: Cmd/Ctrl + S (flush debounced .hks edits & save standalone `.hson`)
+        // Save shortcut: Cmd/Ctrl + S (flush debounced .hks/.hson edits & atomically save project)
         if cmd && ev.key_code == KeyCode::KeyS {
             state.flush_pending_edits(&mut project);
+            if let Err(err) = state.flush_dirty_hson_to_project(&mut project) {
+                project.log_error(err);
+                project.open_logs_drawer();
+                project.bump();
+                redraw.write(RequestRedraw);
+                continue;
+            }
             if let Err(err) = state.save_dirty_hson_buffers(&mut project) {
                 project.log_error(err);
                 project.open_logs_drawer();
                 project.bump();
                 redraw.write(RequestRedraw);
+                continue;
             }
+            if project.has_unsaved_changes()
+                && let Err(err) = project.save_all_dirty()
+            {
+                project.log_error(err);
+                project.open_logs_drawer();
+                project.bump();
+            }
+            state.sync_all_hson_saved_state_from_project(&project);
+            redraw.write(RequestRedraw);
             continue;
         }
 
@@ -685,7 +702,7 @@ pub(super) fn after_buffer_mutated(
     let Some(path) = state.active_file.clone() else {
         return;
     };
-    let (kind, was_dirty, text_len) = {
+    let (kind, was_dirty, now_dirty, text_len) = {
         let Some(entry) = state.buffers.get_mut(&path) else {
             return;
         };
@@ -693,11 +710,13 @@ pub(super) fn after_buffer_mutated(
             return;
         }
         let was_dirty = entry.dirty;
-        entry.dirty = true;
-        if entry.kind == DocumentKind::Hks {
-            entry.project_synced = false;
+        if entry.kind == DocumentKind::Hson {
+            entry.dirty = entry.buffer.text() != entry.disk_source;
+        } else {
+            entry.dirty = true;
         }
-        (entry.kind, was_dirty, entry.buffer.text().len())
+        entry.project_synced = false;
+        (entry.kind, was_dirty, entry.dirty, entry.buffer.text().len())
     };
 
     // Two-tier fast keystroke path:
@@ -740,17 +759,22 @@ pub(super) fn after_buffer_mutated(
 
     // Defer syncing `.hks` edits back to `EditorProject` (which bumps `project.revision` and
     // triggers Story/Graph/Inspector observers) until typing pauses, leaving the tab, or saving.
+    // For `.hson`, synchronize working copy & dirty status immediately into `EditorProject` so
+    // Hub leave-guards, VFS overlays, and Leave-and-Save always observe unsaved `.hson` drafts!
     if kind == DocumentKind::Hks {
         state.pending_project_refresh = Some(PROJECT_SYNC_DEBOUNCE_SECS);
+    } else if let Err(err) = state.sync_hson_edit_to_project(project, &path) {
+        project.log_error(err);
+        project.bump();
     } else {
-        let _ = project;
+        state.pending_project_refresh = Some(PROJECT_SYNC_DEBOUNCE_SECS);
     }
 
     state.reset_caret_blink();
     state.content_dirty = true;
     state.overlay_dirty = true;
-    // Only rebuild Tab Bar / File Tree when clean->dirty flips or diagnostic counts change!
-    if !was_dirty {
+    // Rebuild Tab Bar / File Tree when clean<->dirty flips or diagnostic counts change!
+    if was_dirty != now_dirty {
         state.tabs_dirty = true;
         state.tree_dirty = true;
     } else if diag_counts_changed {
@@ -773,7 +797,8 @@ pub(super) fn sync_edit_to_project(project: &mut EditorProject, path: &str, text
         && doc.source != text
     {
         doc.source = text.to_string();
-        doc.dirty = true;
+        doc.source_generation = doc.source_generation.wrapping_add(1);
+        doc.dirty = doc.source != doc.disk_source;
         doc.parsed = false;
         project.mark_draft_dirty();
         project.revision = project.revision.wrapping_add(1);

@@ -160,8 +160,11 @@ fn on_play_from_selected_command(
     }
     let target_line = project.selected_command_item().map(|c| c.line);
     preview_req.write(PreviewLaunchRequest {
+        origin_project_root: project.root.clone(),
+        origin_project_epoch: project.session_id,
         script_path: Some(path),
         target_line,
+        preserve_pause: false,
     });
 }
 

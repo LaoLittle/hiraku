@@ -472,16 +472,22 @@ pub(super) fn on_graph_menu_action_selected(
         GraphContextAction::RunScript(path) => {
             playback.paused = false;
             preview_req.write(PreviewLaunchRequest {
+                origin_project_root: project.root.clone(),
+                origin_project_epoch: project.session_id,
                 script_path: Some(path),
                 target_line: None,
+                preserve_pause: false,
             });
         }
         GraphContextAction::RunScriptAtLine { path, line } => {
             playback.paused = false;
             project.jump_to_script_line(&path, line);
             preview_req.write(PreviewLaunchRequest {
+                origin_project_root: project.root.clone(),
+                origin_project_epoch: project.session_id,
                 script_path: Some(path),
                 target_line: Some(line),
+                preserve_pause: false,
             });
         }
         GraphContextAction::JumpToBlockLine { path, line } => {

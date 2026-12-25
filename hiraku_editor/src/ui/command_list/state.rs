@@ -104,4 +104,5 @@ pub(super) struct ActiveCommandDrag {
 #[derive(Resource, Default)]
 pub(super) struct CommandDragState {
     pub(super) active: Option<ActiveCommandDrag>,
+    pub(super) pending_paused_jump: Option<(String, Option<usize>)>,
 }

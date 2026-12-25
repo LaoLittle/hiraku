@@ -513,6 +513,9 @@ fn present_hiraku_canvas(
         Msaa::Off,
         Camera {
             order: 0,
+            // Letterbox/pillarbox tiles must start from an explicit opaque
+            // black clear rather than the shared default clear color.
+            clear_color: ClearColorConfig::Custom(Color::BLACK),
             ..default()
         },
         Projection::Orthographic(OrthographicProjection {
@@ -789,12 +792,16 @@ mod tests {
 
         app.update();
 
-        let (msaa, cam_layer) = app
+        let (msaa, cam_layer, camera) = app
             .world_mut()
-            .query_filtered::<(&Msaa, &RenderLayers), With<PresentationCamera>>()
+            .query_filtered::<(&Msaa, &RenderLayers, &Camera), With<PresentationCamera>>()
             .single(app.world())
             .expect("presentation camera");
         assert_eq!(*msaa, Msaa::Off);
+        assert!(matches!(
+            camera.clear_color,
+            ClearColorConfig::Custom(color) if color == Color::BLACK
+        ));
         assert_eq!(*cam_layer, RenderLayers::layer(PRESENTATION_LAYER));
 
         let (mat_handle, pickable, backdrop_layer, transform) = app
@@ -819,5 +826,53 @@ mod tests {
         assert!(transform.translation.z < 0.0);
         assert!(transform.scale.x >= 1920.0 * 32.0);
         assert!(transform.scale.y >= 1080.0 * 32.0);
+    }
+
+    #[test]
+    fn canvas_presentation_preserves_unmodulated_srgb_view_across_blend_spaces() {
+        for space in hiraku_engine::BlendSpace::ALL {
+            let mut app = App::new();
+            app.init_resource::<Assets<Image>>()
+                .init_resource::<Assets<Mesh>>()
+                .init_resource::<Assets<ColorMaterial>>()
+                .insert_resource(space)
+                .add_systems(Update, present_hiraku_canvas);
+
+            let canvas_image = app
+                .world_mut()
+                .resource_mut::<Assets<Image>>()
+                .add(bevy::image::Image::new_target_texture(
+                    1280,
+                    720,
+                    bevy::render::render_resource::TextureFormat::Rgba8Unorm,
+                    Some(bevy::render::render_resource::TextureFormat::Rgba8UnormSrgb),
+                ));
+            app.insert_resource(HirakuCanvas {
+                image: canvas_image.clone(),
+                size: UVec2::new(1280, 720),
+            });
+
+            app.update();
+
+            let img = app
+                .world()
+                .resource::<Assets<Image>>()
+                .get(&canvas_image)
+                .expect("canvas image");
+            assert_eq!(
+                img.texture_view_descriptor.as_ref().and_then(|v| v.format),
+                Some(bevy::render::render_resource::TextureFormat::Rgba8UnormSrgb),
+                "HirakuCanvas view format must stay Rgba8UnormSrgb in {space:?} so PresentationCamera never double-gammas"
+            );
+
+            let (sprite, layer) = app
+                .world_mut()
+                .query_filtered::<(&Sprite, &RenderLayers), With<CanvasPresentation>>()
+                .single(app.world())
+                .expect("canvas presentation sprite");
+            assert_eq!(sprite.image, canvas_image);
+            assert_eq!(sprite.color, Color::WHITE);
+            assert_eq!(*layer, RenderLayers::layer(PRESENTATION_LAYER));
+        }
     }
 }

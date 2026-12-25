@@ -228,7 +228,7 @@ pub(crate) struct DestinationReadiness<'w, 's> {
 }
 
 impl DestinationReadiness<'_, '_> {
-    fn is_ready(&self, assets: &AssetServer) -> bool {
+    pub(crate) fn is_ready(&self, assets: &AssetServer) -> bool {
         let images = self.images.as_deref();
         let uploads = self.uploads.as_deref();
         if self

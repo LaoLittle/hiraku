@@ -32,6 +32,8 @@ use bevy::{
     text::{EditableText, TextEdit},
     window::{PrimaryWindow, RequestRedraw, WindowRef},
 };
+#[cfg(not(target_arch = "wasm32"))]
+use bevy::winit::{EventLoopProxyWrapper, WinitUserEvent};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -39,6 +41,7 @@ use crate::layout::{Tooltip, WorkbenchWorkspaceTab};
 use crate::model::EditorProject;
 use crate::ui::character_preview::CharacterPreviewState;
 use crate::ui::file_dialog::FileDialogState;
+use crate::ui::multi_window::{DetachablePanel, MultiWindowManager};
 use crate::ui::start_screen::AppViewMode;
 use crate::ui::ui_editor::UiEditorState;
 
@@ -145,10 +148,16 @@ struct PendingRpc {
     reply: mpsc::Sender<Value>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+type AutomationWaker = Arc<Mutex<Option<bevy::winit::EventLoopProxy<WinitUserEvent>>>>;
+#[cfg(target_arch = "wasm32")]
+type AutomationWaker = Arc<Mutex<Option<()>>>;
+
 #[derive(Resource)]
 struct AutomationBridge {
     rx: Mutex<mpsc::Receiver<PendingRpc>>,
     socket_path: Option<PathBuf>,
+    waker: AutomationWaker,
 }
 
 impl Drop for AutomationBridge {
@@ -192,12 +201,20 @@ struct InputBeat {
     wait_frames: u32,
 }
 
+enum ScreenshotCaptureOutcome {
+    OccludedZeroBuffer,
+    Saved(Result<Value, String>),
+}
+
 struct ActiveJob {
     reply: mpsc::Sender<Value>,
     wait_frames: u32,
     beats: VecDeque<InputBeat>,
     awaiting_screenshot: Option<Entity>,
-    screenshot_result: Arc<Mutex<Option<Result<Value, String>>>>,
+    screenshot_result: Arc<Mutex<Option<ScreenshotCaptureOutcome>>>,
+    screenshot_out_path: Option<PathBuf>,
+    occluded_fallback_target: Option<bevy::camera::ImageRenderTarget>,
+    occluded_fallback_pending_spawn: bool,
     wait_idle_deadline: Option<Instant>,
 }
 
@@ -226,12 +243,54 @@ impl Plugin for AutomationPlugin {
         if let Some(socket_path) = cfg.socket_path {
             if let Some(bridge) = start_socket_server(socket_path) {
                 app.insert_resource(bridge)
-                    .add_systems(First, drive_automation_beats.before(PickingSystems::Input))
-                    .add_systems(PostUpdate, poll_automation_requests);
+                    .add_systems(
+                        First,
+                        (
+                            sync_automation_winit_waker,
+                            drive_automation_beats.before(PickingSystems::Input),
+                        ),
+                    )
+                    .add_systems(
+                        PostUpdate,
+                        poll_automation_requests.after(bevy::camera::CameraUpdateSystems),
+                    );
             }
         }
     }
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+fn sync_automation_winit_waker(
+    bridge: Res<AutomationBridge>,
+    proxy: Option<Res<EventLoopProxyWrapper>>,
+    mut synced: Local<bool>,
+) {
+    if *synced {
+        return;
+    }
+    let Some(proxy) = proxy else {
+        return;
+    };
+    if let Ok(mut guard) = bridge.waker.lock() {
+        *guard = Some((**proxy).clone());
+        *synced = true;
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn sync_automation_winit_waker() {}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn wake_automation_event_loop(waker: &AutomationWaker) {
+    if let Ok(guard) = waker.lock()
+        && let Some(proxy) = guard.as_ref()
+    {
+        let _ = proxy.send_event(WinitUserEvent::WakeUp);
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn wake_automation_event_loop(_waker: &AutomationWaker) {}
 
 #[cfg(unix)]
 fn start_socket_server(socket_path: PathBuf) -> Option<AutomationBridge> {
@@ -258,6 +317,8 @@ fn start_socket_server(socket_path: PathBuf) -> Option<AutomationBridge> {
     );
 
     let (tx, rx) = mpsc::channel::<PendingRpc>();
+    let waker: AutomationWaker = Arc::new(Mutex::new(None));
+    let bg_waker = Arc::clone(&waker);
     let _ = std::thread::Builder::new()
         .name("hiraku-editor-automation-rpc".into())
         .spawn(move || {
@@ -284,6 +345,7 @@ fn start_socket_server(socket_path: PathBuf) -> Option<AutomationBridge> {
                             if tx.send(PendingRpc { command, reply: reply_tx }).is_err() {
                                 break;
                             }
+                            wake_automation_event_loop(&bg_waker);
                             reply_rx
                                 .recv()
                                 .unwrap_or_else(|_| json!({ "ok": false, "error": "editor closed" }))
@@ -305,6 +367,7 @@ fn start_socket_server(socket_path: PathBuf) -> Option<AutomationBridge> {
     Some(AutomationBridge {
         rx: Mutex::new(rx),
         socket_path: Some(socket_path),
+        waker,
     })
 }
 
@@ -345,8 +408,30 @@ fn render_target_for_picking(world: &mut World) -> Option<(Entity, NormalizedRen
     if let Some(rt) = world.get_resource::<HeadlessRenderTarget>() {
         return Some((win_ent, NormalizedRenderTarget::Image(rt.image.clone().into())));
     }
+    if world
+        .get_resource::<FileDialogState>()
+        .is_some_and(|fd| fd.open)
+        && let Some(fp_win) = world
+            .get_resource::<MultiWindowManager>()
+            .and_then(|multi| multi.window_entity(DetachablePanel::FilePicker))
+        && world.get::<Window>(fp_win).is_some()
+    {
+        let normalized = WindowRef::Entity(fp_win).normalize(Some(win_ent))?;
+        return Some((fp_win, NormalizedRenderTarget::Window(normalized)));
+    }
     let normalized = WindowRef::Primary.normalize(Some(win_ent))?;
     Some((win_ent, NormalizedRenderTarget::Window(normalized)))
+}
+
+fn set_window_cursor_position(world: &mut World, target_window: Entity, pos: Vec2) {
+    let mut q = world.query::<(Entity, &mut Window)>();
+    for (ent, mut win) in q.iter_mut(world) {
+        if ent == target_window {
+            win.set_cursor_position(Some(pos));
+        } else if win.cursor_position().is_some() {
+            win.set_cursor_position(None);
+        }
+    }
 }
 
 fn drive_automation_beats(world: &mut World) {
@@ -383,9 +468,7 @@ fn drive_automation_beats(world: &mut World) {
             InputEmit::Move(pos) => {
                 let prev = world.resource::<AutomationDriver>().last_pointer_pos;
                 world.resource_mut::<AutomationDriver>().last_pointer_pos = pos;
-                if let Some(mut win) = world.get_mut::<Window>(win_ent) {
-                    win.set_cursor_position(Some(pos));
-                }
+                set_window_cursor_position(world, win_ent, pos);
                 world.write_message(PointerInput::new(
                     PointerId::Mouse,
                     Location {
@@ -398,9 +481,7 @@ fn drive_automation_beats(world: &mut World) {
             }
             InputEmit::Button { pos, button, state } => {
                 world.resource_mut::<AutomationDriver>().last_pointer_pos = pos;
-                if let Some(mut win) = world.get_mut::<Window>(win_ent) {
-                    win.set_cursor_position(Some(pos));
-                }
+                set_window_cursor_position(world, win_ent, pos);
                 world.write_message(MouseButtonInput {
                     button,
                     state,
@@ -427,9 +508,7 @@ fn drive_automation_beats(world: &mut World) {
             }
             InputEmit::Wheel { pos, dx, dy } => {
                 world.resource_mut::<AutomationDriver>().last_pointer_pos = pos;
-                if let Some(mut win) = world.get_mut::<Window>(win_ent) {
-                    win.set_cursor_position(Some(pos));
-                }
+                set_window_cursor_position(world, win_ent, pos);
                 world.write_message(MouseWheel {
                     unit: MouseScrollUnit::Line,
                     x: dx,
@@ -519,71 +598,241 @@ fn is_editor_async_busy(world: &World) -> bool {
         .is_some_and(|p| p.async_busy)
 }
 
+fn request_automation_redraw(world: &mut World) {
+    world.write_message(RequestRedraw);
+    if let Some(bridge) = world.get_resource::<AutomationBridge>() {
+        wake_automation_event_loop(&bridge.waker);
+    }
+}
+
+fn cleanup_occluded_fallback_target(
+    world: &mut World,
+    temp_target: Option<bevy::camera::ImageRenderTarget>,
+) {
+    let Some(target) = temp_target else {
+        return;
+    };
+    if !world.contains_resource::<HeadlessRenderTarget>()
+        && let Some(editor_cam) = world.get_resource::<crate::layout::EditorCamera>().map(|c| c.0)
+        && let Ok(mut cam_ent) = world.get_entity_mut(editor_cam)
+    {
+        cam_ent.insert(bevy::camera::RenderTarget::Window(WindowRef::Primary));
+    }
+    if let Some(mut images) = world.get_resource_mut::<Assets<Image>>() {
+        images.remove(&target.handle);
+    }
+    request_automation_redraw(world);
+}
+
+fn set_active_job(world: &mut World, next: Option<ActiveJob>) {
+    let prev_fallback = world
+        .resource_mut::<AutomationDriver>()
+        .active
+        .take()
+        .and_then(|mut prev| prev.occluded_fallback_target.take());
+    cleanup_occluded_fallback_target(world, prev_fallback);
+    world.resource_mut::<AutomationDriver>().active = next;
+}
+
+fn is_captured_image_all_zero(img: &Image) -> bool {
+    img.data
+        .as_ref()
+        .is_some_and(|d| d.iter().all(|&b| b == 0))
+}
+
+fn begin_occluded_window_fallback(world: &mut World) -> Result<(), String> {
+    let (phys_w, phys_h, raw_scale) = world
+        .query_filtered::<&Window, With<PrimaryWindow>>()
+        .iter(world)
+        .next()
+        .map(|w| (w.physical_width(), w.physical_height(), w.scale_factor()))
+        .unwrap_or((1280, 800, 1.0));
+    let scale_factor = if raw_scale.is_finite() && raw_scale > 0.0 {
+        raw_scale
+    } else {
+        1.0
+    };
+    let Some(editor_cam) = world.get_resource::<crate::layout::EditorCamera>().map(|c| c.0) else {
+        return Err("EditorCamera missing for occluded-window screenshot fallback".to_string());
+    };
+    if world.get_entity(editor_cam).is_err() {
+        return Err("EditorCamera entity missing for occluded-window screenshot fallback".to_string());
+    }
+
+    let temp_handle = {
+        let mut images = world.resource_mut::<Assets<Image>>();
+        HeadlessRenderTarget::allocate(&mut images, phys_w, phys_h).image
+    };
+    let img_target = bevy::camera::ImageRenderTarget {
+        handle: temp_handle,
+        scale_factor,
+    };
+    world
+        .entity_mut(editor_cam)
+        .insert(bevy::camera::RenderTarget::Image(img_target.clone()));
+
+    if let Some(job) = world.resource_mut::<AutomationDriver>().active.as_mut() {
+        job.awaiting_screenshot = None;
+        // Wait 1 frame so RenderApp extracts & prepares GpuImage before spawning Screenshot.
+        job.wait_frames = 1;
+        job.occluded_fallback_target = Some(img_target);
+        job.occluded_fallback_pending_spawn = true;
+    }
+    request_automation_redraw(world);
+    Ok(())
+}
+
+fn spawn_occluded_fallback_screenshot(world: &mut World) {
+    let params = {
+        let driver = world.resource::<AutomationDriver>();
+        driver.active.as_ref().and_then(|job| {
+            Some((
+                job.occluded_fallback_target.clone()?,
+                job.screenshot_out_path.clone()?,
+                Arc::clone(&job.screenshot_result),
+            ))
+        })
+    };
+    let Some((img_target, out_path, result_slot)) = params else {
+        return;
+    };
+
+    let ent = world
+        .spawn(Screenshot(bevy::camera::RenderTarget::Image(img_target)))
+        .observe(move |event: On<ScreenshotCaptured>| {
+            let save_res = save_captured_image(&event.image, &out_path, "occluded_fallback");
+            if let Ok(mut guard) = result_slot.lock() {
+                *guard = Some(ScreenshotCaptureOutcome::Saved(save_res));
+            }
+        })
+        .id();
+
+    if let Some(job) = world.resource_mut::<AutomationDriver>().active.as_mut() {
+        job.occluded_fallback_pending_spawn = false;
+        job.awaiting_screenshot = Some(ent);
+    }
+    request_automation_redraw(world);
+}
+
 fn poll_automation_requests(world: &mut World) {
     let editor_busy = is_editor_async_busy(world);
-    // 1. Check whether an active async job (beats, wait_idle, or screenshot) has finished.
-    let finished_reply: Option<(mpsc::Sender<Value>, Value)> = {
+    // 1. Check whether an active async job (beats, wait_idle, or screenshot) has finished
+    // or needs its Frame-A / Frame-B occluded-window screenshot transition.
+    enum JobStepAction {
+        None,
+        BeginOccludedFallback,
+        SpawnOccludedFallbackCapture,
+        Finish {
+            reply: mpsc::Sender<Value>,
+            payload: Value,
+            cleanup_target: Option<bevy::camera::ImageRenderTarget>,
+        },
+    }
+
+    let step_action = {
         let mut driver = world.resource_mut::<AutomationDriver>();
-        if let Some(job) = driver.active.as_ref() {
+        if let Some(job) = driver.active.as_mut() {
             if job.awaiting_screenshot.is_some() {
                 let done = job
                     .screenshot_result
                     .lock()
                     .ok()
                     .and_then(|mut g| g.take());
-                if let Some(res) = done {
-                    let completed = driver.active.take().unwrap();
-                    let payload = match res {
-                        Ok(val) => val,
-                        Err(err) => json!({ "ok": false, "error": err }),
-                    };
-                    Some((completed.reply, payload))
+                match done {
+                    Some(ScreenshotCaptureOutcome::OccludedZeroBuffer) => {
+                        JobStepAction::BeginOccludedFallback
+                    }
+                    Some(ScreenshotCaptureOutcome::Saved(res)) => {
+                        let mut completed = driver.active.take().unwrap();
+                        let payload = match res {
+                            Ok(val) => val,
+                            Err(err) => json!({ "ok": false, "error": err }),
+                        };
+                        JobStepAction::Finish {
+                            reply: completed.reply,
+                            payload,
+                            cleanup_target: completed.occluded_fallback_target.take(),
+                        }
+                    }
+                    None => JobStepAction::None,
+                }
+            } else if job.occluded_fallback_pending_spawn {
+                if job.wait_frames == 0 {
+                    JobStepAction::SpawnOccludedFallbackCapture
                 } else {
-                    None
+                    JobStepAction::None
                 }
             } else if let Some(deadline) = job.wait_idle_deadline {
                 if !editor_busy {
-                    let completed = driver.active.take().unwrap();
-                    Some((
-                        completed.reply,
-                        json!({ "ok": true, "timed_out": false, "async_busy": false }),
-                    ))
+                    let mut completed = driver.active.take().unwrap();
+                    JobStepAction::Finish {
+                        reply: completed.reply,
+                        payload: json!({ "ok": true, "timed_out": false, "async_busy": false }),
+                        cleanup_target: completed.occluded_fallback_target.take(),
+                    }
                 } else if Instant::now() >= deadline {
-                    let completed = driver.active.take().unwrap();
-                    Some((
-                        completed.reply,
-                        json!({
+                    let mut completed = driver.active.take().unwrap();
+                    JobStepAction::Finish {
+                        reply: completed.reply,
+                        payload: json!({
                             "ok": false,
                             "timed_out": true,
                             "async_busy": true,
                             "error": "timed out waiting for editor idle"
                         }),
-                    ))
+                        cleanup_target: completed.occluded_fallback_target.take(),
+                    }
                 } else {
-                    None
+                    JobStepAction::None
                 }
             } else if job.beats.is_empty() && job.wait_frames == 0 {
-                let completed = driver.active.take().unwrap();
-                Some((completed.reply, json!({ "ok": true })))
+                let mut completed = driver.active.take().unwrap();
+                JobStepAction::Finish {
+                    reply: completed.reply,
+                    payload: json!({ "ok": true }),
+                    cleanup_target: completed.occluded_fallback_target.take(),
+                }
             } else {
-                None
+                JobStepAction::None
             }
         } else {
-            None
+            JobStepAction::None
         }
     };
-    if let Some((tx, val)) = finished_reply {
-        let _ = tx.send(val);
+
+    match step_action {
+        JobStepAction::None => {}
+        JobStepAction::BeginOccludedFallback => {
+            if let Err(err) = begin_occluded_window_fallback(world)
+                && let Some(mut failed) = world.resource_mut::<AutomationDriver>().active.take()
+            {
+                cleanup_occluded_fallback_target(world, failed.occluded_fallback_target.take());
+                let _ = failed.reply.send(json!({ "ok": false, "error": err }));
+            }
+        }
+        JobStepAction::SpawnOccludedFallbackCapture => {
+            spawn_occluded_fallback_screenshot(world);
+        }
+        JobStepAction::Finish {
+            reply,
+            payload,
+            cleanup_target,
+        } => {
+            cleanup_occluded_fallback_target(world, cleanup_target);
+            let _ = reply.send(payload);
+        }
     }
 
     if world.resource::<AutomationDriver>().active.is_some() {
-        world.write_message(RequestRedraw);
+        request_automation_redraw(world);
         return;
     }
 
     // 2. Pop next RPC command from the socket bridge if idle.
     let next_req = {
-        let bridge = world.resource::<AutomationBridge>();
+        let Some(bridge) = world.get_resource::<AutomationBridge>() else {
+            return;
+        };
         bridge.rx.lock().ok().and_then(|rx| rx.try_recv().ok())
     };
     let Some(PendingRpc { command, reply }) = next_req else {
@@ -723,21 +972,28 @@ fn poll_automation_requests(world: &mut World) {
                 }));
             } else {
                 let timeout = Duration::from_millis(timeout_ms.unwrap_or(10_000).min(300_000));
-                world.resource_mut::<AutomationDriver>().active = Some(ActiveJob {
-                    reply,
-                    wait_frames: 0,
-                    beats: VecDeque::new(),
-                    awaiting_screenshot: None,
-                    screenshot_result: Arc::new(Mutex::new(None)),
-                    wait_idle_deadline: Some(Instant::now() + timeout),
-                });
-                world.write_message(RequestRedraw);
+                set_active_job(
+                    world,
+                    Some(ActiveJob {
+                        reply,
+                        wait_frames: 0,
+                        beats: VecDeque::new(),
+                        awaiting_screenshot: None,
+                        screenshot_result: Arc::new(Mutex::new(None)),
+                        screenshot_out_path: None,
+                        occluded_fallback_target: None,
+                        occluded_fallback_pending_spawn: false,
+                        wait_idle_deadline: Some(Instant::now() + timeout),
+                    }),
+                );
+                request_automation_redraw(world);
             }
         }
         RpcCommand::Screenshot { path } => {
             start_screenshot_job(world, reply, PathBuf::from(path));
         }
         RpcCommand::Quit => {
+            set_active_job(world, None);
             let _ = reply.send(json!({ "ok": true }));
             world.write_message(AppExit::Success);
         }
@@ -750,21 +1006,28 @@ fn start_job(
     beats: VecDeque<InputBeat>,
     wait_frames: u32,
 ) {
-    world.resource_mut::<AutomationDriver>().active = Some(ActiveJob {
-        reply,
-        wait_frames,
-        beats,
-        awaiting_screenshot: None,
-        screenshot_result: Arc::new(Mutex::new(None)),
-        wait_idle_deadline: None,
-    });
-    world.write_message(RequestRedraw);
+    set_active_job(
+        world,
+        Some(ActiveJob {
+            reply,
+            wait_frames,
+            beats,
+            awaiting_screenshot: None,
+            screenshot_result: Arc::new(Mutex::new(None)),
+            screenshot_out_path: None,
+            occluded_fallback_target: None,
+            occluded_fallback_pending_spawn: false,
+            wait_idle_deadline: None,
+        }),
+    );
+    request_automation_redraw(world);
 }
 
 fn start_screenshot_job(world: &mut World, reply: mpsc::Sender<Value>, out_path: PathBuf) {
-    let result_slot: Arc<Mutex<Option<Result<Value, String>>>> = Arc::new(Mutex::new(None));
+    let result_slot: Arc<Mutex<Option<ScreenshotCaptureOutcome>>> = Arc::new(Mutex::new(None));
     let slot_cb = Arc::clone(&result_slot);
     let path_cb = out_path.clone();
+    let is_headless = world.contains_resource::<HeadlessRenderTarget>();
 
     let screenshot_component = if let Some(rt) = world.get_resource::<HeadlessRenderTarget>() {
         Screenshot::image(rt.image.clone())
@@ -775,25 +1038,44 @@ fn start_screenshot_job(world: &mut World, reply: mpsc::Sender<Value>, out_path:
     let ent = world
         .spawn(screenshot_component)
         .observe(move |event: On<ScreenshotCaptured>| {
-            let save_res = save_captured_image(&event.image, &path_cb);
+            let outcome = if !is_headless && is_captured_image_all_zero(&event.image) {
+                ScreenshotCaptureOutcome::OccludedZeroBuffer
+            } else {
+                let route = if is_headless {
+                    "headless"
+                } else {
+                    "primary_window"
+                };
+                ScreenshotCaptureOutcome::Saved(save_captured_image(&event.image, &path_cb, route))
+            };
             if let Ok(mut guard) = slot_cb.lock() {
-                *guard = Some(save_res);
+                *guard = Some(outcome);
             }
         })
         .id();
 
-    world.resource_mut::<AutomationDriver>().active = Some(ActiveJob {
-        reply,
-        wait_frames: 0,
-        beats: VecDeque::new(),
-        awaiting_screenshot: Some(ent),
-        screenshot_result: result_slot,
-        wait_idle_deadline: None,
-    });
-    world.write_message(RequestRedraw);
+    set_active_job(
+        world,
+        Some(ActiveJob {
+            reply,
+            wait_frames: 0,
+            beats: VecDeque::new(),
+            awaiting_screenshot: Some(ent),
+            screenshot_result: result_slot,
+            screenshot_out_path: Some(out_path),
+            occluded_fallback_target: None,
+            occluded_fallback_pending_spawn: false,
+            wait_idle_deadline: None,
+        }),
+    );
+    request_automation_redraw(world);
 }
 
-fn save_captured_image(img: &Image, path: &PathBuf) -> Result<Value, String> {
+fn save_captured_image(
+    img: &Image,
+    path: &PathBuf,
+    capture_route: &'static str,
+) -> Result<Value, String> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -813,6 +1095,7 @@ fn save_captured_image(img: &Image, path: &PathBuf) -> Result<Value, String> {
         "path": path.to_string_lossy(),
         "width": width,
         "height": height,
+        "capture_route": capture_route,
     }))
 }
 
@@ -1124,7 +1407,106 @@ fn query_editor_state(world: &mut World) -> Value {
         })
         .unwrap_or_default();
 
-    json!({
+    let runtime_status = world
+        .get_resource::<hiraku_engine::runtime_control::RuntimeControlStatus>()
+        .cloned()
+        .unwrap_or_default();
+    let project_epoch = runtime_status.project_epoch;
+    let control_request_id = runtime_status.control_request_id;
+    let dispatched_control_request_id = runtime_status.dispatched_control_request_id;
+    let status_presented_epoch = runtime_status.presented_project_epoch;
+    let status_presented_seq = runtime_status.presented_frame_seq;
+    let status_presented_req_id = runtime_status.presented_request_id;
+    let switch_failed = runtime_status.switch_failed;
+    let runtime_ready = runtime_status.ready;
+    let runtime_settling = runtime_status.settling;
+    let settle_wait_reason = runtime_status.settle_wait_reason;
+    let runtime_seeking = runtime_status.seeking;
+    let seek_outcome = runtime_status.seek_outcome;
+    let runtime_restart = format!("{:?}", runtime_status.restart);
+    let runtime_script = runtime_status.current_script;
+    let runtime_line = runtime_status.current_line;
+    let runtime_error = runtime_status.last_error;
+    #[cfg(not(target_arch = "wasm32"))]
+    let (presented_project_epoch, presented_frame_seq, presented_request_id, surface_generation) =
+        world
+            .get_resource::<crate::ipc_host::EnginePresentedFrameStatus>()
+            .map(|p| {
+                (
+                    if p.presented_project_epoch != 0 {
+                        p.presented_project_epoch
+                    } else {
+                        status_presented_epoch
+                    },
+                    if p.presented_frame_seq != 0 {
+                        p.presented_frame_seq
+                    } else {
+                        status_presented_seq
+                    },
+                    if p.presented_request_id != 0 {
+                        p.presented_request_id
+                    } else {
+                        status_presented_req_id
+                    },
+                    p.surface_generation,
+                )
+            })
+            .unwrap_or((
+                status_presented_epoch,
+                status_presented_seq,
+                status_presented_req_id,
+                0,
+            ));
+    #[cfg(target_arch = "wasm32")]
+    let (presented_project_epoch, presented_frame_seq, presented_request_id, surface_generation) = (
+        status_presented_epoch,
+        status_presented_seq,
+        status_presented_req_id,
+        0u64,
+    );
+
+    #[cfg(not(target_arch = "wasm32"))]
+    let (applied_project_root, import_status) = world
+        .get_resource::<crate::ipc_host::EngineIpcHostState>()
+        .map(|h| {
+            (
+                Some(h.current_project_root().to_string_lossy().into_owned()),
+                h.surface_import_status(),
+            )
+        })
+        .unwrap_or((None, "in_process"));
+    #[cfg(target_arch = "wasm32")]
+    let (applied_project_root, import_status): (Option<String>, &'static str) =
+        (None, "in_process");
+
+    let playback_paused = world
+        .get_resource::<crate::ui::viewport::ViewportPlaybackState>()
+        .map(|p| p.paused)
+        .unwrap_or(false);
+    let (
+        stage_inspect_rev,
+        stage_element_count,
+        stage_active_modal_ui,
+        stage_has_interactive_screen,
+        stage_has_editable_elements,
+    ) = world
+        .get_resource::<hiraku_engine::StageInspectSnapshot>()
+        .map(|s| {
+            (
+                s.revision,
+                s.elements.len(),
+                s.active_modal_ui,
+                s.has_interactive_screen,
+                s.has_editable_stage_elements,
+            )
+        })
+        .unwrap_or((0, 0, false, false, false));
+    let canvas_size = world
+        .get_resource::<hiraku_engine::HirakuCanvas>()
+        .map(|c| [c.size.x, c.size.y])
+        .unwrap_or([0, 0]);
+
+    let mut out = json!({
         "ok": true,
         "view_mode": view_mode,
         "workspace_tab": workspace_tab,
@@ -1149,7 +1531,48 @@ fn query_editor_state(world: &mut World) -> Value {
         "preview_character": preview_char,
         "preview_poses": preview_poses,
         "preview_layers": preview_layers,
-    })
+    });
+    if let Some(map) = out.as_object_mut() {
+        map.insert("applied_project_root".into(), json!(applied_project_root));
+        map.insert("import_status".into(), json!(import_status));
+        map.insert("project_epoch".into(), json!(project_epoch));
+        map.insert("control_request_id".into(), json!(control_request_id));
+        map.insert(
+            "dispatched_control_request_id".into(),
+            json!(dispatched_control_request_id),
+        );
+        map.insert(
+            "presented_project_epoch".into(),
+            json!(presented_project_epoch),
+        );
+        map.insert("presented_frame_seq".into(), json!(presented_frame_seq));
+        map.insert("presented_request_id".into(), json!(presented_request_id));
+        map.insert("switch_failed".into(), json!(switch_failed));
+        map.insert("surface_generation".into(), json!(surface_generation));
+        map.insert("runtime_ready".into(), json!(runtime_ready));
+        map.insert("runtime_settling".into(), json!(runtime_settling));
+        map.insert("settle_wait_reason".into(), json!(settle_wait_reason));
+        map.insert("runtime_seeking".into(), json!(runtime_seeking));
+        map.insert("seek_outcome".into(), json!(seek_outcome));
+        map.insert("runtime_restart".into(), json!(runtime_restart));
+        map.insert("runtime_script".into(), json!(runtime_script));
+        map.insert("runtime_line".into(), json!(runtime_line));
+        map.insert("runtime_error".into(), json!(runtime_error));
+        map.insert("playback_paused".into(), json!(playback_paused));
+        map.insert("stage_inspect_revision".into(), json!(stage_inspect_rev));
+        map.insert("stage_element_count".into(), json!(stage_element_count));
+        map.insert("stage_active_modal_ui".into(), json!(stage_active_modal_ui));
+        map.insert(
+            "stage_has_interactive_screen".into(),
+            json!(stage_has_interactive_screen),
+        );
+        map.insert(
+            "stage_has_editable_elements".into(),
+            json!(stage_has_editable_elements),
+        );
+        map.insert("canvas_size".into(), json!(canvas_size));
+    }
+    out
 }
 
 fn collect_descendant_text(world: &World, entity: Entity, depth: usize, out: &mut Vec<String>) {
@@ -1367,6 +1790,64 @@ mod tests {
         ui_state.selected_widget = Some(3);
         world.insert_resource(ui_state);
 
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let mut app = App::new();
+            app.add_plugins((MinimalPlugins, bevy::asset::AssetPlugin::default()))
+                .init_asset::<Image>()
+                .add_message::<bevy::window::RequestRedraw>();
+            let mut cfg = crate::ipc_host::EngineIpcHostConfig::new(
+                std::path::PathBuf::from("/tmp/hiraku_applied_proj"),
+                None,
+                true,
+            );
+            cfg.auto_spawn = false;
+            app.add_plugins(crate::ipc_host::EngineIpcHostPlugin::with_config(cfg));
+
+            let host_res = app
+                .world_mut()
+                .remove_resource::<crate::ipc_host::EngineIpcHostState>()
+                .unwrap();
+            world.insert_resource(host_res);
+            world.insert_resource(crate::ipc_host::EnginePresentedFrameStatus {
+                presented_project_epoch: 3,
+                presented_frame_seq: 17,
+                presented_request_id: 9,
+                surface_generation: 2,
+            });
+        }
+
+        world.insert_resource(hiraku_engine::runtime_control::RuntimeControlStatus {
+            project_epoch: 3,
+            expected_project_epoch: 3,
+            control_request_id: 9,
+            dispatched_control_request_id: 9,
+            presented_project_epoch: 3,
+            presented_frame_seq: 17,
+            presented_request_id: 9,
+            switch_pending: false,
+            switch_failed: false,
+            ready: true,
+            restart: hiraku_engine::runtime_control::RestartState::Restarted,
+            current_script: Some("boot.hks".into()),
+            current_line: Some(4),
+            seeking: false,
+            seek_outcome: Some(hiraku_engine::runtime_control::SeekOutcome::Arrived),
+            settling: false,
+            settle_wait_reason: Some("verifying_quiescence".into()),
+            diagnostics: Vec::new(),
+            last_error: None,
+        });
+        world.insert_resource(hiraku_engine::StageInspectSnapshot {
+            revision: 12,
+            canvas_size: [1920, 1080],
+            elements: Vec::new(),
+            camera_3d: None,
+            active_modal_ui: true,
+            has_interactive_screen: true,
+            has_editable_stage_elements: false,
+        });
+
         let state = query_editor_state(&mut world);
         assert_eq!(state["ok"], json!(true));
         assert_eq!(state["ui_editor_doc"], json!("ui/dialogue.hks"));
@@ -1374,5 +1855,377 @@ mod tests {
         assert_eq!(state["voice_count"], json!(1));
         assert_eq!(state["movie_count"], json!(1));
         assert_eq!(state["async_busy"], json!(true));
+        assert_eq!(state["project_epoch"], json!(3));
+        assert_eq!(state["control_request_id"], json!(9));
+        assert_eq!(state["dispatched_control_request_id"], json!(9));
+        assert_eq!(state["presented_project_epoch"], json!(3));
+        assert_eq!(state["presented_frame_seq"], json!(17));
+        assert_eq!(state["presented_request_id"], json!(9));
+        assert_eq!(state["switch_failed"], json!(false));
+        assert_eq!(state["import_status"], json!("uninitialized"));
+        assert_eq!(state["surface_generation"], json!(2));
+        assert_eq!(state["settle_wait_reason"], json!("verifying_quiescence"));
+        assert_eq!(state["seek_outcome"], json!("Arrived"));
+        assert_eq!(state["applied_project_root"], json!("/tmp/hiraku_applied_proj"));
+        assert_eq!(state["stage_active_modal_ui"], json!(true));
+        assert_eq!(state["stage_has_interactive_screen"], json!(true));
+        assert_eq!(state["stage_has_editable_elements"], json!(false));
+    }
+
+    #[test]
+    fn occluded_window_zero_buffer_screenshot_falls_back_to_offscreen_image_and_restores_camera_target()
+    {
+        let out_dir = std::env::temp_dir().join(format!(
+            "hiraku-occluded-shot-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let out_path = out_dir.join("captured.png");
+
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, bevy::asset::AssetPlugin::default()))
+            .init_asset::<Image>()
+            .init_resource::<AutomationDriver>()
+            .add_message::<RequestRedraw>()
+            .add_systems(First, drive_automation_beats)
+            .add_systems(PostUpdate, poll_automation_requests);
+
+        let mut win = Window::default();
+        win.resolution.set_scale_factor(2.0);
+        win.resolution.set_physical_resolution(320, 180);
+        app.world_mut().spawn((win, PrimaryWindow));
+
+        let cam_ent = app
+            .world_mut()
+            .spawn(bevy::camera::RenderTarget::Window(WindowRef::Primary))
+            .id();
+        app.world_mut()
+            .insert_resource(crate::layout::EditorCamera(cam_ent));
+
+        // 1. Start primary-window screenshot job.
+        let (reply_tx, reply_rx) = mpsc::channel();
+        start_screenshot_job(app.world_mut(), reply_tx, out_path.clone());
+        let first_shot_ent = app
+            .world()
+            .resource::<AutomationDriver>()
+            .active
+            .as_ref()
+            .and_then(|j| j.awaiting_screenshot)
+            .expect("initial Screenshot::primary_window entity");
+
+        // 2. Simulate occluded Winit swapchain readback returning an all-zero RGBA buffer.
+        let zero_img = Image::new_fill(
+            Extent3d {
+                width: 320,
+                height: 180,
+                depth_or_array_layers: 1,
+            },
+            TextureDimension::D2,
+            &[0, 0, 0, 0],
+            TextureFormat::Rgba8UnormSrgb,
+            RenderAssetUsages::MAIN_WORLD,
+        );
+        app.world_mut().trigger(ScreenshotCaptured {
+            entity: first_shot_ent,
+            image: zero_img.clone(),
+        });
+        assert!(
+            !out_path.exists(),
+            "all-zero occluded window buffer must NOT be saved prematurely"
+        );
+
+        // 3. Frame A: `poll_automation_requests` allocates temporary offscreen image and redirects
+        // `EditorCamera` to `RenderTarget::Image` with `wait_frames = 1`.
+        app.update();
+        let temp_handle = {
+            let driver = app.world().resource::<AutomationDriver>();
+            let job = driver.active.as_ref().expect("active fallback job");
+            assert!(
+                job.awaiting_screenshot.is_none(),
+                "Frame A must wait 1 frame for GpuImage preparation before spawning Screenshot::image"
+            );
+            assert!(job.occluded_fallback_pending_spawn);
+            assert_eq!(job.wait_frames, 1);
+            job.occluded_fallback_target
+                .as_ref()
+                .map(|t| t.handle.clone())
+                .expect("allocated fallback image handle")
+        };
+        assert!(matches!(
+            app.world().get::<bevy::camera::RenderTarget>(cam_ent),
+            Some(bevy::camera::RenderTarget::Image(img_rt))
+                if img_rt.handle == temp_handle && (img_rt.scale_factor - 2.0).abs() < 1e-6
+        ));
+        let temp_img = app
+            .world()
+            .resource::<Assets<Image>>()
+            .get(&temp_handle)
+            .expect("temporary image in Assets<Image>");
+        assert_eq!((temp_img.width(), temp_img.height()), (320, 180));
+        assert!(
+            temp_img
+                .texture_descriptor
+                .usage
+                .contains(TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC)
+        );
+
+        // 4. Frame B: `drive_automation_beats` ticks `wait_frames` 1 -> 0 and
+        // `poll_automation_requests` spawns `Screenshot(RenderTarget::Image(ImageRenderTarget { handle, scale_factor }))`.
+        app.update();
+        let second_shot_ent = app
+            .world()
+            .resource::<AutomationDriver>()
+            .active
+            .as_ref()
+            .and_then(|j| j.awaiting_screenshot)
+            .expect("Frame B must spawn Screenshot");
+        let spawned_shot = app
+            .world()
+            .get::<Screenshot>(second_shot_ent)
+            .expect("Screenshot component on Frame-B entity");
+        assert!(
+            matches!(
+                &spawned_shot.0,
+                bevy::camera::RenderTarget::Image(img_rt)
+                    if *img_rt
+                        == bevy::camera::ImageRenderTarget {
+                            handle: temp_handle.clone(),
+                            scale_factor: 2.0,
+                        }
+            ),
+            "Screenshot target must carry the exact high-DPI scale_factor matching EditorCamera"
+        );
+
+        // 5. Simulate offscreen image readback succeeding with real rendered pixels.
+        let rendered_img = Image::new_fill(
+            Extent3d {
+                width: 320,
+                height: 180,
+                depth_or_array_layers: 1,
+            },
+            TextureDimension::D2,
+            &[36, 92, 214, 255],
+            TextureFormat::Rgba8UnormSrgb,
+            RenderAssetUsages::MAIN_WORLD,
+        );
+        app.world_mut().trigger(ScreenshotCaptured {
+            entity: second_shot_ent,
+            image: rendered_img,
+        });
+        app.update();
+
+        let reply = reply_rx.try_recv().expect("completed screenshot reply");
+        assert_eq!(reply["ok"], json!(true));
+        assert_eq!(reply["width"], json!(320));
+        assert_eq!(reply["height"], json!(180));
+        assert_eq!(reply["capture_route"], json!("occluded_fallback"));
+        assert!(out_path.exists(), "fallback screenshot PNG must be saved");
+
+        // Cleanup check: EditorCamera restored to primary window and temporary image removed!
+        assert!(matches!(
+            app.world().get::<bevy::camera::RenderTarget>(cam_ent),
+            Some(bevy::camera::RenderTarget::Window(WindowRef::Primary))
+        ));
+        assert!(
+            app.world()
+                .resource::<Assets<Image>>()
+                .get(&temp_handle)
+                .is_none(),
+            "temporary fallback image must be removed from Assets<Image> on completion"
+        );
+
+        // 6. Replacement cleanup check: if an ActiveJob in occluded fallback is replaced mid-flight,
+        // `set_active_job` must still restore `EditorCamera` and remove the temporary `Image`.
+        let (reply_tx2, _reply_rx2) = mpsc::channel();
+        start_screenshot_job(app.world_mut(), reply_tx2, out_dir.join("aborted.png"));
+        let abort_ent = app
+            .world()
+            .resource::<AutomationDriver>()
+            .active
+            .as_ref()
+            .and_then(|j| j.awaiting_screenshot)
+            .unwrap();
+        app.world_mut().trigger(ScreenshotCaptured {
+            entity: abort_ent,
+            image: zero_img,
+        });
+        app.update();
+        let temp_handle_2 = app
+            .world()
+            .resource::<AutomationDriver>()
+            .active
+            .as_ref()
+            .and_then(|j| j.occluded_fallback_target.as_ref().map(|t| t.handle.clone()))
+            .expect("second fallback handle");
+        let (step_tx, _step_rx) = mpsc::channel();
+        start_job(app.world_mut(), step_tx, VecDeque::new(), 1);
+        assert!(matches!(
+            app.world().get::<bevy::camera::RenderTarget>(cam_ent),
+            Some(bevy::camera::RenderTarget::Window(WindowRef::Primary))
+        ));
+        assert!(
+            app.world()
+                .resource::<Assets<Image>>()
+                .get(&temp_handle_2)
+                .is_none()
+        );
+
+        let _ = std::fs::remove_dir_all(&out_dir);
+    }
+
+    #[test]
+    fn detached_file_picker_routes_picking_pointer_wheel_and_keys_while_open_and_reverts_on_close() {
+        use crate::ui::multi_window::DetachedWindowInfo;
+
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .init_resource::<AutomationDriver>()
+            .init_resource::<InputFocus>()
+            .init_resource::<FileDialogState>()
+            .init_resource::<MultiWindowManager>()
+            .add_message::<PointerInput>()
+            .add_message::<MouseButtonInput>()
+            .add_message::<MouseWheel>()
+            .add_message::<KeyboardInput>()
+            .add_message::<RequestRedraw>()
+            .add_systems(First, drive_automation_beats);
+
+        let primary_win = app.world_mut().spawn((Window::default(), PrimaryWindow)).id();
+        let fp_win = app.world_mut().spawn(Window::default()).id();
+        let dummy = app.world_mut().spawn_empty().id();
+
+        app.world_mut()
+            .resource_mut::<MultiWindowManager>()
+            .detached
+            .insert(
+                DetachablePanel::FilePicker,
+                DetachedWindowInfo {
+                    window: fp_win,
+                    camera: dummy,
+                    shell_root: dummy,
+                    panel_root: dummy,
+                    transferred_header: None,
+                },
+            );
+
+        // 1. Closed FileDialog -> targets PrimaryWindow.
+        let (closed_ent, closed_target) =
+            render_target_for_picking(app.world_mut()).expect("primary target when dialog closed");
+        assert_eq!(closed_ent, primary_win);
+        assert_eq!(
+            closed_target,
+            NormalizedRenderTarget::Window(WindowRef::Primary.normalize(Some(primary_win)).unwrap())
+        );
+
+        // 2. Open FileDialog in non-headless mode -> targets detached FilePicker secondary window!
+        app.world_mut().resource_mut::<FileDialogState>().open = true;
+        let expected_fp_target = NormalizedRenderTarget::Window(
+            WindowRef::Entity(fp_win)
+                .normalize(Some(primary_win))
+                .unwrap(),
+        );
+        let (open_ent, open_target) =
+            render_target_for_picking(app.world_mut()).expect("detached file picker target");
+        assert_eq!(open_ent, fp_win);
+        assert_eq!(open_target, expected_fp_target);
+
+        let pos = Vec2::new(240.0, 180.0);
+        let (reply_tx, _reply_rx) = mpsc::channel();
+        let mut beats = VecDeque::new();
+        beats.push_back(InputBeat {
+            events: vec![
+                InputEmit::Button {
+                    pos,
+                    button: MouseButton::Left,
+                    state: ButtonState::Pressed,
+                },
+                InputEmit::Wheel {
+                    pos,
+                    dx: 0.0,
+                    dy: -2.0,
+                },
+                InputEmit::Key {
+                    key_code: KeyCode::Enter,
+                    logical_key: Key::Enter,
+                    text: Some("\r".into()),
+                    state: ButtonState::Pressed,
+                },
+            ],
+            wait_frames: 0,
+        });
+        start_job(app.world_mut(), reply_tx, beats, 0);
+        app.update();
+
+        assert_eq!(
+            app.world().get::<Window>(fp_win).unwrap().cursor_position(),
+            Some(pos)
+        );
+        assert_eq!(
+            app.world()
+                .get::<Window>(primary_win)
+                .unwrap()
+                .cursor_position(),
+            None
+        );
+
+        let mut ptr_cursor = bevy::ecs::message::MessageCursor::<PointerInput>::default();
+        let ptr_msgs: Vec<_> = ptr_cursor
+            .read(app.world().resource::<Messages<PointerInput>>())
+            .collect();
+        assert_eq!(ptr_msgs.len(), 1);
+        assert_eq!(ptr_msgs[0].location.target, expected_fp_target);
+
+        let mut btn_cursor = bevy::ecs::message::MessageCursor::<MouseButtonInput>::default();
+        let btn_msgs: Vec<_> = btn_cursor
+            .read(app.world().resource::<Messages<MouseButtonInput>>())
+            .collect();
+        assert_eq!(btn_msgs.len(), 1);
+        assert_eq!(btn_msgs[0].window, fp_win);
+
+        let mut wheel_cursor = bevy::ecs::message::MessageCursor::<MouseWheel>::default();
+        let wheel_msgs: Vec<_> = wheel_cursor
+            .read(app.world().resource::<Messages<MouseWheel>>())
+            .collect();
+        assert_eq!(wheel_msgs.len(), 1);
+        assert_eq!(wheel_msgs[0].window, fp_win);
+
+        let mut key_cursor = bevy::ecs::message::MessageCursor::<KeyboardInput>::default();
+        let key_msgs: Vec<_> = key_cursor
+            .read(app.world().resource::<Messages<KeyboardInput>>())
+            .collect();
+        assert_eq!(key_msgs.len(), 1);
+        assert_eq!(key_msgs[0].window, fp_win);
+
+        // 3. Closing FileDialog reverts picking back to PrimaryWindow and clears fp_win cursor on next move.
+        app.world_mut().resource_mut::<FileDialogState>().open = false;
+        let (reverted_ent, reverted_target) =
+            render_target_for_picking(app.world_mut()).expect("reverted primary target");
+        assert_eq!(reverted_ent, primary_win);
+        assert_eq!(
+            reverted_target,
+            NormalizedRenderTarget::Window(WindowRef::Primary.normalize(Some(primary_win)).unwrap())
+        );
+
+        let (reply_tx2, _reply_rx2) = mpsc::channel();
+        let mut move_beats = VecDeque::new();
+        move_beats.push_back(InputBeat {
+            events: vec![InputEmit::Move(Vec2::new(60.0, 40.0))],
+            wait_frames: 0,
+        });
+        start_job(app.world_mut(), reply_tx2, move_beats, 0);
+        app.update();
+        assert_eq!(
+            app.world().get::<Window>(fp_win).unwrap().cursor_position(),
+            None
+        );
+        assert_eq!(
+            app.world()
+                .get::<Window>(primary_win)
+                .unwrap()
+                .cursor_position(),
+            Some(Vec2::new(60.0, 40.0))
+        );
     }
 }

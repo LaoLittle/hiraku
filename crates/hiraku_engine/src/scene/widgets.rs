@@ -7,7 +7,7 @@ use bevy::prelude::*;
 
 use crate::input::{HirakuTextFocus, HirakuTextInput};
 use crate::ui::{InputKind, InputNode, UiCallback};
-use bevy::picking::pointer::PointerId;
+use bevy::picking::pointer::{PointerAction, PointerId, PointerInput};
 use bevy::ui_widgets::Button;
 use hiraku_script::Value;
 
@@ -190,8 +190,9 @@ pub(crate) struct InputControl {
     fill: Option<Entity>,
     thumb: Option<Entity>,
     edit: TextEdit,
-    drag: Option<PointerId>,
+    pub(crate) drag: Option<PointerId>,
     proposal: Option<f64>,
+    pre_drag_value: Option<f64>,
     rendered_revision: u64,
     rendered_story_revision: Option<hiraku_script::GlobalRevision>,
     had_local_state: bool,
@@ -309,6 +310,246 @@ fn slider_bar_node(vertical: bool, skinned: bool, length: Val) -> Node {
     bar
 }
 
+pub(crate) fn slider_progress(min: f64, max: f64, value: f64) -> Val {
+    let span = max - min;
+    let ratio = if span.abs() > f64::EPSILON {
+        ((value - min) / span).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    percent(ratio as f32 * 100.0)
+}
+
+fn committed_slider_value(control: &InputControl) -> Option<f64> {
+    match control.spec.value {
+        StoredValue::Float(value) => Some(value),
+        StoredValue::Int(value) => Some(value as f64),
+        StoredValue::UInt(value) => Some(value as f64),
+        _ => None,
+    }
+}
+
+pub(super) fn preserve_slider_drags(world: &mut World, root: Entity, next: &[Entity]) {
+    use super::screen_ui::{UiRetiredContent, UiScrollOrigin, UiScrollPath};
+    use crate::ui::{HoverHandler, UiNodeOrigin};
+
+    #[derive(PartialEq)]
+    struct SliderExactKey<'a> {
+        vertical: bool,
+        min_bits: u64,
+        max_bits: u64,
+        scroll_path: &'a UiScrollPath,
+        hover: Option<&'a Value>,
+        value_site: Option<UiNodeOrigin>,
+        on_change: Option<&'a Value>,
+        on_commit: Option<&'a Value>,
+    }
+
+    struct SliderEntry {
+        entity: Entity,
+        scroll_path: UiScrollPath,
+    }
+
+    fn exact_key<'a>(world: &'a World, entry: &'a SliderEntry) -> Option<SliderExactKey<'a>> {
+        let control = world.get::<InputControl>(entry.entity)?;
+        let InputKind::Slider {
+            min,
+            max,
+            vertical,
+        } = control.spec.kind
+        else {
+            return None;
+        };
+        let hover = world
+            .get::<HoverHandler>(entry.entity)
+            .map(|h| h.callback.callable.as_ref());
+        let value_site = control
+            .spec
+            .reactive_value
+            .as_ref()
+            .and_then(|p| UiNodeOrigin::of(&p.getter));
+        let on_change = control
+            .spec
+            .on_change
+            .as_ref()
+            .map(|cb| cb.callable.as_ref());
+        let on_commit = control
+            .spec
+            .on_commit
+            .as_ref()
+            .map(|cb| cb.callable.as_ref());
+        // Require at least one interactive handler and match full callback `Value`s
+        // (including closure captures / model identity) so replacing slider A with a
+        // distinct slider B constructed by the same factory/site cancels A's drag cleanly
+        // instead of transferring A's gesture onto B.
+        (on_change.is_some() || on_commit.is_some()).then_some(SliderExactKey {
+            vertical,
+            min_bits: min.to_bits(),
+            max_bits: max.to_bits(),
+            scroll_path: &entry.scroll_path,
+            hover,
+            value_site,
+            on_change,
+            on_commit,
+        })
+    }
+
+    fn collect_sliders(
+        world: &World,
+        roots: &[Entity],
+        active_out: &mut Vec<SliderEntry>,
+        retired_out: &mut Vec<Entity>,
+    ) {
+        fn visit(
+            world: &World,
+            entity: Entity,
+            retired_branch: bool,
+            path: &mut UiScrollPath,
+            siblings: &mut BTreeMap<Option<crate::ui::UiNodeOrigin>, usize>,
+            active_out: &mut Vec<SliderEntry>,
+            retired_out: &mut Vec<Entity>,
+        ) {
+            let retired = retired_branch || world.get::<UiRetiredContent>(entity).is_some();
+            let scroll = !retired && world.get::<crate::scene::ScreenUiScrollable>(entity).is_some();
+            if scroll {
+                let origin = world.get::<UiScrollOrigin>(entity).map(|origin| origin.0);
+                let occurrence = siblings.entry(origin).or_default();
+                path.push((origin, *occurrence));
+                *occurrence += 1;
+            }
+            if let Some(control) = world.get::<InputControl>(entity)
+                && matches!(control.spec.kind, InputKind::Slider { .. })
+            {
+                if retired {
+                    retired_out.push(entity);
+                } else {
+                    active_out.push(SliderEntry {
+                        entity,
+                        scroll_path: path.clone(),
+                    });
+                }
+            }
+            let mut nested = BTreeMap::new();
+            if let Some(children) = world.get::<Children>(entity) {
+                for child in children.iter() {
+                    visit(
+                        world,
+                        child,
+                        retired,
+                        path,
+                        if scroll { &mut nested } else { &mut *siblings },
+                        active_out,
+                        retired_out,
+                    );
+                }
+            }
+            if scroll {
+                path.pop();
+            }
+        }
+        let mut path = Vec::new();
+        let mut siblings = BTreeMap::new();
+        for &entity in roots {
+            visit(
+                world,
+                entity,
+                false,
+                &mut path,
+                &mut siblings,
+                active_out,
+                retired_out,
+            );
+        }
+    }
+
+    let previous_roots = world
+        .get::<Children>(root)
+        .map(|children| children.iter().collect::<Vec<_>>())
+        .unwrap_or_default();
+    let mut previous_sliders = Vec::new();
+    let mut retired_sliders = Vec::new();
+    collect_sliders(
+        world,
+        &previous_roots,
+        &mut previous_sliders,
+        &mut retired_sliders,
+    );
+
+    for retired in retired_sliders {
+        if let Some(mut control) = world.get_mut::<InputControl>(retired) {
+            control.drag = None;
+            control.proposal = None;
+            control.pre_drag_value = None;
+        }
+    }
+
+    let mut active_drags: Vec<(usize, PointerId, Option<f64>, Option<f64>)> = Vec::new();
+    for (index, entry) in previous_sliders.iter().enumerate() {
+        let Some(mut control) = world.get_mut::<InputControl>(entry.entity) else {
+            continue;
+        };
+        let Some(drag) = control.drag.take() else {
+            control.proposal = None;
+            control.pre_drag_value = None;
+            continue;
+        };
+        let proposal = control.proposal.take();
+        let pre_drag = control
+            .pre_drag_value
+            .take()
+            .or_else(|| committed_slider_value(&control));
+        active_drags.push((index, drag, proposal, pre_drag));
+    }
+    if active_drags.is_empty() {
+        return;
+    }
+
+    let mut next_sliders = Vec::new();
+    let mut ignored_retired = Vec::new();
+    collect_sliders(world, next, &mut next_sliders, &mut ignored_retired);
+
+    let mut transfers: Vec<(Entity, PointerId, Option<f64>, Option<f64>)> = Vec::new();
+    for (prev_idx, drag, proposal, pre_drag) in active_drags {
+        if transfers.iter().any(|(_, claimed_drag, _, _)| *claimed_drag == drag) {
+            continue;
+        }
+        let prev_entry = &previous_sliders[prev_idx];
+        let mut matched_target: Option<Entity> = None;
+
+        if let Some(prev_exact) = exact_key(world, prev_entry) {
+            let prev_count = previous_sliders
+                .iter()
+                .filter(|entry| exact_key(world, entry).as_ref() == Some(&prev_exact))
+                .count();
+            if prev_count == 1 {
+                let mut candidates = next_sliders
+                    .iter()
+                    .filter(|entry| exact_key(world, entry).as_ref() == Some(&prev_exact))
+                    .map(|entry| entry.entity);
+                if let Some(first) = candidates.next()
+                    && candidates.next().is_none()
+                {
+                    matched_target = Some(first);
+                }
+            }
+        }
+
+        if let Some(target) = matched_target
+            && !transfers.iter().any(|(claimed, _, _, _)| *claimed == target)
+        {
+            transfers.push((target, drag, proposal, pre_drag));
+        }
+    }
+
+    for (target, drag, proposal, pre_drag) in transfers {
+        if let Some(mut control) = world.get_mut::<InputControl>(target) {
+            control.drag = Some(drag);
+            control.proposal = proposal;
+            control.pre_drag_value = pre_drag;
+        }
+    }
+}
+
 pub(super) fn spawn_input(
     commands: &mut Commands,
     root: Entity,
@@ -343,13 +584,35 @@ pub(super) fn spawn_input(
             ),
         ))
         .id();
+    let initial_progress = match (&spec.kind, &spec.value) {
+        (InputKind::Slider { min, max, .. }, StoredValue::Float(value)) => {
+            slider_progress(*min, *max, *value)
+        }
+        _ => percent(0),
+    };
+    let initial_label = match (&spec.kind, &spec.value) {
+        (InputKind::Checkbox, StoredValue::Bool(value)) => {
+            if *value { "[x]" } else { "[ ]" }.to_owned()
+        }
+        (InputKind::Slider { .. }, StoredValue::Float(value)) if spec.slider_skin.is_none() => {
+            format!("{value:.2}")
+        }
+        (InputKind::TextInput { placeholder }, StoredValue::String(value)) => {
+            if value.is_empty() {
+                placeholder.clone()
+            } else {
+                value.clone()
+            }
+        }
+        _ => String::new(),
+    };
     let fill = if matches!(spec.kind, InputKind::Slider { .. })
         && spec.slider_skin.as_ref().is_none_or(|(_, fill, _)| fill.is_some())
     {
         Some(
             commands
                 .spawn((
-                    slider_bar_node(vertical, spec.slider_skin.is_some(), percent(0)),
+                    slider_bar_node(vertical, spec.slider_skin.is_some(), initial_progress),
                     BackgroundColor(Color::srgb(0.22, 0.40, 0.65)),
                     Pickable::IGNORE,
                 ))
@@ -360,7 +623,7 @@ pub(super) fn spawn_input(
     };
     let label = commands
         .spawn((
-            Text::new(""),
+            Text::new(initial_label),
             ui_text_font(fonts, spec.text_size.unwrap_or(24.0)),
             TextColor(spec.text_color.map(color_from_rgba).unwrap_or(Color::WHITE)),
             Pickable::IGNORE,
@@ -407,8 +670,8 @@ pub(super) fn spawn_input(
             .spawn((
                 Node {
                     position_type: PositionType::Absolute,
-                    left: percent(0),
-                    top: px(0),
+                    left: if vertical { percent(0) } else { initial_progress },
+                    top: if vertical { initial_progress } else { px(0) },
                     width,
                     height,
                     aspect_ratio,
@@ -441,12 +704,31 @@ pub(super) fn spawn_input(
         },
         drag: None,
         proposal: None,
+        pre_drag_value: None,
         rendered_revision: u64::MAX,
         rendered_story_revision: None,
         had_local_state: false,
     });
     super::screen_ui::apply_live_layout_bindings(commands, entity, &spec.layout);
     entity
+}
+
+/// Whether `.visible(false)` (or a hidden ancestor) currently hides `entity`.
+/// Resolved from authored `Visibility` so the answer never lags a frame behind
+/// visibility propagation: a hidden control must not accept pointer input.
+pub(crate) fn hidden_in_hierarchy<F: bevy::ecs::query::QueryFilter>(
+    entity: Entity,
+    visibility: &Query<&Visibility, F>,
+    parents: &Query<&ChildOf>,
+) -> bool {
+    for current in std::iter::once(entity).chain(parents.iter_ancestors(entity)) {
+        match visibility.get(current) {
+            Ok(Visibility::Hidden) => return true,
+            Ok(Visibility::Visible) => return false,
+            _ => {}
+        }
+    }
+    false
 }
 
 fn is_active(root: Entity, screen: &ScreenUiState, overlays: &OverlayUiState) -> bool {
@@ -484,21 +766,29 @@ pub(crate) fn input_events(
     mut drags: MessageReader<PointerDrag>,
     mut ends: MessageReader<PointerDragEnd>,
     mut releases: MessageReader<PointerRelease>,
+    pointer_inputs: Option<Res<Messages<PointerInput>>>,
+    mut pointer_cursor: Local<bevy::ecs::message::MessageCursor<PointerInput>>,
     mut edits: MessageReader<HirakuTextInput>,
     mut focus: ResMut<HirakuTextFocus>,
     screen: Res<ScreenUiState>,
     overlays: Res<OverlayUiState>,
     parents: Query<&ChildOf>,
-    mut controls: Query<(&mut InputControl, &ComputedNode, &UiGlobalTransform)>,
+    mut controls: Query<
+        (&mut InputControl, &ComputedNode, &UiGlobalTransform),
+        Without<super::screen_ui::UiRetiredContent>,
+    >,
     mut output: MessageWriter<UiCallbackRequest>,
+    visibility: Query<&Visibility>,
 ) {
     if focus.0.is_some_and(|entity| {
-        controls.get(entity).ok().is_none_or(|(control, _, _)| {
+        hidden_in_hierarchy(entity, &visibility, &parents)
+            || controls.get(entity).ok().is_none_or(|(control, _, _)| {
             !control.spec.enabled || !is_active(control.root, &screen, &overlays)
         })
     }) {
         focus.0 = None;
     }
+    let mut waiting_for_press = Vec::new();
     for event in presses
         .read()
         .filter(|event| event.button == PointerButton::Primary)
@@ -506,6 +796,23 @@ pub(crate) fn input_events(
         let target = find_component_ancestor(event.entity, &controls, &parents);
         focus.0 = None;
         let Some(entity) = target else { continue };
+        if hidden_in_hierarchy(entity, &visibility, &parents) {
+            continue;
+        }
+        let is_valid_slider_press = controls.get(entity).is_ok_and(|(control, _, _)| {
+            control.spec.enabled
+                && is_active(control.root, &screen, &overlays)
+                && matches!(control.spec.kind, InputKind::Slider { .. })
+        });
+        if is_valid_slider_press {
+            for (mut other, _, _) in &mut controls {
+                if other.entity != entity && other.drag == Some(event.pointer.id) {
+                    other.drag = None;
+                    other.proposal = None;
+                    other.pre_drag_value = None;
+                }
+            }
+        }
         let Ok((mut control, computed, transform)) = controls.get_mut(entity) else {
             continue;
         };
@@ -518,7 +825,13 @@ pub(crate) fn input_events(
                 control.edit.cursor = control.edit.text.len();
             }
             InputKind::Slider { .. } => {
+                if control.drag != Some(event.pointer.id) || control.pre_drag_value.is_none() {
+                    control.pre_drag_value = committed_slider_value(&control);
+                }
                 control.drag = Some(event.pointer.id);
+                if !waiting_for_press.contains(&event.pointer.id) {
+                    waiting_for_press.push(event.pointer.id);
+                }
                 propose_slider(
                     &mut control,
                     computed,
@@ -543,12 +856,14 @@ pub(crate) fn input_events(
         };
         if control.spec.enabled
             && is_active(control.root, &screen, &overlays)
+            && !hidden_in_hierarchy(entity, &visibility, &parents)
             && matches!(control.spec.kind, InputKind::Checkbox)
             && let StoredValue::Bool(value) = control.spec.value
         {
             request(&mut output, entity, &control, Value::Bool(!value), false);
         }
     }
+    let mut handled_drag_pointers = Vec::new();
     for event in drags
         .read()
         .filter(|event| event.button == PointerButton::Primary)
@@ -563,6 +878,9 @@ pub(crate) fn input_events(
             && control.spec.enabled
             && is_active(control.root, &screen, &overlays)
         {
+            if !handled_drag_pointers.contains(&event.pointer.id) {
+                handled_drag_pointers.push(event.pointer.id);
+            }
             propose_slider(
                 &mut control,
                 computed,
@@ -571,6 +889,87 @@ pub(crate) fn input_events(
                 entity,
                 &mut output,
             );
+        }
+    }
+    if let Some(pointer_inputs) = pointer_inputs {
+        for event in pointer_cursor.read(&pointer_inputs) {
+            if matches!(event.action, PointerAction::Press(PointerButton::Primary)) {
+                waiting_for_press.retain(|id| *id != event.pointer_id);
+                continue;
+            }
+            if waiting_for_press.contains(&event.pointer_id) {
+                continue;
+            }
+            match event.action {
+                PointerAction::Move { .. } => {
+                    if handled_drag_pointers.contains(&event.pointer_id) {
+                        continue;
+                    }
+                    for (mut control, computed, transform) in &mut controls {
+                        if control.drag == Some(event.pointer_id)
+                            && control.spec.enabled
+                            && is_active(control.root, &screen, &overlays)
+                        {
+                            let entity = control.entity;
+                            propose_slider(
+                                &mut control,
+                                computed,
+                                transform,
+                                event.location.position,
+                                entity,
+                                &mut output,
+                            );
+                        }
+                    }
+                }
+                PointerAction::Release(PointerButton::Primary) => {
+                    for (mut control, _, _) in &mut controls {
+                        if control.drag == Some(event.pointer_id) {
+                            control.drag = None;
+                            control.pre_drag_value = None;
+                            if control.spec.enabled
+                                && is_active(control.root, &screen, &overlays)
+                                && let Some(value) = control.proposal.take()
+                            {
+                                request(
+                                    &mut output,
+                                    control.entity,
+                                    &control,
+                                    Value::Number(value),
+                                    true,
+                                );
+                            } else {
+                                control.proposal = None;
+                            }
+                        }
+                    }
+                }
+                PointerAction::Cancel => {
+                    for (mut control, _, _) in &mut controls {
+                        if control.drag == Some(event.pointer_id) {
+                            control.drag = None;
+                            let had_proposal = control.proposal.take();
+                            let pre_drag = control.pre_drag_value.take();
+                            if let Some(restored) = pre_drag {
+                                control.spec.value = StoredValue::Float(restored);
+                                if had_proposal.is_some_and(|proposed| proposed != restored)
+                                    && control.spec.enabled
+                                    && is_active(control.root, &screen, &overlays)
+                                {
+                                    request(
+                                        &mut output,
+                                        control.entity,
+                                        &control,
+                                        Value::Number(restored),
+                                        false,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
         }
     }
     for event in ends
@@ -585,11 +984,14 @@ pub(crate) fn input_events(
         };
         if control.drag == Some(event.pointer.id) {
             control.drag = None;
+            control.pre_drag_value = None;
             if control.spec.enabled
                 && is_active(control.root, &screen, &overlays)
                 && let Some(value) = control.proposal.take()
             {
                 request(&mut output, entity, &control, Value::Number(value), true);
+            } else {
+                control.proposal = None;
             }
         }
     }
@@ -602,11 +1004,14 @@ pub(crate) fn input_events(
         for (mut control, _, _) in &mut controls {
             if control.drag == Some(event.pointer.id) {
                 control.drag = None;
+                control.pre_drag_value = None;
                 if control.spec.enabled
                     && is_active(control.root, &screen, &overlays)
                     && let Some(value) = control.proposal.take()
                 {
                     request(&mut output, control.entity, &control, Value::Number(value), true);
+                } else {
+                    control.proposal = None;
                 }
             }
         }
@@ -758,7 +1163,7 @@ pub(crate) fn sync_inputs(
                 if *value { "[x]" } else { "[ ]" }.into()
             }
             (InputKind::Slider { min, max, vertical }, StoredValue::Float(value)) => {
-                let progress = percent(((value - min) / (max - min)).clamp(0.0, 1.0) as f32 * 100.0);
+                let progress = slider_progress(*min, *max, *value);
                 if let Some(thumb) = control.thumb
                     && let Ok(mut node) = nodes.get_mut(thumb)
                 {
@@ -858,6 +1263,7 @@ mod tests {
             },
             drag: None,
             proposal: None,
+            pre_drag_value: None,
             rendered_revision: u64::MAX,
             rendered_story_revision: None,
             had_local_state: false,
@@ -946,12 +1352,51 @@ mod tests {
         slider_gesture("", Vec2::new(25.0, 0.0), &[], &[0.75, 0.75]);
     }
 
+    #[test]
+    fn hidden_slider_ignores_press_drag_and_release() {
+        slider_gesture_with(
+            Some(Visibility::Hidden),
+            "",
+            Vec2::new(25.0, 0.0),
+            &[Vec2::new(60.0, 0.0)],
+            &[],
+        );
+        // A hidden ancestor hides the control just like `.visible(false)`.
+        slider_gesture_with(
+            None,
+            "",
+            Vec2::new(25.0, 0.0),
+            &[Vec2::new(60.0, 0.0)],
+            &[],
+        );
+    }
+
     fn slider_gesture(modifier: &str, press: Vec2, drags: &[Vec2], expected: &[f64]) {
+        slider_gesture_with(Some(Visibility::Inherited), modifier, press, drags, expected);
+    }
+
+    /// `visibility: None` hides an ancestor instead of the control itself.
+    fn slider_gesture_with(
+        visibility: Option<Visibility>,
+        modifier: &str,
+        press: Vec2,
+        drags: &[Vec2],
+        expected: &[f64],
+    ) {
         use bevy::{
             camera::NormalizedRenderTarget,
             picking::{backend::HitData, pointer::Location},
         };
         let (mut app, entity, _) = text_input_app();
+        match visibility {
+            Some(visibility) => {
+                app.world_mut().entity_mut(entity).insert(visibility);
+            }
+            None => {
+                let parent = app.world_mut().spawn(Visibility::Hidden).id();
+                app.world_mut().entity_mut(entity).insert(ChildOf(parent));
+            }
+        }
         let screen = crate::script::ui::evaluate_ui_component_named_with_args(
             "memory://slider.hks",
             &format!("screen {{ slider(0.5, 0.0, 1.0){modifier}.onChange {{ value: Float -> () }}.onCommit {{ value: Float -> () }} }}"),
@@ -1032,6 +1477,229 @@ mod tests {
                 .resource::<Messages<UiCallbackRequest>>()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn single_frame_pointer_drag_and_raw_move_do_not_duplicate_on_change() {
+        use bevy::{
+            camera::NormalizedRenderTarget,
+            picking::{backend::HitData, pointer::Location},
+        };
+
+        let (mut app, entity, _) = text_input_app();
+        app.add_message::<PointerInput>();
+        let screen = crate::script::ui::evaluate_ui_component_named_with_args(
+            "memory://slider_dedup.hks",
+            "global var a: Float = 0.0\nglobal var b: Float = 0.0\nscreen { slider(0.5, 0.0, 1.0).onChange { v: Float -> a = v }.onCommit { v: Float -> b = v } }",
+            crate::script::ui::UiContext::default(),
+            &TextureCatalog::default(),
+            &TermCatalog::default(),
+            &[StoredValue::Map(BTreeMap::new())],
+        )
+        .expect("slider mounts");
+        let ScreenNode::Input(spec) = screen.children.into_iter().next().expect("one slider")
+        else {
+            panic!("expected slider")
+        };
+        let on_change_callable = spec.on_change.as_ref().unwrap().callable.clone();
+        let on_commit_callable = spec.on_commit.as_ref().unwrap().callable.clone();
+        app.world_mut()
+            .get_mut::<InputControl>(entity)
+            .unwrap()
+            .spec = spec;
+        app.world_mut()
+            .get_mut::<ComputedNode>(entity)
+            .unwrap()
+            .size = Vec2::new(100.0, 48.0);
+
+        let target = NormalizedRenderTarget::None {
+            width: 100,
+            height: 48,
+        };
+        let hit = HitData {
+            camera: entity,
+            depth: 0.0,
+            position: None,
+            normal: None,
+            extra: None,
+        };
+        let pointer = PointerId::Mouse;
+        let loc0 = Location {
+            target: target.clone(),
+            position: Vec2::new(0.0, 0.0),
+        };
+
+        app.world_mut().write_message(PointerInput::new(
+            pointer,
+            loc0.clone(),
+            PointerAction::Press(PointerButton::Primary),
+        ));
+        app.world_mut().write_message(PointerPress {
+            entity,
+            pointer: Pointer::new(pointer, loc0),
+            button: PointerButton::Primary,
+            hit,
+            count: 1,
+        });
+        app.update();
+        let _ = app
+            .world_mut()
+            .resource_mut::<Messages<UiCallbackRequest>>()
+            .drain()
+            .count();
+
+        for (pos, delta) in [
+            (Vec2::new(-25.0, 0.0), Vec2::new(-25.0, 0.0)),
+            (Vec2::new(25.0, 0.0), Vec2::new(50.0, 0.0)),
+        ] {
+            let loc = Location {
+                target: target.clone(),
+                position: pos,
+            };
+            app.world_mut().write_message(PointerInput::new(
+                pointer,
+                loc.clone(),
+                PointerAction::Move { delta },
+            ));
+            app.world_mut().write_message(PointerDrag {
+                entity,
+                pointer: Pointer::new(pointer, loc),
+                button: PointerButton::Primary,
+                distance: pos,
+                delta,
+            });
+        }
+        app.update();
+
+        let callbacks: Vec<_> = app
+            .world_mut()
+            .resource_mut::<Messages<UiCallbackRequest>>()
+            .drain()
+            .collect();
+        assert_eq!(
+            callbacks.len(),
+            2,
+            "two sub-frame moves must emit two onChange proposals, never four replayed callbacks"
+        );
+        assert_eq!(callbacks[0].callback.callable, on_change_callable);
+        assert_eq!(callbacks[0].arguments, [Value::Number(0.25)]);
+        assert_eq!(callbacks[1].callback.callable, on_change_callable);
+        assert_eq!(callbacks[1].arguments, [Value::Number(0.75)]);
+        assert_ne!(callbacks[0].callback.callable, on_commit_callable);
+    }
+
+    #[test]
+    fn pointer_cancel_aborts_slider_drag_and_restores_pre_drag_value_without_committing() {
+        use bevy::{
+            camera::NormalizedRenderTarget,
+            picking::{backend::HitData, pointer::Location},
+        };
+
+        let (mut app, entity, label) = text_input_app();
+        app.add_message::<PointerInput>();
+        let screen = crate::script::ui::evaluate_ui_component_named_with_args(
+            "memory://slider_cancel.hks",
+            "global var a: Float = 0.0\nglobal var b: Float = 0.0\nscreen { slider(0.4, 0.0, 1.0).onChange { v: Float -> a = v }.onCommit { v: Float -> b = v } }",
+            crate::script::ui::UiContext::default(),
+            &TextureCatalog::default(),
+            &TermCatalog::default(),
+            &[StoredValue::Map(BTreeMap::new())],
+        )
+        .expect("slider mounts");
+        let ScreenNode::Input(spec) = screen.children.into_iter().next().expect("one slider")
+        else {
+            panic!("expected slider")
+        };
+        let on_change_callable = spec.on_change.as_ref().unwrap().callable.clone();
+        let on_commit_callable = spec.on_commit.as_ref().unwrap().callable.clone();
+        app.world_mut()
+            .get_mut::<InputControl>(entity)
+            .unwrap()
+            .spec = spec;
+        app.world_mut()
+            .get_mut::<ComputedNode>(entity)
+            .unwrap()
+            .size = Vec2::new(100.0, 48.0);
+        app.update();
+        assert_eq!(app.world().get::<Text>(label).unwrap().0, "0.40");
+
+        let target = NormalizedRenderTarget::None {
+            width: 100,
+            height: 48,
+        };
+        let hit = HitData {
+            camera: entity,
+            depth: 0.0,
+            position: None,
+            normal: None,
+            extra: None,
+        };
+        let pointer = PointerId::Mouse;
+        let press_loc = Location {
+            target: target.clone(),
+            position: Vec2::new(30.0, 0.0), // 0.80
+        };
+        app.world_mut().write_message(PointerInput::new(
+            pointer,
+            press_loc.clone(),
+            PointerAction::Press(PointerButton::Primary),
+        ));
+        app.world_mut().write_message(PointerPress {
+            entity,
+            pointer: Pointer::new(pointer, press_loc.clone()),
+            button: PointerButton::Primary,
+            hit,
+            count: 1,
+        });
+        app.update();
+
+        let initial_requests: Vec<_> = app
+            .world_mut()
+            .resource_mut::<Messages<UiCallbackRequest>>()
+            .drain()
+            .collect();
+        assert_eq!(initial_requests.len(), 1);
+        assert_eq!(initial_requests[0].callback.callable, on_change_callable);
+        app.world_mut()
+            .get_mut::<InputControl>(entity)
+            .unwrap()
+            .spec
+            .value = StoredValue::Float(0.8);
+        app.update();
+        assert_eq!(app.world().get::<Text>(label).unwrap().0, "0.80");
+
+        app.world_mut().write_message(PointerInput::new(
+            pointer,
+            press_loc.clone(),
+            PointerAction::Cancel,
+        ));
+        app.world_mut().write_message(PointerDragEnd {
+            entity,
+            pointer: Pointer::new(pointer, press_loc),
+            button: PointerButton::Primary,
+            distance: Vec2::new(30.0, 0.0),
+        });
+        app.update();
+
+        let control = app.world().get::<InputControl>(entity).unwrap();
+        assert_eq!(control.drag, None);
+        assert_eq!(control.spec.value, StoredValue::Float(0.4));
+        assert_eq!(app.world().get::<Text>(label).unwrap().0, "0.40");
+
+        let cancel_requests: Vec<_> = app
+            .world_mut()
+            .resource_mut::<Messages<UiCallbackRequest>>()
+            .drain()
+            .collect();
+        assert!(
+            cancel_requests
+                .iter()
+                .all(|req| req.callback.callable != on_commit_callable),
+            "PointerAction::Cancel must never invoke onCommit"
+        );
+        assert_eq!(cancel_requests.len(), 1);
+        assert_eq!(cancel_requests[0].callback.callable, on_change_callable);
+        assert_eq!(cancel_requests[0].arguments, [Value::Number(0.4)]);
     }
     #[test]
     fn unicode_edits_and_preedit_do_not_corrupt_text() {

@@ -28,12 +28,28 @@ pub(crate) fn poll_runtime_storage(
     mut redraw: crate::redraw::Redraw,
     mut previous: Local<Option<RuntimeStorageStatus>>,
     frontend: Option<ResMut<crate::scene::FrontendState>>,
+    mut pending_commands: Option<ResMut<crate::scene::PendingScriptCommands>>,
+    mut host_control: Option<ResMut<crate::runtime_control::RuntimeControlStatus>>,
 ) {
     let preparing_queries = super::ui_queries::poll();
     let status = hiraku_storage::runtime_status();
     if (preparing_queries || !matches!(status, RuntimeStorageStatus::Ready | RuntimeStorageStatus::Failed(_)))
         && !hiraku_storage::has_runtime_waker()
     {
+        redraw.request();
+    }
+    if let RuntimeStorageStatus::Failed(error) = &status
+        && let Some(queue) = pending_commands.as_deref_mut()
+        && queue.has_host_navigation()
+    {
+        let msg = format!("Persistent storage failed: {error}");
+        queue.fail_queued_host_navigations(&msg);
+        if let Some(ctrl) = host_control.as_deref_mut() {
+            ctrl.restart = crate::runtime_control::RestartState::Failed;
+            if ctrl.last_error.is_none() {
+                ctrl.last_error = Some(msg);
+            }
+        }
         redraw.request();
     }
     if previous.as_ref() == Some(&status) {

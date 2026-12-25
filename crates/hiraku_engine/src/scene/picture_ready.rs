@@ -7,7 +7,7 @@ use super::{SceneSharedState, ScriptRequestId, ScriptResponse, ScriptResponseMes
     command_runtime::PendingScriptCommands, effect_wait::SceneEffectOwners, pictures::PictureState, video_pictures::VideoPicture};
 
 #[derive(Component)]
-struct PictureReadyWait {
+pub(crate) struct PictureReadyWait {
     id: String,
     show_key: String,
     show_owner: Option<ScriptRequestId>,

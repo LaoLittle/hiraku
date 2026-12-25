@@ -8,7 +8,7 @@ use bevy::{
 };
 
 #[derive(SystemParam)]
-pub(super) struct AtlasSources<'w, 's> {
+pub(crate) struct AtlasSources<'w, 's> {
     pub(crate) assets: Option<Res<'w, Assets<AtlasSource>>>,
     events: Option<Res<'w, Messages<AssetEvent<AtlasSource>>>>,
     cursor: Local<'s, MessageCursor<AssetEvent<AtlasSource>>>,

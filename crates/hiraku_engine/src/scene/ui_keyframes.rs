@@ -56,6 +56,180 @@ pub(crate) struct UiKeyframes {
 }
 #[derive(Component)]
 pub(crate) struct Opacity(pub(crate) f32);
+
+/// A one-shot keyframe track that already played to its end. Kept on the node
+/// so a structural recomposition restores the settled pose instead of
+/// replaying the entrance from `t = 0`.
+#[derive(Component)]
+pub(crate) struct UiKeyframesFinished {
+    frames: Vec<UiKeyframe>,
+    repeat: bool,
+}
+
+type AnimationKey = (
+    crate::script::animation::AnimationSpec,
+    Option<Vec<crate::script::animation::AnimationPhase>>,
+    bool,
+);
+
+fn animation_key(player: &crate::ui::UiAnimationPlayer) -> AnimationKey {
+    (player.spec, player.phases.clone(), player.continuous_rotation)
+}
+
+/// A one-shot UI animation player (`.animation(...)` or phase animation) that
+/// already finished. The settled `UiTransform` stays on the node.
+#[derive(Component)]
+pub(crate) struct UiAnimationFinished(AnimationKey);
+
+impl UiAnimationFinished {
+    pub(crate) fn of(player: &crate::ui::UiAnimationPlayer) -> Self {
+        Self(animation_key(player))
+    }
+}
+
+impl UiKeyframes {
+    #[cfg(test)]
+    pub(crate) fn elapsed(&self) -> f64 {
+        self.elapsed
+    }
+}
+
+struct KeyframeClock {
+    entity: Entity,
+    frames: Vec<UiKeyframe>,
+    repeat: bool,
+    /// `None` once a one-shot track finished.
+    elapsed: Option<f64>,
+}
+
+struct AnimationClock {
+    entity: Entity,
+    key: AnimationKey,
+    /// `None` once a one-shot animation finished.
+    elapsed: Option<f32>,
+}
+
+fn collect_clocks(
+    world: &World,
+    roots: &[Entity],
+    keyframes: &mut Vec<KeyframeClock>,
+    animations: &mut Vec<AnimationClock>,
+) {
+    let mut pending: Vec<Entity> = roots.iter().rev().copied().collect();
+    while let Some(entity) = pending.pop() {
+        if world.get::<super::screen_ui::UiRetiredContent>(entity).is_some() {
+            continue;
+        }
+        if let Some(track) = world.get::<UiKeyframes>(entity) {
+            keyframes.push(KeyframeClock {
+                entity,
+                frames: track.frames.clone(),
+                repeat: track.repeat,
+                elapsed: Some(track.elapsed),
+            });
+        } else if let Some(done) = world.get::<UiKeyframesFinished>(entity) {
+            keyframes.push(KeyframeClock {
+                entity,
+                frames: done.frames.clone(),
+                repeat: done.repeat,
+                elapsed: None,
+            });
+        }
+        if let Some(player) = world.get::<crate::ui::UiAnimationPlayer>(entity) {
+            animations.push(AnimationClock {
+                entity,
+                key: animation_key(player),
+                elapsed: Some(player.elapsed),
+            });
+        } else if let Some(done) = world.get::<UiAnimationFinished>(entity) {
+            animations.push(AnimationClock { entity, key: done.0.clone(), elapsed: None });
+        }
+        if let Some(children) = world.get::<Children>(entity) {
+            pending.extend(children.iter().rev());
+        }
+    }
+}
+
+/// Structural recomposition rebuilds the node tree. Unrelated siblings (a
+/// title logo, a looping background) must keep their animation clocks and
+/// completed one-shot entrances instead of restarting at `t = 0`. Freshly
+/// spawned nodes match previous ones by identical animation definition, in
+/// tree order; anything without a match still starts from the beginning.
+pub(crate) fn preserve_ui_animations(world: &mut World, root: Entity, next: &[Entity]) {
+    let previous_roots = world
+        .get::<Children>(root)
+        .map(|children| children.iter().filter(|child| !next.contains(child)).collect::<Vec<_>>())
+        .unwrap_or_default();
+    let (mut old_keyframes, mut old_animations) = (Vec::new(), Vec::new());
+    collect_clocks(world, &previous_roots, &mut old_keyframes, &mut old_animations);
+    if old_keyframes.is_empty() && old_animations.is_empty() {
+        return;
+    }
+    let (mut new_keyframes, mut new_animations) = (Vec::new(), Vec::new());
+    collect_clocks(world, next, &mut new_keyframes, &mut new_animations);
+
+    let mut used = vec![false; old_keyframes.len()];
+    for fresh in new_keyframes.iter().filter(|clock| clock.elapsed.is_some()) {
+        let Some(index) = (0..old_keyframes.len()).find(|&index| {
+            let old = &old_keyframes[index];
+            !used[index] && old.repeat == fresh.repeat && old.frames == fresh.frames
+        }) else {
+            continue;
+        };
+        used[index] = true;
+        let old = &old_keyframes[index];
+        if let Some(mut track) = world.get_mut::<UiKeyframes>(fresh.entity) {
+            // A finished one-shot resumes at its end: the next tick samples the
+            // settled frame (including projected/shader quads) and marks it
+            // finished again without replaying the entrance.
+            track.elapsed = old.elapsed.unwrap_or(track.end);
+        }
+        // Keep the current pose for the frame(s) before the next tick.
+        if let Some(source) = world.get::<Node>(old.entity).cloned()
+            && let Some(mut node) = world.get_mut::<Node>(fresh.entity)
+        {
+            node.left = source.left;
+            node.top = source.top;
+            node.width = source.width;
+            node.height = source.height;
+        }
+        if let Some(alpha) = world.get::<Opacity>(old.entity).map(|opacity| opacity.0)
+            && let Some(mut opacity) = world.get_mut::<Opacity>(fresh.entity)
+        {
+            opacity.0 = alpha;
+        }
+    }
+
+    let mut used = vec![false; old_animations.len()];
+    for fresh in new_animations.iter().filter(|clock| clock.elapsed.is_some()) {
+        let Some(index) = (0..old_animations.len())
+            .find(|&index| !used[index] && old_animations[index].key == fresh.key)
+        else {
+            continue;
+        };
+        used[index] = true;
+        let old = &old_animations[index];
+        if let Some(transform) = world.get::<UiTransform>(old.entity).cloned()
+            && let Ok(mut entity) = world.get_entity_mut(fresh.entity)
+        {
+            entity.insert(transform);
+        }
+        let Ok(mut entity) = world.get_entity_mut(fresh.entity) else { continue };
+        match old.elapsed {
+            Some(elapsed) => {
+                if let Some(mut player) = entity.get_mut::<crate::ui::UiAnimationPlayer>() {
+                    player.elapsed = elapsed;
+                }
+            }
+            None => {
+                if let Some(player) = entity.take::<crate::ui::UiAnimationPlayer>() {
+                    entity.insert(UiAnimationFinished::of(&player));
+                }
+            }
+        }
+    }
+}
+
 impl UiKeyframes {
     pub(crate) fn new(frames: &[UiKeyframe], repeat: bool) -> Self {
         Self {
@@ -173,7 +347,10 @@ pub(crate) fn tick(
             redraw.request();
         }
         if !track.repeat && track.elapsed >= track.end {
-            commands.entity(entity).try_remove::<UiKeyframes>();
+            commands.entity(entity).try_remove::<UiKeyframes>().try_insert(UiKeyframesFinished {
+                frames: track.frames.clone(),
+                repeat: track.repeat,
+            });
         }
     }
     if let Some(materials) = materials.as_mut() {

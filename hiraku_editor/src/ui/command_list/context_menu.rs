@@ -44,8 +44,11 @@ pub(super) fn on_command_ctx_menu_item_press(
             {
                 let target_line = doc.commands.get(cmd_id).map(|c| c.line);
                 preview_req.write(PreviewLaunchRequest {
+                    origin_project_root: project.root.clone(),
+                    origin_project_epoch: project.session_id,
                     script_path: Some(path),
                     target_line,
+                    preserve_pause: false,
                 });
             }
             ctx_menu.open = None;

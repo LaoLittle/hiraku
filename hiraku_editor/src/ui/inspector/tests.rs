@@ -965,3 +965,203 @@ fn escape_inside_condition_popout_dismisses_dropdown_before_closing_modal() {
     assert!(!app.world().resource::<InspectorState>().condition_popout_open);
     assert!(!app.world().get::<DialogShell>(modal_root).unwrap().open);
 }
+
+#[test]
+fn out_of_range_audio_volume_draft_is_rejected_and_never_written_to_hks() {
+    use bevy::clipboard::Clipboard;
+    use bevy::input_focus::{FocusCause, InputFocus};
+    use bevy::text::{EditableText, FontCx, LayoutCx, apply_text_edits};
+    use bevy::ecs::system::RunSystemOnce;
+
+    let initial_src = "bgm(\"theme\").volume(1.0)\n";
+    let mut project = make_single_script_project(initial_src);
+    let mut state = InspectorState {
+        draft: project.selected_command_item().map(|c| c.fields.clone()),
+        ..default()
+    };
+
+    // 1. Direct `apply_property_edit` defense-in-depth (§7.2): out-of-range literals `5.0` and `-0.5`
+    //    must be rejected with `ApplyOutcome::ValidationOnly` and NEVER written into `.hks`!
+    let out_high = apply::apply_property_edit(
+        InspectorField::AudioVolume,
+        PropertyEdit::Text("5.0".into()),
+        &mut state,
+        &mut project,
+    );
+    assert_eq!(out_high, ApplyOutcome::ValidationOnly);
+    assert_eq!(project.documents["startup.hks"].source, initial_src);
+    assert!(matches!(
+        state.invalid_drafts.get(&InspectorField::AudioVolume),
+        Some((raw, ValidationState::Error(_))) if raw == "5.0"
+    ));
+
+    let out_neg = apply::apply_property_edit(
+        InspectorField::AudioVolume,
+        PropertyEdit::Text("-0.5".into()),
+        &mut state,
+        &mut project,
+    );
+    assert_eq!(out_neg, ApplyOutcome::ValidationOnly);
+    assert_eq!(project.documents["startup.hks"].source, initial_src);
+
+    // Negative duration literal `-2s` on `AudioDuration` is also rejected and never written to `.hks`.
+    let out_neg_dur = apply::apply_property_edit(
+        InspectorField::AudioDuration,
+        PropertyEdit::Text("-2s".into()),
+        &mut state,
+        &mut project,
+    );
+    assert_eq!(out_neg_dur, ApplyOutcome::ValidationOnly);
+    assert_eq!(project.documents["startup.hks"].source, initial_src);
+
+    // Valid in-range volume `1.5` (`0.0..=2.0`) applies cleanly.
+    let out_valid = apply::apply_property_edit(
+        InspectorField::AudioVolume,
+        PropertyEdit::Text("1.5".into()),
+        &mut state,
+        &mut project,
+    );
+    assert_eq!(out_valid, ApplyOutcome::AppliedInPlace);
+    assert_eq!(
+        project.documents["startup.hks"].source,
+        "bgm(\"theme\").volume(1.5)\n"
+    );
+
+    // 2. End-to-end mounted Inspector widget path: typing `5.0` into the `AudioVolume` scalar input
+    //    is blocked at `property_input::scalar_draft_changed` and never touches `.hks`!
+    let mut app = App::new();
+    app.add_plugins((
+        TaskPoolPlugin::default(),
+        bevy::asset::AssetPlugin::default(),
+        bevy::scene::ScenePlugin,
+        EditorWidgetsPlugin,
+        InspectorPlugin,
+    ))
+    .init_asset::<Font>()
+    .insert_resource(make_single_script_project(initial_src))
+    .init_resource::<ButtonInput<KeyCode>>()
+    .init_resource::<ButtonInput<MouseButton>>()
+    .init_resource::<FontCx>()
+    .init_resource::<LayoutCx>()
+    .init_resource::<Clipboard>()
+    .add_message::<RequestRedraw>();
+    app.world_mut().register_component::<Window>();
+    app.world_mut()
+        .spawn((InspectorScrollArea, ScrollPosition::default()));
+    app.world_mut().spawn((InspectorBody, Node::default()));
+    app.update();
+
+    let vol_input = app
+        .world_mut()
+        .query_filtered::<(Entity, &crate::ui::widgets::PropertyBinding<InspectorField>), With<EditableText>>()
+        .iter(app.world())
+        .find(|(_, b)| b.key == InspectorField::AudioVolume)
+        .expect("AudioVolume scalar input mounted")
+        .0;
+    app.world_mut()
+        .resource_mut::<InputFocus>()
+        .set(vol_input, FocusCause::Navigated);
+    app.world_mut()
+        .get_mut::<EditableText>(vol_input)
+        .unwrap()
+        .editor_mut()
+        .set_text("5.0");
+    app.world_mut().run_system_once(apply_text_edits).unwrap();
+    app.update();
+
+    assert_eq!(
+        app.world().resource::<EditorProject>().documents["startup.hks"].source,
+        initial_src,
+        "out-of-bounds scalar draft `5.0` must never be written to `.hks` source"
+    );
+}
+
+#[test]
+fn digit_leading_hks_expression_is_accepted_while_out_of_range_literal_is_rejected() {
+    // 1. Pure classification: ONLY whole-draft (optionally signed / unit-suffixed) literals are
+    //    numeric; digit-leading HKS expressions are routed to expression validation.
+    for literal in ["1", "1.5", "-0.5", "+2", ".5", "1e-3", "1e", "-", ".", "500ms", "2s", "12px", "50%"] {
+        assert!(
+            apply::numeric_literal_draft_body(literal).is_some(),
+            "`{literal}` must classify as a numeric literal draft"
+        );
+    }
+    for expr in ["1.0 * gain", "0.5 + boost", "2 - x", "1.0*gain", "3 * (a + 1)", "gain", "-gain"] {
+        assert!(
+            apply::numeric_literal_draft_body(expr).is_none(),
+            "`{expr}` must NOT classify as a numeric literal draft"
+        );
+    }
+    assert_eq!(apply::numeric_literal_draft_body("500ms"), Some("500"));
+
+    let initial_src = "bgm(\"theme\").volume(1.0)\n";
+    let mut project = make_single_script_project(initial_src);
+    let mut state = InspectorState {
+        draft: project.selected_command_item().map(|c| c.fields.clone()),
+        ..default()
+    };
+
+    // 2. Out-of-range literal `2.5` (bounds `0.0..=2.0`) is rejected and never written to `.hks`.
+    let out_of_range = apply::apply_property_edit(
+        InspectorField::AudioVolume,
+        PropertyEdit::Text("2.5".into()),
+        &mut state,
+        &mut project,
+    );
+    assert_eq!(out_of_range, ApplyOutcome::ValidationOnly);
+    assert_eq!(project.documents["startup.hks"].source, initial_src);
+    assert!(matches!(
+        state.invalid_drafts.get(&InspectorField::AudioVolume),
+        Some((raw, ValidationState::Error(_))) if raw == "2.5"
+    ));
+
+    // 3. Valid digit-leading HKS expression `1.0 * gain` passes HKS expression validation.
+    let expr_outcome = apply::apply_property_edit(
+        InspectorField::AudioVolume,
+        PropertyEdit::Text("1.0 * gain".into()),
+        &mut state,
+        &mut project,
+    );
+    assert_ne!(
+        expr_outcome,
+        ApplyOutcome::ValidationOnly,
+        "digit-leading HKS expression `1.0 * gain` must not be rejected as a malformed number"
+    );
+    assert!(!state.invalid_drafts.contains_key(&InspectorField::AudioVolume));
+    assert!(
+        project.documents["startup.hks"].source.contains("1.0 * gain"),
+        "expression must be written into `.hks`, got: {}",
+        project.documents["startup.hks"].source
+    );
+
+    // 4. `0.5 + boost` is likewise accepted.
+    let expr2 = apply::apply_property_edit(
+        InspectorField::AudioVolume,
+        PropertyEdit::Text("0.5 + boost".into()),
+        &mut state,
+        &mut project,
+    );
+    assert_ne!(expr2, ApplyOutcome::ValidationOnly);
+    assert!(project.documents["startup.hks"].source.contains("0.5 + boost"));
+
+    // 5. A syntactically broken digit-leading draft is still rejected by HKS expression validation.
+    let src_before = project.documents["startup.hks"].source.clone();
+    let broken = apply::apply_property_edit(
+        InspectorField::AudioVolume,
+        PropertyEdit::Text("1.0 * ".into()),
+        &mut state,
+        &mut project,
+    );
+    assert_eq!(broken, ApplyOutcome::ValidationOnly);
+    assert_eq!(project.documents["startup.hks"].source, src_before);
+
+    // 6. Out-of-range negative literal is still rejected after expressions were accepted.
+    let neg = apply::apply_property_edit(
+        InspectorField::AudioVolume,
+        PropertyEdit::Text("-1".into()),
+        &mut state,
+        &mut project,
+    );
+    assert_eq!(neg, ApplyOutcome::ValidationOnly);
+    assert_eq!(project.documents["startup.hks"].source, src_before);
+}

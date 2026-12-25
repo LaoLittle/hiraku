@@ -559,7 +559,8 @@ fn materialize_node(
                             "shader auxiliary textures must be whole textures".into(),
                         ));
                     }
-                    *key = texture.path;
+                    // Packaged Windows catalogs may carry `\` separators.
+                    *key = texture.path.replace('\\', "/");
                 }
             }
             let texture = resolve_texture(textures, &path)?;
@@ -1140,6 +1141,14 @@ fn image_button_layout(mut image: ScreenLayout, button: &ScreenLayout) -> Screen
     image.min_width = button.min_width.or(image.min_width);
     image.hover_brightness = button.hover_brightness.or(image.hover_brightness);
     image.hidden |= button.hidden;
+    // `.visible(...)` on the outer button must keep driving the collapsed
+    // image button; otherwise a hidden button stays hidden (or visible) forever.
+    if button.visible_binding.is_some() {
+        image.visible_binding = button.visible_binding.clone();
+    }
+    if button.reactive_visibility.is_some() {
+        image.reactive_visibility = button.reactive_visibility.clone();
+    }
     image.clip |= button.clip;
     image.opacity = button.opacity.or(image.opacity);
     if button.reactive_opacity.is_some() {

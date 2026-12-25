@@ -182,6 +182,9 @@ impl StoryRuntime {
         {
             self.effect_origins.insert(instance, origin.to_owned());
         }
+        if let Some(prov) = self.execution.provenance_for_execution(task) {
+            self.effect_provenance.insert(instance, prov);
+        }
         if let Some(operation) = operation {
             self.operations
                 .get_mut(&operation)
@@ -213,18 +216,25 @@ impl StoryRuntime {
                 return;
             }
         }
+        let provenance = match &event {
+            StoryRuntimeEvent::TaskEffect { instance, .. } => {
+                self.effect_provenance.get(instance).cloned()
+            }
+            _ => self.execution.provenance_for_execution(task),
+        };
         let starts_page = matches!(&event,
             StoryRuntimeEvent::Effect(StoryEffect::Say { .. } | StoryEffect::PresentDialogue { .. })
             | StoryRuntimeEvent::TaskEffect { effect: StoryEffect::Say { .. } | StoryEffect::PresentDialogue { .. }, .. });
-        self.pending.push_back((task, event));
+        self.pending.push_back((task, event, provenance));
         if starts_page {
             for (&owner, effects) in &mut self.active_task_effects {
                 for (&instance, effect) in effects {
                     if let StoryEffect::WaitForReveal { page_started, .. } = effect && !*page_started {
                         *page_started = true;
+                        let prov = self.effect_provenance.get(&instance).cloned();
                         self.pending.push_back((owner, StoryRuntimeEvent::TaskEffect {
                             task: owner, instance, effect: effect.clone(),
-                        }));
+                        }, prov));
                     }
                 }
             }
@@ -439,7 +449,7 @@ impl StoryRuntime {
                     if self.is_active_choice_branch(task) =>
                 {
                     self.pending
-                        .push_back((task, StoryRuntimeEvent::RandomInt { min, max }));
+                        .push_back((task, StoryRuntimeEvent::RandomInt { min, max }, None));
                     return self.pop_pending();
                 }
                 StoryCallOutcome::Control(StoryControl::OpenUi {
@@ -462,6 +472,7 @@ impl StoryRuntime {
                             origin,
                             arguments,
                         },
+                        None,
                     ));
                     return self.pop_pending();
                 }

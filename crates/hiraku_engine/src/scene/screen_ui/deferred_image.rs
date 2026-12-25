@@ -4,7 +4,7 @@ use crate::render::ui_quad::{UiQuadMaterial, UiShaderSource};
 use crate::scene::{PickingInteraction, ScreenUiImageButton, ScreenUiToggle, save_preview::load_image};
 use crate::ui::ScreenTexture;
 use bevy::{
-    asset::LoadState, platform::collections::HashSet, prelude::*,
+    asset::LoadState, platform::collections::HashMap, prelude::*,
     render::{ExtractSchedule, Render, RenderApp, render_asset::{AssetExtractionSystems, ExtractedAssets, RenderAssets, prepare_assets}, texture::GpuImage},
     ui_render::ui_material::MaterialNode,
 };
@@ -35,17 +35,129 @@ pub(super) fn mount_texture(
     (placeholder_image, placeholder.rect, Some(target))
 }
 
-/// IDs only, never owning a GPU texture. A decoded image can still be waiting for
-/// Bevy's upload byte budget. Remember completed uploads so a hot mount can bind
+pub(super) const DEFAULT_GPU_UPLOAD_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(5);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GpuUploadStatus {
+    Uploaded,
+    Pending,
+    TimedOut,
+}
+
+/// Generation-stamped GPU upload receipts, never owning a GPU texture.
+pub(super) struct UploadedImagesState {
+    next_generation: u64,
+    invalidated_generation: HashMap<AssetId<Image>, u64>,
+    uploaded_generation: HashMap<AssetId<Image>, u64>,
+    awaiting_upload_since: HashMap<AssetId<Image>, bevy::platform::time::Instant>,
+    upload_timeout: std::time::Duration,
+}
+
+impl Default for UploadedImagesState {
+    fn default() -> Self {
+        Self {
+            next_generation: 0,
+            invalidated_generation: HashMap::default(),
+            uploaded_generation: HashMap::default(),
+            awaiting_upload_since: HashMap::default(),
+            upload_timeout: DEFAULT_GPU_UPLOAD_TIMEOUT,
+        }
+    }
+}
+
+impl UploadedImagesState {
+    pub(super) fn contains(&self, id: &AssetId<Image>) -> bool {
+        self.uploaded_generation.get(id).is_some_and(|&uploaded| {
+            uploaded > self.invalidated_generation.get(id).copied().unwrap_or(0)
+        })
+    }
+
+    pub(super) fn upload_status(
+        &mut self,
+        id: AssetId<Image>,
+        now: bevy::platform::time::Instant,
+    ) -> GpuUploadStatus {
+        if self.contains(&id) {
+            self.awaiting_upload_since.remove(&id);
+            return GpuUploadStatus::Uploaded;
+        }
+        let started_at = *self.awaiting_upload_since.entry(id).or_insert(now);
+        if now.saturating_duration_since(started_at) >= self.upload_timeout {
+            GpuUploadStatus::TimedOut
+        } else {
+            GpuUploadStatus::Pending
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn insert(&mut self, id: AssetId<Image>) -> bool {
+        self.next_generation += 1;
+        let generation = self.next_generation;
+        self.awaiting_upload_since.remove(&id);
+        self.uploaded_generation.insert(id, generation) != Some(generation)
+    }
+
+    fn invalidate(&mut self, id: AssetId<Image>) {
+        self.next_generation += 1;
+        self.invalidated_generation.insert(id, self.next_generation);
+        self.uploaded_generation.remove(&id);
+        self.awaiting_upload_since.remove(&id);
+    }
+
+    fn begin_extract(&mut self, id: AssetId<Image>) -> u64 {
+        self.next_generation += 1;
+        self.uploaded_generation.remove(&id);
+        self.next_generation
+    }
+
+    fn publish_extract(&mut self, id: AssetId<Image>, extract_gen: u64) {
+        if extract_gen > self.invalidated_generation.get(&id).copied().unwrap_or(0) {
+            self.uploaded_generation.insert(id, extract_gen);
+            self.awaiting_upload_since.remove(&id);
+        }
+    }
+}
+
+/// GPU upload receipts published after `prepare_assets::<GpuImage>`.
+///
+/// `Assets<Image>` reports CPU residency; render extraction and texture upload
+/// happen in `RenderApp` and may be deferred by the per-frame upload budget.
+/// Gating UI promotion on this set ensures a newly revealed mount draws with
 /// its final image before its first render, including transparent atlas regions.
 #[derive(Resource, Clone, Default)]
-pub(crate) struct UploadedImages(Arc<Mutex<HashSet<AssetId<Image>>>>);
+pub(crate) struct UploadedImages(
+    Arc<Mutex<UploadedImagesState>>,
+    Arc<Mutex<bevy::ecs::message::MessageCursor<AssetEvent<Image>>>>,
+);
 
 impl UploadedImages {
     pub(crate) fn is_uploaded(&self, id: AssetId<Image>) -> bool {
         self.0
             .try_lock()
             .is_ok_and(|uploaded| uploaded.contains(&id))
+    }
+
+    /// Evaluates GPU upload readiness for a CPU-resident `RENDER_WORLD` image against a monotonic
+    /// upload deadline so an image that never receives a GPU receipt terminates cleanly.
+    pub(crate) fn upload_status(&self, id: AssetId<Image>) -> GpuUploadStatus {
+        let now = bevy::platform::time::Instant::now();
+        match self.0.try_lock() {
+            Ok(mut uploaded) => uploaded.upload_status(id, now),
+            Err(_) => GpuUploadStatus::Pending,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_upload_timeout_for_test(&self, timeout: std::time::Duration) {
+        self.0.lock().unwrap().upload_timeout = timeout;
+    }
+
+    pub(crate) fn invalidate_many(&self, ids: impl IntoIterator<Item = AssetId<Image>>) {
+        let mut uploaded = self.0.lock().expect("GPU upload receipts");
+        for id in ids {
+            uploaded.invalidate(id);
+        }
     }
 
     #[cfg(test)]
@@ -55,7 +167,7 @@ impl UploadedImages {
 }
 
 #[derive(Resource, Default)]
-struct UploadQueue(HashSet<AssetId<Image>>);
+struct UploadQueue(HashMap<AssetId<Image>, u64>);
 
 pub(crate) fn install(app: &mut App) {
     if app.get_sub_app(RenderApp).is_some() {
@@ -67,32 +179,98 @@ pub(crate) fn install(app: &mut App) {
             .add_systems(ExtractSchedule, track_uploads.after(AssetExtractionSystems))
             .add_systems(Render, publish_uploads.after(prepare_assets::<GpuImage>));
     }
-    app.add_systems(PostUpdate, wake_visible_loads
-        .after(bevy::camera::visibility::VisibilitySystems::VisibilityPropagate)
-        .in_set(crate::HirakuRuntimeSystems)
-        .run_if(crate::scene::clock::foreground));
+    app.add_systems(
+        PreUpdate,
+        invalidate_modified_uploads.after(bevy::asset::AssetTrackingSystems),
+    );
+    app.add_systems(
+        PostUpdate,
+        (
+            invalidate_modified_uploads.after(bevy::asset::AssetEventSystems),
+            wake_visible_loads
+                .after(bevy::camera::visibility::VisibilitySystems::VisibilityPropagate)
+                .in_set(crate::HirakuRuntimeSystems)
+                .run_if(crate::scene::clock::foreground),
+        ),
+    );
 }
 
-fn track_uploads(changes: Res<ExtractedAssets<GpuImage>>, mut queue: ResMut<UploadQueue>, uploads: Res<UploadedImages>) {
-    if changes.added.is_empty() && changes.removed.is_empty() { return; }
+pub(crate) fn invalidate_modified_uploads(
+    events: Option<Res<Messages<AssetEvent<Image>>>>,
+    uploads: Option<Res<UploadedImages>>,
+) {
+    let (Some(events), Some(uploads)) = (events, uploads) else {
+        return;
+    };
+    let mut cursor = uploads.1.lock().expect("image asset event cursor");
+    let mut invalidated = Vec::new();
+    for event in cursor.read(&events) {
+        if let AssetEvent::Modified { id }
+        | AssetEvent::Removed { id }
+        | AssetEvent::Unused { id } = event
+        {
+            invalidated.push(*id);
+        }
+    }
+    drop(cursor);
+    if !invalidated.is_empty() {
+        uploads.invalidate_many(invalidated);
+    }
+}
+
+fn track_uploads(
+    changes: Res<ExtractedAssets<GpuImage>>,
+    mut queue: ResMut<UploadQueue>,
+    uploads: Res<UploadedImages>,
+) {
+    if changes.added.is_empty() && changes.modified.is_empty() && changes.removed.is_empty() {
+        return;
+    }
     let mut uploaded = uploads.0.lock().expect("GPU upload receipts");
     for id in &changes.removed {
         queue.0.remove(id);
-        uploaded.remove(id);
+        uploaded.invalidate(*id);
     }
-    for id in &changes.added {
-        uploaded.remove(id);
-        queue.0.insert(*id);
+    for id in changes.modified.iter().chain(changes.added.iter()) {
+        let extract_gen = uploaded.begin_extract(*id);
+        if changes
+            .extracted
+            .iter()
+            .any(|(extracted_id, _)| extracted_id == id)
+        {
+            queue.0.insert(*id, extract_gen);
+        } else {
+            queue.0.remove(id);
+        }
     }
 }
 
 // Publish on the frame that prepared the texture, even if the runner sleeps
 // immediately afterwards. A later mount need not render a probe frame first.
-fn publish_uploads(gpu: Res<RenderAssets<GpuImage>>, mut queue: ResMut<UploadQueue>, uploads: Res<UploadedImages>) {
-    if queue.0.is_empty() { return; }
+fn publish_uploads(
+    gpu: Res<RenderAssets<GpuImage>>,
+    mut queue: ResMut<UploadQueue>,
+    uploads: Res<UploadedImages>,
+) {
+    publish_uploaded_ids(&mut queue, &uploads, |id| gpu.get(id).is_some());
+}
+
+fn publish_uploaded_ids(
+    queue: &mut UploadQueue,
+    uploads: &UploadedImages,
+    is_prepared: impl Fn(AssetId<Image>) -> bool,
+) {
+    if queue.0.is_empty() {
+        return;
+    }
     let mut uploaded = uploads.0.lock().expect("GPU upload receipts");
-    queue.0.retain(|id| {
-        if gpu.get(*id).is_some() { uploaded.insert(*id); false } else { true }
+    queue.0.retain(|&id, &mut extract_gen| {
+        if is_prepared(id) {
+            uploaded.publish_extract(id, extract_gen);
+            false
+        } else {
+            true
+        }
     });
 }
 
@@ -105,27 +283,45 @@ pub(crate) fn promote(
     mut redraw: crate::redraw::Redraw,
 ) {
     if pending.is_empty() { return; }
-    let Ok(uploaded) = uploads.as_ref().map(|uploads| uploads.0.try_lock()).transpose() else {
+    let Ok(mut uploaded) = uploads.as_ref().map(|uploads| uploads.0.try_lock()).transpose() else {
         return; // Never wait for the render thread on a page turn.
     };
+    let now = bevy::platform::time::Instant::now();
     // Headless consumers have no render world: decoding is their last stage.
-    let ready = |id| uploaded.as_ref().map_or_else(|| assets.contains(id), |uploaded| uploaded.contains(&id));
-    let failed = |id| matches!(server.get_load_state(id), Some(LoadState::Failed(_)));
+    let ready = |uploaded: &Option<std::sync::MutexGuard<'_, UploadedImagesState>>, id| {
+        uploaded
+            .as_ref()
+            .map_or_else(|| assets.contains(id), |u| u.contains(&id))
+    };
+    let failed = |uploaded: &mut Option<std::sync::MutexGuard<'_, UploadedImagesState>>, id| {
+        if matches!(server.get_load_state(id), Some(LoadState::Failed(_))) {
+            return true;
+        }
+        assets.get(id).is_some_and(|img| {
+            img.asset_usage
+                .contains(bevy::asset::RenderAssetUsages::RENDER_WORLD)
+                && uploaded
+                    .as_mut()
+                    .is_some_and(|u| u.upload_status(id, now) == GpuUploadStatus::TimedOut)
+        })
+    };
     for (entity, mut work, mut image, material, shader, mut toggle, mut button, interaction) in &mut pending {
         for (index, slot) in work.0.iter_mut().enumerate() {
             let Some(target) = slot else { continue; };
             let shader_ready = shader.is_none_or(|source| {
                 shaders.as_ref().is_some_and(|shaders| shaders.contains(&source.shader))
-                    && source.textures.iter().all(|texture| ready(texture.id()))
+                    && source.textures.iter().all(|texture| ready(&uploaded, texture.id()))
             });
-            if !ready(target.handle.id()) || !shader_ready {
+            if !ready(&uploaded, target.handle.id()) || !shader_ready {
                 // Retain the placeholder on failure. Keep the runner awake until even
                 // a cold placeholder is renderable (or has failed independently).
-                let unusable = failed(target.handle.id()) || shader.is_some_and(|source| {
+                let target_id = target.handle.id();
+                let fallback_id = target.fallback;
+                let unusable = failed(&mut uploaded, target_id) || shader.is_some_and(|source| {
                     matches!(server.get_load_state(source.shader.id()), Some(LoadState::Failed(_)))
-                        || source.textures.iter().any(|texture| failed(texture.id()))
+                        || source.textures.iter().any(|texture| failed(&mut uploaded, texture.id()))
                 });
-                if unusable && (ready(target.fallback) || failed(target.fallback)) {
+                if unusable && (ready(&uploaded, fallback_id) || failed(&mut uploaded, fallback_id)) {
                     if shader.is_some() { commands.entity(entity).try_remove::<UiShaderSource>(); }
                     *slot = None;
                     redraw.request();
@@ -301,5 +497,283 @@ mod tests {
         let artwork = app.world().get::<ImageNode>(second_page).unwrap();
         assert_eq!((artwork.image.id(), artwork.rect), (current.id(), rect));
         assert!(app.world().get::<PendingImages>(second_page).is_none());
+    }
+
+    #[test]
+    fn asset_modified_invalidates_uploaded_receipt_until_reextracted_and_reuploaded() {
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, bevy::asset::AssetPlugin::default()))
+            .init_asset::<Image>()
+            .init_resource::<UploadedImages>()
+            .add_systems(PreUpdate, invalidate_modified_uploads)
+            .add_systems(Update, promote)
+            .add_systems(
+                PostUpdate,
+                invalidate_modified_uploads.after(bevy::asset::AssetEventSystems),
+            );
+
+        let fallback = app
+            .world_mut()
+            .resource_mut::<Assets<Image>>()
+            .add(Image::default());
+        let hot = app
+            .world_mut()
+            .resource_mut::<Assets<Image>>()
+            .add(Image::default());
+        app.world()
+            .resource::<UploadedImages>()
+            .mark_uploaded_for_test(fallback.id());
+        app.world()
+            .resource::<UploadedImages>()
+            .mark_uploaded_for_test(hot.id());
+        app.update();
+        assert!(
+            app.world()
+                .resource::<UploadedImages>()
+                .is_uploaded(hot.id())
+        );
+
+        // 1. Modifying the Image in-place (hot-reload) emits AssetEvent::Modified and
+        //    immediately invalidates the cached UploadedImages entry so a subsequent mount
+        //    waits on its placeholder instead of binding a stale GPU receipt.
+        app.world_mut()
+            .resource_mut::<Assets<Image>>()
+            .insert(hot.id(), Image::default())
+            .expect("replace hot-reloaded image");
+        app.update();
+        assert!(
+            !app.world()
+                .resource::<UploadedImages>()
+                .is_uploaded(hot.id()),
+            "AssetEvent::Modified must invalidate stale GPU upload receipt"
+        );
+
+        let mounted = app
+            .world_mut()
+            .spawn((
+                ImageNode::new(fallback.clone()),
+                PendingImages([
+                    Some(Target {
+                        handle: hot.clone(),
+                        rect: None,
+                        fallback: fallback.id(),
+                    }),
+                    None,
+                    None,
+                ]),
+            ))
+            .id();
+        app.update();
+        assert_eq!(
+            app.world().get::<ImageNode>(mounted).unwrap().image,
+            fallback,
+            "modified image must remain on placeholder until re-uploaded to RenderApp"
+        );
+
+        // 2. Verify RenderApp ExtractSchedule + Render tracking on modified assets:
+        //    - Modified + extracted queues re-upload and keeps `is_uploaded == false` while
+        //      prepare_assets defers upload, then flips `is_uploaded == true` once prepared.
+        //    - Modified without extraction (e.g. non-RENDER_WORLD) invalidates without queuing.
+        let mut render_world = World::new();
+        let uploads = app.world().resource::<UploadedImages>().clone();
+        uploads.mark_uploaded_for_test(hot.id());
+        let mut extracted = ExtractedAssets::<GpuImage>::default();
+        extracted.modified.insert(hot.id());
+        render_world.insert_resource(uploads.clone());
+        render_world.insert_resource(UploadQueue::default());
+        render_world.insert_resource(extracted);
+        bevy::ecs::system::RunSystemOnce::run_system_once(&mut render_world, track_uploads)
+            .expect("track modified without extraction");
+        assert!(!uploads.is_uploaded(hot.id()));
+        assert!(render_world.resource::<UploadQueue>().0.is_empty());
+
+        uploads.mark_uploaded_for_test(hot.id());
+        {
+            let mut changes = render_world.resource_mut::<ExtractedAssets<GpuImage>>();
+            changes.modified.insert(hot.id());
+            changes.added.insert(hot.id());
+            changes.extracted.push((hot.id(), Image::default()));
+        }
+        bevy::ecs::system::RunSystemOnce::run_system_once(&mut render_world, track_uploads)
+            .expect("track modified + extracted");
+        assert!(
+            !uploads.is_uploaded(hot.id()),
+            "extraction of modified image must clear stale receipt before prepare_assets runs"
+        );
+        assert!(render_world.resource::<UploadQueue>().0.contains_key(&hot.id()));
+
+        // Deferred by upload byte budget -> still not uploaded.
+        {
+            let mut queue = render_world.resource_mut::<UploadQueue>();
+            publish_uploaded_ids(&mut queue, &uploads, |_| false);
+        }
+        assert!(!uploads.is_uploaded(hot.id()));
+
+        // GPU prepare finishes -> receipt is republished and MainWorld promotes the target!
+        {
+            let mut queue = render_world.resource_mut::<UploadQueue>();
+            publish_uploaded_ids(&mut queue, &uploads, |id| id == hot.id());
+        }
+        assert!(uploads.is_uploaded(hot.id()));
+        app.update();
+        assert_eq!(app.world().get::<ImageNode>(mounted).unwrap().image, hot);
+        assert!(app.world().get::<PendingImages>(mounted).is_none());
+    }
+
+    #[test]
+    fn upload_published_between_post_update_and_next_pre_update_stays_ready() {
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, bevy::asset::AssetPlugin::default()))
+            .init_asset::<Image>()
+            .init_asset::<Shader>()
+            .init_resource::<UploadedImages>()
+            .add_systems(PreUpdate, invalidate_modified_uploads)
+            .add_systems(Update, promote)
+            .add_systems(
+                PostUpdate,
+                invalidate_modified_uploads.after(bevy::asset::AssetEventSystems),
+            );
+
+        let fallback = app
+            .world_mut()
+            .resource_mut::<Assets<Image>>()
+            .add(Image::default());
+        let hot = app
+            .world_mut()
+            .resource_mut::<Assets<Image>>()
+            .add(Image::default());
+        let uploads = app.world().resource::<UploadedImages>().clone();
+        uploads.mark_uploaded_for_test(fallback.id());
+        uploads.mark_uploaded_for_test(hot.id());
+        app.update();
+        assert!(uploads.is_uploaded(hot.id()));
+
+        let mounted = app
+            .world_mut()
+            .spawn((
+                ImageNode::new(fallback.clone()),
+                PendingImages([
+                    Some(Target {
+                        handle: hot.clone(),
+                        rect: None,
+                        fallback: fallback.id(),
+                    }),
+                    None,
+                    None,
+                ]),
+            ))
+            .id();
+
+        // Frame N: modify `hot` before `PostUpdate` flushes `AssetEvent::Modified`.
+        // `PostUpdate::invalidate_modified_uploads` consumes the event and invalidates the old receipt.
+        app.world_mut()
+            .resource_mut::<Assets<Image>>()
+            .insert(hot.id(), Image::default())
+            .expect("hot-reload image on Frame N");
+        app.update();
+        assert!(
+            !uploads.is_uploaded(hot.id()),
+            "Frame N PostUpdate must invalidate old GPU upload receipt"
+        );
+
+        // End of Frame N (between Frame N PostUpdate and Frame N+1 PreUpdate!):
+        // RenderApp extracts and publishes the freshly uploaded GpuImage receipt while
+        // MainWorld's `Messages<AssetEvent<Image>>` still retains Frame N's `Modified` event.
+        let mut render_world = World::new();
+        let mut extracted = ExtractedAssets::<GpuImage>::default();
+        extracted.modified.insert(hot.id());
+        extracted.extracted.push((hot.id(), Image::default()));
+        render_world.insert_resource(uploads.clone());
+        render_world.insert_resource(UploadQueue::default());
+        render_world.insert_resource(extracted);
+        bevy::ecs::system::RunSystemOnce::run_system_once(&mut render_world, track_uploads)
+            .expect("Frame N ExtractSchedule track_uploads");
+        {
+            let mut queue = render_world.resource_mut::<UploadQueue>();
+            publish_uploaded_ids(&mut queue, &uploads, |id| id == hot.id());
+        }
+        assert!(
+            uploads.is_uploaded(hot.id()),
+            "Frame N Render publish_uploads must mark image uploaded"
+        );
+
+        // Frame N+1: `PreUpdate::invalidate_modified_uploads` runs BEFORE `Messages` rotates out
+        // Frame N's retained `AssetEvent::Modified`. Because `PreUpdate` and `PostUpdate` share one
+        // cursor (and receipts are generation-stamped), it MUST NOT re-invalidate the fresh receipt!
+        app.update();
+        assert!(
+            uploads.is_uploaded(hot.id()),
+            "Frame N+1 PreUpdate must not re-invalidate a receipt published at end of Frame N"
+        );
+        let mut readiness_state: bevy::ecs::system::SystemState<super::super::OverlayReadiness> =
+            bevy::ecs::system::SystemState::new(app.world_mut());
+        let readiness = readiness_state.get(app.world()).unwrap();
+        assert_eq!(
+            readiness.images_readiness(std::slice::from_ref(&hot)),
+            super::super::AssetReadiness::Ready,
+            "OverlayReadiness must transition to Ready instead of sticking in Pending"
+        );
+        assert_eq!(app.world().get::<ImageNode>(mounted).unwrap().image, hot);
+        assert!(app.world().get::<PendingImages>(mounted).is_none());
+
+        // Pipelined guard: an older in-flight extraction generation must never overwrite a newer
+        // MainWorld invalidation if a second modification arrives before prepare_assets finishes.
+        {
+            let mut changes = render_world.resource_mut::<ExtractedAssets<GpuImage>>();
+            changes.modified.insert(hot.id());
+            changes.extracted.push((hot.id(), Image::default()));
+        }
+        bevy::ecs::system::RunSystemOnce::run_system_once(&mut render_world, track_uploads)
+            .expect("older extraction queued");
+        uploads.invalidate_many([hot.id()]);
+        {
+            let mut queue = render_world.resource_mut::<UploadQueue>();
+            publish_uploaded_ids(&mut queue, &uploads, |id| id == hot.id());
+        }
+        assert!(
+            !uploads.is_uploaded(hot.id()),
+            "stale extraction generation must not mark a newer modification as uploaded"
+        );
+    }
+
+    #[test]
+    fn unextracted_cpu_resident_image_times_out_cleanly_in_overlay_readiness() {
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, bevy::asset::AssetPlugin::default()))
+            .init_asset::<Image>()
+            .init_asset::<Shader>()
+            .init_resource::<UploadedImages>();
+
+        let uploads = app.world().resource::<UploadedImages>().clone();
+        uploads.set_upload_timeout_for_test(std::time::Duration::from_millis(20));
+
+        let unextracted = app
+            .world_mut()
+            .resource_mut::<Assets<Image>>()
+            .add(Image::default());
+
+        let mut readiness_state: bevy::ecs::system::SystemState<super::super::OverlayReadiness> =
+            bevy::ecs::system::SystemState::new(app.world_mut());
+        {
+            let readiness = readiness_state.get(app.world()).unwrap();
+            assert_eq!(
+                readiness.images_readiness(std::slice::from_ref(&unextracted)),
+                super::super::AssetReadiness::Pending,
+                "first observation within upload budget starts Pending"
+            );
+        }
+
+        std::thread::sleep(std::time::Duration::from_millis(30));
+
+        {
+            let readiness = readiness_state.get(app.world()).unwrap();
+            assert!(
+                matches!(
+                    readiness.images_readiness(std::slice::from_ref(&unextracted)),
+                    super::super::AssetReadiness::Failed(ref msg) if msg.contains("GPU upload")
+                ),
+                "CPU-resident image that never receives a GPU upload receipt must transition to Failed instead of staying Pending forever"
+            );
+        }
     }
 }

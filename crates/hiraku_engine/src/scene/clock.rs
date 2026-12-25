@@ -51,7 +51,7 @@ pub(crate) fn advance(
     if resumed { redraw.request(); }
     clock.context_mut().suppress_effects = settings.as_deref().is_some_and(|s| !s.screen_effects);
     let paused =
-        inactive || resumed || scoped_pause || screens.pending_root.is_some() || dependencies.is_some_and(|d| d.loading);
+        inactive || resumed || scoped_pause || screens.is_transitioning() || dependencies.is_some_and(|d| d.loading);
     // Advance by a frame delta, never by wall time since the last unpaused tick.
     clock.context_mut().paused = paused;
     let scale = settings.as_deref().map_or(1.0, |s| s.story_duration_scale);

@@ -20,7 +20,7 @@ mod native_ui {
                 UiSize, UiTimingTarget, UiTransition, UiVmContext, UiVoidCallable,
                 registration::{
                     assign_ui_position, assign_ui_size, color_component, finite_f32, non_negative,
-                    positive, validate_phase_animation,
+                    positive, resolve_ui_asset_path, validate_phase_animation,
                 },
             },
         },
@@ -300,11 +300,7 @@ mod native_ui {
                 "track requires a non-empty asset path and track name",
             ));
         }
-        let path =
-            bevy::asset::AssetPath::parse(context.navigation_origin.as_deref().unwrap_or(""))
-                .resolve_embed_str(&path)
-                .map_err(|e| NativeError::message(e.to_string()))?
-                .to_string();
+        let path = resolve_ui_asset_path(context.navigation_origin.as_deref(), &path)?;
         let draft = context.node_mut(node)?;
         if !matches!(draft.kind, UiDraftKind::Image(_)) {
             return Err(NativeError::message("track requires an image node"));
@@ -364,11 +360,7 @@ mod native_ui {
                 "shader accepts up to three auxiliary textures and increasing finite parameter keyframes",
             ));
         }
-        let path =
-            bevy::asset::AssetPath::parse(context.navigation_origin.as_deref().unwrap_or(""))
-                .resolve_embed_str(&path)
-                .map_err(|e| NativeError::message(e.to_string()))?
-                .to_string();
+        let path = resolve_ui_asset_path(context.navigation_origin.as_deref(), &path)?;
         let draft = context.node_mut(node)?;
         if !matches!(draft.kind, UiDraftKind::Image(_)) {
             return Err(NativeError::message("shader requires an image node"));
@@ -2403,6 +2395,38 @@ fn color_component(value: f64) -> Result<f32, NativeError> {
         ));
     }
     Ok(value as f32)
+}
+
+/// Resolves a UI `.shader(...)`/`.track(...)` asset path against the mounting
+/// UI. Windows embedding can produce `\` separators (for example inside a
+/// packaged `.hdp`); asset and archive paths always use `/`.
+pub(crate) fn resolve_ui_asset_path(origin: Option<&str>, path: &str) -> Result<String, NativeError> {
+    let origin = origin.unwrap_or("").replace('\\', "/");
+    let path = path.replace('\\', "/");
+    bevy::asset::AssetPath::parse(&origin)
+        .resolve_embed_str(&path)
+        .map(|resolved| resolved.to_string().replace('\\', "/"))
+        .map_err(|e| NativeError::message(e.to_string()))
+}
+
+#[cfg(test)]
+mod asset_path_tests {
+    use super::resolve_ui_asset_path;
+
+    #[test]
+    fn ui_shader_and_track_paths_normalize_windows_separators() {
+        for (origin, path, expected) in [
+            ("hdp://main.hdp/ui/title.hks", "..\\effects\\particle.wesl", "hdp://main.hdp/effects/particle.wesl"),
+            ("hdp://main.hdp\\ui\\title.hks", "anim\\logo.track", "hdp://main.hdp/ui/anim/logo.track"),
+            ("ui\\title.hks", "fx\\glow.wesl", "ui/fx/glow.wesl"),
+            ("ui/title.hks", "fx/glow.wesl", "ui/fx/glow.wesl"),
+        ] {
+            let resolved = resolve_ui_asset_path(Some(origin), path).expect("resolves");
+            assert_eq!(resolved, expected, "{origin} + {path}");
+            assert!(!resolved.contains('\\'));
+        }
+        assert_eq!(resolve_ui_asset_path(None, "fx\\glow.wesl").unwrap(), "fx/glow.wesl");
+    }
 }
 
 #[hiraku_script::hks_module("inputDevice", effect = query)]

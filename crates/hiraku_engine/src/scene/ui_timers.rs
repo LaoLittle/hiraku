@@ -39,7 +39,7 @@ pub(crate) fn actions(
         back_requested |= event.0 == crate::input::HirakuAction::Back;
     }
     if (!requested && !back_requested)
-        || screens.pending_root.is_some()
+        || screens.is_transitioning()
         || screens.closing_root.is_some()
     {
         return;

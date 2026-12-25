@@ -25,8 +25,25 @@ use audio_commands::dispatch_audio_command;
 pub(super) use audio_commands::{release_skipped_music, stop_sfx_channel};
 use dialogue_commands::dispatch_dialogue_command;
 pub(crate) use ingress::{drive_story_runtime, poll_story_completions};
-use ui_commands::dispatch_ui_command;
+pub(in crate::scene) use ui_commands::dispatch_ui_command;
 pub(super) use ingress::fail_runtime;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct HostNavigationTicket {
+    pub(crate) project_epoch: u64,
+    pub(crate) request_id: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum HostNavigationOutcome {
+    Installed {
+        ticket: HostNavigationTicket,
+    },
+    Failed {
+        ticket: HostNavigationTicket,
+        error: String,
+    },
+}
 
 #[derive(Debug)]
 enum QueuedSceneCommand {
@@ -39,6 +56,8 @@ pub(crate) struct SequencedScriptCommand {
     pub(crate) sequence: u64,
     command: QueuedSceneCommand,
     host_requested: bool,
+    host_navigation_ticket: Option<HostNavigationTicket>,
+    provenance: Option<crate::stage_inspect::StageProvenance>,
 }
 
 #[derive(Resource, Default, Debug)]
@@ -48,6 +67,8 @@ pub(crate) struct PendingScriptCommands {
     items: VecDeque<SequencedScriptCommand>,
     queued_ui: usize,
     navigation_source: Option<NavigationSource>,
+    host_navigation_outcomes: VecDeque<HostNavigationOutcome>,
+    pub(crate) current_provenance: Option<crate::stage_inspect::StageProvenance>,
 }
 
 impl PendingScriptCommands {
@@ -64,26 +85,205 @@ impl PendingScriptCommands {
         )
     }
 
-    pub(super) fn is_settled(&self) -> bool {
+    pub(crate) fn is_settled(&self) -> bool {
         self.items.is_empty() && !self.is_preparing()
     }
 
-    pub(crate) fn enqueue(&mut self, command: ScriptCommand) -> u64 {
-        self.enqueue_body(QueuedSceneCommand::Script(command), false)
+    pub(crate) fn has_host_navigation(&self) -> bool {
+        self.items.iter().any(|queued| {
+            queued.host_requested
+                && matches!(
+                    queued.command,
+                    QueuedSceneCommand::Script(ScriptCommand::Runtime(
+                        RuntimeCommand::Navigate { .. }
+                    ))
+                )
+        })
     }
 
+    pub(crate) fn has_host_navigation_for(&self, ticket_pair: (u64, u64)) -> bool {
+        let ticket = HostNavigationTicket {
+            project_epoch: ticket_pair.0,
+            request_id: ticket_pair.1,
+        };
+        self.items.iter().any(|queued| {
+            queued.host_navigation_ticket == Some(ticket)
+                && matches!(
+                    queued.command,
+                    QueuedSceneCommand::Script(ScriptCommand::Runtime(
+                        RuntimeCommand::Navigate { .. }
+                    ))
+                )
+        })
+    }
+
+    pub(crate) fn cancel_host_navigations(&mut self) {
+        self.items.retain(|queued| {
+            !(queued.host_requested
+                && matches!(
+                    queued.command,
+                    QueuedSceneCommand::Script(ScriptCommand::Runtime(
+                        RuntimeCommand::Navigate { .. }
+                    ))
+                ))
+        });
+    }
+
+    pub(crate) fn fail_queued_host_navigations(&mut self, error: &str) {
+        let mut failed_tickets = Vec::new();
+        self.items.retain(|queued| {
+            let is_host_nav = queued.host_requested
+                && matches!(
+                    queued.command,
+                    QueuedSceneCommand::Script(ScriptCommand::Runtime(
+                        RuntimeCommand::Navigate { .. }
+                    ))
+                );
+            if is_host_nav {
+                if let Some(ticket) = queued.host_navigation_ticket {
+                    failed_tickets.push((ticket.project_epoch, ticket.request_id));
+                }
+                false
+            } else {
+                true
+            }
+        });
+        for ticket_pair in failed_tickets {
+            self.record_host_navigation_failed(ticket_pair, error.to_owned());
+        }
+    }
+
+    pub(crate) fn record_host_navigation_installed(&mut self, ticket_pair: (u64, u64)) {
+        let ticket = HostNavigationTicket {
+            project_epoch: ticket_pair.0,
+            request_id: ticket_pair.1,
+        };
+        self.host_navigation_outcomes
+            .push_back(HostNavigationOutcome::Installed { ticket });
+    }
+
+    pub(crate) fn record_host_navigation_failed(
+        &mut self,
+        ticket_pair: (u64, u64),
+        error: impl Into<String>,
+    ) {
+        let ticket = HostNavigationTicket {
+            project_epoch: ticket_pair.0,
+            request_id: ticket_pair.1,
+        };
+        self.host_navigation_outcomes
+            .push_back(HostNavigationOutcome::Failed {
+                ticket,
+                error: error.into(),
+            });
+    }
+
+    pub(crate) fn take_host_navigation_outcome(
+        &mut self,
+        expected_pair: (u64, u64),
+    ) -> Option<Result<(), String>> {
+        let expected = HostNavigationTicket {
+            project_epoch: expected_pair.0,
+            request_id: expected_pair.1,
+        };
+        let mut found = None;
+        self.host_navigation_outcomes.retain(|outcome| {
+            let ticket = match outcome {
+                HostNavigationOutcome::Installed { ticket }
+                | HostNavigationOutcome::Failed { ticket, .. } => *ticket,
+            };
+            if ticket == expected && found.is_none() {
+                found = Some(match outcome {
+                    HostNavigationOutcome::Installed { .. } => Ok(()),
+                    HostNavigationOutcome::Failed { error, .. } => Err(error.clone()),
+                });
+                false
+            } else {
+                // Prune obsolete outcomes from superseded epochs or older request IDs.
+                ticket.project_epoch >= expected.project_epoch
+                    && !(ticket.project_epoch == expected.project_epoch
+                        && ticket.request_id < expected.request_id)
+            }
+        });
+        found
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pop_host_navigation_for_test(
+        &mut self,
+    ) -> Option<(
+        Option<(u64, u64)>,
+        crate::script::navigation::NavigationRequest,
+        crate::script::story::StoryProgram,
+    )> {
+        let idx = self.items.iter().position(|queued| {
+            queued.host_requested
+                && matches!(
+                    queued.command,
+                    QueuedSceneCommand::Script(ScriptCommand::Runtime(
+                        RuntimeCommand::Navigate { program: Some(_), .. }
+                    ))
+                )
+        })?;
+        let removed = self.items.remove(idx)?;
+        let ticket = removed
+            .host_navigation_ticket
+            .map(|t| (t.project_epoch, t.request_id));
+        match removed.command {
+            QueuedSceneCommand::Script(ScriptCommand::Runtime(RuntimeCommand::Navigate {
+                request,
+                program: Some(program),
+            })) => Some((ticket, request, *program)),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn enqueue(&mut self, command: ScriptCommand) -> u64 {
+        self.enqueue_body_with_ticket(QueuedSceneCommand::Script(command), false, None)
+    }
+
+    #[allow(dead_code)]
     pub(crate) fn enqueue_host(&mut self, command: ScriptCommand) -> u64 {
-        self.enqueue_body(QueuedSceneCommand::Script(command), true)
+        self.enqueue_body_with_ticket(QueuedSceneCommand::Script(command), true, None)
+    }
+
+    pub(crate) fn enqueue_host_navigation(
+        &mut self,
+        ticket_pair: (u64, u64),
+        command: ScriptCommand,
+    ) -> u64 {
+        let ticket = HostNavigationTicket {
+            project_epoch: ticket_pair.0,
+            request_id: ticket_pair.1,
+        };
+        self.enqueue_body_with_ticket(QueuedSceneCommand::Script(command), true, Some(ticket))
     }
 
     fn enqueue_body(&mut self, command: QueuedSceneCommand, host_requested: bool) -> u64 {
+        self.enqueue_body_with_ticket(command, host_requested, None)
+    }
+
+    fn enqueue_body_with_ticket(
+        &mut self,
+        command: QueuedSceneCommand,
+        host_requested: bool,
+        host_navigation_ticket: Option<HostNavigationTicket>,
+    ) -> u64 {
         let sequence = self.next_sequence;
         self.next_sequence = self
             .next_sequence
             .checked_add(1)
             .expect("script command sequence exhausted");
-        self.items
-            .push_back(SequencedScriptCommand { sequence, command, host_requested });
+        let provenance = (!host_requested)
+            .then(|| self.current_provenance.clone())
+            .flatten();
+        self.items.push_back(SequencedScriptCommand {
+            sequence,
+            command,
+            host_requested,
+            host_navigation_ticket,
+            provenance,
+        });
         sequence
     }
 
@@ -114,6 +314,7 @@ impl PendingScriptCommands {
         self.items.clear();
         self.queued_ui = 0;
         self.navigation_source = None;
+        self.current_provenance = None;
     }
 }
 
@@ -143,7 +344,7 @@ pub(crate) fn process_script_commands(mut redraw: crate::redraw::Redraw, mut ctx
         ctx.execution.pending_commands.clear();
         return;
     }
-    if !ctx.save_captures.is_empty() {
+    if !ctx.save_captures.is_empty() && !ctx.execution.pending_commands.has_host_navigation() {
         return;
     }
     let mut dependencies = ctx.dependencies;
@@ -198,6 +399,8 @@ pub(crate) fn process_script_commands(mut redraw: crate::redraw::Redraw, mut ctx
     let mut speaker_text = ui.speaker_text;
     let mut line_text = ui.line_text;
     let line_text_entity = ui.line_text_entity;
+    let mut stage_provenance = ctx.stage_provenance;
+    let mut stage_overrides = ctx.stage_overrides;
 
     // Cancellation is performed even while storage is busy or a failed story cannot step.
     if pending_script_commands.prepare_session_dispatch(&mut script_runtime) {
@@ -239,6 +442,17 @@ pub(crate) fn process_script_commands(mut redraw: crate::redraw::Redraw, mut ctx
         if matches!(pending_script_commands.items.front().map(|queued| &queued.command), Some(QueuedSceneCommand::Ui(_)))
             || (_ui_activities.is_none() && !crate::storage::storage_ready())
         {
+            if let hiraku_storage::RuntimeStorageStatus::Failed(ref storage_err) =
+                hiraku_storage::runtime_status()
+                && pending_script_commands.has_host_navigation()
+            {
+                let msg = format!("Persistent storage failed: {storage_err}");
+                pending_script_commands.fail_queued_host_navigations(&msg);
+                host_control.restart = crate::runtime_control::RestartState::Failed;
+                if host_control.last_error.is_none() {
+                    host_control.last_error = Some(msg);
+                }
+            }
             break;
         }
         // Inspect without consuming the command: its sequence and the caller
@@ -265,11 +479,26 @@ pub(crate) fn process_script_commands(mut redraw: crate::redraw::Redraw, mut ctx
                 Ok(false) => break,
                 Err(error) => {
                     crate::script::emit_script_diagnostic("failed to preload script:", &error);
-                    if matches!(
-                        pending_script_commands.dispatch_next().map(|queued| queued.command),
-                        Some(QueuedSceneCommand::Script(ScriptCommand::Runtime(RuntimeCommand::Navigate { program: Some(_), .. })))
-                    ) {
-                        host_control.restart = crate::runtime_control::RestartState::Failed;
+                    let popped = pending_script_commands.dispatch_next();
+                    if let Some(ref popped_cmd) = popped {
+                        if let Some(ticket) = popped_cmd.host_navigation_ticket {
+                            pending_script_commands.record_host_navigation_failed(
+                                (ticket.project_epoch, ticket.request_id),
+                                error.clone(),
+                            );
+                        }
+                        if matches!(
+                            popped_cmd.command,
+                            QueuedSceneCommand::Script(ScriptCommand::Runtime(
+                                RuntimeCommand::Navigate {
+                                    program: Some(_),
+                                    ..
+                                }
+                            ))
+                        ) {
+                            host_control.restart = crate::runtime_control::RestartState::Failed;
+                            host_control.last_error = Some(error.clone());
+                        }
                     }
                     pending_script_commands.navigation_source = None;
                     reject_navigation(&mut script_runtime);
@@ -300,8 +529,10 @@ pub(crate) fn process_script_commands(mut redraw: crate::redraw::Redraw, mut ctx
             && (voice_state.active.is_some() || !voice_state.concurrent.is_empty())
             && let Some(SequencedScriptCommand {
                 command: QueuedSceneCommand::Script(front),
+                host_requested,
                 ..
             }) = pending_script_commands.items.front()
+            && !*host_requested
         {
             let blocks_for_voice = match front {
                 ScriptCommand::Audio(AudioCommand::PlayVoice { character, .. }) => {
@@ -321,6 +552,10 @@ pub(crate) fn process_script_commands(mut redraw: crate::redraw::Redraw, mut ctx
         let Some(queued) = pending_script_commands.dispatch_next() else {
             break;
         };
+        let cmd_provenance = queued.provenance;
+        let host_nav_ticket = queued
+            .host_navigation_ticket
+            .map(|t| (t.project_epoch, t.request_id));
         redraw.request();
         let QueuedSceneCommand::Script(mut command) = queued.command else { unreachable!("pending UI preparation stays queued") };
         if !user_settings.screen_effects { crate::display::suppress_transition(&mut command); }
@@ -410,9 +645,58 @@ pub(crate) fn process_script_commands(mut redraw: crate::redraw::Redraw, mut ctx
                 }
             }
             ScriptCommand::Stage(StageCommand::SetActorDepth { id, depth }) => {
+                if let (Some(table), Some(prov)) =
+                    (stage_provenance.as_deref_mut(), cmd_provenance.clone())
+                {
+                    table.set(
+                        crate::stage_inspect::StageInspectTarget::Character { id: id.clone() },
+                        prov,
+                    );
+                }
                 shared_state.0.actor_depths.insert(id, depth);
             }
             ScriptCommand::Stage(StageCommand::Spatial(command)) => {
+                if let Some(table) = stage_provenance.as_deref_mut() {
+                    match &command {
+                        crate::stage::runtime::StageRuntimeCommand::Open { .. } => {
+                            table.clear_spatial_stage();
+                            if let Some(prov) = cmd_provenance.clone() {
+                                table.set(
+                                    crate::stage_inspect::StageInspectTarget::StageCamera,
+                                    prov,
+                                );
+                            }
+                        }
+                        crate::stage::runtime::StageRuntimeCommand::Close { .. } => {
+                            table.clear_spatial_stage();
+                        }
+                        crate::stage::runtime::StageRuntimeCommand::Camera { .. } => {
+                            if let Some(prov) = cmd_provenance.clone() {
+                                table.set(
+                                    crate::stage_inspect::StageInspectTarget::StageCamera,
+                                    prov,
+                                );
+                            }
+                        }
+                        crate::stage::runtime::StageRuntimeCommand::Place { actor, anchor, .. } => {
+                            if let Some(prov) = cmd_provenance.clone() {
+                                table.set(
+                                    crate::stage_inspect::StageInspectTarget::Character {
+                                        id: actor.clone(),
+                                    },
+                                    prov.clone(),
+                                );
+                                table.set(
+                                    crate::stage_inspect::StageInspectTarget::StageAnchor {
+                                        id: anchor.clone(),
+                                    },
+                                    prov,
+                                );
+                            }
+                        }
+                        _ => {}
+                    }
+                }
                 if let Err(error) = crate::stage::runtime::StageSnapshot::apply(
                     &mut shared_state.0.spatial_stage,
                     command,
@@ -450,12 +734,38 @@ pub(crate) fn process_script_commands(mut redraw: crate::redraw::Redraw, mut ctx
                     *path = definition.path.clone();
                     video.layout = definition.layout;
                 }
+                let provenance_update = match &picture {
+                    pictures::PictureCommand::Clear => Some(None),
+                    pictures::PictureCommand::Show { id, .. }
+                    | pictures::PictureCommand::Transform { id, .. }
+                    | pictures::PictureCommand::Pivot { id, .. } => {
+                        let target = if id == "Backgrounds" {
+                            crate::stage_inspect::StageInspectTarget::Background
+                        } else {
+                            crate::stage_inspect::StageInspectTarget::Picture { id: id.clone() }
+                        };
+                        Some(Some(target))
+                    }
+                    _ => None,
+                };
                 let crate::state::SceneSnapshotData { pictures, clips, .. } = &mut *shared_state.0;
                 if let Err(error) =
                     pictures::apply_picture_command_with_clips(pictures, clips, picture)
                 {
                     fail_runtime(&mut script_runtime, &mut pending_script_commands, "picture command failed", &error);
                     return;
+                }
+                if let Some(update) = provenance_update
+                    && let Some(table) = stage_provenance.as_deref_mut()
+                {
+                    match update {
+                        None => table.clear_pictures_and_background(),
+                        Some(target) => {
+                            if let Some(prov) = cmd_provenance {
+                                table.set(target, prov);
+                            }
+                        }
+                    }
                 }
             }
             ScriptCommand::Runtime(RuntimeCommand::InputMode(mut mode)) => {
@@ -480,6 +790,11 @@ pub(crate) fn process_script_commands(mut redraw: crate::redraw::Redraw, mut ctx
                 fade,
                 animation_id,
             }) => {
+                if let (Some(table), Some(prov)) =
+                    (stage_provenance.as_deref_mut(), cmd_provenance.clone())
+                {
+                    table.set(crate::stage_inspect::StageInspectTarget::Background, prov);
+                }
                 let current_background = shared_state
                     .0
                     .background
@@ -732,6 +1047,7 @@ pub(crate) fn process_script_commands(mut redraw: crate::redraw::Redraw, mut ctx
                 &mut commands,
                 &asset_server,
                 &images,
+                render_assets.uploaded_images.as_deref(),
                 &ui_fonts,
                 &ui_style,
                 &mut screen_state,
@@ -790,6 +1106,16 @@ pub(crate) fn process_script_commands(mut redraw: crate::redraw::Redraw, mut ctx
                 transition,
                 animation_id,
             }) => {
+                if let (Some(table), Some(prov)) =
+                    (stage_provenance.as_deref_mut(), cmd_provenance.clone())
+                {
+                    table.set(
+                        crate::stage_inspect::StageInspectTarget::Character {
+                            id: actor_id.clone(),
+                        },
+                        prov,
+                    );
+                }
                 let hidden = !actor_motion::has_owner(&stage, &actor_id);
                 actor_motion::start(
                     &mut shared_state.0.actor_motions,
@@ -961,6 +1287,16 @@ pub(crate) fn process_script_commands(mut redraw: crate::redraw::Redraw, mut ctx
                     fail_runtime(&mut script_runtime, &mut pending_script_commands, "character missing", &format!("character `{character_name}` not found in catalog"));
                     return;
                 };
+                if let (Some(table), Some(prov)) =
+                    (stage_provenance.as_deref_mut(), cmd_provenance.clone())
+                {
+                    table.set(
+                        crate::stage_inspect::StageInspectTarget::Character {
+                            id: actor_id.clone(),
+                        },
+                        prov,
+                    );
+                }
                 if character.kind != crate::character::CharacterKind::Layered2d {
                     if character.kind == crate::character::CharacterKind::Gltf
                         && let Err(message) = character.resolve_gltf_poses(&expressions)
@@ -1262,8 +1598,24 @@ pub(crate) fn process_script_commands(mut redraw: crate::redraw::Redraw, mut ctx
                 let mut next_story = match prepared {
                     Ok(story) => story,
                     Err(error) => {
+                        if let Some(ticket) = host_nav_ticket {
+                            pending_script_commands
+                                .record_host_navigation_failed(ticket, error.clone());
+                        }
                         if host_restart {
                             host_control.restart = crate::runtime_control::RestartState::Failed;
+                            host_control.last_error = Some(error.clone());
+                            if host_control.diagnostics.is_empty() {
+                                host_control.diagnostics.push(
+                                    crate::runtime_control::RuntimeDiagnostic {
+                                        path: target.clone(),
+                                        span: None,
+                                        line: None,
+                                        column: None,
+                                        message: error.clone(),
+                                    },
+                                );
+                            }
                         }
                         crate::script::emit_script_diagnostic(
                             &format!("failed to navigate to HKS script `{target}`:"),
@@ -1318,12 +1670,26 @@ pub(crate) fn process_script_commands(mut redraw: crate::redraw::Redraw, mut ctx
                         }
                     }
                     if let Err(error) = script_runtime.cancel_pending_requests() {
+                        if let Some(ticket) = host_nav_ticket {
+                            pending_script_commands
+                                .record_host_navigation_failed(ticket, error.clone());
+                        }
+                        if host_restart {
+                            host_control.restart = crate::runtime_control::RestartState::Failed;
+                            host_control.last_error = Some(error.clone());
+                        }
                         fail_runtime(&mut script_runtime, &mut pending_script_commands, "navigation cancellation failed", &error);
                         return;
                     }
                 }
 
                 if navigation.reset != NavigationReset::None {
+                    if let Some(table) = stage_provenance.as_deref_mut() {
+                        table.clear();
+                    }
+                    if let Some(ovr) = stage_overrides.as_deref_mut() {
+                        ovr.clear_all();
+                    }
                     script_runtime.composition = crate::scene::composition::CompositionState::Idle;
                     finish_all_voices(&mut commands, &mut animations, &mut voice_state);
                     clear_overlay_ui(&mut commands, &mut overlay_state);
@@ -1411,6 +1777,9 @@ pub(crate) fn process_script_commands(mut redraw: crate::redraw::Redraw, mut ctx
                     .unwrap_or_else(|| target.clone());
                 script_runtime.current_script = Some(target);
                 script_runtime.schedule_entry_capture(entry_script);
+                if let Some(ticket) = host_nav_ticket {
+                    pending_script_commands.record_host_navigation_installed(ticket);
+                }
                 redraw.request();
                 frontend.runtime_started = true;
                 frontend.notice = None;

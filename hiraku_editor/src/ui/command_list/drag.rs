@@ -1,4 +1,11 @@
 use super::*;
+use bevy::ecs::system::SystemParam;
+
+#[derive(SystemParam)]
+pub(super) struct PausedJumpParams<'w> {
+    playback: Option<Res<'w, ViewportPlaybackState>>,
+    preview_req: MessageWriter<'w, PreviewLaunchRequest>,
+}
 
 pub(super) fn on_block_divider_press(
     mut press: On<PointerPress>,
@@ -84,12 +91,12 @@ pub(super) fn on_command_row_press(
     windows: Query<&Window, With<PrimaryWindow>>,
     q_panel: Query<(&ComputedNode, &UiGlobalTransform), With<CommandListPanelRoot>>,
     time: Res<Time>,
+    mut jump: PausedJumpParams,
     mut sync: ResMut<CommandListSyncState>,
     mut drag: ResMut<CommandDragState>,
     mut seam: ResMut<CommandSeamAddState>,
     mut ctx_menu: ResMut<CommandContextMenuState>,
     mut project: ResMut<EditorProject>,
-    mut preview_req: MessageWriter<PreviewLaunchRequest>,
     mut redraw: MessageWriter<RequestRedraw>,
 ) {
     let Ok(row) = rows.get(press.event_target()) else {
@@ -97,6 +104,7 @@ pub(super) fn on_command_row_press(
     };
     if press.button == PointerButton::Secondary {
         drag.active = None;
+        drag.pending_paused_jump = None;
         seam.hovered_row = None;
         seam.seam_hovered = false;
         seam.alpha = 0.0;
@@ -133,23 +141,37 @@ pub(super) fn on_command_row_press(
             .last_row_click
             .is_some_and(|(prev_idx, prev_t)| prev_idx == row.command_index && (now - prev_t) < 0.36);
 
+        let is_paused = jump.playback.as_deref().is_some_and(|p| p.paused);
+        let playable_jump_target = project.active_tab.clone().and_then(|path| {
+            let doc = project.documents.get(&path)?;
+            if doc.is_ui_script || crate::model::graph::is_library_module(&doc.source) {
+                return None;
+            }
+            let target_line = doc.commands.get(row.command_index).map(|c| c.line);
+            Some((path, target_line))
+        });
+
         project.select_command(Some(row.command_index));
         if is_double_click {
             sync.last_row_click = None;
             drag.active = None;
-            if let Some(path) = project.active_tab.clone()
-                && let Some(doc) = project.documents.get(&path)
-                && !doc.is_ui_script
-                && !crate::model::graph::is_library_module(&doc.source)
-            {
-                let target_line = doc.commands.get(row.command_index).map(|c| c.line);
-                preview_req.write(PreviewLaunchRequest {
+            drag.pending_paused_jump = None;
+            if let Some((path, target_line)) = playable_jump_target {
+                jump.preview_req.write(PreviewLaunchRequest {
+                    origin_project_root: project.root.clone(),
+                    origin_project_epoch: project.session_id,
                     script_path: Some(path),
                     target_line,
+                    preserve_pause: is_paused,
                 });
             }
         } else {
             sync.last_row_click = Some((row.command_index, now));
+            drag.pending_paused_jump = if is_paused {
+                playable_jump_target
+            } else {
+                None
+            };
             if project.search_query.trim().is_empty()
                 && let Some(cursor_pos) = windows.single().ok().and_then(Window::cursor_position)
                 && let Some(doc) = project.active_doc()
@@ -217,6 +239,7 @@ pub(super) fn update_command_list_drag(
     mouse: Res<ButtonInput<MouseButton>>,
     keys: Res<ButtonInput<KeyCode>>,
     windows: Query<&Window, With<PrimaryWindow>>,
+    mut jump: PausedJumpParams,
     mut project: ResMut<EditorProject>,
     mut sync: ResMut<CommandListSyncState>,
     mut drag: ResMut<CommandDragState>,
@@ -305,8 +328,25 @@ pub(super) fn update_command_list_drag(
             }
         };
 
-    let Some(active) = drag.active.as_mut() else {
+    let CommandDragState {
+        active: drag_active,
+        pending_paused_jump,
+    } = &mut *drag;
+    let Some(active) = drag_active.as_mut() else {
         hide_overlays(&mut q_indicator, &mut q_ghost);
+        if !mouse.pressed(MouseButton::Left)
+            && let Some((path, target_line)) = pending_paused_jump.take()
+            && jump.playback.as_deref().is_some_and(|p| p.paused)
+        {
+            jump.preview_req.write(PreviewLaunchRequest {
+                origin_project_root: project.root.clone(),
+                origin_project_epoch: project.session_id,
+                script_path: Some(path),
+                target_line,
+                preserve_pause: true,
+            });
+            redraw.write(RequestRedraw);
+        }
         return;
     };
 
@@ -316,7 +356,8 @@ pub(super) fn update_command_list_drag(
         || project.active_tab.as_deref() != Some(active.source_tab.as_str());
     if cancelled {
         let was_dragging = active.is_dragging;
-        drag.active = None;
+        *drag_active = None;
+        *pending_paused_jump = None;
         hide_overlays(&mut q_indicator, &mut q_ghost);
         if was_dragging {
             restore_rows(&mut q_rows);
@@ -329,7 +370,19 @@ pub(super) fn update_command_list_drag(
 
     if !active.is_dragging {
         if !mouse.pressed(MouseButton::Left) {
-            drag.active = None;
+            *drag_active = None;
+            if let Some((path, target_line)) = pending_paused_jump.take()
+                && jump.playback.as_deref().is_some_and(|p| p.paused)
+            {
+                jump.preview_req.write(PreviewLaunchRequest {
+                    origin_project_root: project.root.clone(),
+                    origin_project_epoch: project.session_id,
+                    script_path: Some(path),
+                    target_line,
+                    preserve_pause: true,
+                });
+                redraw.write(RequestRedraw);
+            }
             return;
         }
         let Some(cursor) = cursor_pos else {
@@ -339,6 +392,7 @@ pub(super) fn update_command_list_drag(
             return;
         }
         active.is_dragging = true;
+        *pending_paused_jump = None;
         sync.last_row_click = None;
         if let Ok(mut text) = q_ghost_text.single_mut() {
             text.0 = truncate_display(&active.summary, 42);
@@ -492,7 +546,9 @@ pub(super) fn animate_playing_command_pulse(
 pub(super) fn on_search_hit_press(
     mut press: On<PointerPress>,
     hits: Query<&SearchResultRow>,
+    playback: Option<Res<ViewportPlaybackState>>,
     mut project: ResMut<EditorProject>,
+    mut preview_req: MessageWriter<PreviewLaunchRequest>,
 ) {
     if press.button != PointerButton::Primary {
         return;
@@ -501,6 +557,20 @@ pub(super) fn on_search_hit_press(
         if let Some(idx) = hit.command_index {
             project.open_script(&hit.path);
             project.select_command(Some(idx));
+            if playback.as_deref().is_some_and(|p| p.paused)
+                && let Some(doc) = project.documents.get(&hit.path)
+                && !doc.is_ui_script
+                && !crate::model::graph::is_library_module(&doc.source)
+            {
+                let target_line = doc.commands.get(idx).map(|c| c.line).or(hit.line);
+                preview_req.write(PreviewLaunchRequest {
+                    origin_project_root: project.root.clone(),
+                    origin_project_epoch: project.session_id,
+                    script_path: Some(hit.path.clone()),
+                    target_line,
+                    preserve_pause: true,
+                });
+            }
         } else {
             project.focus_playing(&hit.path, hit.line);
         }

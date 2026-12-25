@@ -43,7 +43,10 @@ pub use overlay::{
     clamp_overlay, dismiss_overlay, overlay_viewport,
 };
 pub use pill_badges::{PillBadgeSpec, PillTone, spawn_pill_badge};
-pub use popover::{PopoverPlacement, compute_popover_position, spawn_anchored_popover};
+pub use popover::{
+    ColorPanelPopover, PopoverPlacement, color_panel_popover_size, compute_popover_position,
+    spawn_anchored_popover, spawn_color_panel_popover,
+};
 pub use property_form::{
     AutocompleteContext, BoolToggleStyle, PickerKind, PropertyBinding, PropertyControl,
     PropertyEdit, PropertyEdited, PropertyForm, PropertyFormState, PropertyKey,
@@ -68,6 +71,17 @@ pub use tokens::{
     ThemeTokenManaged, WidgetStyle,
 };
 pub use value_controls::{NumberConstraints, validate_number_raw};
+pub use hiraku_petals::{
+    ColorPanelCancelled, ColorPanelChange, PetalsColorPanel, PetalsColorPanelParts,
+    PetalsColorPanelProps, PetalsColorPanelState, PetalsColorSwatch, PetalsColorSwatchParts, PetalsColorSwatchProps,
+    PetalsColorSwatchState, PetalsDragValue, PetalsDragValueProps, PetalsScalarInput,
+    PetalsScalarInputProps, PetalsScalarParts, PetalsScalarText, ScalarDragState,
+    ScalarDraftChanged, ScalarEditCancelled, ScalarEditMode, ScalarInputConfig, ScalarPrefixAccent,
+    ScalarValueChange, clean_scalar_float, compute_scalar_drag_value, display_to_rgba_channel,
+    format_color_hex, format_scalar_value, is_scalar_input_active, parse_color_hex,
+    parse_scalar_text, rgba_channel_to_display, spawn_color_panel, spawn_color_swatch,
+    spawn_scalar_input, sync_color_panel, sync_color_swatch, sync_scalar_input,
+};
 
 use crate::ui::multi_window::DialogOpenUpdateSet;
 use bevy::prelude::*;

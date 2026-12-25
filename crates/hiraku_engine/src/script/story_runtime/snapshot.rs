@@ -200,7 +200,10 @@ impl StoryRuntime {
     /// Queued events and in-flight native IO are transient; a checkpoint taken
     /// now would lose them. Callers retry once the story settles.
     pub(crate) fn at_snapshot_boundary(&self) -> bool {
-        self.pending.is_empty() && self.restored_events.is_empty() && !self.has_pending_native_io()
+        self.pending.is_empty()
+            && self.restored_events.is_empty()
+            && !self.has_pending_native_io()
+            && self.deferred_main_event.is_none()
             && !self.active_task_effects.values().any(|effects|
                 effects.values().any(|effect| matches!(effect, StoryEffect::Composition(_))))
     }
@@ -539,6 +542,11 @@ impl StoryRuntime {
             execution,
             host,
             pending: VecDeque::new(),
+            effect_provenance: BTreeMap::new(),
+            last_event_provenance: None,
+            paused_line_barrier: None,
+            paused_barrier_reached: false,
+            deferred_main_event: None,
             restored_events,
             active_task_effects: snapshot.active_task_effects,
             next_effect_instance: snapshot.next_effect_instance,
@@ -722,6 +730,11 @@ impl StoryRuntime {
             host,
             restored_events: VecDeque::new(),
             pending: VecDeque::new(),
+            effect_provenance: BTreeMap::new(),
+            last_event_provenance: None,
+            paused_line_barrier: None,
+            paused_barrier_reached: false,
+            deferred_main_event: None,
             active_task_effects: BTreeMap::new(),
             next_effect_instance: entry.next_effect_instance.0,
             effect_routes: BTreeMap::new(),

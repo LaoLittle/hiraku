@@ -19,6 +19,21 @@ use std::{
 #[derive(Default)]
 pub(crate) struct ProjectCatalogs(Mutex<BTreeMap<String, Arc<ProjectCatalog>>>);
 
+impl ProjectCatalogs {
+    /// Hydrates and caches the `ProjectCatalog` for `snapshot.root_prefix` directly from an
+    /// already-captured [`crate::vfs::VfsCompileSnapshot`] without performing any additional VFS
+    /// directory listings or file reads.
+    pub(crate) fn seed_from_compile_snapshot(
+        &self,
+        snapshot: &crate::vfs::VfsCompileSnapshot,
+    ) -> Result<(), String> {
+        let project = read_catalog_from_snapshot(snapshot)?;
+        let mut catalogs = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        catalogs.insert(snapshot.root_prefix.clone(), project);
+        Ok(())
+    }
+}
+
 impl std::fmt::Debug for ProjectCatalogs {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ProjectCatalogs").finish_non_exhaustive()
@@ -92,6 +107,44 @@ fn catalog(vfs: &HdpVfs, path: &str) -> Result<Arc<ProjectCatalog>, String> {
     let project = read_catalog(vfs, root)?;
     catalogs.insert(root.to_owned(), project.clone());
     Ok(project)
+}
+
+fn read_catalog_from_snapshot(
+    snapshot: &crate::vfs::VfsCompileSnapshot,
+) -> Result<Arc<ProjectCatalog>, String> {
+    if let Some(bytes) = snapshot.bundle_bytes.as_deref() {
+        let precompiled = Arc::new(load_bytecode_bundle(bytes, &snapshot.root_prefix)?);
+        let story = StoryIndex::new(&[])?;
+        return Ok(Arc::new(ProjectCatalog {
+            sources: Vec::new(),
+            story,
+            precompiled: Some(precompiled),
+            entries: Default::default(),
+            ui_entries: Default::default(),
+            full: OnceLock::new(),
+        }));
+    }
+    let mut sources = Vec::with_capacity(snapshot.hks_files.len());
+    for (path, bytes) in &snapshot.hks_files {
+        let source = std::str::from_utf8(bytes)
+            .map_err(|err| format!("file is not valid UTF-8 (`{path}`): {err}"))?
+            .to_owned();
+        sources.push(ScriptSource {
+            path: path.clone(),
+            namespace: None,
+            source,
+        });
+    }
+    sources.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+    let story = StoryIndex::new(&sources)?;
+    Ok(Arc::new(ProjectCatalog {
+        sources,
+        story,
+        precompiled: None,
+        entries: Default::default(),
+        ui_entries: Default::default(),
+        full: OnceLock::new(),
+    }))
 }
 
 fn read_catalog(vfs: &HdpVfs, root: &str) -> Result<Arc<ProjectCatalog>, String> {

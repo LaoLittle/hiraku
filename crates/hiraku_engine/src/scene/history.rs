@@ -10,6 +10,10 @@ pub(crate) fn capture_checkpoint(
     screens: Option<Res<super::ScreenUiState>>,
     commands: Option<Res<super::PendingScriptCommands>>,
     settings: Option<Res<super::UserSettings>>,
+    vfs: Option<Res<crate::vfs::VfsResource>>,
+    exit_policy: Option<Res<crate::runtime_control::RuntimeExitPolicy>>,
+    stage_provenance: Option<Res<crate::stage_inspect::StageProvenanceTable>>,
+    mut host_checkpoints: Option<ResMut<crate::runtime_control::HostCheckpointCache>>,
     mut history: ResMut<DialogueHistoryState>,
     mut redraw: crate::redraw::Redraw,
 ) {
@@ -32,10 +36,27 @@ pub(crate) fn capture_checkpoint(
     {
         return;
     }
+    let host_cache_target = if host_checkpoints.is_some()
+        && vfs.is_some()
+        && exit_policy.as_deref() == Some(&crate::runtime_control::RuntimeExitPolicy::NotifyHost)
+        && !story.has_active_calls()
+    {
+        runtime
+            .current_script
+            .as_deref()
+            .zip(story.current_line().filter(|&line| line > 0))
+    } else {
+        None
+    };
     let history_end = history.records.last().map_or(0, |r| r.id);
     // Even projects without a backlog can mark scenes and revisit decisions.
-    // A plain, unlogged line needs no VM/scene allocation.
-    let capture = choice || history.seek.armed || history.seek.origin_armed || !history.records.is_empty();
+    // A plain, unlogged line needs no VM/scene allocation unless host-side
+    // checkpoint caching is active (e.g. embedded editor fast line jumping).
+    let capture = choice
+        || history.seek.armed
+        || history.seek.origin_armed
+        || !history.records.is_empty()
+        || host_cache_target.is_some();
     let checkpoint = if capture {
         match crate::script::story::capture_runtime_save(&runtime, &scene) {
             Ok(save) => Some(save),
@@ -57,7 +78,33 @@ pub(crate) fn capture_checkpoint(
             record.checkpoint = Some(save.clone());
         }
         if point {
-            history.push_seek_point(save);
+            history.push_seek_point(save.clone());
+        }
+        if let Some((script, line)) = host_cache_target
+            && let Some(vfs) = vfs.as_deref()
+            && let Some(cache) = host_checkpoints.as_deref_mut()
+        {
+            let cached_save = if point {
+                history.seek.points.last().cloned().unwrap_or(save)
+            } else {
+                save
+            };
+            let seek_points = history.seek.prefix(cached_save.seek_cursor.count);
+            let event_count = runtime.story().map_or(0, |s| s.event_count());
+            cache.record_from_history(
+                &vfs.0,
+                script,
+                line,
+                event_count,
+                runtime.replay.as_ref(),
+                cached_save,
+                &history.entries,
+                &history.records,
+                seek_points,
+                stage_provenance
+                    .as_deref()
+                    .map_or_else(Default::default, |table| table.snapshot_entries()),
+            );
         }
     }
     redraw.request();
@@ -273,5 +320,58 @@ mod tests {
             restored.export_global("alice.score").expect("export score"),
             Some(hiraku_script::Value::Int(2))
         );
+    }
+
+    #[test]
+    fn host_checkpoint_cache_records_only_under_notify_host_policy() {
+        for (policy, should_cache) in [
+            (crate::runtime_control::RuntimeExitPolicy::ExitApplication, false),
+            (crate::runtime_control::RuntimeExitPolicy::NotifyHost, true),
+        ] {
+            let code = crate::script::story::compile_story_bytecode("alice.hks", "\"Ready\"\n\"Next\"")
+                .expect("compile story");
+            let mut story = crate::script::story::StoryRuntime::new(code).expect("story");
+            while let Some(event) = story.step().expect("step") {
+                if matches!(event, crate::script::story::StoryRuntimeEvent::Wait(_)) {
+                    break;
+                }
+            }
+            let request = ScriptRequestId(1);
+            let mut runtime = ScriptRuntimeState::default();
+            runtime.start_story(story);
+            runtime.current_script = Some("alice.hks".into());
+            runtime.story_mut().unwrap().bind_boundary_request(request).unwrap();
+            let mut app = App::new();
+            app.insert_resource(runtime)
+                .init_resource::<DialogueHistoryState>()
+                .init_resource::<SceneSharedState>()
+                .insert_resource(crate::vfs::VfsResource(
+                    crate::vfs::HdpVfs::new("unused").into(),
+                ))
+                .insert_resource(policy)
+                .init_resource::<crate::runtime_control::HostCheckpointCache>()
+                .insert_resource(DialogueState {
+                    waiting: Some(PendingDialogueAdvance {
+                        animation_id: None,
+                        request: Some(request),
+                    }),
+                    ..default()
+                })
+                .add_systems(Update, capture_checkpoint);
+            app.update();
+            let cache = app
+                .world()
+                .resource::<crate::runtime_control::HostCheckpointCache>();
+            let replay = app
+                .world()
+                .resource::<ScriptRuntimeState>()
+                .replay
+                .as_ref();
+            assert_eq!(
+                cache.best_at_or_before("alice.hks", 1, replay).is_some(),
+                should_cache,
+                "unexpected cache state for policy {policy:?}"
+            );
+        }
     }
 }

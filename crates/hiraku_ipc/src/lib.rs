@@ -9,8 +9,10 @@ pub mod transport;
 pub use error::IpcError;
 pub use protocol::{
     HostToRunner, IPC_PROTOCOL_VERSION, IpcAction, IpcLogLevel, IpcPointerPhase, IpcRestartState,
-    IpcRuntimeControl, IpcRuntimeDiagnostic, IpcRuntimeStatus, IpcScrollUnit, RunnerToHost,
-    SharedPixelFormat, SharedSurfaceBackend, SharedSurfaceHandle,
+    IpcRuntimeControl, IpcRuntimeDiagnostic, IpcRuntimeStatus, IpcScrollUnit, IpcSeekOutcome,
+    IpcStageCamera3dSnapshot, IpcStageEditCommand, IpcStageInspectElement,
+    IpcStageInspectSnapshot, IpcStageInspectTarget, IpcStagePickResult, IpcStageProvenance,
+    RunnerToHost, SharedPixelFormat, SharedSurfaceBackend, SharedSurfaceHandle,
 };
 pub use shared_surface::{
     ExportedSharedSurface, ImportedSharedSurface, SHARED_TEXTURE_USAGES, detect_preferred_backend,

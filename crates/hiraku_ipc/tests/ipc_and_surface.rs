@@ -8,8 +8,11 @@ use hiraku_ipc::detect_preferred_backend;
 use hiraku_ipc::{
     ExportedSharedSurface, HostToRunner, IPC_PROTOCOL_VERSION, ImportedSharedSurface, IpcAction,
     IpcConnection, IpcEndpoint, IpcLogLevel, IpcPointerPhase, IpcRestartState, IpcRuntimeControl,
-    IpcRuntimeDiagnostic, IpcRuntimeStatus, IpcScrollUnit, IpcServer, RunnerToHost,
-    SharedPixelFormat, SharedSurfaceBackend, SharedSurfaceHandle, generate_auth_token,
+    IpcRuntimeDiagnostic, IpcRuntimeStatus, IpcScrollUnit, IpcSeekOutcome, IpcServer,
+    IpcStageCamera3dSnapshot, IpcStageEditCommand, IpcStageInspectElement,
+    IpcStageInspectSnapshot, IpcStageInspectTarget, IpcStagePickResult, IpcStageProvenance,
+    RunnerToHost, SharedPixelFormat, SharedSurfaceBackend, SharedSurfaceHandle,
+    generate_auth_token,
 };
 
 #[test]
@@ -41,7 +44,7 @@ fn endpoint_cli_roundtrip_and_validation() {
 
 #[test]
 fn protocol_serialization_roundtrip() {
-    assert_eq!(IPC_PROTOCOL_VERSION, 2);
+    assert_eq!(IPC_PROTOCOL_VERSION, 4);
     let mut overlay_files = BTreeMap::new();
     overlay_files.insert("scripts/test.hks".to_string(), b"label start\n".to_vec());
     let mut overlay_redirects = BTreeMap::new();
@@ -52,25 +55,45 @@ fn protocol_serialization_roundtrip() {
             protocol_version: IPC_PROTOCOL_VERSION,
             token: generate_auth_token(),
         },
-        HostToRunner::RuntimeControl(IpcRuntimeControl::RestartSavedProject),
-        HostToRunner::RuntimeControl(IpcRuntimeControl::SwitchProjectWithStorage {
-            root: PathBuf::from("/tmp/proj"),
-            storage_root: Some(PathBuf::from("/tmp/temp")),
-        }),
-        HostToRunner::RuntimeControl(IpcRuntimeControl::PlayScript {
-            path: "startup.hks".into(),
-        }),
-        HostToRunner::RuntimeControl(IpcRuntimeControl::PlayScriptAtLine {
-            path: "scripts/scene1.hks".into(),
-            line: 42,
-        }),
-        HostToRunner::RuntimeControl(IpcRuntimeControl::RestartWithOverlay {
-            overlay_files,
-            overlay_redirects,
-            overlay_deleted: BTreeSet::from(["scripts/old.hks".into()]),
-            entry_script: Some("scripts/test.hks".into()),
-            target_line: Some(10),
-        }),
+        HostToRunner::RuntimeControl {
+            request_id: 1,
+            project_epoch: 1,
+            command: IpcRuntimeControl::RestartSavedProject,
+        },
+        HostToRunner::RuntimeControl {
+            request_id: 2,
+            project_epoch: 2,
+            command: IpcRuntimeControl::SwitchProjectWithStorage {
+                root: PathBuf::from("/tmp/proj"),
+                storage_root: Some(PathBuf::from("/tmp/temp")),
+            },
+        },
+        HostToRunner::RuntimeControl {
+            request_id: 3,
+            project_epoch: 2,
+            command: IpcRuntimeControl::PlayScript {
+                path: "startup.hks".into(),
+            },
+        },
+        HostToRunner::RuntimeControl {
+            request_id: 4,
+            project_epoch: 2,
+            command: IpcRuntimeControl::PlayScriptAtLine {
+                path: "scripts/scene1.hks".into(),
+                line: 42,
+            },
+        },
+        HostToRunner::RuntimeControl {
+            request_id: 5,
+            project_epoch: 2,
+            command: IpcRuntimeControl::RestartWithOverlay {
+                overlay_files,
+                overlay_redirects,
+                overlay_deleted: BTreeSet::from(["scripts/old.hks".into()]),
+                entry_script: Some("scripts/test.hks".into()),
+                target_line: Some(10),
+            },
+        },
         HostToRunner::SetPaused(true),
         HostToRunner::StepFrame,
         HostToRunner::PointerInput {
@@ -86,10 +109,55 @@ fn protocol_serialization_roundtrip() {
         HostToRunner::ActionInput(IpcAction::NextDialogue),
         HostToRunner::ActionInput(IpcAction::Choice(2)),
         HostToRunner::ActionInput(IpcAction::FastForwardHeld(true)),
+        HostToRunner::StageEdit {
+            project_epoch: 2,
+            command: IpcStageEditCommand::PickAt {
+                request_id: 99,
+                uv: [0.4, 0.6],
+            },
+        },
+        HostToRunner::StageEdit {
+            project_epoch: 2,
+            command: IpcStageEditCommand::SetTransform2dOverride {
+                target: IpcStageInspectTarget::Character {
+                    id: "alice".into(),
+                },
+                position_norm: Some([0.5, 0.65]),
+                offset_px: Some([12.0, -8.0]),
+                scale: Some(1.15),
+                rotation_deg: Some(-5.0),
+            },
+        },
+        HostToRunner::StageEdit {
+            project_epoch: 2,
+            command: IpcStageEditCommand::SetTransform3dOverride {
+                target: IpcStageInspectTarget::StageAnchor {
+                    id: "podium".into(),
+                },
+                world_pos: Some([1.0, 0.0, -2.5]),
+                world_rot_quat: Some([0.0, 0.0, 0.0, 1.0]),
+                world_scale: Some([1.0, 1.0, 1.0]),
+            },
+        },
+        HostToRunner::StageEdit {
+            project_epoch: 2,
+            command: IpcStageEditCommand::ClearTransformOverride { target: None },
+        },
+        HostToRunner::StageEdit {
+            project_epoch: 2,
+            command: IpcStageEditCommand::SetEditOverlayFlags {
+                show_3d_grid: true,
+                show_3d_anchors: true,
+            },
+        },
         HostToRunner::AckFrame {
             surface_generation: 3,
             slot: 1,
             frame_seq: 7,
+        },
+        HostToRunner::SurfaceImportFailed {
+            generation: 3,
+            reason: "synthetic IOSurfaceLookup failure".into(),
         },
         HostToRunner::Shutdown,
     ];
@@ -104,6 +172,29 @@ fn protocol_serialization_roundtrip() {
         RunnerToHost::Ready {
             pid: 12345,
             backend: SharedSurfaceBackend::MacOsIoSurface,
+        },
+        RunnerToHost::ProjectApplied {
+            request_id: 2,
+            project_epoch: 2,
+            active_root: PathBuf::from("/tmp/proj"),
+            storage_root: Some(PathBuf::from("/tmp/temp")),
+            entry_script: "boot.hks".into(),
+            canvas_size: [1920, 1080],
+        },
+        RunnerToHost::ProjectSwitchFailed {
+            request_id: 3,
+            failed_project_epoch: 3,
+            active_project_epoch: 2,
+            active_root: PathBuf::from("/tmp/proj"),
+            active_storage_root: Some(PathBuf::from("/tmp/temp")),
+            error: "syntax error in boot.hks".into(),
+            diagnostics: vec![IpcRuntimeDiagnostic {
+                path: "boot.hks".into(),
+                span: Some([0, 5]),
+                line: Some(1),
+                column: Some(1),
+                message: "unexpected token".into(),
+            }],
         },
         RunnerToHost::SurfaceSet {
             generation: 1,
@@ -127,8 +218,12 @@ fn protocol_serialization_roundtrip() {
             width: 1920,
             height: 1080,
             frame_seq: 7,
+            project_epoch: 2,
+            applied_request_id: 5,
         },
         RunnerToHost::StatusUpdate(IpcRuntimeStatus {
+            project_epoch: 2,
+            control_request_id: 5,
             ready: true,
             restart_state: IpcRestartState::Restarted,
             current_script: Some("startup.hks".into()),
@@ -142,9 +237,75 @@ fn protocol_serialization_roundtrip() {
                 message: "example diagnostic".into(),
             }],
             seek_active: false,
+            seek_outcome: Some(IpcSeekOutcome::Arrived),
+            settling: true,
+            settle_wait_reason: Some("waiting_for_assets".into()),
             canvas_size: [1920, 1080],
             paused: false,
             pending_count: 1,
+        }),
+        RunnerToHost::StageInspect(IpcStageInspectSnapshot {
+            revision: 4,
+            project_epoch: 2,
+            control_request_id: 5,
+            canvas_size: [1920, 1080],
+            elements: vec![IpcStageInspectElement {
+                target: IpcStageInspectTarget::Character {
+                    id: "alice".into(),
+                },
+                label: "alice".into(),
+                z_order: 10.0,
+                is_3d: false,
+                visible: true,
+                has_override: true,
+                position_norm: [0.5, 0.685],
+                stage_pos_px: [0.0, -200.0],
+                stage_rel_pct: [50.0, 31.5],
+                offset_px: [0.0, 0.0],
+                pivot_uv: [0.5, 0.685],
+                bounds_uv: [0.35, 0.15, 0.65, 1.12],
+                unrotated_bounds_uv: [0.35, 0.15, 0.65, 1.12],
+                quad_corners_uv: [
+                    [0.35, 0.15],
+                    [0.65, 0.15],
+                    [0.65, 1.12],
+                    [0.35, 1.12],
+                ],
+                size_px: [576.0, 1048.0],
+                scale: 1.0,
+                rotation_deg: 0.0,
+                world_pos: [0.0, -200.0, 10.0],
+                world_rot_quat: [0.0, 0.0, 0.0, 1.0],
+                world_scale: [1.0, 1.0, 1.0],
+                provenance: Some(IpcStageProvenance {
+                    script_path: "startup.hks".into(),
+                    line: 12,
+                    span: Some([120, 152]),
+                    in_helper_call: false,
+                }),
+                stage_asset_path: Some("stages/room.stage.hson".into()),
+                camera_id: Some("closeUp".into()),
+                gizmo_pivot_3d: Some([0.0, 1.6, 1.5]),
+            }],
+            camera_3d: Some(IpcStageCamera3dSnapshot {
+                view_proj: [
+                    1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0,
+                    1.0,
+                ],
+                camera_pos: [0.0, 1.6, 4.0],
+                fov_deg: 45.0,
+            }),
+            active_modal_ui: false,
+            has_interactive_screen: false,
+            has_editable_stage_elements: true,
+        }),
+        RunnerToHost::StagePickResult(IpcStagePickResult {
+            request_id: 99,
+            project_epoch: 2,
+            control_request_id: 5,
+            hit: Some(IpcStageInspectTarget::Character {
+                id: "alice".into(),
+            }),
         }),
         RunnerToHost::LogLine {
             level: IpcLogLevel::Info,
@@ -191,15 +352,17 @@ fn assert_local_host_message_roundtrip(message: HostToRunner) {
 
 #[test]
 fn vfs_overlay_deleted_paths_roundtrip_over_local_ipc() {
-    assert_local_host_message_roundtrip(HostToRunner::RuntimeControl(
-        IpcRuntimeControl::RestartWithOverlay {
+    assert_local_host_message_roundtrip(HostToRunner::RuntimeControl {
+        request_id: 7,
+        project_epoch: 3,
+        command: IpcRuntimeControl::RestartWithOverlay {
             overlay_files: BTreeMap::new(),
             overlay_redirects: BTreeMap::new(),
             overlay_deleted: BTreeSet::from(["scripts/old.hks".into(), "textures/bg.png".into()]),
             entry_script: None,
             target_line: None,
         },
-    ));
+    });
 }
 
 #[test]
@@ -250,15 +413,17 @@ fn local_transport_framed_roundtrip_and_cleanup() {
         let mut overlay_files = BTreeMap::new();
         overlay_files.insert("large.bin".to_string(), vec![0xAB; 256 * 1024]);
         client
-            .send_message(&HostToRunner::RuntimeControl(
-                IpcRuntimeControl::RestartWithOverlay {
+            .send_message(&HostToRunner::RuntimeControl {
+                request_id: 11,
+                project_epoch: 2,
+                command: IpcRuntimeControl::RestartWithOverlay {
                     overlay_files,
                     overlay_redirects: BTreeMap::new(),
                     overlay_deleted: BTreeSet::new(),
                     entry_script: Some("startup.hks".into()),
                     target_line: None,
                 },
-            ))
+            })
             .unwrap();
 
         client.send_message(&HostToRunner::Shutdown).unwrap();
@@ -290,11 +455,16 @@ fn local_transport_framed_roundtrip_and_cleanup() {
         thread::yield_now();
     };
     match overlay_msg {
-        HostToRunner::RuntimeControl(IpcRuntimeControl::RestartWithOverlay {
-            overlay_files,
-            overlay_deleted,
-            ..
-        }) => {
+        HostToRunner::RuntimeControl {
+            request_id: 11,
+            project_epoch: 2,
+            command:
+                IpcRuntimeControl::RestartWithOverlay {
+                    overlay_files,
+                    overlay_deleted,
+                    ..
+                },
+        } => {
             assert_eq!(
                 overlay_files.get("large.bin").map(Vec::len),
                 Some(256 * 1024)
@@ -364,6 +534,8 @@ fn accept_timeout_and_full_duplex_clone() {
                     width: 64,
                     height: 64,
                     frame_seq: seq,
+                    project_epoch: 1,
+                    applied_request_id: 0,
                 }
             );
         }
@@ -385,6 +557,8 @@ fn accept_timeout_and_full_duplex_clone() {
                     width: 64,
                     height: 64,
                     frame_seq: seq,
+                    project_epoch: 1,
+                    applied_request_id: 0,
                 })
                 .unwrap();
         }

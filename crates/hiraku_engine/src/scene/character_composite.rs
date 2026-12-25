@@ -20,7 +20,7 @@ pub(crate) struct LogicalCharacterPart(
 #[derive(Component)]
 pub(crate) struct ReplacementFadeIn;
 #[derive(Component)]
-struct CompositeDisplay;
+pub(crate) struct CompositeDisplayMarker;
 #[derive(Component, Default)]
 pub(crate) struct CharacterGroup {
     alpha: f32,
@@ -55,6 +55,14 @@ impl GroupTween {
 }
 
 impl CharacterGroup {
+    pub(crate) fn display_entity(&self) -> Option<Entity> {
+        self.display
+    }
+
+    pub(crate) fn opacity(&self) -> f32 {
+        self.alpha
+    }
+
     #[cfg(test)]
     pub(super) fn is_animating(&self) -> bool {
         self.tween.as_ref().is_some_and(|t| !t.is_frozen())
@@ -398,7 +406,7 @@ fn advance_group_fades(
         }
     }
 }
-fn compose_groups(
+pub(crate) fn compose_groups(
     mut commands: Commands,
     mut redraw: crate::redraw::Redraw,
     shared: Res<super::SceneSharedState>,
@@ -432,7 +440,7 @@ fn compose_groups(
     mut displays: Query<
         (&mut Sprite3d, &mut Transform, &mut Visibility),
         (
-            With<CompositeDisplay>,
+            With<CompositeDisplayMarker>,
             Without<LogicalCharacterPart>,
             Without<super::CharacterRoot>,
         ),
@@ -709,7 +717,7 @@ fn compose_groups(
                         transform,
                         Visibility::Visible,
                         render_layers,
-                        CompositeDisplay,
+                        CompositeDisplayMarker,
                         ChildOf(root),
                     ))
                     .id(),

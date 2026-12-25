@@ -80,10 +80,15 @@ pub(crate) fn finish(
     value: crate::script::ui::UiPayload,
     complete: bool,
     choice: Option<i64>,
+    retain_for_handoff: bool,
 ) {
     loop {
         let request = screen.waiting.take();
-        super::screen_ui::close_screen_ui(commands, screen);
+        if retain_for_handoff && request.is_some() && screen.stack.is_empty() {
+            super::screen_ui::handoff_screen_ui(commands, screen);
+        } else {
+            super::screen_ui::close_screen_ui(commands, screen);
+        }
         if let Some(request) = request {
             let response = match choice {
                 Some(index) => ScriptResponse::Choice(crate::state::StoredValue::Int(index)),
@@ -101,13 +106,14 @@ pub(crate) fn finish(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn tick(
     time: Res<Time>,
+    story_time: super::playback::StoryTime,
     settings: Option<Res<crate::UserSettings>>,
     mut commands: Commands,
     mut screen: ResMut<ScreenUiState>,
     overlays: Res<OverlayUiState>,
-    images: Res<Assets<Image>>,
     hierarchy: Query<(&ChildOf, &Children)>,
     mut fades: Query<(
         Entity,
@@ -120,18 +126,29 @@ pub(crate) fn tick(
     mut redraw: crate::redraw::Redraw,
     readiness: super::screen_ui::OverlayReadiness,
 ) {
+    let snap_entering = story_time.settles_paused_stage();
     for (root, mut fade, result, overlay, content) in &mut fades {
         if settings.as_deref().is_some_and(|s| !s.screen_effects) { fade.duration = std::time::Duration::ZERO; }
         if let Some(content) = content {
-            redraw.request();
-            if content
-                .images
-                .iter()
-                .any(|handle| !images.contains(handle.id()))
-            {
-                continue;
+            match readiness.images_readiness(&content.images) {
+                super::screen_ui::AssetReadiness::Pending => {
+                    redraw.request();
+                    continue;
+                }
+                super::screen_ui::AssetReadiness::Failed(error) => {
+                    crate::script::emit_script_diagnostic(
+                        "UI content transition asset failed",
+                        &error,
+                    );
+                    let duration = fade.duration;
+                    fade.advance(duration, false);
+                }
+                super::screen_ui::AssetReadiness::Ready => {
+                    let delta = if snap_entering { fade.duration } else { time.delta() };
+                    fade.advance(delta, false);
+                }
             }
-            fade.advance(time.delta(), false);
+            redraw.request();
             if fade.entered() {
                 for &previous in &content.previous {
                     commands.entity(previous).try_despawn();
@@ -156,15 +173,26 @@ pub(crate) fn tick(
         }
         let is_overlay = overlays.roots.values().any(|entity| *entity == root);
         if is_overlay {
-            if !readiness.ready(root) { redraw.request(); continue; }
-        } else if screen.active_root != Some(root) || screen.pending_root.is_some() {
+            if matches!(
+                readiness.root_readiness(root),
+                super::screen_ui::AssetReadiness::Pending
+            ) {
+                redraw.request();
+                continue;
+            }
+        } else if screen.active_root != Some(root) || screen.is_transitioning() {
             continue;
         }
         if fade.entered() && result.is_none() {
             continue;
         }
         redraw.request();
-        if fade.advance(time.delta(), result.is_some()) {
+        let delta = if snap_entering && result.is_none() {
+            fade.duration
+        } else {
+            time.delta()
+        };
+        if fade.advance(delta, result.is_some()) {
             let result = result.expect("closing fade result");
             finish(
                 &mut commands,
@@ -173,6 +201,7 @@ pub(crate) fn tick(
                 result.value.clone(),
                 result.complete,
                 result.choice,
+                false,
             );
         }
     }
@@ -402,6 +431,84 @@ mod tests {
                 .expect("flat content")
                 .len(),
             1
+        );
+    }
+
+    #[test]
+    fn failed_content_transition_image_exits_and_flattens_instead_of_spinning_redraw() {
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, bevy::asset::AssetPlugin::default()))
+            .init_asset::<Image>()
+            .init_resource::<ScreenUiState>()
+            .init_resource::<OverlayUiState>()
+            .add_message::<ScriptResponseMessage>()
+            .add_message::<bevy::window::RequestRedraw>()
+            .add_systems(Update, tick);
+
+        let missing: Handle<Image> = app
+            .world()
+            .resource::<AssetServer>()
+            .load("nonexistent_content_transition_target.png");
+        let old = app.world_mut().spawn_empty().id();
+        let next = app.world_mut().spawn_empty().id();
+        let wrapper = app
+            .world_mut()
+            .spawn((
+                ScreenFade::new(Duration::from_millis(500)),
+                ContentTransition {
+                    previous: vec![old],
+                    images: vec![missing.clone()],
+                },
+            ))
+            .add_child(next)
+            .id();
+        let root = app
+            .world_mut()
+            .spawn_empty()
+            .add_children(&[old, wrapper])
+            .id();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while app.world().get_entity(wrapper).is_ok() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "failed ContentTransition asset must exit cleanly instead of hanging forever"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+            app.update();
+        }
+
+        // Retired content and wrapper are despawned; new subtree is flattened under root.
+        assert!(app.world().get_entity(old).is_err());
+        assert!(app.world().get_entity(wrapper).is_err());
+        assert_eq!(
+            app.world()
+                .get::<ChildOf>(next)
+                .expect("flattened next content")
+                .parent(),
+            root
+        );
+        assert_eq!(
+            app.world()
+                .get::<Children>(root)
+                .expect("root children")
+                .len(),
+            1
+        );
+
+        // Once settled, subsequent frames emit zero redraw requests (no infinite spin).
+        let mut cursor =
+            bevy::ecs::message::MessageCursor::<bevy::window::RequestRedraw>::default();
+        let _ = cursor
+            .read(app.world().resource::<Messages<bevy::window::RequestRedraw>>())
+            .count();
+        app.update();
+        assert_eq!(
+            cursor
+                .read(app.world().resource::<Messages<bevy::window::RequestRedraw>>())
+                .count(),
+            0,
+            "completed failed ContentTransition must stop requesting redraws"
         );
     }
 

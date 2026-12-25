@@ -27,7 +27,7 @@ pub(crate) mod actor_motion;
 pub(crate) mod actor_video;
 mod animation_runtime;
 mod audio_runtime;
-mod character;
+pub(crate) mod character;
 pub(crate) mod character_composite;
 mod choice;
 pub(crate) mod clipping;
@@ -64,7 +64,8 @@ pub(crate) use animation_runtime::{
     animate_rule_transitions, animate_visual_tweens, apply_animation_cancellations,
     tick_animation_waits, tick_pending_waits, prune_completed_animations,
 };
-use animation_runtime::{PendingAnimationWait, VisualTween};
+pub(crate) use animation_runtime::VisualTween;
+use animation_runtime::PendingAnimationWait;
 pub(crate) use animation_runtime::{complete_missing_animation, tween_fraction};
 use audio_runtime::{AudioFade, BgmChannel, SfxChannel, apply_volume_setting, finish_active_voice, finish_all_voices};
 pub(crate) use audio_runtime::{

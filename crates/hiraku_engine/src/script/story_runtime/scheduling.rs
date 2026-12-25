@@ -377,6 +377,31 @@ impl StoryRuntime {
         Ok(Some(request))
     }
 
+    pub(crate) fn event_count(&self) -> u64 {
+        self.event_count
+    }
+
+    /// When parked at `paused_barrier_reached`, advances the paused line barrier to the next
+    /// pending statement's source line so an explicit host `StepFrame` executes one more line
+    /// and re-parks cleanly instead of staying permanently blocked at the previous line barrier.
+    pub(crate) fn advance_paused_line_barrier(&mut self) -> Option<(String, usize)> {
+        if !self.paused_barrier_reached {
+            return None;
+        }
+        let (ref script, cur_line) = self.paused_line_barrier.clone()?;
+        if self.deferred_main_event.is_none() && !self.has_executions() {
+            return None;
+        }
+        let next_line = self
+            .execution
+            .current_source_line_for_execution(ExecutionId::MAIN)
+            .filter(|&line| line > cur_line)
+            .unwrap_or_else(|| cur_line.saturating_add(1));
+        self.paused_line_barrier = Some((script.clone(), next_line));
+        self.paused_barrier_reached = false;
+        Some((script.clone(), next_line))
+    }
+
     pub(crate) fn step(&mut self) -> Result<Option<StoryRuntimeEvent>, StoryRuntimeError> {
         self.step_with_budget(&mut 10_000)
     }
@@ -393,6 +418,10 @@ impl StoryRuntime {
     }
 
     fn step_bounded(&mut self) -> Result<Option<StoryRuntimeEvent>, StoryRuntimeError> {
+        self.last_event_provenance = None;
+        if self.paused_barrier_reached {
+            return Ok(None);
+        }
         self.poll_native_io()?;
         if self.has_pending_native_io() {
             return Ok(None);
@@ -465,7 +494,7 @@ impl StoryRuntime {
                     roots.push(&spawn.closure);
                 }
             }
-            for (_, event) in &self.pending {
+            for (_, event, _) in &self.pending {
                 if let StoryRuntimeEvent::Completed(value) = event {
                     roots.push(value);
                 }
@@ -529,12 +558,45 @@ impl StoryRuntime {
             if self.has_pending_native_io() {
                 return Ok(None);
             }
-            let Some(event) = self
-                .execution
-                .step_with_budget(&mut self.instruction_allowance)?
-            else {
+            let event = if let Some(deferred) = self.deferred_main_event.take() {
+                Some(deferred)
+            } else {
+                self.execution
+                    .step_with_budget(&mut self.instruction_allowance)?
+            };
+            let Some(event) = event else {
                 return Ok(None);
             };
+            if let Some((ref target_script, target_line)) = self.paused_line_barrier
+                && event.execution().is_main()
+                && self.execution.user_story_frame_depth(ExecutionId::MAIN) <= 1
+                && self.choices.is_empty()
+                && self.execution.current_script() == Some(target_script.as_str())
+            {
+                match &event {
+                    ExecutionEvent::Call { .. } | ExecutionEvent::Statement { .. } => {
+                        if self
+                            .execution
+                            .current_source_line_for_execution(ExecutionId::MAIN)
+                            .is_some_and(|line| line > target_line)
+                        {
+                            self.deferred_main_event = Some(event);
+                            self.paused_barrier_reached = true;
+                            return Ok(None);
+                        }
+                    }
+                    ExecutionEvent::Completed { .. } => {
+                        if self
+                            .execution
+                            .current_source_line_for_execution(ExecutionId::MAIN)
+                            .is_some_and(|line| line >= target_line)
+                        {
+                            self.paused_barrier_reached = true;
+                        }
+                    }
+                    ExecutionEvent::ScopeExited { .. } => {}
+                }
+            }
             match event {
                 ExecutionEvent::ScopeExited {
                     execution,
@@ -555,6 +617,7 @@ impl StoryRuntime {
                             self.pending.push_back((
                                 execution,
                                 StoryRuntimeEvent::Effect(StoryEffect::Navigate(request)),
+                                None,
                             ));
                             return self.pop_pending();
                         }
@@ -604,7 +667,7 @@ impl StoryRuntime {
                         }
                         StoryCallOutcome::Control(StoryControl::RandomInt { min, max }) => {
                             self.pending
-                                .push_back((execution, StoryRuntimeEvent::RandomInt { min, max }));
+                                .push_back((execution, StoryRuntimeEvent::RandomInt { min, max }, None));
                             return self.pop_pending();
                         }
                         StoryCallOutcome::Control(StoryControl::OpenUi {
@@ -627,6 +690,7 @@ impl StoryRuntime {
                                     origin,
                                     arguments,
                                 },
+                                None,
                             ));
                             return self.pop_pending();
                         }

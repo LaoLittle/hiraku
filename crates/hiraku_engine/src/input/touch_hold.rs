@@ -86,9 +86,8 @@ pub(crate) fn update(
     let forbidden = scene.as_ref().is_some_and(|scene| {
         !scene.0.input_mode.enabled || !scene.0.input_mode.permissions.fast_forward
     });
-    let blocked = forbidden || screens.active_root.is_some()
+    let blocked = forbidden || screens.has_modal()
         || screens.interface_hidden
-        || screens.pending_root.is_some()
         || choice.waiting.is_some()
         || (movies.is_waiting(&runtime) && scene.as_ref().is_none_or(|s| !s.0.input_mode.permissions.skip_movie))
         || dependencies.loading

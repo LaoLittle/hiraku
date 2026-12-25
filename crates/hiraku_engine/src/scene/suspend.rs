@@ -16,7 +16,9 @@ pub(crate) fn capture(runtime: &ScriptRuntimeState, scene: &SceneSharedState,
     if !runtime.restore_pending && !runtime.composition.active() && pending.is_settled()
         && !scene.0.exit_crossfade_pending
         && story.at_snapshot_boundary() && story.foreground_wait_request().is_some()
-        && runtime.storage_write_pending.is_empty() && runtime.storage_load_pending.is_none()
+        && runtime.storage_write_pending.is_empty()
+        && runtime.storage_load_pending.is_none()
+        && runtime.host_checkpoint_load_pending.is_none()
     {
         return capture_runtime_save_with_history(runtime, scene, history).map(Some);
     }

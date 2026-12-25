@@ -101,11 +101,13 @@ pub(super) fn retained_overlay(overlays: &OverlayUiState, name: &str) -> Option<
     overlays.roots.get(name).or_else(|| overlays.retiring.get(name)).copied()
 }
 
-pub(super) fn dispatch_ui_command(
+#[allow(clippy::too_many_arguments)]
+pub(in crate::scene) fn dispatch_ui_command(
     command: UiCommand,
     commands: &mut Commands,
     asset_server: &AssetServer,
     images: &Assets<Image>,
+    uploaded_images: Option<&crate::scene::screen_ui::deferred_image::UploadedImages>,
     ui_fonts: &UiFonts,
     ui_style: &UiStyle,
     screen_state: &mut ScreenUiState,
@@ -124,16 +126,18 @@ pub(super) fn dispatch_ui_command(
             });
         }
         UiCommand::ShowScreen { screen, done, push } => {
-            if screen_state.active_root.is_none()
-                && screen_state.pending_root.is_none()
-                && screen_state.stack.is_empty()
-            {
+            if !screen_state.has_modal() && screen_state.stack.is_empty() {
                 crate::scene::save_preview::capture(commands, canvas, preview);
             }
             let spawned =
                 spawn_screen_ui(commands, asset_server, ui_fonts, ui_style, &screen, true);
             let root = spawned.root;
-            let mut previous = screen_state.active_root.take();
+            let mut previous = screen_state.active_root.take().or_else(|| {
+                (!push).then(|| screen_state.handoff_root.take()).flatten()
+            });
+            if let Some(stale_handoff) = screen_state.handoff_root.take() {
+                commands.entity(stale_handoff).try_despawn();
+            }
             if push {
                 if let Some(root) = previous.take() {
                     screen_state.stack.push((root, screen_state.waiting.take()));
@@ -145,7 +149,7 @@ pub(super) fn dispatch_ui_command(
                 }
             }
             let depth_offset = screen_state.stack.len() as i32 * SCREEN_MODAL_STRIDE;
-            let images_ready = screen_images_ready(images, &spawned.image_handles);
+            let images_ready = screen_images_ready(images, uploaded_images, &spawned.image_handles);
             if previous.is_none() && images_ready && preview.capture.is_none() {
                 commands.entity(root).insert((
                     Visibility::Inherited,
@@ -247,7 +251,7 @@ mod tests {
             let mut screens = world.remove_resource::<ScreenUiState>().unwrap();
             let mut overlays = world.remove_resource::<OverlayUiState>().unwrap();
             let mut queue = bevy::ecs::world::CommandQueue::default();
-            dispatch_ui_command(command, &mut Commands::new(&mut queue, world), &assets, &Assets::default(),
+            dispatch_ui_command(command, &mut Commands::new(&mut queue, world), &assets, &Assets::default(), None,
                 &UiFonts { regular: Handle::default(), _fonts: vec![] }, &UiStyle::default(),
                 &mut screens, &mut overlays, &crate::HirakuCanvas { image: Handle::default(), size: UVec2::ONE },
                 &mut Default::default(), &mut scene);
@@ -520,6 +524,7 @@ mod tests {
                 &mut commands,
                 &asset_server,
                 &images,
+                None,
                 &ui_fonts,
                 &ui_style,
                 &mut screen_state,
@@ -538,6 +543,7 @@ mod tests {
                 &mut commands,
                 &asset_server,
                 &images,
+                None,
                 &ui_fonts,
                 &ui_style,
                 &mut screen_state,
@@ -556,6 +562,7 @@ mod tests {
                 &mut commands,
                 &asset_server,
                 &images,
+                None,
                 &ui_fonts,
                 &ui_style,
                 &mut screen_state,

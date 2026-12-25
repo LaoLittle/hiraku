@@ -54,9 +54,18 @@ pub(crate) struct OverlayOperationWait {
     pub(crate) until_removed: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum AssetReadiness {
+    Ready,
+    Pending,
+    Failed(String),
+}
+
 #[derive(bevy::ecs::system::SystemParam)]
 pub(crate) struct OverlayReadiness<'w, 's> {
+    server: Option<Res<'w, AssetServer>>,
     images: Option<Res<'w, Assets<Image>>>,
+    uploads: Option<Res<'w, deferred_image::UploadedImages>>,
     shaders: Option<Res<'w, Assets<Shader>>>,
     roots: Query<'w, 's, (
         Option<&'static crate::render::ui_quad::UiImageAssets>,
@@ -65,11 +74,96 @@ pub(crate) struct OverlayReadiness<'w, 's> {
     ), With<ScreenUiRoot>>,
 }
 impl OverlayReadiness<'_, '_> {
+    #[allow(dead_code)]
+    pub(crate) fn images_ready(&self, handles: &[Handle<Image>]) -> bool {
+        !matches!(self.images_readiness(handles), AssetReadiness::Pending)
+    }
+
+    #[allow(dead_code)]
     pub(crate) fn ready(&self, root: Entity) -> bool {
-        let Ok((images, shaders, tracks)) = self.roots.get(root) else { return false; };
-        images.is_none_or(|deps| deps.0.iter().all(|handle| self.images.as_ref().is_some_and(|images| images.contains(handle))))
-            && shaders.is_none_or(|deps| deps.0.iter().all(|handle| self.shaders.as_ref().is_some_and(|shaders| shaders.contains(handle))))
-            && tracks.is_none_or(|deps| deps.pending == 0)
+        !matches!(self.root_readiness(root), AssetReadiness::Pending)
+    }
+
+    pub(crate) fn images_readiness(&self, handles: &[Handle<Image>]) -> AssetReadiness {
+        if handles.is_empty() {
+            return AssetReadiness::Ready;
+        }
+        let Some(images) = self.images.as_deref() else {
+            return AssetReadiness::Pending;
+        };
+        let mut all_ready = true;
+        for handle in handles {
+            match image_readiness_for_screen(images, self.uploads.as_deref(), handle) {
+                AssetReadiness::Ready => continue,
+                failed @ AssetReadiness::Failed(_) => return failed,
+                AssetReadiness::Pending => {}
+            }
+            if !images.contains(handle)
+                && let Some(bevy::asset::LoadState::Failed(error)) = self
+                    .server
+                    .as_deref()
+                    .and_then(|server| server.get_load_state(handle.id()))
+            {
+                return AssetReadiness::Failed(format!(
+                    "failed to load {}: {error}",
+                    handle
+                        .path()
+                        .map_or_else(|| format!("{:?}", handle.id()), ToString::to_string)
+                ));
+            }
+            all_ready = false;
+        }
+        if all_ready {
+            AssetReadiness::Ready
+        } else {
+            AssetReadiness::Pending
+        }
+    }
+
+    pub(crate) fn root_readiness(&self, root: Entity) -> AssetReadiness {
+        let Ok((images, shaders, tracks)) = self.roots.get(root) else {
+            return AssetReadiness::Pending;
+        };
+        let mut pending = false;
+        if let Some(deps) = images {
+            match self.images_readiness(&deps.0) {
+                AssetReadiness::Ready => {}
+                AssetReadiness::Pending => pending = true,
+                failed @ AssetReadiness::Failed(_) => return failed,
+            }
+        }
+        if let Some(deps) = shaders {
+            for handle in &deps.0 {
+                if self
+                    .shaders
+                    .as_deref()
+                    .is_some_and(|assets| assets.contains(handle))
+                {
+                    continue;
+                }
+                if let Some(bevy::asset::LoadState::Failed(error)) = self
+                    .server
+                    .as_deref()
+                    .and_then(|server| server.get_load_state(handle.id()))
+                {
+                    return AssetReadiness::Failed(format!(
+                        "failed to load {}: {error}",
+                        handle
+                            .path()
+                            .map_or_else(|| format!("{:?}", handle.id()), ToString::to_string)
+                    ));
+                }
+                pending = true;
+            }
+        }
+        if tracks.is_some_and(|deps| deps.pending != 0) {
+            pending = true;
+        }
+        if pending {
+            AssetReadiness::Pending
+        } else {
+            AssetReadiness::Ready
+        }
     }
 }
 
@@ -97,7 +191,8 @@ pub(crate) fn expire_overlays(
     for (entity, wait) in &waits {
         let removed = wait.root.is_none_or(|root| !roots.contains(root));
         let ready = removed || (!wait.until_removed && wait.root.is_some_and(|root| {
-            readiness.ready(root) && fades.get(root).map_or(true, |fade| fade.entered())
+            !matches!(readiness.root_readiness(root), AssetReadiness::Pending)
+                && fades.get(root).map_or(true, |fade| fade.entered())
         }));
         if ready {
             responses.write(ScriptResponseMessage { request: wait.done, response: ScriptResponse::Continue });
@@ -236,6 +331,9 @@ fn clear_current_screen(commands: &mut Commands, screen_state: &mut ScreenUiStat
     if let Some(root) = screen_state.active_root.take() {
         commands.entity(root).try_despawn();
     }
+    if let Some(root) = screen_state.handoff_root.take() {
+        commands.entity(root).try_despawn();
+    }
     if let Some(pending) = screen_state.pending_root.take() {
         commands.entity(pending.entity).try_despawn();
         if let Some(previous) = pending.previous {
@@ -244,6 +342,73 @@ fn clear_current_screen(commands: &mut Commands, screen_state: &mut ScreenUiStat
     }
     for stale in screen_state.stale_roots.drain(..) {
         commands.entity(stale.entity).try_despawn();
+    }
+}
+
+pub(super) fn handoff_screen_ui(commands: &mut Commands, screen_state: &mut ScreenUiState) {
+    screen_state.interface_hidden = false;
+    screen_state.closing_root = None;
+    screen_state.waiting = None;
+    if let Some(previous) = screen_state.handoff_root.take() {
+        commands.entity(previous).try_despawn();
+    }
+    if let Some(pending) = screen_state.pending_root.take() {
+        commands.entity(pending.entity).try_despawn();
+        if let Some(previous) = pending.previous {
+            commands.entity(previous).try_despawn();
+        }
+    }
+    for stale in screen_state.stale_roots.drain(..) {
+        commands.entity(stale.entity).try_despawn();
+    }
+    screen_state.handoff_root = screen_state.active_root.take();
+}
+
+pub(crate) fn retire_unclaimed_handoff_screen_ui(
+    mut commands: Commands,
+    mut redraw: crate::redraw::Redraw,
+    mut screen_state: ResMut<ScreenUiState>,
+    runtime: Res<ScriptRuntimeState>,
+    pending_script_commands: Res<super::PendingScriptCommands>,
+    responses: Option<Res<Messages<ScriptResponseMessage>>>,
+    mut response_cursor: Local<bevy::ecs::message::MessageCursor<ScriptResponseMessage>>,
+    picture_waits: Query<(), With<super::picture_ready::PictureReadyWait>>,
+) {
+    let unread_live_response = responses.as_deref().is_some_and(|messages| {
+        let mut any_live = false;
+        for message in response_cursor.read(messages) {
+            if runtime.owns_request(message.request) {
+                any_live = true;
+            }
+        }
+        any_live
+    });
+    if screen_state.handoff_root.is_none() {
+        return;
+    }
+    if screen_state.active_root.is_some() || screen_state.pending_root.is_some() {
+        if let Some(root) = screen_state.handoff_root.take() {
+            commands.entity(root).try_despawn();
+        }
+        return;
+    }
+    let stage_visual_wait = runtime.composition.active() || !picture_waits.is_empty();
+    let story_in_flight = !runtime.is_failed()
+        && !runtime.restore_pending
+        && runtime.story().is_some_and(|story| {
+            unread_live_response
+                || !runtime.response_inbox.is_empty()
+                || story.has_pending_native_io()
+                || (!stage_visual_wait && story.has_pending_async_or_step())
+        });
+    if pending_script_commands.has_pending_screen_ui() || story_in_flight {
+        if !hiraku_storage::has_runtime_waker() {
+            redraw.request();
+        }
+        return;
+    }
+    if let Some(root) = screen_state.handoff_root.take() {
+        commands.entity(root).try_despawn();
     }
 }
 
@@ -288,12 +453,13 @@ pub(crate) fn cleanup_stale_screen_ui(
     mut runtime: ResMut<ScriptRuntimeState>,
     mut queue: ResMut<super::PendingScriptCommands>,
     images: Res<Assets<Image>>,
+    uploads: Option<Res<deferred_image::UploadedImages>>,
     shaders: Option<Res<Assets<Shader>>>,
     shader_dependencies: Query<&crate::render::ui_quad::UiShaderAssets>,
     mut screen_state: ResMut<ScreenUiState>,
     preview: Option<ResMut<super::save_preview::SavePreview>>,
 ) {
-    if screen_state.pending_root.is_some() || !screen_state.stale_roots.is_empty() {
+    if screen_state.is_transitioning() || !screen_state.stale_roots.is_empty() {
         redraw.request();
     }
     if let Some(mut preview) = preview
@@ -311,7 +477,7 @@ pub(crate) fn cleanup_stale_screen_ui(
     }
     let depth_offset = screen_state.stack.len() as i32 * SCREEN_MODAL_STRIDE;
     if let Some(mut pending) = screen_state.pending_root.take() {
-        let ready = pending_assets_ready(&server, Some(&*images), &pending.wait_images).and_then(|images_ready| {
+        let ready = pending_images_ready(&server, &images, uploads.as_deref(), &pending.wait_images).and_then(|images_ready| {
             let Ok(deps) = shader_dependencies.get(pending.entity) else { return Ok(images_ready); };
             pending_assets_ready(&server, shaders.as_deref(), &deps.0).map(|shaders_ready| images_ready && shaders_ready)
         });
@@ -367,10 +533,7 @@ pub(crate) fn cleanup_stale_screen_ui(
     let mut survivors = Vec::new();
     for mut stale in screen_state.stale_roots.drain(..) {
         stale.frames_remaining = stale.frames_remaining.saturating_sub(1);
-        let images_ready = stale
-            .wait_images
-            .iter()
-            .all(|handle| images.contains(handle));
+        let images_ready = screen_images_ready(&images, uploads.as_deref(), &stale.wait_images);
         if stale.frames_remaining == 0 && images_ready {
             commands.entity(stale.entity).try_despawn();
         } else {
@@ -397,8 +560,75 @@ fn pending_assets_ready<A: Asset>(
     Ok(ready)
 }
 
-pub(super) fn screen_images_ready(images: &Assets<Image>, handles: &[Handle<Image>]) -> bool {
-    handles.iter().all(|handle| images.contains(handle))
+fn image_readiness_for_screen(
+    images: &Assets<Image>,
+    uploads: Option<&deferred_image::UploadedImages>,
+    handle: &Handle<Image>,
+) -> AssetReadiness {
+    let Some(image) = images.get(handle) else {
+        return AssetReadiness::Pending;
+    };
+    if handle.id() == AssetId::default() {
+        return AssetReadiness::Ready;
+    }
+    if image
+        .asset_usage
+        .contains(bevy::asset::RenderAssetUsages::RENDER_WORLD)
+        && let Some(uploads) = uploads
+    {
+        return match uploads.upload_status(handle.id()) {
+            deferred_image::GpuUploadStatus::Uploaded => AssetReadiness::Ready,
+            deferred_image::GpuUploadStatus::Pending => AssetReadiness::Pending,
+            deferred_image::GpuUploadStatus::TimedOut => AssetReadiness::Failed(format!(
+                "timed out waiting for GPU upload of {}",
+                handle
+                    .path()
+                    .map_or_else(|| format!("{:?}", handle.id()), ToString::to_string)
+            )),
+        };
+    }
+    AssetReadiness::Ready
+}
+
+fn pending_images_ready(
+    server: &AssetServer,
+    images: &Assets<Image>,
+    uploads: Option<&deferred_image::UploadedImages>,
+    handles: &[Handle<Image>],
+) -> Result<bool, String> {
+    let mut ready = true;
+    for handle in handles {
+        match image_readiness_for_screen(images, uploads, handle) {
+            AssetReadiness::Ready => continue,
+            AssetReadiness::Failed(error) => return Err(error),
+            AssetReadiness::Pending => {}
+        }
+        if !images.contains(handle)
+            && let Some(bevy::asset::LoadState::Failed(error)) = server.get_load_state(handle.id())
+        {
+            return Err(format!(
+                "failed to load {}: {error}",
+                handle
+                    .path()
+                    .map_or_else(|| format!("{:?}", handle.id()), ToString::to_string,)
+            ));
+        }
+        ready = false;
+    }
+    Ok(ready)
+}
+
+pub(super) fn screen_images_ready(
+    images: &Assets<Image>,
+    uploads: Option<&deferred_image::UploadedImages>,
+    handles: &[Handle<Image>],
+) -> bool {
+    handles.iter().all(|handle| {
+        !matches!(
+            image_readiness_for_screen(images, uploads, handle),
+            AssetReadiness::Pending
+        )
+    })
 }
 
 pub(super) struct SpawnedScreenUi {
@@ -433,12 +663,12 @@ pub(crate) fn configure_screen_ui_phases(app: &mut App) {
 }
 
 #[derive(Component)]
-struct UiRetiredContent;
+pub(crate) struct UiRetiredContent;
 
 #[derive(Component)]
-struct UiScrollOrigin(crate::ui::UiNodeOrigin);
+pub(super) struct UiScrollOrigin(pub(super) crate::ui::UiNodeOrigin);
 
-type UiScrollPath = Vec<(Option<crate::ui::UiNodeOrigin>, usize)>;
+pub(super) type UiScrollPath = Vec<(Option<crate::ui::UiNodeOrigin>, usize)>;
 
 // Different authored scroll sites never inherit each other's state when a
 // branch is inserted/removed. Repeated instances of the same site retain their
@@ -501,7 +731,10 @@ pub(crate) fn recompose_screen_ui(
     style: Res<UiStyle>,
     focus: (Res<crate::input::HirakuTextFocus>, Option<Res<super::focus::Selection>>),
     models: Res<UiModels>,
-    interactions: Query<(Entity, &PickingInteraction)>,
+    (interactions, input_controls): (
+        Query<(Entity, &PickingInteraction)>,
+        Query<&super::widgets::InputControl>,
+    ),
     parents: Query<&ChildOf>,
     mut redraw: crate::redraw::Redraw,
     runtime: Option<Res<ScriptRuntimeState>>,
@@ -567,13 +800,27 @@ pub(crate) fn recompose_screen_ui(
             }
         };
         if !hiraku_storage::has_runtime_waker() { redraw.request(); }
-        // Never invalidate an active drag or text-edit session. Existing
-        // property updates continue; structural changes commit after release.
+        let has_active_slider_drag = input_controls
+            .iter()
+            .any(|control| control.root == root && control.drag.is_some());
+        // While a slider owns the drag, Bevy picking marks whichever entity the
+        // pointer currently hovers (including the root or sibling buttons) as
+        // `PickingInteraction::Pressed`. Do not let that hover-while-pressed
+        // state block live structural recomposition when dragging outside the
+        // slider's own hit area.
+        let has_non_slider_press = !has_active_slider_drag
+            && interactions.iter().any(|(entity, interaction)| {
+                *interaction == PickingInteraction::Pressed && belongs_to_root(entity)
+            });
+        let structural = structure_changed(&composition.rendered) || pending;
+        // Never invalidate a text-edit, gamepad-capture, or button-press session.
+        // Active slider drags allow structural recomposition (preserving drag
+        // ownership onto the replacement slider) while still deferring
+        // non-structural model-only rebuilds until release.
         if focus.0.0.is_some_and(belongs_to_root)
             || focus.1.as_deref().and_then(super::focus::Selection::captured).is_some_and(belongs_to_root)
-            || interactions.iter().any(|(entity, interaction)| {
-                *interaction == PickingInteraction::Pressed && belongs_to_root(entity)
-            })
+            || has_non_slider_press
+            || (has_active_slider_drag && !structural)
         {
             if !retained { commands.entity(root).insert(RetainedProjection); }
             continue;
@@ -647,6 +894,8 @@ pub(crate) fn recompose_screen_ui(
         commands.queue(move |world: &mut World| {
             preserve_scroll_positions(world, root, &next_scroll_roots);
             super::focus::remap(world, root, &next_scroll_roots);
+            super::widgets::preserve_slider_drags(world, root, &next_scroll_roots);
+            super::ui_keyframes::preserve_ui_animations(world, root, &next_scroll_roots);
         });
         let previous: Vec<_> = children
             .into_iter()
@@ -946,7 +1195,8 @@ pub(crate) fn animate_screen_ui(
             transform.translation =
                 Val2::new(px(from_x.lerp(to_x, local)), px(from_y.lerp(to_y, local)));
             if finished {
-                commands.entity(entity).try_remove::<UiAnimationPlayer>();
+                commands.entity(entity).try_remove::<UiAnimationPlayer>()
+                    .try_insert(super::ui_keyframes::UiAnimationFinished::of(&player));
             }
             continue;
         }
@@ -961,7 +1211,8 @@ pub(crate) fn animate_screen_ui(
         transform.scale = Vec2::splat(scale);
         if !player.spec.repeats() && raw >= 1.0 {
             transform.scale = Vec2::ONE;
-            commands.entity(entity).try_remove::<UiAnimationPlayer>();
+            commands.entity(entity).try_remove::<UiAnimationPlayer>()
+                .try_insert(super::ui_keyframes::UiAnimationFinished::of(&player));
         }
     }
 }
@@ -1094,6 +1345,7 @@ pub(crate) fn handle_screen_buttons(
     overlays: Option<Res<OverlayUiState>>,
     contents: Query<(Entity, Ref<PickingInteraction>, Ref<ScreenUiButton>, &UiButtonContent)>,
     mut content_nodes: Query<&mut Node>,
+    (visibility, parents): (Query<&Visibility>, Query<&ChildOf>),
 ) {
     let routing_changed = screen_state.is_changed()
         || overlays.as_ref().is_some_and(|overlays| overlays.is_changed());
@@ -1169,7 +1421,10 @@ pub(crate) fn handle_screen_buttons(
         let Ok(button) = button_query.get(click.entity) else {
             continue;
         };
-        if Some(button.root) != screen_state.active_root || !button.enabled {
+        if Some(button.root) != screen_state.active_root
+            || !button.enabled
+            || super::widgets::hidden_in_hierarchy(click.entity, &visibility, &parents)
+        {
             continue;
         }
         if let Some(value) = &button.value {
@@ -1305,6 +1560,7 @@ pub(crate) fn handle_screen_image_buttons(
         Or<(Changed<PickingInteraction>, Changed<ScreenUiImageButton>)>,
     >,
     button_query: Query<&ScreenUiImageButton>,
+    (visibility, parents): (Query<&Visibility>, Query<&ChildOf>),
 ) {
     for (entity, interaction, mut image, mut node, mut transform, button) in &mut interaction_query {
         if Some(button.root) != screen_state.active_root && button.value.is_some() {
@@ -1338,6 +1594,7 @@ pub(crate) fn handle_screen_image_buttons(
         };
         if (Some(button.root) != screen_state.active_root && button.value.is_some())
             || !button.enabled
+            || super::widgets::hidden_in_hierarchy(click.entity, &visibility, &parents)
         {
             continue;
         }
@@ -1460,6 +1717,7 @@ pub(crate) fn handle_screen_toggles(
     mut clicks: MessageReader<PointerClick>,
     toggles: Query<&ScreenUiToggle>,
     parents: Query<&ChildOf>,
+    visibility: Query<&Visibility>,
     callbacks: Query<&super::widgets::ToggleCallback>,
     mut output: MessageWriter<super::widgets::UiCallbackRequest>,
 ) {
@@ -1472,6 +1730,7 @@ pub(crate) fn handle_screen_toggles(
             if let Ok(toggle) = toggles.get(entity) {
                 if let Ok(handler) = callbacks.get(entity)
                     && handler.enabled
+                    && !super::widgets::hidden_in_hierarchy(entity, &visibility, &parents)
                     && let Some(callback) = &handler.callback
                 {
                     output.write(super::widgets::UiCallbackRequest {

@@ -40,6 +40,23 @@ pub(crate) struct PendingEntryCapture {
     pub(crate) entry_script: String,
 }
 
+/// Outgoing `ScriptRuntimeState` metadata captured before a host project switch mutates runtime
+/// generation / restore fences, enabling clean restoration (or clean standby reset if `Goto`
+/// tore down the outgoing story before failing) on switch rollback.
+#[derive(Clone)]
+pub(crate) struct RuntimeSessionRollbackSnapshot {
+    had_running_story: bool,
+    was_failed_diagnostic: Option<String>,
+    generation: RuntimeGeneration,
+    current_script: Option<String>,
+    replay: Option<super::replay::ReplayJournal>,
+    replay_dialogue: String,
+    ui_registry: BTreeMap<String, String>,
+    mounted_ui_overlays: BTreeMap<String, crate::state::MountedUiOverlay>,
+    entry_baseline: Option<std::sync::Arc<super::entry_baseline::ScriptEntryBaseline>>,
+    pending_entry_capture: Option<PendingEntryCapture>,
+}
+
 #[derive(Default)]
 enum SessionState {
     #[default]
@@ -60,6 +77,10 @@ pub(crate) struct ScriptRuntimeState {
     pub(crate) restore_pending: bool,
     /// Story loads transfer ownership only after asynchronous preparation succeeds.
     pub(crate) storage_load_pending: Option<(String, ScriptRequestId)>,
+    /// In-memory checkpoint load requested by host command-list fast jump.
+    pub(crate) host_checkpoint_load_pending: Option<crate::state::SaveGameData>,
+    /// Set when an in-memory host checkpoint restore fails so `runtime_control` can fall back to full compile.
+    pub(crate) host_checkpoint_load_failed: bool,
     /// Concurrent native mutations retain every owner until durable settlement.
     pub(crate) storage_write_pending: BTreeMap<ScriptRequestId, hiraku_storage::WriteQueued>,
     /// Reject the rest of a queued UI callback if its preceding slot mutation
@@ -155,6 +176,115 @@ impl ScriptRuntimeState {
         Some(story)
     }
 
+    /// Immediately invalidates any in-flight save-slot or checkpoint restoration from the outgoing
+    /// session before a host restart or project switch queues its replacement `Navigate`.
+    pub(crate) fn invalidate_pending_restores_for_host_transition(&mut self) {
+        self.generation = RuntimeGeneration::default();
+        self.restore_pending = false;
+        self.recovered_presentation = None;
+        self.restore_batch_size = 0;
+        self.storage_load_pending = None;
+        self.host_checkpoint_load_pending = None;
+        self.host_checkpoint_load_failed = false;
+        self.pending_entry_capture = None;
+        self.response_inbox.clear();
+    }
+
+    /// Captures outgoing session metadata before a tentative project switch mutates `self`.
+    pub(crate) fn snapshot_for_switch_rollback(
+        &self,
+    ) -> std::sync::Arc<dyn std::any::Any + Send + Sync> {
+        std::sync::Arc::new(RuntimeSessionRollbackSnapshot {
+            had_running_story: self.story().is_some(),
+            was_failed_diagnostic: self.failure().map(str::to_owned),
+            generation: self.generation,
+            current_script: self.current_script.clone(),
+            replay: self.replay.clone(),
+            replay_dialogue: self.replay_dialogue.clone(),
+            ui_registry: self.ui_registry.clone(),
+            mounted_ui_overlays: self.mounted_ui_overlays.clone(),
+            entry_baseline: self.entry_baseline.clone(),
+            pending_entry_capture: self.pending_entry_capture.clone(),
+        })
+    }
+
+    /// Restores outgoing `ScriptRuntimeState` metadata (or resets to clean `Idle` standby if the
+    /// failed switch tore down the outgoing story during `Goto` cancellation) when rolling back an
+    /// uncommitted project switch.
+    pub(crate) fn restore_after_failed_switch(
+        &mut self,
+        opaque: &std::sync::Arc<dyn std::any::Any + Send + Sync>,
+    ) {
+        let Some(snap) = opaque
+            .downcast_ref::<RuntimeSessionRollbackSnapshot>()
+            .cloned()
+        else {
+            return;
+        };
+        self.restore_pending = false;
+        self.recovered_presentation = None;
+        self.restore_batch_size = 0;
+        self.storage_load_pending = None;
+        self.host_checkpoint_load_pending = None;
+        self.host_checkpoint_load_failed = false;
+        self.storage_write_pending.clear();
+        self.pending_ui_screen = None;
+        self.pending_ui_arguments.clear();
+        self.response_inbox.clear();
+
+        if snap.had_running_story && self.story().is_some() {
+            self.generation = snap.generation;
+            self.current_script = snap.current_script;
+            self.replay = snap.replay;
+            self.replay_dialogue = snap.replay_dialogue;
+            self.ui_registry = snap.ui_registry;
+            self.mounted_ui_overlays = snap.mounted_ui_overlays;
+            self.entry_baseline = snap.entry_baseline;
+            self.failure_cleanup_pending = false;
+            if self.entry_baseline.is_none() {
+                let entry_script = snap
+                    .pending_entry_capture
+                    .map(|c| c.entry_script)
+                    .or_else(|| self.current_script.clone());
+                self.pending_entry_capture = entry_script.map(|entry_script| PendingEntryCapture {
+                    generation: self.generation,
+                    entry_script,
+                });
+            } else {
+                self.pending_entry_capture = None;
+            }
+        } else if let Some(diagnostic) = snap.was_failed_diagnostic {
+            self.generation = RuntimeGeneration::default();
+            self.current_script = snap.current_script;
+            self.replay = snap.replay;
+            self.replay_dialogue = snap.replay_dialogue;
+            self.ui_registry = snap.ui_registry;
+            self.mounted_ui_overlays = snap.mounted_ui_overlays;
+            self.entry_baseline = snap.entry_baseline;
+            self.pending_entry_capture = None;
+            if !self.is_failed() {
+                self.session = SessionState::Failed {
+                    story: None,
+                    diagnostic,
+                };
+            }
+        } else {
+            // Outgoing session was `Idle` standby (or `Goto` cancellation tore down the outgoing
+            // story before failing): reset to a clean standby session with zero stale B state.
+            self.session = SessionState::Idle;
+            self.generation = RuntimeGeneration::default();
+            self.composition = Default::default();
+            self.current_script = None;
+            self.replay = None;
+            self.replay_dialogue.clear();
+            self.ui_registry = snap.ui_registry;
+            self.mounted_ui_overlays.clear();
+            self.entry_baseline = None;
+            self.pending_entry_capture = None;
+            self.failure_cleanup_pending = snap.had_running_story;
+        }
+    }
+
     /// Only explicit successful replacement (including restore) recovers a failed session.
     pub(crate) fn start_story(&mut self, story: StoryRuntime) {
         self.replace_story(story);
@@ -165,6 +295,8 @@ impl ScriptRuntimeState {
         self.generation = RuntimeGeneration::default();
         self.restore_pending = false;
         self.storage_load_pending = None;
+        self.host_checkpoint_load_pending = None;
+        self.host_checkpoint_load_failed = false;
         self.storage_write_pending.clear();
         self.pending_ui_screen = None;
         self.pending_ui_arguments.clear();
@@ -192,6 +324,8 @@ impl ScriptRuntimeState {
         let story = self.take_story();
         self.restore_pending = false;
         self.storage_load_pending = None;
+        self.host_checkpoint_load_pending = None;
+        self.host_checkpoint_load_failed = false;
         self.storage_write_pending.clear();
         self.recovered_presentation = None;
         self.restore_batch_size = 0;
@@ -311,6 +445,8 @@ impl ScriptRuntimeState {
         self.restore_pending = false;
         self.pending_entry_capture = None;
         self.storage_load_pending = None;
+        self.host_checkpoint_load_pending = None;
+        self.host_checkpoint_load_failed = false;
         self.storage_write_pending.clear();
         if let Some(story) = self.story_mut() {
             story.cancel_pending_work().map_err(|error| error.to_string())?;

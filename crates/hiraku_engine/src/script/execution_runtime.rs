@@ -319,6 +319,50 @@ impl ExecutionRuntime {
         Some(source.text[..clamped].bytes().filter(|&b| b == b'\n').count() + 1)
     }
 
+    pub(crate) fn user_story_frame_depth(&self, execution: ExecutionId) -> usize {
+        let Some(state) = self.executions.get(&execution) else {
+            return 0;
+        };
+        std::iter::once((state.module, &state.vm))
+            .chain(state.callers.iter().rev().map(|(m, vm)| (*m, vm)))
+            .chain(state.initializer.iter().map(|(_, m, _, vm)| (*m, vm)))
+            .filter(|(module, _)| self.is_user_story_module(*module))
+            .map(|(_, vm)| vm.frame_depth())
+            .sum()
+    }
+
+    pub(crate) fn provenance_for_execution(
+        &self,
+        execution: ExecutionId,
+    ) -> Option<crate::stage_inspect::StageProvenance> {
+        let state = self.executions.get(&execution)?;
+        let (module, vm) = std::iter::once((state.module, &state.vm))
+            .chain(state.callers.iter().rev().map(|(m, vm)| (*m, vm)))
+            .chain(state.initializer.iter().map(|(_, m, _, vm)| (*m, vm)))
+            .find(|(module, _)| self.is_user_story_module(*module))?;
+        let source = self.program.modules[module.0 as usize]
+            .bytecode
+            .debug
+            .source
+            .as_ref()?;
+        let (_, span) = vm.source_positions().next()?;
+        let clamped_start = span.start.min(source.text.len());
+        let clamped_end = span.end.min(source.text.len()).max(clamped_start);
+        let line = source.text[..clamped_start]
+            .bytes()
+            .filter(|&b| b == b'\n')
+            .count()
+            + 1;
+        let in_helper_call = self.user_story_frame_depth(execution) > 1
+            || (!execution.is_main() && self.user_story_frame_depth(ExecutionId::MAIN) > 1);
+        Some(crate::stage_inspect::StageProvenance {
+            script_path: source.path.clone(),
+            line,
+            span: Some([clamped_start, clamped_end]),
+            in_helper_call,
+        })
+    }
+
     pub(crate) fn story_site_for_execution(&self, execution: ExecutionId) -> Option<(String, u32)> {
         let state = self.executions.get(&execution)?;
         let (module, vm) = std::iter::once((state.module, &state.vm))

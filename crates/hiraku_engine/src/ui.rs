@@ -1099,6 +1099,8 @@ pub(crate) struct ScreenUiState {
     pub(crate) stack: Vec<(Entity, Option<crate::script::story::ScriptRequestId>)>,
     /// Currently interactive screen root.
     pub(crate) active_root: Option<Entity>,
+    /// Closed story modal kept alive across same-frame / async replacement preparation.
+    pub(crate) handoff_root: Option<Entity>,
     /// Newly spawned root waiting for image readiness and warm-up frames.
     pub(crate) pending_root: Option<PendingScreenRoot>,
     /// Old roots kept under the active screen for flicker-free replacement.
@@ -1117,6 +1119,14 @@ pub(crate) struct OverlayUiState {
 }
 
 impl ScreenUiState {
+    pub(crate) fn has_modal(&self) -> bool {
+        self.active_root.is_some() || self.pending_root.is_some() || self.handoff_root.is_some()
+    }
+
+    pub(crate) fn is_transitioning(&self) -> bool {
+        self.pending_root.is_some() || self.handoff_root.is_some()
+    }
+
     pub(crate) fn contains_mount(&self, root: Entity, overlays: &OverlayUiState) -> bool {
         self.active_root == Some(root)
             || self.stack.iter().any(|(entity, _)| *entity == root)
@@ -1126,7 +1136,7 @@ impl ScreenUiState {
     /// Only the top modal receives input; overlays are interactive without a modal.
     pub(crate) fn accepts_input(&self, root: Entity, overlays: &OverlayUiState) -> bool {
         !self.interface_hidden && self.closing_root.is_none()
-            && self.pending_root.is_none()
+            && !self.is_transitioning()
             && self.active_root.map_or_else(
                 || self.stack.is_empty() && overlays.roots.values().any(|entity| *entity == root),
                 |active| {

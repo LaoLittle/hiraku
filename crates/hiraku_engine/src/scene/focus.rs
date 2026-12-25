@@ -125,7 +125,7 @@ impl Controls<'_, '_> {
             Some(input.root)
         } else if control.choice.is_some() && self.choices.waiting.is_some() { None }
         else { return None; };
-        if root.map_or_else(|| screen.interface_hidden || screen.active_root.is_some() || screen.pending_root.is_some()
+        if root.map_or_else(|| screen.interface_hidden || screen.has_modal()
             || screen.closing_root.is_some() || !screen.stack.is_empty(), |root| !screen.accepts_input(root, &self.overlays)) { return None; }
         let mut entity = control.entity;
         while let Ok((parent, node, disabled, opacity)) = self.ancestors.get(entity) {

@@ -324,7 +324,7 @@ pub(crate) struct CharacterPlacementTween {
 /// Authoritative placement survives replacement of every expression part.
 #[derive(Component, Clone)]
 pub(crate) struct ActorPlacement {
-    pub(super) current: Transform,
+    pub(crate) current: Transform,
     trajectory: Option<CharacterPlacementTween>,
 }
 

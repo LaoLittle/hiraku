@@ -598,7 +598,33 @@ pub(crate) fn apply_picture_command(
                     if seconds == 0.0 && same_source {
                         return Vec::new();
                     }
+                    // Translucent foreground images cross-fade their outgoing
+                    // layers; opaque backdrops keep the old image solid beneath
+                    // the entrance so the composition never dips to black.
+                    let fade_outgoing = seconds > 0.0
+                        && !holds_solid_backing(old, view, video.is_some());
+                    let outgoing_fade = |alpha: f32| PictureFade {
+                        ease,
+                        from: alpha,
+                        to: 0.0,
+                        elapsed: 0.0,
+                        seconds,
+                        remove: false,
+                    };
                     let mut layers = old.previous.clone();
+                    if fade_outgoing {
+                        // Interrupted outgoing layers keep fading from their
+                        // current opacity; spent or never-visible ones retire.
+                        // Video backings are keyed by index, so keep them stable.
+                        if layers.iter().all(|layer| layer.video.is_none()) {
+                            layers.retain(|layer| layer.alpha > 0.0);
+                        }
+                        for layer in &mut layers {
+                            if !layer.fade.as_ref().is_some_and(|fade| fade.to == 0.0 && !fade.remove) {
+                                layer.fade = Some(outgoing_fade(layer.alpha));
+                            }
+                        }
+                    }
                     if (replace || !same_source)
                         && old.alpha > 0.0
                     {
@@ -609,7 +635,7 @@ pub(crate) fn apply_picture_command(
                             // exit must not remove its backing mid-crossfade.
                             motion.remove = false;
                         }
-                        outgoing.fade = None;
+                        outgoing.fade = fade_outgoing.then(|| outgoing_fade(old.alpha));
                         outgoing.tint_tween = None;
                         outgoing.blur_tween = None;
                         layers.push(outgoing);
@@ -990,23 +1016,47 @@ pub(crate) fn sync_pictures(
         // Preserve the already-renderable outgoing entity. Swapping its image
         // and spawning a replacement backing quad creates a preparation gap
         // in which neither image may be renderable.
-        let backing = previous.map(|p| p.0).or_else(|| {
-            let incoming = pictures.get(&marker.0)?;
-            let path = sprite.image.as_ref()?.path()?.to_string();
-            if path == incoming.path && sprite.rect == incoming.rect {
-                return None;
-            }
-            incoming
-                .previous
-                .iter()
-                .rposition(|old| old.path == path && old.rect == sprite.rect)
-        });
-        if previous.is_none()
-            && let Some(index) = backing
+        let source = sprite
+            .image
+            .as_ref()
+            .and_then(|image| image.path())
+            .map(|path| path.to_string());
+        let shows = |old: &PictureState| {
+            source.as_deref() == Some(old.path.as_str()) && old.rect == sprite.rect
+        };
+        let backing = match previous.map(|p| p.0) {
+            // A replacement may retire spent outgoing layers, shifting the
+            // indices of the survivors; follow the image, not the slot.
+            Some(index) => pictures.get(&marker.0).and_then(|incoming| {
+                if incoming.previous.get(index).is_some_and(shows) {
+                    Some(index)
+                } else {
+                    incoming.previous.iter().rposition(shows)
+                }
+            }),
+            None => pictures.get(&marker.0).and_then(|incoming| {
+                let path = source.as_deref()?;
+                if path == incoming.path && sprite.rect == incoming.rect {
+                    return None;
+                }
+                incoming.previous.iter().rposition(shows)
+            }),
+        };
+        if previous.is_some() && backing.is_none() {
+            commands.entity(entity).try_despawn();
+            continue;
+        }
+        if let Some(index) = backing
+            && previous.map(|p| p.0) != Some(index)
         {
             commands.entity(entity).insert(PreviousPicture(index));
         }
         let key = (marker.0.clone(), backing);
+        if existing.contains(&key) {
+            // Two quads must never draw the same layer twice.
+            commands.entity(entity).try_despawn();
+            continue;
+        }
         let Some(picture) = render_pictures
             .get(&key)
             .filter(|picture| picture.video.is_none())
@@ -1216,21 +1266,26 @@ pub(crate) fn tick_ready_picture(
     entrances_pending: bool,
     delta: f32,
 ) -> bool {
-    // The outgoing image is already renderable, so its trajectory must keep
-    // advancing even while the incoming asset is still being prepared.
-    for outgoing in &mut picture.previous {
-        tick_picture(outgoing, delta);
-    }
     // Hiding an unloaded image must not retain it or await a failed download.
     let exiting = picture.fade.as_ref().is_some_and(|fade| fade.remove);
-    if !exiting
+    let held = !exiting
         && (!ready
             || (entrances_pending
                 && picture
                     .fade
                     .as_ref()
-                    .is_some_and(|fade| fade.elapsed == 0.0)))
-    {
+                    .is_some_and(|fade| fade.elapsed == 0.0)));
+    // The outgoing image is already renderable, so its trajectory must keep
+    // advancing even while the incoming asset is still being prepared. Its
+    // cross-fade starts with the entrance so the slot never shows a gap.
+    for outgoing in &mut picture.previous {
+        let paused = if held { outgoing.fade.take() } else { None };
+        tick_picture(outgoing, delta);
+        if paused.is_some() {
+            outgoing.fade = paused;
+        }
+    }
+    if held {
         return true;
     }
     let keep = tick_picture(picture, delta);
@@ -1238,6 +1293,20 @@ pub(crate) fn tick_ready_picture(
         picture.previous.clear();
     }
     keep
+}
+
+/// Engine-owned slots that hold full-screen opaque images.
+const OPAQUE_PICTURE_SLOTS: [&str; 2] = ["Backgrounds", "Stills"];
+
+/// Opaque backdrops (background view, builtin backdrop slots, movies) keep
+/// the outgoing image solid beneath the entrance: fading both layers would
+/// expose whatever lies underneath halfway through the transition.
+fn holds_solid_backing(old: &PictureState, view: PictureView, video: bool) -> bool {
+    old.view == PictureView::Background
+        || view == PictureView::Background
+        || old.video.is_some()
+        || video
+        || OPAQUE_PICTURE_SLOTS.contains(&old.id.as_str())
 }
 
 fn tick_picture(picture: &mut PictureState, delta: f32) -> bool {
@@ -1343,7 +1412,7 @@ pub(super) fn picture_transform(p: &PictureState, canvas: Vec2) -> Transform {
     .with_rotation(Quat::from_rotation_z(p.rotation.to_radians()))
 }
 
-pub(super) fn viewed_picture_transform(
+pub(crate) fn viewed_picture_transform(
     p: &PictureState,
     canvas: Vec2,
     view: Option<&crate::render::camera::CameraView>,
@@ -1358,7 +1427,7 @@ pub(super) fn viewed_picture_transform(
     }
 }
 
-pub(super) fn screen_picture_transform(
+pub(crate) fn screen_picture_transform(
     mut local: Transform,
     canvas: Vec2,
     camera: &Transform,
@@ -2058,5 +2127,119 @@ mod tests {
         let shared = app.world().resource::<SceneSharedState>();
         assert!(!shared.0.pictures.contains_key("overlay"));
         assert_eq!(shared.0.clips.picture_region("overlay"), None);
+    }
+
+    fn viewed(mut command: PictureCommand, scope: PictureView) -> PictureCommand {
+        if let PictureCommand::Show { view, .. } = &mut command {
+            *view = scope;
+        }
+        command
+    }
+
+    fn settled(id: &str, path: &str, scope: PictureView) -> BTreeMap<String, PictureState> {
+        let mut pictures = BTreeMap::new();
+        apply_picture_command(&mut pictures, viewed(show_command(id, path, 0.0, false), scope))
+            .expect("settled picture");
+        assert_eq!(pictures[id].alpha, 1.0);
+        pictures
+    }
+
+    #[test]
+    fn foreground_replacement_cross_fades_outgoing_layer_to_zero() {
+        let mut pictures = settled("portrait", "people/smile.png", PictureView::Scene);
+        apply_picture_command(&mut pictures, show_command("portrait", "people/frown.png", 1.0, true))
+            .expect("replace pose");
+        let picture = pictures.get_mut("portrait").expect("portrait");
+        assert_eq!(picture.previous.len(), 1);
+        assert_eq!(picture.previous[0].alpha, 1.0);
+        // The outgoing fade waits for the incoming upload, like the entrance.
+        assert!(tick_ready_picture(picture, false, false, 0.5));
+        assert_eq!(picture.previous[0].alpha, 1.0);
+        assert_eq!(picture.alpha, 0.0);
+        let mut last = 1.0;
+        for _ in 0..3 {
+            assert!(tick_ready_picture(picture, true, false, 0.25));
+            let outgoing = picture.previous[0].alpha;
+            assert!(outgoing < last && outgoing > 0.0, "{outgoing} after {last}");
+            assert!((outgoing + picture.alpha - 1.0).abs() < 1e-5);
+            last = outgoing;
+        }
+        let mut spent = picture.previous[0].clone();
+        tick_picture(&mut spent, 0.25);
+        assert_eq!(spent.alpha, 0.0);
+        assert!(tick_ready_picture(picture, true, false, 0.25));
+        assert_eq!(picture.alpha, 1.0);
+        assert!(picture.previous.is_empty());
+    }
+
+    #[test]
+    fn background_replacement_keeps_outgoing_layer_solid() {
+        for (id, scope) in [
+            ("room", PictureView::Background),
+            ("Backgrounds", PictureView::Background),
+            ("Stills", PictureView::Scene),
+        ] {
+            let mut pictures = settled(id, "image/day.png", scope);
+            apply_picture_command(
+                &mut pictures,
+                viewed(show_command(id, "image/night.png", 1.0, true), scope),
+            )
+            .expect("replace backdrop");
+            let picture = pictures.get_mut(id).expect("backdrop");
+            for _ in 0..3 {
+                assert!(tick_ready_picture(picture, true, false, 0.25));
+                assert_eq!(picture.previous.len(), 1, "{id}");
+                assert_eq!(picture.previous[0].alpha, 1.0, "{id}");
+                assert!(picture.previous[0].fade.is_none(), "{id}");
+            }
+            assert!(tick_ready_picture(picture, true, false, 0.25));
+            assert!(picture.previous.is_empty(), "{id}");
+        }
+    }
+
+    #[test]
+    fn rapid_foreground_replacements_fade_and_prune_outgoing_layers() {
+        let mut pictures = settled("portrait", "people/a.png", PictureView::Scene);
+        let replace = |pictures: &mut BTreeMap<String, PictureState>, path: &str| {
+            apply_picture_command(pictures, show_command("portrait", path, 1.0, true))
+                .expect("replace pose");
+        };
+        let tick = |pictures: &mut BTreeMap<String, PictureState>, delta: f32| {
+            assert!(tick_ready_picture(
+                pictures.get_mut("portrait").expect("portrait"),
+                true,
+                false,
+                delta,
+            ));
+        };
+        replace(&mut pictures, "people/b.png");
+        tick(&mut pictures, 0.5);
+        replace(&mut pictures, "people/c.png");
+        {
+            let layers = &pictures["portrait"].previous;
+            assert_eq!(layers.iter().map(|l| l.path.as_str()).collect::<Vec<_>>(), ["people/a.png", "people/b.png"]);
+            assert!(layers.iter().all(|l| l.alpha < 1.0 && l.fade.is_some()));
+        }
+        // `a` finishes its interrupted fade; `b` keeps fading from mid-way.
+        tick(&mut pictures, 0.5);
+        assert_eq!(pictures["portrait"].previous[0].alpha, 0.0);
+        let b = pictures["portrait"].previous[1].alpha;
+        assert!(b > 0.0 && b < 0.5, "{b}");
+        replace(&mut pictures, "people/d.png");
+        // A replacement that never became visible leaves no backing behind.
+        replace(&mut pictures, "people/e.png");
+        let layers = &pictures["portrait"].previous;
+        assert_eq!(layers.iter().map(|l| l.path.as_str()).collect::<Vec<_>>(), ["people/b.png", "people/c.png"]);
+        assert!(layers.iter().all(|l| l.alpha > 0.0 && l.alpha < 1.0 && l.fade.is_some()));
+        let mut last: Vec<f32> = layers.iter().map(|l| l.alpha).collect();
+        for _ in 0..3 {
+            tick(&mut pictures, 0.25);
+            let now: Vec<f32> = pictures["portrait"].previous.iter().map(|l| l.alpha).collect();
+            assert!(now.len() <= 2 && now.iter().zip(&last).all(|(n, l)| n <= l && *n < 1.0));
+            last = now;
+        }
+        tick(&mut pictures, 0.25);
+        assert!(pictures["portrait"].previous.is_empty());
+        assert_eq!(pictures["portrait"].alpha, 1.0);
     }
 }

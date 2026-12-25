@@ -13,6 +13,7 @@ pub(crate) struct PendingSaveLoad {
     request: Option<SaveLoadRequest>,
     task: Option<StorageTask<PreparedLoad>>,
     slot: String,
+    from_memory_history: bool,
     story_request: Option<ScriptRequestId>,
     generation: Option<crate::script::story::RuntimeGeneration>,
 }
@@ -86,8 +87,14 @@ fn prepare_load(request: SaveLoadRequest) -> PreparedLoadResult {
     )
 }
 
+const HOST_JUMP_SLOT: &str = "host:jump";
+
 async fn prepare_load_after_writes(request: SaveLoadRequest) -> PreparedLoadResult {
-    hiraku_storage::wait_for_durability().await.map_err(|error| error.to_string())?;
+    if request.slot != HOST_JUMP_SLOT {
+        hiraku_storage::wait_for_durability()
+            .await
+            .map_err(|error| error.to_string())?;
+    }
     prepare_load(request)
 }
 
@@ -192,7 +199,13 @@ pub(crate) struct RuntimeMenuContext<'w, 's> {
         ),
     >,
     pub(crate) parents: Query<'w, 's, &'static ChildOf>,
+    /// Authored visibility, so a `.visible(false)` button never accepts clicks.
+    visibilities: Query<'w, 's, &'static Visibility, Without<DialogueRoot>>,
+    movies: Option<Res<'w, super::PendingMovieWaits>>,
     pub(crate) images: Query<'w, 's, &'static mut ImageNode>,
+    pub(crate) stage_provenance: Option<ResMut<'w, crate::stage_inspect::StageProvenanceTable>>,
+    pub(crate) stage_overrides: Option<ResMut<'w, crate::stage_inspect::StageOverrideState>>,
+    pub(crate) host_checkpoints: Option<ResMut<'w, crate::runtime_control::HostCheckpointCache>>,
 }
 
 impl RuntimeMenuContext<'_, '_> {
@@ -410,6 +423,12 @@ pub(crate) fn handle_runtime_menu_buttons(
     {
         *deferred = None;
     }
+    if pending_load.request.is_none()
+        && pending_load.task.is_none()
+        && let Some(save) = ctx.script_runtime.host_checkpoint_load_pending.take()
+    {
+        queue_load(&mut ctx, &mut pending_load, HOST_JUMP_SLOT.to_owned(), Some(Ok(save)), None);
+    }
     if pending_load.request.is_none() && pending_load.task.is_none()
         && let Some((slot, request)) = ctx.script_runtime.storage_load_pending.take()
         && ctx.script_runtime.owns_request(request)
@@ -433,28 +452,37 @@ pub(crate) fn handle_runtime_menu_buttons(
             pending_load.task = None;
             let story_request = pending_load.story_request.take();
             let generation = pending_load.generation.take().expect("queued load generation");
+            let is_host_jump = pending_load.slot == HOST_JUMP_SLOT;
+            let from_memory_history = pending_load.from_memory_history;
             match finish_prepared_load(&mut ctx.script_runtime, generation, story_request, result) {
                 Ok(Some(committed)) => {
-                    finish_load(&mut ctx, committed);
+                    finish_load(&mut ctx, committed, is_host_jump, from_memory_history);
                     // Wake the next story dispatch even if this storage wake was
                     // the reactive runner's last frame. It mounts the saved UI.
                     redraw.request();
-                    info!("loaded save slot `{}`", pending_load.slot);
+                    if !is_host_jump {
+                        info!("loaded save slot `{}`", pending_load.slot);
+                    }
                 }
                 Ok(None) => {}
                 Err(error) => {
-                    let context = format!("failed to restore slot `{}`", pending_load.slot);
-                    if story_request.is_some() {
-                        super::command_runtime::fail_runtime(
-                            &mut ctx.script_runtime, &mut ctx.pending_script_commands, &context, &error,
-                        );
+                    if is_host_jump {
+                        ctx.script_runtime.host_checkpoint_load_failed = true;
+                        redraw.request();
                     } else {
-                        crate::script::emit_script_diagnostic(&context, &error);
+                        let context = format!("failed to restore slot `{}`", pending_load.slot);
+                        if story_request.is_some() {
+                            super::command_runtime::fail_runtime(
+                                &mut ctx.script_runtime, &mut ctx.pending_script_commands, &context, &error,
+                            );
+                        } else {
+                            crate::script::emit_script_diagnostic(&context, &error);
+                        }
+                        ctx.frontend.notice = Some(format!(
+                            "Failed to load slot {}: {error}",
+                            pending_load.slot
+                        ));
                     }
-                    ctx.frontend.notice = Some(format!(
-                        "Failed to load slot {}: {error}",
-                        pending_load.slot
-                    ));
                 }
             }
         }
@@ -517,6 +545,9 @@ pub(crate) fn handle_runtime_menu_buttons(
             continue;
         }
         if image_button.is_some_and(|button| !button.enabled) {
+            continue;
+        }
+        if super::widgets::hidden_in_hierarchy(button_entity, &ctx.visibilities, &ctx.parents) {
             continue;
         }
         // The action may replace or cover this node before picking emits a
@@ -700,7 +731,25 @@ pub(crate) fn handle_runtime_menu_buttons(
     }
 }
 
-fn finish_load(ctx: &mut RuntimeMenuContext, mut committed: CommittedLoad) {
+fn finish_load(
+    ctx: &mut RuntimeMenuContext,
+    mut committed: CommittedLoad,
+    is_host_jump: bool,
+    from_memory_history: bool,
+) {
+    if let Some(cache) = ctx.host_checkpoints.as_deref_mut() {
+        cache.on_runtime_load(&ctx.script_runtime, is_host_jump, from_memory_history);
+    }
+    if let Some(ovr) = ctx.stage_overrides.as_deref_mut() {
+        ovr.clear_all();
+    }
+    if let Some(table) = ctx.stage_provenance.as_deref_mut() {
+        if let Some(restored) = table.pending_restore.take() {
+            table.restore_entries(restored);
+        } else {
+            table.clear();
+        }
+    }
     abort_runtime_waiters(
         &mut ctx.commands,
         &mut ctx.waits,
@@ -778,6 +827,7 @@ fn queue_load(
         RecoveryMode::Soft
     };
     pending_load.slot = slot.clone();
+    pending_load.from_memory_history = history.is_some();
     pending_load.story_request = story_request;
     pending_load.generation = Some(ctx.script_runtime.generation());
     ctx.script_runtime.restore_pending = true;
@@ -1096,6 +1146,7 @@ fn dispatch_ui_effects(
                     value.clone(),
                     complete,
                     choice,
+                    true,
                 );
             }
             crate::ui::UiEffect::Navigate(navigation) => {
@@ -1129,40 +1180,14 @@ fn dispatch_ui_effects(
             crate::ui::UiEffect::HideInterface => {
                 let input = &ctx.shared_state.0.input_mode;
                 if input.enabled && input.permissions.visibility
-                    && ctx.screen_state.active_root.is_none() && ctx.screen_state.pending_root.is_none()
+                    && !ctx.screen_state.has_modal()
                     && ctx.choice_state.waiting.is_none()
                 {
                     ctx.interrupt_fast_forward();
                     ctx.screen_state.interface_hidden = true;
                 }
             }
-            crate::ui::UiEffect::NextDialogue => {
-                if !ctx.shared_state.0.input_mode.enabled
-                    || !ctx.shared_state.0.input_mode.permissions.advance
-                {
-                    continue;
-                }
-                let kept = ctx.dialogue_state.keep_on_advance;
-                let advanced = advance_dialogue(
-                    &mut ctx.dialogue_state,
-                    &mut ctx.animations,
-                    &mut ctx.dialogue_chars,
-                    &mut ctx.responses,
-                );
-                if advanced {
-                    let clear_on_advance = ctx.printer_settings.as_deref().is_some_and(|p| p.clear_on_advance);
-                    super::dialogue::finish_dialogue_advance(
-                        &mut ctx.commands,
-                        &mut ctx.dialogue_state,
-                        Some(&mut ctx.shared_state),
-                        Some(&mut ctx.script_runtime),
-                        clear_on_advance,
-                    );
-                    if !kept && super::dialogue::cut_page_voice(&ctx.user_settings, ctx.dialogue_state.auto_enabled) {
-                        super::audio_runtime::finish_all_voices(&mut ctx.commands, &mut ctx.animations, &mut ctx.voice_state);
-                    }
-                }
-            }
+            crate::ui::UiEffect::NextDialogue => next_dialogue_from_ui(ctx),
         }
         if !crate::storage::storage_ready() || ctx.pending_script_commands.is_preparing() {
             let effects: Vec<_> = effects.collect();
@@ -1171,6 +1196,77 @@ fn dispatch_ui_effects(
                     storage_failure_serial: ctx.script_runtime.ui_storage_failure_serial });
             }
             break;
+        }
+    }
+}
+
+/// `story.next()` from a custom UI is an explicit player advance and follows
+/// the same rules as a DialogueAdvanceSurface click.
+fn next_dialogue_from_ui(ctx: &mut RuntimeMenuContext) {
+    if !ctx.shared_state.0.input_mode.enabled
+        || !ctx.shared_state.0.input_mode.permissions.advance
+    {
+        return;
+    }
+    // `story.next()` is an explicit player advance: mirror the
+    // DialogueAdvanceSurface click so a custom UI can stop latched
+    // skip, finish click-skippable foreground work and interrupt
+    // `delay()` before completing/advancing the printed page.
+    super::playback::cancel_latched_fast_forward(
+        &mut ctx.dialogue_state, &mut ctx.shared_state, &mut ctx.script_runtime,
+    );
+    if !ctx.dialogue_state.fast_forward_held && let Some(pacing) = ctx.pacing.as_mut() {
+        pacing.stop();
+    }
+    let playback_blocked = ctx.movies.as_ref()
+        .is_some_and(|movies| movies.is_waiting(&ctx.script_runtime));
+    let voice_playing = ctx.voice_state.active.is_some()
+        || !ctx.voice_state.concurrent.is_empty()
+        || ctx.dialogue_state.speech.playing;
+    if !playback_blocked
+        && ctx.dialogue_state.waiting.is_none()
+        && ctx.dialogue_state.auto_enabled
+        && ctx.user_settings.reading.auto_voice == crate::storage::AutoVoice::NextVoiced
+        && voice_playing
+    {
+        super::audio_runtime::finish_all_voices(&mut ctx.commands, &mut ctx.animations, &mut ctx.voice_state);
+        return;
+    }
+    if !playback_blocked
+        && ctx.script_runtime.story_mut().is_some_and(|story| story.click_skip_foreground())
+    {
+        return;
+    }
+    if let Some(request) = ctx.script_runtime.foreground_wait_request()
+        && let Some(wait) = ctx.waits.interrupt(request)
+    {
+        if let Some(id) = wait.animation_id {
+            ctx.animations.completed.insert(id);
+        }
+        ctx.responses.write(ScriptResponseMessage {
+            request: wait.done,
+            response: crate::scene::ScriptResponse::Continue,
+        });
+        return;
+    }
+    let kept = ctx.dialogue_state.keep_on_advance;
+    let advanced = advance_dialogue(
+        &mut ctx.dialogue_state,
+        &mut ctx.animations,
+        &mut ctx.dialogue_chars,
+        &mut ctx.responses,
+    );
+    if advanced {
+        let clear_on_advance = ctx.printer_settings.as_deref().is_some_and(|p| p.clear_on_advance);
+        super::dialogue::finish_dialogue_advance(
+            &mut ctx.commands,
+            &mut ctx.dialogue_state,
+            Some(&mut ctx.shared_state),
+            Some(&mut ctx.script_runtime),
+            clear_on_advance,
+        );
+        if !kept && super::dialogue::cut_page_voice(&ctx.user_settings, ctx.dialogue_state.auto_enabled) {
+            super::audio_runtime::finish_all_voices(&mut ctx.commands, &mut ctx.animations, &mut ctx.voice_state);
         }
     }
 }
@@ -1289,6 +1385,133 @@ mod tests {
                 if value == "checkpoint"));
         let delete_receipt = crate::storage::delete_save_slot(&slot).unwrap();
         futures_lite::future::block_on(delete_receipt.wait()).unwrap();
+    }
+
+    fn runtime_menu_app() -> App {
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, bevy::asset::AssetPlugin::default()))
+            .init_asset::<Image>()
+            .init_asset::<hiraku_video::VideoAsset>()
+            .init_resource::<hiraku_video::VideoPlayer>()
+            .init_resource::<crate::scene::PendingMovieWaits>()
+            .init_resource::<TextureCatalog>()
+            .init_resource::<TermCatalog>()
+            .init_resource::<crate::scene::save_preview::SavePreview>()
+            .insert_resource(synthetic_vfs())
+            .init_resource::<SceneSharedState>()
+            .init_resource::<ScriptRuntimeState>()
+            .init_resource::<FrontendState>()
+            .init_resource::<UserSettings>()
+            .init_resource::<crate::ui::UiModels>()
+            .init_resource::<UiStyle>()
+            .init_resource::<DialogueHistoryState>()
+            .init_resource::<StageState>()
+            .init_resource::<PendingWaits>()
+            .init_resource::<PendingScriptCommands>()
+            .init_resource::<DialogueState>()
+            .init_resource::<SceneChoiceState>()
+            .init_resource::<ScreenUiState>()
+            .init_resource::<OverlayUiState>()
+            .init_resource::<AnimationState>()
+            .init_resource::<VoiceState>()
+            .init_resource::<PendingCharacterShows>()
+            .add_message::<crate::scene::screen_ui::UiEffectMessage>()
+            .add_message::<ScriptResponseMessage>()
+            .add_message::<PointerClick>()
+            .add_message::<crate::scene::widgets::UiCallbackRequest>();
+        app
+    }
+
+    fn story_next(app: &mut App) {
+        use bevy::ecs::system::RunSystemOnce;
+        app.world_mut()
+            .run_system_once(|mut ctx: RuntimeMenuContext| next_dialogue_from_ui(&mut ctx))
+            .unwrap();
+    }
+
+    #[test]
+    fn story_next_cancels_skip_then_completes_reveal_then_advances_like_a_surface_click() {
+        let mut app = runtime_menu_app();
+        {
+            let world = app.world_mut();
+            world.resource_mut::<SceneSharedState>().0.input_mode.fast_forward = true;
+            let mut dialogue = world.resource_mut::<DialogueState>();
+            dialogue.fast_forward_enabled = true;
+            dialogue.waiting = Some(super::super::dialogue::PendingDialogueAdvance {
+                animation_id: None,
+                request: None,
+            });
+            dialogue.reveal = Some(super::super::dialogue::DialogueRevealState {
+                spans: Vec::new(),
+                total_chars: 5,
+                next_index: 1,
+                accumulator: 0.0,
+                interval: 1.0 / UserSettings::DEFAULT_TEXT_CPS,
+                fade_seconds: 0.0,
+                animation_id: None,
+            });
+        }
+        // Input permissions gate `story.next()` exactly like the surface.
+        app.world_mut().resource_mut::<SceneSharedState>().0.input_mode.permissions.advance = false;
+        story_next(&mut app);
+        assert!(app.world().resource::<SceneSharedState>().0.input_mode.fast_forward);
+        assert!(app.world().resource::<DialogueState>().partial_reveal().is_some());
+        app.world_mut().resource_mut::<SceneSharedState>().0.input_mode.permissions.advance = true;
+
+        // Click #1: latched skip stops and the page finishes printing.
+        story_next(&mut app);
+        assert!(!app.world().resource::<SceneSharedState>().0.input_mode.fast_forward);
+        let dialogue = app.world().resource::<DialogueState>();
+        assert!(!dialogue.fast_forward_enabled);
+        assert!(dialogue.partial_reveal().is_none());
+        assert!(dialogue.waiting.is_some(), "the first click only completes the reveal");
+
+        // Click #2: the completed page advances.
+        story_next(&mut app);
+        assert!(app.world().resource::<DialogueState>().waiting.is_none());
+    }
+
+    #[test]
+    fn story_next_interrupts_a_foreground_delay_before_advancing_the_page() {
+        use crate::scene::animation_runtime::PendingWait;
+        use crate::script::story::{StoryRuntimeEvent, compile_story_bytecode};
+        let mut app = runtime_menu_app();
+        let code = compile_story_bytecode("wait.hks", "delay().time(6s).await()").unwrap();
+        let mut story = StoryRuntime::new(code).unwrap();
+        let Some(StoryRuntimeEvent::TaskEffect { instance, .. }) = story.step().unwrap() else {
+            panic!("delay")
+        };
+        let request = ScriptRequestId(21);
+        story.bind_effect_request(request, instance).unwrap();
+        assert_eq!(story.step().unwrap(), None);
+        app.world_mut().resource_mut::<ScriptRuntimeState>().start_story(story);
+        assert_eq!(
+            app.world().resource::<ScriptRuntimeState>().foreground_wait_request(),
+            Some(request)
+        );
+        app.world_mut().resource_mut::<PendingWaits>().items.push(PendingWait {
+            timer: Timer::new(std::time::Duration::from_secs(6), TimerMode::Once),
+            animation_id: None,
+            done: request,
+            interruptible: true,
+            unscaled: false,
+        });
+        app.world_mut().resource_mut::<DialogueState>().waiting =
+            Some(super::super::dialogue::PendingDialogueAdvance { animation_id: None, request: None });
+        story_next(&mut app);
+        assert!(app.world().resource::<PendingWaits>().items.is_empty());
+        let mut reader = bevy::ecs::message::MessageCursor::<ScriptResponseMessage>::default();
+        assert_eq!(
+            reader
+                .read(app.world().resource::<Messages<ScriptResponseMessage>>())
+                .map(|r| r.request)
+                .collect::<Vec<_>>(),
+            [request]
+        );
+        assert!(
+            app.world().resource::<DialogueState>().waiting.is_some(),
+            "interrupting the delay consumes the click"
+        );
     }
 
     #[test]
@@ -1508,6 +1731,8 @@ mod tests {
                         presentation_effects: prepared.presentation_effects,
                         outcome: prepared.outcome,
                     },
+                    false,
+                    false,
                 );
             })
             .unwrap();
@@ -1542,6 +1767,8 @@ mod tests {
                         presentation_effects: prepared.presentation_effects,
                         outcome: prepared.outcome,
                     },
+                    false,
+                    false,
                 );
             })
             .unwrap();
@@ -1722,6 +1949,8 @@ mod tests {
                             presentation_effects: prepared.presentation_effects,
                             outcome: prepared.outcome,
                         },
+                        false,
+                        true,
                     );
                 })
                 .unwrap();

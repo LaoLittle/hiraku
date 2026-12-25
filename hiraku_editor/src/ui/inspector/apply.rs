@@ -54,6 +54,72 @@ pub(super) enum ApplyOutcome {
     AppliedStructural,
 }
 
+/// Unit suffixes accepted after a scalar literal (`ms` must be tested before `s`).
+const NUMERIC_LITERAL_UNIT_SUFFIXES: [&str; 4] = ["ms", "px", "s", "%"];
+
+/// Returns `true` when `s` is a single optionally signed decimal literal (`12`, `-0.5`, `.5`,
+/// `1e-3`) or an in-progress prefix of one (`1e`, `1e-`, `2.`).
+fn is_numeric_literal_shape(s: &str) -> bool {
+    let b = s.as_bytes();
+    let mut i = 0;
+    if i < b.len() && matches!(b[i], b'+' | b'-') {
+        i += 1;
+    }
+    let mut mantissa_digits = 0usize;
+    while i < b.len() && b[i].is_ascii_digit() {
+        i += 1;
+        mantissa_digits += 1;
+    }
+    if i < b.len() && b[i] == b'.' {
+        i += 1;
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+            mantissa_digits += 1;
+        }
+    }
+    if mantissa_digits == 0 {
+        return false;
+    }
+    if i < b.len() && matches!(b[i], b'e' | b'E') {
+        i += 1;
+        if i < b.len() && matches!(b[i], b'+' | b'-') {
+            i += 1;
+        }
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+        }
+    }
+    i == b.len()
+}
+
+/// Returns the numeric portion to bounds-check when the ENTIRE trimmed draft is a single optionally
+/// signed number literal (or an in-progress prefix such as `-`, `.`, `1e`), optionally followed by a
+/// unit suffix (`ms` / `s` / `px` / `%`).
+///
+/// Digit-leading HKS expressions such as `1.0 * gain` or `0.5 + boost` return `None` so they reach
+/// normal HKS expression validation instead of being rejected as malformed numbers.
+pub(super) fn numeric_literal_draft_body(trimmed: &str) -> Option<&str> {
+    if matches!(trimmed, "-" | "+" | "." | "-." | "+.") {
+        return Some(trimmed);
+    }
+    // Includes non-finite spellings (`inf`, `NaN`) so they are rejected by numeric validation.
+    if trimmed.parse::<f64>().is_ok() {
+        return Some(trimmed);
+    }
+    if is_numeric_literal_shape(trimmed) {
+        return Some(trimmed);
+    }
+    NUMERIC_LITERAL_UNIT_SUFFIXES.iter().find_map(|suffix| {
+        trimmed
+            .strip_suffix(suffix)
+            .filter(|body| is_numeric_literal_shape(body))
+    })
+}
+
+fn looks_like_numeric_literal_draft(trimmed: &str) -> bool {
+    numeric_literal_draft_body(trimmed).is_some()
+}
+
 pub(super) fn validate_hks_expr_draft(raw: &str) -> Result<(), ValidationState> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -132,15 +198,7 @@ fn convert_duration_unit(num_str: &str, to_unit: DurationUnit) -> String {
 }
 
 fn parse_hex_preset(hex: &str) -> Option<[f32; 4]> {
-    let h = hex.trim().strip_prefix('#')?;
-    if h.len() != 8 {
-        return None;
-    }
-    let r = u8::from_str_radix(&h[0..2], 16).ok()? as f32 / 255.0;
-    let g = u8::from_str_radix(&h[2..4], 16).ok()? as f32 / 255.0;
-    let b = u8::from_str_radix(&h[4..6], 16).ok()? as f32 / 255.0;
-    let a = u8::from_str_radix(&h[6..8], 16).ok()? as f32 / 255.0;
-    Some([r, g, b, a])
+    crate::ui::widgets::parse_color_hex(hex)
 }
 
 fn replace_current_statement_hks(project: &mut EditorProject, replacement: String) -> bool {
@@ -1470,7 +1528,10 @@ fn apply_semantic_invocation_edit(
                 }
             }
             (InspectorField::SceneShakeInterval, PropertyEdit::Text(raw)) => {
-                let v = validate_number_raw(raw, true, Some(0.0), None);
+                let mag_to_check = parse_duration_expr(raw)
+                    .map(|(m, _)| m)
+                    .unwrap_or_else(|| raw.clone());
+                let v = validate_number_raw(&mag_to_check, true, Some(0.0), None);
                 if v != ValidationState::Valid {
                     state
                         .invalid_drafts
@@ -1481,13 +1542,15 @@ fn apply_semantic_invocation_edit(
                     .invalid_drafts
                     .remove(&InspectorField::SceneShakeInterval);
                 if let SceneActionCommand::StartShake { interval, .. } = cmd {
-                    let unit = parse_duration_expr(&interval.to_hks())
-                        .map(|(_, u)| u)
-                        .unwrap_or(DurationUnit::Ms);
-                    *interval = ValueExpr::Literal(LiteralValue::Duration(format_duration_expr(
-                        raw.trim(),
-                        unit,
-                    )));
+                    let next_dur = if parse_duration_expr(raw).is_some() {
+                        raw.trim().to_string()
+                    } else {
+                        let unit = parse_duration_expr(&interval.to_hks())
+                            .map(|(_, u)| u)
+                            .unwrap_or(DurationUnit::Ms);
+                        format_duration_expr(raw.trim(), unit)
+                    };
+                    *interval = ValueExpr::Literal(LiteralValue::Duration(next_dur));
                 }
             }
             (InspectorField::SceneShakeInterval, PropertyEdit::DurationUnit(next_unit)) => {
@@ -1744,7 +1807,11 @@ fn update_duration_string(slot: &mut String, edit: &PropertyEdit) -> Result<bool
                 slot.clear();
                 return Ok(changed);
             }
-            if parse_duration_expr(raw).is_some() {
+            if let Some((mag, _)) = parse_duration_expr(raw) {
+                let v = validate_number_raw(&mag, true, Some(0.0), None);
+                if v != ValidationState::Valid {
+                    return Err(v);
+                }
                 let changed = *slot != raw.trim();
                 *slot = raw.trim().to_string();
                 return Ok(changed);
@@ -1818,11 +1885,15 @@ fn apply_fluent_slot_edit(
                     while args.len() < spec.start_arg + count {
                         args.push(format_rgba_channel(1.0, spec.is_byte_range));
                     }
+                    let mut changed = false;
                     for i in 0..count {
-                        args[spec.start_arg + i] =
-                            format_rgba_channel(rgba[i], spec.is_byte_range);
+                        let next = format_rgba_channel(rgba[i], spec.is_byte_range);
+                        if args[spec.start_arg + i] != next {
+                            args[spec.start_arg + i] = next;
+                            changed = true;
+                        }
                     }
-                    return Ok(true);
+                    return Ok(changed);
                 }
             }
             PropertyEdit::RgbaPreset(rgba) => {
@@ -1831,10 +1902,15 @@ fn apply_fluent_slot_edit(
                 while args.len() < spec.start_arg + count {
                     args.push(format_rgba_channel(1.0, spec.is_byte_range));
                 }
+                let mut changed = false;
                 for i in 0..count {
-                    args[spec.start_arg + i] = format_rgba_channel(rgba[i], spec.is_byte_range);
+                    let next = format_rgba_channel(rgba[i], spec.is_byte_range);
+                    if args[spec.start_arg + i] != next {
+                        args[spec.start_arg + i] = next;
+                        changed = true;
+                    }
                 }
-                return Ok(true);
+                return Ok(changed);
             }
             _ => {}
         }
@@ -1907,6 +1983,26 @@ fn apply_fluent_slot_edit(
                         state.invalid_drafts.insert(key.clone(), (raw.clone(), v));
                         return Err(ApplyOutcome::ValidationOnly);
                     }
+                }
+            }
+            let trimmed = raw.trim();
+            let fluent_bounds = if (callee_or_method == "volume" && arg_index == 0)
+                || (callee_or_method == "audio.volume" && arg_index == 1)
+            {
+                Some((0.0, 2.0))
+            } else if callee_or_method == "opacity" && arg_index == 0 {
+                Some((0.0, 1.0))
+            } else {
+                None
+            };
+            if let Some((min_b, max_b)) = fluent_bounds
+                && !trimmed.is_empty()
+                && looks_like_numeric_literal_draft(trimmed)
+            {
+                let v = validate_number_raw(trimmed, true, Some(min_b), Some(max_b));
+                if v != ValidationState::Valid {
+                    state.invalid_drafts.insert(key.clone(), (raw.clone(), v));
+                    return Err(ApplyOutcome::ValidationOnly);
                 }
             }
             if let Err(v) = validate_hks_expr_draft(raw) {
@@ -2196,6 +2292,20 @@ fn apply_tier1_draft_edit(
             }
         }
         (CommandFields::Audio { volume, .. }, InspectorField::AudioVolume, PropertyEdit::Text(v)) => {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                if looks_like_numeric_literal_draft(trimmed) {
+                    let num_v = validate_number_raw(trimmed, true, Some(0.0), Some(2.0));
+                    if num_v != ValidationState::Valid {
+                        state.invalid_drafts.insert(key, (v.clone(), num_v));
+                        return ApplyOutcome::ValidationOnly;
+                    }
+                } else if let Err(val_err) = validate_hks_expr_draft(v) {
+                    state.invalid_drafts.insert(key, (v.clone(), val_err));
+                    return ApplyOutcome::ValidationOnly;
+                }
+            }
+            state.invalid_drafts.remove(&key);
             if *volume != *v {
                 *volume = v.clone();
                 changed = true;
@@ -2841,6 +2951,10 @@ pub(super) fn reconcile_inspector_form_in_place(
     });
 }
 
+fn inspector_transaction_id(selected_cmd: Option<usize>, key: &InspectorField) -> String {
+    format!("inspector:{selected_cmd:?}:{key:?}")
+}
+
 pub(super) fn on_inspector_property_edited(
     ev: On<PropertyEdited<InspectorField>>,
     q_form_root: Query<Entity, With<InspectorFormRoot>>,
@@ -2852,7 +2966,46 @@ pub(super) fn on_inspector_property_edited(
     if ev.form_generation != state.form_generation {
         return;
     }
-    let outcome = apply_property_edit(ev.key.clone(), ev.edit.clone(), &mut state, &mut project);
+    let tx_target = project
+        .active_tab
+        .clone()
+        .map(|path| (path, inspector_transaction_id(project.selected_command, &ev.key)));
+
+    if ev.cancelled {
+        state.invalid_drafts.remove(&ev.key);
+        if let Some((ref path, ref tx_id)) = tx_target
+            && project.is_edit_transaction_active(path, tx_id)
+            && project.cancel_edit_transaction(path, tx_id)
+        {
+            refresh_drafts_after_patch(&mut state, &mut project);
+        }
+        state.last_revision = project.revision;
+        reconcile_inspector_form_in_place(
+            &mut commands,
+            &q_form_root,
+            &mut q_preview,
+            &state,
+            &project,
+        );
+        return;
+    }
+
+    let outcome = if !ev.committed {
+        if let Some((ref path, ref tx_id)) = tx_target {
+            project.begin_edit_transaction(path, tx_id);
+        }
+        apply_property_edit(ev.key.clone(), ev.edit.clone(), &mut state, &mut project)
+    } else if let Some((ref path, ref tx_id)) = tx_target
+        && project.is_edit_transaction_active(path, tx_id)
+    {
+        let out = apply_property_edit(ev.key.clone(), ev.edit.clone(), &mut state, &mut project);
+        project.commit_edit_transaction(path, tx_id);
+        out
+    } else {
+        project.commit_any_active_edit_transaction();
+        apply_property_edit(ev.key.clone(), ev.edit.clone(), &mut state, &mut project)
+    };
+
     match outcome {
         ApplyOutcome::NoOp => {}
         ApplyOutcome::ValidationOnly => {
@@ -3141,5 +3294,312 @@ pub(super) fn on_remove_scene_title_press(
             &mut state,
             &mut project,
         );
+    }
+}
+
+#[cfg(test)]
+mod scalar_and_color_tests {
+    use super::*;
+    use crate::model::ScriptDocument;
+    use crate::ui::inspector::{InspectorBody, InspectorPlugin, InspectorScrollArea};
+    use crate::ui::widgets::{
+        ColorPanelChange, ColorPanelPopover, EditorWidgetsPlugin, OverlayStack, PetalsColorSwatch,
+        PropertyBinding,
+    };
+    use bevy::clipboard::Clipboard;
+    use bevy::text::{FontCx, LayoutCx};
+    use bevy::ui_widgets::Activate;
+    use bevy::window::RequestRedraw;
+
+    fn project_with_script(source: &str) -> EditorProject {
+        let mut project = EditorProject::load_embedded_demo();
+        let path = "startup.hks".to_string();
+        let mut doc = ScriptDocument::from_source(path.clone(), source.to_string(), false);
+        doc.ensure_parsed();
+        project.documents.insert(path.clone(), doc);
+        project.open_tabs = vec![path.clone()];
+        project.active_tab = Some(path);
+        project.selected_command = Some(0);
+        project.sync_authoring_index();
+        project
+    }
+
+    #[test]
+    fn color_panel_popover_updates_byte_and_float_hks_commands_with_escape_and_single_undo() {
+        // 1. Byte-range 4-channel RGBA command (`bg("bg/default").tint(255, 255, 255, 255)`):
+        //    Swatch click -> ColorPanelPopover -> multi-frame scrub -> Escape dismiss -> 1 Undo step!
+        let initial_byte_src = "bg(\"bg/default\").tint(255, 255, 255, 255)\n";
+        let mut app = App::new();
+        app.add_plugins((
+            TaskPoolPlugin::default(),
+            bevy::asset::AssetPlugin::default(),
+            bevy::scene::ScenePlugin,
+            EditorWidgetsPlugin,
+            InspectorPlugin,
+        ))
+        .init_asset::<Font>()
+        .insert_resource(project_with_script(initial_byte_src))
+        .init_resource::<ButtonInput<KeyCode>>()
+        .init_resource::<ButtonInput<MouseButton>>()
+        .init_resource::<FontCx>()
+        .init_resource::<LayoutCx>()
+        .init_resource::<Clipboard>()
+        .add_message::<RequestRedraw>();
+        app.world_mut().register_component::<Window>();
+        app.world_mut()
+            .spawn((InspectorScrollArea, ScrollPosition::default()));
+        app.world_mut().spawn((InspectorBody, Node::default()));
+
+        app.update();
+
+        let swatch = app
+            .world_mut()
+            .query_filtered::<(Entity, &PropertyBinding<InspectorField>), With<PetalsColorSwatch>>()
+            .single(app.world())
+            .expect("Inspector RgbaColorField swatch mounted")
+            .0;
+
+        app.world_mut().trigger(Activate { entity: swatch });
+        app.world_mut().flush();
+        assert_eq!(app.world().resource::<OverlayStack>().entries.len(), 1);
+
+        let popover = *app
+            .world_mut()
+            .query::<&ColorPanelPopover>()
+            .single(app.world())
+            .expect("ColorPanelPopover mounted");
+
+        // Scrub through 3 live preview frames (`committed: false`) then commit (`committed: true`).
+        for preview_rgba in [
+            [1.0, 0.8, 0.6, 1.0],
+            [1.0, 0.6, 0.2, 0.9],
+            [1.0, 128.0 / 255.0, 0.0, 191.0 / 255.0],
+        ] {
+            app.world_mut().trigger(ColorPanelChange {
+                entity: popover.color_panel,
+                rgba: preview_rgba,
+                committed: false,
+            });
+            app.update();
+        }
+        app.world_mut().trigger(ColorPanelChange {
+            entity: popover.color_panel,
+            rgba: [1.0, 128.0 / 255.0, 0.0, 191.0 / 255.0],
+            committed: true,
+        });
+        app.update();
+
+        assert_eq!(
+            app.world().resource::<EditorProject>().documents["startup.hks"].source,
+            "bg(\"bg/default\").tint(255, 128, 0, 191)\n"
+        );
+        assert!(
+            crate::model::snippet_tests::check_story(
+                "startup.hks",
+                &app.world().resource::<EditorProject>().documents["startup.hks"].source
+            )
+            .is_empty()
+        );
+
+        // Escape dismisses the Color Panel popover cleanly via OverlayStack.
+        {
+            let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+            keys.reset_all();
+            keys.press(KeyCode::Escape);
+        }
+        app.update();
+        assert!(app.world().resource::<OverlayStack>().entries.is_empty());
+
+        // Entire multi-frame scrub coalesced into ONE single Undo step!
+        assert!(app.world_mut().resource_mut::<EditorProject>().undo_active());
+        assert_eq!(
+            app.world().resource::<EditorProject>().documents["startup.hks"].source,
+            initial_byte_src
+        );
+
+        // 2. Byte-range `scene.tintPicture("p1", r, g, b, a)` (start_arg = 1, has_alpha = true).
+        {
+            let mut proj =
+                project_with_script("scene.tintPicture(\"p1\", 255, 255, 255, 255)\n");
+            let mut st = InspectorState {
+                draft: proj.selected_command_item().map(|c| c.fields.clone()),
+                ..default()
+            };
+            let out = apply_property_edit(
+                InspectorField::FluentRootArg(1),
+                PropertyEdit::RgbaPreset([0.0, 128.0 / 255.0, 1.0, 1.0]),
+                &mut st,
+                &mut proj,
+            );
+            assert_eq!(out, ApplyOutcome::AppliedInPlace);
+            assert_eq!(
+                proj.documents["startup.hks"].source,
+                "scene.tintPicture(\"p1\", 0, 128, 255, 255)\n"
+            );
+        }
+
+        // 3. Float-range 3-channel RGB `setLightColor("sun", r, g, b)` (is_byte_range = false, has_alpha = false).
+        {
+            let mut proj = project_with_script(
+                "let st = scene.stage(\"room\")\nst.setLightColor(\"sun\", 1.0, 1.0, 1.0)\n",
+            );
+            proj.selected_command = Some(1);
+            let mut st = InspectorState {
+                draft: proj.selected_command_item().map(|c| c.fields.clone()),
+                ..default()
+            };
+            let out = apply_property_edit(
+                InspectorField::FluentModifierArg {
+                    mod_index: 0,
+                    arg_index: 1,
+                },
+                PropertyEdit::RgbaPreset([0.25, 0.5, 1.0, 0.35]),
+                &mut st,
+                &mut proj,
+            );
+            assert_eq!(out, ApplyOutcome::AppliedInPlace);
+            assert_eq!(
+                proj.documents["startup.hks"].source,
+                "let st = scene.stage(\"room\")\nst.setLightColor(\"sun\", 0.25, 0.5, 1.0)\n",
+                "3-channel float RGB must omit alpha and preserve string arg 0"
+            );
+        }
+
+        // 4. Float-range 4-channel RGBA fluent `.surface(r, g, b, a)` & `.color(r, g, b, a)`.
+        for method in ["surface", "color"] {
+            let mut args = vec!["1.0".into(), "1.0".into(), "1.0".into(), "1.0".into()];
+            let mut st = InspectorState::default();
+            let changed = apply_fluent_slot_edit(
+                method,
+                &mut args,
+                0,
+                &InspectorField::FluentModifierArg {
+                    mod_index: 0,
+                    arg_index: 0,
+                },
+                &PropertyEdit::RgbaPreset([0.2, 0.4, 0.8, 0.9]),
+                &mut st,
+            )
+            .expect("apply float RGBA preset");
+            assert!(changed);
+            assert_eq!(args, vec!["0.2", "0.4", "0.8", "0.9"]);
+        }
+    }
+
+    #[test]
+    fn inspector_scrub_at_undo_capacity_80_preserves_history_and_cancel_rolls_back() {
+        use crate::model::project::MAX_DOCUMENT_UNDO_ENTRIES;
+        use crate::ui::widgets::ColorPanelCancelled;
+
+        let initial_src = "bg(\"bg/default\").tint(255, 255, 255, 255)\n";
+        let mut proj = project_with_script(initial_src);
+        {
+            let doc = proj.documents.get_mut("startup.hks").unwrap();
+            doc.undo_stack.clear();
+            for i in 0..MAX_DOCUMENT_UNDO_ENTRIES {
+                doc.undo_stack
+                    .push(format!("bg(\"bg/default\").tint({i}, 0, 0, 255)\n"));
+            }
+            assert_eq!(doc.undo_stack.len(), 80);
+        }
+
+        let mut app = App::new();
+        app.add_plugins((
+            TaskPoolPlugin::default(),
+            bevy::asset::AssetPlugin::default(),
+            bevy::scene::ScenePlugin,
+            EditorWidgetsPlugin,
+            InspectorPlugin,
+        ))
+        .init_asset::<Font>()
+        .insert_resource(proj)
+        .init_resource::<ButtonInput<KeyCode>>()
+        .init_resource::<ButtonInput<MouseButton>>()
+        .init_resource::<FontCx>()
+        .init_resource::<LayoutCx>()
+        .init_resource::<Clipboard>()
+        .add_message::<RequestRedraw>();
+        app.world_mut().register_component::<Window>();
+        app.world_mut()
+            .spawn((InspectorScrollArea, ScrollPosition::default()));
+        app.world_mut().spawn((InspectorBody, Node::default()));
+        app.update();
+
+        let swatch = app
+            .world_mut()
+            .query_filtered::<(Entity, &PropertyBinding<InspectorField>), With<PetalsColorSwatch>>()
+            .single(app.world())
+            .expect("swatch mounted")
+            .0;
+        app.world_mut().trigger(Activate { entity: swatch });
+        app.world_mut().flush();
+        let popover = *app
+            .world_mut()
+            .query::<&ColorPanelPopover>()
+            .single(app.world())
+            .expect("ColorPanelPopover mounted");
+
+        // 1. Live scrub 10 frames then emit `ColorPanelCancelled` (§7.5):
+        //    must roll back `.hks` source to `initial_src` with ZERO eviction from the 80 undo entries!
+        for step in 1..=10 {
+            app.world_mut().trigger(ColorPanelChange {
+                entity: popover.color_panel,
+                rgba: [step as f32 / 10.0, 0.2, 0.4, 1.0],
+                committed: false,
+            });
+            app.update();
+        }
+        assert_ne!(
+            app.world().resource::<EditorProject>().documents["startup.hks"].source,
+            initial_src
+        );
+        app.world_mut().trigger(ColorPanelCancelled {
+            entity: popover.color_panel,
+            restored_rgba: [1.0, 1.0, 1.0, 1.0],
+        });
+        app.update();
+        {
+            let doc = &app.world().resource::<EditorProject>().documents["startup.hks"];
+            assert_eq!(doc.source, initial_src);
+            assert_eq!(doc.undo_stack.len(), 80);
+            assert_eq!(doc.undo_stack[0], "bg(\"bg/default\").tint(0, 0, 0, 255)\n");
+        }
+
+        // 2. Scrub 30 frames at capacity 80 then commit (§7.3):
+        //    79 old entries (`1..=79`) + 1 pre-scrub base (`initial_src`) = 80 entries!
+        for step in 1..=30 {
+            let g = (step * 5) as f32 / 255.0;
+            app.world_mut().trigger(ColorPanelChange {
+                entity: popover.color_panel,
+                rgba: [1.0, g, 0.0, 1.0],
+                committed: false,
+            });
+            app.update();
+            let stack = &app.world().resource::<EditorProject>().documents["startup.hks"].undo_stack;
+            assert_eq!(stack.len(), 80);
+            assert_eq!(
+                stack[0],
+                "bg(\"bg/default\").tint(0, 0, 0, 255)\n",
+                "step {step} must not evict old undo history mid-scrub"
+            );
+        }
+        app.world_mut().trigger(ColorPanelChange {
+            entity: popover.color_panel,
+            rgba: [1.0, 150.0 / 255.0, 0.0, 1.0],
+            committed: true,
+        });
+        app.update();
+
+        {
+            let doc = &app.world().resource::<EditorProject>().documents["startup.hks"];
+            assert_eq!(doc.source, "bg(\"bg/default\").tint(255, 150, 0, 255)\n");
+            assert_eq!(doc.undo_stack.len(), 80);
+            assert_eq!(doc.undo_stack[0], "bg(\"bg/default\").tint(1, 0, 0, 255)\n");
+            assert_eq!(
+                doc.undo_stack[78],
+                "bg(\"bg/default\").tint(79, 0, 0, 255)\n"
+            );
+            assert_eq!(doc.undo_stack[79], initial_src);
+        }
     }
 }

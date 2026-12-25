@@ -175,3 +175,30 @@ fn entries_select_only_their_dependencies_and_reuse_preparation() {
     }
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn pure_state_ui_recomposes_in_frame_while_profile_reading_ui_uses_the_io_path() {
+    // Only composition-time host storage reads require the asynchronous path.
+    // The profile branches below are never taken, so no test touches storage.
+    let pure = mount(r#"        global var count = 0
+        global var label = "a"
+        canvas {
+            text(label)
+            if count > 0 { text("counted") }
+            button { text("Add") }.onClick { count = count + 1; label = "b" }
+        }"#).composition.unwrap();
+    assert!(!pure.requires_io(), "state-only UIs must recompose synchronously");
+    let local = BTreeMap::from([("cache.count".into(), Value::Int(2))]);
+    pure.render(&local, &TextureCatalog::default(), &TermCatalog::default())
+        .expect("pure recomposition renders in-frame");
+
+    let callbacks_only = mount(r#"        global var count = 0
+        canvas {
+            button { text("save") }.onClick { profile.write("count", count); count = profile.read<Int>("count") ?: 0 }
+        }"#).composition.unwrap();
+    assert!(!callbacks_only.requires_io(), "handler-only storage access must not gate recomposition");
+
+    let reading = mount(r#"        global var show = false
+        canvas { if show { text(profile.read("language") ?: "en") } }"#).composition.unwrap();
+    assert!(reading.requires_io(), "composition-time profile reads keep the I/O path");
+}

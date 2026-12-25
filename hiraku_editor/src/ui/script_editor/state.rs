@@ -23,7 +23,7 @@ use hiraku_lsp::{
     CompletionItem, Diagnostic, DocumentHighlight, DocumentKind, HighlightToken, HoverInfo,
     LanguageService, NavigationLocation, Severity, TextTemplateSpan, is_builtin_uri,
 };
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum ScrollAxisLock {
@@ -657,12 +657,16 @@ impl CodeHoverState {
 pub struct ScriptEditorState {
     pub service: LanguageService,
     pub(super) host_symbols_loaded: bool,
+    /// Authoritative `EditorProject::root` owning all open tabs and retained `.hson` buffers.
+    pub bound_project_root: std::path::PathBuf,
     pub(super) indexed_project_root: Option<std::path::PathBuf>,
     pub(super) indexed_project_revision: u64,
 
     pub open_tabs: Vec<String>,
     pub active_file: Option<String>,
-    pub(super) buffers: HashMap<String, OpenCodeBuffer>,
+    pub(super) buffers: BTreeMap<String, OpenCodeBuffer>,
+    /// Tracks open `.hson` paths that have already pushed an Undo baseline in the active typing burst.
+    pub(super) hson_burst_active_paths: BTreeSet<String>,
 
     /// Discovered project `.hson` relative paths (e.g. `project.hson`, `characters/.../*.hson`).
     pub(super) project_hson_files: Vec<String>,
@@ -770,11 +774,13 @@ impl Default for ScriptEditorState {
         Self {
             service: LanguageService::new(),
             host_symbols_loaded: false,
+            bound_project_root: std::path::PathBuf::new(),
             indexed_project_root: None,
             indexed_project_revision: u64::MAX,
             open_tabs: Vec::new(),
             active_file: None,
-            buffers: HashMap::new(),
+            buffers: BTreeMap::new(),
+            hson_burst_active_paths: BTreeSet::new(),
             project_hson_files: Vec::new(),
             project_fonts: Vec::new(),
             hson_scan_revision: u64::MAX,
@@ -841,6 +847,71 @@ impl Default for ScriptEditorState {
 }
 
 impl ScriptEditorState {
+    /// Returns `true` when `self` has not yet been bound to a project root or matches `project.root`.
+    pub fn is_bound_to_project(&self, project: &EditorProject) -> bool {
+        self.bound_project_root.as_os_str().is_empty() || self.bound_project_root == project.root
+    }
+
+    /// Rebinds `ScriptEditorState` to `project.root`, clearing all tabs, retained `.hson` buffers,
+    /// pending debounced edits, and LSP modules so dirty buffers from Project A can NEVER survive
+    /// into Project B (P0-C).
+    pub fn rebind_to_project(&mut self, project: &EditorProject) {
+        self.bound_project_root = project.root.clone();
+        self.indexed_project_root = Some(project.root.clone());
+        self.indexed_project_revision = u64::MAX;
+        self.hson_scan_revision = u64::MAX;
+        self.open_tabs.clear();
+        self.active_file = None;
+        self.buffers.clear();
+        self.hson_burst_active_paths.clear();
+        self.collapsed_folders.clear();
+        for folder in ["textures", "bgm", "sfx", "voices", "movies", "fonts"] {
+            self.collapsed_folders.insert(folder.to_string());
+        }
+        self.selected_folder = None;
+        self.completion.close();
+        self.context_menu = None;
+        self.references_popup.close();
+        self.pending_paste = None;
+        self.pending_lsp_refresh = None;
+        self.pending_project_refresh = None;
+        self.service.clear_project_modules();
+        self.tree_dirty = true;
+        self.tabs_dirty = true;
+        self.banner_dirty = true;
+        self.content_dirty = true;
+        self.overlay_dirty = true;
+        self.completion_dirty = true;
+    }
+
+    /// Ensures `self` is bound to `project.root`. Returns `false` if `self` previously belonged
+    /// to a different project and was reset to `project.root`.
+    fn ensure_bound_to_project(&mut self, project: &EditorProject) -> bool {
+        if !self.bound_project_root.as_os_str().is_empty()
+            && self.bound_project_root != project.root
+        {
+            self.rebind_to_project(project);
+            return false;
+        }
+        if self.bound_project_root.as_os_str().is_empty() {
+            self.bound_project_root = project.root.clone();
+        }
+        true
+    }
+
+    /// Clears dirty flags across all open/retained buffers when the user explicitly chooses
+    /// "Discard & Leave" in the Hub leave-guard modal.
+    pub fn discard_all_dirty_buffers(&mut self) {
+        for entry in self.buffers.values_mut() {
+            entry.dirty = false;
+            entry.project_synced = true;
+        }
+        self.hson_burst_active_paths.clear();
+        self.pending_project_refresh = None;
+        self.tabs_dirty = true;
+        self.tree_dirty = true;
+    }
+
     /// Returns `true` when the currently active tab is a read-only buffer (e.g. `builtin://*.hks`).
     pub fn is_active_read_only(&self) -> bool {
         self.active_entry().is_some_and(|(_, b)| b.read_only)
@@ -854,6 +925,394 @@ impl ScriptEditorState {
         self.host_symbols_loaded = true;
     }
 
+    /// Returns the live text and `project_synced` flag of an open editable `.hks` buffer, if any.
+    pub fn live_hks_buffer_source(&self, rel_path: &str) -> Option<(&str, bool)> {
+        let rel = rel_path
+            .trim()
+            .replace('\\', "/")
+            .trim_start_matches("./")
+            .to_string();
+        let entry = self.buffers.get(&rel)?;
+        if entry.read_only || is_builtin_uri(&rel) || entry.kind != DocumentKind::Hks {
+            return None;
+        }
+        Some((entry.buffer.text(), entry.project_synced))
+    }
+
+    /// Synchronizes an externally mutated `.hks` document from [`EditorProject`] into both
+    /// `LanguageService` and any open `CodeBuffer` in-place without losing scroll or cursor state.
+    pub fn sync_hks_buffer_from_project(&mut self, project: &EditorProject, rel_path: &str) {
+        if !self.ensure_bound_to_project(project) {
+            return;
+        }
+        let rel = rel_path
+            .trim()
+            .replace('\\', "/")
+            .trim_start_matches("./")
+            .to_string();
+        let Some(doc) = project.documents.get(&rel) else {
+            return;
+        };
+        let mod_name = canonical_module_name(&rel);
+        self.service
+            .set_project_module_source(&rel, mod_name.as_deref(), &doc.source);
+        let has_buf = self
+            .buffers
+            .get(&rel)
+            .is_some_and(|b| !b.read_only && !is_builtin_uri(&rel) && b.kind == DocumentKind::Hks);
+        if has_buf || self.service.snapshot(&rel).is_some() {
+            let snap = self.service.update_for_editor(
+                &rel,
+                DocumentKind::Hks,
+                mod_name.as_deref(),
+                &doc.source,
+            );
+            if has_buf {
+                let new_diags = snap.diagnostics.clone();
+                let new_templates = snap.text_templates.clone();
+                let new_highlights = overlay_template_highlights(
+                    &doc.source,
+                    snap.highlights.clone(),
+                    &new_templates,
+                );
+                if let Some(entry) = self.buffers.get_mut(&rel) {
+                    entry.buffer.replace_all_text(&doc.source, false);
+                    entry.diagnostics = new_diags;
+                    entry.highlights = new_highlights;
+                    entry.text_templates = new_templates;
+                    entry.lsp_synced = true;
+                    entry.project_synced = true;
+                    entry.diag_revision = entry.diag_revision.wrapping_add(1);
+                    entry.dirty = doc.dirty;
+                    entry.synced_project_revision = project.revision;
+                }
+                self.tabs_dirty = true;
+                self.tree_dirty = true;
+                self.content_dirty = true;
+                self.overlay_dirty = true;
+            }
+        }
+    }
+
+    /// Returns `(current_text, is_dirty)` for an open/retained editable `.hson` buffer, if any.
+    pub fn hson_buffer_source(&self, rel_path: &str) -> Option<(&str, bool)> {
+        let rel = rel_path
+            .trim()
+            .replace('\\', "/")
+            .trim_start_matches("./")
+            .to_string();
+        let entry = self.buffers.get(&rel)?;
+        if entry.read_only || is_builtin_uri(&rel) || entry.kind != DocumentKind::Hson {
+            return None;
+        }
+        Some((entry.buffer.text(), entry.dirty))
+    }
+
+    /// Returns the last-known on-disk baseline source for an open/retained editable `.hson` buffer.
+    pub fn hson_disk_source(&self, rel_path: &str) -> Option<&str> {
+        let rel = rel_path
+            .trim()
+            .replace('\\', "/")
+            .trim_start_matches("./")
+            .to_string();
+        let entry = self.buffers.get(&rel)?;
+        if entry.read_only || is_builtin_uri(&rel) || entry.kind != DocumentKind::Hson {
+            return None;
+        }
+        Some(entry.disk_source.as_str())
+    }
+
+    /// Returns all normalized project-relative paths of open or dirty-retained `.hson` buffers.
+    pub fn open_hson_paths(&self) -> Vec<String> {
+        let mut paths: Vec<String> = self
+            .buffers
+            .iter()
+            .filter(|(p, b)| !b.read_only && !is_builtin_uri(p) && b.kind == DocumentKind::Hson)
+            .map(|(p, _)| p.clone())
+            .collect();
+        paths.sort();
+        paths
+    }
+
+    /// Updates an open/retained `.hson` buffer in-place from an in-memory edit or Undo/Redo
+    /// (preserving open tabs, cursor, scroll, and dirty tracking relative to `disk_source`).
+    pub fn apply_external_hson_edit(
+        &mut self,
+        rel_path: &str,
+        next_source: &str,
+        record_buffer_undo: bool,
+    ) {
+        let rel = rel_path
+            .trim()
+            .replace('\\', "/")
+            .trim_start_matches("./")
+            .to_string();
+        let has_buf = self.buffers.get(&rel).is_some_and(|b| {
+            !b.read_only && !is_builtin_uri(&rel) && b.kind == DocumentKind::Hson
+        });
+        if !has_buf && self.service.snapshot(&rel).is_none() {
+            return;
+        }
+        let snap = self
+            .service
+            .update_for_editor(&rel, DocumentKind::Hson, None, next_source);
+        if has_buf {
+            let new_diags = snap.diagnostics.clone();
+            let new_highlights = snap.highlights.clone();
+            let new_templates = snap.text_templates.clone();
+            if let Some(entry) = self.buffers.get_mut(&rel) {
+                entry.buffer.replace_all_text(next_source, record_buffer_undo);
+                entry.diagnostics = new_diags;
+                entry.highlights = new_highlights;
+                entry.text_templates = new_templates;
+                entry.lsp_synced = true;
+                entry.project_synced = true;
+                entry.diag_revision = entry.diag_revision.wrapping_add(1);
+                entry.dirty = entry.buffer.text() != entry.disk_source;
+            }
+            self.hson_burst_active_paths.remove(&rel);
+            self.tabs_dirty = true;
+            self.tree_dirty = true;
+            self.content_dirty = true;
+            self.overlay_dirty = true;
+        }
+    }
+
+    /// Synchronizes a single open/retained `.hson` buffer into [`EditorProject::hson_documents`],
+    /// recording one Undo baseline at the start of a manual typing burst and updating the live
+    /// working copy on subsequent keystrokes within that burst.
+    pub fn sync_hson_edit_to_project(
+        &mut self,
+        project: &mut EditorProject,
+        rel_path: &str,
+    ) -> Result<(), String> {
+        if !self.ensure_bound_to_project(project) {
+            return Ok(());
+        }
+        let valid_rel = project.validate_project_rel_path(rel_path)?;
+        let burst_recorded = self.hson_burst_active_paths.contains(&valid_rel);
+        let Some((text, disk_source)) =
+            self.buffers.get_mut(&valid_rel).and_then(|entry| {
+                if entry.read_only
+                    || is_builtin_uri(&valid_rel)
+                    || entry.kind != DocumentKind::Hson
+                {
+                    return None;
+                }
+                let text = entry.buffer.text().to_string();
+                entry.dirty = text != entry.disk_source;
+                Some((text, entry.disk_source.clone()))
+            })
+        else {
+            return Ok(());
+        };
+
+        if !burst_recorded {
+            let base = project
+                .hson_document(&valid_rel)
+                .map(|h| h.source.clone())
+                .unwrap_or_else(|| disk_source.clone());
+            if text != base {
+                project.apply_hson_edit(&valid_rel, Some(&base), text)?;
+                self.hson_burst_active_paths.insert(valid_rel.clone());
+                if let Some(entry) = self.buffers.get_mut(&valid_rel) {
+                    entry.project_synced = true;
+                    entry.synced_project_revision = project.revision;
+                }
+            } else {
+                project.sync_hson_working_copy(&valid_rel, &text)?;
+                if let Some(entry) = self.buffers.get_mut(&valid_rel) {
+                    entry.project_synced = true;
+                    entry.synced_project_revision = project.revision;
+                }
+            }
+        } else {
+            project.sync_hson_working_copy(&valid_rel, &text)?;
+            project.mark_draft_dirty();
+            project.bump();
+            if let Some(entry) = self.buffers.get_mut(&valid_rel) {
+                entry.project_synced = true;
+                entry.synced_project_revision = project.revision;
+            }
+        }
+        Ok(())
+    }
+
+    /// Synchronizes all dirty/unsynced `.hson` buffers into [`EditorProject::hson_documents`]
+    /// and closes any open manual typing burst, surfacing path/validation errors rather than
+    /// discarding them.
+    pub fn flush_dirty_hson_to_project(
+        &mut self,
+        project: &mut EditorProject,
+    ) -> Result<(), String> {
+        if !self.ensure_bound_to_project(project) {
+            return Ok(());
+        }
+        let targets: Vec<String> = self
+            .buffers
+            .iter()
+            .filter(|(rel, buf)| {
+                !buf.read_only
+                    && !is_builtin_uri(rel)
+                    && buf.kind == DocumentKind::Hson
+                    && (buf.dirty
+                        || !buf.project_synced
+                        || self.hson_burst_active_paths.contains(rel.as_str()))
+            })
+            .map(|(rel, _)| rel.clone())
+            .collect();
+
+        let mut first_err: Option<String> = None;
+        for rel in targets {
+            match self.sync_hson_edit_to_project(project, &rel) {
+                Ok(()) => {
+                    self.hson_burst_active_paths.remove(&rel);
+                }
+                Err(err) => {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
+        }
+        first_err.map_or(Ok(()), Err)
+    }
+
+    /// Synchronizes ONLY the single `.hson` document `rel_path` from [`EditorProject`] into
+    /// `ScriptEditorState` (used by targeted Undo/Redo so unrelated open `.hson` buffers with
+    /// newer manual edits are never touched — P0-D).
+    pub fn sync_single_hson_from_project(&mut self, project: &EditorProject, rel_path: &str) {
+        if !self.ensure_bound_to_project(project) {
+            return;
+        }
+        let Ok(valid_rel) = project.validate_project_rel_path(rel_path) else {
+            return;
+        };
+        let Some((source, disk_source, is_dirty)) = project
+            .hson_documents
+            .get(&valid_rel)
+            .map(|hdoc| (hdoc.source.clone(), hdoc.disk_source.clone(), hdoc.dirty))
+        else {
+            return;
+        };
+        let has_editable_hson = self.buffers.get(&valid_rel).is_some_and(|b| {
+            !b.read_only && !is_builtin_uri(&valid_rel) && b.kind == DocumentKind::Hson
+        });
+        if !has_editable_hson {
+            return;
+        }
+        let needs_text_sync = self
+            .buffers
+            .get(&valid_rel)
+            .is_some_and(|entry| entry.buffer.text() != source);
+        if let Some(entry) = self.buffers.get_mut(&valid_rel) {
+            entry.disk_source = disk_source;
+            entry.project_synced = true;
+        }
+        self.hson_burst_active_paths.remove(&valid_rel);
+        if needs_text_sync {
+            self.apply_external_hson_edit(&valid_rel, &source, false);
+        } else if let Some(entry) = self.buffers.get_mut(&valid_rel)
+            && entry.dirty != is_dirty
+        {
+            entry.dirty = is_dirty;
+            self.tabs_dirty = true;
+            self.tree_dirty = true;
+        }
+    }
+
+    /// Synchronizes ONLY the exact document undone or redone by [`EditorProject::undo_active_with_target`]
+    /// or [`EditorProject::redo_active_with_target`], leaving all other open buffers untouched (P0-D).
+    pub fn sync_undo_target_from_project(
+        &mut self,
+        project: &EditorProject,
+        target: &crate::model::project::UndoTargetDoc,
+    ) {
+        match target {
+            crate::model::project::UndoTargetDoc::Hks(path) => {
+                self.sync_hks_buffer_from_project(project, path);
+            }
+            crate::model::project::UndoTargetDoc::Hson(path) => {
+                self.sync_single_hson_from_project(project, path);
+            }
+        }
+    }
+
+    /// Updates `disk_source` and `dirty` flags on open `.hson` buffers after `EditorProject`
+    /// saves dirty files, without ever overwriting unsynchronized newer buffer text.
+    pub fn sync_all_hson_saved_state_from_project(&mut self, project: &EditorProject) {
+        if !self.is_bound_to_project(project) {
+            return;
+        }
+        let mut changed = false;
+        for (rel, entry) in &mut self.buffers {
+            if entry.read_only || is_builtin_uri(rel) || entry.kind != DocumentKind::Hson {
+                continue;
+            }
+            if let Some(hdoc) = project.hson_documents.get(rel) {
+                entry.disk_source = hdoc.disk_source.clone();
+                let next_dirty = entry.buffer.text() != entry.disk_source;
+                if entry.dirty != next_dirty {
+                    entry.dirty = next_dirty;
+                    changed = true;
+                }
+                if entry.buffer.text() == hdoc.source {
+                    entry.project_synced = true;
+                    self.hson_burst_active_paths.remove(rel);
+                }
+            }
+        }
+        if changed {
+            self.tabs_dirty = true;
+            self.tree_dirty = true;
+        }
+    }
+
+    /// Conflict-safe synchronization of open/retained `.hson` buffers from
+    /// [`EditorProject::hson_documents`]: never overwrites a buffer carrying unsynchronized
+    /// manual edits (`!entry.project_synced`).
+    pub fn sync_open_hson_from_project(&mut self, project: &EditorProject) {
+        if !self.ensure_bound_to_project(project) {
+            return;
+        }
+        let tracked: Vec<String> = project
+            .hson_documents
+            .keys()
+            .filter(|rel| {
+                self.buffers.get(*rel).is_some_and(|b| {
+                    !b.read_only
+                        && !is_builtin_uri(rel)
+                        && b.kind == DocumentKind::Hson
+                        && b.project_synced
+                })
+            })
+            .cloned()
+            .collect();
+
+        for rel in tracked {
+            self.sync_single_hson_from_project(project, &rel);
+        }
+    }
+
+    /// Marks an open/retained `.hson` buffer as saved against `saved_source` on disk.
+    pub fn mark_hson_buffer_saved(&mut self, rel_path: &str, saved_source: &str) {
+        let rel = rel_path
+            .trim()
+            .replace('\\', "/")
+            .trim_start_matches("./")
+            .to_string();
+        if let Some(entry) = self.buffers.get_mut(&rel)
+            && !entry.read_only
+            && !is_builtin_uri(&rel)
+            && entry.kind == DocumentKind::Hson
+        {
+            entry.disk_source = saved_source.to_string();
+            entry.dirty = entry.buffer.text() != entry.disk_source;
+            self.tabs_dirty = true;
+            self.tree_dirty = true;
+        }
+    }
+
     /// Returns true if any open editable buffer (`.hson` or un-flushed `.hks`) has unsaved edits.
     pub fn has_dirty_hson_buffers(&self) -> bool {
         self.buffers.values().any(|b| {
@@ -861,12 +1320,15 @@ impl ScriptEditorState {
         })
     }
 
-    /// Immediately flushes any debounced `.hks` edits from the Script Code Editor back into
-    /// `EditorProject::documents` and refreshes the story graph so Save / Play / Story tab
-    /// always observe 100% up-to-date script text.
+    /// Immediately flushes any debounced `.hks` and `.hson` edits from the Script Code Editor back
+    /// into `EditorProject` and refreshes the story graph so Save / Play / Undo / Story tab always
+    /// observe 100% up-to-date document text.
     pub fn flush_pending_edits(&mut self, project: &mut EditorProject) -> bool {
         self.pending_project_refresh = None;
-        let dirty_paths: Vec<String> = self
+        if !self.ensure_bound_to_project(project) {
+            return false;
+        }
+        let dirty_hks_paths: Vec<String> = self
             .buffers
             .iter()
             .filter(|(p, b)| {
@@ -877,11 +1339,20 @@ impl ScriptEditorState {
             })
             .map(|(p, _)| p.clone())
             .collect();
-        if dirty_paths.is_empty() {
-            return false;
-        }
+        let pending_hson_paths: Vec<String> = self
+            .buffers
+            .iter()
+            .filter(|(p, b)| {
+                !b.read_only
+                    && !is_builtin_uri(p)
+                    && b.kind == DocumentKind::Hson
+                    && (!b.project_synced || self.hson_burst_active_paths.contains(p.as_str()))
+            })
+            .map(|(p, _)| p.clone())
+            .collect();
+
         let mut any_changed = false;
-        for path in &dirty_paths {
+        for path in &dirty_hks_paths {
             let Some(text) = self.buffers.get(path).map(|e| e.buffer.text().to_string()) else {
                 continue;
             };
@@ -898,14 +1369,29 @@ impl ScriptEditorState {
             }
             project.rebuild_graph();
         }
-        for path in &dirty_paths {
+        for path in &dirty_hks_paths {
             if let Some(entry) = self.buffers.get_mut(path) {
                 entry.project_synced = true;
                 entry.synced_project_revision = project.revision;
             }
         }
+
+        let mut hson_flushed = false;
+        for rel in &pending_hson_paths {
+            match self.sync_hson_edit_to_project(project, rel) {
+                Ok(()) => {
+                    self.hson_burst_active_paths.remove(rel);
+                    hson_flushed = true;
+                }
+                Err(err) => {
+                    project.log_error(err);
+                    project.bump();
+                }
+            }
+        }
+
         self.indexed_project_revision = project.revision;
-        any_changed
+        any_changed || hson_flushed
     }
 
     /// Ensures the active document has up-to-date full LSP AST/diagnostics in `self.service`.
@@ -959,39 +1445,55 @@ impl ScriptEditorState {
         }
     }
 
-    /// Saves all dirty standalone `.hson` buffers to disk (or VFS overlay on wasm32).
+    /// Saves all dirty `.hson` buffers through [`EditorProject::validate_project_rel_path`] and
+    /// [`EditorProject::save_all_dirty`] (eliminating unbounded path joins and predictable temp
+    /// filenames in `ScriptEditorState`).
     pub fn save_dirty_hson_buffers(&mut self, project: &mut EditorProject) -> Result<usize, String> {
+        if !self.ensure_bound_to_project(project) {
+            return Ok(0);
+        }
+        let dirty_hson_paths: Vec<String> = self
+            .buffers
+            .iter()
+            .filter(|(rel, buf)| {
+                !buf.read_only
+                    && !is_builtin_uri(rel)
+                    && buf.kind == DocumentKind::Hson
+                    && buf.dirty
+            })
+            .map(|(rel, _)| rel.clone())
+            .collect();
+        if dirty_hson_paths.is_empty() {
+            return Ok(0);
+        }
+
+        let flush_res = self.flush_dirty_hson_to_project(project);
+        let save_res = project.save_all_dirty();
+
         let mut saved = 0usize;
         let mut saved_character_file = false;
-        // Defer propagating a write error until earlier successful saves are reflected in the UI.
-        let result: Result<(), String> = self.buffers.iter_mut().try_for_each(|(rel, buf)| {
-            if buf.read_only || is_builtin_uri(rel) || buf.kind != DocumentKind::Hson || !buf.dirty
+        for rel in &dirty_hson_paths {
+            let saved_in_project = project
+                .validate_project_rel_path(rel)
+                .ok()
+                .and_then(|valid| project.hson_documents.get(&valid))
+                .filter(|hdoc| !hdoc.dirty)
+                .map(|hdoc| hdoc.disk_source.clone());
+            if let Some(saved_disk) = saved_in_project
+                && let Some(buf) = self.buffers.get_mut(rel)
+                && buf.buffer.text() == saved_disk
             {
-                return Ok(());
-            }
-            let text = buf.buffer.text().to_string();
-            #[cfg(target_arch = "wasm32")]
-            {
-                project.psd_overlay.insert_text(rel, text.clone());
-            }
-            #[cfg(not(target_arch = "wasm32"))]
-            {
-                let full = project.root.join(rel);
-                if let Some(parent) = full.parent() {
-                    std::fs::create_dir_all(parent)
-                        .map_err(|e| format!("Failed creating {}: {e}", parent.display()))?;
+                buf.disk_source = saved_disk;
+                buf.dirty = false;
+                buf.project_synced = true;
+                self.hson_burst_active_paths.remove(rel);
+                saved += 1;
+                if rel.starts_with("characters/") {
+                    saved_character_file = true;
                 }
-                std::fs::write(&full, &text)
-                    .map_err(|e| format!("Failed writing {}: {e}", full.display()))?;
             }
-            buf.disk_source = text;
-            buf.dirty = false;
-            saved += 1;
-            if rel.starts_with("characters/") {
-                saved_character_file = true;
-            }
-            Ok(())
-        });
+        }
+
         if saved > 0 {
             self.tabs_dirty = true;
             self.tree_dirty = true;
@@ -1000,12 +1502,17 @@ impl ScriptEditorState {
             }
             project.log_info(format!("Saved {saved} data file(s)"));
         }
-        result.map(|()| saved)
+
+        if let Err(err) = flush_res {
+            return Err(err);
+        }
+        save_res.map(|_| saved)
     }
 
     /// Opens a file (`.hks`, `.hson`, or read-only `builtin://*.hks`) in the code editor and
     /// optionally jumps to a 1-based line.
     pub fn open_file(&mut self, project: &EditorProject, rel_path: &str, line_1based: Option<usize>) {
+        self.ensure_bound_to_project(project);
         let rel = rel_path.trim().replace('\\', "/");
         if rel.is_empty() {
             return;
@@ -1017,13 +1524,31 @@ impl ScriptEditorState {
             document_kind_for_path(&rel)
         };
         if !self.buffers.contains_key(&rel) {
-            let source = if is_builtin {
+            let (source, disk_source, hson_dirty) = if is_builtin {
                 let Some(src) = self.service.builtin_source(&rel) else {
                     return;
                 };
-                src.to_string()
+                let owned = src.to_string();
+                (owned.clone(), owned, false)
+            } else if kind == DocumentKind::Hson {
+                if let Some(hdoc) = project.hson_document(&rel) {
+                    (hdoc.source.clone(), hdoc.disk_source.clone(), hdoc.dirty)
+                } else {
+                    let on_disk = load_file_source(project, &rel, kind);
+                    if let Some(overlay_bytes) = project.psd_overlay.files.get(&rel)
+                        && let Ok(overlay_str) = std::str::from_utf8(overlay_bytes)
+                    {
+                        let overlay_owned = overlay_str.to_string();
+                        let is_dirty =
+                            cfg!(not(target_arch = "wasm32")) && overlay_owned != on_disk;
+                        (overlay_owned, on_disk, is_dirty)
+                    } else {
+                        (on_disk.clone(), on_disk, false)
+                    }
+                }
             } else {
-                load_file_source(project, &rel, kind)
+                let loaded = load_file_source(project, &rel, kind);
+                (loaded.clone(), loaded, false)
             };
             let mod_name = if is_builtin {
                 self.service
@@ -1049,13 +1574,13 @@ impl ScriptEditorState {
             } else {
                 match kind {
                     DocumentKind::Hks => project.documents.get(&rel).is_some_and(|d| d.dirty),
-                    DocumentKind::Hson => false,
+                    DocumentKind::Hson => hson_dirty,
                 }
             };
             let buf = if is_builtin {
                 CodeBuffer::new_read_only(source.clone())
             } else {
-                CodeBuffer::new(source.clone())
+                CodeBuffer::new(source)
             };
             self.buffers.insert(
                 rel.clone(),
@@ -1080,7 +1605,7 @@ impl ScriptEditorState {
                     wrap_row_prefix: Vec::new(),
                     wrap_cache_key: WrapCacheKey::default(),
                     synced_project_revision: project.revision,
-                    disk_source: source,
+                    disk_source,
                 },
             );
         }

@@ -256,7 +256,16 @@ pub(crate) struct StoryRuntime {
     execution: ExecutionRuntime,
     host: StoryNativeHost,
     restored_events: VecDeque<StoryRuntimeEvent>,
-    pending: VecDeque<(ExecutionId, StoryRuntimeEvent)>,
+    pending: VecDeque<(
+        ExecutionId,
+        StoryRuntimeEvent,
+        Option<crate::stage_inspect::StageProvenance>,
+    )>,
+    effect_provenance: BTreeMap<EffectInstanceId, crate::stage_inspect::StageProvenance>,
+    last_event_provenance: Option<crate::stage_inspect::StageProvenance>,
+    paused_line_barrier: Option<(String, usize)>,
+    paused_barrier_reached: bool,
+    deferred_main_event: Option<ExecutionEvent>,
     active_task_effects: BTreeMap<ExecutionId, BTreeMap<EffectInstanceId, StoryEffect>>,
     next_effect_instance: u64,
     effect_routes: BTreeMap<EffectInstanceId, (ExecutionId, Option<ScriptRequestId>)>,
@@ -488,7 +497,13 @@ fn compute_live_ops_and_tasks<'a>(
     task_waiters: &BTreeMap<ExecutionId, Vec<ExecutionId>>,
     choices: &'a [ChoiceFrame],
     deferred_task_completions: &'a BTreeMap<ExecutionId, Value>,
-    pending: Option<&'a VecDeque<(ExecutionId, StoryRuntimeEvent)>>,
+    pending: Option<
+        &'a VecDeque<(
+            ExecutionId,
+            StoryRuntimeEvent,
+            Option<crate::stage_inspect::StageProvenance>,
+        )>,
+    >,
     host_op_roots: impl IntoIterator<Item = u64>,
     host_val_roots: impl IntoIterator<Item = &'a Value>,
     operation_kind: impl Fn(u64) -> Option<u32>,
@@ -558,7 +573,7 @@ fn compute_live_ops_and_tasks<'a>(
         }
     }
     if let Some(pending) = pending {
-        for (_, event) in pending {
+        for (_, event, _) in pending {
             if let StoryRuntimeEvent::Completed(value) = event {
                 host_values.push(value);
             }
@@ -736,6 +751,41 @@ impl StoryRuntime {
         self.execution.has_executions() || !self.plans.is_empty()
             || self.operations.values().any(|state| !state.effects.is_empty())
     }
+
+    pub(crate) fn has_interactive_boundary(&self) -> bool {
+        matches!(
+            self.boundary.as_ref().map(|b| &b.kind),
+            Some(BoundaryKind::OpenUi { .. } | BoundaryKind::Choice | BoundaryKind::Wait(_))
+        )
+    }
+
+    pub(crate) fn has_pending_async_or_step(&self) -> bool {
+        if self.has_pending_native_io()
+            || self.navigation_pending()
+            || !self.pending.is_empty()
+            || !self.restored_events.is_empty()
+            || self.has_pending_host_commands()
+            || matches!(
+                self.boundary.as_ref().map(|b| &b.kind),
+                Some(BoundaryKind::RandomInt { .. })
+            )
+            || self.active_task_effects.values().any(|effects| {
+                effects.values().any(|effect| {
+                    matches!(
+                        effect,
+                        StoryEffect::Composition(_) | StoryEffect::WaitPictureReady(_)
+                    )
+                })
+            })
+        {
+            return true;
+        }
+        if !self.has_executions() || self.paused_barrier_reached || self.has_interactive_boundary() {
+            return false;
+        }
+        !self.execution.is_paused(ExecutionId::MAIN)
+            && !self.execution.is_waiting_for_host(ExecutionId::MAIN)
+    }
     pub(crate) fn resource_positions(&self) -> Vec<(String, usize)> {
         self.execution.resource_positions()
     }
@@ -818,6 +868,11 @@ impl StoryRuntime {
             host,
             restored_events: VecDeque::new(),
             pending: VecDeque::new(),
+            effect_provenance: BTreeMap::new(),
+            last_event_provenance: None,
+            paused_line_barrier: None,
+            paused_barrier_reached: false,
+            deferred_main_event: None,
             active_task_effects: BTreeMap::new(),
             next_effect_instance: 0,
             effect_routes: BTreeMap::new(),
@@ -980,12 +1035,48 @@ impl StoryRuntime {
 
 
 
+    pub(crate) fn last_event_provenance(&self) -> Option<crate::stage_inspect::StageProvenance> {
+        self.last_event_provenance.clone()
+    }
+
+    pub(crate) fn sync_paused_line_barrier(&mut self, barrier: Option<(&str, usize)>) {
+        match barrier {
+            Some((script, line)) => {
+                if self
+                    .paused_line_barrier
+                    .as_ref()
+                    .is_none_or(|(s, l)| s != script || *l != line)
+                {
+                    self.paused_line_barrier = Some((script.to_owned(), line));
+                    self.paused_barrier_reached = false;
+                }
+            }
+            None => {
+                self.paused_line_barrier = None;
+                self.paused_barrier_reached = false;
+            }
+        }
+    }
+
+    pub(crate) fn paused_barrier_reached(&self) -> bool {
+        self.paused_barrier_reached
+    }
+
+    pub(crate) fn has_paused_line_barrier(&self) -> bool {
+        self.paused_line_barrier.is_some()
+    }
+
     pub(crate) fn cancel_pending_work(&mut self) -> Result<(), StoryRuntimeError> {
         self.cancel_native_io(None);
         self.boundary = None;
         self.prepared_ui_reply = None;
         self.navigation = None;
         self.pending.clear();
+        self.effect_provenance.clear();
+        self.last_event_provenance = None;
+        self.paused_line_barrier = None;
+        self.paused_barrier_reached = false;
+        self.deferred_main_event = None;
         self.restored_events.clear();
         self.active_task_effects.clear();
         self.operations.clear();
@@ -1113,7 +1204,8 @@ impl StoryRuntime {
         }
         for instance in standalone {
             self.effect_origins.remove(&instance);
-            self.pending.retain(|(_, event)| {
+            self.effect_provenance.remove(&instance);
+            self.pending.retain(|(_, event, _)| {
                 !matches!(
                     event,
                     StoryRuntimeEvent::TaskEffect { instance: pending, .. } if *pending == instance
@@ -1134,6 +1226,7 @@ impl StoryRuntime {
                             request,
                             effect,
                         },
+                        None,
                     ));
                     if effects.is_empty() {
                         self.active_task_effects.remove(&owner);
@@ -1178,6 +1271,7 @@ impl StoryRuntime {
         if effects_empty { self.active_task_effects.remove(&task); }
         self.effect_routes.remove(&instance);
         self.effect_origins.remove(&instance);
+        self.effect_provenance.remove(&instance);
         if let Some(request) = request {
             self.task_requests.remove(&request);
         }
@@ -1236,7 +1330,7 @@ impl StoryRuntime {
                 execution: task,
                 value,
             })? {
-                self.pending.push_back((task, event));
+                self.pending.push_back((task, event, None));
             }
         }
         Ok(())
@@ -1299,20 +1393,21 @@ impl StoryRuntime {
         for instance in instances {
             self.effect_operations.remove(&instance);
             self.effect_origins.remove(&instance);
+            self.effect_provenance.remove(&instance);
             for plan in self.plans.values_mut() {
                 for (events, _, _) in &mut plan.batches {
                     events.retain(|event| !matches!(event,
                         StoryRuntimeEvent::TaskEffect { instance: pending, .. } if *pending == instance));
                 }
             }
-            self.pending.retain(|(_, event)| !matches!(event,
+            self.pending.retain(|(_, event, _)| !matches!(event,
                 StoryRuntimeEvent::TaskEffect { instance: pending, .. } if *pending == instance));
             if let Some((task, request)) = self.effect_routes.remove(&instance) {
                 if let Some(request) = request { self.task_requests.remove(&request); }
                 if let Some(effects) = self.active_task_effects.get_mut(&task)
                     && let Some(effect) = effects.remove(&instance) {
                     self.host.finish_ui_effect(&effect, true);
-                    self.pending.push_back((task, StoryRuntimeEvent::CancelEffect { instance, request, effect }));
+                    self.pending.push_back((task, StoryRuntimeEvent::CancelEffect { instance, request, effect }, None));
                     if effects.is_empty() {
                         self.active_task_effects.remove(&task);
                         self.finish_task_effects(task)?;

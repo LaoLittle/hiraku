@@ -38,9 +38,23 @@ pub(crate) struct StoryTime<'w> {
     time: Res<'w, Time>,
     clock: Option<Res<'w, Time<super::clock::SceneClock>>>,
     pacing: Option<Res<'w, FastForward>>,
+    host_pause: Option<Res<'w, crate::stage_inspect::HostPauseState>>,
+    host_seek: Option<Res<'w, crate::runtime_control::HostSeekTarget>>,
 }
 
 impl StoryTime<'_> {
+    pub(crate) fn settles_paused_stage(&self) -> bool {
+        let paused = self.host_pause.as_ref().map_or_else(
+            || self.clock.as_ref().is_some_and(|c| c.context().paused),
+            |p| p.paused,
+        );
+        paused
+            && self
+                .host_seek
+                .as_ref()
+                .is_some_and(|s| s.current.is_some() || s.settle_paused_transitions_frames > 0)
+    }
+
     /// Scene time pauses with the story, but ambient effects do not speed up during skip.
     pub(crate) fn scene_delta(&self) -> Duration {
         self.clock.as_ref().map_or(self.time.delta(), |clock| clock.delta())
@@ -48,6 +62,9 @@ impl StoryTime<'_> {
 
     pub(crate) fn delta(&self) -> Duration {
         if self.pacing.as_ref().is_some_and(|p| p.active && p.capturing_world) { return Duration::ZERO; }
+        if self.settles_paused_stage() {
+            return Duration::from_nanos(i64::MAX as u64);
+        }
         if self.clock.as_ref().is_some_and(|clock| clock.context().instant) {
             return Duration::from_nanos(i64::MAX as u64);
         }
@@ -58,8 +75,9 @@ impl StoryTime<'_> {
         Duration::from_secs_f64((delta.as_secs_f64() / f64::from(pacing.duration_scale)).min(i64::MAX as f64 / 1e9))
     }
     pub(super) fn skips_dialogue_reveal(&self) -> bool {
-        self.pacing.as_ref().is_some_and(|p| p.reveal_dialogue)
-            && self.clock.as_ref().is_none_or(|clock| !clock.context().paused)
+        self.settles_paused_stage()
+            || (self.pacing.as_ref().is_some_and(|p| p.reveal_dialogue)
+                && self.clock.as_ref().is_none_or(|clock| !clock.context().paused))
     }
     pub(crate) fn suppresses_effects(&self) -> bool {
         self.clock.as_ref().is_some_and(|clock| clock.context().suppress_effects)
@@ -114,8 +132,7 @@ pub(crate) fn update_fast_forward(
     let movie_blocks_skip = !scene.0.input_mode.permissions.skip_movie && movies.is_waiting(&runtime);
     let input_captured = choice.waiting.is_some()
         || screens.interface_hidden
-        || screens.active_root.is_some()
-        || screens.pending_root.is_some()
+        || screens.has_modal()
         || movie_blocks_skip
         || focus.0.is_some();
     let permitted = scene.0.input_mode.enabled && scene.0.input_mode.permissions.fast_forward;
@@ -191,32 +208,20 @@ pub(crate) fn update_fast_forward(
         if !policy.force_skip_unread { dialogue.fast_forward_held = false; }
     }
     let mut host_seeking = false;
-    if let Some(seek_res) = host_seek.as_mut()
-        && let Some(seek) = seek_res.0.as_mut()
-    {
-        let cur_script = runtime.current_script.as_deref();
-        let story = runtime.story();
-        let cur_line = story.and_then(|s| s.current_line());
-        let in_call = story.is_some_and(|s| s.has_active_calls());
-        if cur_script == Some(seek.target_script.as_str()) {
-            seek.seen_target_script = true;
-        }
-        let arrived = cur_script == Some(seek.target_script.as_str())
-            && cur_line.is_some_and(|l| l >= seek.target_line);
-        let left_script = seek.seen_target_script
-            && !in_call
-            && cur_script.is_some_and(|s| s != seek.target_script.as_str());
-        let stopped = runtime.is_failed()
-            || choice.waiting.is_some()
-            || screens.active_root.is_some()
-            || screens.pending_root.is_some()
-            || (seek.seen_target_script && story.is_none())
-            || seek.frames_remaining == 0;
-        if arrived || left_script || stopped {
-            seek_res.0 = None;
-        } else {
-            host_seeking = true;
-        }
+    if let Some(seek_res) = host_seek.as_mut() {
+        host_seeking = matches!(
+            seek_res.evaluate_step(
+                crate::storage::storage_ready(),
+                dependencies.loading,
+                Some(&runtime),
+                dialogue.waiting.is_some(),
+                choice.waiting.is_some(),
+                screens.has_modal(),
+                false,
+            ),
+            crate::runtime_control::HostSeekStep::WaitingForReady
+                | crate::runtime_control::HostSeekStep::ContinueFastForward
+        );
     }
 
     if host_seeking {

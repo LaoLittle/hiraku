@@ -1,4 +1,6 @@
-use super::property_input::{MountedInput, reconcile_inputs};
+use super::property_input::{
+    MountedInput, is_mounted_input_active, reconcile_inputs, update_input_binding,
+};
 use super::*;
 use crate::model::{DurationUnit, PointKind, ValueSourceMode};
 use bevy::{input_focus::InputFocus, text::EditableText};
@@ -147,6 +149,8 @@ pub struct PropertyEdited<K: Send + Sync + 'static> {
     pub form_generation: u64,
     pub key: K,
     pub edit: PropertyEdit,
+    pub committed: bool,
+    pub cancelled: bool,
 }
 #[derive(EntityEvent, Clone, Debug)]
 pub struct PropertyPickerRequested<K: Send + Sync + 'static> {
@@ -214,6 +218,30 @@ fn same_shape(a: &PropertyControl, b: &PropertyControl) -> bool {
     }
 }
 
+fn is_pending_target_active(world: &World, target: Entity, focused: Option<Entity>) -> bool {
+    if focused == Some(target) || is_scalar_input_active(world, target) {
+        return true;
+    }
+    world.get_resource::<OverlayStack>().is_some_and(|stack| {
+        stack.entries.iter().any(|entry| {
+            world
+                .get::<Overlay>(entry.entity)
+                .is_some_and(|ov| ov.anchor == target)
+        })
+    })
+}
+
+fn active_entity_in_row(world: &World, row_entity: Entity, focus: Option<Entity>) -> Option<Entity> {
+    if let Some(f) = focus
+        && is_within(world, f, row_entity)
+    {
+        return Some(f);
+    }
+    world
+        .get::<MountedRow>(row_entity)
+        .and_then(|mounted| mounted.inputs.iter().find_map(|inp| is_mounted_input_active(world, inp)))
+}
+
 type Retry = Box<dyn FnOnce(&mut World) + Send + Sync>;
 #[derive(Component)]
 pub(super) struct PendingForm {
@@ -225,9 +253,15 @@ pub(super) fn retry_after_blur(
     focus: Res<InputFocus>,
     mut commands: Commands,
 ) {
+    let focused = focus.get();
     for (root, pending) in &forms {
-        if focus.get() != Some(pending.focus) {
+        let target = pending.focus;
+        if focused != Some(target) {
             commands.queue(move |world: &mut World| {
+                let cur_focus = world.get_resource::<InputFocus>().and_then(InputFocus::get);
+                if is_pending_target_active(world, target, cur_focus) {
+                    return;
+                }
                 if let Ok(mut entity) = world.get_entity_mut(root)
                     && let Some(pending) = entity.take::<PendingForm>()
                 {
@@ -269,7 +303,7 @@ pub fn mount_or_reconcile_property_form<K: PropertyKey>(
         ..default()
     };
     let mut sections = vec![];
-    let mut defer = false;
+    let mut deferred_target = None;
     for section in &form.sections {
         let parts = old.sections.remove(section.id).unwrap_or_else(|| {
             spawn_collapsible_section(
@@ -302,9 +336,9 @@ pub fn mount_or_reconcile_property_form<K: PropertyKey>(
             if let Some(e) = existing
                 && !same_shape(&world.get::<MountedRow>(e).unwrap().control, &spec.control)
             {
-                if focus.is_some_and(|f| is_within(world, f, e)) {
+                if let Some(active) = active_entity_in_row(world, e, focus) {
                     postpone = true;
-                    defer = true;
+                    deferred_target = Some(active);
                 } else {
                     world.despawn(e);
                     existing = None;
@@ -335,8 +369,8 @@ pub fn mount_or_reconcile_property_form<K: PropertyKey>(
         order(world, parts.body, &rows);
     }
     for (key, e) in old.rows {
-        if focus.is_some_and(|f| is_within(world, f, e)) {
-            defer = true;
+        if let Some(active) = active_entity_in_row(world, e, focus) {
+            deferred_target = Some(active);
             world.entity_mut(form_root).add_child(e);
             sections.push(e);
             state.rows.insert(key, e);
@@ -349,9 +383,9 @@ pub fn mount_or_reconcile_property_form<K: PropertyKey>(
     }
     order(world, form_root, &sections);
     world.entity_mut(form_root).insert(state);
-    if defer && let Some(focus) = focus {
+    if let Some(active) = deferred_target {
         world.entity_mut(form_root).insert(PendingForm {
-            focus,
+            focus: active,
             retry: Box::new(move |world| {
                 mount_or_reconcile_property_form(world, form_root, form_generation, form)
             }),
@@ -384,16 +418,42 @@ fn refresh_row<K: PropertyKey>(
     world.get_mut::<Text>(row.description).unwrap().0 =
         spec.state.help_text.clone().unwrap_or_default();
     let mut state = spec.state.clone();
-    if state.validation == ValidationState::Valid
-        && let PropertyControl::Number {
-            raw_text,
-            allow_float,
-            min,
-            max,
-            ..
-        } = &spec.control
-    {
-        state.validation = validate_number_raw(raw_text, *allow_float, *min, *max);
+    if state.validation == ValidationState::Valid {
+        state.validation = match &spec.control {
+            PropertyControl::Number {
+                raw_text,
+                allow_float,
+                min,
+                max,
+                ..
+            } => validate_number_raw(raw_text, *allow_float, *min, *max),
+            PropertyControl::DurationField { magnitude, .. } => {
+                validate_number_raw(magnitude, true, Some(0.0), None)
+            }
+            PropertyControl::Point2DField { x, y, .. } => {
+                let vx = validate_number_raw(x, true, None, None);
+                if vx != ValidationState::Valid {
+                    vx
+                } else {
+                    validate_number_raw(y, true, None, None)
+                }
+            }
+            PropertyControl::RgbaColorField {
+                channels,
+                has_alpha,
+                is_byte_range,
+                ..
+            } => {
+                let max = if *is_byte_range { 255.0 } else { 1.0 };
+                channels
+                    .iter()
+                    .take(if *has_alpha { 4 } else { 3 })
+                    .map(|c| validate_number_raw(c, !*is_byte_range, Some(0.0), Some(max)))
+                    .find(|v| *v != ValidationState::Valid)
+                    .unwrap_or(ValidationState::Valid)
+            }
+            _ => ValidationState::Valid,
+        };
     }
     update_validation(world, row, &state.validation);
     if !postpone {
@@ -408,7 +468,7 @@ fn refresh_row<K: PropertyKey>(
         mounted.control = spec.control.clone();
     } else {
         for input in &mounted.inputs {
-            world.entity_mut(input.entity).insert(binding.clone());
+            update_input_binding(world, input, &binding);
         }
     }
     if mounted.quick.is_some() && mounted.items != spec.quick_picks {

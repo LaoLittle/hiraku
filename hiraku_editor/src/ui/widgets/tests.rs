@@ -574,3 +574,418 @@ fn context_menu_uses_compact_borderless_rows_divider_and_hover_highlight() {
         BorderColor::all(bright_pal.panel_border)
     );
 }
+
+#[derive(Resource, Default)]
+struct TrackedEdits(Vec<(u8, PropertyEdit, bool)>);
+
+fn pointer_loc(pos: Vec2) -> Location {
+    Location {
+        target: NormalizedRenderTarget::None {
+            width: 1280,
+            height: 720,
+        },
+        position: pos,
+    }
+}
+
+fn scrub_scalar_horizontally(world: &mut World, scrubber: Entity, dx_steps: &[f32]) {
+    use bevy::picking::{
+        events::{PointerDrag, PointerDragEnd, PointerDragStart, PointerPress},
+        pointer::PointerButton,
+    };
+
+    let start = Vec2::new(100.0, 100.0);
+    world.trigger(PointerPress {
+        entity: scrubber,
+        pointer: Pointer::new(PointerId::Mouse, pointer_loc(start)),
+        button: PointerButton::Primary,
+        hit: HitData::new(scrubber, 0.0, None, None),
+        count: 1,
+    });
+    world.flush();
+    world.trigger(PointerDragStart {
+        entity: scrubber,
+        pointer: Pointer::new(PointerId::Mouse, pointer_loc(start)),
+        button: PointerButton::Primary,
+        hit: HitData::new(scrubber, 0.0, None, None),
+    });
+    world.flush();
+
+    let mut cur = start;
+    for &dx in dx_steps {
+        cur.x += dx;
+        world.trigger(PointerDrag {
+            entity: scrubber,
+            pointer: Pointer::new(PointerId::Mouse, pointer_loc(cur)),
+            button: PointerButton::Primary,
+            delta: Vec2::new(dx, 0.0),
+            distance: cur - start,
+        });
+        world.flush();
+    }
+
+    world.trigger(PointerDragEnd {
+        entity: scrubber,
+        pointer: Pointer::new(PointerId::Mouse, pointer_loc(cur)),
+        button: PointerButton::Primary,
+        distance: cur - start,
+    });
+    world.flush();
+}
+
+#[test]
+fn scalar_drag_scrubbing_and_keyboard_commit_on_property_form() {
+    use crate::model::{DurationUnit, PointKind};
+    use bevy::picking::{
+        events::{PointerDrag, PointerDragStart, PointerPress, PointerRelease},
+        pointer::PointerButton,
+    };
+
+    let (mut app, root) = setup();
+    app.init_resource::<TrackedEdits>();
+    app.world_mut().entity_mut(root).observe(
+        |ev: On<PropertyEdited<u8>>, mut tracked: ResMut<TrackedEdits>| {
+            tracked.0.push((ev.key, ev.edit.clone(), ev.committed));
+        },
+    );
+
+    let make_rows = |num_raw: &str, px: &str, py: &str, dur_mag: &str| {
+        vec![
+            PropertyRow {
+                key: 1,
+                label: "Scale".into(),
+                control: PropertyControl::Number {
+                    raw_text: num_raw.into(),
+                    allow_float: true,
+                    min: Some(0.0),
+                    max: Some(5.0),
+                    step: Some(0.25),
+                },
+                state: default(),
+                quick_picks: vec![],
+                notice: None,
+            },
+            PropertyRow {
+                key: 2,
+                label: "Position".into(),
+                control: PropertyControl::Point2DField {
+                    kind: PointKind::Pos,
+                    x: px.into(),
+                    y: py.into(),
+                },
+                state: default(),
+                quick_picks: vec![],
+                notice: None,
+            },
+            PropertyRow {
+                key: 3,
+                label: "Duration".into(),
+                control: PropertyControl::DurationField {
+                    magnitude: dur_mag.into(),
+                    unit: DurationUnit::Ms,
+                },
+                state: default(),
+                quick_picks: vec![],
+                notice: None,
+            },
+        ]
+    };
+
+    mount(app.world_mut(), root, 1, make_rows("1.0", "100", "-50", "300"));
+
+    // Verify axis accent rule (#521): Number and DurationField stay neutral (`None`),
+    // while Point2DField X and Y receive soft coral / soft mint spatial axis accents.
+    let find_scalars = |world: &mut World, key: u8| -> Vec<(PetalsScalarParts, Option<Color>)> {
+        world
+            .query::<(&PropertyBinding<u8>, &PetalsScalarParts, &ScalarInputConfig)>()
+            .iter(world)
+            .filter(|(b, _, _)| b.key == key)
+            .map(|(_, parts, cfg)| (*parts, cfg.prefix_accent))
+            .collect()
+    };
+
+    let num_scalars = find_scalars(app.world_mut(), 1);
+    assert_eq!(num_scalars.len(), 1);
+    assert_eq!(num_scalars[0].1, None, "ordinary Number scalar must be neutral");
+
+    let pt_scalars = find_scalars(app.world_mut(), 2);
+    assert_eq!(pt_scalars.len(), 2);
+    assert_eq!(pt_scalars[0].1, Some(ScalarPrefixAccent::X.color()));
+    assert_eq!(pt_scalars[1].1, Some(ScalarPrefixAccent::Y.color()));
+
+    let dur_scalars = find_scalars(app.world_mut(), 3);
+    assert_eq!(dur_scalars.len(), 1);
+    assert_eq!(dur_scalars[0].1, None, "DurationField scalar must be neutral");
+
+    // 1. Mid-drag form reconciliation on `Number` preserves entity ID and active scrub state.
+    let num_parts = num_scalars[0].0;
+    let start = Vec2::new(80.0, 80.0);
+    {
+        let w = app.world_mut();
+        w.trigger(PointerPress {
+            entity: num_parts.scrubber,
+            pointer: Pointer::new(PointerId::Mouse, pointer_loc(start)),
+            button: PointerButton::Primary,
+            hit: HitData::new(num_parts.scrubber, 0.0, None, None),
+            count: 1,
+        });
+        w.flush();
+        w.trigger(PointerDragStart {
+            entity: num_parts.scrubber,
+            pointer: Pointer::new(PointerId::Mouse, pointer_loc(start)),
+            button: PointerButton::Primary,
+            hit: HitData::new(num_parts.scrubber, 0.0, None, None),
+        });
+        w.flush();
+        // Drag +7px -> 4px past the 3px threshold = 2 steps of 0.25 -> 1.5
+        w.trigger(PointerDrag {
+            entity: num_parts.scrubber,
+            pointer: Pointer::new(PointerId::Mouse, pointer_loc(start + Vec2::new(7.0, 0.0))),
+            button: PointerButton::Primary,
+            delta: Vec2::new(7.0, 0.0),
+            distance: Vec2::new(7.0, 0.0),
+        });
+        w.flush();
+        assert!(is_scalar_input_active(w, num_parts.root));
+        // Reconcile form mid-drag with stale external raw_text: active scrub must not be blown away!
+        mount(w, root, 2, make_rows("1.0", "100", "-50", "300"));
+        assert_eq!(find_scalars(w, 1)[0].0.root, num_parts.root);
+        assert_eq!(value(w, num_parts.text_input), "1.5");
+        assert_eq!(
+            w.get::<ScalarDragState>(num_parts.root).unwrap().mode,
+            ScalarEditMode::Scrubbing
+        );
+        // Release drag -> commits with updated form_generation 2!
+        w.trigger(bevy::picking::events::PointerDragEnd {
+            entity: num_parts.scrubber,
+            pointer: Pointer::new(PointerId::Mouse, pointer_loc(start + Vec2::new(7.0, 0.0))),
+            button: PointerButton::Primary,
+            distance: Vec2::new(7.0, 0.0),
+        });
+        w.flush();
+    }
+    {
+        let log = &app.world().resource::<TrackedEdits>().0;
+        assert!(log.contains(&(1, PropertyEdit::Text("1.5".into()), false)));
+        assert_eq!(
+            log.last(),
+            Some(&(1, PropertyEdit::Text("1.5".into()), true))
+        );
+    }
+
+    // 2. Scrub `Point2DField` X and Y axes and `DurationField` magnitude.
+    app.world_mut().resource_mut::<TrackedEdits>().0.clear();
+    scrub_scalar_horizontally(app.world_mut(), pt_scalars[0].0.scrubber, &[11.0]);
+    scrub_scalar_horizontally(app.world_mut(), pt_scalars[1].0.scrubber, &[-9.0]);
+    scrub_scalar_horizontally(app.world_mut(), dur_scalars[0].0.scrubber, &[7.0]);
+    {
+        let log = &app.world().resource::<TrackedEdits>().0;
+        assert!(
+            log.iter().any(|(k, e, c)| *k == 2
+                && *c
+                && matches!(e, PropertyEdit::PointAxis { is_y: false, text } if text == "104"))
+        );
+        assert!(
+            log.iter().any(|(k, e, c)| *k == 2
+                && *c
+                && matches!(e, PropertyEdit::PointAxis { is_y: true, text } if text == "-53"))
+        );
+        assert!(
+            log.iter()
+                .any(|(k, e, c)| *k == 3 && *c && *e == PropertyEdit::Text("320".into())),
+            "DurationField in ms (step 10) should scrub 300 -> 320, got {log:?}"
+        );
+    }
+
+    // 3. Click without dragging (|dx| < 3px) enters keyboard editing; Enter commits, Escape reverts.
+    app.world_mut().resource_mut::<TrackedEdits>().0.clear();
+    {
+        let w = app.world_mut();
+        w.trigger(PointerPress {
+            entity: num_parts.scrubber,
+            pointer: Pointer::new(PointerId::Mouse, pointer_loc(start)),
+            button: PointerButton::Primary,
+            hit: HitData::new(num_parts.scrubber, 0.0, None, None),
+            count: 1,
+        });
+        w.flush();
+        w.trigger(PointerRelease {
+            entity: num_parts.scrubber,
+            pointer: Pointer::new(PointerId::Mouse, pointer_loc(start + Vec2::new(1.0, 0.0))),
+            button: PointerButton::Primary,
+            hit: HitData::new(num_parts.scrubber, 0.0, None, None),
+        });
+        w.flush();
+        assert_eq!(w.resource::<InputFocus>().get(), Some(num_parts.text_input));
+        w.get_mut::<EditableText>(num_parts.text_input)
+            .unwrap()
+            .editor_mut()
+            .set_text("2.75");
+        change(w, num_parts.text_input);
+    }
+    {
+        let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+        keys.reset_all();
+        keys.press(KeyCode::Enter);
+    }
+    app.update();
+    assert_eq!(app.world().resource::<InputFocus>().get(), None);
+    assert_eq!(
+        app.world().resource::<TrackedEdits>().0.last(),
+        Some(&(1, PropertyEdit::Text("2.75".into()), true))
+    );
+}
+
+#[test]
+fn rgba_color_field_swatch_opens_color_panel_popover_and_escape_dismisses_overlay() {
+    use bevy::ui_widgets::Activate;
+
+    let (mut app, root) = setup();
+    app.init_resource::<TrackedEdits>();
+    app.world_mut().entity_mut(root).observe(
+        |ev: On<PropertyEdited<u8>>, mut tracked: ResMut<TrackedEdits>| {
+            tracked.0.push((ev.key, ev.edit.clone(), ev.committed));
+        },
+    );
+
+    let color_row = |rgba: [f32; 4], channels: [&str; 4]| PropertyRow {
+        key: 7,
+        label: "Tint".into(),
+        control: PropertyControl::RgbaColorField {
+            channels: channels.map(String::from),
+            has_alpha: true,
+            is_byte_range: true,
+            preview: rgba,
+        },
+        state: default(),
+        quick_picks: vec![],
+        notice: None,
+    };
+
+    mount(
+        app.world_mut(),
+        root,
+        1,
+        vec![color_row([1.0, 0.5, 0.0, 1.0], ["255", "128", "0", "255"])],
+    );
+
+    // Inline R/G/B/A channels must all keep neutral gray prefixes (`prefix_accent: None`, #521).
+    let channel_accents: Vec<Option<Color>> = app
+        .world_mut()
+        .query::<(&PropertyBinding<u8>, &ScalarInputConfig)>()
+        .iter(app.world())
+        .filter(|(b, _)| b.key == 7)
+        .map(|(_, cfg)| cfg.prefix_accent)
+        .collect();
+    assert_eq!(channel_accents, vec![None, None, None, None]);
+
+    let swatch = app
+        .world_mut()
+        .query_filtered::<(Entity, &PropertyBinding<u8>), With<PetalsColorSwatch>>()
+        .iter(app.world())
+        .find(|(_, b)| b.key == 7)
+        .expect("mounted PetalsColorSwatch")
+        .0;
+
+    // Clicking the swatch opens an anchored ColorPanelPopover registered in OverlayStack.
+    app.world_mut().trigger(Activate { entity: swatch });
+    app.world_mut().flush();
+    assert_eq!(app.world().resource::<OverlayStack>().entries.len(), 1);
+
+    let popover = *app
+        .world_mut()
+        .query::<&ColorPanelPopover>()
+        .single(app.world())
+        .expect("ColorPanelPopover spawned");
+    assert_eq!(popover.overlay.anchor, swatch);
+
+    // Live scrub + atomic commit on PetalsColorPanel emit PropertyEdit::RgbaPreset.
+    let next_rgba = [0.25, 0.5, 1.0, 0.8];
+    app.world_mut().trigger(ColorPanelChange {
+        entity: popover.color_panel,
+        rgba: next_rgba,
+        committed: false,
+    });
+    app.world_mut().flush();
+    // Reconcile PropertyForm while ColorPanelPopover is open: swatch anchor stays mounted.
+    mount(
+        app.world_mut(),
+        root,
+        2,
+        vec![color_row(next_rgba, ["64", "128", "255", "204"])],
+    );
+    assert!(app.world().get_entity(swatch).is_ok());
+
+    app.world_mut().trigger(ColorPanelChange {
+        entity: popover.color_panel,
+        rgba: next_rgba,
+        committed: true,
+    });
+    app.world_mut().flush();
+
+    assert_eq!(
+        app.world().resource::<TrackedEdits>().0,
+        vec![
+            (7, PropertyEdit::RgbaPreset(next_rgba), false),
+            (7, PropertyEdit::RgbaPreset(next_rgba), true),
+        ]
+    );
+
+    // Pressing Escape dismisses the ColorPanelPopover via OverlayStack.
+    {
+        let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+        keys.reset_all();
+        keys.press(KeyCode::Escape);
+    }
+    app.update();
+    assert!(app.world().resource::<OverlayStack>().entries.is_empty());
+    assert!(app.world().get_entity(popover.overlay.root).is_err());
+}
+
+#[test]
+fn invalid_and_out_of_bounds_scalar_drafts_never_emit_live_preview_property_edited() {
+    let (mut app, root) = setup();
+    let w = app.world_mut();
+
+    let mut vol_row = row(1, "");
+    vol_row.control = PropertyControl::Number {
+        raw_text: "1.0".into(),
+        allow_float: true,
+        min: Some(0.0),
+        max: Some(2.0),
+        step: Some(0.05),
+    };
+    mount(w, root, 1, vec![vol_row]);
+    let e = input(w, 1);
+    w.resource_mut::<InputFocus>().set(e, FocusCause::Navigated);
+
+    // Out-of-bounds draft (`5.0` > `2.0`) marks scalar input Error and MUST NOT emit PropertyEdited!
+    w.get_mut::<EditableText>(e)
+        .unwrap()
+        .editor_mut()
+        .set_text("5.0");
+    change(w, e);
+    assert!(
+        w.resource::<Edits>().0.is_empty(),
+        "out-of-bounds ScalarDraftChanged must never forward live-preview PropertyEdited"
+    );
+
+    // Incomplete draft (`-`) also MUST NOT emit PropertyEdited!
+    w.get_mut::<EditableText>(e)
+        .unwrap()
+        .editor_mut()
+        .set_text("-");
+    change(w, e);
+    assert!(w.resource::<Edits>().0.is_empty());
+
+    // In-bounds draft (`1.25` in `0.0..=2.0`) DOES emit live-preview PropertyEdited!
+    w.get_mut::<EditableText>(e)
+        .unwrap()
+        .editor_mut()
+        .set_text("1.25");
+    change(w, e);
+    assert_eq!(
+        w.resource::<Edits>().0,
+        vec![PropertyEdit::Text("1.25".into())]
+    );
+}

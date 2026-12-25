@@ -36,6 +36,232 @@ pub enum GraphScope {
     Script(String),
 }
 
+/// Maximum Undo history snapshots retained per in-memory `.hks` or `.hson` document.
+pub const MAX_DOCUMENT_UNDO_ENTRIES: usize = 80;
+
+/// Identifies which in-memory project document (`.hks` script or `.hson` overlay) was
+/// modified by an Undo or Redo operation on [`EditorProject`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UndoTargetDoc {
+    Hks(String),
+    Hson(String),
+}
+
+impl UndoTargetDoc {
+    pub fn path(&self) -> &str {
+        match self {
+            Self::Hks(p) | Self::Hson(p) => p.as_str(),
+        }
+    }
+}
+
+/// Monotonic per-process counter assigning every loaded [`EditorProject`] a unique session ID so
+/// requests authored by an earlier session are rejected even when the same directory is reopened.
+static NEXT_PROJECT_SESSION_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn alloc_project_session_id() -> u64 {
+    NEXT_PROJECT_SESSION_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Canonicalizes `dir` and verifies it still resolves inside the canonical `root`.
+#[cfg(not(target_arch = "wasm32"))]
+fn canonical_dir_within_root(root: &Path, dir: &Path) -> Result<PathBuf, String> {
+    let canon_root = fs::canonicalize(root)
+        .map_err(|e| format!("Failed to canonicalize project root {}: {e}", root.display()))?;
+    let canon_dir = fs::canonicalize(dir)
+        .map_err(|e| format!("Failed to canonicalize {}: {e}", dir.display()))?;
+    if !canon_dir.is_dir() {
+        return Err(format!("{} is not a directory", canon_dir.display()));
+    }
+    if !canon_dir.starts_with(&canon_root) {
+        return Err(format!(
+            "Refusing to write outside project root: {} resolves to {}",
+            dir.display(),
+            canon_dir.display()
+        ));
+    }
+    Ok(canon_dir)
+}
+
+/// Atomically replaces `full` (which must live inside `root`) with `contents`.
+///
+/// The resolved parent directory is re-canonicalized and re-verified against the canonical
+/// project root immediately before writing, the temporary file is created exclusively
+/// (`create_new`, never following or truncating a pre-existing path), flushed with `sync_all`,
+/// and finally renamed over the destination inside the same verified directory.
+#[cfg(not(target_arch = "wasm32"))]
+fn write_file_atomic(root: &Path, full: &Path, contents: &str) -> Result<(), String> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    let parent = full
+        .parent()
+        .ok_or_else(|| format!("Refusing to write {} without a parent directory", full.display()))?;
+    let file_name = full
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty() && *n != "." && *n != "..")
+        .ok_or_else(|| format!("Invalid destination file name: {}", full.display()))?
+        .to_string();
+    // Validate the root boundary BEFORE creating any missing directories, then again afterwards.
+    let mut probe = parent;
+    while !probe.exists() {
+        match probe.parent() {
+            Some(p) => probe = p,
+            None => break,
+        }
+    }
+    canonical_dir_within_root(root, probe)?;
+    fs::create_dir_all(parent)
+        .map_err(|e| format!("Failed creating {}: {e}", parent.display()))?;
+    let canon_parent = canonical_dir_within_root(root, parent)?;
+
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = canon_parent.join(format!(
+        ".hiraku_tmp_{}_{}_{}_{}",
+        file_name,
+        std::process::id(),
+        nonce,
+        seq
+    ));
+    let write_result = (|| -> std::io::Result<()> {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        file.write_all(contents.as_bytes())?;
+        file.sync_all()
+    })();
+    if let Err(e) = write_result {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "Failed writing temporary file {}: {e}",
+            tmp_path.display()
+        ));
+    }
+    // Re-verify the directory still resolves to the same in-root location before replacing.
+    match canonical_dir_within_root(root, &canon_parent) {
+        Ok(again) if again == canon_parent => {}
+        Ok(again) => {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!(
+                "Refusing to replace {}: parent directory changed to {} during save",
+                full.display(),
+                again.display()
+            ));
+        }
+        Err(err) => {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+    }
+    let dest = canon_parent.join(&file_name);
+    if let Err(rename_err) = fs::rename(&tmp_path, &dest) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "Failed atomically replacing {}: {rename_err}",
+            full.display()
+        ));
+    }
+    Ok(())
+}
+
+fn push_bounded_undo(stack: &mut Vec<String>, snapshot: String) {
+    stack.push(snapshot);
+    if stack.len() > MAX_DOCUMENT_UNDO_ENTRIES {
+        let excess = stack.len() - MAX_DOCUMENT_UNDO_ENTRIES;
+        stack.drain(..excess);
+    }
+}
+
+/// Scope key uniquely identifying an in-flight edit/scrub transaction across project switches.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EditTransactionKey {
+    pub workspace_root: PathBuf,
+    pub doc_path: String,
+    pub transaction_id: String,
+}
+
+/// First-class atomic edit/scrub transaction state stored on [`EditorProject`].
+#[derive(Clone, Debug)]
+pub struct EditTransaction {
+    pub key: EditTransactionKey,
+    pub original_source: String,
+    pub original_dirty: bool,
+    pub is_hson: bool,
+}
+
+/// In-memory `.hson` document overlay (`.stage.hson`, `.char.hson`, etc.) with Undo/Redo stacks.
+///
+/// Edits remain purely in memory (exposed to runtime previews via [`EditorProject::build_vfs_overlay`])
+/// until an explicit project Save atomically writes dirty documents to disk.
+#[derive(Clone, Debug)]
+pub struct HsonDocument {
+    pub path: String,
+    pub source: String,
+    pub disk_source: String,
+    pub dirty: bool,
+    pub source_generation: u64,
+    pub undo_stack: Vec<String>,
+    pub redo_stack: Vec<String>,
+}
+
+impl HsonDocument {
+    pub fn new(path: String, source: String, disk_source: String) -> Self {
+        let dirty = source != disk_source;
+        Self {
+            path,
+            source,
+            disk_source,
+            dirty,
+            source_generation: 1,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+        }
+    }
+
+    pub fn apply_new_source_with_undo(&mut self, next: String, record_undo: bool) -> bool {
+        if next == self.source {
+            return false;
+        }
+        if record_undo {
+            push_bounded_undo(&mut self.undo_stack, self.source.clone());
+            self.redo_stack.clear();
+        }
+        self.source = next;
+        self.source_generation = self.source_generation.wrapping_add(1);
+        self.dirty = self.source != self.disk_source;
+        true
+    }
+
+    pub fn undo(&mut self) -> bool {
+        let Some(prev) = self.undo_stack.pop() else {
+            return false;
+        };
+        self.redo_stack.push(self.source.clone());
+        self.source = prev;
+        self.source_generation = self.source_generation.wrapping_add(1);
+        self.dirty = self.source != self.disk_source;
+        true
+    }
+
+    pub fn redo(&mut self) -> bool {
+        let Some(next) = self.redo_stack.pop() else {
+            return false;
+        };
+        push_bounded_undo(&mut self.undo_stack, self.source.clone());
+        self.source = next;
+        self.source_generation = self.source_generation.wrapping_add(1);
+        self.dirty = self.source != self.disk_source;
+        true
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ScriptDocument {
     pub path: String,
@@ -105,14 +331,17 @@ impl ScriptDocument {
     }
 
     pub fn apply_new_source(&mut self, next: String) {
+        self.apply_new_source_with_undo(next, true);
+    }
+
+    pub fn apply_new_source_with_undo(&mut self, next: String, record_undo: bool) {
         if next == self.source {
             return;
         }
-        self.undo_stack.push(self.source.clone());
-        if self.undo_stack.len() > 200 {
-            self.undo_stack.remove(0);
+        if record_undo {
+            push_bounded_undo(&mut self.undo_stack, self.source.clone());
+            self.redo_stack.clear();
         }
-        self.redo_stack.clear();
         self.source = next;
         self.source_generation = self.source_generation.wrapping_add(1);
         self.dirty = self.source != self.disk_source;
@@ -163,10 +392,7 @@ impl ScriptDocument {
         let single = parsed_items.remove(0);
 
         if !coalesce_undo {
-            self.undo_stack.push(self.source.clone());
-            if self.undo_stack.len() > 200 {
-                self.undo_stack.remove(0);
-            }
+            push_bounded_undo(&mut self.undo_stack, self.source.clone());
             self.redo_stack.clear();
         }
 
@@ -229,7 +455,7 @@ impl ScriptDocument {
         let Some(next) = self.redo_stack.pop() else {
             return false;
         };
-        self.undo_stack.push(self.source.clone());
+        push_bounded_undo(&mut self.undo_stack, self.source.clone());
         self.source = next;
         self.source_generation = self.source_generation.wrapping_add(1);
         self.dirty = self.source != self.disk_source;
@@ -621,6 +847,9 @@ pub struct OpenProjectSettingsRequest;
 
 #[derive(Resource)]
 pub struct EditorProject {
+    /// Unique monotonic session identifier assigned whenever a project is loaded (even when the
+    /// same directory is reopened) so delayed requests from an earlier session are rejected.
+    pub session_id: u64,
     /// Runtime assets directory (`<workspace>/project/` for Workspace projects, or `<dir>` for legacy projects).
     pub root: PathBuf,
     /// Top-level workspace directory (`<workspace>/` for Workspace projects, or `<dir>` for legacy projects).
@@ -639,6 +868,17 @@ pub struct EditorProject {
     pub canvas_size: (u32, u32),
     pub startup_script: String,
     pub documents: BTreeMap<String, ScriptDocument>,
+    /// In-memory `.hson` documents (`.stage.hson`, `.char.hson`, etc.) edited via Gizmo or tools,
+    /// backed by Undo/Redo stacks and kept purely in memory until explicit Save.
+    pub hson_documents: BTreeMap<String, HsonDocument>,
+    /// Active atomic edit/scrub transaction scoped by `(workspace_root, doc_path, transaction_id)`.
+    pub active_edit_transaction: Option<EditTransaction>,
+    /// Unified cross-document Undo/Redo target stacks recording whichever `.hks` (active or
+    /// inactive) or `.hson` document most recently pushed an Undo entry.
+    pub recent_undo_targets: Vec<UndoTargetDoc>,
+    pub recent_redo_targets: Vec<UndoTargetDoc>,
+    /// Paths of `.hson` entries temporarily inserted into `psd_overlay` by in-memory HSON edits.
+    hson_overlay_paths: BTreeSet<String>,
     pub open_tabs: Vec<String>,
     pub active_tab: Option<String>,
     pub selected_command: Option<usize>,
@@ -857,6 +1097,7 @@ impl EditorProject {
             .collect();
 
         Self {
+            session_id: alloc_project_session_id(),
             root,
             workspace_root,
             structure,
@@ -870,6 +1111,11 @@ impl EditorProject {
             canvas_size,
             startup_script,
             documents,
+            hson_documents: BTreeMap::new(),
+            active_edit_transaction: None,
+            recent_undo_targets: Vec::new(),
+            recent_redo_targets: Vec::new(),
+            hson_overlay_paths: BTreeSet::new(),
             open_tabs,
             active_tab,
             selected_command,
@@ -1005,6 +1251,7 @@ impl EditorProject {
         };
 
         let mut project = Self {
+            session_id: alloc_project_session_id(),
             root,
             workspace_root,
             structure,
@@ -1018,6 +1265,11 @@ impl EditorProject {
             canvas_size: (1920, 1080),
             startup_script,
             documents,
+            hson_documents: BTreeMap::new(),
+            active_edit_transaction: None,
+            recent_undo_targets: Vec::new(),
+            recent_redo_targets: Vec::new(),
+            hson_overlay_paths: BTreeSet::new(),
             open_tabs,
             active_tab,
             selected_command,
@@ -1219,7 +1471,9 @@ impl EditorProject {
     }
 
     pub fn has_dirty_documents(&self) -> bool {
-        self.documents.values().any(|d| d.dirty) || !self.pending_deletes.is_empty()
+        self.documents.values().any(|d| d.dirty)
+            || self.hson_documents.values().any(|d| d.dirty)
+            || !self.pending_deletes.is_empty()
     }
 
     pub fn has_unsaved_changes(&self) -> bool {
@@ -1228,6 +1482,7 @@ impl EditorProject {
 
     pub fn unsaved_change_count(&self) -> usize {
         self.documents.values().filter(|d| d.dirty).count()
+            + self.hson_documents.values().filter(|d| d.dirty).count()
             + self.pending_deletes.len()
             + usize::from(self.metadata_dirty)
     }
@@ -1313,6 +1568,11 @@ impl EditorProject {
                 dirty_files.insert(path.clone(), doc.source.clone());
             }
         }
+        for (path, hdoc) in &self.hson_documents {
+            if hdoc.dirty {
+                dirty_files.insert(path.clone(), hdoc.source.clone());
+            }
+        }
         let project_metadata = if self.metadata_dirty {
             let mut meta = self.metadata.clone();
             meta.graph_positions = self.scoped_positions.clone();
@@ -1337,6 +1597,14 @@ impl EditorProject {
         let count = snap.change_count();
         for (path, src) in snap.dirty_files {
             self.pending_deletes.remove(&path);
+            if path.ends_with(".hson") {
+                let disk_source = self.read_hson_disk_baseline(&path).unwrap_or_default();
+                let mut hdoc = HsonDocument::new(path.clone(), src, disk_source);
+                hdoc.dirty = hdoc.source != hdoc.disk_source || !self.root.join(&path).is_file();
+                self.hson_documents.insert(path.clone(), hdoc);
+                self.sync_hson_psd_overlay_entry(&path);
+                continue;
+            }
             let disk_source = self
                 .documents
                 .get(&path)
@@ -1396,16 +1664,596 @@ impl EditorProject {
                 overlay.insert_text(rel, doc.source.clone());
             }
         }
+        for (rel, hdoc) in &self.hson_documents {
+            if cfg!(target_arch = "wasm32") || hdoc.dirty || !self.root.join(rel).is_file() {
+                overlay.insert_text(rel, hdoc.source.clone());
+            }
+        }
         for rel in &self.pending_deletes {
             overlay.hide_path(rel);
         }
         overlay
     }
 
+    /// Validates that `rel_path` is a safe relative path strictly within `self.root`
+    /// (rejecting empty paths, absolute paths, `..` traversal, and out-of-root symlinks).
+    pub fn validate_project_rel_path(&self, rel_path: &str) -> Result<String, String> {
+        let raw = rel_path.trim();
+        if raw.is_empty() {
+            return Err("project-relative path cannot be empty".to_string());
+        }
+        let unified = raw.replace('\\', "/");
+        if unified.starts_with('/')
+            || Path::new(&unified).is_absolute()
+            || (unified.len() >= 2 && unified.as_bytes()[1] == b':')
+        {
+            return Err(format!("absolute path `{rel_path}` is outside project root"));
+        }
+        let mut clean_parts = Vec::new();
+        for seg in unified.split('/') {
+            match seg {
+                "" | "." => continue,
+                ".." => {
+                    return Err(format!(
+                        "parent-directory traversal `{rel_path}` is not allowed"
+                    ));
+                }
+                other => clean_parts.push(other),
+            }
+        }
+        if clean_parts.is_empty() {
+            return Err(format!("invalid project-relative path `{rel_path}`"));
+        }
+        let normalized = clean_parts.join("/");
+
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.root.exists() {
+            let canon_root = fs::canonicalize(&self.root)
+                .map_err(|e| format!("failed to canonicalize project root: {e}"))?;
+            let candidate = self.root.join(&normalized);
+            let mut probe = candidate.as_path();
+            while !probe.exists() && fs::symlink_metadata(probe).is_err() {
+                let Some(parent) = probe.parent() else {
+                    break;
+                };
+                probe = parent;
+            }
+            if probe.exists() || fs::symlink_metadata(probe).is_ok() {
+                let canon_probe = fs::canonicalize(probe).map_err(|e| {
+                    format!("path `{normalized}` failed canonical boundary check: {e}")
+                })?;
+                if !canon_probe.starts_with(&canon_root) {
+                    return Err(format!(
+                        "path `{normalized}` resolves outside project root (`{}`)",
+                        canon_probe.display()
+                    ));
+                }
+            }
+        }
+
+        Ok(normalized)
+    }
+
+    fn read_hson_disk_baseline(&self, rel: &str) -> Result<String, String> {
+        if !self.hson_overlay_paths.contains(rel)
+            && let Some(bytes) = self.psd_overlay.files.get(rel)
+            && let Ok(text) = std::str::from_utf8(bytes)
+        {
+            return Ok(text.to_string());
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let full = self.root.join(rel);
+            if full.is_file() {
+                return fs::read_to_string(&full)
+                    .map_err(|e| format!("Failed reading `{}`: {e}", full.display()));
+            }
+        }
+        Err(format!("HSON file `{rel}` not found in project"))
+    }
+
+    fn sync_hson_psd_overlay_entry(&mut self, rel: &str) {
+        if let Some(hdoc) = self.hson_documents.get(rel) {
+            if cfg!(target_arch = "wasm32") || hdoc.dirty || !self.root.join(rel).is_file() {
+                self.psd_overlay.insert_text(rel, hdoc.source.clone());
+                self.hson_overlay_paths.insert(rel.to_string());
+            } else if self.hson_overlay_paths.remove(rel) {
+                self.psd_overlay.files.remove(rel);
+            }
+        }
+    }
+
+    /// Reads the latest in-memory or on-disk `.hson` text for `rel_path`, checking
+    /// `self.hson_documents` first, then `self.psd_overlay`, then `self.root` on disk.
+    pub fn read_hson_text(&self, rel_path: &str) -> Result<String, String> {
+        let rel = self.validate_project_rel_path(rel_path)?;
+        if let Some(hdoc) = self.hson_documents.get(&rel) {
+            return Ok(hdoc.source.clone());
+        }
+        if let Some(bytes) = self.psd_overlay.files.get(&rel)
+            && let Ok(text) = std::str::from_utf8(bytes)
+        {
+            return Ok(text.to_string());
+        }
+        self.read_hson_disk_baseline(&rel)
+    }
+
+    /// Returns the tracked in-memory [`HsonDocument`] for `rel_path`, if loaded.
+    pub fn hson_document(&self, rel_path: &str) -> Option<&HsonDocument> {
+        let rel = self.validate_project_rel_path(rel_path).ok()?;
+        self.hson_documents.get(&rel)
+    }
+
+    fn ensure_hson_document_loaded(&mut self, rel_path: &str) -> Result<String, String> {
+        let rel = self.validate_project_rel_path(rel_path)?;
+        if !self.hson_documents.contains_key(&rel) {
+            let baseline = self.read_hson_text(&rel)?;
+            let disk = self
+                .read_hson_disk_baseline(&rel)
+                .unwrap_or_else(|_| baseline.clone());
+            self.hson_documents
+                .insert(rel.clone(), HsonDocument::new(rel.clone(), baseline, disk));
+        }
+        Ok(rel)
+    }
+
+    /// Synchronizes an externally edited working copy (such as an open dirty `.hson` tab in
+    /// `ScriptEditorState`) into `self.hson_documents` WITHOUT pushing an Undo step, while
+    /// preserving the true on-disk `disk_source` baseline for dirty tracking and Save.
+    pub fn sync_hson_working_copy(
+        &mut self,
+        rel_path: &str,
+        current_source: &str,
+    ) -> Result<(), String> {
+        let rel = self.validate_project_rel_path(rel_path)?;
+        if let Some(hdoc) = self.hson_documents.get_mut(&rel) {
+            if hdoc.source != current_source {
+                hdoc.source = current_source.to_string();
+                hdoc.source_generation = hdoc.source_generation.wrapping_add(1);
+                hdoc.dirty = hdoc.source != hdoc.disk_source;
+            }
+        } else {
+            let disk = self.read_hson_disk_baseline(&rel).unwrap_or_default();
+            let mut hdoc = HsonDocument::new(rel.clone(), current_source.to_string(), disk);
+            hdoc.dirty = hdoc.source != hdoc.disk_source || !self.root.join(&rel).is_file();
+            self.hson_documents.insert(rel.clone(), hdoc);
+        }
+        self.sync_hson_psd_overlay_entry(&rel);
+        Ok(())
+    }
+
+    /// Applies an atomic in-memory edit to an `.hson` file (`.stage.hson`, `.char.hson`, etc.)
+    /// with full 80-entry Undo/Redo history and VFS overlay synchronization — **never writing
+    /// directly to disk until explicit project Save (`save_all_dirty`)**.
+    ///
+    /// If `base_override` is supplied (e.g. from an open dirty `ScriptEditorState` tab buffer),
+    /// `base_override` is synchronized first as the pre-edit Undo snapshot so `Cmd+Z` restores
+    /// the user's unsaved tab text rather than clobbering it with stale disk contents.
+    pub fn apply_hson_edit(
+        &mut self,
+        rel_path: &str,
+        base_override: Option<&str>,
+        next_source: String,
+    ) -> Result<bool, String> {
+        let rel = if let Some(base) = base_override {
+            self.sync_hson_working_copy(rel_path, base)?;
+            self.validate_project_rel_path(rel_path)?
+        } else {
+            self.ensure_hson_document_loaded(rel_path)?
+        };
+        let in_tx = self.has_active_transaction_for_doc(&rel);
+        let changed = self
+            .hson_documents
+            .get_mut(&rel)
+            .is_some_and(|hdoc| hdoc.apply_new_source_with_undo(next_source, !in_tx));
+        if !changed {
+            return Ok(false);
+        }
+        self.sync_hson_psd_overlay_entry(&rel);
+        if !in_tx {
+            self.last_inline_edit_target = None;
+            self.record_recent_undo_target(UndoTargetDoc::Hson(rel.clone()));
+        }
+        self.mark_draft_dirty();
+        self.bump();
+        Ok(true)
+    }
+
+    const MAX_RECENT_UNDO_TARGETS: usize = 256;
+
+    fn record_recent_undo_target(&mut self, target: UndoTargetDoc) {
+        self.recent_undo_targets.push(target);
+        if self.recent_undo_targets.len() > Self::MAX_RECENT_UNDO_TARGETS {
+            let excess = self.recent_undo_targets.len() - Self::MAX_RECENT_UNDO_TARGETS;
+            self.recent_undo_targets.drain(..excess);
+        }
+        self.recent_redo_targets.clear();
+    }
+
+    /// Records that `script_path` (active or inactive `.hks` document) just pushed an Undo snapshot,
+    /// placing it at the top of [`EditorProject`]'s unified cross-document Undo target stack.
+    pub fn record_hks_undo_target(&mut self, script_path: &str) {
+        self.last_inline_edit_target = None;
+        self.record_recent_undo_target(UndoTargetDoc::Hks(script_path.to_string()));
+    }
+
+    /// Alias for [`Self::record_hks_undo_target`]: records an Undo push on `rel_path` (active or
+    /// inactive `.hks` script, such as after `doc.apply_new_source(...)` in Gizmo write-back)
+    /// onto the unified cross-document Undo stack and clears the Redo target stack.
+    pub fn record_hks_undo_push(&mut self, rel_path: &str) {
+        self.record_hks_undo_target(rel_path);
+    }
+
+    /// Applies a new source string to `script_path` (active or inactive `.hks` document) with
+    /// transaction-aware Undo history, unified cross-document Undo target registration, cache/graph
+    /// refresh, and monotonic `source_generation` increment.
+    pub fn apply_hks_source_edit(&mut self, script_path: &str, next_source: String) -> bool {
+        let in_tx = self.has_active_transaction_for_doc(script_path);
+        let changed = if let Some(doc) = self.documents.get_mut(script_path) {
+            if doc.source == next_source {
+                false
+            } else {
+                doc.apply_new_source_with_undo(next_source, !in_tx);
+                if self.active_tab.as_deref() == Some(script_path)
+                    && let Some(sel) = self.selected_command
+                    && sel >= doc.commands.len()
+                {
+                    self.selected_command =
+                        (!doc.commands.is_empty()).then_some(doc.commands.len() - 1);
+                }
+                true
+            }
+        } else {
+            false
+        };
+        if !changed {
+            return false;
+        }
+        if !in_tx {
+            self.last_inline_edit_target = None;
+            self.record_recent_undo_target(UndoTargetDoc::Hks(script_path.to_string()));
+        }
+        self.refresh_script_cache(script_path);
+        self.mark_draft_dirty();
+        self.rebuild_graph();
+        self.bump();
+        true
+    }
+
+    /// Monotonically increments `source_generation` for `rel_path` (`.hks` or `.hson`),
+    /// ensuring same-length direct buffer edits invalidate per-document AST/index caches.
+    pub fn bump_doc_source_generation(&mut self, rel_path: &str) {
+        if let Some(doc) = self.documents.get_mut(rel_path) {
+            doc.source_generation = doc.source_generation.wrapping_add(1);
+            return;
+        }
+        if let Ok(rel) = self.validate_project_rel_path(rel_path)
+            && let Some(hdoc) = self.hson_documents.get_mut(&rel)
+        {
+            hdoc.source_generation = hdoc.source_generation.wrapping_add(1);
+        }
+    }
+
+    /// Undoes the most recent in-memory edit on `rel_path` in `self.hson_documents`.
+    pub fn undo_hson(&mut self, rel_path: &str) -> bool {
+        let Ok(rel) = self.validate_project_rel_path(rel_path) else {
+            return false;
+        };
+        if self.has_active_transaction_for_doc(&rel) {
+            self.commit_any_active_edit_transaction();
+        }
+        let changed = self
+            .hson_documents
+            .get_mut(&rel)
+            .is_some_and(HsonDocument::undo);
+        if changed {
+            self.sync_hson_psd_overlay_entry(&rel);
+            self.mark_draft_dirty();
+            self.log_info(format!("Undo in {rel}"));
+            self.bump();
+        }
+        changed
+    }
+
+    /// Redoes the most recently undone in-memory edit on `rel_path` in `self.hson_documents`.
+    pub fn redo_hson(&mut self, rel_path: &str) -> bool {
+        let Ok(rel) = self.validate_project_rel_path(rel_path) else {
+            return false;
+        };
+        let changed = self
+            .hson_documents
+            .get_mut(&rel)
+            .is_some_and(HsonDocument::redo);
+        if changed {
+            self.sync_hson_psd_overlay_entry(&rel);
+            self.mark_draft_dirty();
+            self.log_info(format!("Redo in {rel}"));
+            self.bump();
+        }
+        changed
+    }
+
+    /// Marks `rel_path` in `self.hson_documents` as saved on disk with `saved_source`
+    /// (used when `ScriptEditorState::save_dirty_hson_buffers` flushes an open `.hson` tab).
+    pub fn mark_hson_saved(&mut self, rel_path: &str, saved_source: &str) {
+        let Ok(rel) = self.validate_project_rel_path(rel_path) else {
+            return;
+        };
+        if let Some(hdoc) = self.hson_documents.get_mut(&rel) {
+            if hdoc.source != saved_source {
+                hdoc.source = saved_source.to_string();
+                hdoc.source_generation = hdoc.source_generation.wrapping_add(1);
+            }
+            hdoc.disk_source = saved_source.to_string();
+            hdoc.dirty = false;
+            self.sync_hson_psd_overlay_entry(&rel);
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // First-Class Atomic Edit / Scrub Transactions (§7.3 & §6.1)
+    // -----------------------------------------------------------------------
+
+    /// Returns `true` when an edit transaction matching `(self.workspace_root, doc_path, transaction_id)` is active.
+    pub fn is_edit_transaction_active(&self, doc_path: &str, transaction_id: &str) -> bool {
+        self.active_edit_transaction.as_ref().is_some_and(|tx| {
+            tx.key.workspace_root == self.workspace_root
+                && tx.key.doc_path == doc_path
+                && tx.key.transaction_id == transaction_id
+        })
+    }
+
+    /// Returns `true` when any edit transaction on `doc_path` is currently active for `self.workspace_root`.
+    pub fn has_active_transaction_for_doc(&self, doc_path: &str) -> bool {
+        self.active_edit_transaction.as_ref().is_some_and(|tx| {
+            tx.key.workspace_root == self.workspace_root && tx.key.doc_path == doc_path
+        })
+    }
+
+    /// Finalizes any currently open edit transaction (committing one Undo entry if its document
+    /// changed, or dropping stale transactions from a different workspace).
+    pub fn commit_any_active_edit_transaction(&mut self) -> bool {
+        let Some((doc_path, tx_id, same_ws)) = self.active_edit_transaction.as_ref().map(|tx| {
+            (
+                tx.key.doc_path.clone(),
+                tx.key.transaction_id.clone(),
+                tx.key.workspace_root == self.workspace_root,
+            )
+        }) else {
+            return false;
+        };
+        if !same_ws {
+            self.active_edit_transaction = None;
+            return false;
+        }
+        self.commit_edit_transaction(&doc_path, &tx_id)
+    }
+
+    /// Begins (or continues if already active with the exact same key) an atomic edit/scrub
+    /// transaction scoped by `(self.workspace_root, doc_path, transaction_id)`.
+    ///
+    /// Snapshots `original_source` **without** pushing onto `undo_stack` yet, guaranteeing zero
+    /// history eviction during multi-frame drags even when `undo_stack.len() == 80`.
+    pub fn begin_edit_transaction(&mut self, doc_path: &str, transaction_id: &str) -> bool {
+        if self.is_edit_transaction_active(doc_path, transaction_id) {
+            return true;
+        }
+        self.commit_any_active_edit_transaction();
+
+        if doc_path.ends_with(".hson") {
+            let Ok(rel) = self.ensure_hson_document_loaded(doc_path) else {
+                return false;
+            };
+            let Some(hdoc) = self.hson_documents.get(&rel) else {
+                return false;
+            };
+            self.active_edit_transaction = Some(EditTransaction {
+                key: EditTransactionKey {
+                    workspace_root: self.workspace_root.clone(),
+                    doc_path: rel,
+                    transaction_id: transaction_id.to_string(),
+                },
+                original_source: hdoc.source.clone(),
+                original_dirty: hdoc.dirty,
+                is_hson: true,
+            });
+            return true;
+        }
+
+        let Some(doc) = self.documents.get(doc_path) else {
+            return false;
+        };
+        let original_source = doc.source.clone();
+        let original_dirty = doc.dirty;
+        self.last_inline_edit_target = None;
+        self.active_edit_transaction = Some(EditTransaction {
+            key: EditTransactionKey {
+                workspace_root: self.workspace_root.clone(),
+                doc_path: doc_path.to_string(),
+                transaction_id: transaction_id.to_string(),
+            },
+            original_source,
+            original_dirty,
+            is_hson: false,
+        });
+        true
+    }
+
+    /// Updates live `doc.source`, dirty state, and project revisions inside an active transaction
+    /// **without** touching `undo_stack` or `redo_stack`.
+    pub fn preview_transaction_source(
+        &mut self,
+        doc_path: &str,
+        transaction_id: &str,
+        next_source: String,
+    ) -> bool {
+        if !self.begin_edit_transaction(doc_path, transaction_id) {
+            return false;
+        }
+        if doc_path.ends_with(".hson") {
+            let Ok(rel) = self.validate_project_rel_path(doc_path) else {
+                return false;
+            };
+            let changed = self
+                .hson_documents
+                .get_mut(&rel)
+                .is_some_and(|hdoc| hdoc.apply_new_source_with_undo(next_source, false));
+            if changed {
+                self.sync_hson_psd_overlay_entry(&rel);
+                self.mark_draft_dirty();
+                self.bump();
+            }
+            return changed;
+        }
+
+        let changed = if let Some(doc) = self.documents.get_mut(doc_path) {
+            if doc.source == next_source {
+                false
+            } else {
+                doc.source = next_source;
+                doc.source_generation = doc.source_generation.wrapping_add(1);
+                doc.dirty = doc.source != doc.disk_source;
+                doc.ui_export_fns = detect_ui_export_fns(&doc.source);
+                doc.is_ui_script = !doc.ui_export_fns.is_empty();
+                if !doc.is_ui_script && doc.parsed {
+                    let (commands, parse_error) = parse_command_list(&doc.source);
+                    doc.task_analysis = analyze_task_bindings(&commands);
+                    doc.commands = commands;
+                    doc.parse_error = parse_error;
+                } else {
+                    doc.parsed = false;
+                }
+                true
+            }
+        } else {
+            false
+        };
+        if changed {
+            self.refresh_script_cache(doc_path);
+            self.mark_draft_dirty();
+            self.bump();
+        }
+        changed
+    }
+
+    /// Commits an active edit transaction, pushing `original_source` onto `undo_stack` **once**
+    /// (enforcing [`MAX_DOCUMENT_UNDO_ENTRIES`] once at commit time) and clearing `redo_stack`
+    /// only when `doc.source != original_source`.
+    pub fn commit_edit_transaction(&mut self, doc_path: &str, transaction_id: &str) -> bool {
+        let normalized_doc = if doc_path.ends_with(".hson") {
+            self.validate_project_rel_path(doc_path)
+                .unwrap_or_else(|_| doc_path.to_string())
+        } else {
+            doc_path.to_string()
+        };
+        if !self.is_edit_transaction_active(&normalized_doc, transaction_id) {
+            return false;
+        }
+        let Some(tx) = self.active_edit_transaction.take() else {
+            return false;
+        };
+        if tx.is_hson {
+            let Some(hdoc) = self.hson_documents.get_mut(&tx.key.doc_path) else {
+                return false;
+            };
+            if hdoc.source != tx.original_source {
+                push_bounded_undo(&mut hdoc.undo_stack, tx.original_source);
+                hdoc.redo_stack.clear();
+                hdoc.dirty = hdoc.source != hdoc.disk_source;
+                self.sync_hson_psd_overlay_entry(&tx.key.doc_path);
+                self.last_inline_edit_target = None;
+                self.record_recent_undo_target(UndoTargetDoc::Hson(tx.key.doc_path));
+                return true;
+            }
+            hdoc.dirty = tx.original_dirty;
+            self.sync_hson_psd_overlay_entry(&tx.key.doc_path);
+            return false;
+        }
+
+        let Some(doc) = self.documents.get_mut(&tx.key.doc_path) else {
+            return false;
+        };
+        if doc.source != tx.original_source {
+            push_bounded_undo(&mut doc.undo_stack, tx.original_source);
+            doc.redo_stack.clear();
+            doc.dirty = doc.source != doc.disk_source;
+            self.last_inline_edit_target = None;
+            self.record_recent_undo_target(UndoTargetDoc::Hks(tx.key.doc_path));
+            return true;
+        }
+        doc.dirty = tx.original_dirty;
+        false
+    }
+
+    /// Cancels an active edit transaction, restoring `original_source` and `original_dirty` cleanly
+    /// with zero Undo or Redo stack pollution.
+    pub fn cancel_edit_transaction(&mut self, doc_path: &str, transaction_id: &str) -> bool {
+        let normalized_doc = if doc_path.ends_with(".hson") {
+            self.validate_project_rel_path(doc_path)
+                .unwrap_or_else(|_| doc_path.to_string())
+        } else {
+            doc_path.to_string()
+        };
+        if !self.is_edit_transaction_active(&normalized_doc, transaction_id) {
+            return false;
+        }
+        let Some(tx) = self.active_edit_transaction.take() else {
+            return false;
+        };
+        if tx.is_hson {
+            let mut reverted = false;
+            if let Some(hdoc) = self.hson_documents.get_mut(&tx.key.doc_path) {
+                if hdoc.source != tx.original_source {
+                    hdoc.source = tx.original_source;
+                    hdoc.source_generation = hdoc.source_generation.wrapping_add(1);
+                    reverted = true;
+                }
+                hdoc.dirty = tx.original_dirty;
+            }
+            self.sync_hson_psd_overlay_entry(&tx.key.doc_path);
+            if reverted {
+                self.mark_draft_dirty();
+                self.bump();
+            }
+            return reverted;
+        }
+
+        let mut reverted = false;
+        if let Some(doc) = self.documents.get_mut(&tx.key.doc_path) {
+            if doc.source != tx.original_source {
+                doc.source = tx.original_source;
+                doc.source_generation = doc.source_generation.wrapping_add(1);
+                doc.ui_export_fns = detect_ui_export_fns(&doc.source);
+                doc.is_ui_script = !doc.ui_export_fns.is_empty();
+                if !doc.is_ui_script && doc.parsed {
+                    let (commands, parse_error) = parse_command_list(&doc.source);
+                    doc.task_analysis = analyze_task_bindings(&commands);
+                    doc.commands = commands;
+                    doc.parse_error = parse_error;
+                } else {
+                    doc.parsed = false;
+                }
+                reverted = true;
+            }
+            doc.dirty = tx.original_dirty;
+        }
+        if reverted {
+            self.refresh_script_cache(&tx.key.doc_path);
+            self.mark_draft_dirty();
+            self.bump();
+        }
+        reverted
+    }
+
     pub fn open_script(&mut self, path: &str) {
+        self.commit_any_active_edit_transaction();
+        let switching_tabs = self.active_tab.as_deref() != Some(path);
         let Some(doc) = self.documents.get_mut(path) else {
             return;
         };
+        if switching_tabs {
+            self.last_inline_edit_target = None;
+        }
         doc.ensure_parsed();
         let initial_cmd = doc
             .commands
@@ -1603,21 +2451,29 @@ impl EditorProject {
                 | CommandFields::Invoke(_)
         );
 
+        let in_tx = self.has_active_transaction_for_doc(&path);
+
         // Fast surgical path for non-structural single-command Inspector edits:
         // avoids reparsing the entire script, coalesces rapid typing into one undo step,
         // and lets CommandList update ONLY the single edited row's summary text in-place!
         if is_non_structural {
-            let coalesce_undo = self
-                .last_inline_edit_target
-                .as_ref()
-                .is_some_and(|(p, idx)| p == &path && *idx == cmd_idx);
+            let coalesce_undo = in_tx
+                || self
+                    .last_inline_edit_target
+                    .as_ref()
+                    .is_some_and(|(p, idx)| p == &path && *idx == cmd_idx);
             let was_dirty = self.documents.get(&path).is_some_and(|d| d.dirty);
             if let Some(doc) = self.documents.get_mut(&path) {
                 match doc.try_patch_single_command_in_place(cmd_idx, &replacement, coalesce_undo) {
                     Ok(false) => return false,
                     Ok(true) => {
                         let now_dirty = doc.dirty;
-                        self.last_inline_edit_target = Some((path.clone(), cmd_idx));
+                        if !coalesce_undo {
+                            self.record_recent_undo_target(UndoTargetDoc::Hks(path.clone()));
+                        }
+                        if !in_tx {
+                            self.last_inline_edit_target = Some((path.clone(), cmd_idx));
+                        }
                         self.mark_draft_dirty();
                         self.revision = self.revision.wrapping_add(1);
                         if was_dirty != now_dirty {
@@ -1649,9 +2505,13 @@ impl EditorProject {
             if doc.source == next_source {
                 return false;
             }
-            doc.apply_new_source(next_source);
+            doc.apply_new_source_with_undo(next_source, !in_tx);
             let max_idx = doc.commands.len().saturating_sub(1);
             self.selected_command = (!doc.commands.is_empty()).then_some(cmd_idx.min(max_idx));
+        }
+        if !in_tx {
+            self.last_inline_edit_target = None;
+            self.record_recent_undo_target(UndoTargetDoc::Hks(path.clone()));
         }
         self.refresh_script_cache(&path);
         self.mark_draft_dirty();
@@ -1703,11 +2563,13 @@ impl EditorProject {
             }
             applied
         };
-        let coalesce_undo = cmd_idx.is_some_and(|idx| {
-            self.last_inline_edit_target
-                .as_ref()
-                .is_some_and(|(p, prev)| p == &path && *prev == idx)
-        });
+        let in_tx = self.has_active_transaction_for_doc(&path);
+        let coalesce_undo = in_tx
+            || cmd_idx.is_some_and(|idx| {
+                self.last_inline_edit_target
+                    .as_ref()
+                    .is_some_and(|(p, prev)| p == &path && *prev == idx)
+            });
         let was_dirty = self.documents.get(&path).is_some_and(|d| d.dirty);
         if let Some(idx) = cmd_idx
             && let Some(doc) = self.documents.get_mut(&path)
@@ -1733,7 +2595,12 @@ impl EditorProject {
                             return false;
                         }
                         let now_dirty = doc.dirty;
-                        self.last_inline_edit_target = Some((path, idx));
+                        if !coalesce_undo {
+                            self.record_recent_undo_target(UndoTargetDoc::Hks(path.clone()));
+                        }
+                        if !in_tx {
+                            self.last_inline_edit_target = Some((path, idx));
+                        }
                         self.mark_draft_dirty();
                         self.revision = self.revision.wrapping_add(1);
                         if was_dirty != now_dirty {
@@ -1745,11 +2612,15 @@ impl EditorProject {
             }
         }
         if let Some(doc) = self.documents.get_mut(&path) {
-            doc.apply_new_source(next_source);
+            doc.apply_new_source_with_undo(next_source, !in_tx);
             if let Some(idx) = cmd_idx {
                 let max_idx = doc.commands.len().saturating_sub(1);
                 self.selected_command = (!doc.commands.is_empty()).then_some(idx.min(max_idx));
             }
+        }
+        if !in_tx {
+            self.last_inline_edit_target = None;
+            self.record_recent_undo_target(UndoTargetDoc::Hks(path.clone()));
         }
         self.refresh_script_cache(&path);
         self.mark_draft_dirty();
@@ -1761,13 +2632,19 @@ impl EditorProject {
         let Some(path) = self.active_tab.clone() else {
             return;
         };
+        let mut changed = false;
         if let Some(doc) = self.documents.get_mut(&path) {
+            let prev_gen = doc.source_generation;
             doc.apply_new_source(next_source);
+            changed = doc.source_generation != prev_gen;
             if let Some(sel) = self.selected_command
                 && sel >= doc.commands.len()
             {
                 self.selected_command = (!doc.commands.is_empty()).then_some(doc.commands.len() - 1);
             }
+        }
+        if changed {
+            self.record_hks_undo_target(&path);
         }
         self.refresh_script_cache(&path);
         self.mark_draft_dirty();
@@ -1829,11 +2706,17 @@ impl EditorProject {
             let src = insert_command_after(&doc.source, None, preset);
             (self.apply_default_asset_placeholders(src, preset), doc.commands.len())
         };
+        let mut changed = false;
         if let Some(doc) = self.documents.get_mut(&path) {
+            let prev_gen = doc.source_generation;
             doc.apply_new_source(next_source);
+            changed = doc.source_generation != prev_gen;
             let next_sel = old_len.min(doc.commands.len().saturating_sub(1));
             self.selected_command = (!doc.commands.is_empty()).then_some(next_sel);
             self.pending_scroll_to_command = self.selected_command;
+        }
+        if changed {
+            self.record_hks_undo_target(&path);
         }
         self.refresh_script_cache(&path);
         self.mark_draft_dirty();
@@ -1868,12 +2751,18 @@ impl EditorProject {
             let src = insert_command_after(&doc.source, after, preset);
             (self.apply_default_asset_placeholders(src, preset), target_sel)
         };
+        let mut changed = false;
         if let Some(doc) = self.documents.get_mut(&path) {
+            let prev_gen = doc.source_generation;
             doc.apply_new_source(next_source);
+            changed = doc.source_generation != prev_gen;
             let next_sel = target_sel_after_insert
                 .map(|i| i.min(doc.commands.len().saturating_sub(1)))
                 .unwrap_or_else(|| doc.commands.len().saturating_sub(1));
             self.selected_command = (!doc.commands.is_empty()).then_some(next_sel);
+        }
+        if changed {
+            self.record_hks_undo_target(&path);
         }
         self.refresh_script_cache(&path);
         self.mark_draft_dirty();
@@ -1965,8 +2854,11 @@ impl EditorProject {
         let Some(next_source) = next_source else {
             return;
         };
+        let mut changed = false;
         if let Some(doc) = self.documents.get_mut(&path) {
+            let prev_gen = doc.source_generation;
             doc.apply_new_source(next_source);
+            changed = doc.source_generation != prev_gen;
             // Select the newly appended ChoiceOption.
             if let Some(new_opt) = doc
                 .commands
@@ -1976,6 +2868,9 @@ impl EditorProject {
             {
                 self.selected_command = Some(new_opt.id);
             }
+        }
+        if changed {
+            self.record_hks_undo_target(&path);
         }
         self.refresh_script_cache(&path);
         self.mark_draft_dirty();
@@ -2003,8 +2898,11 @@ impl EditorProject {
         let Some(next_source) = next_source else {
             return;
         };
+        let mut changed = false;
         if let Some(doc) = self.documents.get_mut(&path) {
+            let prev_gen = doc.source_generation;
             doc.apply_new_source(next_source);
+            changed = doc.source_generation != prev_gen;
             if let Some(else_cmd) = doc
                 .commands
                 .iter()
@@ -2013,6 +2911,9 @@ impl EditorProject {
             {
                 self.selected_command = Some(else_cmd.id);
             }
+        }
+        if changed {
+            self.record_hks_undo_target(&path);
         }
         self.refresh_script_cache(&path);
         self.mark_draft_dirty();
@@ -2040,10 +2941,16 @@ impl EditorProject {
             };
             (src, super::command_subtree_end(&doc.commands, sel))
         };
+        let mut changed = false;
         if let Some(doc) = self.documents.get_mut(&path) {
+            let prev_gen = doc.source_generation;
             doc.apply_new_source(next_source);
+            changed = doc.source_generation != prev_gen;
             let next_sel = target_sel.min(doc.commands.len().saturating_sub(1));
             self.selected_command = (!doc.commands.is_empty()).then_some(next_sel);
+        }
+        if changed {
+            self.record_hks_undo_target(&path);
         }
         self.refresh_script_cache(&path);
         self.mark_draft_dirty();
@@ -2076,8 +2983,11 @@ impl EditorProject {
         let Some((next_source, handle)) = result else {
             return false;
         };
+        let mut changed = false;
         if let Some(doc) = self.documents.get_mut(&path) {
+            let prev_gen = doc.source_generation;
             doc.apply_new_source(next_source);
+            changed = doc.source_generation != prev_gen;
             self.selected_command = doc
                 .commands
                 .iter()
@@ -2089,6 +2999,9 @@ impl EditorProject {
                 })
                 .map(|c| c.id)
                 .or(Some(sel.min(doc.commands.len().saturating_sub(1))));
+        }
+        if changed {
+            self.record_hks_undo_target(&path);
         }
         self.refresh_script_cache(&path);
         self.mark_draft_dirty();
@@ -2117,10 +3030,16 @@ impl EditorProject {
         let Some(next_source) = next_source else {
             return;
         };
+        let mut changed = false;
         if let Some(doc) = self.documents.get_mut(&path) {
+            let prev_gen = doc.source_generation;
             doc.apply_new_source(next_source);
+            changed = doc.source_generation != prev_gen;
             self.selected_command = (!doc.commands.is_empty())
                 .then_some(sel.min(doc.commands.len().saturating_sub(1)));
+        }
+        if changed {
+            self.record_hks_undo_target(&path);
         }
         self.refresh_script_cache(&path);
         self.mark_draft_dirty();
@@ -2159,10 +3078,16 @@ impl EditorProject {
             out.push_str(&doc.source[line_end..]);
             out
         };
+        let mut changed = false;
         if let Some(doc) = self.documents.get_mut(&path) {
+            let prev_gen = doc.source_generation;
             doc.apply_new_source(next_source);
+            changed = doc.source_generation != prev_gen;
             let next_sel = (sel + 1).min(doc.commands.len().saturating_sub(1));
             self.selected_command = (!doc.commands.is_empty()).then_some(next_sel);
+        }
+        if changed {
+            self.record_hks_undo_target(&path);
         }
         self.refresh_script_cache(&path);
         self.mark_draft_dirty();
@@ -2275,9 +3200,15 @@ impl EditorProject {
             self.log_warn("Cannot move command further in this block");
             return;
         };
+        let mut changed = false;
         if let Some(doc) = self.documents.get_mut(&path) {
+            let prev_gen = doc.source_generation;
             doc.apply_new_source(next_source);
+            changed = doc.source_generation != prev_gen;
             self.selected_command = Some(next_sel.min(doc.commands.len().saturating_sub(1)));
+        }
+        if changed {
+            self.record_hks_undo_target(&path);
         }
         self.refresh_script_cache(&path);
         self.mark_draft_dirty();
@@ -2299,9 +3230,15 @@ impl EditorProject {
         let Some((next_source, next_sel)) = result else {
             return false;
         };
+        let mut changed = false;
         if let Some(doc) = self.documents.get_mut(&path) {
+            let prev_gen = doc.source_generation;
             doc.apply_new_source(next_source);
+            changed = doc.source_generation != prev_gen;
             self.selected_command = Some(next_sel.min(doc.commands.len().saturating_sub(1)));
+        }
+        if changed {
+            self.record_hks_undo_target(&path);
         }
         self.refresh_script_cache(&path);
         self.mark_draft_dirty();
@@ -2360,6 +3297,7 @@ impl EditorProject {
 
     /// Updates a specific script document's raw source text with Undo/Redo support.
     pub fn update_raw_source(&mut self, path: &str, new_source: String) {
+        let in_tx = self.has_active_transaction_for_doc(path);
         let Some(doc) = self.documents.get_mut(path) else {
             return;
         };
@@ -2367,13 +3305,16 @@ impl EditorProject {
             return;
         }
         let prev = std::mem::replace(&mut doc.source, new_source);
-        doc.undo_stack.push(prev);
-        if doc.undo_stack.len() > 80 {
-            doc.undo_stack.remove(0);
+        if !in_tx {
+            push_bounded_undo(&mut doc.undo_stack, prev);
+            doc.redo_stack.clear();
         }
-        doc.redo_stack.clear();
-        doc.dirty = true;
+        doc.source_generation = doc.source_generation.wrapping_add(1);
+        doc.dirty = doc.source != doc.disk_source;
         doc.parsed = false;
+        if !in_tx {
+            self.record_hks_undo_target(path);
+        }
         self.mark_draft_dirty();
         self.bump();
     }
@@ -2674,20 +3615,47 @@ impl EditorProject {
     }
 
     pub fn can_undo_active(&self) -> bool {
-        self.active_doc().is_some_and(|d| !d.undo_stack.is_empty())
+        self.recent_undo_targets.iter().rev().any(|target| match target {
+            UndoTargetDoc::Hks(p) => self
+                .documents
+                .get(p)
+                .is_some_and(|d| !d.undo_stack.is_empty()),
+            UndoTargetDoc::Hson(p) => self
+                .hson_documents
+                .get(p)
+                .is_some_and(|d| !d.undo_stack.is_empty()),
+        }) || self.active_doc().is_some_and(|d| !d.undo_stack.is_empty())
     }
 
     pub fn can_redo_active(&self) -> bool {
-        self.active_doc().is_some_and(|d| !d.redo_stack.is_empty())
+        self.recent_redo_targets.iter().rev().any(|target| match target {
+            UndoTargetDoc::Hks(p) => self
+                .documents
+                .get(p)
+                .is_some_and(|d| !d.redo_stack.is_empty()),
+            UndoTargetDoc::Hson(p) => self
+                .hson_documents
+                .get(p)
+                .is_some_and(|d| !d.redo_stack.is_empty()),
+        }) || self.active_doc().is_some_and(|d| !d.redo_stack.is_empty())
     }
 
-    pub fn undo_active(&mut self) -> bool {
-        let Some(path) = self.active_tab.clone() else {
-            return false;
-        };
-        let changed = self.documents.get_mut(&path).is_some_and(ScriptDocument::undo);
+    fn undo_hks_doc(&mut self, path: &str) -> bool {
+        let changed = self.documents.get_mut(path).is_some_and(ScriptDocument::undo);
         if changed {
-            self.refresh_script_cache(&path);
+            if self.active_tab.as_deref() == Some(path)
+                && let Some(doc) = self.documents.get(path)
+            {
+                if let Some(sel) = self.selected_command
+                    && sel >= doc.commands.len()
+                {
+                    self.selected_command =
+                        (!doc.commands.is_empty()).then_some(doc.commands.len() - 1);
+                } else if self.selected_command.is_none() && !doc.commands.is_empty() {
+                    self.selected_command = Some(0);
+                }
+            }
+            self.refresh_script_cache(path);
             self.mark_draft_dirty();
             self.rebuild_graph();
             self.log_info(format!("Undo in {path}"));
@@ -2696,13 +3664,22 @@ impl EditorProject {
         changed
     }
 
-    pub fn redo_active(&mut self) -> bool {
-        let Some(path) = self.active_tab.clone() else {
-            return false;
-        };
-        let changed = self.documents.get_mut(&path).is_some_and(ScriptDocument::redo);
+    fn redo_hks_doc(&mut self, path: &str) -> bool {
+        let changed = self.documents.get_mut(path).is_some_and(ScriptDocument::redo);
         if changed {
-            self.refresh_script_cache(&path);
+            if self.active_tab.as_deref() == Some(path)
+                && let Some(doc) = self.documents.get(path)
+            {
+                if let Some(sel) = self.selected_command
+                    && sel >= doc.commands.len()
+                {
+                    self.selected_command =
+                        (!doc.commands.is_empty()).then_some(doc.commands.len() - 1);
+                } else if self.selected_command.is_none() && !doc.commands.is_empty() {
+                    self.selected_command = Some(0);
+                }
+            }
+            self.refresh_script_cache(path);
             self.mark_draft_dirty();
             self.rebuild_graph();
             self.log_info(format!("Redo in {path}"));
@@ -2711,7 +3688,65 @@ impl EditorProject {
         changed
     }
 
+    /// Undoes the most recent edit across all tracked `.hks` (active or inactive) and `.hson`
+    /// documents, returning the exact [`UndoTargetDoc`] that was reverted so `ScriptEditorState`
+    /// syncs only that single document without overwriting unrelated open buffers.
+    pub fn undo_active_with_target(&mut self) -> Option<UndoTargetDoc> {
+        self.commit_any_active_edit_transaction();
+        self.last_inline_edit_target = None;
+        while let Some(target) = self.recent_undo_targets.pop() {
+            let applied = match &target {
+                UndoTargetDoc::Hson(rel) => self.undo_hson(rel),
+                UndoTargetDoc::Hks(path) => self.undo_hks_doc(path),
+            };
+            if applied {
+                self.recent_redo_targets.push(target.clone());
+                return Some(target);
+            }
+        }
+        let path = self.active_tab.clone()?;
+        if self.undo_hks_doc(&path) {
+            let target = UndoTargetDoc::Hks(path);
+            self.recent_redo_targets.push(target.clone());
+            return Some(target);
+        }
+        None
+    }
+
+    /// Redoes the most recently undone edit across all tracked `.hks` (active or inactive) and
+    /// `.hson` documents, returning the exact [`UndoTargetDoc`] that was restored.
+    pub fn redo_active_with_target(&mut self) -> Option<UndoTargetDoc> {
+        self.commit_any_active_edit_transaction();
+        self.last_inline_edit_target = None;
+        while let Some(target) = self.recent_redo_targets.pop() {
+            let applied = match &target {
+                UndoTargetDoc::Hson(rel) => self.redo_hson(rel),
+                UndoTargetDoc::Hks(path) => self.redo_hks_doc(path),
+            };
+            if applied {
+                self.recent_undo_targets.push(target.clone());
+                return Some(target);
+            }
+        }
+        let path = self.active_tab.clone()?;
+        if self.redo_hks_doc(&path) {
+            let target = UndoTargetDoc::Hks(path);
+            self.recent_undo_targets.push(target.clone());
+            return Some(target);
+        }
+        None
+    }
+
+    pub fn undo_active(&mut self) -> bool {
+        self.undo_active_with_target().is_some()
+    }
+
+    pub fn redo_active(&mut self) -> bool {
+        self.redo_active_with_target().is_some()
+    }
+
     pub fn save_all_dirty(&mut self) -> Result<usize, String> {
+        self.commit_any_active_edit_transaction();
         #[cfg(target_arch = "wasm32")]
         {
             let mut saved = 0usize;
@@ -2720,6 +3755,14 @@ impl EditorProject {
                     self.psd_overlay.insert_text(&doc.path, doc.source.clone());
                     doc.disk_source = doc.source.clone();
                     doc.dirty = false;
+                    saved += 1;
+                }
+            }
+            for hdoc in self.hson_documents.values_mut() {
+                if hdoc.dirty {
+                    self.psd_overlay.insert_text(&hdoc.path, hdoc.source.clone());
+                    hdoc.disk_source = hdoc.source.clone();
+                    hdoc.dirty = false;
                     saved += 1;
                 }
             }
@@ -2756,27 +3799,45 @@ impl EditorProject {
             .collect();
 
         for rel in dirty_paths {
-            let full = self.root.join(&rel);
-            if let Some(parent) = full.parent() {
-                fs::create_dir_all(parent)
-                    .map_err(|e| format!("Failed creating {}: {e}", parent.display()))?;
+            let safe_rel = self.validate_project_rel_path(&rel)?;
+            let full = self.root.join(&safe_rel);
+            if let Some(doc) = self.documents.get(&rel) {
+                write_file_atomic(&self.root, &full, &doc.source)?;
             }
             if let Some(doc) = self.documents.get_mut(&rel) {
-                fs::write(&full, &doc.source)
-                    .map_err(|e| format!("Failed writing {}: {e}", full.display()))?;
                 doc.disk_source = doc.source.clone();
                 doc.dirty = false;
                 saved += 1;
             }
         }
+        let dirty_hson_paths: Vec<String> = self
+            .hson_documents
+            .values()
+            .filter(|d| d.dirty)
+            .map(|d| d.path.clone())
+            .collect();
+        for rel in dirty_hson_paths {
+            let safe_rel = self.validate_project_rel_path(&rel)?;
+            let full = self.root.join(&safe_rel);
+            if let Some(hdoc) = self.hson_documents.get(&rel) {
+                write_file_atomic(&self.root, &full, &hdoc.source)?;
+            }
+            if let Some(hdoc) = self.hson_documents.get_mut(&rel) {
+                hdoc.disk_source = hdoc.source.clone();
+                hdoc.dirty = false;
+                saved += 1;
+            }
+            self.sync_hson_psd_overlay_entry(&rel);
+        }
         let pending_dels: Vec<String> = self.pending_deletes.iter().cloned().collect();
         for rel in pending_dels {
-            let full = self.root.join(&rel);
+            let safe_rel = self.validate_project_rel_path(&rel)?;
+            let full = self.root.join(&safe_rel);
             if full.is_file() {
                 fs::remove_file(&full)
                     .map_err(|e| format!("Failed deleting {}: {e}", full.display()))?;
             }
-            if let Some(folder) = nested_story_folder(&rel) {
+            if let Some(folder) = nested_story_folder(&safe_rel) {
                 let folder_dir = self.root.join("scripts").join(&folder);
                 if folder_dir.is_dir()
                     && fs::read_dir(&folder_dir).is_ok_and(|mut it| it.next().is_none())
@@ -2909,6 +3970,11 @@ impl EditorProject {
         let psd_sync = super::psd::sync_project_psd_caches(&self.root, &self.structure.temp_dir);
         self.psd_overlay = psd_sync.to_vfs_overlay();
         self.psd_sources = psd_sync.source_psds;
+        self.hson_overlay_paths.clear();
+        let hson_keys: Vec<String> = self.hson_documents.keys().cloned().collect();
+        for key in hson_keys {
+            self.sync_hson_psd_overlay_entry(&key);
+        }
 
         let mut assets = AssetCatalogIndex::default();
         collect_project_assets_only(&self.root, &self.root, &mut assets);
@@ -3578,8 +4644,11 @@ impl EditorProject {
         let Some(next_source) = next_source else {
             return false;
         };
+        let mut changed = false;
         if let Some(doc) = self.documents.get_mut(source_script) {
+            let prev_gen = doc.source_generation;
             doc.apply_new_source(next_source);
+            changed = doc.source_generation != prev_gen;
             if self.active_tab.as_deref() == Some(source_script)
                 && let Some(sel) = self.selected_command
                 && sel >= doc.commands.len()
@@ -3587,6 +4656,9 @@ impl EditorProject {
                 self.selected_command =
                     (!doc.commands.is_empty()).then_some(doc.commands.len().saturating_sub(1));
             }
+        }
+        if changed {
+            self.record_hks_undo_target(source_script);
         }
         self.refresh_script_cache(source_script);
         self.mark_draft_dirty();
@@ -3641,8 +4713,14 @@ impl EditorProject {
         let Some(next_source) = next_source else {
             return false;
         };
+        let mut changed = false;
         if let Some(doc) = self.documents.get_mut(source_script) {
+            let prev_gen = doc.source_generation;
             doc.apply_new_source(next_source);
+            changed = doc.source_generation != prev_gen;
+        }
+        if changed {
+            self.record_hks_undo_target(source_script);
         }
         self.refresh_script_cache(source_script);
         self.mark_draft_dirty();
@@ -3700,8 +4778,14 @@ impl EditorProject {
         let Some(next_source) = next_source else {
             return false;
         };
+        let mut changed = false;
         if let Some(doc) = self.documents.get_mut(source_script) {
+            let prev_gen = doc.source_generation;
             doc.apply_new_source(next_source);
+            changed = doc.source_generation != prev_gen;
+        }
+        if changed {
+            self.record_hks_undo_target(source_script);
         }
         self.refresh_script_cache(source_script);
         self.mark_draft_dirty();
@@ -3760,8 +4844,14 @@ impl EditorProject {
         let Some(next_source) = next_source else {
             return false;
         };
+        let mut changed = false;
         if let Some(doc) = self.documents.get_mut(source_script) {
+            let prev_gen = doc.source_generation;
             doc.apply_new_source(next_source);
+            changed = doc.source_generation != prev_gen;
+        }
+        if changed {
+            self.record_hks_undo_target(source_script);
         }
         self.refresh_script_cache(source_script);
         self.mark_draft_dirty();
@@ -3787,8 +4877,11 @@ impl EditorProject {
         let Some(next_source) = next_source else {
             return false;
         };
+        let mut changed = false;
         if let Some(doc) = self.documents.get_mut(source_script) {
+            let prev_gen = doc.source_generation;
             doc.apply_new_source(next_source);
+            changed = doc.source_generation != prev_gen;
             if self.active_tab.as_deref() == Some(source_script)
                 && let Some(sel) = self.selected_command
                 && sel >= doc.commands.len()
@@ -3796,6 +4889,9 @@ impl EditorProject {
                 self.selected_command =
                     (!doc.commands.is_empty()).then_some(doc.commands.len().saturating_sub(1));
             }
+        }
+        if changed {
+            self.record_hks_undo_target(source_script);
         }
         self.refresh_script_cache(source_script);
         self.mark_draft_dirty();
@@ -4120,6 +5216,20 @@ impl EditorProject {
             } else if self.selected_graph_node.as_deref() == Some(old_path.as_str()) {
                 self.selected_graph_node = Some(new_path.clone());
             }
+            for t in &mut self.recent_undo_targets {
+                if let UndoTargetDoc::Hks(p) = t
+                    && p == &old_path
+                {
+                    *p = new_path.clone();
+                }
+            }
+            for t in &mut self.recent_redo_targets {
+                if let UndoTargetDoc::Hks(p) = t
+                    && p == &old_path
+                {
+                    *p = new_path.clone();
+                }
+            }
         }
 
         if ui_list_changed {
@@ -4164,8 +5274,14 @@ impl EditorProject {
                 }
             });
             if let Some((rewritten, count)) = new_source_opt {
+                let mut changed = false;
                 if let Some(d) = self.documents.get_mut(&new_src_path) {
+                    let prev_gen = d.source_generation;
                     d.apply_new_source(rewritten);
+                    changed = d.source_generation != prev_gen;
+                }
+                if changed {
+                    self.record_hks_undo_target(&new_src_path);
                 }
                 self.refresh_script_cache(&new_src_path);
                 updated_refs += count;
@@ -4218,10 +5334,16 @@ impl EditorProject {
             out.push_str(&doc.source[line_end..]);
             out
         };
+        let mut changed = false;
         if let Some(doc) = self.documents.get_mut(&path) {
+            let prev_gen = doc.source_generation;
             doc.apply_new_source(next_source);
+            changed = doc.source_generation != prev_gen;
             let max_idx = doc.commands.len().saturating_sub(1);
             self.selected_command = (!doc.commands.is_empty()).then_some(sel.min(max_idx));
+        }
+        if changed {
+            self.record_hks_undo_target(&path);
         }
         self.refresh_script_cache(&path);
         self.mark_draft_dirty();
@@ -5982,5 +7104,307 @@ mod tests {
         // Single Undo restores the entire 3,000-line script cleanly.
         assert!(project.documents.get_mut(&path).unwrap().undo());
         assert_eq!(project.documents[&path].source, src);
+    }
+
+    #[test]
+    fn scrub_at_undo_capacity_preserves_history() {
+        let mut project = EditorProject::load_embedded_demo();
+        let path = project
+            .active_tab
+            .clone()
+            .expect("embedded demo has active tab");
+
+        // Seed 80 distinct Undo entries (`history_0` .. `history_79`) at full capacity!
+        {
+            let doc = project.documents.get_mut(&path).unwrap();
+            doc.undo_stack.clear();
+            doc.redo_stack.clear();
+            for i in 0..MAX_DOCUMENT_UNDO_ENTRIES {
+                doc.undo_stack.push(format!("\"Hero\": \"history_{i}\"\n"));
+            }
+            doc.disk_source = "\"Hero\": \"base_before_scrub\"\n".to_string();
+            doc.source = doc.disk_source.clone();
+            doc.dirty = false;
+            assert_eq!(doc.undo_stack.len(), 80);
+        }
+
+        // 1. Cancelled 30-step scrub at capacity 80 MUST NOT evict a single entry!
+        let tx_cancel = "scrub:cancel_test";
+        assert!(project.begin_edit_transaction(&path, tx_cancel));
+        for step in 1..=30 {
+            assert!(project.preview_transaction_source(
+                &path,
+                tx_cancel,
+                format!("\"Hero\": \"cancel_preview_{step}\"\n"),
+            ));
+            let stack = &project.documents[&path].undo_stack;
+            assert_eq!(stack.len(), 80, "preview step {step} must never touch undo_stack");
+            assert_eq!(stack[0], "\"Hero\": \"history_0\"\n");
+        }
+        assert!(project.cancel_edit_transaction(&path, tx_cancel));
+        assert_eq!(
+            project.documents[&path].source,
+            "\"Hero\": \"base_before_scrub\"\n"
+        );
+        assert!(!project.documents[&path].dirty);
+        assert_eq!(project.documents[&path].undo_stack.len(), 80);
+        assert_eq!(
+            project.documents[&path].undo_stack[0],
+            "\"Hero\": \"history_0\"\n"
+        );
+
+        // 2. Committed 30-step scrub at capacity 80 MUST evict only `history_0` once at commit,
+        //    leaving 79 old entries (`history_1`..`history_79`) + 1 pre-scrub base = 80 entries!
+        let tx_commit = "scrub:commit_test";
+        assert!(project.begin_edit_transaction(&path, tx_commit));
+        for step in 1..=30 {
+            assert!(project.preview_transaction_source(
+                &path,
+                tx_commit,
+                format!("\"Hero\": \"scrub_step_{step}\"\n"),
+            ));
+            // Zero eviction while scrubbing!
+            assert_eq!(project.documents[&path].undo_stack.len(), 80);
+            assert_eq!(
+                project.documents[&path].undo_stack[0],
+                "\"Hero\": \"history_0\"\n"
+            );
+        }
+        assert!(project.commit_edit_transaction(&path, tx_commit));
+
+        let stack = &project.documents[&path].undo_stack;
+        assert_eq!(stack.len(), 80);
+        assert_eq!(stack[0], "\"Hero\": \"history_1\"\n");
+        assert_eq!(stack[78], "\"Hero\": \"history_79\"\n");
+        assert_eq!(stack[79], "\"Hero\": \"base_before_scrub\"\n");
+        assert_eq!(
+            project.documents[&path].source,
+            "\"Hero\": \"scrub_step_30\"\n"
+        );
+
+        // Undo once restores `base_before_scrub`; Undo a second time restores `history_79`.
+        assert!(project.undo_active());
+        assert_eq!(
+            project.documents[&path].source,
+            "\"Hero\": \"base_before_scrub\"\n"
+        );
+        assert!(project.undo_active());
+        assert_eq!(
+            project.documents[&path].source,
+            "\"Hero\": \"history_79\"\n"
+        );
+    }
+
+    #[test]
+    fn in_memory_hson_overlay_undo_redo_dirty_base_and_path_boundaries() {
+        let demo = TempDemoCopy::new();
+        let mut project = EditorProject::load_directory(&demo.0);
+
+        // Create an on-disk `.stage.hson` inside `project/stages/room.stage.hson`.
+        let stage_rel = "stages/room.stage.hson";
+        let stage_full = project.root.join(stage_rel);
+        fs::create_dir_all(stage_full.parent().unwrap()).unwrap();
+        let disk_hson = ".{\n    anchors: .{\n        \"center\": .{ pos: (0.0, 0.0, 0.0) },\n    },\n}\n";
+        fs::write(&stage_full, disk_hson).unwrap();
+
+        // Reject path traversal & absolute paths (§6.2).
+        assert!(project.validate_project_rel_path("../outside.stage.hson").is_err());
+        assert!(project.validate_project_rel_path("/tmp/outside.stage.hson").is_err());
+        assert_eq!(
+            project.read_hson_text(stage_rel).unwrap(),
+            disk_hson
+        );
+
+        // Simulate an open dirty HSON tab buffer (`base_override`) + Gizmo edit (§6.1):
+        let dirty_tab_hson =
+            "// Unsaved user comment\n.{\n    anchors: .{\n        \"center\": .{ pos: (0.0, 0.0, 0.0) },\n    },\n}\n";
+        let gizmo_hson =
+            "// Unsaved user comment\n.{\n    anchors: .{\n        \"center\": .{ pos: (3.5, 1.0, -2.0) },\n    },\n}\n";
+
+        assert!(
+            project
+                .apply_hson_edit(stage_rel, Some(dirty_tab_hson), gizmo_hson.to_string())
+                .unwrap()
+        );
+
+        // Disk file MUST remain untouched before explicit Save!
+        assert_eq!(fs::read_to_string(&stage_full).unwrap(), disk_hson);
+        assert!(project.has_dirty_documents());
+        assert_eq!(project.read_hson_text(stage_rel).unwrap(), gizmo_hson);
+        let overlay = project.build_vfs_overlay();
+        assert_eq!(
+            std::str::from_utf8(overlay.files.get(stage_rel).unwrap()).unwrap(),
+            gizmo_hson
+        );
+
+        // Immediate `Cmd+Z` (`project.undo_active()`) restores `dirty_tab_hson` (preserving unsaved user comment!)
+        // while keeping `dirty == true` relative to `disk_hson`!
+        assert!(project.can_undo_active());
+        assert!(project.undo_active());
+        assert_eq!(project.read_hson_text(stage_rel).unwrap(), dirty_tab_hson);
+        assert!(project.hson_document(stage_rel).unwrap().dirty);
+
+        // `Cmd+Shift+Z` (`project.redo_active()`) restores `gizmo_hson`, and explicit `save_all_dirty` writes atomically!
+        assert!(project.can_redo_active());
+        assert!(project.redo_active());
+        assert_eq!(project.read_hson_text(stage_rel).unwrap(), gizmo_hson);
+
+        let saved_count = project.save_all_dirty().expect("atomic save_all_dirty");
+        assert!(saved_count >= 1);
+        assert_eq!(fs::read_to_string(&stage_full).unwrap(), gizmo_hson);
+        assert!(!project.hson_document(stage_rel).unwrap().dirty);
+    }
+
+    #[test]
+    fn cross_document_undo_target_tracks_inactive_hks_hson_and_source_generation() {
+        let demo = TempDemoCopy::new();
+        let mut project = EditorProject::load_directory(&demo.0);
+
+        let active_hks = "startup.hks".to_string();
+        let inactive_hks = "scripts/inactive_gizmo_target.hks".to_string();
+        let active_base = "\"Hero\": \"active_0\"\n".to_string();
+        let inactive_base = "bg(\"bg/default\").pos(0.0, 0.0)\n".to_string();
+
+        project.documents.insert(
+            active_hks.clone(),
+            ScriptDocument::from_source(active_hks.clone(), active_base.clone(), false),
+        );
+        project.documents.insert(
+            inactive_hks.clone(),
+            ScriptDocument::from_source(inactive_hks.clone(), inactive_base.clone(), false),
+        );
+        project.open_tabs = vec![active_hks.clone()];
+        project.active_tab = Some(active_hks.clone());
+
+        let stage_rel = "stages/lab.stage.hson";
+        let stage_full = project.root.join(stage_rel);
+        fs::create_dir_all(stage_full.parent().unwrap()).unwrap();
+        let stage_base = ".{ anchors: .{ \"a\": .{ pos: (0.0, 0.0, 0.0) } } }\n";
+        fs::write(&stage_full, stage_base).unwrap();
+
+        // 1. Edit active `.hks` (same-length edit verifies `source_generation` increments!).
+        let gen0 = project.documents[&active_hks].source_generation;
+        project.replace_active_source("\"Hero\": \"active_1\"\n".to_string());
+        let gen1 = project.documents[&active_hks].source_generation;
+        assert!(gen1 > gen0);
+        project.bump_doc_source_generation(&active_hks);
+        assert_eq!(
+            project.documents[&active_hks].source_generation,
+            gen1.wrapping_add(1)
+        );
+
+        // 2. Edit `.stage.hson` (3D Gizmo edit).
+        let stage_v1 = ".{ anchors: .{ \"a\": .{ pos: (1.0, 2.0, 3.0) } } }\n";
+        assert!(
+            project
+                .apply_hson_edit(stage_rel, None, stage_v1.to_string())
+                .unwrap()
+        );
+        let hgen1 = project.hson_document(stage_rel).unwrap().source_generation;
+        project.bump_doc_source_generation(stage_rel);
+        assert_eq!(
+            project.hson_document(stage_rel).unwrap().source_generation,
+            hgen1.wrapping_add(1)
+        );
+
+        // 3. Edit INACTIVE `.hks` via `doc.apply_new_source(...)` + `record_hks_undo_push(...)`
+        //    (matching 2D Gizmo write-back while `startup.hks` remains `active_tab`!).
+        let inactive_v1 = "bg(\"bg/default\").pos(42.0, -18.0)\n".to_string();
+        project
+            .documents
+            .get_mut(&inactive_hks)
+            .unwrap()
+            .apply_new_source(inactive_v1.clone());
+        project.record_hks_undo_push(&inactive_hks);
+        assert_eq!(project.active_tab.as_deref(), Some(active_hks.as_str()));
+
+        // Undo #1 MUST undo `inactive_hks` (NOT `active_hks` and NOT `stage_rel`!).
+        assert_eq!(
+            project.undo_active_with_target(),
+            Some(UndoTargetDoc::Hks(inactive_hks.clone()))
+        );
+        assert_eq!(project.documents[&inactive_hks].source, inactive_base);
+        assert_eq!(project.read_hson_text(stage_rel).unwrap(), stage_v1);
+        assert_eq!(
+            project.documents[&active_hks].source,
+            "\"Hero\": \"active_1\"\n"
+        );
+
+        // Undo #2 MUST undo `stage_rel`.
+        assert_eq!(
+            project.undo_active_with_target(),
+            Some(UndoTargetDoc::Hson(stage_rel.to_string()))
+        );
+        assert_eq!(project.read_hson_text(stage_rel).unwrap(), stage_base);
+        assert_eq!(
+            project.documents[&active_hks].source,
+            "\"Hero\": \"active_1\"\n"
+        );
+
+        // Undo #3 MUST undo `active_hks`.
+        assert_eq!(
+            project.undo_active_with_target(),
+            Some(UndoTargetDoc::Hks(active_hks.clone()))
+        );
+        assert_eq!(project.documents[&active_hks].source, active_base);
+
+        // Redo #1 -> `active_hks`, Redo #2 -> `stage_rel`, Redo #3 -> `inactive_hks`!
+        assert_eq!(
+            project.redo_active_with_target(),
+            Some(UndoTargetDoc::Hks(active_hks.clone()))
+        );
+        assert_eq!(
+            project.redo_active_with_target(),
+            Some(UndoTargetDoc::Hson(stage_rel.to_string()))
+        );
+        assert_eq!(
+            project.redo_active_with_target(),
+            Some(UndoTargetDoc::Hks(inactive_hks.clone()))
+        );
+        assert_eq!(project.documents[&inactive_hks].source, inactive_v1);
+        assert_eq!(project.read_hson_text(stage_rel).unwrap(), stage_v1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_file_atomic_creates_temp_exclusively_and_rejects_out_of_root_parents() {
+        let base = std::env::temp_dir().join(format!(
+            "hiraku_atomic_write_{}_{}",
+            std::process::id(),
+            alloc_project_session_id()
+        ));
+        let root = base.join("project");
+        let outside = base.join("outside");
+        fs::create_dir_all(root.join("scripts")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        // 1. Normal in-root replacement (including creating a missing nested directory).
+        let target = root.join("scripts/a.hks");
+        fs::write(&target, "old").unwrap();
+        write_file_atomic(&root, &target, "new").unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), "new");
+        write_file_atomic(&root, &root.join("stages/new/b.stage.hson"), ".{}").unwrap();
+        assert_eq!(
+            fs::read_to_string(root.join("stages/new/b.stage.hson")).unwrap(),
+            ".{}"
+        );
+        // No temporary files are left behind.
+        assert!(
+            fs::read_dir(root.join("scripts"))
+                .unwrap()
+                .all(|e| !e.unwrap().file_name().to_string_lossy().starts_with(".hiraku_tmp_"))
+        );
+
+        // 2. A parent directory swapped for a symlink escaping the root is refused before writing.
+        std::os::unix::fs::symlink(&outside, root.join("escape")).unwrap();
+        let err = write_file_atomic(&root, &root.join("escape/evil.hks"), "pwned").unwrap_err();
+        assert!(err.contains("outside project root"), "{err}");
+        assert!(!outside.join("evil.hks").exists());
+        // ... including when a missing nested directory would be created under the escaping link.
+        let err = write_file_atomic(&root, &root.join("escape/deep/evil.hks"), "pwned").unwrap_err();
+        assert!(err.contains("outside project root"), "{err}");
+        assert!(!outside.join("deep").exists());
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

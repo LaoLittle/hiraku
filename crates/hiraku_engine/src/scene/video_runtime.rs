@@ -199,8 +199,8 @@ pub(crate) fn sync_movie_clock(
     let mode = &shared.0.input_mode;
     if !pacing.active || pacing.capturing_world || pacing.duration_scale == 1.0 || clock.context().paused
         || !mode.enabled || !mode.permissions.fast_forward || !mode.permissions.skip_movie
-        || choice.waiting.is_some() || screens.interface_hidden || screens.active_root.is_some()
-        || screens.pending_root.is_some() || focus.0.is_some()
+        || choice.waiting.is_some() || screens.interface_hidden || screens.has_modal()
+        || focus.0.is_some()
     { return; }
     for (&id, &request) in &waits.requests {
         if runtime.is_foreground_effect_request(request) { player.pace_frame(id, pacing.duration_scale); }
