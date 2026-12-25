@@ -1,0 +1,2551 @@
+//! [`PetalsScalarInput`] / [`PetalsDragValue`] — Feathers-style dual-mode (horizontal drag
+//! scrubbing + full keyboard `EditableText` editing) numeric scalar input control.
+//!
+//! Features:
+//! - **Horizontal Drag Scrubbing**: Pressing and dragging horizontally past [`DRAG_THRESHOLD_PX`]
+//!   (`|dx| >= 3.0` logical pixels) scrubs the numeric value smoothly without entering text-cursor
+//!   focus. Displays `SystemCursorIcon::EwResize` while idle/scrubbing, supports `Shift` (`0.1x`
+//!   fine precision) and `Alt`/`Ctrl` (`10x` coarse multiplier), clamps to `[min, max]`, respects
+//!   `allow_float` and `step`, and formats cleanly without floating-point noise.
+//! - **Keyboard `EditableText` Editing**: Clicking without dragging (`|dx| < 3.0`), double-clicking,
+//!   or `Tab`-focusing enters full text editing (`SystemCursorIcon::Text`), supporting digits,
+//!   signs, decimals, scientific notation, arrows, `Enter`/blur commit, and `Escape` revert.
+//! - **Neutral Body & Optional Spatial Axis Accent**: Keeps body background and outer validation
+//!   borders completely neutral; when `prefix_accent: Some(color)` is explicitly supplied (for
+//!   spatial `X`/`Y`/`Z` coordinates), renders a subtle `2px` left vertical accent strip and tints
+//!   the prefix label while keeping `R`/`G`/`B`/`A` channels and ordinary scalars neutral gray.
+//! - **Live vs Atomic Commit Events**: Emits [`ScalarValueChange`] with `committed: false` during
+//!   live drag preview and `committed: true` on drag release, arrow step, or `Enter`/blur commit.
+
+use std::collections::HashSet;
+
+use bevy::{
+    feathers::{
+        constants::{fonts, size},
+        focus::FocusWithinIndicator,
+    },
+    input::{
+        ButtonState,
+        keyboard::{KeyCode, KeyboardInput},
+    },
+    input_focus::{
+        FocusCause, FocusGained, FocusLost, FocusedInput, InputFocus, tab_navigation::TabIndex,
+    },
+    picking::{
+        cursor::EntityCursor,
+        events::{
+            PointerCancel, PointerDrag, PointerDragEnd, PointerDragStart, PointerPress,
+            PointerRelease,
+        },
+        hover::Hovered,
+        pointer::PointerButton,
+    },
+    prelude::*,
+    text::{
+        EditableText, FontSize, FontSourceTemplate, FontWeight, LineBreak, TextCursorStyle,
+        TextEdit, TextEditChange, TextReadWriteMode,
+    },
+    ui::{InteractionDisabled, UiScale, UiSystems},
+    ui_widgets::TextInput,
+    window::SystemCursorIcon,
+};
+
+use super::{
+    form_row::ValidationState,
+    helpers::{set_disabled, visible, widget_font},
+    overlay::PetalsOverlaySystems,
+    text_field::{FieldSync, TextField, seed_text_field},
+};
+use crate::theme::{
+    BODY_SIZE, GAP, PetalsPalette, PetalsThemeLocked, PetalsThemeManaged, PetalsThemeSystems,
+    RADIUS, SMALL_SIZE,
+};
+
+/// Minimum horizontal drag distance in logical pixels before drag scrubbing activates.
+///
+/// Movements smaller than `3.0` pixels on pointer release are treated as a click to enter
+/// keyboard [`EditableText`] editing mode.
+pub const DRAG_THRESHOLD_PX: f32 = 3.0;
+
+/// Logical pixels per unit step at `1.0x` modifier speed (`0.5` steps per pixel -> 2px per step).
+const PIXELS_PER_UNIT_STEP: f64 = 2.0;
+
+/// Default maximum decimal places retained when formatting scrubbed floating-point values.
+pub const DEFAULT_SCALAR_MAX_DECIMALS: u8 = 6;
+
+/// Semantic low-saturation spatial axis accent colors for [`PetalsScalarInput`].
+///
+/// Apply these **only** to spatial coordinate axes (`X` / `Y` / `Z`). Leave `prefix_accent: None`
+/// on ordinary single-value scalars (`scale`, `duration`, `fontSize`, `opacity`, etc.) and
+/// `R` / `G` / `B` / `A` color channels so body backgrounds and validation borders stay neutral.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ScalarPrefixAccent {
+    /// Soft coral (`#E06C75`) for horizontal / X spatial axis.
+    X,
+    /// Soft mint (`#7EC891`) for vertical / Y spatial axis.
+    Y,
+    /// Soft sky (`#6CB6EB`) for depth / Z spatial axis.
+    Z,
+    /// Explicit custom accent color.
+    Custom(Color),
+}
+
+impl ScalarPrefixAccent {
+    /// Soft coral (`#E06C75`) for X spatial axis.
+    pub const COLOR_X: Color = Color::srgb(
+        0xE0 as f32 / 255.0,
+        0x6C as f32 / 255.0,
+        0x75 as f32 / 255.0,
+    );
+    /// Soft mint (`#7EC891`) for Y spatial axis.
+    pub const COLOR_Y: Color = Color::srgb(
+        0x7E as f32 / 255.0,
+        0xC8 as f32 / 255.0,
+        0x91 as f32 / 255.0,
+    );
+    /// Soft sky (`#6CB6EB`) for Z spatial axis.
+    pub const COLOR_Z: Color = Color::srgb(
+        0x6C as f32 / 255.0,
+        0xB6 as f32 / 255.0,
+        0xEB as f32 / 255.0,
+    );
+
+    /// Resolves this spatial axis accent to a [`Color`].
+    pub const fn color(self) -> Color {
+        match self {
+            Self::X => Self::COLOR_X,
+            Self::Y => Self::COLOR_Y,
+            Self::Z => Self::COLOR_Z,
+            Self::Custom(c) => c,
+        }
+    }
+}
+
+/// Emitted on a [`PetalsScalarInput`] root entity during live drag preview (`committed: false`)
+/// and on atomic commit (`committed: true` on drag release, arrow step, `Enter`, or valid blur).
+#[derive(EntityEvent, Clone, Debug, PartialEq)]
+pub struct ScalarValueChange {
+    #[event_target]
+    pub entity: Entity,
+    pub value: f64,
+    pub formatted: String,
+    pub committed: bool,
+}
+
+/// Emitted on a [`PetalsScalarInput`] root entity whenever the user edits raw text in keyboard
+/// mode, carrying the unformatted draft and its live [`ValidationState`].
+#[derive(EntityEvent, Clone, Debug, PartialEq, Eq)]
+pub struct ScalarDraftChanged {
+    #[event_target]
+    pub entity: Entity,
+    pub text: String,
+    pub validation: ValidationState,
+}
+
+/// Emitted on a [`PetalsScalarInput`] root entity when `Escape` cancels an active keyboard edit
+/// or drag scrub and restores the pre-edit text.
+#[derive(EntityEvent, Clone, Debug, PartialEq, Eq)]
+pub struct ScalarEditCancelled {
+    #[event_target]
+    pub entity: Entity,
+    pub restored_text: String,
+}
+
+/// Active interaction mode of a [`PetalsScalarInput`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Reflect)]
+pub enum ScalarEditMode {
+    /// Unfocused and ready for drag scrubbing or click-to-edit.
+    #[default]
+    Idle,
+    /// Pointer is pressed on the scrub surface, awaiting [`DRAG_THRESHOLD_PX`] (`|dx| >= 3px`).
+    PressPending,
+    /// Horizontal drag scrubbing is active (`|dx| >= 3px`).
+    Scrubbing,
+    /// Keyboard [`EditableText`] editing is active.
+    Editing,
+}
+
+/// Runtime numeric constraints and visual configuration stored on a [`PetalsScalarInput`] root.
+#[derive(Component, Clone, Debug)]
+pub struct ScalarInputConfig {
+    pub fallback_value: f64,
+    pub allow_float: bool,
+    pub min: Option<f64>,
+    pub max: Option<f64>,
+    pub step: Option<f64>,
+    pub min_decimals: u8,
+    pub max_decimals: u8,
+    pub prefix_accent: Option<Color>,
+    pub validation: ValidationState,
+    pub assigned: bool,
+}
+
+impl Default for ScalarInputConfig {
+    fn default() -> Self {
+        Self {
+            fallback_value: 0.0,
+            allow_float: true,
+            min: None,
+            max: None,
+            step: None,
+            min_decimals: 0,
+            max_decimals: DEFAULT_SCALAR_MAX_DECIMALS,
+            prefix_accent: None,
+            validation: ValidationState::Valid,
+            assigned: true,
+        }
+    }
+}
+
+/// Runtime drag/edit state tracked on a [`PetalsScalarInput`] root.
+#[derive(Component, Clone, Debug, Default)]
+pub struct ScalarDragState {
+    pub mode: ScalarEditMode,
+    pub drag_start_value: f64,
+    pub pre_edit_text: String,
+    pub accumulated_dx: f32,
+    pub max_abs_dx: f32,
+    pub value_offset: f64,
+    pub last_scrub_text: String,
+    pub cancel_pending: bool,
+    /// Keys already handled by `FocusedInput<KeyboardInput>` in the current frame so the headless
+    /// `ButtonInput<KeyCode>` fallback in `Update` never double-steps in real Winit windows.
+    pub(crate) focused_keys_handled_this_frame: Vec<KeyCode>,
+    /// Keys handled by the headless `ButtonInput<KeyCode>` fallback while still pressed so a
+    /// same-press `FocusedInput<KeyboardInput>` event never double-steps either.
+    pub(crate) button_fallback_keys_held: Vec<KeyCode>,
+}
+
+/// Sub-entity handles attached to a [`PetalsScalarInput`] root and returned by [`spawn_scalar_input`].
+#[derive(Component, Clone, Copy, Debug)]
+pub struct PetalsScalarParts {
+    pub root: Entity,
+    pub accent_strip: Entity,
+    pub prefix: Entity,
+    pub text_input: Entity,
+    pub scrubber: Entity,
+    pub placeholder: Entity,
+    pub suffix: Entity,
+}
+
+/// Alias for [`PetalsScalarInput`] matching drag-value naming conventions.
+pub type PetalsDragValue = PetalsScalarInput;
+
+/// Alias for [`PetalsScalarInputProps`].
+pub type PetalsDragValueProps = PetalsScalarInputProps;
+
+/// Feathers-style draggable + keyboard-editable scalar input `SceneComponent`.
+#[derive(SceneComponent, Default, Clone, Reflect)]
+#[scene(PetalsScalarInputProps)]
+#[reflect(Component, Default, Clone)]
+pub struct PetalsScalarInput;
+
+/// Properties for [`PetalsScalarInput`] (usable with `@PetalsScalarInput { ... }` and [`spawn_scalar_input`]).
+#[derive(Clone, Debug)]
+pub struct PetalsScalarInputProps {
+    /// Initial raw text shown in the input (preserves exact draft spelling until scrubbed/edited).
+    pub raw_text: String,
+    /// Fallback numeric value used if `raw_text` is empty or non-numeric when drag begins.
+    pub value: f64,
+    /// Whether floating-point values (decimals and scientific notation) are allowed.
+    pub allow_float: bool,
+    /// Optional inclusive minimum bound.
+    pub min: Option<f64>,
+    /// Optional inclusive maximum bound.
+    pub max: Option<f64>,
+    /// Optional step quantum for drag scrubbing and Up/Down arrow stepping.
+    pub step: Option<f64>,
+    /// Minimum decimal places to retain when formatting float values (`0` -> `"1"`, `1` -> `"1.0"`).
+    pub min_decimals: u8,
+    /// Maximum decimal places when formatting scrubbed float values (default `6`).
+    pub max_decimals: u8,
+    /// Optional compact inline prefix label (e.g. `"X"`, `"Y"`, `"R"`, `"G"`, `"B"`, `"A"`).
+    pub prefix: Option<String>,
+    /// Optional spatial axis accent (`Some(color)` draws a `2px` left strip and tints the prefix;
+    /// `None` keeps prefix neutral gray).
+    pub prefix_accent: Option<Color>,
+    /// Optional compact inline trailing unit suffix label (e.g. `"px"`, `"%"`, `"ms"`, `"s"`).
+    pub suffix: Option<String>,
+    /// Optional placeholder shown when the text buffer is empty.
+    pub placeholder: String,
+    /// Whether to render the numeric text in monospace font (default `true`).
+    pub mono: bool,
+    /// Initial validation state controlling warning/error border highlighting.
+    pub validation: ValidationState,
+    /// Whether the field is considered assigned (affects neutral border contrast).
+    pub assigned: bool,
+    /// Whether interaction is disabled.
+    pub disabled: bool,
+}
+
+impl Default for PetalsScalarInputProps {
+    fn default() -> Self {
+        Self {
+            raw_text: "0".to_string(),
+            value: 0.0,
+            allow_float: true,
+            min: None,
+            max: None,
+            step: None,
+            min_decimals: 0,
+            max_decimals: DEFAULT_SCALAR_MAX_DECIMALS,
+            prefix: None,
+            prefix_accent: None,
+            suffix: None,
+            placeholder: String::new(),
+            mono: true,
+            validation: ValidationState::Valid,
+            assigned: true,
+            disabled: false,
+        }
+    }
+}
+
+impl PetalsScalarInputProps {
+    /// Creates scalar props seeded from a raw draft string.
+    pub fn new(raw_text: impl Into<String>, allow_float: bool) -> Self {
+        let raw_text = raw_text.into();
+        let value = parse_scalar_text(&raw_text, true).unwrap_or(0.0);
+        let assigned = !raw_text.trim().is_empty();
+        Self {
+            raw_text,
+            value,
+            allow_float,
+            assigned,
+            ..default()
+        }
+    }
+
+    /// Creates scalar props formatted from a numeric `f64`.
+    pub fn from_number(value: f64, allow_float: bool) -> Self {
+        let raw_text = format_scalar_value(value, allow_float, 0, DEFAULT_SCALAR_MAX_DECIMALS);
+        Self {
+            raw_text,
+            value,
+            allow_float,
+            ..default()
+        }
+    }
+
+    pub fn with_range(mut self, min: Option<f64>, max: Option<f64>) -> Self {
+        self.min = min;
+        self.max = max;
+        self
+    }
+
+    pub fn with_step(mut self, step: Option<f64>) -> Self {
+        self.step = step;
+        self
+    }
+
+    pub fn with_decimals(mut self, min_decimals: u8, max_decimals: u8) -> Self {
+        self.min_decimals = min_decimals;
+        self.max_decimals = max_decimals.max(min_decimals);
+        self
+    }
+
+    pub fn with_prefix(mut self, prefix: impl Into<String>) -> Self {
+        let p = prefix.into();
+        self.prefix = (!p.is_empty()).then_some(p);
+        self
+    }
+
+    pub fn with_axis_accent(mut self, accent: ScalarPrefixAccent) -> Self {
+        self.prefix_accent = Some(accent.color());
+        self
+    }
+
+    pub fn with_prefix_accent(mut self, accent: Option<Color>) -> Self {
+        self.prefix_accent = accent;
+        self
+    }
+
+    pub fn with_suffix(mut self, suffix: impl Into<String>) -> Self {
+        let s = suffix.into();
+        self.suffix = (!s.is_empty()).then_some(s);
+        self
+    }
+
+    pub fn with_placeholder(mut self, placeholder: impl Into<String>) -> Self {
+        self.placeholder = placeholder.into();
+        self
+    }
+
+    pub fn with_validation(mut self, validation: ValidationState) -> Self {
+        self.validation = validation;
+        self
+    }
+
+    pub fn with_disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self
+    }
+}
+
+#[derive(Component, Default, Clone, Copy)]
+struct ScalarAccentStrip;
+
+#[derive(Component, Default, Clone, Copy)]
+struct ScalarPrefixLabel;
+
+#[derive(Component, Default, Clone, Copy)]
+struct ScalarPrefixText;
+
+/// Marker placed on the inner [`EditableText`] entity of a [`PetalsScalarInput`].
+#[derive(Component, Default, Clone, Copy)]
+pub struct PetalsScalarText;
+
+#[derive(Component, Default, Clone, Copy)]
+struct ScalarScrubberOverlay;
+
+#[derive(Component, Default, Clone, Copy)]
+struct ScalarPlaceholderLabel;
+
+#[derive(Component, Default, Clone, Copy)]
+struct ScalarSuffixLabel;
+
+#[derive(Component, Clone, Default)]
+struct ScalarInitialSeed {
+    raw_text: String,
+    disabled: bool,
+}
+
+/// Returns the drag sensitivity multiplier for `Shift` (`0.1x` fine) and `Alt`/`Ctrl` (`10.0x` coarse).
+#[inline]
+pub fn scalar_modifier_multiplier(shift_fine: bool, alt_or_ctrl_coarse: bool) -> f64 {
+    match (shift_fine, alt_or_ctrl_coarse) {
+        (true, false) => 0.1,
+        (false, true) => 10.0,
+        _ => 1.0,
+    }
+}
+
+/// Computes the base numeric step quantum for drag scrubbing and arrow-key stepping.
+pub fn effective_scalar_unit_step(
+    allow_float: bool,
+    min: Option<f64>,
+    max: Option<f64>,
+    step: Option<f64>,
+) -> f64 {
+    if let Some(s) = step
+        && s.is_finite()
+        && s > 0.0
+    {
+        return if allow_float { s } else { s.round().max(1.0) };
+    }
+    if !allow_float {
+        return 1.0;
+    }
+    if let (Some(lo), Some(hi)) = (min, max) {
+        let span = (hi - lo).abs();
+        if span > 0.0 && span <= 2.0 {
+            return 0.01;
+        }
+    }
+    0.1
+}
+
+/// Parses a finite scalar value from `raw`, enforcing integer spelling when `!allow_float`.
+pub fn parse_scalar_text(raw: &str, allow_float: bool) -> Option<f64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if !allow_float {
+        let digits = trimmed.trim_start_matches(['+', '-']);
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        return trimmed.parse::<i64>().ok().map(|v| v as f64);
+    }
+    trimmed.parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
+/// Validates a raw scalar draft without mutating or reformatting the user's spelling.
+pub fn validate_scalar_text(
+    raw: &str,
+    allow_float: bool,
+    min: Option<f64>,
+    max: Option<f64>,
+) -> ValidationState {
+    if matches!(raw, "" | "+" | "-") || (allow_float && matches!(raw, "." | "-." | "+.")) {
+        return ValidationState::Incomplete;
+    }
+    if !allow_float
+        && !raw
+            .trim_start_matches(['+', '-'])
+            .bytes()
+            .all(|b| b.is_ascii_digit())
+    {
+        return ValidationState::Error("Expected an integer".into());
+    }
+    let Ok(n) = raw.parse::<f64>() else {
+        if allow_float
+            && let Some((head, tail)) = raw.rsplit_once(['e', 'E'])
+            && matches!(tail, "" | "+" | "-")
+            && head.parse::<f64>().is_ok()
+        {
+            return ValidationState::Incomplete;
+        }
+        return ValidationState::Error("Invalid number".into());
+    };
+    if !n.is_finite() {
+        return ValidationState::Error("Expected a finite number".into());
+    }
+    if let Some(min) = min
+        && n < min
+    {
+        return ValidationState::Error(format!("Minimum {min}"));
+    }
+    if let Some(max) = max
+        && n > max
+    {
+        return ValidationState::Error(format!("Maximum {max}"));
+    }
+    ValidationState::Valid
+}
+
+/// Eliminates IEEE-754 floating-point representation noise (e.g. `1.2000000000000002` -> `1.2`,
+/// `-0.0` -> `0.0`) at up to `max_decimals` decimal places.
+pub fn clean_scalar_float(value: f64, allow_float: bool, max_decimals: u8) -> f64 {
+    if !value.is_finite() {
+        return 0.0;
+    }
+    if !allow_float {
+        let r = value.round();
+        return if r == 0.0 { 0.0 } else { r };
+    }
+    let places = max_decimals.min(12) as i32;
+    let factor = 10_f64.powi(places);
+    let rounded = (value * factor).round() / factor;
+    if rounded.abs() < 1e-12 {
+        0.0
+    } else {
+        rounded
+    }
+}
+
+/// Formats a numeric scalar cleanly without float noise (e.g. `1.2000000000000002` -> `"1.2"`).
+pub fn format_scalar_value(
+    value: f64,
+    allow_float: bool,
+    min_decimals: u8,
+    max_decimals: u8,
+) -> String {
+    let cleaned = clean_scalar_float(value, allow_float, max_decimals.max(min_decimals));
+    if !allow_float {
+        let rounded = cleaned.round();
+        if rounded >= i64::MIN as f64 && rounded <= i64::MAX as f64 {
+            return format!("{}", rounded as i64);
+        }
+        return format!("{rounded:.0}");
+    }
+    let max_d = max_decimals.max(min_decimals).min(12) as usize;
+    let min_d = (min_decimals as usize).min(max_d);
+    if max_d == 0 {
+        let r = cleaned.round();
+        return format!("{}", if r == 0.0 { 0.0 } else { r } as i64);
+    }
+    let raw = format!("{cleaned:.max_d$}");
+    let Some((int_part, frac_part)) = raw.split_once('.') else {
+        return raw;
+    };
+    let trimmed_frac = frac_part.trim_end_matches('0');
+    let keep_len = trimmed_frac.len().max(min_d);
+    let int_clean = if int_part == "-0" && keep_len == 0 {
+        "0"
+    } else if int_part == "-0" && frac_part[..keep_len].bytes().all(|b| b == b'0') {
+        "0"
+    } else {
+        int_part
+    };
+    if keep_len == 0 {
+        int_clean.to_string()
+    } else {
+        format!("{int_clean}.{}", &frac_part[..keep_len])
+    }
+}
+
+/// Computes the scrubbed numeric value from `start_value` and accumulated `value_offset`,
+/// applying step quantization, fine-precision override, `[min, max]` clamping, and float denoising.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_scalar_drag_value(
+    start_value: f64,
+    value_offset: f64,
+    allow_float: bool,
+    min: Option<f64>,
+    max: Option<f64>,
+    step: Option<f64>,
+    fine_precision: bool,
+    max_decimals: u8,
+) -> f64 {
+    let quantized_offset = if !allow_float {
+        let q = step
+            .filter(|s| s.is_finite() && *s >= 1.0)
+            .map(|s| s.round())
+            .unwrap_or(1.0);
+        let q_eff = if fine_precision { 1.0 } else { q };
+        (value_offset / q_eff).round() * q_eff
+    } else if let Some(s) = step
+        && s.is_finite()
+        && s > 0.0
+    {
+        let q_eff = if fine_precision { s * 0.1 } else { s };
+        (value_offset / q_eff).round() * q_eff
+    } else {
+        value_offset
+    };
+
+    let mut next = start_value + quantized_offset;
+    if !allow_float {
+        next = next.round();
+    }
+    if let Some(lo) = min {
+        next = next.max(lo);
+    }
+    if let Some(hi) = max {
+        next = next.min(hi);
+    }
+    clean_scalar_float(next, allow_float, max_decimals)
+}
+
+impl PetalsScalarInput {
+    /// Builds the declarative `Scene` for [`PetalsScalarInput`].
+    pub fn scene(props: PetalsScalarInputProps) -> impl Scene {
+        let palette = PetalsPalette::default();
+        let has_strip = props.prefix_accent.is_some();
+        let strip_display = visible(has_strip);
+        let strip_color = props
+            .prefix_accent
+            .map(|c| c.with_alpha(0.88))
+            .unwrap_or(Color::NONE);
+
+        let prefix_display = visible(props.prefix.is_some());
+        let prefix_str = props.prefix.clone().unwrap_or_default();
+        let prefix_color = props.prefix_accent.unwrap_or(palette.text_muted);
+
+        let suffix_display = visible(props.suffix.is_some());
+        let suffix_str = props.suffix.clone().unwrap_or_default();
+
+        let placeholder_display = visible(props.raw_text.is_empty() && !props.placeholder.is_empty());
+        let placeholder_str = props.placeholder.clone();
+
+        let font_path = if props.mono {
+            fonts::MONO
+        } else {
+            fonts::REGULAR
+        };
+        let border_color = resolve_scalar_border(
+            &palette,
+            &props.validation,
+            false,
+            false,
+            props.assigned,
+            props.disabled,
+        );
+        let config = ScalarInputConfig {
+            fallback_value: props.value,
+            allow_float: props.allow_float,
+            min: props.min,
+            max: props.max,
+            step: props.step,
+            min_decimals: props.min_decimals,
+            max_decimals: props.max_decimals,
+            prefix_accent: props.prefix_accent,
+            validation: props.validation,
+            assigned: props.assigned,
+        };
+        let raw_seed = props.raw_text;
+        let is_disabled = props.disabled;
+        let init_cursor = if is_disabled {
+            SystemCursorIcon::NotAllowed
+        } else {
+            SystemCursorIcon::EwResize
+        };
+
+        bsn! {
+            Node {
+                min_height: size::ROW_HEIGHT,
+                min_width: px(44.0),
+                flex_grow: 1.0,
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::Center,
+                column_gap: px(4.0),
+                padding: UiRect {
+                    left: px(if has_strip { 0.0 } else { 6.0 }),
+                    right: px(6.0),
+                    top: px(2.0),
+                    bottom: px(2.0),
+                },
+                border: UiRect::all(px(1.0)),
+                border_radius: BorderRadius::all(px(RADIUS)),
+                overflow: Overflow::clip(),
+            }
+            PetalsScalarInput
+            ~{config}
+            ScalarDragState
+            PetalsThemeManaged
+            FocusWithinIndicator
+            Hovered
+            BackgroundColor({palette.input_bg})
+            BorderColor::all(border_color)
+            Children [
+                Node {
+                    display: strip_display,
+                    width: px(2.0),
+                    align_self: AlignSelf::Stretch,
+                    flex_shrink: 0.0,
+                    margin: UiRect::right(px(2.0)),
+                }
+                ScalarAccentStrip
+                PetalsThemeLocked
+                BackgroundColor(strip_color)
+                Pickable::IGNORE
+                --
+                Node {
+                    display: prefix_display,
+                    align_items: AlignItems::Center,
+                    justify_content: JustifyContent::Center,
+                    padding: UiRect::horizontal(px(2.0)),
+                    flex_shrink: 0.0,
+                }
+                ScalarPrefixLabel
+                EntityCursor::System(init_cursor)
+                on(on_scrubber_press)
+                on(on_scrubber_release)
+                on(on_scrubber_drag_start)
+                on(on_scrubber_drag)
+                on(on_scrubber_drag_end)
+                on(on_scrubber_drag_cancel)
+                Children [
+                    Text(prefix_str)
+                    ScalarPrefixText
+                    TextFont {
+                        font: FontSourceTemplate::Handle(fonts::REGULAR),
+                        font_size: FontSize::Px(SMALL_SIZE),
+                        weight: FontWeight::SEMIBOLD,
+                    }
+                    TextColor(prefix_color)
+                    PetalsThemeManaged
+                    Pickable::IGNORE
+                ]
+                --
+                Node {
+                    flex_grow: 1.0,
+                    min_width: px(20.0),
+                    align_self: AlignSelf::Stretch,
+                    align_items: AlignItems::Center,
+                    overflow: Overflow::clip(),
+                }
+                PetalsScalarText
+                PetalsThemeManaged
+                TextInput
+                EditableText {
+                    cursor_width: 0.3,
+                }
+                TextReadWriteMode::Static
+                TextCursorStyle
+                TextLayout {
+                    linebreak: LineBreak::NoWrap,
+                }
+                TabIndex(0)
+                TextFont {
+                    font: FontSourceTemplate::Handle(font_path),
+                    font_size: FontSize::Px(BODY_SIZE),
+                    weight: FontWeight::NORMAL,
+                }
+                TextColor({palette.input_text})
+                FieldSync {
+                    last_committed: {raw_seed.clone()},
+                    pending_seed: None,
+                }
+                ScalarInitialSeed {
+                    raw_text: raw_seed,
+                    disabled: is_disabled,
+                }
+                EntityCursor::System(init_cursor)
+                on(on_scalar_text_edited)
+                on(on_scalar_focus_gained)
+                on(on_scalar_focus_lost)
+                on(on_scalar_focused_key)
+                Children [
+                    Node {
+                        position_type: PositionType::Absolute,
+                        left: px(0.0),
+                        right: px(0.0),
+                        top: px(0.0),
+                        bottom: px(0.0),
+                    }
+                    ScalarScrubberOverlay
+                    EntityCursor::System(init_cursor)
+                    on(on_scrubber_press)
+                    on(on_scrubber_release)
+                    on(on_scrubber_drag_start)
+                    on(on_scrubber_drag)
+                    on(on_scrubber_drag_end)
+                    on(on_scrubber_drag_cancel)
+                    --
+                    Node {
+                        position_type: PositionType::Absolute,
+                        left: px(2.0),
+                        top: px(2.0),
+                        display: placeholder_display,
+                    }
+                    ScalarPlaceholderLabel
+                    Text(placeholder_str)
+                    TextFont {
+                        font: FontSourceTemplate::Handle(fonts::REGULAR),
+                        font_size: FontSize::Px(SMALL_SIZE),
+                        weight: FontWeight::NORMAL,
+                    }
+                    TextColor({palette.text_placeholder})
+                    PetalsThemeManaged
+                    Pickable::IGNORE
+                ]
+                --
+                Node {
+                    display: suffix_display,
+                    align_items: AlignItems::Center,
+                    flex_shrink: 0.0,
+                    padding: UiRect::left(px(2.0)),
+                }
+                ScalarSuffixLabel
+                Pickable::IGNORE
+                Children [
+                    Text(suffix_str)
+                    TextFont {
+                        font: FontSourceTemplate::Handle(fonts::REGULAR),
+                        font_size: FontSize::Px(SMALL_SIZE),
+                        weight: FontWeight::NORMAL,
+                    }
+                    TextColor({palette.text_muted})
+                    PetalsThemeManaged
+                    Pickable::IGNORE
+                ]
+            ]
+        }
+    }
+}
+
+/// Imperatively spawns a [`PetalsScalarInput`] under `parent` without requiring `AssetServer` or
+/// `ScenePlugin` (safe in minimal headless unit-test worlds as well as full workbench apps).
+pub fn spawn_scalar_input(
+    world: &mut World,
+    parent: Entity,
+    props: PetalsScalarInputProps,
+) -> PetalsScalarParts {
+    let palette = world
+        .get_resource::<PetalsPalette>()
+        .copied()
+        .unwrap_or_default();
+    let has_strip = props.prefix_accent.is_some();
+    let strip_color = props
+        .prefix_accent
+        .map(|c| c.with_alpha(0.88))
+        .unwrap_or(Color::NONE);
+    let prefix_color = props.prefix_accent.unwrap_or(palette.text_muted);
+    let init_cursor = EntityCursor::System(if props.disabled {
+        SystemCursorIcon::NotAllowed
+    } else {
+        SystemCursorIcon::EwResize
+    });
+    let border_color = resolve_scalar_border(
+        &palette,
+        &props.validation,
+        false,
+        false,
+        props.assigned,
+        props.disabled,
+    );
+
+    let text_font = widget_font(world, props.mono, BODY_SIZE);
+    let mut prefix_font = widget_font(world, false, SMALL_SIZE);
+    prefix_font.weight = FontWeight::SEMIBOLD;
+    let small_font = widget_font(world, false, SMALL_SIZE);
+
+    let root = world
+        .spawn((
+            ChildOf(parent),
+            Node {
+                min_height: px(24.0),
+                min_width: px(44.0),
+                flex_grow: 1.0,
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::Center,
+                column_gap: px(4.0),
+                padding: UiRect {
+                    left: px(if has_strip { 0.0 } else { GAP }),
+                    right: px(GAP),
+                    top: px(2.0),
+                    bottom: px(2.0),
+                },
+                border: UiRect::all(px(1.0)),
+                border_radius: BorderRadius::all(px(RADIUS)),
+                overflow: Overflow::clip(),
+                ..default()
+            },
+            PetalsScalarInput,
+            ScalarInputConfig {
+                fallback_value: props.value,
+                allow_float: props.allow_float,
+                min: props.min,
+                max: props.max,
+                step: props.step,
+                min_decimals: props.min_decimals,
+                max_decimals: props.max_decimals,
+                prefix_accent: props.prefix_accent,
+                validation: props.validation,
+                assigned: props.assigned,
+            },
+            ScalarDragState::default(),
+            PetalsThemeManaged,
+            FocusWithinIndicator,
+            Hovered::default(),
+            BackgroundColor(palette.input_bg),
+            BorderColor::all(border_color),
+        ))
+        .id();
+
+    let accent_strip = world
+        .spawn((
+            ChildOf(root),
+            Node {
+                display: visible(has_strip),
+                width: px(2.0),
+                align_self: AlignSelf::Stretch,
+                flex_shrink: 0.0,
+                margin: UiRect::right(px(2.0)),
+                ..default()
+            },
+            ScalarAccentStrip,
+            PetalsThemeLocked,
+            BackgroundColor(strip_color),
+            Pickable::IGNORE,
+        ))
+        .id();
+
+    let prefix = world
+        .spawn((
+            ChildOf(root),
+            Node {
+                display: visible(props.prefix.is_some()),
+                align_items: AlignItems::Center,
+                justify_content: JustifyContent::Center,
+                padding: UiRect::horizontal(px(2.0)),
+                flex_shrink: 0.0,
+                ..default()
+            },
+            ScalarPrefixLabel,
+            init_cursor.clone(),
+        ))
+        .observe(on_scrubber_press)
+        .observe(on_scrubber_release)
+        .observe(on_scrubber_drag_start)
+        .observe(on_scrubber_drag)
+        .observe(on_scrubber_drag_end)
+        .observe(on_scrubber_drag_cancel)
+        .id();
+
+    world.spawn((
+        ChildOf(prefix),
+        ScalarPrefixText,
+        Text::new(props.prefix.unwrap_or_default()),
+        prefix_font,
+        TextColor(prefix_color),
+        PetalsThemeManaged,
+        Pickable::IGNORE,
+    ));
+
+    let mut editable = EditableText::new(&props.raw_text);
+    editable.allow_newlines = false;
+    editable.visible_lines = Some(1.0);
+
+    let text_input = world
+        .spawn((
+            ChildOf(root),
+            Node {
+                flex_grow: 1.0,
+                min_width: px(20.0),
+                align_self: AlignSelf::Stretch,
+                align_items: AlignItems::Center,
+                overflow: Overflow::clip(),
+                ..default()
+            },
+            PetalsScalarText,
+            PetalsThemeManaged,
+            TextInput,
+            editable,
+            if props.disabled {
+                TextReadWriteMode::ReadOnly
+            } else {
+                TextReadWriteMode::Static
+            },
+            TextCursorStyle {
+                color: palette.input_cursor,
+                selection_color: palette.input_selection,
+                unfocused_selection_color: palette.input_selection_unfocused,
+                ..default()
+            },
+            TextLayout {
+                linebreak: LineBreak::NoWrap,
+                ..default()
+            },
+            TabIndex(0),
+            text_font,
+            TextColor(if props.disabled {
+                palette.input_text_disabled
+            } else {
+                palette.input_text
+            }),
+            FieldSync {
+                last_committed: props.raw_text.clone(),
+                pending_seed: None,
+            },
+            init_cursor.clone(),
+        ))
+        .observe(on_scalar_text_edited)
+        .observe(on_scalar_focus_gained)
+        .observe(on_scalar_focus_lost)
+        .observe(on_scalar_focused_key)
+        .id();
+
+    let scrubber = world
+        .spawn((
+            ChildOf(text_input),
+            Node {
+                position_type: PositionType::Absolute,
+                left: px(0.0),
+                right: px(0.0),
+                top: px(0.0),
+                bottom: px(0.0),
+                ..default()
+            },
+            ScalarScrubberOverlay,
+            init_cursor,
+        ))
+        .observe(on_scrubber_press)
+        .observe(on_scrubber_release)
+        .observe(on_scrubber_drag_start)
+        .observe(on_scrubber_drag)
+        .observe(on_scrubber_drag_end)
+        .observe(on_scrubber_drag_cancel)
+        .id();
+
+    let placeholder = world
+        .spawn((
+            ChildOf(text_input),
+            Node {
+                position_type: PositionType::Absolute,
+                left: px(2.0),
+                top: px(2.0),
+                display: visible(props.raw_text.is_empty() && !props.placeholder.is_empty()),
+                ..default()
+            },
+            ScalarPlaceholderLabel,
+            Text::new(props.placeholder),
+            small_font.clone(),
+            TextColor(palette.text_placeholder),
+            PetalsThemeManaged,
+            Pickable::IGNORE,
+        ))
+        .id();
+
+    world
+        .entity_mut(text_input)
+        .insert(TextField { placeholder });
+
+    let suffix = world
+        .spawn((
+            ChildOf(root),
+            Node {
+                display: visible(props.suffix.is_some()),
+                align_items: AlignItems::Center,
+                flex_shrink: 0.0,
+                padding: UiRect::left(px(2.0)),
+                ..default()
+            },
+            ScalarSuffixLabel,
+            Pickable::IGNORE,
+        ))
+        .id();
+
+    world.spawn((
+        ChildOf(suffix),
+        Text::new(props.suffix.unwrap_or_default()),
+        small_font,
+        TextColor(palette.text_muted),
+        PetalsThemeManaged,
+        Pickable::IGNORE,
+    ));
+
+    let parts = PetalsScalarParts {
+        root,
+        accent_strip,
+        prefix,
+        text_input,
+        scrubber,
+        placeholder,
+        suffix,
+    };
+    world.entity_mut(root).insert(parts);
+    set_disabled(world, root, props.disabled);
+    set_disabled(world, text_input, props.disabled);
+    parts
+}
+
+/// Returns `true` while `scalar_root` is actively pressed, being drag-scrubbed, or focused for
+/// keyboard typing — indicating external reconciliation should NOT overwrite its live text buffer.
+pub fn is_scalar_input_active(world: &World, scalar_root: Entity) -> bool {
+    if let Some(drag) = world.get::<ScalarDragState>(scalar_root)
+        && drag.mode != ScalarEditMode::Idle
+    {
+        return true;
+    }
+    if let Some(parts) = world.get::<PetalsScalarParts>(scalar_root)
+        && let Some(focused) = world.get_resource::<InputFocus>().and_then(InputFocus::get)
+        && focused == parts.text_input
+    {
+        return true;
+    }
+    false
+}
+
+/// Updates a mounted [`PetalsScalarInput`] in-place (constraints, prefix, axis accent, suffix,
+/// validation state, disabled state) while preserving live user text whenever active/focused.
+pub fn sync_scalar_input(
+    world: &mut World,
+    scalar_root: Entity,
+    props: &PetalsScalarInputProps,
+) {
+    let Some(parts) = world.get::<PetalsScalarParts>(scalar_root).copied() else {
+        return;
+    };
+    let palette = world
+        .get_resource::<PetalsPalette>()
+        .copied()
+        .unwrap_or_default();
+    let active = is_scalar_input_active(world, scalar_root);
+
+    if let Some(mut cfg) = world.get_mut::<ScalarInputConfig>(scalar_root) {
+        cfg.fallback_value = props.value;
+        cfg.allow_float = props.allow_float;
+        cfg.min = props.min;
+        cfg.max = props.max;
+        cfg.step = props.step;
+        cfg.min_decimals = props.min_decimals;
+        cfg.max_decimals = props.max_decimals;
+        cfg.prefix_accent = props.prefix_accent;
+        if !active {
+            cfg.validation = props.validation.clone();
+        }
+        cfg.assigned = props.assigned;
+    }
+
+    let has_strip = props.prefix_accent.is_some();
+    if let Some(mut root_node) = world.get_mut::<Node>(scalar_root) {
+        root_node.padding.left = px(if has_strip { 0.0 } else { GAP });
+    }
+    if let Some(mut strip_node) = world.get_mut::<Node>(parts.accent_strip) {
+        strip_node.display = visible(has_strip);
+    }
+    if let Some(mut strip_bg) = world.get_mut::<BackgroundColor>(parts.accent_strip) {
+        strip_bg.0 = props
+            .prefix_accent
+            .map(|c| c.with_alpha(0.88))
+            .unwrap_or(Color::NONE);
+    }
+
+    if let Some(mut prefix_node) = world.get_mut::<Node>(parts.prefix) {
+        prefix_node.display = visible(props.prefix.is_some());
+    }
+    if let Some(prefix_children) = world.get::<Children>(parts.prefix).map(|c| c.to_vec())
+        && let Some(&label_ent) = prefix_children.first()
+    {
+        if let Some(mut text) = world.get_mut::<Text>(label_ent) {
+            let next = props.prefix.as_deref().unwrap_or_default();
+            if text.0 != next {
+                text.0 = next.to_string();
+            }
+        }
+        if let Some(mut color) = world.get_mut::<TextColor>(label_ent) {
+            color.0 = props.prefix_accent.unwrap_or(palette.text_muted);
+        }
+    }
+
+    if let Some(mut suffix_node) = world.get_mut::<Node>(parts.suffix) {
+        suffix_node.display = visible(props.suffix.is_some());
+    }
+    if let Some(suffix_children) = world.get::<Children>(parts.suffix).map(|c| c.to_vec())
+        && let Some(&label_ent) = suffix_children.first()
+        && let Some(mut text) = world.get_mut::<Text>(label_ent)
+    {
+        let next = props.suffix.as_deref().unwrap_or_default();
+        if text.0 != next {
+            text.0 = next.to_string();
+        }
+    }
+
+    if let Some(mut ph_text) = world.get_mut::<Text>(parts.placeholder)
+        && ph_text.0 != props.placeholder
+    {
+        ph_text.0.clone_from(&props.placeholder);
+    }
+
+    if !active {
+        if let Ok((mut editable, mut sync)) = world
+            .entity_mut(parts.text_input)
+            .get_components_mut::<(&mut EditableText, &mut FieldSync)>()
+        {
+            seed_text_field(&mut editable, &mut sync, props.raw_text.clone());
+        }
+        if let Some(mut ph_node) = world.get_mut::<Node>(parts.placeholder) {
+            ph_node.display = visible(props.raw_text.is_empty() && !props.placeholder.is_empty());
+        }
+    }
+
+    set_disabled(world, scalar_root, props.disabled);
+    set_disabled(world, parts.text_input, props.disabled);
+}
+
+fn resolve_scalar_border(
+    palette: &PetalsPalette,
+    validation: &ValidationState,
+    focused: bool,
+    hovered: bool,
+    assigned: bool,
+    disabled: bool,
+) -> Color {
+    match validation {
+        ValidationState::Error(_) => return palette.border_error,
+        ValidationState::Warning(_) | ValidationState::Incomplete => return palette.border_warning,
+        ValidationState::Valid => {}
+    }
+    if disabled {
+        return palette.border_field_unassigned;
+    }
+    if focused {
+        return palette.border_selected;
+    }
+    if hovered {
+        return palette.border_off_hover.with_alpha(0.75);
+    }
+    if assigned {
+        palette.border_field_assigned
+    } else {
+        palette.border_field_unassigned
+    }
+}
+
+fn find_scalar_root(
+    from: Entity,
+    q_parents: &Query<&ChildOf>,
+    q_roots: &Query<(), With<PetalsScalarInput>>,
+) -> Option<Entity> {
+    if q_roots.contains(from) {
+        return Some(from);
+    }
+    q_parents
+        .iter_ancestors(from)
+        .find(|ancestor| q_roots.contains(*ancestor))
+}
+
+fn on_init_scalar_scene_seed(
+    add: On<Add<ScalarInitialSeed>>,
+    mut q_seed: Query<(&ScalarInitialSeed, &mut EditableText, &ChildOf)>,
+    q_children: Query<&Children>,
+    q_strip: Query<(), With<ScalarAccentStrip>>,
+    q_prefix: Query<(), With<ScalarPrefixLabel>>,
+    q_scrubber: Query<(), With<ScalarScrubberOverlay>>,
+    q_placeholder: Query<(), With<ScalarPlaceholderLabel>>,
+    q_suffix: Query<(), With<ScalarSuffixLabel>>,
+    mut commands: Commands,
+) {
+    let text_ent = add.entity;
+    let Ok((seed, mut editable, &ChildOf(root))) = q_seed.get_mut(text_ent) else {
+        return;
+    };
+    editable.allow_newlines = false;
+    editable.visible_lines = Some(1.0);
+    editable.pending_edits.clear();
+    editable.editor_mut().set_text(&seed.raw_text);
+    let disabled = seed.disabled;
+    commands.entity(text_ent).remove::<ScalarInitialSeed>();
+
+    if disabled {
+        commands.entity(root).insert(InteractionDisabled);
+        commands
+            .entity(text_ent)
+            .insert((InteractionDisabled, TextReadWriteMode::ReadOnly));
+    }
+
+    // Wire PetalsScalarParts if children are already attached.
+    if let Ok(root_children) = q_children.get(root) {
+        let accent_strip = root_children.iter().find(|e| q_strip.contains(*e));
+        let prefix = root_children.iter().find(|e| q_prefix.contains(*e));
+        let suffix = root_children.iter().find(|e| q_suffix.contains(*e));
+        let text_children = q_children.get(text_ent).ok();
+        let scrubber = text_children
+            .and_then(|c| c.iter().find(|e| q_scrubber.contains(*e)));
+        let placeholder = text_children
+            .and_then(|c| c.iter().find(|e| q_placeholder.contains(*e)));
+
+        if let (Some(accent_strip), Some(prefix), Some(scrubber), Some(placeholder), Some(suffix)) =
+            (accent_strip, prefix, scrubber, placeholder, suffix)
+        {
+            commands
+                .entity(text_ent)
+                .insert(TextField { placeholder });
+            commands.entity(root).insert(PetalsScalarParts {
+                root,
+                accent_strip,
+                prefix,
+                text_input: text_ent,
+                scrubber,
+                placeholder,
+                suffix,
+            });
+        }
+    }
+}
+
+fn ensure_scalar_parts_system(
+    q_missing: Query<(Entity, &Children), (With<PetalsScalarInput>, Without<PetalsScalarParts>)>,
+    q_children: Query<&Children>,
+    q_strip: Query<(), With<ScalarAccentStrip>>,
+    q_prefix: Query<(), With<ScalarPrefixLabel>>,
+    q_text: Query<(), With<PetalsScalarText>>,
+    q_scrubber: Query<(), With<ScalarScrubberOverlay>>,
+    q_placeholder: Query<(), With<ScalarPlaceholderLabel>>,
+    q_suffix: Query<(), With<ScalarSuffixLabel>>,
+    mut commands: Commands,
+) {
+    for (root, children) in &q_missing {
+        let accent_strip = children.iter().find(|e| q_strip.contains(*e));
+        let prefix = children.iter().find(|e| q_prefix.contains(*e));
+        let text_input = children.iter().find(|e| q_text.contains(*e));
+        let suffix = children.iter().find(|e| q_suffix.contains(*e));
+        let Some(text_ent) = text_input else {
+            continue;
+        };
+        let Ok(text_children) = q_children.get(text_ent) else {
+            continue;
+        };
+        let scrubber = text_children.iter().find(|e| q_scrubber.contains(*e));
+        let placeholder = text_children.iter().find(|e| q_placeholder.contains(*e));
+        if let (Some(accent_strip), Some(prefix), Some(scrubber), Some(placeholder), Some(suffix)) =
+            (accent_strip, prefix, scrubber, placeholder, suffix)
+        {
+            commands
+                .entity(text_ent)
+                .insert(TextField { placeholder });
+            commands.entity(root).insert(PetalsScalarParts {
+                root,
+                accent_strip,
+                prefix,
+                text_input: text_ent,
+                scrubber,
+                placeholder,
+                suffix,
+            });
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn on_scrubber_press(
+    mut press: On<PointerPress>,
+    q_parents: Query<&ChildOf>,
+    q_roots_marker: Query<(), With<PetalsScalarInput>>,
+    mut q_roots: Query<(
+        &PetalsScalarParts,
+        &ScalarInputConfig,
+        &mut ScalarDragState,
+        Has<InteractionDisabled>,
+    )>,
+    mut q_texts: Query<(&mut EditableText, Has<InteractionDisabled>)>,
+    mut focus: Option<ResMut<InputFocus>>,
+    mut commands: Commands,
+) {
+    if press.button != PointerButton::Primary {
+        return;
+    }
+    let Some(root) = find_scalar_root(press.event_target(), &q_parents, &q_roots_marker) else {
+        return;
+    };
+    let Ok((parts, cfg, mut drag, root_disabled)) = q_roots.get_mut(root) else {
+        return;
+    };
+    let Ok((mut editable, text_disabled)) = q_texts.get_mut(parts.text_input) else {
+        return;
+    };
+    if root_disabled || text_disabled {
+        press.propagate(false);
+        return;
+    }
+    if drag.mode == ScalarEditMode::Editing && press.event_target() == parts.scrubber {
+        // Already editing text: let pointer events pass straight through to EditableText.
+        return;
+    }
+
+    press.propagate(false);
+    if press.count >= 2 {
+        enter_keyboard_edit_mode(
+            &mut drag,
+            &mut editable,
+            parts,
+            focus.as_deref_mut(),
+            &mut commands,
+        );
+        return;
+    }
+    let current_raw = editable.value().to_string();
+    let base_val = parse_scalar_text(&current_raw, true)
+        .or_else(|| cfg.min)
+        .unwrap_or(cfg.fallback_value);
+
+    drag.mode = ScalarEditMode::PressPending;
+    drag.drag_start_value = base_val;
+    drag.pre_edit_text = current_raw;
+    drag.accumulated_dx = 0.0;
+    drag.max_abs_dx = 0.0;
+    drag.value_offset = 0.0;
+    drag.last_scrub_text.clear();
+    drag.cancel_pending = false;
+
+    commands
+        .entity(parts.text_input)
+        .insert(TextReadWriteMode::Static);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn on_scrubber_drag_start(
+    mut drag_start: On<PointerDragStart>,
+    q_parents: Query<&ChildOf>,
+    q_roots_marker: Query<(), With<PetalsScalarInput>>,
+    q_roots: Query<(&ScalarDragState, Has<InteractionDisabled>)>,
+) {
+    let Some(root) = find_scalar_root(drag_start.event_target(), &q_parents, &q_roots_marker)
+    else {
+        return;
+    };
+    let Ok((drag, disabled)) = q_roots.get(root) else {
+        return;
+    };
+    if disabled || drag.mode != ScalarEditMode::Editing {
+        drag_start.propagate(false);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn on_scrubber_drag(
+    mut drag_ev: On<PointerDrag>,
+    q_parents: Query<&ChildOf>,
+    q_roots_marker: Query<(), With<PetalsScalarInput>>,
+    mut q_roots: Query<(
+        &PetalsScalarParts,
+        &mut ScalarInputConfig,
+        &mut ScalarDragState,
+        Has<InteractionDisabled>,
+    )>,
+    mut q_texts: Query<(&mut EditableText, &mut FieldSync, Has<InteractionDisabled>)>,
+    ui_scale: Option<Res<UiScale>>,
+    keys: Option<Res<ButtonInput<KeyCode>>>,
+    mut focus: Option<ResMut<InputFocus>>,
+    mut commands: Commands,
+) {
+    let Some(root) = find_scalar_root(drag_ev.event_target(), &q_parents, &q_roots_marker) else {
+        return;
+    };
+    let Ok((parts, mut cfg, mut drag, root_disabled)) = q_roots.get_mut(root) else {
+        return;
+    };
+    let Ok((mut editable, mut sync, text_disabled)) = q_texts.get_mut(parts.text_input) else {
+        return;
+    };
+    if root_disabled || text_disabled {
+        drag_ev.propagate(false);
+        return;
+    }
+    if drag.mode == ScalarEditMode::Editing && drag_ev.event_target() == parts.scrubber {
+        return;
+    }
+    drag_ev.propagate(false);
+
+    let scale = ui_scale.map(|s| s.0.max(0.01)).unwrap_or(1.0);
+    let dx = drag_ev.delta.x / scale;
+    let prev_abs = drag.accumulated_dx.abs();
+    drag.accumulated_dx += dx;
+    drag.max_abs_dx = drag
+        .max_abs_dx
+        .max(drag.accumulated_dx.abs())
+        .max((drag_ev.distance.x / scale).abs());
+
+    let effective_dx = if drag.mode == ScalarEditMode::Scrubbing {
+        dx
+    } else if drag.max_abs_dx >= DRAG_THRESHOLD_PX {
+        drag.mode = ScalarEditMode::Scrubbing;
+        if let Some(ref mut f) = focus
+            && f.get() == Some(parts.text_input)
+        {
+            f.clear();
+        }
+        // Only apply movement beyond the 3px threshold on the activation tick so there is zero jump.
+        let excess = (drag.accumulated_dx.abs() - DRAG_THRESHOLD_PX.max(prev_abs)).max(0.0);
+        excess * drag.accumulated_dx.signum()
+    } else {
+        return;
+    };
+
+    let (shift, coarse) = modifier_flags(keys.as_deref());
+    let mult = scalar_modifier_multiplier(shift, coarse);
+    let unit_step = effective_scalar_unit_step(cfg.allow_float, cfg.min, cfg.max, cfg.step);
+    let step_per_px = unit_step / PIXELS_PER_UNIT_STEP;
+    drag.value_offset += (effective_dx as f64) * step_per_px * mult;
+
+    let scrubbed = compute_scalar_drag_value(
+        drag.drag_start_value,
+        drag.value_offset,
+        cfg.allow_float,
+        cfg.min,
+        cfg.max,
+        cfg.step,
+        shift && !coarse,
+        cfg.max_decimals,
+    );
+    let formatted = format_scalar_value(
+        scrubbed,
+        cfg.allow_float,
+        cfg.min_decimals,
+        cfg.max_decimals,
+    );
+
+    cfg.validation = ValidationState::Valid;
+    cfg.fallback_value = scrubbed;
+    cfg.assigned = true;
+    seed_text_field(&mut editable, &mut sync, formatted.clone());
+
+    if drag.last_scrub_text != formatted {
+        drag.last_scrub_text.clone_from(&formatted);
+        commands.trigger(ScalarValueChange {
+            entity: root,
+            value: scrubbed,
+            formatted,
+            committed: false,
+        });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn on_scrubber_drag_end(
+    mut drag_end: On<PointerDragEnd>,
+    q_parents: Query<&ChildOf>,
+    q_roots_marker: Query<(), With<PetalsScalarInput>>,
+    mut q_roots: Query<(
+        &PetalsScalarParts,
+        &mut ScalarInputConfig,
+        &mut ScalarDragState,
+        Has<InteractionDisabled>,
+    )>,
+    mut q_texts: Query<(&mut EditableText, &mut FieldSync)>,
+    keys: Option<Res<ButtonInput<KeyCode>>>,
+    mut commands: Commands,
+) {
+    let Some(root) = find_scalar_root(drag_end.event_target(), &q_parents, &q_roots_marker) else {
+        return;
+    };
+    let Ok((parts, mut cfg, mut drag, disabled)) = q_roots.get_mut(root) else {
+        return;
+    };
+    if disabled {
+        drag.mode = ScalarEditMode::Idle;
+        drag_end.propagate(false);
+        return;
+    }
+    if drag.mode == ScalarEditMode::Scrubbing {
+        drag_end.propagate(false);
+        let (shift, coarse) = modifier_flags(keys.as_deref());
+        let final_val = compute_scalar_drag_value(
+            drag.drag_start_value,
+            drag.value_offset,
+            cfg.allow_float,
+            cfg.min,
+            cfg.max,
+            cfg.step,
+            shift && !coarse,
+            cfg.max_decimals,
+        );
+        let formatted = format_scalar_value(
+            final_val,
+            cfg.allow_float,
+            cfg.min_decimals,
+            cfg.max_decimals,
+        );
+        cfg.validation = ValidationState::Valid;
+        cfg.fallback_value = final_val;
+        if let Ok((mut editable, mut sync)) = q_texts.get_mut(parts.text_input) {
+            seed_text_field(&mut editable, &mut sync, formatted.clone());
+        }
+        drag.mode = ScalarEditMode::Idle;
+        commands.trigger(ScalarValueChange {
+            entity: root,
+            value: final_val,
+            formatted,
+            committed: true,
+        });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn on_scrubber_release(
+    mut release: On<PointerRelease>,
+    q_parents: Query<&ChildOf>,
+    q_roots_marker: Query<(), With<PetalsScalarInput>>,
+    mut q_roots: Query<(
+        &PetalsScalarParts,
+        &mut ScalarInputConfig,
+        &mut ScalarDragState,
+        Has<InteractionDisabled>,
+    )>,
+    mut q_texts: Query<(&mut EditableText, &mut FieldSync, Has<InteractionDisabled>)>,
+    keys: Option<Res<ButtonInput<KeyCode>>>,
+    mut focus: Option<ResMut<InputFocus>>,
+    mut commands: Commands,
+) {
+    if release.button != PointerButton::Primary {
+        return;
+    }
+    let Some(root) = find_scalar_root(release.event_target(), &q_parents, &q_roots_marker) else {
+        return;
+    };
+    let Ok((parts, mut cfg, mut drag, root_disabled)) = q_roots.get_mut(root) else {
+        return;
+    };
+    let Ok((mut editable, mut sync, text_disabled)) = q_texts.get_mut(parts.text_input) else {
+        return;
+    };
+    if root_disabled || text_disabled {
+        drag.mode = ScalarEditMode::Idle;
+        release.propagate(false);
+        return;
+    }
+
+    match drag.mode {
+        ScalarEditMode::Editing => {
+            // Clicking the prefix badge while already editing keeps focus in text_input.
+        }
+        ScalarEditMode::Scrubbing => {
+            // Finalize scrub if PointerRelease arrived without PointerDragEnd.
+            release.propagate(false);
+            let (shift, coarse) = modifier_flags(keys.as_deref());
+            let final_val = compute_scalar_drag_value(
+                drag.drag_start_value,
+                drag.value_offset,
+                cfg.allow_float,
+                cfg.min,
+                cfg.max,
+                cfg.step,
+                shift && !coarse,
+                cfg.max_decimals,
+            );
+            let formatted = format_scalar_value(
+                final_val,
+                cfg.allow_float,
+                cfg.min_decimals,
+                cfg.max_decimals,
+            );
+            cfg.validation = ValidationState::Valid;
+            cfg.fallback_value = final_val;
+            seed_text_field(&mut editable, &mut sync, formatted.clone());
+            drag.mode = ScalarEditMode::Idle;
+            commands.trigger(ScalarValueChange {
+                entity: root,
+                value: final_val,
+                formatted,
+                committed: true,
+            });
+        }
+        ScalarEditMode::PressPending | ScalarEditMode::Idle => {
+            // Movement stayed strictly below DRAG_THRESHOLD_PX (|dx| < 3px): enter keyboard editing!
+            release.propagate(false);
+            if drag.max_abs_dx < DRAG_THRESHOLD_PX {
+                enter_keyboard_edit_mode(
+                    &mut drag,
+                    &mut editable,
+                    parts,
+                    focus.as_deref_mut(),
+                    &mut commands,
+                );
+            } else {
+                drag.mode = ScalarEditMode::Idle;
+            }
+        }
+    }
+}
+
+fn on_scrubber_drag_cancel(
+    mut cancel: On<PointerCancel>,
+    q_parents: Query<&ChildOf>,
+    q_roots_marker: Query<(), With<PetalsScalarInput>>,
+    mut q_roots: Query<(
+        &PetalsScalarParts,
+        &mut ScalarInputConfig,
+        &mut ScalarDragState,
+    )>,
+    mut q_texts: Query<(&mut EditableText, &mut FieldSync)>,
+    mut commands: Commands,
+) {
+    let Some(root) = find_scalar_root(cancel.event_target(), &q_parents, &q_roots_marker) else {
+        return;
+    };
+    let Ok((parts, mut cfg, mut drag)) = q_roots.get_mut(root) else {
+        return;
+    };
+    cancel.propagate(false);
+    if drag.mode == ScalarEditMode::Scrubbing {
+        let restored = drag.pre_edit_text.clone();
+        if let Ok((mut editable, mut sync)) = q_texts.get_mut(parts.text_input) {
+            seed_text_field(&mut editable, &mut sync, restored.clone());
+        }
+        cfg.validation = validate_scalar_text(&restored, cfg.allow_float, cfg.min, cfg.max);
+        cfg.fallback_value = drag.drag_start_value;
+        drag.mode = ScalarEditMode::Idle;
+        commands.trigger(ScalarEditCancelled {
+            entity: root,
+            restored_text: restored,
+        });
+    } else if drag.mode == ScalarEditMode::PressPending {
+        drag.mode = ScalarEditMode::Idle;
+    }
+}
+
+fn enter_keyboard_edit_mode(
+    drag: &mut ScalarDragState,
+    editable: &mut EditableText,
+    parts: &PetalsScalarParts,
+    focus: Option<&mut InputFocus>,
+    commands: &mut Commands,
+) {
+    drag.mode = ScalarEditMode::Editing;
+    drag.pre_edit_text = editable.value().to_string();
+    drag.cancel_pending = false;
+
+    commands.entity(parts.scrubber).insert(Pickable::IGNORE);
+    commands.entity(parts.text_input).insert((
+        TextReadWriteMode::Editable,
+        EntityCursor::System(SystemCursorIcon::Text),
+    ));
+    editable.queue_edit(TextEdit::SelectAll);
+    if let Some(f) = focus {
+        f.set(parts.text_input, FocusCause::Navigated);
+    }
+}
+
+fn exit_keyboard_edit_mode(
+    drag: &mut ScalarDragState,
+    parts: &PetalsScalarParts,
+    disabled: bool,
+    commands: &mut Commands,
+) {
+    drag.mode = ScalarEditMode::Idle;
+    let cursor = EntityCursor::System(if disabled {
+        SystemCursorIcon::NotAllowed
+    } else {
+        SystemCursorIcon::EwResize
+    });
+    commands
+        .entity(parts.scrubber)
+        .insert((Pickable::default(), cursor.clone()));
+    commands.entity(parts.text_input).insert((
+        if disabled {
+            TextReadWriteMode::ReadOnly
+        } else {
+            TextReadWriteMode::Static
+        },
+        cursor,
+    ));
+}
+
+fn on_scalar_focus_gained(
+    gained: On<FocusGained>,
+    q_parents: Query<&ChildOf>,
+    mut q_roots: Query<(
+        &PetalsScalarParts,
+        &mut ScalarDragState,
+        Has<InteractionDisabled>,
+    )>,
+    q_texts: Query<(&EditableText, Has<InteractionDisabled>)>,
+    mut focus: Option<ResMut<InputFocus>>,
+    mut commands: Commands,
+) {
+    let text_ent = gained.event_target();
+    let Ok(&ChildOf(root)) = q_parents.get(text_ent) else {
+        return;
+    };
+    let Ok((parts, mut drag, root_disabled)) = q_roots.get_mut(root) else {
+        return;
+    };
+    let Ok((editable, text_disabled)) = q_texts.get(text_ent) else {
+        return;
+    };
+    if root_disabled || text_disabled {
+        if let Some(ref mut f) = focus {
+            f.clear();
+        }
+        return;
+    }
+    if drag.mode != ScalarEditMode::Scrubbing && drag.mode != ScalarEditMode::Editing {
+        drag.mode = ScalarEditMode::Editing;
+        drag.pre_edit_text = editable.value().to_string();
+        drag.cancel_pending = false;
+        commands.entity(parts.scrubber).insert(Pickable::IGNORE);
+        commands.entity(parts.text_input).insert((
+            TextReadWriteMode::Editable,
+            EntityCursor::System(SystemCursorIcon::Text),
+        ));
+    }
+}
+
+fn on_scalar_focus_lost(
+    lost: On<FocusLost>,
+    q_parents: Query<&ChildOf>,
+    mut q_roots: Query<(
+        &PetalsScalarParts,
+        &mut ScalarInputConfig,
+        &mut ScalarDragState,
+        Has<InteractionDisabled>,
+    )>,
+    mut q_texts: Query<(&mut EditableText, &mut FieldSync, Has<InteractionDisabled>)>,
+    mut commands: Commands,
+) {
+    let text_ent = lost.event_target();
+    let Ok(&ChildOf(root)) = q_parents.get(text_ent) else {
+        return;
+    };
+    let Ok((parts, mut cfg, mut drag, root_disabled)) = q_roots.get_mut(root) else {
+        return;
+    };
+    let Ok((mut editable, mut sync, text_disabled)) = q_texts.get_mut(text_ent) else {
+        return;
+    };
+    let disabled = root_disabled || text_disabled;
+
+    if drag.cancel_pending {
+        drag.cancel_pending = false;
+        exit_keyboard_edit_mode(&mut drag, parts, disabled, &mut commands);
+        return;
+    }
+
+    if drag.mode == ScalarEditMode::Editing {
+        commit_keyboard_edit_if_valid(
+            root,
+            parts,
+            &mut cfg,
+            &mut drag,
+            &mut editable,
+            &mut sync,
+            disabled,
+            false,
+            &mut commands,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn on_scalar_focused_key(
+    mut key_ev: On<FocusedInput<KeyboardInput>>,
+    q_parents: Query<&ChildOf>,
+    mut q_roots: Query<(
+        &PetalsScalarParts,
+        &mut ScalarInputConfig,
+        &mut ScalarDragState,
+        Has<InteractionDisabled>,
+    )>,
+    mut q_texts: Query<(&mut EditableText, &mut FieldSync, Has<InteractionDisabled>)>,
+    keys: Option<Res<ButtonInput<KeyCode>>>,
+    mut focus: Option<ResMut<InputFocus>>,
+    mut overlay_stack: Option<ResMut<super::overlay::OverlayStack>>,
+    mut commands: Commands,
+) {
+    if key_ev.input.state != ButtonState::Pressed {
+        return;
+    }
+    let text_ent = key_ev.event_target();
+    let Ok(&ChildOf(root)) = q_parents.get(text_ent) else {
+        return;
+    };
+    let Ok((parts, mut cfg, mut drag, root_disabled)) = q_roots.get_mut(root) else {
+        return;
+    };
+    let Ok((mut editable, mut sync, text_disabled)) = q_texts.get_mut(text_ent) else {
+        return;
+    };
+    let disabled = root_disabled || text_disabled;
+    if disabled {
+        return;
+    }
+
+    let key_code = key_ev.input.key_code;
+    if !key_ev.input.repeat
+        && let Some(pos) = drag
+            .button_fallback_keys_held
+            .iter()
+            .position(|k| *k == key_code)
+    {
+        drag.button_fallback_keys_held.remove(pos);
+        key_ev.propagate(false);
+        return;
+    }
+
+    let mark_focused_handled = |drag: &mut ScalarDragState, code: KeyCode| {
+        if !drag.focused_keys_handled_this_frame.contains(&code) {
+            drag.focused_keys_handled_this_frame.push(code);
+        }
+    };
+
+    match key_code {
+        KeyCode::Enter | KeyCode::NumpadEnter => {
+            mark_focused_handled(&mut drag, KeyCode::Enter);
+            mark_focused_handled(&mut drag, KeyCode::NumpadEnter);
+            key_ev.propagate(false);
+            let committed_ok = commit_keyboard_edit_if_valid(
+                root,
+                parts,
+                &mut cfg,
+                &mut drag,
+                &mut editable,
+                &mut sync,
+                disabled,
+                true,
+                &mut commands,
+            );
+            if committed_ok
+                && let Some(ref mut f) = focus
+                && f.get() == Some(text_ent)
+            {
+                f.clear();
+            }
+        }
+        KeyCode::Escape => {
+            mark_focused_handled(&mut drag, KeyCode::Escape);
+            if let Some(ref mut stack) = overlay_stack {
+                stack.escape_consumed_by_control = true;
+            }
+            key_ev.propagate(false);
+            cancel_keyboard_edit(
+                root,
+                parts,
+                &mut cfg,
+                &mut drag,
+                &mut editable,
+                &mut sync,
+                disabled,
+                focus.as_deref_mut(),
+                &mut commands,
+            );
+        }
+        KeyCode::ArrowUp | KeyCode::ArrowDown => {
+            mark_focused_handled(&mut drag, key_code);
+            let dir = if key_code == KeyCode::ArrowUp {
+                1.0
+            } else {
+                -1.0
+            };
+            if step_scalar_by_arrow(
+                root,
+                &mut cfg,
+                &mut editable,
+                &mut sync,
+                dir,
+                keys.as_deref(),
+                &mut commands,
+            ) {
+                // Keep `pre_edit_text` synced to the newly committed arrow-stepped value so a
+                // subsequent Escape or blur preserves the committed step.
+                drag.pre_edit_text = editable.value().to_string();
+                key_ev.propagate(false);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Handles `ButtonInput<KeyCode>` (`Enter`, `Escape`, `ArrowUp`, `ArrowDown`) as a headless
+/// fallback ONLY when `FocusedInput<KeyboardInput>` did not already process the key in the current
+/// frame, plus programmatic `InputFocus` transitions.
+#[allow(clippy::too_many_arguments)]
+fn sync_scalar_keyboard_and_focus_system(
+    keys: Option<Res<ButtonInput<KeyCode>>>,
+    mut focus: Option<ResMut<InputFocus>>,
+    mut overlay_stack: Option<ResMut<super::overlay::OverlayStack>>,
+    mut q_roots: Query<(
+        Entity,
+        &PetalsScalarParts,
+        &mut ScalarInputConfig,
+        &mut ScalarDragState,
+        Has<InteractionDisabled>,
+    )>,
+    mut q_texts: Query<(&mut EditableText, &mut FieldSync, Has<InteractionDisabled>)>,
+    mut commands: Commands,
+) {
+    let focused_ent = focus.as_ref().and_then(|f| f.get());
+
+    for (root, parts, mut cfg, mut drag, root_disabled) in &mut q_roots {
+        if let Some(ref k) = keys {
+            drag.button_fallback_keys_held
+                .retain(|code| k.pressed(*code) && !k.just_pressed(*code));
+        } else {
+            drag.button_fallback_keys_held.clear();
+        }
+        let handled_via_focused = std::mem::take(&mut drag.focused_keys_handled_this_frame);
+
+        let Ok((mut editable, mut sync, text_disabled)) = q_texts.get_mut(parts.text_input) else {
+            continue;
+        };
+        let disabled = root_disabled || text_disabled;
+        let is_focused = focused_ent == Some(parts.text_input);
+
+        if is_focused && !disabled && drag.mode == ScalarEditMode::Idle {
+            // Programmatic focus or Tab navigation without FocusGained observer firing yet.
+            drag.mode = ScalarEditMode::Editing;
+            drag.pre_edit_text = editable.value().to_string();
+            drag.cancel_pending = false;
+            commands.entity(parts.scrubber).insert(Pickable::IGNORE);
+            commands.entity(parts.text_input).insert((
+                TextReadWriteMode::Editable,
+                EntityCursor::System(SystemCursorIcon::Text),
+            ));
+        } else if !is_focused && drag.mode == ScalarEditMode::Editing {
+            if drag.cancel_pending {
+                drag.cancel_pending = false;
+                exit_keyboard_edit_mode(&mut drag, parts, disabled, &mut commands);
+            } else {
+                commit_keyboard_edit_if_valid(
+                    root,
+                    parts,
+                    &mut cfg,
+                    &mut drag,
+                    &mut editable,
+                    &mut sync,
+                    disabled,
+                    false,
+                    &mut commands,
+                );
+            }
+            continue;
+        }
+
+        if !is_focused || disabled {
+            if drag.mode == ScalarEditMode::Scrubbing
+                && !disabled
+                && !handled_via_focused.contains(&KeyCode::Escape)
+                && keys.as_ref().is_some_and(|k| k.just_pressed(KeyCode::Escape))
+            {
+                if let Some(ref mut stack) = overlay_stack {
+                    stack.escape_consumed_by_control = true;
+                }
+                let restored = drag.pre_edit_text.clone();
+                seed_text_field(&mut editable, &mut sync, restored.clone());
+                cfg.validation =
+                    validate_scalar_text(&restored, cfg.allow_float, cfg.min, cfg.max);
+                cfg.fallback_value = drag.drag_start_value;
+                drag.mode = ScalarEditMode::Idle;
+                commands.trigger(ScalarEditCancelled {
+                    entity: root,
+                    restored_text: restored,
+                });
+            }
+            continue;
+        }
+        let Some(ref k) = keys else {
+            continue;
+        };
+
+        if k.just_pressed(KeyCode::Escape) && !handled_via_focused.contains(&KeyCode::Escape) {
+            drag.button_fallback_keys_held.push(KeyCode::Escape);
+            if let Some(ref mut stack) = overlay_stack {
+                stack.escape_consumed_by_control = true;
+            }
+            cancel_keyboard_edit(
+                root,
+                parts,
+                &mut cfg,
+                &mut drag,
+                &mut editable,
+                &mut sync,
+                disabled,
+                focus.as_deref_mut(),
+                &mut commands,
+            );
+        } else if (k.just_pressed(KeyCode::Enter) || k.just_pressed(KeyCode::NumpadEnter))
+            && !handled_via_focused.contains(&KeyCode::Enter)
+            && !handled_via_focused.contains(&KeyCode::NumpadEnter)
+        {
+            if k.just_pressed(KeyCode::Enter) {
+                drag.button_fallback_keys_held.push(KeyCode::Enter);
+            }
+            if k.just_pressed(KeyCode::NumpadEnter) {
+                drag.button_fallback_keys_held.push(KeyCode::NumpadEnter);
+            }
+            let committed_ok = commit_keyboard_edit_if_valid(
+                root,
+                parts,
+                &mut cfg,
+                &mut drag,
+                &mut editable,
+                &mut sync,
+                disabled,
+                true,
+                &mut commands,
+            );
+            if committed_ok
+                && let Some(ref mut f) = focus
+                && f.get() == Some(parts.text_input)
+            {
+                f.clear();
+            }
+        } else if k.just_pressed(KeyCode::ArrowUp)
+            && !handled_via_focused.contains(&KeyCode::ArrowUp)
+        {
+            drag.button_fallback_keys_held.push(KeyCode::ArrowUp);
+            if step_scalar_by_arrow(
+                root,
+                &mut cfg,
+                &mut editable,
+                &mut sync,
+                1.0,
+                Some(k.as_ref()),
+                &mut commands,
+            ) {
+                drag.pre_edit_text = editable.value().to_string();
+            }
+        } else if k.just_pressed(KeyCode::ArrowDown)
+            && !handled_via_focused.contains(&KeyCode::ArrowDown)
+        {
+            drag.button_fallback_keys_held.push(KeyCode::ArrowDown);
+            if step_scalar_by_arrow(
+                root,
+                &mut cfg,
+                &mut editable,
+                &mut sync,
+                -1.0,
+                Some(k.as_ref()),
+                &mut commands,
+            ) {
+                drag.pre_edit_text = editable.value().to_string();
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn commit_keyboard_edit_if_valid(
+    root: Entity,
+    parts: &PetalsScalarParts,
+    cfg: &mut ScalarInputConfig,
+    drag: &mut ScalarDragState,
+    editable: &mut EditableText,
+    sync: &mut FieldSync,
+    disabled: bool,
+    explicit_enter: bool,
+    commands: &mut Commands,
+) -> bool {
+    let raw = editable.value().to_string();
+    let trimmed = raw.trim().to_string();
+    let validation = validate_scalar_text(&trimmed, cfg.allow_float, cfg.min, cfg.max);
+    cfg.validation = validation.clone();
+
+    if validation == ValidationState::Valid
+        && let Some(parsed) = parse_scalar_text(&trimmed, cfg.allow_float)
+    {
+        let changed = trimmed != drag.pre_edit_text;
+        cfg.fallback_value = parsed;
+        cfg.assigned = !trimmed.is_empty();
+        if raw != trimmed {
+            seed_text_field(editable, sync, trimmed.clone());
+        } else {
+            sync.last_committed.clone_from(&trimmed);
+        }
+        drag.pre_edit_text.clone_from(&trimmed);
+        exit_keyboard_edit_mode(drag, parts, disabled, commands);
+        if changed || explicit_enter {
+            commands.trigger(ScalarValueChange {
+                entity: root,
+                value: parsed,
+                formatted: trimmed,
+                committed: true,
+            });
+        }
+        true
+    } else {
+        if !explicit_enter {
+            // Blur while draft is invalid/incomplete (§7.2): restore the last committed valid
+            // text/value cleanly and notify listeners to roll back any live preview transaction!
+            let restored = drag.pre_edit_text.clone();
+            let draft_changed = raw != restored;
+            seed_text_field(editable, sync, restored.clone());
+            cfg.validation = validate_scalar_text(&restored, cfg.allow_float, cfg.min, cfg.max);
+            if let Some(prev_num) = parse_scalar_text(&restored, cfg.allow_float) {
+                cfg.fallback_value = prev_num;
+            }
+            cfg.assigned = !restored.trim().is_empty();
+            exit_keyboard_edit_mode(drag, parts, disabled, commands);
+            if draft_changed {
+                commands.trigger(ScalarEditCancelled {
+                    entity: root,
+                    restored_text: restored,
+                });
+            }
+        }
+        false
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cancel_keyboard_edit(
+    root: Entity,
+    parts: &PetalsScalarParts,
+    cfg: &mut ScalarInputConfig,
+    drag: &mut ScalarDragState,
+    editable: &mut EditableText,
+    sync: &mut FieldSync,
+    disabled: bool,
+    focus: Option<&mut InputFocus>,
+    commands: &mut Commands,
+) {
+    let restored = drag.pre_edit_text.clone();
+    drag.cancel_pending = true;
+    seed_text_field(editable, sync, restored.clone());
+    cfg.validation = validate_scalar_text(&restored, cfg.allow_float, cfg.min, cfg.max);
+    cfg.assigned = !restored.trim().is_empty();
+    exit_keyboard_edit_mode(drag, parts, disabled, commands);
+    if let Some(f) = focus
+        && f.get() == Some(parts.text_input)
+    {
+        f.clear();
+    }
+    commands.trigger(ScalarEditCancelled {
+        entity: root,
+        restored_text: restored,
+    });
+}
+
+fn step_scalar_by_arrow(
+    root: Entity,
+    cfg: &mut ScalarInputConfig,
+    editable: &mut EditableText,
+    sync: &mut FieldSync,
+    direction: f64,
+    keys: Option<&ButtonInput<KeyCode>>,
+    commands: &mut Commands,
+) -> bool {
+    let current_raw = editable.value().to_string();
+    let Some(current) = parse_scalar_text(&current_raw, cfg.allow_float) else {
+        return false;
+    };
+    let (shift, coarse) = modifier_flags(keys);
+    let mult = scalar_modifier_multiplier(shift, coarse);
+    let step = effective_scalar_unit_step(cfg.allow_float, cfg.min, cfg.max, cfg.step);
+    let next = compute_scalar_drag_value(
+        current,
+        direction * step * mult,
+        cfg.allow_float,
+        cfg.min,
+        cfg.max,
+        cfg.step,
+        shift && !coarse,
+        cfg.max_decimals,
+    );
+    let formatted = format_scalar_value(next, cfg.allow_float, cfg.min_decimals, cfg.max_decimals);
+    cfg.validation = ValidationState::Valid;
+    cfg.fallback_value = next;
+    cfg.assigned = true;
+    seed_text_field(editable, sync, formatted.clone());
+    commands.trigger(ScalarValueChange {
+        entity: root,
+        value: next,
+        formatted,
+        committed: true,
+    });
+    true
+}
+
+fn on_scalar_text_edited(
+    ev: On<TextEditChange>,
+    q_parents: Query<&ChildOf>,
+    mut q_roots: Query<(&mut ScalarInputConfig, &ScalarDragState), With<PetalsScalarInput>>,
+    mut q_texts: Query<(&EditableText, &mut FieldSync)>,
+    focus: Option<Res<InputFocus>>,
+    mut commands: Commands,
+) {
+    let text_ent = ev.event_target();
+    let Ok(&ChildOf(root)) = q_parents.get(text_ent) else {
+        return;
+    };
+    let Ok((mut cfg, drag)) = q_roots.get_mut(root) else {
+        return;
+    };
+    if drag.mode == ScalarEditMode::Scrubbing || drag.cancel_pending {
+        return;
+    }
+    let Ok((editable, mut sync)) = q_texts.get_mut(text_ent) else {
+        return;
+    };
+    if editable.is_composing() {
+        return;
+    }
+    let current = editable.value().to_string();
+    if sync.pending_seed.take().as_ref() == Some(&current) {
+        return;
+    }
+    let is_focused = focus
+        .as_ref()
+        .and_then(|f| f.get())
+        .is_some_and(|f| f == text_ent);
+    if !is_focused && drag.mode != ScalarEditMode::Editing {
+        return;
+    }
+    if current == sync.last_committed {
+        return;
+    }
+    sync.last_committed.clone_from(&current);
+
+    let validation = validate_scalar_text(current.trim(), cfg.allow_float, cfg.min, cfg.max);
+    cfg.validation = validation.clone();
+    cfg.assigned = !current.trim().is_empty();
+    commands.trigger(ScalarDraftChanged {
+        entity: root,
+        text: current,
+        validation,
+    });
+}
+
+fn modifier_flags(keys: Option<&ButtonInput<KeyCode>>) -> (bool, bool) {
+    let Some(k) = keys else {
+        return (false, false);
+    };
+    let shift = k.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]);
+    let coarse = k.any_pressed([
+        KeyCode::AltLeft,
+        KeyCode::AltRight,
+        KeyCode::ControlLeft,
+        KeyCode::ControlRight,
+    ]);
+    (shift, coarse)
+}
+
+pub(super) struct PetalsScalarInputPlugin;
+
+impl Plugin for PetalsScalarInputPlugin {
+    fn build(&self, app: &mut App) {
+        app.add_observer(on_init_scalar_scene_seed)
+            .add_systems(
+                Update,
+                (
+                    ensure_scalar_parts_system,
+                    sync_scalar_keyboard_and_focus_system,
+                )
+                    .chain()
+                    .before(PetalsOverlaySystems::Escape),
+            )
+            .add_systems(
+                PostUpdate,
+                update_scalar_input_styles
+                    .in_set(PetalsThemeSystems::ApplyWidgetStyles)
+                    .before(UiSystems::Prepare),
+            );
+    }
+}
+
+#[allow(clippy::type_complexity)]
+fn update_scalar_input_styles(
+    palette: Res<PetalsPalette>,
+    focus: Option<Res<InputFocus>>,
+    mut q_roots: Query<
+        (
+            Entity,
+            &PetalsScalarParts,
+            &ScalarInputConfig,
+            &ScalarDragState,
+            &Hovered,
+            Has<InteractionDisabled>,
+            &mut BackgroundColor,
+            &mut BorderColor,
+            Has<PetalsThemeLocked>,
+        ),
+        With<PetalsScalarInput>,
+    >,
+    q_changed: Query<
+        Entity,
+        (
+            With<PetalsScalarInput>,
+            Or<(
+                Added<PetalsScalarInput>,
+                Added<PetalsScalarParts>,
+                Changed<ScalarInputConfig>,
+                Changed<ScalarDragState>,
+                Changed<Hovered>,
+                Added<InteractionDisabled>,
+            )>,
+        ),
+    >,
+    mut removed_disabled: RemovedComponents<InteractionDisabled>,
+    mut q_text_styles: Query<
+        (
+            &mut TextColor,
+            &mut TextCursorStyle,
+            Has<InteractionDisabled>,
+        ),
+        (With<PetalsScalarText>, Without<ScalarPlaceholderLabel>, Without<ScalarSuffixLabel>),
+    >,
+    mut q_placeholder_colors: Query<
+        &mut TextColor,
+        (With<ScalarPlaceholderLabel>, Without<PetalsScalarText>, Without<ScalarSuffixLabel>),
+    >,
+    q_prefix_containers: Query<&Children, With<ScalarPrefixLabel>>,
+    mut q_prefix_texts: Query<
+        &mut TextColor,
+        (
+            With<ScalarPrefixText>,
+            Without<PetalsScalarText>,
+            Without<ScalarPlaceholderLabel>,
+        ),
+    >,
+    mut q_suffix_colors: Query<
+        (&Children, Has<ScalarSuffixLabel>),
+        With<ScalarSuffixLabel>,
+    >,
+    mut q_plain_text_colors: Query<
+        &mut TextColor,
+        (
+            Without<PetalsScalarText>,
+            Without<ScalarPlaceholderLabel>,
+            Without<ScalarPrefixText>,
+            Without<PetalsThemeLocked>,
+        ),
+    >,
+    mut commands: Commands,
+) {
+    let palette_changed = palette.is_changed();
+    let focus_changed = focus.as_ref().is_some_and(|f| f.is_changed());
+    let focused_ent = focus.as_ref().and_then(|f| f.get());
+
+    let mut dirty = HashSet::new();
+    if !palette_changed && !focus_changed {
+        for e in &q_changed {
+            dirty.insert(e);
+        }
+        for e in removed_disabled.read() {
+            dirty.insert(e);
+        }
+        if dirty.is_empty() {
+            return;
+        }
+    } else {
+        removed_disabled.clear();
+    }
+
+    for (entity, parts, cfg, drag, hovered, root_disabled, mut bg, mut border, locked) in
+        &mut q_roots
+    {
+        if !palette_changed && !focus_changed && !dirty.contains(&entity) {
+            continue;
+        }
+
+        let text_disabled = q_text_styles
+            .get(parts.text_input)
+            .is_ok_and(|(_, _, d)| d);
+        let disabled = root_disabled || text_disabled;
+        let is_focused =
+            focused_ent == Some(parts.text_input) || drag.mode == ScalarEditMode::Editing;
+        let is_scrubbing = drag.mode == ScalarEditMode::Scrubbing;
+
+        let next_bg = if disabled {
+            palette.input_bg.with_alpha(0.6)
+        } else if is_scrubbing {
+            palette.hover
+        } else {
+            palette.input_bg
+        };
+        if bg.0 != next_bg {
+            bg.0 = next_bg;
+        }
+
+        if !locked {
+            let border_col = resolve_scalar_border(
+                &palette,
+                &cfg.validation,
+                is_focused || is_scrubbing,
+                hovered.0,
+                cfg.assigned,
+                disabled,
+            );
+            let next_border = BorderColor::all(border_col);
+            if *border != next_border {
+                *border = next_border;
+            }
+        }
+
+        if let Ok((mut text_color, mut cursor_style, _)) = q_text_styles.get_mut(parts.text_input) {
+            let expected_ink = if disabled {
+                palette.input_text_disabled
+            } else {
+                palette.input_text
+            };
+            if text_color.0 != expected_ink {
+                text_color.0 = expected_ink;
+            }
+            cursor_style.color = palette.input_cursor;
+            cursor_style.selection_color = palette.input_selection;
+            cursor_style.unfocused_selection_color = palette.input_selection_unfocused;
+        }
+
+        if let Ok(mut ph_color) = q_placeholder_colors.get_mut(parts.placeholder)
+            && ph_color.0 != palette.text_placeholder
+        {
+            ph_color.0 = palette.text_placeholder;
+        }
+
+        if let Ok((suffix_children, _)) = q_suffix_colors.get_mut(parts.suffix) {
+            for child in suffix_children.iter() {
+                if let Ok(mut c) = q_plain_text_colors.get_mut(child)
+                    && c.0 != palette.text_muted
+                {
+                    c.0 = palette.text_muted;
+                }
+            }
+        }
+
+        if let Ok(prefix_children) = q_prefix_containers.get(parts.prefix) {
+            let expected_prefix_ink = cfg.prefix_accent.unwrap_or(palette.text_muted);
+            for child in prefix_children.iter() {
+                if let Ok(mut c) = q_prefix_texts.get_mut(child)
+                    && c.0 != expected_prefix_ink
+                {
+                    c.0 = expected_prefix_ink;
+                }
+            }
+        }
+
+        let idle_cursor = EntityCursor::System(if disabled {
+            SystemCursorIcon::NotAllowed
+        } else {
+            SystemCursorIcon::EwResize
+        });
+        commands.entity(parts.prefix).insert(idle_cursor.clone());
+        if drag.mode != ScalarEditMode::Editing {
+            commands
+                .entity(parts.scrubber)
+                .insert((Pickable::default(), idle_cursor.clone()));
+            commands.entity(parts.text_input).insert((
+                if disabled {
+                    TextReadWriteMode::ReadOnly
+                } else {
+                    TextReadWriteMode::Static
+                },
+                idle_cursor,
+            ));
+        }
+    }
+}

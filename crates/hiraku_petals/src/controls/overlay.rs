@@ -55,6 +55,10 @@ pub struct OverlayStack {
     pub entries: Vec<OverlayEntry>,
     pub next_seq: u64,
     pub escaped_this_frame: bool,
+    /// Set by focused inner controls (e.g. `PetalsScalarInput` or `PetalsColorPanel` active drag/hex
+    /// edit) when they consume `Escape` earlier in the frame so `escape_overlays` does not also
+    /// dismiss the enclosing popover on the same key press.
+    pub escape_consumed_by_control: bool,
 }
 
 impl OverlayStack {
@@ -122,9 +126,14 @@ pub fn escape_overlays(
     mut commands: Commands,
 ) {
     stack.escaped_this_frame = false;
+    let consumed_by_inner = std::mem::take(&mut stack.escape_consumed_by_control);
     stack
         .entries
         .retain(|entry| entities.contains(entry.entity));
+    if consumed_by_inner {
+        stack.escaped_this_frame = true;
+        return;
+    }
     if keys.is_some_and(|k| k.just_pressed(KeyCode::Escape))
         && let Some(entity) = stack.top()
     {

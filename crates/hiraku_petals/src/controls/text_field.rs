@@ -11,7 +11,7 @@ use super::helpers::{frame, label, visible, widget_font};
 use crate::theme::{BODY_SIZE, GAP, TextToken, WidgetStyle};
 
 /// Tracks last committed value and pending programmatic seeds to avoid echo loops.
-#[derive(Component, Clone, Debug)]
+#[derive(Component, Clone, Debug, Default)]
 pub struct FieldSync {
     pub last_committed: String,
     pub pending_seed: Option<String>,
