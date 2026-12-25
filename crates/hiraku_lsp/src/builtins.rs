@@ -70,6 +70,32 @@ pub fn core_builtin_file() -> BuiltinLibraryFile {
     )
 }
 
+/// Returns the declared associated type names of a bundled `core.hks` protocol (if any).
+pub(crate) fn core_protocol_associated_types(protocol_name: &str) -> &'static [String] {
+    static CORE_PROTOCOLS: std::sync::LazyLock<BTreeMap<String, Vec<String>>> =
+        std::sync::LazyLock::new(|| {
+            let mut map = BTreeMap::new();
+            let tree = SyntaxTree::parse(hiraku_script::CORE_STDLIB_SOURCE);
+            if let Some(ast) = &tree.ast {
+                for stmt in &ast.statements {
+                    if let Stmt::Protocol {
+                        name,
+                        associated_types,
+                        ..
+                    } = stmt
+                        && !associated_types.is_empty()
+                    {
+                        map.insert(name.clone(), associated_types.clone());
+                    }
+                }
+            }
+            map
+        });
+    CORE_PROTOCOLS
+        .get(protocol_name)
+        .map_or(&[], Vec::as_slice)
+}
+
 /// Maps a fluent constructor identifier to its primary builder/handle type name for `Go to Definition`.
 pub(crate) fn fluent_constructor_builder_type(callee: &str) -> Option<&'static str> {
     match callee {

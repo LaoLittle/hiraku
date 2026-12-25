@@ -122,7 +122,7 @@ impl Server {
                 json!({"serverInfo":{"name":"hiraku-lsp","version":env!("CARGO_PKG_VERSION")},"capabilities":{
                     "positionEncoding":"utf-16", "textDocumentSync":{"openClose":true,"change":2},
                     "documentFormattingProvider":true,"documentSymbolProvider":true,"foldingRangeProvider":true,
-                    "hoverProvider":true,
+                    "hoverProvider":true,"renameProvider":true,
                     "completionProvider":{"triggerCharacters":[".", "@"],"resolveProvider":false}
                 }}),
             );
@@ -144,6 +144,7 @@ impl Server {
                 | "textDocument/foldingRange"
                 | "textDocument/completion"
                 | "textDocument/hover"
+                | "textDocument/rename"
         ) {
             return Err((-32601, format!("method not supported: {method}")));
         }
@@ -273,6 +274,42 @@ impl Server {
                     let end = index.position(node.span.end)?;
                     (end.line > start.line).then(|| json!({"startLine":start.line,"startCharacter":start.character,"endLine":end.line,"endCharacter":end.character}))
                 }).collect()))
+            }
+            "textDocument/rename" => {
+                let uri = params["textDocument"]["uri"]
+                    .as_str()
+                    .ok_or((-32602, "missing document URI".into()))?;
+                let new_name = params["newName"]
+                    .as_str()
+                    .ok_or((-32602, "missing newName".into()))?;
+                let cursor = position(&params["position"])
+                    .and_then(|position| LineIndex::new(source).offset(position))
+                    .ok_or((-32602, "invalid UTF-16 rename position".into()))?;
+                let mut svc = LanguageService::new();
+                svc.set_host_symbols(self.completion_symbols.clone());
+                for (open_uri, open_doc) in &self.documents {
+                    svc.open_or_update(open_uri, DocumentKind::Hks, &open_doc.tree.source);
+                }
+                let Some(edits_map) = svc.rename(uri, cursor, new_name) else {
+                    return Ok(Value::Null);
+                };
+                let mut changes = serde_json::Map::new();
+                for (edit_uri, edits) in edits_map {
+                    let Some(doc) = self.documents.get(&edit_uri) else {
+                        continue;
+                    };
+                    let lsp_edits: Vec<Value> = edits
+                        .into_iter()
+                        .map(|e| {
+                            json!({
+                                "range": range(&doc.tree.source, e.span),
+                                "newText": e.new_text,
+                            })
+                        })
+                        .collect();
+                    changes.insert(edit_uri, Value::Array(lsp_edits));
+                }
+                Ok(json!({ "changes": changes }))
             }
             _ => unreachable!("supported methods checked above"),
         }

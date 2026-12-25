@@ -102,6 +102,8 @@ pub enum Intrinsic {
     FloatToInt,
     IntToFloat,
     ValueToString,
+    /// `f"{value:spec}"`: render a scalar with a validated format specifier.
+    FormatValue(crate::format_spec::FormatSpec),
 }
 
 pub struct IntrinsicDefinition {

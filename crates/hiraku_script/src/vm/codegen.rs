@@ -423,6 +423,13 @@ fn emit_function(
                     dst: register(*dst),
                     value: register(*value),
                 },
+                MirInstruction::FormatValue { dst, value, spec } => {
+                    Instruction::FormatValue(Box::new(super::FormatValueInstruction {
+                        dst: register(*dst),
+                        value: register(*value),
+                        spec: *spec,
+                    }))
+                }
                 MirInstruction::JoinStrings { dst, values } => {
                     let values = emit_register_window(
                         &mut emitted,

@@ -355,7 +355,7 @@ if false { "C" } else if true { "D" } else { "E" }: if false { "F" } else { "G" 
 }
 
 #[test]
-fn dollar_ident_string_interpolation_matches_kotlin_and_respects_escapes_and_text_policy() {
+fn brace_only_string_interpolation_treats_bare_dollar_ident_as_literal_and_respects_escapes() {
     let source_code = r###"
 global var out1: String = ""
 global var out2: String = ""
@@ -368,24 +368,23 @@ global var out8: String = ""
 global var out9: String = ""
 let name = "Alice"
 let count = 5
-let 苹果 = 5
-out1 = "Hello $name!"
-out2 = 'Count: $count'
+out1 = "Hello ${name} and $name!"
+out2 = 'Count: ${count} ($count)'
 out3 = """Raw $name ${count + 1}"""
 out4 = "一共${count}个苹果"
-out5 = "$name.txt"
+out5 = "$USD.txt"
 out6 = "Price $100"
 out7 = "Escaped \$name and \${count}"
-out8 = "Path \\$name and ${"inner $name"}"
-out9 = "一共：$苹果！"
+out8 = "Path \\${name} and ${"inner ${name} $USD"}"
+out9 = "你好$a你好"
 "###;
-    let program = crate::parse_program(source_code).expect("parse $ident interpolations");
+    let program = crate::parse_program(source_code).expect("parse ${expr} interpolations");
     let bytecode = crate::compile_with_manifest(
         &program,
         0,
         &crate::BuiltinManifest::new(Vec::<(String, crate::BuiltinId)>::new()),
     )
-    .expect("compile $ident interpolations");
+    .expect("compile ${expr} interpolations with literal bare $ident");
     let mut vm = crate::Vm::new(bytecode).expect("vm");
     while !matches!(vm.step().expect("step"), Some(crate::VmEvent::Completed(_))) {}
 
@@ -396,56 +395,40 @@ out9 = "一共：$苹果！"
             "mismatch for {key}"
         );
     };
-    expect_str("out1", "Hello Alice!");
-    expect_str("out2", "Count: 5");
-    expect_str("out3", "Raw Alice 6");
+    expect_str("out1", "Hello Alice and $name!");
+    expect_str("out2", "Count: 5 ($count)");
+    expect_str("out3", "Raw $name 6");
     expect_str("out4", "一共5个苹果");
-    expect_str("out5", "Alice.txt");
+    expect_str("out5", "$USD.txt");
     expect_str("out6", "Price $100");
     expect_str("out7", "Escaped $name and ${count}");
-    expect_str("out8", "Path \\Alice and inner Alice");
-    expect_str("out9", "一共：5！");
+    expect_str("out8", "Path \\Alice and inner Alice $USD");
+    expect_str("out9", "你好$a你好");
 
-    // Eager Unicode identifier scanning matches Kotlin: `"你好$a你好"` scans `a你好`.
-    let eager_program = crate::parse_program("let a = 1\nlet s = \"你好$a你好\"")
-        .expect("eager $ident parses");
-    let eager_err = crate::compile_with_manifest(
-        &eager_program,
-        0,
-        &crate::BuiltinManifest::new(Vec::<(String, crate::BuiltinId)>::new()),
-    )
-    .expect_err("expected unresolved identifier `a你好`");
-    assert!(
-        eager_err.iter().any(|err| err.message.contains("a你好")),
-        "expected eager identifier `a你好` in error, got: {eager_err:?}"
-    );
-
-    // HSON literal mode must NOT desugar `$ident`.
+    // HSON literal mode keeps `$name` and `${count}` inert.
     let hson = crate::hson::parse(r####".{ a: "$name", b: """$count""" }"####).expect("hson");
     let map = hson.as_map().expect("expected map");
     assert_eq!(map.get("a").and_then(|v| v.as_str()), Some("$name"));
     assert_eq!(map.get("b").and_then(|v| v.as_str()), Some("$count"));
 
-    // Translatable text policy rejects `$ident` interpolation just like `${expr}`,
-    // while allowing `$100` and escaped `\$name`.
-    let errs = errors(vec![source("story.hks", "let n = 1\nnarrate(\"count $n\")")], true);
+    // Translatable text policy rejects `${expr}` interpolation while allowing bare
+    // `$name` / `$USD` (escaped as `\$` for Typst math delimiter) without needing `\\\$`.
+    let errs = errors(vec![source("story.hks", "let n = 1\nnarrate(\"count ${n}\")")], true);
     assert!(
         errs.iter().any(|e| e.contains("read values with `#env.path`")),
-        "expected policy error for $n in TextTemplate: {errs:?}"
+        "expected policy error for ${{n}} in TextTemplate: {errs:?}"
     );
     let mut policy = ProjectLinkPolicy::default();
     policy.require_text_ids(true);
-    // In Typst rich text (`TextTemplate`), a literal `$` uses Typst's `\$` escape (`\\$` in HKS
-    // for `$100`, or `\\\$name` to escape both HKS `$ident` and Typst math `$`).
     compile_project_with_policy(
         vec![source(
             "story.hks",
-            "narrate(\"Price \\\\$100\")\nnarrate(\"Literal \\\\\\$name\")",
+            "narrate(\"Price \\\\$100\")\nnarrate(\"Literal \\\\$USD and \\\\$name\")",
         )],
         &registry().manifest(),
         &policy,
     )
-    .expect("Typst-escaped $100 and \\$name stay valid translatable text");
+    .expect("Typst-escaped \\$100, \\$USD, and \\$name stay valid translatable text without triple-escaping");
 }
 
 #[test]

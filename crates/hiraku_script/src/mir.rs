@@ -103,6 +103,12 @@ pub enum MirInstruction {
         dst: VirtualRegister,
         value: VirtualRegister,
     },
+    /// `f"{value:spec}"` interpolation with a format specifier.
+    FormatValue {
+        dst: VirtualRegister,
+        value: VirtualRegister,
+        spec: crate::format_spec::FormatSpec,
+    },
     MakeOptional {
         dst: VirtualRegister,
         value: VirtualRegister,
@@ -195,6 +201,7 @@ impl MirInstruction {
             | Self::Cast { dst, .. }
             | Self::AutoOp { dst, .. }
             | Self::ToString { dst, .. }
+            | Self::FormatValue { dst, .. }
             | Self::MakeOptional { dst, .. }
             | Self::Binary { dst, .. }
             | Self::MakeTuple { dst, .. }
@@ -233,6 +240,7 @@ impl MirInstruction {
             Self::UnaryMinus { value, .. }
             | Self::Cast { value, .. }
             | Self::ToString { value, .. }
+            | Self::FormatValue { value, .. }
             | Self::IsVariant { value, .. }
             | Self::VariantField { value, .. }
             | Self::MakeOptional { value, .. }
@@ -818,6 +826,11 @@ impl<'types> MirBuilder<'types> {
                             op: crate::BinaryOp::Equal,
                             right,
                         });
+                        Some(dst)
+                    }
+                    crate::intrinsics::Intrinsic::FormatValue(spec) => {
+                        let dst = self.register();
+                        self.push(MirInstruction::FormatValue { dst, value, spec });
                         Some(dst)
                     }
                     crate::intrinsics::Intrinsic::ValueToString => {

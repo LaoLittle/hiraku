@@ -400,8 +400,11 @@ pub fn lower_to_hir<'hir>(
     program: &Program,
     manifest: Option<&BuiltinManifest>,
 ) -> Result<HirProgram<'hir>, Vec<LoweringError>> {
-    let program = super::prepare::prepare(program)?;
-    Lowerer::new(arena, &program, manifest, None).lower(&program)
+    let protocol_associated_types = super::prepare::collect_protocol_associated_types(program);
+    let program = super::prepare::prepare_with_context(program, manifest, None)?;
+    let mut lowerer = Lowerer::new(arena, &program, manifest, None);
+    lowerer.protocol_associated_types = protocol_associated_types;
+    lowerer.lower(&program)
 }
 
 pub(crate) fn resolve_declaration_metadata(
@@ -411,11 +414,17 @@ pub(crate) fn resolve_declaration_metadata(
     origins: crate::project::TypeOrigins,
     budget: &mut crate::project::Budget,
 ) -> Result<crate::project::DeclarationMetadata, Vec<LoweringError>> {
-    let program = super::prepare::prepare(program)?;
+    let protocol_associated_types = super::prepare::collect_protocol_associated_types(program);
+    let program = super::prepare::prepare_with_context(
+        program,
+        Some(manifest),
+        Some(interface.types.as_ref()),
+    )?;
     let arena = HirArena::new();
     let (manifest, symbols) =
         super::prepare::admit_native_symbols(&program, manifest, &interface.symbols);
     let mut lowerer = Lowerer::new(&arena, &program, Some(&manifest), Some(symbols));
+    lowerer.protocol_associated_types = protocol_associated_types;
     lowerer.external_types = interface.types.clone();
     lowerer.external_nominal_origins = interface.nominal_origins.clone();
     lowerer.declare_types(&program);
@@ -498,11 +507,17 @@ pub(crate) fn collect_project_exports(
     interface: &mut crate::project::ProjectInterface,
     budget: &mut crate::project::Budget,
 ) -> Result<Vec<SymbolId>, Vec<LoweringError>> {
-    let program = super::prepare::prepare(program)?;
+    let protocol_associated_types = super::prepare::collect_protocol_associated_types(program);
+    let program = super::prepare::prepare_with_context(
+        program,
+        Some(manifest),
+        Some(interface.types.as_ref()),
+    )?;
     let arena = HirArena::new();
     let (manifest, symbols) =
         super::prepare::admit_native_symbols(&program, manifest, &interface.symbols);
     let mut lowerer = Lowerer::new(&arena, &program, Some(&manifest), Some(symbols));
+    lowerer.protocol_associated_types = protocol_associated_types;
     lowerer.external_types = interface.types.clone();
     lowerer.external_nominal_origins = interface.nominal_origins.clone();
     lowerer.declare_types(&program);
@@ -629,10 +644,16 @@ pub(crate) fn lower_with_project_interface<'hir>(
     manifest: &BuiltinManifest,
     interface: &crate::project::ProjectInterface,
 ) -> Result<HirProgram<'hir>, Vec<LoweringError>> {
-    let program = super::prepare::prepare(program)?;
+    let protocol_associated_types = super::prepare::collect_protocol_associated_types(program);
+    let program = super::prepare::prepare_with_context(
+        program,
+        Some(manifest),
+        Some(interface.types.as_ref()),
+    )?;
     let (manifest, symbols) =
         super::prepare::admit_native_symbols(&program, manifest, &interface.symbols);
     let mut lowerer = Lowerer::new(arena, &program, Some(&manifest), Some(symbols));
+    lowerer.protocol_associated_types = protocol_associated_types;
     lowerer.external_functions = interface.function_view();
     lowerer.external_receiver_functions = interface.receiver_functions.clone();
     lowerer.external_types = interface.types.clone();
@@ -706,7 +727,9 @@ struct Lowerer<'hir, 'manifest> {
     methods: BTreeMap<(TypeId, SymbolId), HirFunctionId>,
     protocol_methods: BTreeMap<(TypeId, SymbolId), Vec<HirFunctionId>>,
     external_methods: BTreeMap<(TypeId, SymbolId), SymbolId>,
+    external_protocol_methods: BTreeMap<(TypeId, SymbolId), Vec<SymbolId>>,
     ambiguous_external_methods: BTreeSet<(TypeId, SymbolId)>,
+    protocol_associated_types: BTreeMap<String, BTreeSet<String>>,
     witness_locals: Vec<(FunctionWitness, HirLocalId)>,
     current_auto_bounds: Vec<(SymbolId, String)>,
     direct_callee: bool,
@@ -720,6 +743,10 @@ struct Lowerer<'hir, 'manifest> {
     loop_depth: usize,
     implicit_receiver: Option<(HirLocalId, TypeId)>,
     refinements: Vec<BTreeMap<HirLocalId, ScriptType>>,
+    closure_depth: usize,
+    closure_mutated_locals: BTreeSet<HirLocalId>,
+    entry_closure_mutated_names: BTreeSet<SymbolId>,
+    function_closure_mutated_names: BTreeSet<SymbolId>,
     errors: Vec<LoweringError>,
     numeric_hints: BTreeSet<usize>,
     inferred_numeric: BTreeSet<HirLocalId>,
@@ -812,7 +839,9 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
             methods: BTreeMap::new(),
             protocol_methods: BTreeMap::new(),
             external_methods: BTreeMap::new(),
+            external_protocol_methods: BTreeMap::new(),
             ambiguous_external_methods: BTreeSet::new(),
+            protocol_associated_types: BTreeMap::new(),
             witness_locals: Vec::new(),
             current_auto_bounds: Vec::new(),
             direct_callee: false,
@@ -826,6 +855,10 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
             loop_depth: 0,
             implicit_receiver: None,
             refinements: Vec::new(),
+            closure_depth: 0,
+            closure_mutated_locals: BTreeSet::new(),
+            entry_closure_mutated_names: BTreeSet::new(),
+            function_closure_mutated_names: BTreeSet::new(),
             errors: Vec::new(),
             numeric_hints: BTreeSet::new(),
             inferred_numeric: BTreeSet::new(),
@@ -854,8 +887,12 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
         self.declare_globals(source);
         self.declare_functions(source);
         self.declare_external_methods();
+        self.prepare_entry_closure_mutations(source);
         self.lower_functions(source);
         self.current_function = None;
+        self.closure_depth = 0;
+        self.closure_mutated_locals.clear();
+        self.function_closure_mutated_names.clear();
         self.scopes.clear();
         self.scopes.push(BTreeMap::new());
         let mut entry = self.lower_statements(
@@ -1413,6 +1450,10 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
         self.current_function = Some(function_id);
         self.scopes.clear();
         self.witness_locals.clear();
+        self.closure_depth = 0;
+        self.closure_mutated_locals.clear();
+        self.function_closure_mutated_names.clear();
+        self.prepare_function_closure_mutations(&body.statements);
         self.current_auto_bounds = self.functions[function_id.0 as usize].auto_bounds.clone();
         self.scopes.push(BTreeMap::new());
         self.push_type_parameters(type_parameters);
@@ -1499,6 +1540,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
         self.type_parameters.pop();
         self.witness_locals.clear();
         self.current_auto_bounds.clear();
+        self.function_closure_mutated_names.clear();
     }
 
     fn check_discarded_value(&mut self, value: &HirExpr<'_>, span: Span) {
@@ -1729,15 +1771,48 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
         }
         let mut source = statements.into_iter().peekable();
         let mut statements = Vec::new();
+        let mut pushed_refinements = 0usize;
         while let Some(statement) = source.next() {
-            let position = if source.peek().is_none() {
+            let has_following = source.peek().is_some();
+            let position = if !has_following {
                 tail
             } else {
                 StatementPosition::Discard
             };
-            if let Some(statement) = self.lower_statement_in_position(statement, position) {
-                statements.push(statement);
+            if let Some(lowered) = self.lower_statement_in_position(statement, position) {
+                if has_following
+                    && let Stmt::Expr(Expr {
+                        kind:
+                            ExprKind::If {
+                                condition,
+                                then_block: ast_then,
+                                else_block: ast_else,
+                            },
+                        ..
+                    }) = statement
+                    && let HirStmtKind::If {
+                        then_block: hir_then,
+                        else_block: hir_else,
+                        ..
+                    } = lowered.kind
+                {
+                    let post = self.post_if_refinements(
+                        condition,
+                        ast_then,
+                        ast_else.as_ref(),
+                        hir_then,
+                        hir_else,
+                    );
+                    if !post.is_empty() {
+                        self.refinements.push(post);
+                        pushed_refinements += 1;
+                    }
+                }
+                statements.push(lowered);
             }
+        }
+        for _ in 0..pushed_refinements {
+            self.refinements.pop();
         }
         if scoped {
             self.scopes.pop();
@@ -2084,6 +2159,9 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                     self.check_assignment(&expected, &actual, value.span);
                 }
                 if let Some(local) = place_root_local(target) {
+                    if self.closure_depth > 0 {
+                        self.closure_mutated_locals.insert(local);
+                    }
                     for refinements in self.refinements.iter_mut().rev() {
                         refinements.remove(&local);
                     }
@@ -2175,6 +2253,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                 body,
                 span,
             } => {
+                self.invalidate_loop_mutated_refinements(condition, body);
                 let (truthy, _) = self.condition_refinements(condition);
                 let condition = self.lower_condition(condition);
                 self.loop_depth += 1;
@@ -2576,7 +2655,12 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                 {
                     self.check_literal_reference(builtin, expression.span);
                 }
-                if !self.direct_callee && self.protocol_methods.contains_key(&(object.ty, member)) {
+                if !self.direct_callee
+                    && (self.protocol_methods.contains_key(&(object.ty, member))
+                        || self
+                            .external_protocol_methods
+                            .contains_key(&(object.ty, member)))
+                {
                     self.error("taking a bound protocol method as a value is not supported; use a closure that calls the method", expression.span);
                 }
                 let safe = matches!(expression.kind, ExprKind::SafeMember { .. });
@@ -2644,6 +2728,30 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
             }
             ExprKind::Cast { value, ty, mode } => {
                 let value = self.lower_expression(value);
+                if mode.is_type_test() {
+                    let source = self.expression_type(value).clone();
+                    let Some(target) = self.type_from_ast(ty) else {
+                        return self.alloc_expression(
+                            HirExprKind::Cast {
+                                value,
+                                target: self.arena.alloc(ScriptType::Any),
+                                mode: *mode,
+                            },
+                            ScriptType::Bool,
+                            expression.span,
+                        );
+                    };
+                    self.validate_type_test(&source, &target, expression.span);
+                    return self.alloc_expression(
+                        HirExprKind::Cast {
+                            value,
+                            target: self.arena.alloc(target),
+                            mode: *mode,
+                        },
+                        ScriptType::Bool,
+                        expression.span,
+                    );
+                }
                 let source = self.cast_source_type(value);
                 let Some(target) = self.type_from_ast(ty) else {
                     self.error("cast refers to an unknown type", ty.span);
@@ -2998,6 +3106,32 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                             },
                             effective_callee.span,
                         );
+                    } else if let Some(candidates) =
+                        self.external_protocol_methods.get(&(object.ty, member))
+                    {
+                        if candidates.len() > 1 {
+                            let name = self.symbols.resolve(member).unwrap_or("<unknown>");
+                            self.error(format!("ambiguous protocol method `{name}`; multiple protocols provide this method for the receiver"), syntax_callee.span);
+                            return self.alloc_expression(
+                                HirExprKind::Literal(HirLiteral::Unit),
+                                ScriptType::Never,
+                                expression.span,
+                            );
+                        }
+                        if let Some(&symbol) = candidates.first() {
+                            let signature = self.external_functions[&symbol].clone();
+                            function = ResolvedFunction::External(symbol);
+                            receiver = Some(object);
+                            callee = self.alloc_expression(
+                                HirExprKind::Unresolved(symbol),
+                                ScriptType::Callable {
+                                    receiver: None,
+                                    parameters: signature.parameters.clone(),
+                                    result: Box::new(signature.result.clone()),
+                                },
+                                effective_callee.span,
+                            );
+                        }
                     }
                 }
                 // Support calling a local receiver-lambda with method-call syntax: `b.f(args)`.
@@ -3381,9 +3515,11 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                         self.declare_local(&parameter.name, ty, false, parameter.span)
                     })
                     .collect::<Vec<_>>();
+                let saved_mutable = self.enter_closure();
                 let body = self.lower_statements(
                     body.statements.iter(), body.span, false, StatementPosition::InferredTail,
                 );
+                self.leave_closure(saved_mutable);
                 self.implicit_receiver = saved_implicit_receiver;
                 self.loop_depth = saved_loop_depth;
                 self.return_context.pop();
@@ -3418,9 +3554,11 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                 self.return_context.push(None);
                 let saved_loop_depth = std::mem::replace(&mut self.loop_depth, 0);
                 let saved_implicit_receiver = self.implicit_receiver.take();
+                let saved_mutable = self.enter_closure();
                 let block = self.lower_statements(
                     block.statements.iter(), block.span, true, StatementPosition::InferredTail,
                 );
+                self.leave_closure(saved_mutable);
                 self.implicit_receiver = saved_implicit_receiver;
                 self.loop_depth = saved_loop_depth;
                 self.return_context.pop();
@@ -4631,12 +4769,14 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
         self.return_context.push(None);
         let saved_loop_depth = std::mem::replace(&mut self.loop_depth, 0);
         let saved_implicit_receiver = self.implicit_receiver.take();
+        let saved_mutable = self.enter_closure();
         let block = self.lower_statements(
             block.statements.iter(),
             block.span,
             true,
             StatementPosition::CommittedTail,
         );
+        self.leave_closure(saved_mutable);
         self.implicit_receiver = saved_implicit_receiver;
         self.loop_depth = saved_loop_depth;
         self.return_context.pop();
@@ -4742,12 +4882,45 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
         if let Some(value) = self.lower_enum_constructor(expression, expected) {
             return value;
         }
-        if matches!(expression.kind, ExprKind::Call { .. }) && {
-            let function = self.resolve_call(expression);
-            self.generic_signature(function)
-                .is_some_and(|(parameters, _, _)| !parameters.is_empty())
-        } {
-            return self.lower_expression_in_context(expression, expected);
+        if let ExprKind::Call { callee, .. } = &expression.kind
+            && !matches!(callee.kind, ExprKind::Symbol(_))
+            && {
+                let function = self.resolve_call(expression);
+                self.generic_signature(function)
+                    .is_some_and(|(parameters, _, _)| !parameters.is_empty())
+                    || matches!(&callee.kind, ExprKind::Member { name, .. } if {
+                        let member_sym = self.symbol(name);
+                        self.methods.iter().any(|(&(_, m), &id)| {
+                            m == member_sym
+                                && self
+                                    .functions
+                                    .get(id.0 as usize)
+                                    .is_some_and(|f| !f.type_parameters.is_empty())
+                        }) || self.external_methods.iter().any(|(&(_, m), &sym)| {
+                            m == member_sym
+                                && self
+                                    .external_type_parameters
+                                    .get(&sym)
+                                    .is_some_and(|tps| !tps.is_empty())
+                        })
+                    })
+            }
+        {
+            let value = self.lower_expression_in_context(expression, expected);
+            if let Some(expected @ ScriptType::Optional(inner)) = expected
+                && !matches!(
+                    self.expression_type(value),
+                    ScriptType::Optional(_) | ScriptType::Never
+                )
+                && inner.accepts(self.expression_type(value))
+            {
+                return self.alloc_expression(
+                    HirExprKind::OptionalSome(value),
+                    expected.clone(),
+                    expression.span,
+                );
+            }
+            return value;
         }
         if let Some(ScriptType::TupleOf(types)) = expected
             && let ExprKind::Tuple(values) = &expression.kind
@@ -4836,7 +5009,9 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
             } else {
                 StatementPosition::Value((!infer_result).then_some(result.as_ref()))
             };
+            let saved_mutable = self.enter_closure();
             let body = self.lower_statements(body.statements.iter(), body.span, false, tail);
+            self.leave_closure(saved_mutable);
             self.implicit_receiver = saved_implicit_receiver;
             self.loop_depth = saved_loop_depth;
             self.return_context.pop();
@@ -5784,6 +5959,10 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
         }
         if self.methods.contains_key(&(owner, method_symbol))
             || self.protocol_methods.contains_key(&(owner, method_symbol))
+            || self.external_methods.contains_key(&(owner, method_symbol))
+            || self
+                .external_protocol_methods
+                .contains_key(&(owner, method_symbol))
         {
             self.error(
                 format!(
@@ -5848,6 +6027,9 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
             if self.methods.contains_key(&(recv_ty_id, member_sym))
                 || self.protocol_methods.contains_key(&(recv_ty_id, member_sym))
                 || self.external_methods.contains_key(&(recv_ty_id, member_sym))
+                || self
+                    .external_protocol_methods
+                    .contains_key(&(recv_ty_id, member_sym))
             {
                 return true;
             }
@@ -5876,8 +6058,28 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                 .cloned();
             if let Some(refined) = refined {
                 let declared = self.locals[local.0 as usize].ty;
-                let value = self.alloc_typed_expression(HirExprKind::Local(local), declared, span);
-                return self.alloc_expression(HirExprKind::NonNull(value), refined, span);
+                let declared_is_opt =
+                    matches!(self.types.get(declared), Some(ScriptType::Optional(_)));
+                let refined_is_opt = matches!(refined, ScriptType::Optional(_));
+                if declared_is_opt && !refined_is_opt && refined != ScriptType::Any {
+                    let value =
+                        self.alloc_typed_expression(HirExprKind::Local(local), declared, span);
+                    return self.alloc_expression(HirExprKind::NonNull(value), refined, span);
+                }
+                if !declared_is_opt && refined_is_opt {
+                    let value =
+                        self.alloc_typed_expression(HirExprKind::Local(local), declared, span);
+                    return self.alloc_expression(
+                        HirExprKind::Cast {
+                            value,
+                            target: self.arena.alloc(refined.clone()),
+                            mode: CastMode::Static,
+                        },
+                        refined,
+                        span,
+                    );
+                }
+                return self.alloc_expression(HirExprKind::Local(local), refined, span);
             }
             return self.alloc_typed_expression(
                 HirExprKind::Local(local),
@@ -6047,21 +6249,73 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
             let (truthy, falsy) = self.condition_refinements(value);
             return (falsy, truthy);
         }
+        if let ExprKind::Cast { value, ty, mode } = &condition.kind
+            && mode.is_type_test()
+        {
+            let ExprKind::Ident(name) = &value.kind else {
+                return (BTreeMap::new(), BTreeMap::new());
+            };
+            let symbol = self.symbol(name);
+            let Some(local) = self.resolve_local(symbol) else {
+                return (BTreeMap::new(), BTreeMap::new());
+            };
+            if !self.can_smart_cast_local(local) {
+                return (BTreeMap::new(), BTreeMap::new());
+            }
+            let Some(target) = self.type_from_ast_quiet(ty) else {
+                return (BTreeMap::new(), BTreeMap::new());
+            };
+            let current = self.effective_local_type(local);
+            let mut pos = BTreeMap::new();
+            if let Some(narrowed) = narrow_positive(&current, &target) {
+                pos.insert(local, narrowed);
+            }
+            let mut neg = BTreeMap::new();
+            if let Some(narrowed) = narrow_negative(&current, &target) {
+                neg.insert(local, narrowed);
+            }
+            return if *mode == CastMode::Is {
+                (pos, neg)
+            } else {
+                (neg, pos)
+            };
+        }
         let ExprKind::Binary { left, op, right } = &condition.kind else {
             return (BTreeMap::new(), BTreeMap::new());
         };
-        if matches!(op, BinaryOp::And | BinaryOp::Or) {
-            let (mut lt, mut lf) = self.condition_refinements(left);
+        if *op == BinaryOp::And {
+            let (mut lt, lf) = self.condition_refinements(left);
+            self.refinements.push(lt.clone());
             let (rt, rf) = self.condition_refinements(right);
-            if *op == BinaryOp::And {
-                lt.extend(rt);
-                // Either operand can make the expression false.
-                lf.retain(|id, ty| rf.get(id) == Some(ty));
-            } else {
-                lt.retain(|id, ty| rt.get(id) == Some(ty));
-                lf.extend(rf);
+            self.refinements.pop();
+            let mut falsy = BTreeMap::new();
+            for (id, left_false_ty) in &lf {
+                if let Some(right_false_ty) = rf.get(id).or_else(|| lt.get(id)) {
+                    let joined = union_refinement_types(left_false_ty.clone(), right_false_ty.clone());
+                    if joined != self.effective_local_type(*id) {
+                        falsy.insert(*id, joined);
+                    }
+                }
             }
-            return (lt, lf);
+            lt.extend(rt);
+            return (lt, falsy);
+        }
+        if *op == BinaryOp::Or {
+            let (lt, mut lf) = self.condition_refinements(left);
+            self.refinements.push(lf.clone());
+            let (rt, rf) = self.condition_refinements(right);
+            self.refinements.pop();
+            let mut truthy = BTreeMap::new();
+            for (id, left_true_ty) in &lt {
+                if let Some(right_true_ty) = rt.get(id).or_else(|| lf.get(id)) {
+                    let joined = union_refinement_types(left_true_ty.clone(), right_true_ty.clone());
+                    if joined != self.effective_local_type(*id) {
+                        truthy.insert(*id, joined);
+                    }
+                }
+            }
+            lf.extend(rf);
+            return (truthy, lf);
         }
         let name = match (&left.kind, &right.kind) {
             (ExprKind::Ident(name), ExprKind::Null) | (ExprKind::Null, ExprKind::Ident(name)) => {
@@ -6073,16 +6327,242 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
         let Some(local) = self.resolve_local(symbol) else {
             return (BTreeMap::new(), BTreeMap::new());
         };
-        let Some(ScriptType::Optional(inner)) =
-            self.types.get(self.locals[local.0 as usize].ty).cloned()
-        else {
+        if !self.can_smart_cast_local(local) {
             return (BTreeMap::new(), BTreeMap::new());
-        };
-        let narrowed = BTreeMap::from([(local, *inner)]);
+        }
+        let current = self.effective_local_type(local);
+        let (arms, nullable) = decompose_type(&current);
+        if !nullable || arms.is_empty() {
+            return (BTreeMap::new(), BTreeMap::new());
+        }
+        let non_null = assemble_type(arms, false);
+        let narrowed = BTreeMap::from([(local, non_null)]);
         match op {
             BinaryOp::NotEqual => (narrowed, BTreeMap::new()),
             BinaryOp::Equal => (BTreeMap::new(), narrowed),
             _ => (BTreeMap::new(), BTreeMap::new()),
+        }
+    }
+
+    pub(super) fn type_from_ast_quiet(&mut self, ty: &TypeExpr) -> Option<ScriptType> {
+        let saved_errors = self.errors.len();
+        let resolved = self.type_from_ast(ty);
+        self.errors.truncate(saved_errors);
+        resolved
+    }
+
+    pub(super) fn effective_local_type(&self, local: HirLocalId) -> ScriptType {
+        self.refinements
+            .iter()
+            .rev()
+            .find_map(|frame| frame.get(&local))
+            .cloned()
+            .or_else(|| self.types.get(self.locals[local.0 as usize].ty).cloned())
+            .unwrap_or(ScriptType::Any)
+    }
+
+    pub(super) fn can_smart_cast_local(&self, local: HirLocalId) -> bool {
+        let slot = &self.locals[local.0 as usize];
+        if !slot.mutable {
+            return true;
+        }
+        if self.closure_depth > 0 || self.closure_mutated_locals.contains(&local) {
+            return false;
+        }
+        if self.current_function.is_some() {
+            !self.function_closure_mutated_names.contains(&slot.name)
+        } else {
+            !self.entry_closure_mutated_names.contains(&slot.name)
+        }
+    }
+
+    fn enter_closure(&mut self) -> Vec<Vec<(HirLocalId, ScriptType)>> {
+        self.closure_depth += 1;
+        let mut suspended = Vec::with_capacity(self.refinements.len());
+        for frame in &mut self.refinements {
+            let mut removed = Vec::new();
+            let mutable_ids = frame
+                .keys()
+                .copied()
+                .filter(|id| self.locals[id.0 as usize].mutable)
+                .collect::<Vec<_>>();
+            for id in mutable_ids {
+                if let Some(ty) = frame.remove(&id) {
+                    removed.push((id, ty));
+                }
+            }
+            suspended.push(removed);
+        }
+        suspended
+    }
+
+    fn leave_closure(&mut self, suspended: Vec<Vec<(HirLocalId, ScriptType)>>) {
+        self.closure_depth -= 1;
+        for (frame, entries) in self.refinements.iter_mut().zip(suspended) {
+            for (id, ty) in entries {
+                if !self.closure_mutated_locals.contains(&id) {
+                    frame.insert(id, ty);
+                }
+            }
+        }
+    }
+
+    pub(super) fn prepare_entry_closure_mutations(&mut self, source: &Program) {
+        let mut names = BTreeSet::new();
+        for stmt in &source.statements {
+            if !matches!(
+                stmt,
+                Stmt::Enum { .. }
+                    | Stmt::TypeAlias { .. }
+                    | Stmt::Struct { .. }
+                    | Stmt::Function { .. }
+            ) {
+                collect_closure_mutated_in_stmt(stmt, false, &mut Vec::new(), &mut names);
+            }
+        }
+        self.entry_closure_mutated_names = names
+            .into_iter()
+            .filter_map(|name| self.symbols.get(&name))
+            .collect();
+    }
+
+    fn prepare_function_closure_mutations(&mut self, statements: &[Stmt]) {
+        let mut names = BTreeSet::new();
+        let mut scopes = Vec::new();
+        for stmt in statements {
+            collect_closure_mutated_in_stmt(stmt, false, &mut scopes, &mut names);
+        }
+        self.function_closure_mutated_names = names
+            .into_iter()
+            .filter_map(|name| self.symbols.get(&name))
+            .collect();
+    }
+
+    fn invalidate_loop_mutated_refinements(&mut self, condition: &Expr, body: &Block) {
+        let mut names = BTreeSet::new();
+        collect_assigned_names_in_expr(condition, &mut names);
+        collect_assigned_names_in_block(body, &mut names);
+        for name in names {
+            let Some(symbol) = self.symbols.get(&name) else {
+                continue;
+            };
+            let Some(local) = self.resolve_local(symbol) else {
+                continue;
+            };
+            if self.locals[local.0 as usize].mutable {
+                for frame in &mut self.refinements {
+                    frame.remove(&local);
+                }
+            }
+        }
+    }
+
+    fn post_if_refinements(
+        &mut self,
+        condition: &Expr,
+        ast_then: &Block,
+        ast_else: Option<&Block>,
+        hir_then: &HirBlock<'hir>,
+        hir_else: Option<&HirBlock<'hir>>,
+    ) -> BTreeMap<HirLocalId, ScriptType> {
+        let then_falls = hir_then.flow(&self.types).falls_through;
+        let else_falls = hir_else.is_none_or(|b| b.flow(&self.types).falls_through);
+        if then_falls == else_falls {
+            return BTreeMap::new();
+        }
+        let (mut truthy, mut falsy) = self.condition_refinements(condition);
+        if !then_falls && else_falls {
+            if let Some(else_blk) = ast_else {
+                let mut assigned = BTreeSet::new();
+                collect_assigned_names_in_block(else_blk, &mut assigned);
+                falsy.retain(|id, _| {
+                    self.can_smart_cast_local(*id)
+                        && self
+                            .symbols
+                            .resolve(self.locals[id.0 as usize].name)
+                            .is_none_or(|n| !assigned.contains(n))
+                });
+                if let [
+                    Stmt::Expr(Expr {
+                        kind:
+                            ExprKind::If {
+                                condition: inner_cond,
+                                then_block: inner_ast_then,
+                                else_block: inner_ast_else,
+                            },
+                        ..
+                    }),
+                ] = else_blk.statements.as_slice()
+                    && let Some(hir_else_blk) = hir_else
+                    && let [
+                        HirStmt {
+                            kind:
+                                HirStmtKind::If {
+                                    then_block: inner_hir_then,
+                                    else_block: inner_hir_else,
+                                    ..
+                                },
+                            ..
+                        },
+                    ] = hir_else_blk.statements
+                {
+                    self.refinements.push(falsy.clone());
+                    let nested = self.post_if_refinements(
+                        inner_cond,
+                        inner_ast_then,
+                        inner_ast_else.as_ref(),
+                        inner_hir_then,
+                        *inner_hir_else,
+                    );
+                    self.refinements.pop();
+                    falsy.extend(nested);
+                }
+            } else {
+                falsy.retain(|id, _| self.can_smart_cast_local(*id));
+            }
+            falsy
+        } else {
+            let mut assigned = BTreeSet::new();
+            collect_assigned_names_in_block(ast_then, &mut assigned);
+            truthy.retain(|id, _| {
+                self.can_smart_cast_local(*id)
+                    && self
+                        .symbols
+                        .resolve(self.locals[id.0 as usize].name)
+                        .is_none_or(|n| !assigned.contains(n))
+            });
+            truthy
+        }
+    }
+
+    pub(super) fn validate_type_test(
+        &mut self,
+        source: &ScriptType,
+        target: &ScriptType,
+        span: Span,
+    ) {
+        if *source == ScriptType::Never {
+            return;
+        }
+        if *target == ScriptType::Never {
+            self.error("cannot test for uninhabited type `Never` at runtime", span);
+            return;
+        }
+        if !types_can_overlap_at_runtime(source, target)
+            && !(is_numeric_scalar_type(source) && is_numeric_scalar_type(target))
+        {
+            self.error(
+                format!(
+                    "cannot test whether {} is {}; types are disjoint",
+                    format_type_for_diagnostic(self, source),
+                    format_type_for_diagnostic(self, target)
+                ),
+                span,
+            );
+            return;
+        }
+        if let Some(erased) = find_erased_type_test_error(self, source, target) {
+            self.error(erased, span);
         }
     }
 
@@ -6627,6 +7107,13 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                 self.require_named_type(name, &[], ty.span)
             }
             TypeExprKind::Applied { name, arguments } => {
+                if name.starts_with("Self.") {
+                    self.error(
+                        "associated type projection requires a known protocol implementation context",
+                        ty.span,
+                    );
+                    return None;
+                }
                 let arguments = arguments
                     .iter()
                     .map(|argument| self.type_from_ast(argument))
@@ -6661,10 +7148,31 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
         let previous_errors = self.errors.len();
         let resolved = self.instantiate_named_type(name, arguments, span);
         if resolved.is_none() && self.errors.len() == previous_errors {
-            self.error(
-                format!("unknown type `{name}`; declare or import the type before using it"),
-                span,
-            );
+            let assoc_hint = self.current_function.and_then(|fn_id| {
+                let fn_sym = self.functions.get(fn_id.0 as usize)?.name;
+                let fn_name = self.symbols.resolve(fn_sym)?;
+                let (_, rest) = fn_name.split_once("::protocol#")?;
+                let (proto, _) = rest.split_once('#')?;
+                self.protocol_associated_types
+                    .get(proto)
+                    .is_some_and(|assocs| assocs.contains(name))
+                    .then_some(())
+            });
+            if assoc_hint.is_some() {
+                self.error(
+                    format!(
+                        "unknown type `{name}`; use `Self.{name}` to refer to associated type `{name}`"
+                    ),
+                    span,
+                );
+            } else {
+                self.error(
+                    format!(
+                        "unknown type `{name}`; declare or import the type before using it"
+                    ),
+                    span,
+                );
+            }
         }
         resolved
     }
@@ -7666,6 +8174,621 @@ fn source_end(program: &Program) -> usize {
         .map(|span| span.end)
         .max()
         .unwrap_or_default()
+}
+
+pub(super) fn decompose_type(ty: &ScriptType) -> (Vec<ScriptType>, bool) {
+    fn collect(ty: &ScriptType, arms: &mut Vec<ScriptType>, nullable: &mut bool) {
+        match ty {
+            ScriptType::Optional(inner) => {
+                *nullable = true;
+                collect(inner, arms, nullable);
+            }
+            ScriptType::Union(items) => {
+                for item in items {
+                    collect(item, arms, nullable);
+                }
+            }
+            ScriptType::Never => {}
+            other => {
+                if !arms.contains(other) {
+                    arms.push(other.clone());
+                }
+            }
+        }
+    }
+    let mut arms = Vec::new();
+    let mut nullable = false;
+    collect(ty, &mut arms, &mut nullable);
+    if arms.contains(&ScriptType::Any) {
+        arms = vec![ScriptType::Any];
+    }
+    (arms, nullable)
+}
+
+pub(super) fn assemble_type(arms: Vec<ScriptType>, nullable: bool) -> ScriptType {
+    let mut flat = Vec::new();
+    let mut is_null = nullable;
+    for arm in arms {
+        let (sub_arms, sub_null) = decompose_type(&arm);
+        is_null |= sub_null;
+        for s in sub_arms {
+            if !flat.contains(&s) {
+                flat.push(s);
+            }
+        }
+    }
+    if flat.contains(&ScriptType::Any) {
+        return ScriptType::Any;
+    }
+    let base = match flat.len() {
+        0 => return if is_null {
+            ScriptType::Optional(Box::new(ScriptType::Any))
+        } else {
+            ScriptType::Never
+        },
+        1 => flat.pop().expect("single arm"),
+        _ => ScriptType::Union(flat),
+    };
+    if is_null {
+        ScriptType::Optional(Box::new(base))
+    } else {
+        base
+    }
+}
+
+pub(super) fn union_refinement_types(left: ScriptType, right: ScriptType) -> ScriptType {
+    if left == right {
+        return left;
+    }
+    let (mut la, ln) = decompose_type(&left);
+    let (ra, rn) = decompose_type(&right);
+    for r in ra {
+        if !la.contains(&r) {
+            la.push(r);
+        }
+    }
+    assemble_type(la, ln || rn)
+}
+
+pub(super) fn narrow_positive(current: &ScriptType, target: &ScriptType) -> Option<ScriptType> {
+    let (cur_arms, cur_null) = decompose_type(current);
+    let (tgt_arms, tgt_null) = decompose_type(target);
+    let cur_wildcard = cur_arms
+        .iter()
+        .any(|a| matches!(a, ScriptType::Any | ScriptType::TypeParameter(_)));
+    let res_null = tgt_null && (cur_null || cur_wildcard);
+    let mut res_arms = Vec::new();
+    if cur_wildcard {
+        res_arms = tgt_arms;
+    } else {
+        for t_arm in &tgt_arms {
+            let mut matched_any = false;
+            for c_arm in &cur_arms {
+                if t_arm.accepts(c_arm) {
+                    if !res_arms.contains(c_arm) {
+                        res_arms.push(c_arm.clone());
+                    }
+                    matched_any = true;
+                } else if c_arm.accepts(t_arm) || types_can_overlap_at_runtime(c_arm, t_arm) {
+                    if !res_arms.contains(t_arm) {
+                        res_arms.push(t_arm.clone());
+                    }
+                    matched_any = true;
+                }
+            }
+            if !matched_any && !res_arms.contains(t_arm) {
+                res_arms.push(t_arm.clone());
+            }
+        }
+    }
+    if res_arms.is_empty() && !res_null {
+        return (*current != *target).then(|| target.clone());
+    }
+    if res_arms.is_empty() && res_null {
+        return None;
+    }
+    let narrowed = assemble_type(res_arms, res_null);
+    (narrowed != *current).then_some(narrowed)
+}
+
+pub(super) fn narrow_negative(current: &ScriptType, target: &ScriptType) -> Option<ScriptType> {
+    let (cur_arms, cur_null) = decompose_type(current);
+    if cur_arms
+        .iter()
+        .any(|a| matches!(a, ScriptType::Any | ScriptType::TypeParameter(_)))
+    {
+        return None;
+    }
+    let (_, tgt_null) = decompose_type(target);
+    let rem_null = cur_null && !tgt_null;
+    let rem_arms = cur_arms
+        .into_iter()
+        .filter(|c_arm| !target.accepts(c_arm))
+        .collect::<Vec<_>>();
+    if rem_arms.is_empty() {
+        return None;
+    }
+    let narrowed = assemble_type(rem_arms, rem_null);
+    (narrowed != *current).then_some(narrowed)
+}
+
+fn is_numeric_scalar_type(ty: &ScriptType) -> bool {
+    match ty {
+        ScriptType::Int | ScriptType::UInt | ScriptType::Float => true,
+        ScriptType::Optional(inner) => is_numeric_scalar_type(inner),
+        ScriptType::Union(arms) => arms.iter().any(is_numeric_scalar_type),
+        _ => false,
+    }
+}
+
+pub(super) fn types_can_overlap_at_runtime(source: &ScriptType, target: &ScriptType) -> bool {
+    use ScriptType::*;
+    if source == target
+        || matches!(source, Any | TypeParameter(_))
+        || matches!(target, Any | TypeParameter(_))
+    {
+        return true;
+    }
+    if matches!(source, Never) || matches!(target, Never) {
+        return false;
+    }
+    match (source, target) {
+        (Optional(_), Optional(_)) => true,
+        (Optional(s), t) => types_can_overlap_at_runtime(s, t),
+        (s, Optional(t)) => types_can_overlap_at_runtime(s, t),
+        (Union(arms), t) => arms.iter().any(|arm| types_can_overlap_at_runtime(arm, t)),
+        (s, Union(arms)) => arms.iter().any(|arm| types_can_overlap_at_runtime(s, arm)),
+        (TextTemplate, String) | (String, TextTemplate) => true,
+        (Function | Callable { .. }, Function | Callable { .. }) => true,
+        (Tuple, TupleOf(_)) | (TupleOf(_), Tuple) => true,
+        (TupleOf(a), TupleOf(b)) => {
+            a.len() == b.len()
+                && a.iter()
+                    .zip(b)
+                    .all(|(x, y)| types_can_overlap_at_runtime(x, y))
+        }
+        (List(a), List(b)) => types_can_overlap_at_runtime(a, b),
+        (Map(_, v1), Map(_, v2)) => types_can_overlap_at_runtime(v1, v2),
+        (Map(_, v), Record(fields) | PartialRecord(fields))
+        | (Record(fields) | PartialRecord(fields), Map(_, v)) => {
+            fields.values().all(|f| types_can_overlap_at_runtime(v, f))
+        }
+        (Record(a), Record(b)) => {
+            a.len() == b.len()
+                && a.iter()
+                    .all(|(k, ta)| b.get(k).is_some_and(|tb| types_can_overlap_at_runtime(ta, tb)))
+        }
+        (PartialRecord(partial), Record(full)) | (Record(full), PartialRecord(partial)) => full
+            .iter()
+            .all(|(k, tf)| partial.get(k).is_some_and(|tp| types_can_overlap_at_runtime(tp, tf))),
+        (PartialRecord(_), PartialRecord(_)) => true,
+        (Struct { name: a, .. }, Struct { name: b, .. })
+        | (Enum { name: a, .. }, Enum { name: b, .. })
+        | (Named(a), Named(b))
+        | (Named(a), Struct { name: b, .. } | Enum { name: b, .. })
+        | (Struct { name: a, .. } | Enum { name: a, .. }, Named(b)) => a == b,
+        _ => false,
+    }
+}
+
+fn find_erased_type_test_error(
+    lowerer: &Lowerer<'_, '_>,
+    source: &ScriptType,
+    target: &ScriptType,
+) -> Option<String> {
+    let (arms, _) = decompose_type(source);
+    let wildcard = arms
+        .iter()
+        .any(|a| matches!(a, ScriptType::Any | ScriptType::TypeParameter(_)));
+    match target {
+        ScriptType::TypeParameter(param) => {
+            let name = lowerer.symbols.resolve(*param).unwrap_or("T");
+            Some(format!(
+                "cannot check erased generic type parameter `{name}` at runtime"
+            ))
+        }
+        ScriptType::Optional(inner) => find_erased_type_test_error(lowerer, source, inner),
+        ScriptType::Union(targets) => targets
+            .iter()
+            .find_map(|arm| find_erased_type_test_error(lowerer, source, arm)),
+        ScriptType::Callable { .. } => {
+            if wildcard
+                || arms.iter().any(|arm| {
+                    matches!(arm, ScriptType::Function | ScriptType::Callable { .. })
+                        && !target.accepts(arm)
+                })
+            {
+                Some(format!(
+                    "cannot check erased callable signature `{}` at runtime; use `Function`",
+                    format_type_for_diagnostic(lowerer, target)
+                ))
+            } else {
+                None
+            }
+        }
+        ScriptType::List(elem) if **elem != ScriptType::Any => {
+            if wildcard
+                || arms
+                    .iter()
+                    .any(|arm| matches!(arm, ScriptType::List(_)) && !target.accepts(arm))
+            {
+                Some(format!(
+                    "cannot check erased list element type `{}` at runtime; use `List<Any>`",
+                    format_type_for_diagnostic(lowerer, target)
+                ))
+            } else {
+                None
+            }
+        }
+        ScriptType::Map(_, val) if **val != ScriptType::Any => {
+            if wildcard
+                || arms.iter().any(|arm| {
+                    matches!(
+                        arm,
+                        ScriptType::Map(_, _)
+                            | ScriptType::Record(_)
+                            | ScriptType::PartialRecord(_)
+                    ) && !target.accepts(arm)
+                })
+            {
+                Some(format!(
+                    "cannot check erased map value type `{}` at runtime; use `Map<String, Any>`",
+                    format_type_for_diagnostic(lowerer, target)
+                ))
+            } else {
+                None
+            }
+        }
+        ScriptType::Struct {
+            name, arguments, ..
+        }
+        | ScriptType::Enum {
+            name, arguments, ..
+        } if !arguments.is_empty() && !arguments.iter().all(|a| *a == ScriptType::Any) => {
+            if wildcard
+                || arms.iter().any(|arm| match arm {
+                    ScriptType::Struct { name: n, .. } | ScriptType::Enum { name: n, .. } => {
+                        n == name && !target.accepts(arm)
+                    }
+                    ScriptType::Named(n) => n == name,
+                    _ => false,
+                })
+            {
+                Some(format!(
+                    "cannot check erased generic type `{}` at runtime",
+                    format_type_for_diagnostic(lowerer, target)
+                ))
+            } else {
+                None
+            }
+        }
+        ScriptType::TupleOf(items) => {
+            let tuple_wildcard = wildcard || arms.iter().any(|a| *a == ScriptType::Tuple);
+            for (idx, item_ty) in items.iter().enumerate() {
+                let projected = if tuple_wildcard {
+                    ScriptType::Any
+                } else {
+                    let proj = arms
+                        .iter()
+                        .filter_map(|arm| match arm {
+                            ScriptType::TupleOf(src_items) if src_items.len() == items.len() => {
+                                src_items.get(idx).cloned()
+                            }
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>();
+                    if proj.is_empty() {
+                        ScriptType::Any
+                    } else {
+                        assemble_type(proj, false)
+                    }
+                };
+                if let Some(err) = find_erased_type_test_error(lowerer, &projected, item_ty) {
+                    return Some(err);
+                }
+            }
+            None
+        }
+        ScriptType::Record(fields) | ScriptType::PartialRecord(fields) => {
+            for (field_name, field_ty) in fields {
+                let projected = if wildcard {
+                    ScriptType::Any
+                } else {
+                    let mut proj = Vec::new();
+                    for arm in &arms {
+                        match arm {
+                            ScriptType::Record(src) | ScriptType::PartialRecord(src) => {
+                                if let Some(t) = src.get(field_name) {
+                                    proj.push(t.clone());
+                                }
+                            }
+                            ScriptType::Map(_, v) => proj.push((**v).clone()),
+                            _ => {}
+                        }
+                    }
+                    if proj.is_empty() {
+                        ScriptType::Any
+                    } else {
+                        assemble_type(proj, false)
+                    }
+                };
+                if let Some(err) = find_erased_type_test_error(lowerer, &projected, field_ty) {
+                    return Some(err);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn format_type_for_diagnostic(
+    lowerer: &Lowerer<'_, '_>,
+    ty: &ScriptType,
+) -> String {
+    match ty {
+        ScriptType::Never => "Never".into(),
+        ScriptType::Any => "Any".into(),
+        ScriptType::Unit => "()".into(),
+        ScriptType::Ellipsis => "Ellipsis".into(),
+        ScriptType::Bool => "Bool".into(),
+        ScriptType::Int => "Int".into(),
+        ScriptType::UInt => "UInt".into(),
+        ScriptType::Float => "Float".into(),
+        ScriptType::Percent => "Percent".into(),
+        ScriptType::Duration => "Duration".into(),
+        ScriptType::String => "String".into(),
+        ScriptType::TextTemplate => "TextTemplate".into(),
+        ScriptType::Symbol => "Symbol".into(),
+        ScriptType::Selector => "Selector".into(),
+        ScriptType::Module => "Module".into(),
+        ScriptType::Function => "Function".into(),
+        ScriptType::Task => "Task".into(),
+        ScriptType::Tuple => "Tuple".into(),
+        ScriptType::TypeParameter(sym) | ScriptType::Named(sym) => {
+            lowerer.symbols.resolve(*sym).unwrap_or("<type>").to_owned()
+        }
+        ScriptType::Struct {
+            name, arguments, ..
+        }
+        | ScriptType::Enum {
+            name, arguments, ..
+        } => {
+            let base = lowerer.symbols.resolve(*name).unwrap_or("<type>");
+            if arguments.is_empty() {
+                base.to_owned()
+            } else {
+                let args = arguments
+                    .iter()
+                    .map(|a| format_type_for_diagnostic(lowerer, a))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("{base}<{args}>")
+            }
+        }
+        ScriptType::Optional(inner) => {
+            let inner_str = format_type_for_diagnostic(lowerer, inner);
+            if matches!(**inner, ScriptType::Union(_) | ScriptType::Callable { .. }) {
+                format!("({inner_str})?")
+            } else {
+                format!("{inner_str}?")
+            }
+        }
+        ScriptType::List(elem) => format!("List<{}>", format_type_for_diagnostic(lowerer, elem)),
+        ScriptType::Map(k, v) => format!(
+            "Map<{}, {}>",
+            format_type_for_diagnostic(lowerer, k),
+            format_type_for_diagnostic(lowerer, v)
+        ),
+        ScriptType::TupleOf(items) => {
+            let inner = items
+                .iter()
+                .map(|i| format_type_for_diagnostic(lowerer, i))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("({inner})")
+        }
+        ScriptType::Union(arms) => arms
+            .iter()
+            .map(|a| format_type_for_diagnostic(lowerer, a))
+            .collect::<Vec<_>>()
+            .join(" | "),
+        ScriptType::Callable {
+            receiver,
+            parameters,
+            result,
+        } => {
+            let params = parameters
+                .iter()
+                .map(|p| format_type_for_diagnostic(lowerer, p))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let res = format_type_for_diagnostic(lowerer, result);
+            if let Some(recv) = receiver {
+                format!("{}.({params}) -> {res}", format_type_for_diagnostic(lowerer, recv))
+            } else {
+                format!("({params}) -> {res}")
+            }
+        }
+        ScriptType::Record(fields) | ScriptType::PartialRecord(fields) => {
+            let entries = fields
+                .iter()
+                .map(|(k, v)| format!("{k}: {}", format_type_for_diagnostic(lowerer, v)))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("{{ {entries} }}")
+        }
+    }
+}
+
+fn assign_target_root_ident(expr: &Expr) -> Option<&str> {
+    match &expr.kind {
+        ExprKind::Ident(name) => Some(name.as_str()),
+        ExprKind::Member { object, .. } => assign_target_root_ident(object),
+        _ => None,
+    }
+}
+
+pub(super) fn collect_assigned_names_in_block(block: &Block, out: &mut BTreeSet<String>) {
+    for stmt in &block.statements {
+        collect_assigned_names_in_stmt(stmt, out);
+    }
+}
+
+fn collect_assigned_names_in_stmt(stmt: &Stmt, out: &mut BTreeSet<String>) {
+    if let Stmt::Assign { target, .. } = stmt
+        && let Some(name) = assign_target_root_ident(target)
+    {
+        out.insert(name.to_owned());
+    }
+    stmt.visit_expressions(|expr| collect_assigned_names_in_expr(expr, out));
+    stmt.visit_blocks(|block, _| collect_assigned_names_in_block(block, out));
+}
+
+fn collect_assigned_names_in_expr(expr: &Expr, out: &mut BTreeSet<String>) {
+    expr.visit_operands(|op| collect_assigned_names_in_expr(op, out));
+    match &expr.kind {
+        ExprKind::If {
+            then_block,
+            else_block,
+            ..
+        } => {
+            collect_assigned_names_in_block(then_block, out);
+            if let Some(else_block) = else_block {
+                collect_assigned_names_in_block(else_block, out);
+            }
+        }
+        ExprKind::When { arms, .. } => {
+            for arm in arms {
+                collect_assigned_names_in_block(&arm.body, out);
+            }
+        }
+        ExprKind::Lambda { body, .. }
+        | ExprKind::Block(body)
+        | ExprKind::Call {
+            trailing_block: Some(body),
+            ..
+        } => collect_assigned_names_in_block(body, out),
+        _ => {}
+    }
+}
+
+fn collect_closure_mutated_in_stmt(
+    stmt: &Stmt,
+    in_closure: bool,
+    inner_scopes: &mut Vec<BTreeSet<String>>,
+    out: &mut BTreeSet<String>,
+) {
+    match stmt {
+        Stmt::Let { name, value, .. } => {
+            collect_closure_mutated_in_expr(value, in_closure, inner_scopes, out);
+            if in_closure && let Some(scope) = inner_scopes.last_mut() {
+                scope.insert(name.clone());
+            }
+        }
+        Stmt::Assign { target, value, .. } => {
+            if in_closure
+                && let Some(name) = assign_target_root_ident(target)
+                && !inner_scopes.iter().any(|s| s.contains(name))
+            {
+                out.insert(name.to_owned());
+            }
+            collect_closure_mutated_in_expr(target, in_closure, inner_scopes, out);
+            collect_closure_mutated_in_expr(value, in_closure, inner_scopes, out);
+        }
+        Stmt::While {
+            condition, body, ..
+        } => {
+            collect_closure_mutated_in_expr(condition, in_closure, inner_scopes, out);
+            collect_closure_mutated_in_block(body, in_closure, inner_scopes, out);
+        }
+        Stmt::Return { value: Some(v), .. }
+        | Stmt::Global { value: Some(v), .. }
+        | Stmt::LetDestructure { value: v, .. }
+        | Stmt::Expr(v) => {
+            collect_closure_mutated_in_expr(v, in_closure, inner_scopes, out);
+        }
+        _ => {}
+    }
+}
+
+fn collect_closure_mutated_in_block(
+    block: &Block,
+    in_closure: bool,
+    inner_scopes: &mut Vec<BTreeSet<String>>,
+    out: &mut BTreeSet<String>,
+) {
+    if in_closure {
+        inner_scopes.push(BTreeSet::new());
+    }
+    for stmt in &block.statements {
+        collect_closure_mutated_in_stmt(stmt, in_closure, inner_scopes, out);
+    }
+    if in_closure {
+        inner_scopes.pop();
+    }
+}
+
+fn collect_closure_mutated_in_expr(
+    expr: &Expr,
+    in_closure: bool,
+    inner_scopes: &mut Vec<BTreeSet<String>>,
+    out: &mut BTreeSet<String>,
+) {
+    expr.visit_operands(|op| collect_closure_mutated_in_expr(op, in_closure, inner_scopes, out));
+    match &expr.kind {
+        ExprKind::If {
+            then_block,
+            else_block,
+            ..
+        } => {
+            collect_closure_mutated_in_block(then_block, in_closure, inner_scopes, out);
+            if let Some(else_block) = else_block {
+                collect_closure_mutated_in_block(else_block, in_closure, inner_scopes, out);
+            }
+        }
+        ExprKind::When { arms, .. } => {
+            for arm in arms {
+                if in_closure {
+                    let mut bindings = BTreeSet::new();
+                    for b in &arm.bindings {
+                        if b != "_" {
+                            bindings.insert(b.clone());
+                        }
+                    }
+                    inner_scopes.push(bindings);
+                }
+                collect_closure_mutated_in_block(&arm.body, in_closure, inner_scopes, out);
+                if in_closure {
+                    inner_scopes.pop();
+                }
+            }
+        }
+        ExprKind::Lambda { parameters, body } => {
+            let mut saved = std::mem::take(inner_scopes);
+            let mut param_scope = BTreeSet::new();
+            for p in parameters {
+                param_scope.insert(p.name.clone());
+            }
+            inner_scopes.push(param_scope);
+            collect_closure_mutated_in_block(body, true, inner_scopes, out);
+            *inner_scopes = std::mem::take(&mut saved);
+        }
+        ExprKind::Block(body) => {
+            let mut saved = std::mem::take(inner_scopes);
+            collect_closure_mutated_in_block(body, true, inner_scopes, out);
+            *inner_scopes = std::mem::take(&mut saved);
+        }
+        ExprKind::Call {
+            trailing_block: Some(body),
+            ..
+        } => {
+            let mut saved = std::mem::take(inner_scopes);
+            collect_closure_mutated_in_block(body, true, inner_scopes, out);
+            *inner_scopes = std::mem::take(&mut saved);
+        }
+        _ => {}
+    }
 }
 
 #[cfg(test)]

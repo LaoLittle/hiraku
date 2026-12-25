@@ -222,7 +222,6 @@ fn extract_symbols_from_tree(
             }
             Stmt::Extend {
                 target,
-                protocol: None,
                 methods,
                 ..
             } => {
@@ -488,6 +487,12 @@ pub fn complete_tree_in_module(
     let implicit_receiver =
         enclosing_implicit_receiver_type(tree, &tokens, byte_offset, symbols);
 
+    let is_type_context = is_type_test_target_context(tree, &tokens, before, replacement.start);
+    let is_qualified_type_context = has_leading_dot
+        && before >= 2
+        && tokens[before - 2].kind == TokenKind::Ident
+        && is_type_test_target_context(tree, &tokens, before - 2, tokens[before - 2].span.start);
+
     let destructured_map: BTreeMap<String, String> = bindings.destructured.iter().cloned().collect();
     let mut candidates = BTreeMap::new();
     if let Some(steps) = chain {
@@ -501,10 +506,24 @@ pub fn complete_tree_in_module(
             None
         };
         let tree = recovered.as_ref().unwrap_or(tree);
+        // Evaluate lexical & smart-cast scope at the receiver before `.` so single-expression
+        // `when` arms (`is MyStruct -> v.`) and `&&` conditions (`if v is MyStruct && v.`)
+        // remain inside the narrowed expression span after blanking `.`.
+        let scope_offset = tokens[before - 1].span.start;
+        if steps.len() == 1 && matches!(&steps[0], ChainStep::Ident(n) if n == "Self") {
+            collect_self_completions(
+                tree,
+                &tokens,
+                scope_offset,
+                &mut candidates,
+                prefix,
+                replacement,
+            );
+        }
         if let Some(resolved) = resolve_chain_receiver(
             tree,
             &steps,
-            byte_offset,
+            scope_offset,
             &bindings.aliases,
             &destructured_map,
             implicit_receiver.as_deref(),
@@ -523,11 +542,16 @@ pub fn complete_tree_in_module(
                 ResolvedReceiver::Namespace(ns) => {
                     let dot = format!("{ns}.");
                     for symbol in symbols {
+                        if is_qualified_type_context && symbol.kind != CompletionKind::Type {
+                            continue;
+                        }
                         if let Some(name) = symbol.name.strip_prefix(&dot) {
                             add_path(&mut candidates, name, symbol, prefix, replacement);
                         }
                     }
-                    collect_local_type_members(tree, &ns, &mut candidates, prefix, replacement);
+                    if !is_qualified_type_context {
+                        collect_local_type_members(tree, &ns, &mut candidates, prefix, replacement);
+                    }
                 }
                 ResolvedReceiver::InlineRecord(fields) => {
                     for (field_name, field_ty) in fields {
@@ -549,7 +573,9 @@ pub fn complete_tree_in_module(
             }
         }
     } else {
-        if let Some(receiver_type) = &implicit_receiver {
+        if !is_type_context
+            && let Some(receiver_type) = &implicit_receiver
+        {
             add(
                 &mut candidates,
                 "self",
@@ -579,9 +605,24 @@ pub fn complete_tree_in_module(
             if symbol.kind == CompletionKind::Module {
                 continue;
             }
-            add_path(&mut candidates, &symbol.name, symbol, prefix, replacement);
+            if is_type_context {
+                if symbol.kind == CompletionKind::Type && !symbol.name.contains('.') {
+                    add(
+                        &mut candidates,
+                        &symbol.name,
+                        symbol.kind,
+                        &symbol.detail,
+                        prefix,
+                        replacement,
+                    );
+                }
+            } else {
+                add_path(&mut candidates, &symbol.name, symbol, prefix, replacement);
+            }
             for (local_name, qualified) in &destructured_lookup {
-                if symbol.name == *qualified {
+                if symbol.name == *qualified
+                    && (!is_type_context || symbol.kind == CompletionKind::Type)
+                {
                     add(
                         &mut candidates,
                         local_name,
@@ -597,61 +638,119 @@ pub fn complete_tree_in_module(
 
     let mut auto_imports: Vec<CompletionItem> = Vec::new();
     if !has_leading_dot {
-        for (local_name, target_mod) in &bindings.destructured {
-            if !candidates.contains_key(local_name) {
+        if is_type_context {
+            for (alias, target_mod) in &bindings.aliases {
                 add(
                     &mut candidates,
-                    local_name,
-                    CompletionKind::Variable,
-                    &format!("from @{target_mod}"),
+                    alias,
+                    CompletionKind::Module,
+                    &format!("module @{target_mod}"),
                     prefix,
                     replacement,
                 );
             }
-        }
-        for keyword in KEYWORDS {
-            add(
-                &mut candidates,
-                keyword,
-                CompletionKind::Keyword,
-                "keyword",
-                prefix,
-                replacement,
-            );
-        }
-        for ty in TYPES {
-            add(
-                &mut candidates,
-                ty,
-                CompletionKind::Type,
-                "standard type",
-                prefix,
-                replacement,
-            );
-        }
-        for declaration in declarations(tree, &tokens, byte_offset) {
-            add(
-                &mut candidates,
-                &declaration.name,
-                declaration.kind,
-                &declaration.detail,
-                prefix,
-                replacement,
-            );
-        }
+            for ty in TYPES {
+                add(
+                    &mut candidates,
+                    ty,
+                    CompletionKind::Type,
+                    "standard type",
+                    prefix,
+                    replacement,
+                );
+            }
+            for declaration in declarations(tree, &tokens, byte_offset) {
+                if declaration.kind == CompletionKind::Type {
+                    add(
+                        &mut candidates,
+                        &declaration.name,
+                        declaration.kind,
+                        &declaration.detail,
+                        prefix,
+                        replacement,
+                    );
+                }
+            }
+            for tp in enclosing_type_parameters(tree, &tokens, byte_offset) {
+                add(
+                    &mut candidates,
+                    &tp,
+                    CompletionKind::Type,
+                    "type parameter",
+                    prefix,
+                    replacement,
+                );
+            }
+            if !prefix.is_empty() {
+                auto_imports = collect_auto_import_candidates(
+                    tree,
+                    &tokens,
+                    symbols,
+                    &bindings,
+                    &candidates,
+                    current_module,
+                    prefix,
+                    replacement,
+                );
+                auto_imports.retain(|item| item.kind == CompletionKind::Type);
+            }
+        } else {
+            for (local_name, target_mod) in &bindings.destructured {
+                if !candidates.contains_key(local_name) {
+                    add(
+                        &mut candidates,
+                        local_name,
+                        CompletionKind::Variable,
+                        &format!("from @{target_mod}"),
+                        prefix,
+                        replacement,
+                    );
+                }
+            }
+            for keyword in KEYWORDS {
+                add(
+                    &mut candidates,
+                    keyword,
+                    CompletionKind::Keyword,
+                    "keyword",
+                    prefix,
+                    replacement,
+                );
+            }
+            for ty in TYPES {
+                add(
+                    &mut candidates,
+                    ty,
+                    CompletionKind::Type,
+                    "standard type",
+                    prefix,
+                    replacement,
+                );
+            }
+            for declaration in declarations(tree, &tokens, byte_offset) {
+                add(
+                    &mut candidates,
+                    &declaration.name,
+                    declaration.kind,
+                    &declaration.detail,
+                    prefix,
+                    replacement,
+                );
+            }
 
-        // 3. Auto-Import candidates from other project modules when the user has typed a prefix.
-        if !prefix.is_empty() {
-            auto_imports = collect_auto_import_candidates(
-                tree,
-                &tokens,
-                symbols,
-                &bindings,
-                &candidates,
-                current_module,
-                prefix,
-                replacement,
-            );
+            // 3. Auto-Import candidates from other project modules when the user has typed a prefix.
+            if !prefix.is_empty() {
+                auto_imports = collect_auto_import_candidates(
+                    tree,
+                    &tokens,
+                    symbols,
+                    &bindings,
+                    &candidates,
+                    current_module,
+                    prefix,
+                    replacement,
+                );
+            }
         }
     }
 
@@ -871,6 +970,274 @@ fn trailing_receiver_type_for_callee(
     None
 }
 
+fn collect_self_completions(
+    tree: &SyntaxTree,
+    tokens: &[&SyntaxToken],
+    byte_offset: usize,
+    candidates: &mut BTreeMap<String, CompletionItem>,
+    prefix: &str,
+    replacement: Span,
+) {
+    let source = tree.source.as_ref();
+    if let Some(ast) = &tree.ast {
+        for stmt in &ast.statements {
+            match stmt {
+                Stmt::Protocol {
+                    associated_types,
+                    span,
+                    ..
+                } if span.start <= byte_offset && byte_offset <= span.end => {
+                    for assoc in associated_types {
+                        add(
+                            candidates,
+                            assoc,
+                            CompletionKind::Type,
+                            &format!("type {assoc}"),
+                            prefix,
+                            replacement,
+                        );
+                    }
+                    return;
+                }
+                Stmt::Extend {
+                    target,
+                    protocol,
+                    methods,
+                    span,
+                } if span.start <= byte_offset && byte_offset <= span.end => {
+                    for member in methods {
+                        if let Stmt::TypeAlias {
+                            name,
+                            ty,
+                            span: alias_span,
+                            ..
+                        } = member
+                        {
+                            let detail =
+                                format_header_detail(source, alias_span.start, ty.span.end);
+                            add(
+                                candidates,
+                                name,
+                                CompletionKind::Type,
+                                &detail,
+                                prefix,
+                                replacement,
+                            );
+                        }
+                    }
+                    if let Some(proto_ty) = protocol
+                        && let Some(proto_name) = type_expr_head(proto_ty)
+                    {
+                        for other in &ast.statements {
+                            if let Stmt::Protocol {
+                                name,
+                                associated_types,
+                                ..
+                            } = other
+                                && name == &proto_name
+                            {
+                                for assoc in associated_types {
+                                    if !candidates.contains_key(assoc) {
+                                        add(
+                                            candidates,
+                                            assoc,
+                                            CompletionKind::Type,
+                                            &format!("type {assoc}"),
+                                            prefix,
+                                            replacement,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        for assoc in crate::builtins::core_protocol_associated_types(&proto_name) {
+                            if !candidates.contains_key(assoc) {
+                                add(
+                                    candidates,
+                                    assoc,
+                                    CompletionKind::Type,
+                                    &format!("type {assoc}"),
+                                    prefix,
+                                    replacement,
+                                );
+                            }
+                        }
+                    }
+                    if let Some(owner) = type_expr_head(target) {
+                        collect_local_type_members(tree, &owner, candidates, prefix, replacement);
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // Resilient token-level fallback for unfinished `protocol` / `extend` blocks
+    // (e.g. typing `fn combine(self, rhs: Tag) -> Self.` before `{}`).
+    let mut protocol_assocs: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    let mut enclosing_proto: Option<&str> = None;
+    let mut enclosing_block: Option<(usize, usize)> = None;
+
+    let mut depth = 0usize;
+    let mut i = 0usize;
+    while i < tokens.len() {
+        let tok = tokens[i];
+        if depth == 0
+            && tok.kind == TokenKind::Ident
+            && matches!(tree.token_text(tok), "protocol" | "extend")
+        {
+            let kw = tree.token_text(tok);
+            let mut j = i + 1;
+            let mut colon_proto: Option<&str> = None;
+            let first_ident = tokens
+                .get(j)
+                .filter(|t| t.kind == TokenKind::Ident)
+                .map(|t| tree.token_text(t));
+            while j < tokens.len() && tokens[j].kind != TokenKind::OpenBrace {
+                if kw == "extend"
+                    && tokens[j].kind == TokenKind::Colon
+                    && let Some(p_tok) = tokens.get(j + 1)
+                    && p_tok.kind == TokenKind::Ident
+                {
+                    colon_proto = Some(tree.token_text(p_tok));
+                }
+                j += 1;
+            }
+            if j < tokens.len() && tokens[j].kind == TokenKind::OpenBrace {
+                let open_idx = j;
+                let open_end = tokens[open_idx].span.end;
+                let mut b_depth = 1usize;
+                let mut k = open_idx + 1;
+                let mut local_types: Vec<&str> = Vec::new();
+                while k < tokens.len() && b_depth > 0 {
+                    match tokens[k].kind {
+                        TokenKind::OpenBrace => b_depth += 1,
+                        TokenKind::CloseBrace => b_depth -= 1,
+                        TokenKind::Ident
+                            if b_depth == 1
+                                && tree.token_text(tokens[k]) == "type"
+                                && tokens
+                                    .get(k + 1)
+                                    .is_some_and(|n| n.kind == TokenKind::Ident) =>
+                        {
+                            let assoc_name = tree.token_text(tokens[k + 1]);
+                            if !KEYWORDS.contains(&assoc_name) {
+                                local_types.push(assoc_name);
+                            }
+                        }
+                        _ => {}
+                    }
+                    k += 1;
+                }
+                let close_end = if b_depth == 0 {
+                    tokens[k - 1].span.end
+                } else {
+                    source.len()
+                };
+                if kw == "protocol"
+                    && let Some(pname) = first_ident
+                {
+                    protocol_assocs.insert(pname, local_types);
+                }
+                if open_end <= byte_offset && byte_offset <= close_end {
+                    enclosing_block = Some((open_idx + 1, k.saturating_sub(usize::from(b_depth == 0))));
+                    enclosing_proto = if kw == "protocol" {
+                        first_ident
+                    } else {
+                        colon_proto
+                    };
+                }
+                i = k;
+                continue;
+            }
+        }
+        match tok.kind {
+            TokenKind::OpenBrace => depth += 1,
+            TokenKind::CloseBrace => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        i += 1;
+    }
+
+    if let Some((body_start, body_end)) = enclosing_block {
+        let mut b_depth = 1usize;
+        let mut idx = body_start;
+        while idx < body_end {
+            match tokens[idx].kind {
+                TokenKind::OpenBrace => b_depth += 1,
+                TokenKind::CloseBrace => b_depth = b_depth.saturating_sub(1),
+                TokenKind::Ident
+                    if b_depth == 1
+                        && tree.token_text(tokens[idx]) == "type"
+                        && tokens
+                            .get(idx + 1)
+                            .is_some_and(|n| n.kind == TokenKind::Ident) =>
+                {
+                    let name_tok = tokens[idx + 1];
+                    let assoc = tree.token_text(name_tok);
+                    if !KEYWORDS.contains(&assoc) {
+                        let mut end = name_tok.span.end;
+                        let mut m = idx + 2;
+                        while m < body_end {
+                            if matches!(
+                                tokens[m].kind,
+                                TokenKind::Semi | TokenKind::OpenBrace | TokenKind::CloseBrace
+                            ) || source[tokens[m - 1].span.end..tokens[m].span.start]
+                                .contains('\n')
+                            {
+                                break;
+                            }
+                            end = tokens[m].span.end;
+                            m += 1;
+                        }
+                        let detail = format_header_detail(source, tokens[idx].span.start, end);
+                        add(
+                            candidates,
+                            assoc,
+                            CompletionKind::Type,
+                            &detail,
+                            prefix,
+                            replacement,
+                        );
+                    }
+                }
+                _ => {}
+            }
+            idx += 1;
+        }
+    }
+
+    if let Some(proto_name) = enclosing_proto {
+        if let Some(list) = protocol_assocs.get(proto_name) {
+            for assoc in list {
+                if !candidates.contains_key(*assoc) {
+                    add(
+                        candidates,
+                        assoc,
+                        CompletionKind::Type,
+                        &format!("type {assoc}"),
+                        prefix,
+                        replacement,
+                    );
+                }
+            }
+        }
+        for assoc in crate::builtins::core_protocol_associated_types(proto_name) {
+            if !candidates.contains_key(assoc) {
+                add(
+                    candidates,
+                    assoc,
+                    CompletionKind::Type,
+                    &format!("type {assoc}"),
+                    prefix,
+                    replacement,
+                );
+            }
+        }
+    }
+}
+
 fn collect_local_type_members(
     tree: &SyntaxTree,
     type_name: &str,
@@ -902,20 +1269,38 @@ fn collect_local_type_members(
                     target, methods, ..
                 } if type_expr_head(target).as_deref() == Some(type_name) => {
                     for method in methods {
-                        if let Stmt::Function {
-                            name, span, body, ..
-                        } = method
-                        {
-                            let detail =
-                                format_header_detail(source, span.start, body.span.start);
-                            add(
-                                candidates,
+                        match method {
+                            Stmt::Function {
+                                name, span, body, ..
+                            } => {
+                                let detail =
+                                    format_header_detail(source, span.start, body.span.start);
+                                add(
+                                    candidates,
+                                    name,
+                                    CompletionKind::Function,
+                                    &detail,
+                                    prefix,
+                                    replacement,
+                                );
+                            }
+                            Stmt::Property {
                                 name,
-                                CompletionKind::Function,
-                                &detail,
-                                prefix,
-                                replacement,
-                            );
+                                ty,
+                                instance: true,
+                                ..
+                            } => {
+                                let ty_str = format_header_detail(source, ty.span.start, ty.span.end);
+                                add(
+                                    candidates,
+                                    name,
+                                    CompletionKind::Field,
+                                    &format!("{name}: {ty_str}"),
+                                    prefix,
+                                    replacement,
+                                );
+                            }
+                            _ => {}
                         }
                     }
                 }
@@ -987,6 +1372,79 @@ fn collect_local_type_members(
                 }
                 i = j;
                 continue;
+            }
+        }
+        if non_trivia[i].kind == TokenKind::Ident && tree.token_text(non_trivia[i]) == "extend" {
+            // Support both `extend TypeName` and `extend<T> TypeName`.
+            let mut target_idx = i + 1;
+            if target_idx < non_trivia.len() && non_trivia[target_idx].kind == TokenKind::Lt {
+                let mut g = 1usize;
+                target_idx += 1;
+                while target_idx < non_trivia.len() && g > 0 {
+                    match non_trivia[target_idx].kind {
+                        TokenKind::Lt => g += 1,
+                        TokenKind::Gt => g -= 1,
+                        _ => {}
+                    }
+                    target_idx += 1;
+                }
+            }
+            if target_idx < non_trivia.len()
+                && non_trivia[target_idx].kind == TokenKind::Ident
+                && tree.token_text(non_trivia[target_idx]) == type_name
+            {
+                let mut j = target_idx + 1;
+                while j < non_trivia.len() && non_trivia[j].kind != TokenKind::OpenBrace {
+                    j += 1;
+                }
+                if j < non_trivia.len() && non_trivia[j].kind == TokenKind::OpenBrace {
+                    j += 1;
+                    let mut depth = 1usize;
+                    while j < non_trivia.len() && depth > 0 {
+                        match non_trivia[j].kind {
+                            TokenKind::OpenBrace => depth += 1,
+                            TokenKind::CloseBrace => depth -= 1,
+                            TokenKind::Ident
+                                if depth == 1
+                                    && tree.token_text(non_trivia[j]) == "fn"
+                                    && j + 1 < non_trivia.len()
+                                    && non_trivia[j + 1].kind == TokenKind::Ident =>
+                            {
+                                let mname = tree.token_text(non_trivia[j + 1]);
+                                let fn_start = if j > 0
+                                    && non_trivia[j - 1].kind == TokenKind::Ident
+                                    && tree.token_text(non_trivia[j - 1]) == "global"
+                                {
+                                    non_trivia[j - 1].span.start
+                                } else {
+                                    non_trivia[j].span.start
+                                };
+                                let mut k = j + 2;
+                                let mut header_end = non_trivia[j + 1].span.end;
+                                while k < non_trivia.len()
+                                    && non_trivia[k].kind != TokenKind::OpenBrace
+                                    && non_trivia[k].kind != TokenKind::CloseBrace
+                                {
+                                    header_end = non_trivia[k].span.end;
+                                    k += 1;
+                                }
+                                let detail = format_header_detail(source, fn_start, header_end);
+                                add(
+                                    candidates,
+                                    mname,
+                                    CompletionKind::Function,
+                                    &detail,
+                                    prefix,
+                                    replacement,
+                                );
+                            }
+                            _ => {}
+                        }
+                        j += 1;
+                    }
+                    i = j;
+                    continue;
+                }
             }
         }
         i += 1;
@@ -1422,6 +1880,20 @@ fn binding_type_from_expr(
         ExprKind::If { then_block, else_block: Some(other), .. } => {
             crate::scope::branch_hint(then_block, other, |tail| binding_type_from_expr(tail, tree, symbols, destructured, known))
         }
+        ExprKind::When { arms, .. } => {
+            crate::scope::blocks_hint(arms.iter().map(|arm| &arm.body), |tail| {
+                binding_type_from_expr(tail, tree, symbols, destructured, known)
+            })
+        }
+        ExprKind::Cast { ty, mode, .. } => match mode {
+            hiraku_script::CastMode::Is | hiraku_script::CastMode::IsNot => {
+                Some(BindingType::Named("Bool".into()))
+            }
+            hiraku_script::CastMode::Static | hiraku_script::CastMode::Forced => {
+                type_expr_head(ty).map(BindingType::Named)
+            }
+            hiraku_script::CastMode::Optional => Some(BindingType::Named("Optional".into())),
+        },
         ExprKind::TypedStructLiteral { type_name, .. } => {
             Some(BindingType::Named(type_name.clone()))
         }
@@ -1482,8 +1954,49 @@ fn visible_binding_types(
                 known.remove(name);
             }
         });
+        let smart_casts =
+            crate::scope::smart_casts_at(&ast.statements, tree.source.as_ref(), byte_offset, &|callee| {
+                lookup_callable_return_expr_str(symbols, destructured, callee)
+            });
+        for (name, sc) in smart_casts {
+            if let Some(head) = sc.head {
+                known.insert(name, BindingType::Named(head));
+            } else {
+                known.remove(&name);
+            }
+        }
     }
     known
+}
+
+pub(crate) fn lookup_callable_return_expr_str(
+    symbols: &[CompletionSymbol],
+    destructured: &BTreeMap<String, String>,
+    name: &str,
+) -> Option<String> {
+    let extract = |detail: &str| -> Option<String> {
+        let (_, rhs) = detail.rsplit_once("->")?;
+        let trimmed = rhs.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
+    };
+    for sym in symbols {
+        if sym.name == name
+            && let Some(ret) = extract(&sym.detail)
+        {
+            return Some(ret);
+        }
+    }
+    if let Some(target_mod) = destructured.get(name) {
+        let qualified = format!("{target_mod}.{name}");
+        for sym in symbols {
+            if sym.name == qualified
+                && let Some(ret) = extract(&sym.detail)
+            {
+                return Some(ret);
+            }
+        }
+    }
+    None
 }
 
 fn resolve_local_binding_type(
@@ -1501,6 +2014,9 @@ fn resolve_local_binding_type(
         .iter()
         .filter(|t| !trivia(t.kind))
         .collect();
+    if let Some(narrowed) = scan_token_smart_cast(tree, &non_trivia, byte_offset, name) {
+        return Some(BindingType::Named(narrowed));
+    }
     let mut found = None;
     for i in 0..non_trivia.len() {
         if non_trivia[i].span.start >= byte_offset {
@@ -1532,6 +2048,276 @@ fn resolve_local_binding_type(
     found
 }
 
+/// Resilient token-level smart-cast recovery for unclosed blocks (`if v is MyStruct { v.` or
+/// `when (v) { is MyStruct -> v.` without closing braces).
+fn scan_token_smart_cast(
+    tree: &SyntaxTree,
+    non_trivia: &[&SyntaxToken],
+    byte_offset: usize,
+    name: &str,
+) -> Option<String> {
+    let end = non_trivia.partition_point(|t| t.span.start < byte_offset);
+    let mut open_braces: Vec<usize> = Vec::new();
+    for (idx, tok) in non_trivia[..end].iter().enumerate() {
+        match tok.kind {
+            TokenKind::OpenBrace => open_braces.push(idx),
+            TokenKind::CloseBrace => {
+                open_braces.pop();
+            }
+            _ => {}
+        }
+    }
+    // Check innermost unclosed blocks from inside out.
+    for &brace_idx in open_braces.iter().rev() {
+        // 1. Inside `when (name) { ... is Type -> <cursor>` or `when name { ... is Type -> <cursor>`
+        let mut h = brace_idx;
+        let mut paren_d = 0usize;
+        let mut when_kw = None;
+        while h > 0 {
+            h -= 1;
+            match non_trivia[h].kind {
+                TokenKind::CloseParen => paren_d += 1,
+                TokenKind::OpenParen => paren_d = paren_d.saturating_sub(1),
+                TokenKind::OpenBrace | TokenKind::CloseBrace | TokenKind::Semi if paren_d == 0 => {
+                    break;
+                }
+                TokenKind::Ident if paren_d == 0 && tree.token_text(non_trivia[h]) == "when" => {
+                    when_kw = Some(h);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        if let Some(w_idx) = when_kw {
+            let subject_matches = (w_idx + 1..brace_idx).any(|k| {
+                non_trivia[k].kind == TokenKind::Ident && tree.token_text(non_trivia[k]) == name
+            });
+            if subject_matches {
+                // Scan the active arm inside `{` up to `end` at depth 0.
+                let mut arm_start = brace_idx + 1;
+                let mut d = 0usize;
+                for k in brace_idx + 1..end {
+                    match non_trivia[k].kind {
+                        TokenKind::OpenBrace | TokenKind::OpenParen | TokenKind::OpenBracket => {
+                            d += 1;
+                        }
+                        TokenKind::CloseBrace | TokenKind::CloseParen | TokenKind::CloseBracket => {
+                            d = d.saturating_sub(1);
+                        }
+                        TokenKind::Comma if d == 0 => arm_start = k + 1,
+                        _ => {}
+                    }
+                }
+                if arm_start + 3 < end
+                    && non_trivia[arm_start].kind == TokenKind::Ident
+                    && tree.token_text(non_trivia[arm_start]) == "is"
+                    && non_trivia[arm_start + 1].kind == TokenKind::Ident
+                {
+                    let ty_name = tree.token_text(non_trivia[arm_start + 1]);
+                    return Some(ty_name.to_string());
+                }
+            }
+        }
+
+        // 2. Inside `if ... name is Type ... { <cursor>` or `while name is Type { <cursor>`
+        let mut s = brace_idx;
+        while s > 0 {
+            s -= 1;
+            if matches!(
+                non_trivia[s].kind,
+                TokenKind::OpenBrace | TokenKind::CloseBrace | TokenKind::Semi
+            ) {
+                s += 1;
+                break;
+            }
+            if non_trivia[s].kind == TokenKind::Ident
+                && matches!(tree.token_text(non_trivia[s]), "if" | "while")
+            {
+                break;
+            }
+        }
+        for k in s..brace_idx.saturating_sub(2) {
+            if non_trivia[k].kind == TokenKind::Ident
+                && tree.token_text(non_trivia[k]) == name
+                && non_trivia[k + 1].kind == TokenKind::Ident
+                && tree.token_text(non_trivia[k + 1]) == "is"
+                && non_trivia[k + 2].kind == TokenKind::Ident
+            {
+                return Some(tree.token_text(non_trivia[k + 2]).to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Returns `true` when the cursor (`tokens[before]`) is in type-operand position after
+/// `is` or `!is` (e.g. `if v is |`, `if v !is My|`, `when (v) { is | }`, `if v is (Foo | |)`).
+fn is_type_test_target_context(
+    tree: &SyntaxTree,
+    tokens: &[&SyntaxToken],
+    before: usize,
+    cursor_start: usize,
+) -> bool {
+    if before == 0 {
+        return false;
+    }
+    let source = tree.source.as_ref();
+    let mut i = before;
+    let mut angle = 0usize;
+    while i > 0 {
+        let right_start = if i == before {
+            cursor_start
+        } else {
+            tokens[i].span.start
+        };
+        if tokens[i - 1].span.end <= right_start
+            && source[tokens[i - 1].span.end..right_start].contains('\n')
+        {
+            return false;
+        }
+        i -= 1;
+        let tok = tokens[i];
+        match tok.kind {
+            TokenKind::Ident => {
+                let word = tree.token_text(tok);
+                let after_dot = i > 0 && tokens[i - 1].kind == TokenKind::Dot;
+                if matches!(word, "is" | "as") && !after_dot {
+                    return true;
+                }
+                if i + 1 == before || KEYWORDS.contains(&word) {
+                    return false;
+                }
+            }
+            TokenKind::Bang | TokenKind::Question => {
+                if i > 0
+                    && tokens[i - 1].kind == TokenKind::Ident
+                    && tree.token_text(tokens[i - 1]) == "as"
+                    && !(i >= 2 && tokens[i - 2].kind == TokenKind::Dot)
+                {
+                    return true;
+                }
+                if tok.kind == TokenKind::Bang {
+                    return false;
+                }
+            }
+            TokenKind::Or => {
+                let prev_adj = i > 0
+                    && tokens[i - 1].kind == TokenKind::Or
+                    && tokens[i - 1].span.end == tok.span.start;
+                let next_adj = i + 1 < tokens.len()
+                    && tokens[i + 1].kind == TokenKind::Or
+                    && tok.span.end == tokens[i + 1].span.start;
+                if prev_adj || next_adj {
+                    return false;
+                }
+            }
+            TokenKind::Gt => {
+                if i > 0 && tokens[i - 1].kind == TokenKind::Minus {
+                    return false;
+                }
+                angle += 1;
+            }
+            TokenKind::Lt => {
+                angle = angle.saturating_sub(1);
+            }
+            TokenKind::Comma
+            | TokenKind::OpenParen
+            | TokenKind::CloseParen
+            | TokenKind::OpenBracket
+            | TokenKind::CloseBracket => {}
+            _ => return false,
+        }
+    }
+    false
+}
+
+fn enclosing_type_parameters(
+    tree: &SyntaxTree,
+    tokens: &[&SyntaxToken],
+    byte_offset: usize,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(ast) = &tree.ast {
+        for stmt in &ast.statements {
+            match stmt {
+                Stmt::Function {
+                    type_parameters,
+                    span,
+                    ..
+                }
+                | Stmt::Struct {
+                    type_parameters,
+                    span,
+                    ..
+                }
+                | Stmt::Enum {
+                    type_parameters,
+                    span,
+                    ..
+                }
+                | Stmt::TypeAlias {
+                    type_parameters,
+                    span,
+                    ..
+                }
+                | Stmt::Protocol {
+                    type_parameters,
+                    span,
+                    ..
+                } if span.start <= byte_offset && byte_offset <= span.end => {
+                    out.extend(type_parameters.iter().cloned());
+                }
+                _ => {}
+            }
+        }
+        return out;
+    }
+    // Resilient token fallback for `<T, U>` on enclosing `fn` / `extend`.
+    let limit = tokens.partition_point(|t| t.span.start < byte_offset);
+    let mut i = 0usize;
+    while i + 3 < limit {
+        if tokens[i].kind == TokenKind::Ident
+            && matches!(
+                tree.token_text(tokens[i]),
+                "fn" | "struct" | "enum" | "type" | "protocol" | "extend"
+            )
+        {
+            let mut lt_idx = i + 1;
+            if lt_idx < limit
+                && tokens[lt_idx].kind == TokenKind::Ident
+                && tree.token_text(tokens[i]) != "extend"
+            {
+                lt_idx += 1;
+            }
+            if lt_idx < limit && tokens[lt_idx].kind == TokenKind::Lt {
+                let mut k = lt_idx + 1;
+                let mut d = 1usize;
+                let mut names = Vec::new();
+                while k < tokens.len() && d > 0 {
+                    match tokens[k].kind {
+                        TokenKind::Lt => d += 1,
+                        TokenKind::Gt => d -= 1,
+                        TokenKind::Ident
+                            if d == 1
+                                && matches!(
+                                    tokens[k - 1].kind,
+                                    TokenKind::Lt | TokenKind::Comma
+                                ) =>
+                        {
+                            names.push(tree.token_text(tokens[k]).to_string());
+                        }
+                        _ => {}
+                    }
+                    k += 1;
+                }
+                out.extend(names);
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
 fn find_struct_field_type(tree: &SyntaxTree, type_name: &str, field_name: &str) -> Option<String> {
     let ast = tree.ast.as_ref()?;
     for stmt in &ast.statements {
@@ -1550,8 +2336,8 @@ fn find_struct_field_type(tree: &SyntaxTree, type_name: &str, field_name: &str) 
 }
 
 const KEYWORDS: &[&str] = &[
-    "as", "break", "continue", "else", "enum", "extend", "false", "fn", "global", "if", "let",
-    "null", "protocol", "return", "self", "struct", "true", "type", "var", "when", "while",
+    "as", "break", "continue", "else", "enum", "extend", "false", "fn", "global", "if", "is",
+    "let", "null", "protocol", "return", "self", "struct", "true", "type", "var", "when", "while",
 ];
 const TYPES: &[&str] = &[
     "Any",
@@ -1565,9 +2351,11 @@ const TYPES: &[&str] = &[
     "Module",
     "Never",
     "Optional",
+    "Percent",
     "Result",
     "Self",
     "String",
+    "Task",
     "TextTemplate",
     "UInt",
     "UiNode",
@@ -1608,6 +2396,9 @@ fn replacement(tree: &SyntaxTree, cursor: usize) -> Option<Span> {
                         && matches!(
                             kind,
                             LiteralKind::Str { terminated: false }
+                                | LiteralKind::RawStr { terminated: false }
+                                | LiteralKind::FormatStr { terminated: false }
+                                | LiteralKind::RawFormatStr { terminated: false }
                                 | LiteralKind::Char { terminated: false }
                                 | LiteralKind::Byte { terminated: false }
                         )
@@ -2583,5 +3374,231 @@ mod tests {
             hover.signature
         );
         assert_eq!(hover.documentation.as_deref(), Some("Declare a choice option."));
+    }
+
+    #[test]
+    fn indexes_protocol_extend_methods_and_completes_self_associated_types() {
+        let lib_src = concat!(
+            "global struct Tag { label: String }\n",
+            "protocol Combinable<Rhs> {\n",
+            "    type Output\n",
+            "    fn combine(self, rhs: Rhs) -> Self.Output\n",
+            "}\n",
+            "extend Tag: Combinable<Tag> {\n",
+            "    type Output = Tag\n",
+            "    global fn combine(self, rhs: Tag) -> Self.Output {\n",
+            "        Tag.{ label: self.label + rhs.label }\n",
+            "    }\n",
+            "}\n",
+        );
+        let lib_tree = SyntaxTree::parse(lib_src);
+        let exported_syms = exported_symbols_from_tree(Some("tags"), &lib_tree);
+        assert!(
+            exported_syms
+                .iter()
+                .any(|s| s.name == "tags.Tag.combine" && s.kind == CompletionKind::Function),
+            "expected protocol extend `global fn combine` in exported symbols, got: {exported_syms:?}"
+        );
+        assert!(
+            !exported_syms.iter().any(|s| s.name.ends_with(".Output")),
+            "associated type alias must not be indexed as a method symbol: {exported_syms:?}"
+        );
+
+        let local_syms = stdlib_symbols_from_tree(None, &lib_tree);
+        assert!(
+            local_syms
+                .iter()
+                .any(|s| s.name == "Tag.combine" && s.kind == CompletionKind::Function),
+            "expected local protocol extend method in local symbols: {local_syms:?}"
+        );
+
+        // 1. `Self.` completion inside `protocol` declaration
+        let proto_draft = "protocol Stream {\n    type Item\n    fn next(self) -> Self.| \n}";
+        let cur = proto_draft.find('|').unwrap();
+        let items = complete(&proto_draft.replacen('|', "", 1), cur, &[]);
+        assert!(
+            items
+                .iter()
+                .any(|i| i.label == "Item" && i.kind == CompletionKind::Type),
+            "expected `Item` on `Self.` inside protocol, got: {items:?}"
+        );
+
+        // 2. `Self.` completion inside `extend Target: Proto` (with `type Output = ...` & unfinished fn)
+        let ext_draft = concat!(
+            "struct Boxed { v: Int }\n",
+            "protocol Read {\n    type Output\n    fn read(self) -> Self.Output\n}\n",
+            "extend Boxed: Read {\n    type Output = Int\n    fn read(self) -> Self.|\n}\n",
+        );
+        let cur2 = ext_draft.find('|').unwrap();
+        let items2 = complete(&ext_draft.replacen('|', "", 1), cur2, &[]);
+        let out_item = items2
+            .iter()
+            .find(|i| i.label == "Output")
+            .expect("expected `Output` on `Self.` inside extend");
+        assert_eq!(out_item.kind, CompletionKind::Type);
+        assert!(out_item.detail.contains("type Output = Int"), "{out_item:?}");
+
+        // 3. `Self.` completion inside `extend Target: Callable<...>` even before `type Output` is written
+        let core_ext = "struct Runner {}\nextend Runner: Callable<() -> Unit> {\n    fn call(self, f: () -> Unit) -> Self.|\n}\n";
+        let cur3 = core_ext.find('|').unwrap();
+        let items3 = complete(&core_ext.replacen('|', "", 1), cur3, &[]);
+        assert!(
+            items3
+                .iter()
+                .any(|i| i.label == "Output" && i.kind == CompletionKind::Type),
+            "expected `Output` from core `Callable` protocol on `Self.`, got: {items3:?}"
+        );
+    }
+
+    #[test]
+    fn offers_only_type_completions_after_is_and_not_is_and_when_is() {
+        let mut symbols = exported_symbols_for_module(
+            Some("models"),
+            "global struct RemoteItem { id: Int }\nglobal fn remoteFn() {}\n",
+        );
+        symbols.push(CompletionSymbol {
+            name: "models.__module__".into(),
+            detail: "module models.hks".into(),
+            kind: CompletionKind::Module,
+            documentation: None,
+        });
+
+        for snippet in [
+            "struct Sword { attack: Int }\nfn localFn() {}\nfn check<TParam>(v: Any) {\n    let localVar = 1\n    if v is <cursor>\n}",
+            "struct Sword { attack: Int }\nfn localFn() {}\nfn check<TParam>(v: Any) {\n    let localVar = 1\n    if v !is <cursor>\n}",
+            "struct Sword { attack: Int }\nfn localFn() {}\nfn check<TParam>(v: Any) {\n    let localVar = 1\n    when (v) { is <cursor> }\n}",
+            "struct Sword { attack: Int }\nfn localFn() {}\nfn check<TParam>(v: Any) {\n    let localVar = 1\n    if v is (Int | <cursor>)\n}",
+        ] {
+            let cursor = snippet.find("<cursor>").unwrap();
+            let clean = snippet.replacen("<cursor>", "", 1);
+            let items = complete(&clean, cursor, &symbols);
+            let labels = names(&items);
+            assert!(labels.contains(&"Sword"), "missing local struct Sword in {snippet}: {labels:?}");
+            assert!(labels.contains(&"Int"), "missing builtin Int in {snippet}: {labels:?}");
+            assert!(labels.contains(&"TParam"), "missing generic TParam in {snippet}: {labels:?}");
+            assert!(!labels.contains(&"localVar"), "must not offer localVar after `is`: {labels:?}");
+            assert!(!labels.contains(&"localFn"), "must not offer localFn after `is`: {labels:?}");
+            assert!(!labels.contains(&"while"), "must not offer statement keywords after `is`: {labels:?}");
+        }
+
+        // Typing a prefix after `is ` offers cross-module type Auto-Import, but never functions.
+        let auto_src = "fn check(v: Any) {\n    if v is Rem|\n}";
+        let auto_cur = auto_src.find('|').unwrap();
+        let auto_clean = auto_src.replacen('|', "", 1);
+        let auto_items = complete(&auto_clean, auto_cur, &symbols);
+        assert!(
+            auto_items
+                .iter()
+                .any(|i| i.label == "RemoteItem" && !i.additional_edits.is_empty()),
+            "expected RemoteItem auto-import after `is Rem`, got: {auto_items:?}"
+        );
+        assert!(!auto_items.iter().any(|i| i.label == "remoteFn"));
+    }
+
+    #[test]
+    fn completes_smart_cast_members_across_if_and_or_early_return_when_and_var_invalidation() {
+        let preamble = concat!(
+            "struct Sword { attack: Int }\n",
+            "struct Shield { defense: Int }\n",
+            "extend Sword {\n",
+            "    fn slash(self) -> Int { self.attack }\n",
+            "}\n",
+            "extend Shield {\n",
+            "    fn block(self) -> Int { self.defense }\n",
+            "}\n",
+        );
+
+        let check_case = |body: &str, expected: &[&str], forbidden: &[&str]| {
+            let full = format!("{preamble}{body}");
+            let cursor = full.find("<cursor>").expect("cursor marker");
+            let clean = full.replacen("<cursor>", "", 1);
+            let items = complete(&clean, cursor, &[]);
+            let labels = names(&items);
+            for exp in expected {
+                assert!(
+                    labels.contains(exp),
+                    "expected `{exp}` in `{body}`, got: {labels:?}"
+                );
+            }
+            for bad in forbidden {
+                assert!(
+                    !labels.contains(bad),
+                    "unexpected `{bad}` in `{body}`, got: {labels:?}"
+                );
+            }
+        };
+
+        // 1. `if v is Sword { v.<cursor> }`
+        check_case(
+            "fn demo(v: Any) {\n    if v is Sword {\n        v.<cursor>\n    }\n}\n",
+            &["attack", "slash"],
+            &["defense", "block"],
+        );
+
+        // 2. Short-circuit `&&`: `if v is Sword && v.<cursor>`
+        check_case(
+            "fn demo(v: Any) {\n    if v is Sword && v.<cursor> {\n    }\n}\n",
+            &["attack", "slash"],
+            &["defense", "block"],
+        );
+
+        // 3. Short-circuit `||` with `!is`: `if v !is Sword || v.<cursor>`
+        check_case(
+            "fn demo(v: Any) {\n    if v !is Sword || v.<cursor> {\n    }\n}\n",
+            &["attack", "slash"],
+            &["defense", "block"],
+        );
+
+        // 4. `else` union subtraction: `v: Sword | Shield`, `if v is Sword { ... } else { v.<cursor> }`
+        check_case(
+            "fn demo(v: Sword | Shield) {\n    if v is Sword {\n        0\n    } else {\n        v.<cursor>\n    }\n}\n",
+            &["defense", "block"],
+            &["attack", "slash"],
+        );
+
+        // 5. Early-return union subtraction: `if v is Sword { return }; v.<cursor>`
+        check_case(
+            "fn demo(v: Sword | Shield) {\n    if v is Sword {\n        return\n    }\n    v.<cursor>\n}\n",
+            &["defense", "block"],
+            &["attack", "slash"],
+        );
+
+        // 6. Early-return `!is` narrowing on `Any`: `if v !is Sword { return }; v.<cursor>`
+        check_case(
+            "fn demo(v: Any) {\n    if v !is Sword {\n        return\n    }\n    v.<cursor>\n}\n",
+            &["attack", "slash"],
+            &["defense", "block"],
+        );
+
+        // 7. `when` single-expression `is Type -> v.<cursor>` and `else -> v.<cursor>` union subtraction
+        check_case(
+            "fn demo(v: Sword | Shield) -> Int {\n    when (v) {\n        is Sword -> v.<cursor>,\n        else -> 0,\n    }\n}\n",
+            &["attack", "slash"],
+            &["defense", "block"],
+        );
+        check_case(
+            "fn demo(v: Sword | Shield) -> Int {\n    when (v) {\n        is Sword -> 0,\n        else -> v.<cursor>,\n    }\n}\n",
+            &["defense", "block"],
+            &["attack", "slash"],
+        );
+
+        // 8. Unclosed mid-typing blocks without trailing `}`
+        check_case(
+            "fn demo(v: Any) {\n    if v is Sword {\n        v.<cursor>",
+            &["attack", "slash"],
+            &["defense", "block"],
+        );
+        check_case(
+            "fn demo(v: Any) {\n    when (v) {\n        is Sword -> v.<cursor>",
+            &["attack", "slash"],
+            &["defense", "block"],
+        );
+
+        // 9. Local `var` reassignment invalidates narrowing
+        check_case(
+            "fn demo(init: Sword | Shield) {\n    var cur: Sword | Shield = init\n    if cur is Sword {\n        cur = init\n        cur.<cursor>\n    }\n}\n",
+            &[],
+            &["attack", "slash"],
+        );
     }
 }

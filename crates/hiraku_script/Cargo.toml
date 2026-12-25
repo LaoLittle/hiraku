@@ -8,13 +8,12 @@ license.workspace = true
 
 [dependencies]
 blake3 = "1"
-unicode-xid = "0.2.6"
-unic-emoji-char = "0.9.0"
 serde = { workspace = true, features = ["rc"] }
 indexmap = { version = "2.15.0", features = ["serde"] }
 lasso = { version = "0.7.3", features = ["multi-threaded"] }
 bumpalo.workspace = true
 hiraku-errors.workspace = true
+hiraku-hson.workspace = true
 hiraku-script-derive.workspace = true
 hiraku-text.workspace = true
 stacker = "0.1.25"

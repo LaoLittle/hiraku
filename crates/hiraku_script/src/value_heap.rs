@@ -227,7 +227,13 @@ mod tests {
     fn duration_immediates_and_wide_copies_preserve_storage_ownership() {
         let mut first = ValueHeap::default();
         let mut second = ValueHeap::default();
-        for nanos in [i32::MIN as i64, -1, 0, i32::MAX as i64] {
+        for nanos in [
+            i32::MIN as i64 * 1_000_000,
+            -1_000_000,
+            0,
+            1_000_000,
+            i32::MAX as i64 * 1_000_000,
+        ] {
             let value = Value::Duration(crate::ScriptDuration::from_nanos(nanos));
             let slot = first.pack(value.clone()).expect("pack admitted value");
             let copied = second.copy_from(&first, slot).expect("copy admitted slot");
@@ -238,7 +244,7 @@ mod tests {
         }
         assert!(first.nodes.is_empty() && first.numbers.is_empty());
         assert!(second.nodes.is_empty() && second.numbers.is_empty());
-        for nanos in [i64::MIN, i64::MAX] {
+        for nanos in [-1, 1, i64::MIN, i64::MAX] {
             let value = Value::Duration(crate::ScriptDuration::from_nanos(nanos));
             let original = first.pack(value.clone()).expect("pack admitted value");
             let duplicate = first.duplicate(original).expect("duplicate admitted slot");
@@ -252,6 +258,213 @@ mod tests {
         assert_eq!(first.usage(), (0, 0));
         assert_eq!(second.usage(), (0, 0));
         assert!(first.nodes.is_empty() && second.nodes.is_empty());
+    }
+
+    #[test]
+    fn compact_and_wide_durations_behave_identically_across_mixed_comparisons_and_arithmetic() {
+        use crate::{BinaryOp as B, Register, RegisterFrame, ScriptDuration, VmError};
+
+        const MS: i64 = 1_000_000;
+        let dur = |nanos: i64| Value::Duration(ScriptDuration::from_nanos(nanos));
+
+        // Strictly ascending sequence interleaving wide (DURATION64) and compact (i32 ms) values:
+        // negative i64::MIN, out-of-i32-ms, i32::MIN boundary +/- 1ns, negative ms +/- 1ns,
+        // negative sub-ms, zero, positive sub-ms, positive ms +/- 1ns, i32::MAX boundary +/- 1ns,
+        // out-of-i32-ms, and i64::MAX.
+        let ordered_nanos: &[i64] = &[
+            i64::MIN,
+            (i64::from(i32::MIN) - 1) * MS,
+            i64::from(i32::MIN) * MS - 1,
+            i64::from(i32::MIN) * MS,
+            i64::from(i32::MIN) * MS + 1,
+            (i64::from(i32::MIN) + 1) * MS,
+            -1_000 * MS - 1,
+            -1_000 * MS,
+            -1_000 * MS + 1,
+            -MS - 1,
+            -MS,
+            -MS + 1,
+            -500_000,
+            -1,
+            0,
+            1,
+            500_000,
+            MS - 1,
+            MS,
+            MS + 1,
+            1_000 * MS - 1,
+            1_000 * MS,
+            1_000 * MS + 1,
+            (i64::from(i32::MAX) - 1) * MS,
+            i64::from(i32::MAX) * MS - 1,
+            i64::from(i32::MAX) * MS,
+            i64::from(i32::MAX) * MS + 1,
+            (i64::from(i32::MAX) + 1) * MS,
+            i64::MAX,
+        ];
+
+        let mut heap = ValueHeap::default();
+        let mut frame = RegisterFrame::new(4);
+        let eval_reg = |frame: &mut RegisterFrame, op: B, lhs: i64, rhs: i64| -> Result<Value, VmError> {
+            frame.write(Register(0), dur(lhs))?;
+            frame.write(Register(1), dur(rhs))?;
+            frame.binary(Register(2), op, Register(0), Register(1))?;
+            Ok(frame.read(Register(2)).expect("destination register"))
+        };
+
+        for (i, &lhs) in ordered_nanos.iter().enumerate() {
+            let lhs_is_compact = (lhs % MS == 0) && i32::try_from(lhs / MS).is_ok();
+            let packed = heap.pack(dur(lhs)).expect("pack duration");
+            assert_eq!(packed.tag() == Some(DURATION64), !lhs_is_compact);
+            heap.release(packed);
+
+            for (j, &rhs) in ordered_nanos.iter().enumerate() {
+                assert!(i >= j || lhs < rhs);
+
+                // 1. Mixed compact/wide ordering & equality.
+                for (op, expected_bool) in [
+                    (B::Equal, i == j),
+                    (B::NotEqual, i != j),
+                    (B::Less, i < j),
+                    (B::LessEqual, i <= j),
+                    (B::Greater, i > j),
+                    (B::GreaterEqual, i >= j),
+                ] {
+                    assert_eq!(
+                        eval_reg(&mut frame, op, lhs, rhs),
+                        Ok(Value::Bool(expected_bool)),
+                        "comparison failed for {lhs}ns {op:?} {rhs}ns"
+                    );
+                }
+
+                // 2. Addition & subtraction across compact/wide & i64 overflow boundaries.
+                for (op, checked) in [(B::Add, lhs.checked_add(rhs)), (B::Subtract, lhs.checked_sub(rhs))] {
+                    let actual = eval_reg(&mut frame, op, lhs, rhs);
+                    match checked {
+                        Some(expected_ns) => {
+                            assert_eq!(
+                                actual,
+                                Ok(dur(expected_ns)),
+                                "arithmetic mismatch for {lhs}ns {op:?} {rhs}ns"
+                            );
+                        }
+                        None => {
+                            assert!(
+                                matches!(actual, Err(VmError::DurationArithmetic(_))),
+                                "expected DurationArithmetic overflow for {lhs}ns {op:?} {rhs}ns, got {actual:?}"
+                            );
+                        }
+                    }
+                }
+
+                // 3. Division (Duration / Duration -> Float ratio or DivisionByZero).
+                let div_actual = eval_reg(&mut frame, B::Divide, lhs, rhs);
+                if rhs == 0 {
+                    assert_eq!(div_actual, Err(VmError::DivisionByZero));
+                } else {
+                    let Ok(Value::Number(ratio)) = div_actual else {
+                        panic!("expected Number ratio for {lhs}ns / {rhs}ns, got {div_actual:?}");
+                    };
+                    let expected_ratio = (lhs as f64) / (rhs as f64);
+                    assert_eq!(
+                        ratio.to_bits(),
+                        expected_ratio.to_bits(),
+                        "division ratio mismatch for {lhs}ns / {rhs}ns"
+                    );
+                }
+            }
+        }
+
+        // 4. Sub-millisecond remainder cancellation re-compacts back to zero-heap immediate,
+        //    and scalar multiply/divide preserve exact nanosecond semantics across representations.
+        frame.write(Register(0), dur(500_000)).unwrap();
+        frame.write(Register(1), dur(500_000)).unwrap();
+        frame.binary(Register(2), B::Add, Register(0), Register(1)).unwrap();
+        assert_eq!(frame.read(Register(2)), Some(dur(MS)));
+
+        frame.write(Register(0), dur(-750_000)).unwrap();
+        frame.write(Register(1), Value::Int(4)).unwrap();
+        frame.binary(Register(2), B::Multiply, Register(0), Register(1)).unwrap();
+        assert_eq!(frame.read(Register(2)), Some(dur(-3 * MS)));
+
+        frame.write(Register(0), dur(3 * MS)).unwrap();
+        frame.write(Register(1), Value::Int(2)).unwrap();
+        frame.binary(Register(2), B::Divide, Register(0), Register(1)).unwrap();
+        assert_eq!(frame.read(Register(2)), Some(dur(1_500_000)));
+
+        for reg in 0..4 {
+            frame.write(Register(reg), Value::Unit).unwrap();
+        }
+        assert_eq!(heap.usage(), (0, 0));
+    }
+
+    #[test]
+    fn slot_matches_type_performs_zero_heap_allocations_and_detects_cycles() {
+        use crate::ScriptType as T;
+        use std::collections::BTreeMap;
+
+        let mut heap = ValueHeap::default();
+        let mut objects = crate::ObjectHeap::default();
+
+        let list_slot = heap
+            .pack(Value::List(vec![
+                Value::String("alpha".into()),
+                Value::String("beta".into()),
+            ]))
+            .unwrap();
+        let opt_int_slot = heap
+            .pack(Value::Optional(Some(Box::new(Value::Int(42)))))
+            .unwrap();
+        let float_slot = Slot::immediate(&Value::Number(42.0)).unwrap();
+        let int_slot = Slot::immediate(&Value::Int(42)).unwrap();
+
+        let record_obj = objects
+            .allocate(Value::Map(IndexMap::from([
+                ("a".into(), Value::Int(1)),
+                ("b".into(), Value::String("two".into())),
+            ])))
+            .unwrap();
+        let record_slot = Slot::immediate(&record_obj).unwrap();
+
+        let alloc_work_before = heap.total_allocated_work();
+        let alloc_bytes_before = heap.total_allocated_bytes();
+
+        assert!(slot_matches_type(int_slot, &heap, &T::Int, &objects).unwrap());
+        assert!(!slot_matches_type(int_slot, &heap, &T::Float, &objects).unwrap());
+        assert!(slot_matches_type(float_slot, &heap, &T::Float, &objects).unwrap());
+        assert!(!slot_matches_type(float_slot, &heap, &T::Int, &objects).unwrap());
+        assert!(slot_matches_type(opt_int_slot, &heap, &T::Int, &objects).unwrap());
+        assert!(!slot_matches_type(opt_int_slot, &heap, &T::String, &objects).unwrap());
+        assert!(
+            slot_matches_type(list_slot, &heap, &T::List(Box::new(T::String)), &objects).unwrap()
+        );
+        assert!(
+            slot_matches_type(
+                record_slot,
+                &heap,
+                &T::Record(BTreeMap::from([
+                    ("a".into(), T::Int),
+                    ("b".into(), T::String),
+                ])),
+                &objects,
+            )
+            .unwrap()
+        );
+
+        assert_eq!(heap.total_allocated_work(), alloc_work_before);
+        assert_eq!(heap.total_allocated_bytes(), alloc_bytes_before);
+
+        // Cyclic ObjectHeap entry raises CyclicHostValue cleanly.
+        let cyclic = objects.allocate(Value::Int(0)).unwrap();
+        let Value::Object(cyclic_id) = cyclic else {
+            unreachable!()
+        };
+        objects.replace(cyclic_id, cyclic.clone()).unwrap();
+        let cyclic_slot = Slot::immediate(&cyclic).unwrap();
+        assert_eq!(
+            slot_matches_type(cyclic_slot, &heap, &T::Int, &objects),
+            Err(crate::VmError::CyclicHostValue)
+        );
     }
 }
 
@@ -435,6 +648,19 @@ impl ValueHeap {
             )),
             Some(NODE) => match self.nodes[slot.payload() as usize].as_ref().expect("live heap node") {
                 Node::String(text) => Some(text),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    pub(crate) fn symbol_str(&self, slot: Slot) -> Option<&str> {
+        match slot.tag() {
+            Some(SYMBOL) => Some(self.strings.resolve(
+                Spur::try_from_usize(slot.payload() as usize).expect("interned key"),
+            )),
+            Some(NODE) => match self.nodes[slot.payload() as usize].as_ref().expect("live heap node") {
+                Node::Symbol(text) => Some(text),
                 _ => None,
             },
             _ => None,
@@ -740,4 +966,256 @@ pub(crate) fn visit_value_objects(value: &Value, visit: &mut (impl FnMut(crate::
             _ => {}
         }
     }
+}
+
+enum SlotMatchWork<'a> {
+    Check(Slot, &'a ValueHeap, &'a crate::ScriptType, usize),
+    All(Vec<(Slot, &'a ValueHeap, &'a crate::ScriptType)>, usize),
+    AllResult(Vec<(Slot, &'a ValueHeap, &'a crate::ScriptType)>, usize),
+    Union(Slot, &'a ValueHeap, &'a [crate::ScriptType], usize, usize),
+    UnionResult(Slot, &'a ValueHeap, &'a [crate::ScriptType], usize, usize),
+    Leave(crate::ObjectId),
+}
+
+#[inline]
+fn live_node(heap: &ValueHeap, slot: Slot) -> Option<&Node> {
+    (slot.tag() == Some(NODE)).then(|| {
+        heap.nodes[slot.payload() as usize]
+            .as_ref()
+            .expect("live heap node")
+    })
+}
+
+/// Zero-allocation, non-coercing runtime type predicate for `is` / `!is`.
+/// Compile-time `validate_type_test` has already rejected erased container/callable
+/// signatures unless uniquely determined by the top-level runtime tag.
+pub(crate) fn slot_matches_type(
+    slot: Slot,
+    heap: &ValueHeap,
+    target: &crate::ScriptType,
+    objects: &crate::ObjectHeap,
+) -> Result<bool, crate::VmError> {
+    use crate::ScriptType as T;
+    use crate::limits::{MAX_TYPE_WORK, MAX_VALUE_DEPTH};
+
+    let mut pending = vec![SlotMatchWork::Check(slot, heap, target, 0)];
+    let mut results = Vec::new();
+    let mut visiting = std::collections::BTreeSet::new();
+    let mut remaining = MAX_TYPE_WORK;
+
+    while let Some(work) = pending.pop() {
+        match work {
+            SlotMatchWork::Leave(id) => {
+                visiting.remove(&id);
+            }
+            SlotMatchWork::All(mut children, depth) => {
+                if let Some((child_slot, child_heap, child_ty)) = children.pop() {
+                    pending.push(SlotMatchWork::AllResult(children, depth));
+                    pending.push(SlotMatchWork::Check(child_slot, child_heap, child_ty, depth));
+                } else {
+                    results.push(true);
+                }
+            }
+            SlotMatchWork::AllResult(children, depth) => {
+                if results.pop().expect("structural slot match result") {
+                    pending.push(SlotMatchWork::All(children, depth));
+                } else {
+                    results.push(false);
+                }
+            }
+            SlotMatchWork::Union(u_slot, u_heap, types, index, depth) => {
+                if let Some(ty) = types.get(index) {
+                    pending.push(SlotMatchWork::UnionResult(u_slot, u_heap, types, index, depth));
+                    pending.push(SlotMatchWork::Check(u_slot, u_heap, ty, depth + 1));
+                } else {
+                    results.push(false);
+                }
+            }
+            SlotMatchWork::UnionResult(u_slot, u_heap, types, index, depth) => {
+                if results.pop().expect("union slot match result") {
+                    results.push(true);
+                } else {
+                    pending.push(SlotMatchWork::Union(u_slot, u_heap, types, index + 1, depth));
+                }
+            }
+            SlotMatchWork::Check(cur_slot, cur_heap, ty, depth) => {
+                if depth > MAX_VALUE_DEPTH || remaining == 0 {
+                    return Err(crate::objects::graph::budget_error());
+                }
+                remaining -= 1;
+
+                // Tag 2 is `UNINITIALIZED` (`Slot::EMPTY`).
+                if cur_slot.tag() == Some(2) {
+                    results.push(false);
+                    continue;
+                }
+                if *ty == T::Any {
+                    results.push(true);
+                    continue;
+                }
+                if *ty == T::Never {
+                    results.push(false);
+                    continue;
+                }
+                if matches!(ty, T::TypeParameter(_)) {
+                    return Err(crate::VmError::CastFailed(
+                        "type test target contains an unresolved generic parameter".into(),
+                    ));
+                }
+                // Tag 5 is `OBJECT` (`Value::Object(ObjectId)`).
+                if cur_slot.tag() == Some(5) {
+                    let id = crate::ObjectId(cur_slot.payload());
+                    if !visiting.insert(id) {
+                        return Err(crate::VmError::CyclicHostValue);
+                    }
+                    let (obj_slot, obj_heap) = objects.slot_and_heap(id)?;
+                    pending.push(SlotMatchWork::Leave(id));
+                    pending.push(SlotMatchWork::Check(obj_slot, obj_heap, ty, depth));
+                    continue;
+                }
+                if !matches!(ty, T::Optional(_))
+                    && let Some(Node::Optional(inner_slot)) = live_node(cur_heap, cur_slot)
+                {
+                    pending.push(SlotMatchWork::Check(*inner_slot, cur_heap, ty, depth + 1));
+                    continue;
+                }
+
+                match ty {
+                    T::Optional(inner) => {
+                        // Tag 1 is `NULL`, tag 6 is `NONE` (`Optional(None)`).
+                        if matches!(cur_slot.tag(), Some(1 | 6)) {
+                            results.push(true);
+                        } else if let Some(Node::Optional(inner_slot)) =
+                            live_node(cur_heap, cur_slot)
+                        {
+                            pending.push(SlotMatchWork::Check(
+                                *inner_slot,
+                                cur_heap,
+                                inner,
+                                depth + 1,
+                            ));
+                        } else {
+                            pending.push(SlotMatchWork::Check(cur_slot, cur_heap, inner, depth + 1));
+                        }
+                    }
+                    T::Union(arms) => {
+                        pending.push(SlotMatchWork::Union(cur_slot, cur_heap, arms, 0, depth));
+                    }
+                    T::Float => results.push(cur_slot.tag().is_none()),
+                    T::Unit => results.push(cur_slot.tag() == Some(0)),
+                    T::Ellipsis => results.push(cur_slot.tag() == Some(3)),
+                    T::Bool => results.push(cur_slot.tag() == Some(4)),
+                    T::Int => results.push(matches!(cur_slot.tag(), Some(8 | INT64))),
+                    T::UInt => results.push(matches!(cur_slot.tag(), Some(9 | UINT64))),
+                    T::Percent => results.push(cur_slot.tag() == Some(PERCENT)),
+                    T::Task => results.push(cur_slot.tag() == Some(TASK)),
+                    T::Duration => results.push(matches!(cur_slot.tag(), Some(17 | DURATION64))),
+                    T::String => results.push(cur_heap.string(cur_slot).is_some()),
+                    T::TextTemplate => results.push(
+                        cur_heap.string(cur_slot).is_some()
+                            || matches!(live_node(cur_heap, cur_slot), Some(Node::Template { .. })),
+                    ),
+                    T::Symbol => results.push(cur_heap.symbol_str(cur_slot).is_some()),
+                    T::Selector => results.push(
+                        cur_slot.tag() == Some(SELECTOR)
+                            || matches!(live_node(cur_heap, cur_slot), Some(Node::Selector(_))),
+                    ),
+                    T::Module => results.push(
+                        cur_slot.tag() == Some(MODULE)
+                            || matches!(live_node(cur_heap, cur_slot), Some(Node::Module(_))),
+                    ),
+                    T::Function | T::Callable { .. } => results.push(matches!(
+                        live_node(cur_heap, cur_slot),
+                        Some(Node::Function { .. } | Node::Closure(_))
+                    )),
+                    T::Tuple => results.push(matches!(
+                        live_node(cur_heap, cur_slot),
+                        Some(Node::Tuple(_))
+                    )),
+                    T::List(_) => results.push(matches!(
+                        live_node(cur_heap, cur_slot),
+                        Some(Node::List(_))
+                    )),
+                    T::Map(key, _) => results.push(
+                        **key == T::String
+                            && matches!(live_node(cur_heap, cur_slot), Some(Node::Map(_))),
+                    ),
+                    T::Named(expected) => results.push(match live_node(cur_heap, cur_slot) {
+                        Some(Node::Typed(type_id, _)) => *type_id == *expected,
+                        Some(Node::Handle { type_id, .. }) => *type_id == expected.0,
+                        _ => false,
+                    }),
+                    T::Struct { name, .. } | T::Enum { name, .. } => {
+                        results.push(matches!(
+                            live_node(cur_heap, cur_slot),
+                            Some(Node::Typed(type_id, _)) if *type_id == *name
+                        ));
+                    }
+                    T::TupleOf(types) => {
+                        let Some(Node::Tuple(items)) = live_node(cur_heap, cur_slot) else {
+                            results.push(false);
+                            continue;
+                        };
+                        if items.len() != types.len() {
+                            results.push(false);
+                            continue;
+                        }
+                        if items.len() > remaining {
+                            return Err(crate::objects::graph::budget_error());
+                        }
+                        let mut children: Vec<(Slot, &ValueHeap, &T)> = items
+                            .iter()
+                            .copied()
+                            .zip(types.iter())
+                            .map(|(s, t)| (s, cur_heap, t))
+                            .collect();
+                        children.reverse();
+                        pending.push(SlotMatchWork::All(children, depth + 1));
+                    }
+                    T::Record(fields) => {
+                        let Some(Node::Map(entries)) = live_node(cur_heap, cur_slot) else {
+                            results.push(false);
+                            continue;
+                        };
+                        if entries.len() != fields.len()
+                            || !fields.keys().all(|k| entries.contains_key(k.as_str()))
+                        {
+                            results.push(false);
+                            continue;
+                        }
+                        if entries.len() > remaining {
+                            return Err(crate::objects::graph::budget_error());
+                        }
+                        let mut children: Vec<(Slot, &ValueHeap, &T)> = entries
+                            .iter()
+                            .map(|(k, s)| (*s, cur_heap, &fields[&**k]))
+                            .collect();
+                        children.reverse();
+                        pending.push(SlotMatchWork::All(children, depth + 1));
+                    }
+                    T::PartialRecord(fields) => {
+                        let Some(Node::Map(entries)) = live_node(cur_heap, cur_slot) else {
+                            results.push(false);
+                            continue;
+                        };
+                        if !entries.keys().all(|k| fields.contains_key(&**k)) {
+                            results.push(false);
+                            continue;
+                        }
+                        if entries.len() > remaining {
+                            return Err(crate::objects::graph::budget_error());
+                        }
+                        let mut children: Vec<(Slot, &ValueHeap, &T)> = entries
+                            .iter()
+                            .map(|(k, s)| (*s, cur_heap, &fields[&**k]))
+                            .collect();
+                        children.reverse();
+                        pending.push(SlotMatchWork::All(children, depth + 1));
+                    }
+                    T::Any | T::Never | T::TypeParameter(_) => unreachable!(),
+                }
+            }
+        }
+    }
+    Ok(results.pop().expect("slot_matches_type result"))
 }

@@ -16,6 +16,7 @@ const BOXED: u64 = PREFIX | (7 << 32);
 const INT: u64 = PREFIX | (8 << 32);
 const UINT: u64 = PREFIX | (9 << 32);
 const DURATION: u64 = PREFIX | (17 << 32);
+const NANOS_PER_MS: i64 = 1_000_000;
 
 /// Every scalar register occupies one machine word on native and wasm targets.
 /// Negative quiet NaNs are reserved; floating NaNs use the positive quiet NaN.
@@ -48,7 +49,13 @@ impl Slot {
             }
             Value::Int(value) => INT | u64::from(i32::try_from(*value).ok()? as u32),
             Value::UInt(value) => UINT | u64::from(u32::try_from(*value).ok()?),
-            Value::Duration(value) => DURATION | u64::from(i32::try_from(value.as_nanos()).ok()? as u32),
+            Value::Duration(value) => {
+                let nanos = value.as_nanos();
+                if nanos % NANOS_PER_MS != 0 {
+                    return None;
+                }
+                DURATION | u64::from(i32::try_from(nanos / NANOS_PER_MS).ok()? as u32)
+            }
             Value::Unit => UNIT,
             Value::Null => NULL,
             Value::Uninitialized => UNINITIALIZED,
@@ -186,7 +193,9 @@ impl Slot {
             BOXED => unreachable!("heap values must be decoded by their owner"),
             INT => Value::Int(self.0 as u32 as i32 as i64),
             UINT => Value::UInt(self.0 as u32 as u64),
-            DURATION => Value::Duration(crate::ScriptDuration::from_nanos(self.0 as u32 as i32 as i64)),
+            DURATION => Value::Duration(crate::ScriptDuration::from_nanos(
+                i64::from(self.0 as u32 as i32) * NANOS_PER_MS,
+            )),
             _ => Value::Number(f64::from_bits(self.0)),
         }
     }
@@ -225,15 +234,162 @@ mod tests {
     #[test]
     fn duration_fast_arithmetic_keeps_type_and_widens_without_truncation() {
         use crate::{BinaryOp as B, ScriptDuration};
-        let duration = |nanos| Slot::immediate(&Value::Duration(ScriptDuration::from_nanos(nanos))).expect("short duration");
-        let max = duration(i32::MAX as i64);
-        let one = duration(1);
+        let duration_ms = |ms: i64| {
+            Slot::immediate(&Value::Duration(ScriptDuration::from_nanos(
+                ms * NANOS_PER_MS,
+            )))
+            .expect("short duration")
+        };
+        let max = duration_ms(i32::MAX as i64);
+        let one = duration_ms(1);
         assert_eq!(max.binary(B::Add, one), Ok(None));
-        assert_eq!(one.binary(B::Subtract, max).expect("subtract").expect("short").decode_immediate(),
-            Value::Duration(ScriptDuration::from_nanos(1 - i32::MAX as i64)));
-        assert_eq!(one.binary(B::Divide, one).expect("ratio").expect("float").decode_immediate(), Value::Number(1.0));
-        assert_eq!(one.binary(B::Divide, duration(0)), Err(crate::VmError::DivisionByZero));
+        assert_eq!(
+            one.binary(B::Subtract, max)
+                .expect("subtract")
+                .expect("short")
+                .decode_immediate(),
+            Value::Duration(ScriptDuration::from_nanos((1 - i32::MAX as i64) * NANOS_PER_MS))
+        );
+        assert_eq!(
+            one.binary(B::Divide, one)
+                .expect("ratio")
+                .expect("float")
+                .decode_immediate(),
+            Value::Number(1.0)
+        );
+        assert_eq!(
+            one.binary(B::Divide, duration_ms(0)),
+            Err(crate::VmError::DivisionByZero)
+        );
         assert_eq!(one.binary(B::Multiply, one), Ok(None));
+        // Sub-millisecond durations and out-of-range durations widen to DURATION64.
+        assert!(Slot::immediate(&Value::Duration(ScriptDuration::from_nanos(1))).is_none());
+        assert!(Slot::immediate(&Value::Duration(ScriptDuration::from_nanos(-1))).is_none());
         assert!(Slot::immediate(&Value::Duration(ScriptDuration::from_nanos(i64::MAX))).is_none());
+    }
+
+    #[test]
+    fn compact_duration_differential_matches_wide_semantics_across_boundaries() {
+        use crate::{BinaryOp as B, ScriptDuration};
+
+        // Boundary and sub-millisecond immediate encoding classification.
+        for ms in [
+            i64::from(i32::MIN),
+            i64::from(i32::MIN) + 1,
+            -86_400_000,
+            -1_000,
+            -1,
+            0,
+            1,
+            1_000,
+            86_400_000,
+            i64::from(i32::MAX) - 1,
+            i64::from(i32::MAX),
+        ] {
+            let value = Value::Duration(ScriptDuration::from_nanos(ms * NANOS_PER_MS));
+            let slot = Slot::immediate(&value).expect("exact i32 millisecond duration is compact");
+            assert_eq!(slot.0 & TAG_MASK, DURATION);
+            assert_eq!(slot.decode_immediate(), value);
+        }
+        for wide_nanos in [
+            i64::MIN,
+            (i64::from(i32::MIN) - 1) * NANOS_PER_MS,
+            i64::from(i32::MIN) * NANOS_PER_MS - 1,
+            i64::from(i32::MIN) * NANOS_PER_MS + 1,
+            -NANOS_PER_MS - 1,
+            -NANOS_PER_MS + 1,
+            -999_999,
+            -1,
+            1,
+            999_999,
+            NANOS_PER_MS - 1,
+            NANOS_PER_MS + 1,
+            i64::from(i32::MAX) * NANOS_PER_MS - 1,
+            i64::from(i32::MAX) * NANOS_PER_MS + 1,
+            (i64::from(i32::MAX) + 1) * NANOS_PER_MS,
+            i64::MAX,
+        ] {
+            assert!(
+                Slot::immediate(&Value::Duration(ScriptDuration::from_nanos(wide_nanos))).is_none(),
+                "nanos={wide_nanos} must widen to DURATION64 instead of truncating"
+            );
+        }
+
+        // Differential equivalence between compact Slot::binary fast-path and reference vm::binary.
+        let sample_ms = [
+            i32::MIN,
+            i32::MIN + 1,
+            -1_000_000,
+            -3,
+            -1,
+            0,
+            1,
+            3,
+            1_000_000,
+            i32::MAX - 1,
+            i32::MAX,
+        ];
+        let ops = [
+            B::Equal,
+            B::NotEqual,
+            B::Less,
+            B::LessEqual,
+            B::Greater,
+            B::GreaterEqual,
+            B::Add,
+            B::Subtract,
+            B::Divide,
+            B::Multiply,
+            B::Remainder,
+        ];
+        let assert_same_value = |actual: &Value, expected: &Value| match (actual, expected) {
+            (Value::Number(x), Value::Number(y)) => {
+                assert_eq!(x.to_bits(), y.to_bits(), "float bit mismatch: {x} vs {y}");
+            }
+            _ => assert_eq!(actual, expected),
+        };
+
+        for lhs_ms in sample_ms {
+            let lhs_val = Value::Duration(ScriptDuration::from_nanos(
+                i64::from(lhs_ms) * NANOS_PER_MS,
+            ));
+            let lhs_slot = Slot::immediate(&lhs_val).expect("compact lhs");
+            for rhs_ms in sample_ms {
+                let rhs_val = Value::Duration(ScriptDuration::from_nanos(
+                    i64::from(rhs_ms) * NANOS_PER_MS,
+                ));
+                let rhs_slot = Slot::immediate(&rhs_val).expect("compact rhs");
+                for op in ops {
+                    let expected = crate::vm::binary(op, &lhs_val, &rhs_val);
+                    match lhs_slot.binary(op, rhs_slot) {
+                        Ok(Some(fast_slot)) => {
+                            let expected_val = expected.unwrap_or_else(|err| {
+                                panic!(
+                                    "fast path succeeded for {lhs_ms}ms {op:?} {rhs_ms}ms, \
+                                     but reference failed: {err:?}"
+                                )
+                            });
+                            assert_same_value(&fast_slot.decode_immediate(), &expected_val);
+                        }
+                        Ok(None) => {
+                            // Widening overflow (beyond i32 ms) or unsupported fast op
+                            // falls back cleanly to vm::binary without silent wrapping.
+                            if matches!(op, B::Add | B::Subtract) {
+                                let expected_val = expected.expect("i32 ms +/- i32 ms fits in i64 ns");
+                                assert!(
+                                    Slot::immediate(&expected_val).is_none(),
+                                    "Add/Subtract should only fall back when result exceeds compact i32 ms: \
+                                     {lhs_ms}ms {op:?} {rhs_ms}ms -> {expected_val:?}"
+                                );
+                            }
+                        }
+                        Err(fast_err) => {
+                            let expected_err = expected.expect_err("fast error must match reference error");
+                            assert_eq!(fast_err, expected_err);
+                        }
+                    }
+                }
+            }
+        }
     }
 }

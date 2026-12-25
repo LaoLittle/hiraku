@@ -152,10 +152,14 @@ impl Walker<'_> {
             Stmt::Extend { target, protocol, methods, .. } => {
                 self.ty(target);
                 if let Some(ty) = protocol { self.ty(ty); }
+                self.scopes.push(BTreeSet::from(["Self".to_owned()]));
                 for method in methods { self.statement(method); }
+                self.scopes.pop();
             }
             Stmt::Protocol { methods, type_parameters, .. } => {
-                self.scopes.push(type_parameters.iter().cloned().collect());
+                let mut scope: BTreeSet<String> = type_parameters.iter().cloned().collect();
+                scope.insert("Self".to_owned());
+                self.scopes.push(scope);
                 for method in methods { self.statement(method); }
                 self.scopes.pop();
             }
@@ -323,6 +327,9 @@ impl Walker<'_> {
             ExprKind::When { value, arms } => {
                 self.expr(value);
                 for arm in arms {
+                    if let crate::ast::WhenPattern::Is { ty } = &arm.pattern {
+                        self.ty(ty);
+                    }
                     self.scopes.push(arm.bindings.iter().cloned().collect());
                     self.block(&arm.body);
                     self.scopes.pop();

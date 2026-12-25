@@ -99,7 +99,7 @@ fn callable_builder_supports_direct_value_and_chained_trailing_closures() {
         extend MiniOptionBuilder: Callable<() -> Unit> {
             type Output = String
 
-            fn call(self, body: () -> Unit) -> Output {
+            fn call(self, body: () -> Unit) -> Self.Output {
                 observe(self.label + ":" + self.enabled.toString() + ":" + self.tag)
                 if self.enabled {
                     body()
@@ -169,7 +169,7 @@ fn callable_supports_trailing_lambda_with_parameter_and_cross_module_conformance
                 extend Mapper: Callable<(Int) -> Int> {
                     type Output = Int
 
-                    global fn call(self, transform: (Int) -> Int) -> Output {
+                    global fn call(self, transform: (Int) -> Int) -> Self.Output {
                         transform(self.base)
                     }
                 }

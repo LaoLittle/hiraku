@@ -57,13 +57,13 @@ fn associated_types_are_qualified_by_protocol_in_bodies_and_signatures() {
             fn read(self) -> Self.Output
         }
         protocol Notify { type Output
-            fn notify(self) -> Output
+            fn notify(self) -> Self.Output
         }
         extend Item: Read {
             type Output = Int
             fn read(self) -> Self.Output {
                 let copy: Self = self
-                let callback: (Self.Output) -> Output = { value: Output -> value }
+                let callback: (Self.Output) -> Self.Output = { value: Self.Output -> value }
                 let values: List<Self.Output> = [12]
                 when copy { .a(value) -> callback(value) }
             }
@@ -72,7 +72,7 @@ fn associated_types_are_qualified_by_protocol_in_bodies_and_signatures() {
             type Output = Unit
             fn notify(self) -> Self.Output {
                 let value: Self.Output = ()
-                let callback: (Output) -> Self.Output = { value: Self.Output -> value }
+                let callback: (Self.Output) -> Self.Output = { value: Self.Output -> value }
                 print("notified")
                 callback(value)
             }
@@ -647,4 +647,441 @@ fn overloaded_native_callables_infer_ui_open_props_and_return_types() {
     )
     .expect_err("non-serializable props must fail Serialize bound");
     assert!(format!("{err:?}").contains("Serialize"), "{err:?}");
+}
+
+#[test]
+fn mandatory_self_associated_type_rejects_bare_names_with_hint_and_generic_projections() {
+    let manifest = BuiltinManifest::new(Vec::<(String, crate::BuiltinId)>::new());
+
+    // (1) Bare `-> Output` in `protocol` declaration
+    let err_proto = compile_project(
+        vec![source(
+            "main.hks",
+            r#"
+            protocol Bad {
+                type Output
+                fn compute(self) -> Output
+            }
+            "#,
+        )],
+        &manifest,
+    )
+    .expect_err("bare associated type in protocol must be rejected");
+    assert!(
+        err_proto.iter().any(|e| e
+            .error
+            .message
+            .contains("use `Self.Output` to refer to associated type `Output`")),
+        "expected Self.Output hint on protocol declaration, got: {err_proto:?}"
+    );
+
+    // (2) Bare `-> Output` in `extend` method signature
+    let err_extend_sig = compile_project(
+        vec![source(
+            "main.hks",
+            r#"
+            struct Boxed { v: Int }
+            protocol Read {
+                type Output
+                fn read(self) -> Self.Output
+            }
+            extend Boxed: Read {
+                type Output = Int
+                fn read(self) -> Output { self.v }
+            }
+            "#,
+        )],
+        &manifest,
+    )
+    .expect_err("bare associated type in extend signature must be rejected");
+    assert!(
+        err_extend_sig.iter().any(|e| e
+            .error
+            .message
+            .contains("use `Self.Output` to refer to associated type `Output`")),
+        "expected Self.Output hint on extend signature, got: {err_extend_sig:?}"
+    );
+
+    // (3) Bare `: Output` in `extend` method body
+    let err_extend_body = compile_project(
+        vec![source(
+            "main.hks",
+            r#"
+            struct Boxed { v: Int }
+            protocol Read {
+                type Output
+                fn read(self) -> Self.Output
+            }
+            extend Boxed: Read {
+                type Output = Int
+                fn read(self) -> Self.Output {
+                    let local: Output = self.v
+                    local
+                }
+            }
+            "#,
+        )],
+        &manifest,
+    )
+    .expect_err("bare associated type in extend body must be rejected");
+    assert!(
+        err_extend_body.iter().any(|e| e
+            .error
+            .message
+            .contains("use `Self.Output` to refer to associated type `Output`")),
+        "expected Self.Output hint in extend body, got: {err_extend_body:?}"
+    );
+
+    // (4) Generic application on `Self.Output<Int>` does not silently bypass TypeContext
+    let err_gat = compile_project(
+        vec![source(
+            "main.hks",
+            r#"
+            struct Boxed { v: Int }
+            protocol Read {
+                type Output
+                fn read(self) -> Self.Output
+            }
+            extend Boxed: Read {
+                type Output = List<Int>
+                fn read(self) -> Self.Output {
+                    let bad: Self.Output<Int> = [self.v]
+                    [self.v]
+                }
+            }
+            "#,
+        )],
+        &manifest,
+    )
+    .expect_err("Self.Output<Int> must be rejected");
+    assert!(
+        err_gat
+            .iter()
+            .any(|e| e.error.message.contains("cannot take generic type arguments")),
+        "expected generic associated-type diagnostic, got: {err_gat:?}"
+    );
+}
+
+#[test]
+fn inherent_extend_rejects_associated_type_bindings() {
+    let manifest = BuiltinManifest::new(Vec::<(String, crate::BuiltinId)>::new());
+    let errors = compile_project(
+        vec![source(
+            "main.hks",
+            r#"
+            struct Foo { x: Int }
+            extend Foo {
+                type Bar = Int
+                fn get(self) -> Int { self.x }
+            }
+            "#,
+        )],
+        &manifest,
+    )
+    .expect_err("type binding in inherent extend must be rejected");
+    assert!(
+        errors.iter().any(|e| e.error.message.contains(
+            "associated type bindings are only allowed in protocol implementations (`extend Type: Protocol`)"
+        )),
+        "expected inherent extend type-binding error, got: {errors:?}"
+    );
+}
+
+#[test]
+fn associated_types_coexist_with_same_module_outer_types_without_false_cycles() {
+    let mut registry = crate::native::NativeRegistry::<Vec<String>>::new();
+    registry
+        .register_fn(
+            "record",
+            crate::NativeEffect::Effect,
+            |out: &mut Vec<String>, value: String| {
+                out.push(value);
+                Ok(())
+            },
+        )
+        .unwrap();
+    let project = compile_project(
+        vec![
+            ScriptSource {
+                path: "domain/worker.hks".into(),
+                namespace: Some("domain.worker".into()),
+                source: r#"
+                global enum Error {
+                    failed(String),
+                }
+                global struct Output {
+                    text: String,
+                }
+                global struct Worker {
+                    label: String,
+                }
+                protocol Fallible {
+                    type Error
+                    fn check(self, fallback: Error) -> Self.Error
+                }
+                extend Worker: Fallible {
+                    type Error = Error
+                    fn check(self, fallback: Error) -> Self.Error {
+                        let local: Error = .failed(self.label)
+                        local
+                    }
+                }
+                extend Worker: Callable<() -> Unit> {
+                    type Output = String
+                    global fn call(self, body: () -> Unit) -> Self.Output {
+                        let wrapped: Output = Output.{ text: self.label }
+                        let err = self.check(.failed("unused"))
+                        let tag = when err { .failed(msg) -> msg }
+                        body()
+                        wrapped.text + ":" + tag
+                    }
+                }
+                global fn makeWorker(label: String) -> Worker {
+                    Worker.{ label: label }
+                }
+                "#
+                .into(),
+            },
+            ScriptSource {
+                path: "main.hks".into(),
+                namespace: None,
+                source: r#"
+                let .{ makeWorker } = @domain.worker
+                let w = makeWorker("job")
+                let res = w {
+                    record("ran")
+                }
+                record(res)
+                "#
+                .into(),
+            },
+        ],
+        &registry.manifest(),
+    )
+    .expect("same-module enum Error and struct Output must coexist cleanly with associated types");
+
+    let mut vm = crate::LinkedVm::new(project.program, project.paths["main.hks"]).expect("vm");
+    let mut out = Vec::new();
+    for _ in 0..2_000 {
+        match vm.step().expect("step") {
+            Some(crate::LinkedVmEvent::Call(call)) => {
+                let v = registry.call(&mut out, &call).expect("native");
+                vm.resume(v).expect("resume");
+            }
+            Some(crate::LinkedVmEvent::Completed(_)) => break,
+            _ => {}
+        }
+    }
+    assert_eq!(out, vec!["ran".to_owned(), "job:job".to_owned()]);
+}
+
+#[test]
+fn cross_module_protocol_methods_support_dot_calls_and_detect_ambiguity() {
+    let mut registry = crate::native::NativeRegistry::<Vec<String>>::new();
+    registry
+        .register_fn(
+            "emit",
+            crate::NativeEffect::Effect,
+            |out: &mut Vec<String>, value: String| {
+                out.push(value);
+                Ok(())
+            },
+        )
+        .unwrap();
+    let manifest = registry.manifest();
+
+    let project = compile_project(
+        vec![
+            ScriptSource {
+                path: "dsl.hks".into(),
+                namespace: Some("dsl".into()),
+                source: r#"
+                global struct Speaker {
+                    name: String,
+                }
+                global fn speaker(name: String) -> Speaker {
+                    Speaker.{ name: name }
+                }
+                extend Speaker: Colon<String> {
+                    type Output = String
+                    global fn colon(self, line: String) -> Self.Output {
+                        self.name + ": " + line
+                    }
+                }
+                global struct Step {
+                    prefix: String,
+                }
+                global fn step(prefix: String) -> Step {
+                    Step.{ prefix: prefix }
+                }
+                extend Step: Callable<() -> String> {
+                    type Output = String
+                    global fn call(self, f: () -> String) -> Self.Output {
+                        self.prefix + "=" + f()
+                    }
+                }
+                "#
+                .into(),
+            },
+            ScriptSource {
+                path: "main.hks".into(),
+                namespace: None,
+                source: r#"
+                let .{ speaker, step } = @dsl
+                let alice = speaker("Alice")
+                emit((alice: "hello"))
+                emit(alice.colon("dot-call"))
+                let s = step("task")
+                emit(s.call({ "done" }))
+                "#
+                .into(),
+            },
+        ],
+        &manifest,
+    )
+    .expect("cross-module protocol dot-calls compile");
+
+    let mut vm = crate::LinkedVm::new(project.program, project.paths["main.hks"]).expect("vm");
+    let mut out = Vec::new();
+    for _ in 0..2_000 {
+        match vm.step().expect("step") {
+            Some(crate::LinkedVmEvent::Call(call)) => {
+                let v = registry.call(&mut out, &call).expect("native");
+                vm.resume(v).expect("resume");
+            }
+            Some(crate::LinkedVmEvent::Completed(_)) => break,
+            _ => {}
+        }
+    }
+    assert_eq!(
+        out,
+        vec![
+            "Alice: hello".to_owned(),
+            "Alice: dot-call".to_owned(),
+            "task=done".to_owned()
+        ]
+    );
+
+    // Ambiguity detection when >= 2 external protocols export the same bare method name on Shared
+    let ambig = compile_project(
+        vec![
+            ScriptSource {
+                path: "types.hks".into(),
+                namespace: Some("types".into()),
+                source: "global struct Shared { x: Int }\nglobal fn shared() -> Shared { Shared.{ x: 1 } }".into(),
+            },
+            ScriptSource {
+                path: "p1.hks".into(),
+                namespace: Some("p1".into()),
+                source: r#"
+                let .{ Shared } = @types
+                global fn init() {}
+                protocol First { fn run(self) -> Int }
+                extend Shared: First { global fn run(self) -> Int { 1 } }
+                "#
+                .into(),
+            },
+            ScriptSource {
+                path: "p2.hks".into(),
+                namespace: Some("p2".into()),
+                source: r#"
+                let .{ Shared } = @types
+                global fn init() {}
+                protocol Second { fn run(self) -> Int }
+                extend Shared: Second { global fn run(self) -> Int { 2 } }
+                "#
+                .into(),
+            },
+            ScriptSource {
+                path: "main.hks".into(),
+                namespace: None,
+                source: r#"
+                let .{ shared } = @types
+                @p1.init()
+                @p2.init()
+                let v = shared().run()
+                "#
+                .into(),
+            },
+        ],
+        &manifest,
+    )
+    .expect_err("ambiguous cross-module protocol dot-call must fail");
+    assert!(
+        ambig
+            .iter()
+            .any(|e| e.error.message.contains("ambiguous protocol method `run`")),
+        "expected ambiguous protocol method error, got: {ambig:?}"
+    );
+}
+
+#[test]
+fn elvis_infers_unannotated_generic_optional_return_types() {
+    let mut registry = crate::native::NativeRegistry::<Vec<String>>::new();
+    registry
+        .register_fn(
+            "emit",
+            crate::NativeEffect::Effect,
+            |out: &mut Vec<String>, value: String| {
+                out.push(value);
+                Ok(())
+            },
+        )
+        .unwrap();
+    let project = compile_project(
+        vec![
+            ScriptSource {
+                path: "store.hks".into(),
+                namespace: Some("store".into()),
+                source: r#"
+                global fn genericOpt<T: Deserialize>(key: String) -> T? {
+                    if key == "lang" {
+                        .some(deserialize<T>("ja-JP" as Any))
+                    } else if key == "count" {
+                        .some(deserialize<T>(99 as Any))
+                    } else {
+                        .none
+                    }
+                }
+                "#
+                .into(),
+            },
+            ScriptSource {
+                path: "main.hks".into(),
+                namespace: None,
+                source: r#"
+                let .{ genericOpt } = @store
+                let s1 = genericOpt("lang") ?: "fallback"
+                let s2 = @store.genericOpt("missing") ?: "fallback"
+                let n1 = genericOpt("count") ?: 42
+                let n2 = genericOpt("missing_int") ?: 42
+                let otherOpt: String? = .some("from-other")
+                let o1 = genericOpt("missing_opt") ?: otherOpt
+                let o2 = genericOpt("lang") ?: otherOpt
+                let explicit = genericOpt<String>("lang") ?: "fallback"
+                emit(s1 + "|" + s2 + "|" + n1.toString() + "|" + n2.toString() + "|" + (o1 ?: "none") + "|" + (o2 ?: "none") + "|" + explicit)
+                "#
+                .into(),
+            },
+        ],
+        &registry.manifest(),
+    )
+    .expect("Elvis `?:` must infer T for unannotated generic T? calls");
+
+    let mut vm = crate::LinkedVm::new(project.program, project.paths["main.hks"]).expect("vm");
+    let mut out = Vec::new();
+    for _ in 0..2_000 {
+        match vm.step().expect("step") {
+            Some(crate::LinkedVmEvent::Call(call)) => {
+                let v = registry.call(&mut out, &call).expect("native");
+                vm.resume(v).expect("resume");
+            }
+            Some(crate::LinkedVmEvent::Completed(_)) => break,
+            _ => {}
+        }
+    }
+    assert_eq!(
+        out,
+        vec!["ja-JP|fallback|99|42|from-other|ja-JP|ja-JP".to_owned()]
+    );
 }

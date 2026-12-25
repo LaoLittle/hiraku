@@ -823,15 +823,27 @@ impl<'a> Scope<'a> {
                 ty,
                 span,
                 ..
+            } => {
+                if top {
+                    self.rename(name, *span);
+                }
+                self.push_scope();
+                for tp in type_parameters.iter() {
+                    self.bind_runtime(tp);
+                }
+                self.ty(ty);
+                self.pop_scope();
             }
-            | Stmt::TypeAlias {
+            Stmt::TypeAlias {
                 name,
                 type_parameters,
                 ty,
                 span,
                 ..
             } => {
-                self.rename(name, *span);
+                if top {
+                    self.rename(name, *span);
+                }
                 self.push_scope();
                 for tp in type_parameters.iter() {
                     self.bind_runtime(tp);
@@ -868,9 +880,12 @@ impl<'a> Scope<'a> {
                 if let Some(protocol) = protocol {
                     self.ty(protocol);
                 }
+                self.push_scope();
+                self.bind_runtime("Self");
                 for method in methods {
                     self.statement(method, false);
                 }
+                self.pop_scope();
             }
             Stmt::Protocol {
                 name,
@@ -881,6 +896,7 @@ impl<'a> Scope<'a> {
             } => {
                 self.rename(name, *span);
                 self.push_scope();
+                self.bind_runtime("Self");
                 for tp in type_parameters.iter() {
                     self.bind_runtime(tp);
                 }
@@ -1221,6 +1237,9 @@ impl<'a> Scope<'a> {
             ExprKind::When { value, arms } => {
                 self.expr(value);
                 for arm in arms {
+                    if let crate::ast::WhenPattern::Is { ty } = &mut arm.pattern {
+                        self.ty(ty);
+                    }
                     self.push_scope();
                     for binding in &arm.bindings {
                         self.bind_runtime(binding);

@@ -16,7 +16,7 @@ use hiraku_script::{
 use crate::{
     analysis::{self, Diagnostic},
     builtins::{self, BuiltinLibraryFile},
-    completion::{self, CompletionItem, CompletionKind, CompletionSymbol},
+    completion::{self, CompletionItem, CompletionKind, CompletionSymbol, TextEdit},
     highlight::{self, HighlightToken},
     hover::{self, HoverInfo},
     navigation::{self, NavigationLocation, ProjectTreeProvider},
@@ -619,6 +619,23 @@ impl LanguageService {
         navigation::find_references(self, uri, byte_offset)
     }
 
+    /// Computes project-wide rename edits for the symbol at `byte_offset` in an open `.hks`
+    /// document (covering declarations, imports, expressions, `is` / `!is` type checks, and
+    /// `when` `is Type ->` arms). Returns `None` for invalid identifiers, keywords, `@module`
+    /// paths, or read-only `builtin://` symbols.
+    pub fn rename(
+        &self,
+        uri: &str,
+        byte_offset: usize,
+        new_name: &str,
+    ) -> Option<BTreeMap<String, Vec<TextEdit>>> {
+        let doc = self.documents.get(uri)?;
+        if doc.kind != DocumentKind::Hks {
+            return None;
+        }
+        navigation::rename_symbol(self, uri, byte_offset, new_name)
+    }
+
     /// Computes occurrence highlights for the module, function, method, or identifier at
     /// `byte_offset` inside an open `.hks` document without reparsing.
     pub fn document_highlights(&self, uri: &str, byte_offset: usize) -> Vec<DocumentHighlight> {
@@ -794,8 +811,9 @@ impl ProjectTreeProvider for LanguageService {
 }
 
 const HIGHLIGHT_IGNORED_KEYWORDS: &[&str] = &[
-    "as", "break", "continue", "else", "enum", "extend", "fn", "global", "if", "let", "protocol",
-    "return", "self", "struct", "type", "var", "when", "while", "true", "false", "null",
+    "as", "break", "continue", "else", "enum", "extend", "fn", "global", "if", "is", "let",
+    "protocol", "return", "self", "struct", "type", "var", "when", "while", "true", "false",
+    "null",
 ];
 
 fn is_trivia_tok(kind: TokenKind) -> bool {
@@ -1973,5 +1991,208 @@ helper()
         let items = svc.complete("comp2.hks", loc_comp.len());
         assert!(items.iter().any(|i| i.label == "lang"), "{items:?}");
         assert!(items.iter().any(|i| i.label == "languages"), "{items:?}");
+    }
+
+    #[test]
+    fn goto_definition_and_references_support_associated_types_and_protocol_extend_methods() {
+        let mut svc = LanguageService::new();
+        let src = concat!(
+            "global struct Tag { label: String }\n",
+            "protocol Combinable<Rhs> {\n",
+            "    type Output\n",
+            "    fn combine(self, rhs: Rhs) -> Self.Output\n",
+            "}\n",
+            "extend Tag: Combinable<Tag> {\n",
+            "    type Output = Tag\n",
+            "    global fn combine(self, rhs: Tag) -> Self.Output {\n",
+            "        let res: Self.Output = Tag.{ label: self.label + rhs.label }\n",
+            "        res\n",
+            "    }\n",
+            "}\n",
+            "let t = Tag.{ label: \"a\" }\n",
+            "let merged = t.combine(t)\n",
+        );
+        svc.update_for_editor("scripts/tags.hks", DocumentKind::Hks, Some("tags"), src);
+
+        // 1. Go-to-Definition on `Self.Output` inside `protocol Combinable` jumps to `type Output` (line 3)
+        let proto_proj_off = src.find("Self.Output\n").unwrap() + "Self.".len() + 2;
+        let def_proto_proj = svc
+            .goto_definition("scripts/tags.hks", proto_proj_off)
+            .expect("goto-def on protocol Self.Output");
+        assert_eq!(def_proto_proj.path, "scripts/tags.hks");
+        assert_eq!(def_proto_proj.line, 3);
+        assert_eq!(&src[def_proto_proj.span.range()], "Output");
+
+        // 2. Go-to-Definition on `Self.Output` inside `extend Tag: Combinable<Tag>` jumps to `type Output = Tag` (line 7)
+        let ext_sig_proj_off = src.find("Self.Output {").unwrap() + "Self.".len() + 2;
+        let def_ext_sig = svc
+            .goto_definition("scripts/tags.hks", ext_sig_proj_off)
+            .expect("goto-def on extend signature Self.Output");
+        assert_eq!(def_ext_sig.path, "scripts/tags.hks");
+        assert_eq!(def_ext_sig.line, 7);
+        assert_eq!(&src[def_ext_sig.span.range()], "Output");
+
+        let ext_body_proj_off = src.find("Self.Output =").unwrap() + "Self.".len() + 2;
+        let def_ext_body = svc
+            .goto_definition("scripts/tags.hks", ext_body_proj_off)
+            .expect("goto-def on extend body Self.Output");
+        assert_eq!(def_ext_body.line, 7);
+
+        // 3. Go-to-Definition on `type Output = Tag` inside `extend` jumps upstream to `type Output` in `protocol Combinable` (line 3)
+        let ext_bind_off = src.find("type Output = Tag").unwrap() + "type ".len() + 2;
+        let def_upstream = svc
+            .goto_definition("scripts/tags.hks", ext_bind_off)
+            .expect("goto-def on extend `type Output = Tag` jumps to protocol requirement");
+        assert_eq!(def_upstream.path, "scripts/tags.hks");
+        assert_eq!(def_upstream.line, 3);
+
+        // 4. Find References on `type Output` in `protocol Combinable` finds `Self.Output` in protocol + `type Output = Tag` & 2 `Self.Output` in extend!
+        let proto_decl_off = src.find("type Output\n").unwrap() + "type ".len() + 2;
+        let refs = svc.find_references("scripts/tags.hks", proto_decl_off);
+        assert_eq!(
+            refs.len(),
+            4,
+            "expected 4 references to associated type Output, got: {refs:?}"
+        );
+
+        // 5. Go-to-Definition & completion on protocol `extend` method `t.combine(t)`
+        let call_off = src.find("combine(t)").unwrap() + 2;
+        let def_method = svc
+            .goto_definition("scripts/tags.hks", call_off)
+            .expect("goto-def on protocol extend method `t.combine(t)`");
+        assert_eq!(def_method.path, "scripts/tags.hks");
+        assert_eq!(def_method.line, 8);
+
+        // 6. Builtin protocol `Callable` in `builtin://core.hks`: Go-to-Definition on `type Output = String` jumps into `builtin://core.hks`!
+        let callable_src = concat!(
+            "struct Builder {}\n",
+            "extend Builder: Callable<() -> Unit> {\n",
+            "    type Output = String\n",
+            "    fn call(self, body: () -> Unit) -> Self.Output { \"ok\" }\n",
+            "}\n",
+        );
+        svc.update_for_editor(
+            "scripts/builder.hks",
+            DocumentKind::Hks,
+            Some("builder"),
+            callable_src,
+        );
+        let callable_bind_off =
+            callable_src.find("type Output = String").unwrap() + "type ".len() + 2;
+        let def_core = svc
+            .goto_definition("scripts/builder.hks", callable_bind_off)
+            .expect("goto-def on `type Output = String` for Callable jumps to builtin://core.hks");
+        assert_eq!(def_core.path, "builtin://core.hks");
+        let core_src = svc.builtin_source("builtin://core.hks").unwrap();
+        assert_eq!(&core_src[def_core.span.range()], "Output");
+    }
+
+    #[test]
+    fn navigation_references_and_rename_cover_types_in_is_not_is_and_when_arms() {
+        let mut svc = LanguageService::new();
+        let models_src = concat!(
+            "global struct Sword {\n",
+            "    attack: Int,\n",
+            "}\n",
+            "global struct Shield {\n",
+            "    defense: Int,\n",
+            "}\n",
+            "extend Sword {\n",
+            "    global fn strike(self) -> Int { self.attack }\n",
+            "}\n",
+            "extend Shield {\n",
+            "    global fn strike(self) -> Int { self.defense }\n",
+            "}\n",
+        );
+        let combat_src = concat!(
+            "let .{ Sword, Shield } = @models\n",
+            "struct LocalBadge { rank: Int }\n",
+            "fn evaluate(v: Any) -> Int {\n",
+            "    if v is LocalBadge {\n",
+            "        return v.rank\n",
+            "    }\n",
+            "    if v !is Sword {\n",
+            "        return when (v) {\n",
+            "            is Shield -> v.strike(),\n",
+            "            else -> 0,\n",
+            "        }\n",
+            "    }\n",
+            "    v.strike()\n",
+            "}\n",
+        );
+        svc.update_for_editor("scripts/models.hks", DocumentKind::Hks, Some("models"), models_src);
+        let snap = svc.update_for_editor(
+            "scripts/combat.hks",
+            DocumentKind::Hks,
+            Some("combat"),
+            combat_src,
+        );
+        assert!(snap.diagnostics.is_empty(), "{:?}", snap.diagnostics);
+
+        // 1. Go to Definition on `LocalBadge` in `if v is LocalBadge` -> line 2 of `combat.hks`
+        let local_is_off = combat_src.find("is LocalBadge").unwrap() + "is ".len() + 2;
+        let local_def = svc
+            .goto_definition("scripts/combat.hks", local_is_off)
+            .expect("goto-def on LocalBadge in `v is LocalBadge`");
+        assert_eq!(local_def.path, "scripts/combat.hks");
+        assert_eq!(local_def.line, 2);
+        assert_eq!(&combat_src[local_def.span.range()], "LocalBadge");
+
+        // 2. Go to Definition on `Sword` in `if v !is Sword` -> line 1 of `models.hks`
+        let not_is_off = combat_src.find("!is Sword").unwrap() + "!is ".len() + 2;
+        let sword_def = svc
+            .goto_definition("scripts/combat.hks", not_is_off)
+            .expect("goto-def on Sword in `v !is Sword`");
+        assert_eq!(sword_def.path, "scripts/models.hks");
+        assert_eq!(sword_def.line, 1);
+        assert_eq!(&models_src[sword_def.span.range()], "Sword");
+
+        // 3. Go to Definition on `Shield` in `when (v) { is Shield -> ... }` -> line 4 of `models.hks`
+        let when_is_off = combat_src.find("is Shield ->").unwrap() + "is ".len() + 2;
+        let shield_def = svc
+            .goto_definition("scripts/combat.hks", when_is_off)
+            .expect("goto-def on Shield in `when` `is Shield ->`");
+        assert_eq!(shield_def.path, "scripts/models.hks");
+        assert_eq!(shield_def.line, 4);
+        assert_eq!(&models_src[shield_def.span.range()], "Shield");
+
+        // 4. Smart-cast member Go to Definition disambiguates `Shield.strike` vs `Sword.strike`!
+        let shield_strike_off =
+            combat_src.find("is Shield -> v.strike()").unwrap() + "is Shield -> v.".len() + 2;
+        let shield_strike_def = svc
+            .goto_definition("scripts/combat.hks", shield_strike_off)
+            .expect("goto-def on smart-cast Shield.strike");
+        assert_eq!(shield_strike_def.path, "scripts/models.hks");
+        assert_eq!(shield_strike_def.line, 11);
+
+        let sword_strike_off = combat_src.rfind("v.strike()").unwrap() + "v.".len() + 2;
+        let sword_strike_def = svc
+            .goto_definition("scripts/combat.hks", sword_strike_off)
+            .expect("goto-def on post-early-return smart-cast Sword.strike");
+        assert_eq!(sword_strike_def.path, "scripts/models.hks");
+        assert_eq!(sword_strike_def.line, 8);
+
+        // 5. Find References on `Shield` from `models.hks` finds `extend Shield` + import + `when` `is Shield ->`!
+        let shield_decl_off = models_src.find("struct Shield").unwrap() + "struct ".len() + 2;
+        let shield_refs = svc.find_references("scripts/models.hks", shield_decl_off);
+        assert_eq!(
+            shield_refs.len(),
+            3,
+            "expected 3 references to Shield (`extend Shield`, `let .{{ Shield }}`, `is Shield ->`), got: {shield_refs:?}"
+        );
+
+        // 6. Cross-file Rename on `Shield` from `when` `is Shield ->` updates all 4 spans across both files!
+        let rename_edits = svc
+            .rename("scripts/combat.hks", when_is_off, "Buckler")
+            .expect("rename Shield -> Buckler");
+        assert_eq!(rename_edits["scripts/models.hks"].len(), 2);
+        assert_eq!(rename_edits["scripts/combat.hks"].len(), 2);
+        for edit in rename_edits.values().flatten() {
+            assert_eq!(edit.new_text, "Buckler");
+        }
+        // Renaming to a keyword like `"is"` or clicking on `"is"` itself is rejected.
+        assert!(svc.rename("scripts/combat.hks", when_is_off, "is").is_none());
+        let is_kw_off = combat_src.find("is Shield").unwrap() + 1;
+        assert!(svc.rename("scripts/combat.hks", is_kw_off, "Foo").is_none());
     }
 }

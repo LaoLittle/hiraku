@@ -51,6 +51,7 @@ fn eligible(function: &MirFunction) -> bool {
             | MirInstruction::UnaryMinus { .. }
             | MirInstruction::Binary { .. }
             | MirInstruction::ToString { .. }
+            | MirInstruction::FormatValue { .. }
             | MirInstruction::JoinStrings { .. } => true,
             _ => false,
         })
@@ -120,6 +121,13 @@ fn rewrite(caller: &mut MirFunction, candidates: &BTreeMap<crate::HirFunctionId,
                         dst: reg(*dst),
                         value: reg(*value),
                     },
+                    MirInstruction::FormatValue { dst, value, spec } => {
+                        MirInstruction::FormatValue {
+                            dst: reg(*dst),
+                            value: reg(*value),
+                            spec: *spec,
+                        }
+                    }
                     MirInstruction::JoinStrings { dst, values } => MirInstruction::JoinStrings {
                         dst: reg(*dst),
                         values: values.iter().map(|value| reg(*value)).collect(),

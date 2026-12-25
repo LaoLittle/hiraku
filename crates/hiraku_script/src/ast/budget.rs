@@ -365,6 +365,9 @@ impl<'a> Admission<'a> {
                 Node::Arm(value) => {
                     push!(Text, &value.variant);
                     many!(Text, &value.bindings);
+                    if let WhenPattern::Is { ty } = &value.pattern {
+                        push!(Type, ty);
+                    }
                     push!(Block, &value.body);
                 }
                 Node::Argument(value) => {

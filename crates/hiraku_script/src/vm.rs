@@ -332,6 +332,16 @@ pub enum Instruction {
     },
     Return(Option<Register>),
     Halt,
+    /// `f"{value:spec}"` interpolation with a format specifier. Appended last
+    /// so existing serialized variant indices are unchanged.
+    FormatValue(Box<FormatValueInstruction>),
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FormatValueInstruction {
+    pub dst: Register,
+    pub value: Register,
+    pub spec: crate::format_spec::FormatSpec,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -750,6 +760,7 @@ fn cast_value_with_heap(
         (Value::Optional(Some(value)), T::Optional(inner)) => {
             cast_value_with_heap(value, inner, heap).map(|v| Value::Optional(Some(Box::new(v))))
         }
+        (Value::Optional(Some(value)), target) => cast_value_with_heap(value, target, heap),
         (value, T::Optional(inner)) => {
             cast_value_with_heap(value, inner, heap).map(|v| Value::Optional(Some(Box::new(v))))
         }
@@ -765,6 +776,11 @@ fn cast_value(value: &Value, target: &crate::ScriptType) -> Result<Value, VmErro
     use crate::ScriptType;
 
     let mismatch = || VmError::CastFailed(format!("value cannot be cast to {target:?}"));
+    if !matches!(target, ScriptType::Any | ScriptType::Optional(_))
+        && let Value::Optional(Some(inner)) = value
+    {
+        return cast_value(inner, target);
+    }
     match target {
         ScriptType::Any => Ok(value.clone()),
         ScriptType::Unit if matches!(value, Value::Unit) => Ok(value.clone()),

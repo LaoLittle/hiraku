@@ -51,9 +51,26 @@ mod tests {
             context.resolve(&projection, &mut errors).kind,
             TypeExprKind::Unit
         );
+        // Bare `Output` is NOT implicitly rewritten to `Self.Output`.
+        assert_eq!(context.resolve(&named("Output"), &mut errors), named("Output"));
         context.aliases.insert("T".into(), named("T"));
         assert_eq!(context.resolve(&named("T"), &mut errors), named("T"));
         assert!(errors.is_empty());
+
+        let bad_applied = TypeExpr {
+            kind: TypeExprKind::Applied {
+                name: "Self.Output".into(),
+                arguments: vec![named("Int")],
+            },
+            span: named("Item").span,
+        };
+        let _ = context.resolve(&bad_applied, &mut errors);
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.message.contains("cannot take generic type arguments")),
+            "expected generic associated-type error, got: {errors:?}"
+        );
     }
 }
 
@@ -179,18 +196,7 @@ impl<'budget> TypeContext<'budget> {
                 errors.push(LoweringError { message: "compiler type normalization budget exceeded".into(), span: ty.span });
                 return TypeExpr { kind: TypeExprKind::Unit, span: ty.span };
             }
-            let replacement = self.aliases.get(name).cloned().or_else(|| {
-                self.associated.contains_key(name).then(|| TypeExpr {
-                    kind: TypeExprKind::Member {
-                        object: Box::new(TypeExpr {
-                            kind: TypeExprKind::Named("Self".into()),
-                            span: ty.span,
-                        }),
-                        name: name.clone(),
-                    },
-                    span: ty.span,
-                })
-            });
+            let replacement = self.aliases.get(name).cloned();
             if let Some(replacement) = replacement {
                 // Generic arguments may deliberately preserve a parameter,
                 // e.g. Protocol<T> instantiated with the caller's own T.
@@ -258,13 +264,42 @@ impl<'budget> TypeContext<'budget> {
             TypeExprKind::Qualified { owner, .. } if !keep_view => {
                 return self.normalize(owner, active, errors, false);
             }
-            TypeExprKind::Tuple(types)
-            | TypeExprKind::Union(types)
-            | TypeExprKind::Applied {
-                arguments: types, ..
+            TypeExprKind::Tuple(types) | TypeExprKind::Union(types) => {
+                for ty in types {
+                    *ty = self.normalize(ty, active, errors, false);
+                }
+            }
+            TypeExprKind::Applied {
+                name,
+                arguments: types,
             } => {
                 for ty in types {
                     *ty = self.normalize(ty, active, errors, false);
+                }
+                if let Some(rest) = name.strip_prefix("Self.") {
+                    if self.protocol.is_some() {
+                        let assoc = rest.split('.').next().unwrap_or(rest);
+                        if self.associated.contains_key(assoc) {
+                            errors.push(LoweringError {
+                                message: format!(
+                                    "associated type `Self.{assoc}` cannot take generic type arguments"
+                                ),
+                                span: ty.span,
+                            });
+                        } else {
+                            errors.push(LoweringError {
+                                message: format!(
+                                    "protocol implementation has no associated type `{assoc}`"
+                                ),
+                                span: ty.span,
+                            });
+                        }
+                    } else {
+                        errors.push(LoweringError {
+                            message: "associated type projection requires a known protocol implementation context".into(),
+                            span: ty.span,
+                        });
+                    }
                 }
             }
             TypeExprKind::Function {
@@ -468,6 +503,9 @@ impl<'budget> TypeContext<'budget> {
             ExprKind::When { value, arms } => {
                 self.expression(value, errors);
                 for arm in arms {
+                    if let crate::ast::WhenPattern::Is { ty } = &mut arm.pattern {
+                        *ty = self.resolve(ty, errors);
+                    }
                     self.block(&mut arm.body, errors);
                 }
             }

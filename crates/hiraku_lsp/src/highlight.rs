@@ -38,8 +38,8 @@ pub struct HighlightToken {
 }
 
 const KEYWORDS: &[&str] = &[
-    "as", "break", "continue", "else", "enum", "extend", "fn", "global", "if", "let", "protocol",
-    "return", "self", "struct", "type", "var", "when", "while",
+    "as", "break", "continue", "else", "enum", "extend", "fn", "global", "if", "is", "let",
+    "protocol", "return", "self", "struct", "type", "var", "when", "while",
 ];
 
 const BOOLEANS: &[&str] = &["true", "false", "null"];
@@ -67,7 +67,7 @@ const BUILTIN_TYPES: &[&str] = &[
     "Unit",
 ];
 
-const DURATION_SUFFIXES: &[&str] = &["ns", "us", "ms", "s", "m", "h", "f"];
+const DURATION_SUFFIXES: &[&str] = &["ms", "s"];
 
 /// Highlight a Hiraku Script (`.hks`) source string.
 pub fn highlight(source: &str) -> Vec<HighlightToken> {
@@ -310,6 +310,9 @@ fn highlight_slice_tokens_with_depth(
                 LiteralKind::Str { .. } | LiteralKind::RawStr { .. } => {
                     emit_string_with_interpolations_depth(source, token.span, out, depth);
                 }
+                LiteralKind::FormatStr { .. } | LiteralKind::RawFormatStr { .. } => {
+                    emit_format_string_depth(source, token.span, out, depth);
+                }
                 LiteralKind::Char { .. } | LiteralKind::Byte { .. } => {
                     out.push(HighlightToken {
                         span: token.span,
@@ -545,19 +548,21 @@ fn classify_ident(
         return HighlightKind::Property;
     }
 
-    if KEYWORDS.contains(&text) {
-        return HighlightKind::Keyword;
-    }
-    if BOOLEANS.contains(&text) {
-        return HighlightKind::Boolean;
+    if !prev.is_some_and(|t| t.kind == TokenKind::Dot) {
+        if KEYWORDS.contains(&text) {
+            return HighlightKind::Keyword;
+        }
+        if BOOLEANS.contains(&text) {
+            return HighlightKind::Boolean;
+        }
     }
 
     if let Some(prev_tok) = prev {
-        if prev_tok.kind == TokenKind::Ident {
+        if prev_tok.kind == TokenKind::Ident && !prev2.is_some_and(|t| t.kind == TokenKind::Dot) {
             let prev_text = &source[prev_tok.span.start..prev_tok.span.end];
             match prev_text {
                 "fn" => return HighlightKind::Function,
-                "struct" | "enum" | "type" | "protocol" | "extend" | "as" => {
+                "struct" | "enum" | "type" | "protocol" | "extend" | "as" | "is" => {
                     return HighlightKind::Type;
                 }
                 _ => {}
@@ -568,6 +573,20 @@ fn classify_ident(
                 || next.is_some_and(|t| t.kind == TokenKind::OpenParen),
                 |p| is_call_after_ident(source, non_trivia, p),
             );
+            let is_same_line_call = is_call
+                && next.is_some_and(|n| {
+                    let cur_end = pos
+                        .and_then(|p| non_trivia.get(p))
+                        .map_or(prev_tok.span.end, |t| t.span.end);
+                    !source[cur_end..n.span.start].contains('\n')
+                });
+            if !is_same_line_call
+                && prev2.is_some_and(|t| {
+                    t.kind == TokenKind::Ident && &source[t.span.start..t.span.end] == "Self"
+                })
+            {
+                return HighlightKind::Type;
+            }
             return if is_call {
                 HighlightKind::Method
             } else {
@@ -576,8 +595,12 @@ fn classify_ident(
         }
         if prev_tok.kind == TokenKind::Colon
             || (prev_tok.kind == TokenKind::Gt
-                && prev2.is_some_and(|t| t.kind == TokenKind::Minus))
+                && prev2.is_some_and(|t| t.kind == TokenKind::Minus)
+                && pos.is_none_or(|p| is_return_type_arrow(source, non_trivia, p)))
         {
+            return HighlightKind::Type;
+        }
+        if pos.is_some_and(|p| is_in_is_or_as_type_expr(source, non_trivia, p)) {
             return HighlightKind::Type;
         }
     }
@@ -600,6 +623,203 @@ fn classify_ident(
     }
 
     HighlightKind::Variable
+}
+
+/// Distinguishes `fn f(...) -> RetType` / `(A) -> RetType` return-type arrows from
+/// `when` arm arrows (`is Type -> expr`, `else -> expr`, `.variant(x) -> expr`) and
+/// lambda arrows (`{ x -> expr }`).
+fn is_return_type_arrow(source: &str, non_trivia: &[&SyntaxToken], ident_pos: usize) -> bool {
+    if ident_pos < 3 || non_trivia[ident_pos - 3].kind != TokenKind::CloseParen {
+        return false;
+    }
+    let mut depth = 1usize;
+    let mut i = ident_pos - 3;
+    while i > 0 && depth > 0 {
+        i -= 1;
+        match non_trivia[i].kind {
+            TokenKind::CloseParen => depth += 1,
+            TokenKind::OpenParen => depth -= 1,
+            _ => {}
+        }
+    }
+    if depth != 0 {
+        return false;
+    }
+    if i >= 1 && non_trivia[i - 1].kind == TokenKind::Ident {
+        let before_paren = &source[non_trivia[i - 1].span.start..non_trivia[i - 1].span.end];
+        // Enum variant pattern `.some(x) -> expr`
+        if i >= 2 && non_trivia[i - 2].kind == TokenKind::Dot {
+            return false;
+        }
+        // Parenthesized `when` type arm `is (A | B) -> expr`
+        if before_paren == "is"
+            && i >= 2
+            && matches!(
+                non_trivia[i - 2].kind,
+                TokenKind::OpenBrace | TokenKind::Comma
+            )
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Returns `true` when `non_trivia[pos]` lies inside a type expression following `is`, `!is`,
+/// `as`, `as?`, or `as!` on the same line (e.g. `x is Box<dto>`, `x is (Foo | dto)`, `x as? dto`).
+fn is_in_is_or_as_type_expr(source: &str, non_trivia: &[&SyntaxToken], pos: usize) -> bool {
+    let mut i = pos;
+    let mut angle = 0usize;
+    while i > 0 {
+        if source[non_trivia[i - 1].span.end..non_trivia[i].span.start].contains('\n') {
+            return false;
+        }
+        i -= 1;
+        let tok = non_trivia[i];
+        match tok.kind {
+            TokenKind::Ident => {
+                let word = &source[tok.span.start..tok.span.end];
+                let after_dot = i > 0 && non_trivia[i - 1].kind == TokenKind::Dot;
+                if matches!(word, "is" | "as") && !after_dot {
+                    return true;
+                }
+                if i + 1 == pos || KEYWORDS.contains(&word) || BOOLEANS.contains(&word) {
+                    return false;
+                }
+            }
+            TokenKind::Bang => {
+                return i > 0
+                    && non_trivia[i - 1].kind == TokenKind::Ident
+                    && &source[non_trivia[i - 1].span.start..non_trivia[i - 1].span.end] == "as"
+                    && !(i >= 2 && non_trivia[i - 2].kind == TokenKind::Dot);
+            }
+            TokenKind::Question => {
+                if i > 0
+                    && non_trivia[i - 1].kind == TokenKind::Ident
+                    && &source[non_trivia[i - 1].span.start..non_trivia[i - 1].span.end] == "as"
+                    && !(i >= 2 && non_trivia[i - 2].kind == TokenKind::Dot)
+                {
+                    return true;
+                }
+            }
+            TokenKind::Or => {
+                let prev_adj_or = i > 0
+                    && non_trivia[i - 1].kind == TokenKind::Or
+                    && non_trivia[i - 1].span.end == tok.span.start;
+                let next_adj_or = i + 1 < non_trivia.len()
+                    && non_trivia[i + 1].kind == TokenKind::Or
+                    && tok.span.end == non_trivia[i + 1].span.start;
+                if prev_adj_or || next_adj_or {
+                    return false;
+                }
+            }
+            TokenKind::Gt => {
+                if i > 0 && non_trivia[i - 1].kind == TokenKind::Minus {
+                    return false;
+                }
+                angle += 1;
+            }
+            TokenKind::Lt => {
+                angle = angle.saturating_sub(1);
+            }
+            TokenKind::Comma
+            | TokenKind::OpenParen
+            | TokenKind::CloseParen
+            | TokenKind::OpenBracket
+            | TokenKind::CloseBracket => {}
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Recursively highlights the HirakuScript expression source in `start..end` (absolute offsets),
+/// shifting nested tokens back into document coordinates.
+fn emit_embedded_expression(
+    source: &str,
+    start: usize,
+    end: usize,
+    out: &mut Vec<HighlightToken>,
+    depth: u8,
+) {
+    if start >= end {
+        return;
+    }
+    if depth >= 8 {
+        out.push(HighlightToken {
+            span: Span::new_with_end(start, end),
+            kind: HighlightKind::StringInterpolation,
+        });
+        return;
+    }
+    let inner_src = &source[start..end];
+    let inner_tree = SyntaxTree::parse(inner_src);
+    let mut inner_tokens = Vec::new();
+    highlight_slice_tokens_with_depth(inner_src, &inner_tree.tokens, &mut inner_tokens, depth + 1);
+    for mut tok in inner_tokens {
+        tok.span.start += start;
+        tok.span.end += start;
+        out.push(tok);
+    }
+}
+
+/// Highlights an `f"..."`, `f'...'`, or `f"""..."""` format string token:
+/// - the `f` prefix as [`HighlightKind::Keyword`],
+/// - delimiters and literal text as [`HighlightKind::String`],
+/// - `{{` / `}}` brace escapes as [`HighlightKind::Operator`],
+/// - `{` / `}` interpolation delimiters as [`HighlightKind::StringInterpolation`],
+/// - the embedded `{expr}` recursively as HirakuScript,
+/// - a `:spec` format specifier as `:` [`HighlightKind::Operator`] + spec [`HighlightKind::Number`],
+/// - malformed regions (unmatched `}`, empty `{}`) as [`HighlightKind::Error`].
+fn emit_format_string_depth(source: &str, span: Span, out: &mut Vec<HighlightToken>, depth: u8) {
+    let Some((content, raw)) = crate::strings::format_string_content(source, span) else {
+        out.push(HighlightToken {
+            span,
+            kind: HighlightKind::String,
+        });
+        return;
+    };
+    let push = |start: usize, end: usize, kind: HighlightKind, out: &mut Vec<HighlightToken>| {
+        if start < end {
+            out.push(HighlightToken {
+                span: Span::new_with_end(start, end),
+                kind,
+            });
+        }
+    };
+    push(span.start, span.start + 1, HighlightKind::Keyword, out);
+    push(span.start + 1, content.start, HighlightKind::String, out);
+    let base = content.start;
+    for part in crate::strings::lenient_format_parts(&source[content.range()], raw) {
+        use crate::strings::LenientFormatPart as P;
+        match part {
+            P::Text(r) => push(base + r.start, base + r.end, HighlightKind::String, out),
+            P::Brace(r) => push(base + r.start, base + r.end, HighlightKind::Operator, out),
+            P::Error(r) => push(base + r.start, base + r.end, HighlightKind::Error, out),
+            P::Expr {
+                range,
+                expr,
+                spec,
+                terminated,
+            } => {
+                push(base + range.start, base + expr.start, HighlightKind::StringInterpolation, out);
+                emit_embedded_expression(source, base + expr.start, base + expr.end, out, depth);
+                let close_start = if terminated { base + range.end - 1 } else { base + range.end };
+                if let Some(spec) = spec {
+                    // `:` sits between the expression end and the spec start.
+                    push(base + expr.end, base + spec.start, HighlightKind::Operator, out);
+                    push(base + spec.start, base + spec.end, HighlightKind::Number, out);
+                    push(base + spec.end, close_start, HighlightKind::StringInterpolation, out);
+                } else {
+                    push(base + expr.end, close_start, HighlightKind::StringInterpolation, out);
+                }
+                if terminated {
+                    push(close_start, base + range.end, HighlightKind::StringInterpolation, out);
+                }
+            }
+        }
+    }
+    push(content.end, span.end, HighlightKind::String, out);
 }
 
 /// Splits a string literal token into `String` segments, `${` / `}` `StringInterpolation`
@@ -836,5 +1056,181 @@ mod tests {
                 ("scripts", HighlightKind::Module),
             ]
         );
+    }
+
+    #[test]
+    fn highlights_self_associated_types_as_type_and_self_calls_as_method() {
+        let src = concat!(
+            "protocol Read {\n",
+            "    type Output\n",
+            "    fn read(self) -> Self.Output\n",
+            "}\n",
+            "extend Boxed: Read {\n",
+            "    type Output = Int\n",
+            "    fn read(self) -> Self.Output {\n",
+            "        let v: Self.Output = Self.make()\n",
+            "        v\n",
+            "    }\n",
+            "}\n",
+        );
+        let tokens = highlight(src);
+        let self_output_tokens: Vec<_> = src
+            .match_indices("Self.Output")
+            .map(|(idx, _)| {
+                let out_start = idx + "Self.".len();
+                let out_end = idx + "Self.Output".len();
+                tokens
+                    .iter()
+                    .find(|t| t.span.start == out_start && t.span.end == out_end)
+                    .map(|t| t.kind)
+            })
+            .collect();
+        assert_eq!(
+            self_output_tokens,
+            vec![
+                Some(HighlightKind::Type),
+                Some(HighlightKind::Type),
+                Some(HighlightKind::Type),
+            ]
+        );
+
+        let make_start = src.find("make").unwrap();
+        let make_kind = tokens
+            .iter()
+            .find(|t| t.span.start == make_start && t.span.end == make_start + 4)
+            .map(|t| t.kind);
+        assert_eq!(make_kind, Some(HighlightKind::Method));
+
+        let range_tokens = highlight_range(src, 0..src.len());
+        assert_eq!(range_tokens, tokens);
+    }
+
+    #[test]
+    fn highlights_is_not_is_and_when_type_arms_without_misclassifying_bodies() {
+        let src = concat!(
+            "type alias_id = Int\n",
+            "struct DTO { value: Int }\n",
+            "fn inspect(v: Any) -> alias_id {\n",
+            "    if v is DTO && v !is Box<alias_id> {\n",
+            "        let ok = v.is\n",
+            "        let m = .{ is: ok }\n",
+            "    }\n",
+            "    when (v) {\n",
+            "        is (DTO | alias_id) -> v,\n",
+            "        is [alias_id] -> helper(v),\n",
+            "        else -> v,\n",
+            "    }\n",
+            "}\n",
+        );
+        let tokens = highlight(src);
+        let kind_at = |needle: &str, target: &str| {
+            let base = src.find(needle).unwrap();
+            let start = base + needle.find(target).unwrap();
+            let end = start + target.len();
+            tokens
+                .iter()
+                .find(|t| t.span.start == start && t.span.end == end)
+                .map(|t| t.kind)
+        };
+
+        assert_eq!(kind_at("v is DTO", "is"), Some(HighlightKind::Keyword));
+        assert_eq!(kind_at("v is DTO", "DTO"), Some(HighlightKind::Type));
+        assert_eq!(kind_at("v !is Box", "!"), Some(HighlightKind::Operator));
+        assert_eq!(kind_at("v !is Box", "is"), Some(HighlightKind::Keyword));
+        assert_eq!(kind_at("Box<alias_id>", "Box"), Some(HighlightKind::Type));
+        assert_eq!(
+            kind_at("Box<alias_id>", "alias_id"),
+            Some(HighlightKind::Type)
+        );
+        assert_eq!(kind_at("v.is", "is"), Some(HighlightKind::Property));
+        assert_eq!(kind_at(".{ is: ok }", "is"), Some(HighlightKind::Property));
+
+        assert_eq!(
+            kind_at("is (DTO | alias_id)", "is"),
+            Some(HighlightKind::Keyword)
+        );
+        assert_eq!(
+            kind_at("is (DTO | alias_id)", "DTO"),
+            Some(HighlightKind::Type)
+        );
+        assert_eq!(
+            kind_at("is (DTO | alias_id)", "alias_id"),
+            Some(HighlightKind::Type)
+        );
+        assert_eq!(
+            kind_at("-> v,", "v"),
+            Some(HighlightKind::Variable),
+            "when arm body identifier after `->` must stay Variable, not Type"
+        );
+        assert_eq!(
+            kind_at("is [alias_id]", "alias_id"),
+            Some(HighlightKind::Type)
+        );
+        assert_eq!(
+            kind_at("-> helper(v)", "helper"),
+            Some(HighlightKind::Function)
+        );
+        assert_eq!(kind_at("else -> v", "else"), Some(HighlightKind::Keyword));
+        assert_eq!(kind_at("else -> v", "v"), Some(HighlightKind::Variable));
+        assert_eq!(
+            kind_at("-> alias_id {", "alias_id"),
+            Some(HighlightKind::Type),
+            "function return type after `->` must remain Type"
+        );
+
+        let range_tokens = highlight_range(src, 0..src.len());
+        assert_eq!(range_tokens, tokens);
+    }
+
+    #[test]
+    fn highlights_format_strings_prefix_braces_escapes_specs_and_embedded_code() {
+        let src = concat!(
+            "let msg = f\"Hi {player.name:>8} {{lit}} {count ?: 0} ${raw}\"\n",
+            "let doc = f\"\"\"\n    Slot {slot:02}\n\"\"\"\n",
+            "let bad = f'oops } {}'\n",
+            "let f = 1\n",
+        );
+        let tokens = highlight(src);
+        let kind_at = |needle: &str, target: &str| {
+            let base = src.find(needle).unwrap_or_else(|| panic!("needle {needle}"));
+            let start = base + needle.find(target).unwrap();
+            let end = start + target.len();
+            tokens
+                .iter()
+                .find(|t| t.span.start == start && t.span.end == end)
+                .map(|t| t.kind)
+        };
+        assert_eq!(kind_at("f\"Hi", "f"), Some(HighlightKind::Keyword));
+        assert_eq!(kind_at("f\"Hi", "\""), Some(HighlightKind::String));
+        assert_eq!(kind_at("Hi {player", "Hi "), Some(HighlightKind::String));
+        assert_eq!(kind_at("{player", "{"), Some(HighlightKind::StringInterpolation));
+        assert_eq!(kind_at("{player", "player"), Some(HighlightKind::Variable));
+        assert_eq!(kind_at("player.name", "name"), Some(HighlightKind::Property));
+        assert_eq!(kind_at("name:>8}", ":"), Some(HighlightKind::Operator));
+        assert_eq!(kind_at("name:>8}", ">8"), Some(HighlightKind::Number));
+        assert_eq!(kind_at(">8}", "}"), Some(HighlightKind::StringInterpolation));
+        assert_eq!(kind_at("{{lit}}", "{{"), Some(HighlightKind::Operator));
+        assert_eq!(kind_at("{{lit}}", "}}"), Some(HighlightKind::Operator));
+        assert_eq!(kind_at("{{lit}}", "lit"), Some(HighlightKind::String));
+        assert_eq!(kind_at("count ?: 0", "count"), Some(HighlightKind::Variable));
+        assert_eq!(kind_at("count ?: 0", "0"), Some(HighlightKind::Number));
+        // `$` has no meaning inside format strings: `${raw}` is `$` text + an ordinary `{raw}`.
+        assert_eq!(kind_at("${raw}", "raw"), Some(HighlightKind::Variable));
+        // Raw multiline format strings and specs.
+        assert_eq!(kind_at("f\"\"\"", "f"), Some(HighlightKind::Keyword));
+        assert_eq!(kind_at("{slot:02}", "slot"), Some(HighlightKind::Variable));
+        assert_eq!(kind_at("{slot:02}", "02"), Some(HighlightKind::Number));
+        // Malformed `}` and empty `{}` regions are errors; an identifier named `f` is not a prefix.
+        assert_eq!(kind_at("oops } {}", "}"), Some(HighlightKind::Error));
+        assert_eq!(kind_at("} {}'", "{}"), Some(HighlightKind::Error));
+        assert_eq!(kind_at("let f = 1", "f"), Some(HighlightKind::Variable));
+
+        let mut prev_end = 0;
+        for t in &tokens {
+            assert!(t.span.start >= prev_end, "overlap at {t:?}");
+            assert!(t.span.start < t.span.end);
+            prev_end = t.span.end;
+        }
+        assert_eq!(highlight_range(src, 0..src.len()), tokens);
     }
 }

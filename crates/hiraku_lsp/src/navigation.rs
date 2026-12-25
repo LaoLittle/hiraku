@@ -13,9 +13,9 @@ use hiraku_script::{
     span::Span,
 };
 
-use crate::builtins::fluent_constructor_builder_type;
+use crate::builtins::{fluent_constructor_builder_type, is_builtin_uri};
 use crate::completion::{
-    CompletionSymbol, enclosing_implicit_receiver_type, resolve_module_ref,
+    CompletionSymbol, TextEdit, enclosing_implicit_receiver_type, resolve_module_ref,
 };
 
 /// A jumpable source location returned by Go to Definition or Find References.
@@ -34,8 +34,8 @@ pub struct NavigationLocation {
 }
 
 const NAV_IGNORED_KEYWORDS: &[&str] = &[
-    "as", "break", "continue", "else", "enum", "extend", "false", "fn", "global", "if", "let",
-    "null", "protocol", "return", "self", "struct", "true", "type", "var", "when", "while",
+    "as", "break", "continue", "else", "enum", "extend", "false", "fn", "global", "if", "is",
+    "let", "null", "protocol", "return", "self", "struct", "true", "type", "var", "when", "while",
 ];
 
 fn is_trivia(kind: TokenKind) -> bool {
@@ -420,16 +420,64 @@ fn find_extend_method_for_type_span(
             && type_expr_head_name(target).as_deref() == Some(target_type)
         {
             for method in methods {
-                if let Stmt::Function {
-                    name: m_name,
-                    span,
-                    ..
-                } = method
-                    && m_name == method_name
-                {
-                    return Some(ident_span_in_range(tree, *span, method_name));
+                match method {
+                    Stmt::Function {
+                        name: m_name,
+                        span,
+                        ..
+                    }
+                    | Stmt::Property {
+                        name: m_name,
+                        span,
+                        ..
+                    } if m_name == method_name => {
+                        return Some(ident_span_in_range(tree, *span, method_name));
+                    }
+                    _ => {}
                 }
             }
+        }
+    }
+    None
+}
+
+fn find_struct_field_span(tree: &SyntaxTree, struct_name: &str, field_name: &str) -> Option<Span> {
+    let ast = tree.ast.as_ref()?;
+    for stmt in &ast.statements {
+        if let Stmt::Struct { name, ty, .. } = stmt
+            && name == struct_name
+            && let TypeExprKind::Record(fields) = &ty.kind
+        {
+            for field in fields {
+                if field.name == field_name {
+                    return Some(ident_span_in_range(tree, field.span, field_name));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn find_token_top_level_decl_span(tree: &SyntaxTree, name: &str) -> Option<Span> {
+    let nt = non_trivia_tokens(tree);
+    let mut depth = 0usize;
+    for (i, tok) in nt.iter().enumerate() {
+        match tok.kind {
+            TokenKind::OpenBrace => depth += 1,
+            TokenKind::CloseBrace => depth = depth.saturating_sub(1),
+            TokenKind::Ident
+                if depth == 0
+                    && matches!(
+                        tree.token_text(tok),
+                        "struct" | "enum" | "type" | "protocol" | "fn"
+                    )
+                    && i + 1 < nt.len()
+                    && nt[i + 1].kind == TokenKind::Ident
+                    && tree.token_text(nt[i + 1]) == name =>
+            {
+                return Some(nt[i + 1].span);
+            }
+            _ => {}
         }
     }
     None
@@ -448,6 +496,18 @@ fn infer_expr_receiver_hint(expr: &Expr) -> Option<String> {
         ExprKind::If { then_block, else_block: Some(other), .. } => {
             crate::scope::branch_hint(then_block, other, |tail| infer_expr_receiver_hint(tail))
         }
+        ExprKind::When { arms, .. } => {
+            crate::scope::blocks_hint(arms.iter().map(|arm| &arm.body), infer_expr_receiver_hint)
+        }
+        ExprKind::Cast { ty, mode, .. } => match mode {
+            hiraku_script::CastMode::Is | hiraku_script::CastMode::IsNot => {
+                Some("Bool".to_string())
+            }
+            hiraku_script::CastMode::Static | hiraku_script::CastMode::Forced => {
+                type_expr_head_name(ty)
+            }
+            hiraku_script::CastMode::Optional => Some("Optional".to_string()),
+        },
         ExprKind::Call { callee, .. } => {
             if let ExprKind::Ident(name) = &callee.kind {
                 return Some(
@@ -523,10 +583,17 @@ fn find_local_decl_span_in_stmts(
     stmts: &[Stmt],
     name: &str,
     cursor_offset: usize,
+    in_extend: bool,
 ) -> Option<Span> {
     // 1. Check enclosing compound statements first (innermost scope wins).
-    if let Some((inner, parameters)) = stmts.iter().find_map(|stmt| crate::scope::nested_at(stmt, cursor_offset)) {
-        if let Some(found) = find_local_decl_span_in_stmts(tree, inner, name, cursor_offset) {
+    if let Some((stmt, (inner, parameters))) = stmts
+        .iter()
+        .find_map(|stmt| crate::scope::nested_at(stmt, cursor_offset).map(|n| (stmt, n)))
+    {
+        let child_in_extend = matches!(stmt, Stmt::Extend { .. });
+        if let Some(found) =
+            find_local_decl_span_in_stmts(tree, inner, name, cursor_offset, child_in_extend)
+        {
             return Some(found);
         }
         if let Some(param) = parameters.iter().find(|param| param.name == name) {
@@ -543,11 +610,13 @@ fn find_local_decl_span_in_stmts(
             {
                 best_let = Some(ident_span_in_range(tree, *span, name));
             }
+            Stmt::TypeAlias { name: n, span, .. } if n == name && !in_extend => {
+                return Some(ident_span_in_range(tree, *span, name));
+            }
             Stmt::Global { name: n, span, .. }
             | Stmt::Function { name: n, span, .. }
             | Stmt::Struct { name: n, span, .. }
             | Stmt::Enum { name: n, span, .. }
-            | Stmt::TypeAlias { name: n, span, .. }
             | Stmt::Protocol { name: n, span, .. }
                 if n == name =>
             {
@@ -557,6 +626,157 @@ fn find_local_decl_span_in_stmts(
         }
     }
     best_let
+}
+
+fn find_protocol_associated_type_span(
+    tree: &SyntaxTree,
+    proto_name: &str,
+    assoc_name: &str,
+) -> Option<Span> {
+    let ast = tree.ast.as_ref()?;
+    for stmt in &ast.statements {
+        if let Stmt::Protocol {
+            name,
+            associated_types,
+            associated_type_spans,
+            span,
+            ..
+        } = stmt
+            && name == proto_name
+            && let Some(idx) = associated_types.iter().position(|a| a == assoc_name)
+        {
+            return Some(
+                associated_type_spans
+                    .get(idx)
+                    .copied()
+                    .unwrap_or_else(|| ident_span_in_range(tree, *span, assoc_name)),
+            );
+        }
+    }
+    None
+}
+
+fn classify_associated_type_target(
+    tree: &SyntaxTree,
+    prev_is_dot: bool,
+    recv_name: Option<&str>,
+    name: &str,
+    tok_span: Span,
+    byte_offset: usize,
+) -> Option<(NavTarget, Span)> {
+    let ast = tree.ast.as_ref()?;
+    if prev_is_dot {
+        if recv_name != Some("Self") {
+            return None;
+        }
+        for stmt in &ast.statements {
+            match stmt {
+                Stmt::Protocol {
+                    name: p_name,
+                    associated_types,
+                    span,
+                    ..
+                } if span.start <= byte_offset
+                    && byte_offset <= span.end
+                    && associated_types.iter().any(|a| a == name) =>
+                {
+                    return Some((
+                        NavTarget::AssociatedType {
+                            enclosing_span: *span,
+                            protocol_name: Some(p_name.clone()),
+                            on_extend_binding_decl: false,
+                            assoc_name: name.to_string(),
+                        },
+                        tok_span,
+                    ));
+                }
+                Stmt::Extend {
+                    protocol,
+                    methods,
+                    span,
+                    ..
+                } if span.start <= byte_offset && byte_offset <= span.end => {
+                    let has_alias = methods
+                        .iter()
+                        .any(|m| matches!(m, Stmt::TypeAlias { name: n, .. } if n == name));
+                    let proto_name = protocol.as_ref().and_then(type_expr_head_name);
+                    if has_alias || proto_name.is_some() {
+                        return Some((
+                            NavTarget::AssociatedType {
+                                enclosing_span: *span,
+                                protocol_name: proto_name,
+                                on_extend_binding_decl: false,
+                                assoc_name: name.to_string(),
+                            },
+                            tok_span,
+                        ));
+                    }
+                }
+                _ => {}
+            }
+        }
+        return None;
+    }
+
+    for stmt in &ast.statements {
+        match stmt {
+            Stmt::Protocol {
+                name: p_name,
+                associated_types,
+                associated_type_spans,
+                span,
+                ..
+            } if span.start <= byte_offset && byte_offset <= span.end => {
+                for (idx, assoc_span) in associated_type_spans.iter().enumerate() {
+                    if associated_types.get(idx).is_some_and(|a| a == name)
+                        && assoc_span.start <= byte_offset
+                        && byte_offset <= assoc_span.end
+                    {
+                        return Some((
+                            NavTarget::AssociatedType {
+                                enclosing_span: *span,
+                                protocol_name: Some(p_name.clone()),
+                                on_extend_binding_decl: false,
+                                assoc_name: name.to_string(),
+                            },
+                            tok_span,
+                        ));
+                    }
+                }
+            }
+            Stmt::Extend {
+                protocol,
+                methods,
+                span: ext_span,
+                ..
+            } if ext_span.start <= byte_offset && byte_offset <= ext_span.end => {
+                for member in methods {
+                    if let Stmt::TypeAlias {
+                        name: t_name,
+                        span: alias_span,
+                        ty,
+                        ..
+                    } = member
+                        && t_name == name
+                        && alias_span.start <= byte_offset
+                        && byte_offset < ty.span.start
+                    {
+                        return Some((
+                            NavTarget::AssociatedType {
+                                enclosing_span: *ext_span,
+                                protocol_name: protocol.as_ref().and_then(type_expr_head_name),
+                                on_extend_binding_decl: true,
+                                assoc_name: name.to_string(),
+                            },
+                            tok_span,
+                        ));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -572,6 +792,13 @@ enum NavTarget {
     MemberMethod {
         receiver: Option<String>,
         method: String,
+    },
+    /// A protocol associated type (`Self.Output`, `type Output`, or `type Output = T`).
+    AssociatedType {
+        enclosing_span: Span,
+        protocol_name: Option<String>,
+        on_extend_binding_decl: bool,
+        assoc_name: String,
     },
     /// A file-local or built-in global symbol (local variable, param, fn/struct/enum/type).
     LocalSymbol(String),
@@ -635,11 +862,21 @@ fn classify_target(
                 tok.span,
             ));
         }
-        // `alias.member`
+        // `alias.member` or `Self.Assoc`
         if let Some(recv_tok) = dot_pos.checked_sub(1).map(|p| nt[p])
             && recv_tok.kind == TokenKind::Ident
         {
             let recv = &source[recv_tok.span.start..recv_tok.span.end];
+            if let Some(assoc_target) = classify_associated_type_target(
+                tree,
+                true,
+                Some(recv),
+                name,
+                tok.span,
+                byte_offset,
+            ) {
+                return Some(assoc_target);
+            }
             if let Some(target_mod) = bindings.aliases.get(recv) {
                 return Some((
                     NavTarget::ModuleMember {
@@ -659,6 +896,13 @@ fn classify_target(
                             .or_else(|| value.and_then(infer_expr_receiver_hint));
                     }
                 });
+                let smart_casts =
+                    crate::scope::smart_casts_at(&ast.statements, source, byte_offset, &|_| None);
+                if let Some(sc) = smart_casts.get(root)
+                    && let Some(narrowed_head) = &sc.head
+                {
+                    hint = Some(narrowed_head.clone());
+                }
             }
             hint.unwrap_or_else(|| root.to_string())
         });
@@ -669,6 +913,12 @@ fn classify_target(
             },
             tok.span,
         ));
+    }
+
+    if let Some(assoc_target) =
+        classify_associated_type_target(tree, false, None, name, tok.span, byte_offset)
+    {
+        return Some(assoc_target);
     }
 
     // 4. Module alias identifier (`let alias = @mod` or `alias.foo()`)
@@ -751,6 +1001,7 @@ pub(crate) fn symbol_name_at(
         NavTarget::Module(m) => format!("@{m}"),
         NavTarget::ModuleMember { member, .. } => member,
         NavTarget::MemberMethod { method, .. } => method,
+        NavTarget::AssociatedType { assoc_name, .. } => assoc_name,
         NavTarget::LocalSymbol(name) => name,
     })
 }
@@ -929,6 +1180,31 @@ pub(crate) fn goto_definition(
             None
         }
         NavTarget::MemberMethod { receiver, method } => {
+            if let Some(recv) = receiver.as_deref() {
+                if let Some(span) = find_extend_method_for_type_span(tree, recv, &method)
+                    .or_else(|| find_struct_field_span(tree, recv, &method))
+                    && span != origin_span
+                {
+                    return Some(location_from_span(path, tree.source.as_ref(), span));
+                }
+                for other_path in provider.all_project_paths() {
+                    if other_path == path {
+                        continue;
+                    }
+                    if let Some((_, src)) = provider.module_source(&other_path)
+                        && (!src.contains(&method) || !src.contains(recv))
+                    {
+                        continue;
+                    }
+                    if let Some(Some(loc)) = with_tree(provider, &other_path, |_, t| {
+                        find_extend_method_for_type_span(t, recv, &method)
+                            .or_else(|| find_struct_field_span(t, recv, &method))
+                            .map(|span| location_from_span(&other_path, t.source.as_ref(), span))
+                    }) {
+                        return Some(loc);
+                    }
+                }
+            }
             if let Some(span) = find_extend_method_span(tree, &method, false)
                 && span != origin_span
             {
@@ -952,11 +1228,71 @@ pub(crate) fn goto_definition(
             }
             resolve_builtin_member(provider, path, origin_span, receiver.as_deref(), &method)
         }
-        NavTarget::LocalSymbol(name) => {
-            if let Some(ast) = tree.ast.as_ref()
-                && let Some(decl_span) =
-                    find_local_decl_span_in_stmts(tree, &ast.statements, &name, byte_offset)
+        NavTarget::AssociatedType {
+            enclosing_span,
+            protocol_name,
+            on_extend_binding_decl,
+            assoc_name,
+        } => {
+            if !on_extend_binding_decl
+                && let Some(ast) = tree.ast.as_ref()
             {
+                for stmt in &ast.statements {
+                    if let Stmt::Extend { methods, span, .. } = stmt
+                        && *span == enclosing_span
+                    {
+                        for member in methods {
+                            if let Stmt::TypeAlias {
+                                name,
+                                span: alias_span,
+                                ..
+                            } = member
+                                && name == &assoc_name
+                            {
+                                let decl_span =
+                                    ident_span_in_range(tree, *alias_span, &assoc_name);
+                                if decl_span != origin_span {
+                                    return Some(location_from_span(
+                                        path,
+                                        original.source.as_ref(),
+                                        decl_span,
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(proto) = protocol_name.as_deref() {
+                if let Some(decl_span) =
+                    find_protocol_associated_type_span(tree, proto, &assoc_name)
+                    && decl_span != origin_span
+                {
+                    return Some(location_from_span(path, original.source.as_ref(), decl_span));
+                }
+                for bp in provider.builtin_paths() {
+                    if let Some((_, btree)) = provider.builtin_tree(&bp)
+                        && let Some(decl_span) =
+                            find_protocol_associated_type_span(btree, proto, &assoc_name)
+                        && !(bp == path && decl_span == origin_span)
+                    {
+                        return Some(location_from_span(&bp, btree.source.as_ref(), decl_span));
+                    }
+                }
+            }
+            None
+        }
+        NavTarget::LocalSymbol(name) => {
+            if let Some(ast) = tree.ast.as_ref() {
+                if let Some(decl_span) =
+                    find_local_decl_span_in_stmts(tree, &ast.statements, &name, byte_offset, false)
+                {
+                    if decl_span == origin_span {
+                        return None;
+                    }
+                    return Some(location_from_span(path, original.source.as_ref(), decl_span));
+                }
+            } else if let Some(decl_span) = find_token_top_level_decl_span(tree, &name) {
                 if decl_span == origin_span {
                     return None;
                 }
@@ -1125,6 +1461,62 @@ fn collect_refs_in_tree(
                 }
             }
         }
+        NavTarget::AssociatedType {
+            enclosing_span,
+            protocol_name,
+            assoc_name,
+            ..
+        } => {
+            let matching_spans: Vec<Span> = tree
+                .ast
+                .as_ref()
+                .map(|ast| {
+                    ast.statements
+                        .iter()
+                        .filter_map(|stmt| match stmt {
+                            Stmt::Protocol { name, span, .. }
+                                if *span == *enclosing_span
+                                    || protocol_name.as_deref() == Some(name.as_str()) =>
+                            {
+                                Some(*span)
+                            }
+                            Stmt::Extend { protocol, span, .. }
+                                if *span == *enclosing_span
+                                    || (protocol_name.is_some()
+                                        && protocol.as_ref().and_then(type_expr_head_name)
+                                            == *protocol_name) =>
+                            {
+                                Some(*span)
+                            }
+                            _ => None,
+                        })
+                        .collect()
+                })
+                .unwrap_or_else(|| vec![*enclosing_span]);
+            for (i, tok) in nt.iter().enumerate() {
+                if tok.kind != TokenKind::Ident
+                    || &source[tok.span.start..tok.span.end] != assoc_name
+                {
+                    continue;
+                }
+                if !matching_spans
+                    .iter()
+                    .any(|s| s.start <= tok.span.start && tok.span.end <= s.end)
+                {
+                    continue;
+                }
+                let is_self_proj = i >= 2
+                    && nt[i - 1].kind == TokenKind::Dot
+                    && nt[i - 2].kind == TokenKind::Ident
+                    && &source[nt[i - 2].span.start..nt[i - 2].span.end] == "Self";
+                let is_type_decl = i >= 1
+                    && nt[i - 1].kind == TokenKind::Ident
+                    && &source[nt[i - 1].span.start..nt[i - 1].span.end] == "type";
+                if is_self_proj || is_type_decl {
+                    out.push(location_from_span(path, source, tok.span));
+                }
+            }
+        }
         NavTarget::LocalSymbol(name) => {
             for (i, tok) in nt.iter().enumerate() {
                 if tok.kind != TokenKind::Ident || &source[tok.span.start..tok.span.end] != name {
@@ -1154,7 +1546,7 @@ fn local_declaration(tree: &SyntaxTree, name: &str, offset: usize) -> Option<Spa
             return Some(Span { start: start + span.start, end: start + span.end });
         }
     }
-    find_local_decl_span_in_stmts(tree, &tree.ast.as_ref()?.statements, name, offset)
+    find_local_decl_span_in_stmts(tree, &tree.ast.as_ref()?.statements, name, offset, false)
 }
 
 pub(crate) fn find_references(
@@ -1172,6 +1564,9 @@ pub(crate) fn find_references(
 
     let mut out = Vec::new();
     match &target {
+        NavTarget::AssociatedType { .. } => {
+            collect_refs_in_tree(path, tree, current_module, &target, &mut out);
+        }
         NavTarget::LocalSymbol(name) => {
             collect_refs_in_tree(path, tree, current_module, &target, &mut out);
             if let Some(decl) = local_declaration(tree, name, origin_span.start) {
@@ -1215,4 +1610,95 @@ pub(crate) fn find_references(
     out.sort_by(|a, b| a.path.cmp(&b.path).then(a.span.start.cmp(&b.span.start)));
     out.dedup_by(|a, b| a.path == b.path && a.span == b.span);
     out
+}
+
+fn is_valid_rename_ident(new_name: &str) -> bool {
+    if new_name.is_empty() || NAV_IGNORED_KEYWORDS.contains(&new_name) {
+        return false;
+    }
+    let tokens: Vec<_> = hiraku_script::lex::tokenize(new_name).collect();
+    tokens.len() == 1
+        && tokens[0].kind == TokenKind::Ident
+        && tokens[0].len as usize == new_name.len()
+}
+
+/// Computes project-wide rename edits for the symbol under `(path, byte_offset)`.
+///
+/// Rejects invalid identifier spellings, keywords, `@module` references, and read-only
+/// `builtin://` symbols without a project-owned declaration.
+pub(crate) fn rename_symbol(
+    provider: &impl ProjectTreeProvider,
+    path: &str,
+    byte_offset: usize,
+    new_name: &str,
+) -> Option<BTreeMap<String, Vec<TextEdit>>> {
+    if is_builtin_uri(path) || !is_valid_rename_ident(new_name) {
+        return None;
+    }
+    let (current_module, tree) = provider.open_tree(path)?;
+    let projection = interpolation_tree(tree, byte_offset);
+    let active_tree = projection.as_ref().unwrap_or(tree);
+    let (target, origin_span) = classify_target(active_tree, current_module, byte_offset)?;
+
+    match &target {
+        NavTarget::Module(_) => return None,
+        NavTarget::ModuleMember {
+            canonical_module, ..
+        } => {
+            let target_path = provider.resolve_module_path(canonical_module)?;
+            if is_builtin_uri(&target_path) {
+                return None;
+            }
+        }
+        NavTarget::LocalSymbol(name) => {
+            let has_local_decl = if active_tree.ast.is_some() {
+                local_declaration(active_tree, name, origin_span.start).is_some()
+                    || find_top_level_decl_span(active_tree, name, false).is_some()
+            } else {
+                find_token_top_level_decl_span(active_tree, name).is_some()
+            };
+            if !has_local_decl {
+                return None;
+            }
+        }
+        NavTarget::MemberMethod { .. } => {
+            if let Some(def) = goto_definition(provider, path, byte_offset)
+                && is_builtin_uri(&def.path)
+            {
+                return None;
+            }
+        }
+        NavTarget::AssociatedType { protocol_name, .. } => {
+            if let Some(proto) = protocol_name
+                && find_top_level_decl_span(active_tree, proto, false).is_none()
+            {
+                return None;
+            }
+        }
+    }
+
+    let mut edits_by_file: BTreeMap<String, Vec<TextEdit>> = BTreeMap::new();
+    edits_by_file
+        .entry(path.to_string())
+        .or_default()
+        .push(TextEdit {
+            span: origin_span,
+            new_text: new_name.to_string(),
+        });
+
+    for loc in find_references(provider, path, byte_offset) {
+        if is_builtin_uri(&loc.path) {
+            continue;
+        }
+        edits_by_file.entry(loc.path).or_default().push(TextEdit {
+            span: loc.span,
+            new_text: new_name.to_string(),
+        });
+    }
+
+    for edits in edits_by_file.values_mut() {
+        edits.sort_by_key(|e| (e.span.start, e.span.end));
+        edits.dedup_by(|a, b| a.span == b.span);
+    }
+    Some(edits_by_file)
 }

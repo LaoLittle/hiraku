@@ -173,6 +173,58 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
         }
     }
 
+    /// `{value:spec}` in a format string. The specifier was validated by the
+    /// parser; here its operand type is checked against the static type.
+    fn lower_format_spec(
+        &mut self,
+        value: &'hir HirExpr<'hir>,
+        spec_text: &str,
+        span: Span,
+    ) -> &'hir HirExpr<'hir> {
+        let spec = match crate::format_spec::FormatSpec::parse(spec_text) {
+            Ok(spec) => spec,
+            Err(message) => {
+                self.error(message, span);
+                return self.never(span);
+            }
+        };
+        let ty = self.expression_type(value).clone();
+        fn classify(ty: &ScriptType, spec: &crate::format_spec::FormatSpec) -> Result<(), ()> {
+            match ty {
+                ScriptType::Never | ScriptType::Any => Ok(()),
+                ScriptType::Int | ScriptType::UInt => Ok(()),
+                ScriptType::Float if !spec.requires_integer() => Ok(()),
+                ScriptType::String if !spec.requires_number() => Ok(()),
+                ScriptType::Union(arms) => arms.iter().try_for_each(|arm| classify(arm, spec)),
+                _ => Err(()),
+            }
+        }
+        if classify(&ty, &spec).is_err() {
+            let expected = if spec.requires_integer() {
+                "Int or UInt"
+            } else if spec.requires_number() {
+                "Int, UInt or Float"
+            } else {
+                "Int, UInt, Float or String"
+            };
+            self.error(
+                format!(
+                    "format specifier `{spec_text}` expects {expected}, got {}; convert the value explicitly (for example with `.toString()`) or unwrap an optional first",
+                    super::format_type_for_diagnostic(self, &ty)
+                ),
+                value.span,
+            );
+        }
+        self.alloc_expression(
+            HirExprKind::Intrinsic {
+                operation: crate::intrinsics::Intrinsic::FormatValue(spec),
+                argument: value,
+            },
+            ScriptType::String,
+            span,
+        )
+    }
+
     pub(super) fn lower_string(
         &mut self,
         text: &str,
@@ -198,6 +250,13 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                 ScriptType::String,
                 span,
             ));
+            if let Some((inner, spec_text)) = crate::format_spec::as_spec_call(expression) {
+                let value = self.lower_expression(inner);
+                let piece = self.lower_format_spec(value, spec_text, span);
+                pieces.push(piece);
+                remaining = &rest[end + 1..];
+                continue;
+            }
             let value = self.lower_expression(expression);
             pieces.push(self.alloc_expression(
                 HirExprKind::Intrinsic {

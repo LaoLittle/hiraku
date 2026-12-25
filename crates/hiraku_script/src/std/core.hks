@@ -16,61 +16,61 @@ extend UInt {
 extend UInt: Add<UInt> {
     type Output = UInt
     @:inline
-    fn add(self, rhs: UInt) -> Output { intrinsics.uint.add(self, rhs) }
+    fn add(self, rhs: UInt) -> Self.Output { intrinsics.uint.add(self, rhs) }
 }
 
 extend UInt: Subtract<UInt> {
     type Output = UInt
     @:inline
-    fn subtract(self, rhs: UInt) -> Output { intrinsics.uint.subtract(self, rhs) }
+    fn subtract(self, rhs: UInt) -> Self.Output { intrinsics.uint.subtract(self, rhs) }
 }
 
 extend UInt: Multiply<UInt> {
     type Output = UInt
     @:inline
-    fn multiply(self, rhs: UInt) -> Output { intrinsics.uint.multiply(self, rhs) }
+    fn multiply(self, rhs: UInt) -> Self.Output { intrinsics.uint.multiply(self, rhs) }
 }
 
 extend UInt: Divide<UInt> {
     type Output = UInt
     @:inline
-    fn divide(self, rhs: UInt) -> Output { intrinsics.uint.divide(self, rhs) }
+    fn divide(self, rhs: UInt) -> Self.Output { intrinsics.uint.divide(self, rhs) }
 }
 
 extend UInt: Equal<UInt> {
     type Output = Bool
     @:inline
-    fn equal(self, rhs: UInt) -> Output { intrinsics.uint.equal(self, rhs) }
+    fn equal(self, rhs: UInt) -> Self.Output { intrinsics.uint.equal(self, rhs) }
 }
 
 extend UInt: NotEqual<UInt> {
     type Output = Bool
     @:inline
-    fn notEqual(self, rhs: UInt) -> Output { intrinsics.uint.notEqual(self, rhs) }
+    fn notEqual(self, rhs: UInt) -> Self.Output { intrinsics.uint.notEqual(self, rhs) }
 }
 
 extend UInt: Less<UInt> {
     type Output = Bool
     @:inline
-    fn less(self, rhs: UInt) -> Output { intrinsics.uint.less(self, rhs) }
+    fn less(self, rhs: UInt) -> Self.Output { intrinsics.uint.less(self, rhs) }
 }
 
 extend UInt: LessEqual<UInt> {
     type Output = Bool
     @:inline
-    fn lessEqual(self, rhs: UInt) -> Output { intrinsics.uint.lessEqual(self, rhs) }
+    fn lessEqual(self, rhs: UInt) -> Self.Output { intrinsics.uint.lessEqual(self, rhs) }
 }
 
 extend UInt: Greater<UInt> {
     type Output = Bool
     @:inline
-    fn greater(self, rhs: UInt) -> Output { intrinsics.uint.greater(self, rhs) }
+    fn greater(self, rhs: UInt) -> Self.Output { intrinsics.uint.greater(self, rhs) }
 }
 
 extend UInt: GreaterEqual<UInt> {
     type Output = Bool
     @:inline
-    fn greaterEqual(self, rhs: UInt) -> Output { intrinsics.uint.greaterEqual(self, rhs) }
+    fn greaterEqual(self, rhs: UInt) -> Self.Output { intrinsics.uint.greaterEqual(self, rhs) }
 }
 
 /// Operator protocol for `lhs: rhs` (e.g. speaker dialogue syntax `alice: "Hello"`).
@@ -88,13 +88,13 @@ protocol Callable<Arg> {
 /// Unary negation operator protocol (`-x`).
 protocol Negate {
     type Output
-    fn negate(self) -> Output
+    fn negate(self) -> Self.Output
 }
 
 /// Logical negation operator protocol (`!x`).
 protocol Not {
     type Output
-    fn not(self) -> Output
+    fn not(self) -> Self.Output
 }
 
 /// Structural auto-protocol satisfied by types that can be serialized to durable data.
@@ -116,19 +116,19 @@ fn serialize<T: Serialize>(value: T) -> Any { intrinsics.serialize<T>(value) }
 extend Int: Negate {
     type Output = Int
     @:inline
-    fn negate(self) -> Output { intrinsics.int.negate(self) }
+    fn negate(self) -> Self.Output { intrinsics.int.negate(self) }
 }
 
 extend Float: Negate {
     type Output = Float
     @:inline
-    fn negate(self) -> Output { intrinsics.float.negate(self) }
+    fn negate(self) -> Self.Output { intrinsics.float.negate(self) }
 }
 
 extend Bool: Not {
     type Output = Bool
     @:inline
-    fn not(self) -> Output { intrinsics.bool.not(self) }
+    fn not(self) -> Self.Output { intrinsics.bool.not(self) }
 }
 
 /// Represents an optional value: either `.some(value)` or `.none` (`null`).
@@ -201,61 +201,61 @@ extend Duration {
 extend Duration: Negate {
     type Output = Duration
     @:inline
-    fn negate(self) -> Output { intrinsics.duration.negate(self) }
+    fn negate(self) -> Self.Output { intrinsics.duration.negate(self) }
 }
 
 extend Duration: Add<Duration> {
     type Output = Duration
     @:inline
-    fn add(self, rhs: Duration) -> Output { intrinsics.duration.add(self, rhs) }
+    fn add(self, rhs: Duration) -> Self.Output { intrinsics.duration.add(self, rhs) }
 }
 
 extend Duration: Subtract<Duration> {
     type Output = Duration
     @:inline
-    fn subtract(self, rhs: Duration) -> Output { intrinsics.duration.subtract(self, rhs) }
+    fn subtract(self, rhs: Duration) -> Self.Output { intrinsics.duration.subtract(self, rhs) }
 }
 
 extend Duration: Divide<Duration> {
     type Output = Float
     @:inline
-    fn divide(self, rhs: Duration) -> Output { intrinsics.duration.divide(self, rhs) }
+    fn divide(self, rhs: Duration) -> Self.Output { intrinsics.duration.divide(self, rhs) }
 }
 
 extend Duration: Equal<Duration> {
     type Output = Bool
     @:inline
-    fn equal(self, rhs: Duration) -> Output { intrinsics.duration.equal(self, rhs) }
+    fn equal(self, rhs: Duration) -> Self.Output { intrinsics.duration.equal(self, rhs) }
 }
 
 extend Duration: NotEqual<Duration> {
     type Output = Bool
     @:inline
-    fn notEqual(self, rhs: Duration) -> Output { intrinsics.duration.notEqual(self, rhs) }
+    fn notEqual(self, rhs: Duration) -> Self.Output { intrinsics.duration.notEqual(self, rhs) }
 }
 
 extend Duration: Less<Duration> {
     type Output = Bool
     @:inline
-    fn less(self, rhs: Duration) -> Output { intrinsics.duration.less(self, rhs) }
+    fn less(self, rhs: Duration) -> Self.Output { intrinsics.duration.less(self, rhs) }
 }
 
 extend Duration: LessEqual<Duration> {
     type Output = Bool
     @:inline
-    fn lessEqual(self, rhs: Duration) -> Output { intrinsics.duration.lessEqual(self, rhs) }
+    fn lessEqual(self, rhs: Duration) -> Self.Output { intrinsics.duration.lessEqual(self, rhs) }
 }
 
 extend Duration: Greater<Duration> {
     type Output = Bool
     @:inline
-    fn greater(self, rhs: Duration) -> Output { intrinsics.duration.greater(self, rhs) }
+    fn greater(self, rhs: Duration) -> Self.Output { intrinsics.duration.greater(self, rhs) }
 }
 
 extend Duration: GreaterEqual<Duration> {
     type Output = Bool
     @:inline
-    fn greaterEqual(self, rhs: Duration) -> Output { intrinsics.duration.greaterEqual(self, rhs) }
+    fn greaterEqual(self, rhs: Duration) -> Self.Output { intrinsics.duration.greaterEqual(self, rhs) }
 }
 
 // Primitive operator contracts. Implementations remain script-owned.
@@ -288,19 +288,19 @@ protocol Remainder<Rhs> {
 extend Int: Remainder<Int> {
     type Output = Int
     @:inline
-    fn remainder(self, rhs: Int) -> Output { intrinsics.int.remainder(self, rhs) }
+    fn remainder(self, rhs: Int) -> Self.Output { intrinsics.int.remainder(self, rhs) }
 }
 
 extend UInt: Remainder<UInt> {
     type Output = UInt
     @:inline
-    fn remainder(self, rhs: UInt) -> Output { intrinsics.uint.remainder(self, rhs) }
+    fn remainder(self, rhs: UInt) -> Self.Output { intrinsics.uint.remainder(self, rhs) }
 }
 
 extend Float: Remainder<Float> {
     type Output = Float
     @:inline
-    fn remainder(self, rhs: Float) -> Output { intrinsics.float.remainder(self, rhs) }
+    fn remainder(self, rhs: Float) -> Self.Output { intrinsics.float.remainder(self, rhs) }
 }
 
 protocol Equal<Rhs> {
@@ -336,149 +336,149 @@ protocol GreaterEqual<Rhs> {
 extend Int: Add<Int> {
     type Output = Int
     @:inline
-    fn add(self, rhs: Int) -> Output { intrinsics.int.add(self, rhs) }
+    fn add(self, rhs: Int) -> Self.Output { intrinsics.int.add(self, rhs) }
 }
 
 extend Int: Subtract<Int> {
     type Output = Int
     @:inline
-    fn subtract(self, rhs: Int) -> Output { intrinsics.int.subtract(self, rhs) }
+    fn subtract(self, rhs: Int) -> Self.Output { intrinsics.int.subtract(self, rhs) }
 }
 
 extend Int: Multiply<Int> {
     type Output = Int
     @:inline
-    fn multiply(self, rhs: Int) -> Output { intrinsics.int.multiply(self, rhs) }
+    fn multiply(self, rhs: Int) -> Self.Output { intrinsics.int.multiply(self, rhs) }
 }
 
 extend Int: Divide<Int> {
     type Output = Int
     @:inline
-    fn divide(self, rhs: Int) -> Output { intrinsics.int.divide(self, rhs) }
+    fn divide(self, rhs: Int) -> Self.Output { intrinsics.int.divide(self, rhs) }
 }
 
 extend Int: Equal<Int> {
     type Output = Bool
     @:inline
-    fn equal(self, rhs: Int) -> Output { intrinsics.int.equal(self, rhs) }
+    fn equal(self, rhs: Int) -> Self.Output { intrinsics.int.equal(self, rhs) }
 }
 
 extend Int: NotEqual<Int> {
     type Output = Bool
     @:inline
-    fn notEqual(self, rhs: Int) -> Output { intrinsics.int.notEqual(self, rhs) }
+    fn notEqual(self, rhs: Int) -> Self.Output { intrinsics.int.notEqual(self, rhs) }
 }
 
 extend Int: Less<Int> {
     type Output = Bool
     @:inline
-    fn less(self, rhs: Int) -> Output { intrinsics.int.less(self, rhs) }
+    fn less(self, rhs: Int) -> Self.Output { intrinsics.int.less(self, rhs) }
 }
 
 extend Int: LessEqual<Int> {
     type Output = Bool
     @:inline
-    fn lessEqual(self, rhs: Int) -> Output { intrinsics.int.lessEqual(self, rhs) }
+    fn lessEqual(self, rhs: Int) -> Self.Output { intrinsics.int.lessEqual(self, rhs) }
 }
 
 extend Int: Greater<Int> {
     type Output = Bool
     @:inline
-    fn greater(self, rhs: Int) -> Output { intrinsics.int.greater(self, rhs) }
+    fn greater(self, rhs: Int) -> Self.Output { intrinsics.int.greater(self, rhs) }
 }
 
 extend Int: GreaterEqual<Int> {
     type Output = Bool
     @:inline
-    fn greaterEqual(self, rhs: Int) -> Output { intrinsics.int.greaterEqual(self, rhs) }
+    fn greaterEqual(self, rhs: Int) -> Self.Output { intrinsics.int.greaterEqual(self, rhs) }
 }
 
 extend Float: Add<Float> {
     type Output = Float
     @:inline
-    fn add(self, rhs: Float) -> Output { intrinsics.float.add(self, rhs) }
+    fn add(self, rhs: Float) -> Self.Output { intrinsics.float.add(self, rhs) }
 }
 
 extend Float: Subtract<Float> {
     type Output = Float
     @:inline
-    fn subtract(self, rhs: Float) -> Output { intrinsics.float.subtract(self, rhs) }
+    fn subtract(self, rhs: Float) -> Self.Output { intrinsics.float.subtract(self, rhs) }
 }
 
 extend Float: Multiply<Float> {
     type Output = Float
     @:inline
-    fn multiply(self, rhs: Float) -> Output { intrinsics.float.multiply(self, rhs) }
+    fn multiply(self, rhs: Float) -> Self.Output { intrinsics.float.multiply(self, rhs) }
 }
 
 extend Float: Divide<Float> {
     type Output = Float
     @:inline
-    fn divide(self, rhs: Float) -> Output { intrinsics.float.divide(self, rhs) }
+    fn divide(self, rhs: Float) -> Self.Output { intrinsics.float.divide(self, rhs) }
 }
 
 extend Float: Equal<Float> {
     type Output = Bool
     @:inline
-    fn equal(self, rhs: Float) -> Output { intrinsics.float.equal(self, rhs) }
+    fn equal(self, rhs: Float) -> Self.Output { intrinsics.float.equal(self, rhs) }
 }
 
 extend Float: NotEqual<Float> {
     type Output = Bool
     @:inline
-    fn notEqual(self, rhs: Float) -> Output { intrinsics.float.notEqual(self, rhs) }
+    fn notEqual(self, rhs: Float) -> Self.Output { intrinsics.float.notEqual(self, rhs) }
 }
 
 extend Float: Less<Float> {
     type Output = Bool
     @:inline
-    fn less(self, rhs: Float) -> Output { intrinsics.float.less(self, rhs) }
+    fn less(self, rhs: Float) -> Self.Output { intrinsics.float.less(self, rhs) }
 }
 
 extend Float: LessEqual<Float> {
     type Output = Bool
     @:inline
-    fn lessEqual(self, rhs: Float) -> Output { intrinsics.float.lessEqual(self, rhs) }
+    fn lessEqual(self, rhs: Float) -> Self.Output { intrinsics.float.lessEqual(self, rhs) }
 }
 
 extend Float: Greater<Float> {
     type Output = Bool
     @:inline
-    fn greater(self, rhs: Float) -> Output { intrinsics.float.greater(self, rhs) }
+    fn greater(self, rhs: Float) -> Self.Output { intrinsics.float.greater(self, rhs) }
 }
 
 extend Float: GreaterEqual<Float> {
     type Output = Bool
     @:inline
-    fn greaterEqual(self, rhs: Float) -> Output { intrinsics.float.greaterEqual(self, rhs) }
+    fn greaterEqual(self, rhs: Float) -> Self.Output { intrinsics.float.greaterEqual(self, rhs) }
 }
 
 extend String: Add<String> {
     type Output = String
     @:inline
-    fn add(self, rhs: String) -> Output { intrinsics.string.add(self, rhs) }
+    fn add(self, rhs: String) -> Self.Output { intrinsics.string.add(self, rhs) }
 }
 
 extend String: Equal<String> {
     type Output = Bool
     @:inline
-    fn equal(self, rhs: String) -> Output { intrinsics.string.equal(self, rhs) }
+    fn equal(self, rhs: String) -> Self.Output { intrinsics.string.equal(self, rhs) }
 }
 
 extend String: NotEqual<String> {
     type Output = Bool
     @:inline
-    fn notEqual(self, rhs: String) -> Output { intrinsics.string.notEqual(self, rhs) }
+    fn notEqual(self, rhs: String) -> Self.Output { intrinsics.string.notEqual(self, rhs) }
 }
 
 extend Bool: Equal<Bool> {
     type Output = Bool
     @:inline
-    fn equal(self, rhs: Bool) -> Output { intrinsics.bool.equal(self, rhs) }
+    fn equal(self, rhs: Bool) -> Self.Output { intrinsics.bool.equal(self, rhs) }
 }
 
 extend Bool: NotEqual<Bool> {
     type Output = Bool
     @:inline
-    fn notEqual(self, rhs: Bool) -> Output { intrinsics.bool.notEqual(self, rhs) }
+    fn notEqual(self, rhs: Bool) -> Self.Output { intrinsics.bool.notEqual(self, rhs) }
 }

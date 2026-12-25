@@ -66,16 +66,17 @@
 #![cfg_attr(not(test), warn(clippy::expect_used))]
 
 pub mod ast;
-pub mod bhson;
+pub use hiraku_hson::bhson;
 pub mod blocks;
 pub mod cst;
 mod duration;
 pub mod format;
+pub mod format_spec;
 pub use duration::{DurationError, ScriptDuration};
 pub mod hir;
-pub mod hson;
+pub use hiraku_hson::hson;
 pub mod intrinsics;
-pub mod lex;
+pub use hiraku_hson::lex;
 mod limits;
 pub mod linked_vm;
 pub mod linker;
@@ -111,7 +112,7 @@ pub mod parse;
 pub mod register;
 pub mod runtime;
 mod snapshot_validation;
-pub mod span;
+pub use hiraku_hson::span;
 pub mod string_pool;
 pub mod symbol;
 pub mod template;
@@ -120,7 +121,7 @@ pub mod vm;
 pub use ast::{
     Argument, AutoOp, BinaryOp, Block, CastMode, EnvReference, Expr, ExprKind, FunctionParameter,
     MapField, ModuleDeclaration, NumberUnit, Program, Stmt, SyntaxWarning, TypeExpr,
-    TypeExprKind, TypeField,
+    TypeExprKind, TypeField, WhenArm, WhenPattern,
 };
 pub use blocks::{
     BlockDocument, BlockDocumentError, BlockId, BlockSourceRange, SourceBlock, block_source_ranges,

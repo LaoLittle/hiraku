@@ -266,6 +266,18 @@ impl ObjectHeap {
             .ok_or(crate::VmError::InvalidObject(id))
     }
 
+    #[inline]
+    pub(crate) fn slot_and_heap(
+        &self,
+        id: ObjectId,
+    ) -> Result<(crate::nanbox::Slot, &crate::value_heap::ValueHeap), crate::VmError> {
+        let slot = *self
+            .objects
+            .get(&id)
+            .ok_or(crate::VmError::InvalidObject(id))?;
+        Ok((slot, &self.storage))
+    }
+
     pub(crate) fn object_bytes(&self, id: ObjectId) -> Result<usize, crate::VmError> {
         self.objects
             .get(&id)

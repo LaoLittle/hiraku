@@ -321,6 +321,9 @@ fn intern_expression<'a>(expression: &'a Expr, work: &mut Vec<SymbolWork<'a>>) {
                 for name in &arm.bindings {
                     work.push(SymbolWork::Name(std::borrow::Cow::Borrowed(name)));
                 }
+                if let crate::ast::WhenPattern::Is { ty } = &arm.pattern {
+                    work.push(SymbolWork::Type(ty));
+                }
                 work.push(SymbolWork::Block(&arm.body));
             }
         }

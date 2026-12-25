@@ -22,19 +22,50 @@ pub(crate) fn admit_native_symbols<'a>(
     (manifest, symbols)
 }
 
+static CORE: std::sync::LazyLock<Program> = std::sync::LazyLock::new(|| {
+    crate::parse_program(include_str!("../std/core.hks"))
+        .expect("the bundled script core library must parse")
+});
+
+pub(crate) fn collect_protocol_associated_types(
+    source: &Program,
+) -> std::collections::BTreeMap<String, std::collections::BTreeSet<String>> {
+    let mut map = std::collections::BTreeMap::new();
+    for statement in CORE.statements.iter().chain(&source.statements) {
+        if let Stmt::Protocol {
+            name,
+            associated_types,
+            ..
+        } = statement
+            && !associated_types.is_empty()
+        {
+            map.insert(
+                name.clone(),
+                associated_types.iter().cloned().collect(),
+            );
+        }
+    }
+    map
+}
+
+#[cfg(test)]
 pub(crate) fn prepare(source: &Program) -> Result<Program, Vec<LoweringError>> {
+    prepare_with_context(source, None, None)
+}
+
+pub(crate) fn prepare_with_context(
+    source: &Program,
+    manifest: Option<&crate::BuiltinManifest>,
+    external_types: Option<&std::collections::BTreeMap<String, std::sync::Arc<Stmt>>>,
+) -> Result<Program, Vec<LoweringError>> {
     crate::ast::admit_program(source).map_err(|error| {
         vec![LoweringError {
             message: error.message,
             span: error.span,
         }]
     })?;
-    static CORE: std::sync::LazyLock<Program> = std::sync::LazyLock::new(|| {
-        crate::parse_program(include_str!("../std/core.hks"))
-            .expect("the bundled script core library must parse")
-    });
     let work = std::cell::Cell::new(0);
-    let source = protocols::resolve(source, &CORE, &work)?;
+    let source = protocols::resolve(source, &CORE, manifest, external_types, &work)?;
     let source = &source;
     static NORMALIZED_CORE: std::sync::LazyLock<Program> = std::sync::LazyLock::new(|| {
         protocols::resolve(
@@ -44,6 +75,8 @@ pub(crate) fn prepare(source: &Program) -> Result<Program, Vec<LoweringError>> {
                 statements: Vec::new(),
                 warnings: Vec::new(),
             },
+            None,
+            None,
             &std::cell::Cell::new(0),
         )
         .expect("bundled standard library protocol implementations must be valid")
@@ -311,6 +344,17 @@ pub(crate) fn prepare(source: &Program) -> Result<Program, Vec<LoweringError>> {
                         span: *span,
                     });
                 }
+                continue;
+            }
+            if let Stmt::TypeAlias {
+                span: alias_span, ..
+            } = method
+            {
+                errors.push(LoweringError {
+                    message: "associated type bindings are only allowed in protocol implementations (`extend Type: Protocol`)"
+                        .into(),
+                    span: *alias_span,
+                });
                 continue;
             }
             let mut method = method.clone();

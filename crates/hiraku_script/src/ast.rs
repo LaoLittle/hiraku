@@ -87,6 +87,7 @@ pub enum Stmt {
         name: String,
         type_parameters: Vec<String>,
         associated_types: Vec<String>,
+        associated_type_spans: Vec<Span>,
         methods: Vec<Stmt>,
         span: Span,
     },
@@ -170,7 +171,25 @@ pub enum Stmt {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub enum WhenPattern {
+    /// Enum variant pattern: `.variant` or `.variant(a, b, _)`.
+    Variant {
+        name: String,
+        bindings: Vec<String>,
+    },
+    /// Runtime type-test pattern: `is Type`.
+    Is {
+        ty: TypeExpr,
+    },
+    /// Null literal pattern: `null` (matches `Optional::none` / `null`).
+    Null,
+    /// Catch-all arm: `else`.
+    Else,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct WhenArm {
+    pub pattern: WhenPattern,
     pub variant: String,
     pub bindings: Vec<String>,
     pub body: Block,
@@ -461,6 +480,16 @@ pub enum CastMode {
     Optional,
     /// A checked runtime cast which raises an error on failure.
     Forced,
+    /// A checked non-coercing runtime type test producing `Bool` (`value is Type`).
+    Is,
+    /// A negated checked non-coercing runtime type test producing `Bool` (`value !is Type`).
+    IsNot,
+}
+
+impl CastMode {
+    pub const fn is_type_test(self) -> bool {
+        matches!(self, Self::Is | Self::IsNot)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

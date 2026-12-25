@@ -14,8 +14,10 @@ use hiraku_script::{
 
 use crate::completion::{
     CompletionSymbol, ResolvedReceiver, enclosing_implicit_receiver_type, extract_access_chain,
-    lookup_callable_return_type, resolve_chain_receiver, resolve_module_ref,
+    lookup_callable_return_expr_str, lookup_callable_return_type, resolve_chain_receiver,
+    resolve_module_ref,
 };
+use crate::scope::SmartCastInfo;
 
 /// Structured hover payload returned by [`hover_in_tree`] and [`crate::LanguageService::hover`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -250,9 +252,9 @@ fn normalize_doc_string(raw: &str) -> Option<String> {
 }
 
 const HOVER_IGNORED_KEYWORDS: &[&str] = &[
-    "as", "auto", "break", "continue", "else", "enum", "extend", "fn", "global", "if", "let",
-    "protocol", "return", "self", "struct", "type", "var", "when", "while", "true", "false",
-    "null", "root", "super",
+    "as", "auto", "break", "continue", "else", "enum", "extend", "fn", "global", "if", "is",
+    "let", "protocol", "return", "self", "struct", "type", "var", "when", "while", "true",
+    "false", "null", "root", "super",
 ];
 
 fn is_trivia(kind: TokenKind) -> bool {
@@ -429,6 +431,8 @@ struct FileBindings {
     imported_members: BTreeMap<String, String>,
     /// `let x: Type = ...` or `let hero = char("hero")` -> inferred receiver type/ctor hint.
     receiver_hints: BTreeMap<String, String>,
+    /// Flow-sensitive smart-cast narrowings active at `byte_offset`.
+    smart_casts: BTreeMap<String, SmartCastInfo>,
 }
 
 fn collect_file_bindings(
@@ -443,6 +447,7 @@ fn collect_file_bindings(
         module_aliases: BTreeMap::new(),
         imported_members: BTreeMap::new(),
         receiver_hints: BTreeMap::new(),
+        smart_casts: BTreeMap::new(),
     };
 
     // Token-level scan for `let alias = @mod` and `let .{ a, b } = @mod` (works even with syntax errors).
@@ -501,7 +506,8 @@ fn collect_file_bindings(
         i += 1;
     }
 
-    // AST-level scan for receiver type hints (`let hero = char("hero")`, `let n: Int = 1`, etc.).
+    // AST-level scan for receiver type hints (`let hero = char("hero")`, `let n: Int = 1`, etc.)
+    // plus flow-sensitive smart-cast narrowing (`if v is MyStruct`, `when (v) { is MyStruct -> ... }`).
     if let Some(ast) = &tree.ast {
         crate::scope::visible_bindings(&ast.statements, byte_offset, &mut |name, ty, value| {
             let hint = ty.and_then(type_expr_head_name).or_else(|| {
@@ -511,6 +517,17 @@ fn collect_file_bindings(
                 out.receiver_hints.insert(name.to_owned(), hint);
             }
         });
+        out.smart_casts =
+            crate::scope::smart_casts_at(&ast.statements, source, byte_offset, &|callee| {
+                lookup_callable_return_expr_str(symbols, &out.imported_members, callee)
+            });
+        for (name, sc) in &out.smart_casts {
+            if let Some(head) = &sc.head {
+                out.receiver_hints.insert(name.clone(), head.clone());
+            } else {
+                out.receiver_hints.remove(name);
+            }
+        }
     }
 
     out
@@ -534,6 +551,20 @@ fn infer_expr_receiver_hint(
         ExprKind::If { then_block, else_block: Some(other), .. } => {
             crate::scope::branch_hint(then_block, other, |tail| infer_expr_receiver_hint(tail, tree, symbols, destructured))
         }
+        ExprKind::When { arms, .. } => {
+            crate::scope::blocks_hint(arms.iter().map(|arm| &arm.body), |tail| {
+                infer_expr_receiver_hint(tail, tree, symbols, destructured)
+            })
+        }
+        ExprKind::Cast { ty, mode, .. } => match mode {
+            hiraku_script::CastMode::Is | hiraku_script::CastMode::IsNot => {
+                Some("Bool".to_string())
+            }
+            hiraku_script::CastMode::Static | hiraku_script::CastMode::Forced => {
+                type_expr_head_name(ty)
+            }
+            hiraku_script::CastMode::Optional => Some("Optional".to_string()),
+        },
         ExprKind::Call { callee, .. } => {
             if let ExprKind::Ident(name) = &callee.kind {
                 return lookup_callable_return_type(tree, symbols, destructured, None, name)
@@ -610,6 +641,106 @@ fn format_decl_header(source: &str, start: usize, end: usize) -> String {
         .join(" ")
 }
 
+fn extract_associated_type_doc(
+    source: &str,
+    tokens: &[SyntaxToken],
+    assoc_ident_span: Span,
+) -> Option<String> {
+    let idx = tokens.partition_point(|t| t.span.start < assoc_ident_span.start);
+    let mut i = idx;
+    while i > 0 {
+        i -= 1;
+        let tok = &tokens[i];
+        if is_trivia(tok.kind) {
+            continue;
+        }
+        if tok.kind == TokenKind::Ident
+            && source.get(tok.span.start..tok.span.end) == Some("type")
+        {
+            return extract_doc_comment(source, tokens, tok.span.start);
+        }
+        break;
+    }
+    extract_doc_comment(source, tokens, assoc_ident_span.start)
+}
+
+fn lookup_self_associated_type_hover(
+    tree: &SyntaxTree,
+    byte_offset: usize,
+    assoc_name: &str,
+) -> Option<(String, Option<String>)> {
+    let source = tree.source.as_ref();
+    let ast = tree.ast.as_ref()?;
+    for stmt in &ast.statements {
+        match stmt {
+            Stmt::Protocol {
+                associated_types,
+                associated_type_spans,
+                span,
+                ..
+            } if span.start <= byte_offset && byte_offset <= span.end => {
+                if let Some(idx) = associated_types.iter().position(|a| a == assoc_name) {
+                    let assoc_span = associated_type_spans.get(idx).copied().unwrap_or(*span);
+                    let doc = extract_associated_type_doc(source, &tree.tokens, assoc_span);
+                    return Some((format!("type {assoc_name}"), doc));
+                }
+            }
+            Stmt::Extend {
+                protocol,
+                methods,
+                span,
+                ..
+            } if span.start <= byte_offset && byte_offset <= span.end => {
+                for member in methods {
+                    if let Stmt::TypeAlias {
+                        name,
+                        span: alias_span,
+                        ty,
+                        ..
+                    } = member
+                        && name == assoc_name
+                    {
+                        let sig = format_decl_header(source, alias_span.start, ty.span.end);
+                        let doc = extract_doc_comment(source, &tree.tokens, alias_span.start);
+                        return Some((sig, doc));
+                    }
+                }
+                if let Some(proto_ty) = protocol
+                    && let Some(proto_name) = type_expr_head_name(proto_ty)
+                {
+                    for other in &ast.statements {
+                        if let Stmt::Protocol {
+                            name,
+                            associated_types,
+                            associated_type_spans,
+                            span: p_span,
+                            ..
+                        } = other
+                            && name == &proto_name
+                            && let Some(idx) =
+                                associated_types.iter().position(|a| a == assoc_name)
+                        {
+                            let assoc_span =
+                                associated_type_spans.get(idx).copied().unwrap_or(*p_span);
+                            let doc =
+                                extract_associated_type_doc(source, &tree.tokens, assoc_span);
+                            return Some((format!("type {assoc_name}"), doc));
+                        }
+                    }
+                    if crate::builtins::core_protocol_associated_types(&proto_name)
+                        .iter()
+                        .any(|a| a == assoc_name)
+                    {
+                        return Some((format!("type {assoc_name}"), None));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 fn lookup_local_declaration(
     tree: &SyntaxTree,
     name: &str,
@@ -617,7 +748,35 @@ fn lookup_local_declaration(
 ) -> Option<(String, Option<String>)> {
     let source = tree.source.as_ref();
     let ast = tree.ast.as_ref()?;
-    lookup_local_in_stmts(source, &tree.tokens, &ast.statements, name, cursor_offset)
+    for stmt in &ast.statements {
+        if let Stmt::Protocol {
+            associated_types,
+            associated_type_spans,
+            span,
+            ..
+        } = stmt
+            && span.start <= cursor_offset
+            && cursor_offset <= span.end
+        {
+            for (idx, assoc_span) in associated_type_spans.iter().enumerate() {
+                if associated_types.get(idx).is_some_and(|a| a == name)
+                    && assoc_span.start <= cursor_offset
+                    && cursor_offset <= assoc_span.end
+                {
+                    let doc = extract_associated_type_doc(source, &tree.tokens, *assoc_span);
+                    return Some((format!("type {name}"), doc));
+                }
+            }
+        }
+    }
+    lookup_local_in_stmts(
+        source,
+        &tree.tokens,
+        &ast.statements,
+        name,
+        cursor_offset,
+        false,
+    )
 }
 
 fn lookup_local_in_stmts(
@@ -626,10 +785,17 @@ fn lookup_local_in_stmts(
     stmts: &[Stmt],
     name: &str,
     cursor_offset: usize,
+    in_extend: bool,
 ) -> Option<(String, Option<String>)> {
     // 1. Check enclosing function parameters & nested statements first (innermost scope wins).
-    if let Some((inner, parameters)) = stmts.iter().find_map(|stmt| crate::scope::nested_at(stmt, cursor_offset)) {
-        if let Some(found) = lookup_local_in_stmts(source, tokens, inner, name, cursor_offset) {
+    if let Some((stmt, (inner, parameters))) = stmts
+        .iter()
+        .find_map(|stmt| crate::scope::nested_at(stmt, cursor_offset).map(|n| (stmt, n)))
+    {
+        let child_in_extend = matches!(stmt, Stmt::Extend { .. });
+        if let Some(found) =
+            lookup_local_in_stmts(source, tokens, inner, name, cursor_offset, child_in_extend)
+        {
             return Some(found);
         }
         if let Some(param) = parameters.iter().find(|param| param.name == name) {
@@ -686,10 +852,12 @@ fn lookup_local_in_stmts(
             Stmt::Struct {
                 name: s_name,
                 span,
-                ty,
                 ..
             } if s_name == name => {
-                let sig = format_decl_header(source, span.start, ty.span.start);
+                let header_end = source[span.start..span.end]
+                    .find('{')
+                    .map_or(span.end, |rel| span.start + rel);
+                let sig = format_decl_header(source, span.start, header_end);
                 let doc = extract_doc_comment(source, tokens, span.start);
                 return Some((sig, doc));
             }
@@ -698,7 +866,9 @@ fn lookup_local_in_stmts(
                 span,
                 ty,
                 ..
-            } if t_name == name => {
+            } if t_name == name
+                && (!in_extend || (span.start <= cursor_offset && cursor_offset < ty.span.start)) =>
+            {
                 let sig = format_decl_header(source, span.start, ty.span.end);
                 let doc = extract_doc_comment(source, tokens, span.start);
                 return Some((sig, doc));
@@ -775,17 +945,24 @@ fn lookup_local_extend_method(
         };
         let target_name = type_expr_head_name(target);
         for m in methods {
-            let Stmt::Function {
-                name, span, body, ..
-            } = m
-            else {
-                continue;
+            let (sig, doc) = match m {
+                Stmt::Function {
+                    name, span, body, ..
+                } if name == method_name => (
+                    format_decl_header(source, span.start, body.span.start),
+                    extract_doc_comment(source, &tree.tokens, span.start),
+                ),
+                Stmt::Property {
+                    name, ty, span, ..
+                } if name == method_name => (
+                    format!(
+                        "var {name}: {}",
+                        format_decl_header(source, ty.span.start, ty.span.end)
+                    ),
+                    extract_doc_comment(source, &tree.tokens, span.start),
+                ),
+                _ => continue,
             };
-            if name != method_name {
-                continue;
-            }
-            let sig = format_decl_header(source, span.start, body.span.start);
-            let doc = extract_doc_comment(source, &tree.tokens, span.start);
             if receiver_hint.is_some() && target_name.as_deref() == receiver_hint {
                 return Some((sig, doc));
             }
@@ -934,6 +1111,15 @@ pub fn hover_in_tree(
             && recv_tok.kind == TokenKind::Ident
         {
             let recv = &source[recv_tok.span.start..recv_tok.span.end];
+            if recv == "Self"
+                && let Some((sig, doc)) = lookup_self_associated_type_hover(tree, byte_offset, name)
+            {
+                return Some(HoverInfo {
+                    span: tok.span,
+                    signature: sig,
+                    documentation: doc,
+                });
+            }
             if recv == "self"
                 && let Some(recv_ty) = &implicit_receiver
             {
@@ -1077,8 +1263,34 @@ pub fn hover_in_tree(
         }
     }
 
-    // 6. Local declaration in the open document (with live `///` / `/** */` extraction).
-    if let Some((signature, documentation)) = lookup_local_declaration(tree, name, byte_offset) {
+    // 6. Local declaration in the open document (with live `///` / `/** */` extraction
+    //    and flow-sensitive smart-cast type narrowing).
+    if let Some((mut signature, mut documentation)) =
+        lookup_local_declaration(tree, name, byte_offset)
+    {
+        if let Some(sc) = bindings.smart_casts.get(name)
+            && (signature.starts_with("(parameter) ")
+                || signature.starts_with("let ")
+                || signature.starts_with("var ")
+                || signature.starts_with("global let "))
+        {
+            signature = if sc.is_parameter {
+                format!("(parameter) {name}: {}", sc.display)
+            } else if sc.mutable {
+                format!("var {name}: {}", sc.display)
+            } else {
+                format!("let {name}: {}", sc.display)
+            };
+            if let Some(orig) = &sc.original_display
+                && orig != &sc.display
+            {
+                let note = format!("Smart cast from `{orig}`");
+                documentation = Some(match documentation {
+                    Some(existing) if !existing.is_empty() => format!("{note}\n\n{existing}"),
+                    _ => note,
+                });
+            }
+        }
         return Some(HoverInfo {
             span: tok.span,
             signature,
@@ -1337,6 +1549,196 @@ localGreet(\"world\")
                 .documentation
                 .as_deref()
                 .is_some_and(|d| d.contains("Aborts script execution"))
+        );
+    }
+
+    #[test]
+    fn hovers_associated_types_on_protocol_decl_extend_binding_and_self_projections() {
+        let mut svc = LanguageService::new();
+        let src = concat!(
+            "enum Error { failed }\n",
+            "protocol Fallible {\n",
+            "    /// Associated error payload.\n",
+            "    type Error\n",
+            "    fn run(self, fallback: Error) -> Self.Error\n",
+            "}\n",
+            "struct Worker {}\n",
+            "extend Worker: Fallible {\n",
+            "    /// Concrete error binding.\n",
+            "    type Error = Error\n",
+            "    fn run(self, fallback: Error) -> Self.Error {\n",
+            "        let local: Self.Error = fallback\n",
+            "        local\n",
+            "    }\n",
+            "}\n",
+        );
+        svc.update_for_editor("scripts/worker.hks", DocumentKind::Hks, Some("worker"), src);
+
+        // 1. `type Error` inside `protocol Fallible`
+        let proto_decl_off = src.find("type Error\n").unwrap() + "type ".len() + 1;
+        let h_proto_decl = svc
+            .hover("scripts/worker.hks", proto_decl_off)
+            .expect("hover on protocol `type Error`");
+        assert_eq!(h_proto_decl.signature, "type Error");
+        assert_eq!(
+            h_proto_decl.documentation.as_deref(),
+            Some("Associated error payload.")
+        );
+
+        // 2. `Self.Error` inside `protocol Fallible`
+        let proto_proj_off = src.find("Self.Error\n").unwrap() + "Self.".len() + 1;
+        let h_proto_proj = svc
+            .hover("scripts/worker.hks", proto_proj_off)
+            .expect("hover on protocol `Self.Error`");
+        assert_eq!(h_proto_proj.signature, "type Error");
+        assert_eq!(
+            h_proto_proj.documentation.as_deref(),
+            Some("Associated error payload.")
+        );
+
+        // 3. `type Error = Error` LHS vs RHS inside `extend Worker: Fallible`
+        let bind_pos = src.find("type Error = Error").unwrap();
+        let h_bind_lhs = svc
+            .hover("scripts/worker.hks", bind_pos + "type ".len() + 1)
+            .expect("hover on extend `type Error` LHS");
+        assert_eq!(h_bind_lhs.signature, "type Error = Error");
+        assert_eq!(
+            h_bind_lhs.documentation.as_deref(),
+            Some("Concrete error binding.")
+        );
+
+        let h_bind_rhs = svc
+            .hover("scripts/worker.hks", bind_pos + "type Error = ".len() + 1)
+            .expect("hover on extend `type Error = Error` RHS");
+        assert!(
+            h_bind_rhs.signature.contains("enum Error"),
+            "RHS bare `Error` must resolve to outer `enum Error`, got: {h_bind_rhs:?}"
+        );
+
+        // 4. `Self.Error` in `extend` signature and body
+        let ext_sig_proj = src.find("Self.Error {").unwrap() + "Self.".len() + 1;
+        let h_ext_sig = svc
+            .hover("scripts/worker.hks", ext_sig_proj)
+            .expect("hover on extend signature `Self.Error`");
+        assert_eq!(h_ext_sig.signature, "type Error = Error");
+
+        let ext_body_proj = src.find("Self.Error =").unwrap() + "Self.".len() + 1;
+        let h_ext_body = svc
+            .hover("scripts/worker.hks", ext_body_proj)
+            .expect("hover on extend body `Self.Error`");
+        assert_eq!(h_ext_body.signature, "type Error = Error");
+    }
+
+    #[test]
+    fn hover_reflects_smart_cast_narrowing_in_if_when_else_and_var_reassignment() {
+        let mut svc = LanguageService::new();
+        let src = concat!(
+            "/// Melee weapon.\n",
+            "struct Sword {\n",
+            "    /// Base attack rating.\n",
+            "    attack: Int,\n",
+            "}\n",
+            "/// Defensive gear.\n",
+            "struct Shield {\n",
+            "    /// Base armor value.\n",
+            "    defense: Int,\n",
+            "}\n",
+            "extend Sword {\n",
+            "    /// Swings the sword.\n",
+            "    fn slash(self) -> Int { self.attack }\n",
+            "}\n",
+            "fn eval(gear: Sword | Shield) -> Int {\n",
+            "    if gear is Sword {\n",
+            "        let dmg = gear.attack\n",
+            "        return gear.slash() + dmg\n",
+            "    }\n",
+            "    let rem = gear.defense\n",
+            "    rem\n",
+            "}\n",
+            "fn matchGear(item: Sword | Shield) -> Int {\n",
+            "    when (item) {\n",
+            "        is Sword -> item.slash(),\n",
+            "        else -> item.defense,\n",
+            "    }\n",
+            "}\n",
+            "fn mutableReset(seed: Sword | Shield) {\n",
+            "    var cur: Sword | Shield = seed\n",
+            "    if cur is Sword {\n",
+            "        let before = cur\n",
+            "        cur = seed\n",
+            "        let after = cur\n",
+            "    }\n",
+            "}\n",
+        );
+        svc.update_for_editor("scripts/gear.hks", DocumentKind::Hks, Some("gear"), src);
+
+        // 1. Hovering `is` keyword returns None, while hovering `Sword` in `is Sword` shows `struct Sword` + doc.
+        let is_kw = src.find("is Sword").unwrap() + 1;
+        assert!(svc.hover("scripts/gear.hks", is_kw).is_none());
+        let is_ty = src.find("is Sword").unwrap() + "is ".len() + 2;
+        let h_ty = svc.hover("scripts/gear.hks", is_ty).expect("hover on Sword after is");
+        assert_eq!(h_ty.signature, "struct Sword");
+        assert_eq!(h_ty.documentation.as_deref(), Some("Melee weapon."));
+
+        // 2. LHS of `if gear is Sword`: `gear` is not narrowed yet (`Sword | Shield`).
+        let cond_gear = src.find("if gear is Sword").unwrap() + "if ".len() + 1;
+        let h_cond = svc.hover("scripts/gear.hks", cond_gear).expect("hover on condition gear");
+        assert_eq!(h_cond.signature, "(parameter) gear: Sword | Shield");
+
+        // 3. Inside `if gear is Sword { ... }`: `gear` narrows to `Sword`, `.attack` & `.slash()` resolve on `Sword`.
+        let inner_gear = src.find("gear.attack").unwrap() + 1;
+        let h_inner_gear = svc.hover("scripts/gear.hks", inner_gear).expect("hover on narrowed gear");
+        assert_eq!(h_inner_gear.signature, "(parameter) gear: Sword");
+        assert_eq!(
+            h_inner_gear.documentation.as_deref(),
+            Some("Smart cast from `Sword | Shield`")
+        );
+
+        let attack_off = src.find("gear.attack").unwrap() + "gear.".len() + 2;
+        let h_attack = svc.hover("scripts/gear.hks", attack_off).expect("hover on gear.attack");
+        assert_eq!(h_attack.signature, "Sword.attack: Int");
+        assert_eq!(h_attack.documentation.as_deref(), Some("Base attack rating."));
+
+        let slash_off = src.find("gear.slash()").unwrap() + "gear.".len() + 2;
+        let h_slash = svc.hover("scripts/gear.hks", slash_off).expect("hover on gear.slash");
+        assert!(h_slash.signature.contains("fn slash(self) -> Int"));
+        assert_eq!(h_slash.documentation.as_deref(), Some("Swings the sword."));
+
+        // 4. After early-return `if gear is Sword { return ... }`: `gear` narrows to `Shield`!
+        let post_gear = src.find("gear.defense").unwrap() + 1;
+        let h_post_gear = svc.hover("scripts/gear.hks", post_gear).expect("hover after early return");
+        assert_eq!(h_post_gear.signature, "(parameter) gear: Shield");
+
+        // 5. Inside `when (item)`: `is Sword ->` narrows `item` to `Sword`, `else ->` narrows `item` to `Shield`.
+        let when_sword_item = src.find("item.slash()").unwrap() + 1;
+        let h_when_sword = svc
+            .hover("scripts/gear.hks", when_sword_item)
+            .expect("hover in when `is Sword`");
+        assert_eq!(h_when_sword.signature, "(parameter) item: Sword");
+
+        let when_else_item = src.find("item.defense").unwrap() + 1;
+        let h_when_else = svc
+            .hover("scripts/gear.hks", when_else_item)
+            .expect("hover in when `else`");
+        assert_eq!(h_when_else.signature, "(parameter) item: Shield");
+
+        let when_else_def = src.find("item.defense").unwrap() + "item.".len() + 2;
+        let h_def = svc
+            .hover("scripts/gear.hks", when_else_def)
+            .expect("hover on item.defense in when else");
+        assert_eq!(h_def.signature, "Shield.defense: Int");
+        assert_eq!(h_def.documentation.as_deref(), Some("Base armor value."));
+
+        // 6. Mutable `var cur` narrows before reassignment and resets after `cur = seed`.
+        let before_cur = src.find("= cur\n        cur = seed").unwrap() + 3;
+        let h_before = svc.hover("scripts/gear.hks", before_cur).expect("hover before var assign");
+        assert_eq!(h_before.signature, "var cur: Sword");
+
+        let after_cur = src.find("let after = cur").unwrap() + "let after = ".len() + 1;
+        let h_after = svc.hover("scripts/gear.hks", after_cur).expect("hover after var assign");
+        assert!(
+            h_after.signature.contains("Sword | Shield"),
+            "expected reset union type after reassignment, got: {h_after:?}"
         );
     }
 }

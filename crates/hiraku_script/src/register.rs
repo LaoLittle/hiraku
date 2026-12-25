@@ -286,6 +286,18 @@ impl RegisterFrame {
         self.heap.string(*slot).ok_or(crate::VmError::TypeMismatch("string join expects String"))
     }
 
+    #[inline]
+    pub(crate) fn slot_and_heap(
+        &self,
+        register: Register,
+    ) -> Result<(crate::nanbox::Slot, &crate::value_heap::ValueHeap), crate::VmError> {
+        let slot = *self
+            .registers
+            .get(register.0 as usize)
+            .ok_or(crate::VmError::InvalidRegister(register))?;
+        Ok((slot, &self.heap))
+    }
+
 
     #[inline]
     pub fn write(&mut self, register: Register, value: Value) -> Result<(), crate::VmError> {

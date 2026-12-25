@@ -500,6 +500,34 @@ impl Vm {
                     };
                     self.write(dst, value)?;
                 }
+                Instruction::FormatValue(ref format) => {
+                    let super::FormatValueInstruction { dst, value, spec } = *format.as_ref();
+                    let source = self.read(value)?;
+                    let source = match source {
+                        Value::Object(id) => self.objects.get(id)?,
+                        Value::Optional(Some(inner)) => *inner,
+                        other => other,
+                    };
+                    use crate::format_spec::FormatOperand;
+                    let operand = match &source {
+                        Value::Int(number) => FormatOperand::Int(*number),
+                        Value::UInt(number) => FormatOperand::UInt(*number),
+                        Value::Number(number) => FormatOperand::Float(*number),
+                        Value::String(text) => FormatOperand::Text(text),
+                        _ => {
+                            return Err(VmError::TypeMismatch(
+                                "format specifier expects Int, UInt, Float or String",
+                            ));
+                        }
+                    };
+                    let text = crate::format_spec::apply(&spec, operand)
+                        .map_err(VmError::TypeMismatch)?;
+                    self.admit_byte_update(
+                        self.registers.bytes_at(dst.0 as usize).unwrap_or(0),
+                        text.len(),
+                    )?;
+                    self.write(dst, Value::String(text))?;
+                }
                 Instruction::ToString { dst, value } => {
                     if self.registers.string(value).is_ok() {
                         self.admit_byte_update(self.registers.bytes_at(dst.0 as usize).unwrap_or(0), self.registers.bytes_at(value.0 as usize).ok_or(VmError::InvalidRegister(value))?)?;
@@ -562,6 +590,20 @@ impl Vm {
                 Instruction::Cast(ref cast) => {
                     let super::CastInstruction { dst, value, ref target, mode } = *cast.as_ref();
                     let target = crate::hir::substitute_type(&target, &self.type_bindings)?;
+                    if mode.is_type_test() {
+                        let (slot, heap) = self.registers.slot_and_heap(value)?;
+                        let mut matched = crate::value_heap::slot_matches_type(
+                            slot,
+                            heap,
+                            &target,
+                            &self.objects,
+                        )?;
+                        if mode == crate::CastMode::IsNot {
+                            matched = !matched;
+                        }
+                        self.write(dst, Value::Bool(matched))?;
+                        continue;
+                    }
                     let source = self.read(value)?;
                     let value = cast_value_with_heap(&source, &target, &self.objects);
                     let value = match (mode, value) {

@@ -671,14 +671,24 @@ impl<'a, 'hir> Validator<'a, 'hir> {
                 mode,
             } => {
                 let source = self.ty(value.ty);
-                if (self.contains_builder(source) || self.contains_builder(target))
-                    && !(self.is_builder(source)
-                        && source == target
-                        && mode == crate::CastMode::Static)
-                {
-                    self.error("ephemeral builders cannot be erased by casts or recovered by dynamic casts", expression.span);
+                if mode.is_type_test() {
+                    if self.contains_builder(source) || self.contains_builder(target) {
+                        self.error(
+                            "ephemeral builders cannot be tested with `is`",
+                            expression.span,
+                        );
+                    }
+                    self.expression(value, state, result, Usage::Borrow)
+                } else {
+                    if (self.contains_builder(source) || self.contains_builder(target))
+                        && !(self.is_builder(source)
+                            && source == target
+                            && mode == crate::CastMode::Static)
+                    {
+                        self.error("ephemeral builders cannot be erased by casts or recovered by dynamic casts", expression.span);
+                    }
+                    self.expression(value, state, result, usage)
                 }
-                self.expression(value, state, result, usage)
             }
             HirExprKind::AutoOp { value, .. } => {
                 if let Some(value) = value {

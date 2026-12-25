@@ -34,22 +34,25 @@ pub struct TextTemplateSpan {
     pub delimiter: StringDelimiter,
 }
 
-/// Distinguishes `${expr}` from shorthand `$ident` string interpolations.
+/// String interpolation form.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum InterpolationKind {
+    /// `${expr}` inside an ordinary `"..."` / `'...'` / `"""..."""` string.
     Braced,
-    Ident,
+    /// `{expr}` or `{expr:spec}` inside an `f"..."` / `f'...'` / `f"""..."""` format string.
+    Format,
 }
 
-/// Byte spans of a `${...}` or `$ident` interpolation inside a HirakuScript string literal.
+/// Byte spans of a `${...}` or format-string `{...}` interpolation inside a HirakuScript
+/// string literal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InterpolationSpan {
     pub kind: InterpolationKind,
-    /// Start byte of `${` or `$` in document coordinates.
+    /// Start byte of `${` (or `{` for format strings) in document coordinates.
     pub open_start: usize,
-    /// Start byte of the inner expression (`open_start + 2` for `${`, `open_start + 1` for `$`).
+    /// Start byte of the inner expression (`open_start + 2` for `${`, `+ 1` for `{`).
     pub inner_start: usize,
-    /// End byte of the inner expression (before `}`, or end of identifier for `$ident`).
+    /// End byte of the inner expression (before `}`, or before `:spec` in format strings).
     pub inner_end: usize,
     /// End byte after closing `}` if terminated, otherwise equal to `inner_end`.
     pub close_end: usize,
@@ -106,6 +109,46 @@ pub fn scan_string_interpolations(source: &str, literal_span: Span) -> Vec<Inter
     let Some(slice) = source.get(literal_span.start..literal_span.end) else {
         return Vec::new();
     };
+    if let Some((content, raw)) = format_string_content(source, literal_span) {
+        let base = content.start;
+        let slice = &source[content.range()];
+        return lenient_format_parts(slice, raw)
+            .into_iter()
+            .filter_map(|part| match part {
+                LenientFormatPart::Expr {
+                    range,
+                    expr,
+                    terminated,
+                    ..
+                } => Some(InterpolationSpan {
+                    kind: InterpolationKind::Format,
+                    open_start: base + range.start,
+                    inner_start: base + expr.start,
+                    inner_end: base + expr.end,
+                    close_end: base + range.end,
+                    terminated,
+                }),
+                // Auto-paired empty `{}` / `{ }` while typing inside `f"Hi {|}"`: expose the
+                // interior slot for completion while keeping `{}` classified as `Error` for highlighting.
+                LenientFormatPart::Error(range)
+                    if range.end >= range.start + 2
+                        && slice.as_bytes().get(range.start) == Some(&b'{')
+                        && slice.as_bytes().get(range.end - 1) == Some(&b'}')
+                        && slice[range.start + 1..range.end - 1].trim().is_empty() =>
+                {
+                    Some(InterpolationSpan {
+                        kind: InterpolationKind::Format,
+                        open_start: base + range.start,
+                        inner_start: base + range.start + 1,
+                        inner_end: base + range.end - 1,
+                        close_end: base + range.end,
+                        terminated: true,
+                    })
+                }
+                _ => None,
+            })
+            .collect();
+    }
     let bytes = slice.as_bytes();
     let (is_raw, content_start, content_end) = if slice.starts_with("\"\"\"") {
         let end = if slice.len() >= 6 && slice.ends_with("\"\"\"") {
@@ -160,30 +203,123 @@ pub fn scan_string_interpolations(source: &str, literal_span: Span) -> Vec<Inter
             i = if terminated { end_rel + 1 } else { end_rel };
             continue;
         }
-        if bytes[i] == b'$'
-            && i + 1 < content_end
-            && let Some(ident_len) =
-                hiraku_script::lex::shorthand_interpolation_ident_len(&slice[i + 1..content_end])
-        {
-            let open_start = literal_span.start + i;
-            let inner_start = open_start + 1;
-            let end_rel = i + 1 + ident_len;
-            let inner_end = literal_span.start + end_rel;
-            out.push(InterpolationSpan {
-                kind: InterpolationKind::Ident,
-                open_start,
-                inner_start,
-                inner_end,
-                close_end: inner_end,
-                terminated: true,
-            });
-            i = end_rel;
-            continue;
-        }
         let ch_len = slice[i..].chars().next().map_or(1, char::len_utf8);
         i += ch_len;
     }
     out
+}
+
+/// Returns the content span (between the delimiters) and raw-ness of an `f"..."`, `f'...'`, or
+/// `f"""..."""` format string token spanning `literal_span`, or `None` for other literals.
+///
+/// Unterminated tokens (still being typed) extend their content to the token end.
+pub fn format_string_content(source: &str, literal_span: Span) -> Option<(Span, bool)> {
+    let slice = source.get(literal_span.start..literal_span.end)?;
+    if slice.starts_with("f\"\"\"") {
+        let start = literal_span.start + 4;
+        let end = if slice.len() >= 7 && slice.ends_with("\"\"\"") {
+            literal_span.end - 3
+        } else {
+            literal_span.end
+        };
+        return Some((Span::new_with_end(start, end.max(start)), true));
+    }
+    let quote = match slice.as_bytes() {
+        [b'f', q @ (b'"' | b'\''), ..] => *q,
+        _ => return None,
+    };
+    let start = literal_span.start + 2;
+    let content = &slice[2..];
+    // Closed only when the final quote is not itself backslash-escaped.
+    let closed = content.as_bytes().last() == Some(&quote) && {
+        let body = &content.as_bytes()[..content.len() - 1];
+        body.iter().rev().take_while(|&&b| b == b'\\').count() % 2 == 0
+    };
+    let end = if closed { literal_span.end - 1 } else { literal_span.end };
+    Some((Span::new_with_end(start, end.max(start)), false))
+}
+
+/// A piece of format string content (all ranges relative to the content) produced by
+/// [`lenient_format_parts`]. Unlike [`hiraku_script::lex::format_string_parts`] this never
+/// fails: malformed regions become [`LenientFormatPart::Error`] and an unterminated `{` while
+/// the user is typing becomes an unterminated [`LenientFormatPart::Expr`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum LenientFormatPart {
+    Text(std::ops::Range<usize>),
+    Brace(std::ops::Range<usize>),
+    Expr {
+        range: std::ops::Range<usize>,
+        expr: std::ops::Range<usize>,
+        spec: Option<std::ops::Range<usize>>,
+        terminated: bool,
+    },
+    Error(std::ops::Range<usize>),
+}
+
+pub(crate) fn lenient_format_parts(content: &str, raw: bool) -> Vec<LenientFormatPart> {
+    let mut out = Vec::new();
+    lenient_format_parts_into(content, 0, raw, &mut out, 0);
+    out
+}
+
+fn lenient_format_parts_into(
+    content: &str,
+    base: usize,
+    raw: bool,
+    out: &mut Vec<LenientFormatPart>,
+    depth: u8,
+) {
+    use hiraku_script::lex::{FormatPart, format_string_parts};
+    if content.is_empty() {
+        return;
+    }
+    let shift = |r: std::ops::Range<usize>| base + r.start..base + r.end;
+    match format_string_parts(content, raw) {
+        Ok(parts) => {
+            for part in parts {
+                out.push(match part {
+                    FormatPart::Text(r) => LenientFormatPart::Text(shift(r)),
+                    FormatPart::Brace { range, .. } => LenientFormatPart::Brace(shift(range)),
+                    FormatPart::Expr { range, expr, spec } => LenientFormatPart::Expr {
+                        range: shift(range),
+                        expr: shift(expr),
+                        spec: spec.map(shift),
+                        terminated: true,
+                    },
+                });
+            }
+        }
+        Err(error) => {
+            let err_start = error.range.start.min(content.len());
+            let err_end = error.range.end.clamp(err_start, content.len());
+            if depth >= 16 || !content.is_char_boundary(err_start) {
+                out.push(LenientFormatPart::Error(base..base + content.len()));
+                return;
+            }
+            // Everything before the error is re-split on its own (it may itself still
+            // contain a malformed region, which shrinks every round).
+            lenient_format_parts_into(&content[..err_start], base, raw, out, depth + 1);
+            let unterminated_open = content.as_bytes().get(err_start) == Some(&b'{')
+                && err_end == content.len()
+                && error.message.starts_with("unterminated");
+            if unterminated_open {
+                out.push(LenientFormatPart::Expr {
+                    range: base + err_start..base + content.len(),
+                    expr: base + err_start + 1..base + content.len(),
+                    spec: None,
+                    terminated: false,
+                });
+                return;
+            }
+            let err_end = err_end.max(err_start + 1).min(content.len());
+            let mut resume = err_end;
+            while resume < content.len() && !content.is_char_boundary(resume) {
+                resume += 1;
+            }
+            out.push(LenientFormatPart::Error(base + err_start..base + resume));
+            lenient_format_parts_into(&content[resume..], base + resume, raw, out, depth + 1);
+        }
+    }
 }
 
 fn scan_interpolation_body(slice: &str, start: usize, limit: usize) -> (usize, bool) {
@@ -210,44 +346,18 @@ pub fn interpolation_at(
         let TokenKind::Literal { kind, .. } = token.kind else {
             continue;
         };
-        if !matches!(kind, LiteralKind::Str { .. } | LiteralKind::RawStr { .. }) {
+        if !matches!(
+            kind,
+            LiteralKind::Str { .. }
+                | LiteralKind::RawStr { .. }
+                | LiteralKind::FormatStr { .. }
+                | LiteralKind::RawFormatStr { .. }
+        ) {
             continue;
         }
         for interp in scan_string_interpolations(source, token.span) {
             if byte_offset >= interp.inner_start && byte_offset <= interp.inner_end {
                 return Some((token.span, interp));
-            }
-        }
-        // Bare unescaped `$` right before cursor inside a string (`"Hello $|"`): treat as an
-        // empty `$ident` interpolation slot so typing `$` triggers normal LSP completions!
-        if let Some((delim, content)) = string_literal_parts(source, token.span, kind)
-            && byte_offset > content.start
-            && byte_offset <= content.end
-            && source.as_bytes()[byte_offset - 1] == b'$'
-        {
-            let is_escaped = if delim == StringDelimiter::RawTriple {
-                false
-            } else {
-                let mut bs = 0usize;
-                let mut pos = byte_offset - 1;
-                while pos > content.start && source.as_bytes()[pos - 1] == b'\\' {
-                    bs += 1;
-                    pos -= 1;
-                }
-                bs % 2 == 1
-            };
-            if !is_escaped {
-                return Some((
-                    token.span,
-                    InterpolationSpan {
-                        kind: InterpolationKind::Ident,
-                        open_start: byte_offset - 1,
-                        inner_start: byte_offset,
-                        inner_end: byte_offset,
-                        close_end: byte_offset,
-                        terminated: true,
-                    },
-                ));
             }
         }
     }
@@ -1076,30 +1186,130 @@ fn demo(player: Player) {
     }
 
     #[test]
-    fn supports_dollar_ident_highlighting_completion_and_hover_without_false_positives() {
+    fn format_string_interpolations_scan_leniently_and_skip_escapes_and_specs() {
+        let src = "f\"a {x} {{b}} {y ?: 1:>4} {.{ k: 1 }} $z\"";
+        let spans = scan_string_interpolations(src, Span::new_with_end(0, src.len()));
+        let inner: Vec<&str> = spans.iter().map(|i| &src[i.inner_start..i.inner_end]).collect();
+        assert_eq!(inner, ["x", "y ?: 1", ".{ k: 1 }"]);
+        assert!(spans.iter().all(|i| i.kind == InterpolationKind::Format && i.terminated));
+        assert_eq!(&src[spans[1].open_start..spans[1].close_end], "{y ?: 1:>4}");
+
+        let raw = "f\"\"\"\n  Slot {slot:02}\n\"\"\"";
+        let raw_spans = scan_string_interpolations(raw, Span::new_with_end(0, raw.len()));
+        assert_eq!(raw_spans.len(), 1);
+        assert_eq!(&raw[raw_spans[0].inner_start..raw_spans[0].inner_end], "slot");
+
+        // Mid-typing: unterminated token and unterminated `{`.
+        let typing = "f\"Hi {pla";
+        let typing_spans = scan_string_interpolations(typing, Span::new_with_end(0, typing.len()));
+        assert_eq!(typing_spans.len(), 1);
+        assert!(!typing_spans[0].terminated);
+        assert_eq!(&typing[typing_spans[0].inner_start..typing_spans[0].inner_end], "pla");
+
+        // A stray `}` before a valid interpolation does not hide the interpolation.
+        let stray = "f\"oops } then {ok}\"";
+        let stray_spans = scan_string_interpolations(stray, Span::new_with_end(0, stray.len()));
+        assert_eq!(stray_spans.len(), 1);
+        assert_eq!(&stray[stray_spans[0].inner_start..stray_spans[0].inner_end], "ok");
+    }
+
+    #[test]
+    fn format_strings_support_completion_hover_navigation_references_and_smart_casts() {
+        let mut service = crate::LanguageService::default();
+        let path = "fmt.hks";
+        let src = r#"struct Player { name: String, hp: Int }
+struct Sword { attack: Int }
+fn demo(player: Player, gear: Any) -> String {
+    let score = 42
+    let line = f"Hi {player.name} ({score:04}) {{ok}}"
+    if gear is Sword {
+        return f"atk={gear.attack}"
+    }
+    line
+}
+"#;
+        let snap = service.open_or_update(path, crate::DocumentKind::Hks, src);
+        assert!(snap.diagnostics.is_empty(), "{:?}", snap.diagnostics);
+        assert!(
+            !snap.text_templates.iter().any(|t| src[t.literal.range()].starts_with('f')),
+            "format strings are never TextTemplates"
+        );
+
+        // Hover inside `{player.name}`.
+        let player_off = src.find("{player.name}").unwrap() + 2;
+        let hover = service.hover(path, player_off).expect("hover on player in f-string");
+        assert!(hover.signature.contains("Player"), "{hover:?}");
+        let name_off = src.find("player.name}").unwrap() + "player.".len() + 1;
+        let name_hover = service.hover(path, name_off).expect("hover on .name in f-string");
+        assert_eq!(name_hover.signature, "Player.name: String");
+
+        // Go to definition + references on `score` used inside `{score:04}`.
+        let score_use = src.find("{score:04}").unwrap() + 1;
+        let def = service.goto_definition(path, score_use + 1).expect("goto score");
+        assert_eq!(def.span.start, src.find("let score").unwrap() + 4);
+        let refs = service.find_references(path, def.span.start + 1);
+        assert!(refs.iter().any(|r| r.span.start == score_use), "{refs:?}");
+
+        // Smart cast inside an f-string interpolation.
+        let attack_off = src.find("gear.attack").unwrap() + "gear.".len() + 1;
+        let attack_hover = service.hover(path, attack_off).expect("smart-cast hover in f-string");
+        assert_eq!(attack_hover.signature, "Sword.attack: Int");
+
+        // Member completion inside `{player.}` and `{player.h|}`.
+        for (body, cursor_after) in [
+            ("let a = f\"{player.h}\"", "player.h"),
+            ("let a = f\"{player.}\"", "player."),
+            ("let a = f\"x {player.h", "player.h"),
+        ] {
+            let doc = format!("struct Player {{ name: String, hp: Int }}\nfn d(player: Player) {{\n    {body}\n}}\n");
+            service.open_or_update("comp.hks", crate::DocumentKind::Hks, doc.as_str());
+            let cursor = doc.find(cursor_after).unwrap() + cursor_after.len();
+            let items = service.complete("comp.hks", cursor);
+            assert!(items.iter().any(|i| i.label == "hp"), "{body}: {items:?}");
+        }
+
+        // Auto-paired empty `{|}` offers in-scope variables, while plain text outside `{...}`
+        // in an unclosed `f"plain ` returns zero code completions.
+        let empty_braces = "fn d(score: Int) {\n    let a = f\"Hi {}\"\n}\n";
+        service.open_or_update("empty_b.hks", crate::DocumentKind::Hks, empty_braces);
+        let brace_cur = empty_braces.find("{}").unwrap() + 1;
+        assert!(
+            service
+                .complete("empty_b.hks", brace_cur)
+                .iter()
+                .any(|i| i.label == "score"),
+            "expected completions inside auto-paired f\"Hi {{|}}\""
+        );
+
+        let unclosed_text = "fn d(score: Int) {\n    let a = f\"Hi ";
+        service.open_or_update("unclosed_f.hks", crate::DocumentKind::Hks, unclosed_text);
+        assert!(
+            service.complete("unclosed_f.hks", unclosed_text.len()).is_empty(),
+            "plain text tail of unclosed f-string must not offer code completions"
+        );
+    }
+
+    #[test]
+    fn bare_dollar_identifiers_remain_plain_strings_while_braced_interpolations_work() {
         let mut service = crate::LanguageService::default();
         let src = r#"struct Player { name: String }
 fn demo(player: Player) {
     let score = 100
-    let a = "Hi $player and $sc price $100"
+    let a = "Hi $player and ${player.name} price $100"
     let b = "Trigger $"
+    "你好$a你好"
 }
 "#;
         let snap = service.open_or_update("dollar.hks", crate::DocumentKind::Hks, src);
 
-        // `$player` highlights `$` as StringInterpolation and `player` as Variable.
+        // Bare `$player`, `$100`, `Trigger $`, and `你好$a你好` stay plain `String` (no interpolation!).
         let dollar_pos = src.find("$player").unwrap();
-        assert!(snap.highlights.iter().any(|t| {
-            t.span.start == dollar_pos
-                && t.span.end == dollar_pos + 1
-                && t.kind == crate::HighlightKind::StringInterpolation
-        }));
-        assert!(snap.highlights.iter().any(|t| {
-            t.span.start == dollar_pos + 1
-                && t.span.end == dollar_pos + "$player".len()
-                && t.kind == crate::HighlightKind::Variable
-        }));
-        // `$100` stays plain `String` (not an identifier!).
+        assert!(
+            !snap.highlights.iter().any(|t| {
+                t.span.start == dollar_pos && t.kind == crate::HighlightKind::StringInterpolation
+            }),
+            "bare $player must not highlight as interpolation"
+        );
         let price_pos = src.find("$100").unwrap();
         assert!(
             !snap.highlights.iter().any(|t| {
@@ -1107,36 +1317,40 @@ fn demo(player: Player) {
             }),
             "$100 must not highlight as interpolation"
         );
-
-        // Completion on `$sc` suggests `score` with replacement covering `sc`.
-        let sc_cursor = src.find("$sc ").unwrap() + 3;
-        let sc_items = service.complete("dollar.hks", sc_cursor);
-        let score_item = sc_items
-            .iter()
-            .find(|i| i.label == "score")
-            .expect("expected `score` on `$sc`");
-        assert_eq!(&src[score_item.replacement.start..score_item.replacement.end], "sc");
-
-        // Completion right after bare `$` suggests visible locals/params (`score`, `player`).
         let bare_cursor = src.find("Trigger $\"").unwrap() + "Trigger $".len();
-        let bare_items = service.complete("dollar.hks", bare_cursor);
-        assert!(bare_items.iter().any(|i| i.label == "score"));
-        assert!(bare_items.iter().any(|i| i.label == "player"));
-
-        // Hover on `player` inside `$player` resolves `Player`.
-        let hover = service
-            .hover("dollar.hks", dollar_pos + 2)
-            .expect("hover on $player");
-        assert!(hover.signature.contains("Player"), "{hover:?}");
-
-        // Kotlin-consistent eager Unicode identifier scanning: `"你好$a你好"` scans `a你好`.
-        let cjk = "\"你好$a你好\"";
-        let cjk_interps = scan_string_interpolations(cjk, Span::new_with_end(0, cjk.len()));
-        assert_eq!(cjk_interps.len(), 1);
-        assert_eq!(
-            &cjk[cjk_interps[0].inner_start..cjk_interps[0].inner_end],
-            "a你好"
+        assert!(
+            service.complete("dollar.hks", bare_cursor).is_empty(),
+            "bare `$` inside string literal must not trigger code completion"
         );
+        assert!(
+            service.hover("dollar.hks", dollar_pos + 2).is_none(),
+            "bare `$player` inside string literal must not trigger code hover"
+        );
+
+        // `"你好$a你好"` has zero `${...}` interpolations, so it IS recognized as a `TextTemplate`!
+        let cjk = "\"你好$a你好\"";
+        assert!(
+            scan_string_interpolations(cjk, Span::new_with_end(0, cjk.len())).is_empty(),
+            "bare $a in CJK string must remain literal text"
+        );
+        assert!(
+            snap.text_templates
+                .iter()
+                .any(|t| &src[t.content.range()] == "你好$a你好"),
+            "bare $a dialogue line must remain a valid TextTemplate"
+        );
+
+        // Braced `${player.name}` continues to highlight and hover properly.
+        let braced_pos = src.find("${player.name}").unwrap();
+        assert!(snap.highlights.iter().any(|t| {
+            t.span.start == braced_pos
+                && t.span.end == braced_pos + 2
+                && t.kind == crate::HighlightKind::StringInterpolation
+        }));
+        let hover = service
+            .hover("dollar.hks", braced_pos + 3)
+            .expect("hover on ${player.name}");
+        assert!(hover.signature.contains("Player"), "{hover:?}");
     }
 
     #[test]

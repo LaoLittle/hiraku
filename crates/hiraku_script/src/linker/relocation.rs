@@ -438,6 +438,7 @@ fn relocate_bytecode_symbols(
             | Instruction::StoreGlobal { .. }
             | Instruction::UnaryMinus { .. }
             | Instruction::ToString { .. }
+            | Instruction::FormatValue(_)
             | Instruction::JoinStrings { .. }
             | Instruction::MakeTextTemplate(_)
             | Instruction::MakeOptional { .. }

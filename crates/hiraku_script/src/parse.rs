@@ -106,6 +106,9 @@ enum TokenKind {
     Duration(i128),
     Number(f64, NumberUnit),
     String(String),
+    /// `f"..."`: the canonical `${...}` value and one optional format
+    /// specifier per `${` occurrence, in source order.
+    FormatString(String, Vec<Option<String>>),
     Ellipsis,
     Newline,
     Semi,
@@ -124,6 +127,7 @@ enum TokenKind {
     GreaterEqual,
     Question,
     Bang,
+    BangIs,
     Amp,
     Pipe,
     AndAnd,
@@ -259,7 +263,20 @@ impl<'a> TokenAdapter<'a> {
                 RawToken::CloseBrace => TokenKind::RBrace,
                 RawToken::OpenBracket => TokenKind::LBracket,
                 RawToken::CloseBracket => TokenKind::RBracket,
-                RawToken::Ident => TokenKind::Ident(lexeme.to_string()),
+                RawToken::Ident => {
+                    if lexeme == "is"
+                        && let Some(Token {
+                            kind: previous @ TokenKind::Bang,
+                            span: previous_span,
+                        }) = tokens.last_mut()
+                        && previous_span.end == start
+                    {
+                        *previous = TokenKind::BangIs;
+                        previous_span.end = span.end;
+                        continue;
+                    }
+                    TokenKind::Ident(lexeme.to_string())
+                }
                 RawToken::Eq => {
                     if let Some(Token {
                         kind: previous,
@@ -440,6 +457,49 @@ impl<'a> TokenAdapter<'a> {
                     });
                     continue;
                 }
+                RawToken::Literal {
+                    kind: kind @ (LiteralKind::FormatStr { terminated: true }
+                    | LiteralKind::RawFormatStr { terminated: true }),
+                    suffix_start,
+                } => {
+                    let raw = matches!(kind, LiteralKind::RawFormatStr { .. });
+                    if suffix_start as usize != lexeme.len() {
+                        errors.push(ParseError {
+                            kind: ParseErrorKind::Syntax,
+                            message: "format string literal suffixes are not supported".into(),
+                            span,
+                        });
+                        continue;
+                    }
+                    if !self.template_expressions {
+                        errors.push(ParseError {
+                            kind: ParseErrorKind::Syntax,
+                            message: "format strings are not allowed in literal data".into(),
+                            span,
+                        });
+                        continue;
+                    }
+                    match desugar_format_string(self.source, span, lexeme, raw) {
+                        Ok((value, specs)) => TokenKind::FormatString(value, specs),
+                        Err(error) => {
+                            errors.push(error);
+                            continue;
+                        }
+                    }
+                }
+                RawToken::Literal {
+                    kind:
+                        LiteralKind::FormatStr { terminated: false }
+                        | LiteralKind::RawFormatStr { terminated: false },
+                    ..
+                } => {
+                    errors.push(ParseError {
+                        kind: ParseErrorKind::Syntax,
+                        message: "unterminated format string literal".to_string(),
+                        span,
+                    });
+                    continue;
+                }
                 _ => {
                     errors.push(ParseError {
                         kind: ParseErrorKind::Syntax,
@@ -468,93 +528,128 @@ impl<'a> TokenAdapter<'a> {
 }
 
 fn decode_raw_string(source: &str, span: Span) -> Result<String, ParseError> {
-    let inner = &source[span.start + 3..span.end - 3];
-    if !inner.contains('\n') {
-        return Ok(inner.to_owned());
-    }
-    let closing = span.end - 3;
-    let line_start = source[..closing].rfind('\n').map_or(0, |index| index + 1);
-    let indent = &source[line_start..closing];
-    if !indent
-        .chars()
-        .all(|character| matches!(character, ' ' | '\t'))
-    {
-        return Err(ParseError {
-            kind: ParseErrorKind::Syntax,
-            message: "a multiline raw string's closing `\"\"\"` must be on its own line, indented with spaces or tabs".into(),
-            span: Span { start: closing, end: closing + 3 },
-        });
-    }
-    let base = indent.chars().fold(0, |column, character| {
-        if character == '\t' {
-            column + 4 - column % 4
+    crate::lex::decode_raw_string(source, span).map_err(|(span, message)| ParseError {
+        kind: ParseErrorKind::Syntax,
+        message,
+        span,
+    })
+}
+
+/// Lower `f"..."` / `f'...'` / `f"""..."""` into the canonical `${expr}` string
+/// value shared with ordinary interpolation, plus one optional specifier per
+/// `${`. A format string never denotes translatable text, so a value without
+/// any interpolation receives an empty `${""}` piece.
+fn desugar_format_string(
+    source: &str,
+    span: Span,
+    lexeme: &str,
+    raw: bool,
+) -> Result<(String, Vec<Option<String>>), ParseError> {
+    let error = |range: std::ops::Range<usize>, base: usize, message: String| ParseError {
+        kind: ParseErrorKind::Syntax,
+        message,
+        span: if raw {
+            span
         } else {
-            column + 1
-        }
-    });
-    let mut body = &source[span.start + 3..line_start];
-    let mut body_start = span.start + 3;
-    let opening_newline = body.starts_with('\n') || body.starts_with("\r\n");
-    if let Some(trimmed) = body.strip_prefix("\r\n") {
-        body_start += 2;
-        body = trimmed;
-    } else if let Some(trimmed) = body.strip_prefix('\n') {
-        body_start += 1;
-        body = trimmed;
-    }
-    body = body
-        .strip_suffix("\r\n")
-        .or_else(|| body.strip_suffix('\n'))
-        .unwrap_or(body);
-    let mut output = String::with_capacity(body.len());
-    let mut offset = body_start;
-    for (index, line) in body.split_inclusive('\n').enumerate() {
-        let newline = line.ends_with('\n');
-        let content = if newline {
-            line.trim_end_matches('\n')
-                .strip_suffix('\r')
-                .unwrap_or(line.trim_end_matches('\n'))
-        } else {
-            line
-        };
-        if index == 0 && !opening_newline {
-            output.push_str(content);
-        } else if !content
-            .chars()
-            .all(|character| matches!(character, ' ' | '\t'))
-        {
-            let mut column = 0;
-            let mut bytes = 0;
-            for character in content.chars() {
-                if column >= base || !matches!(character, ' ' | '\t') {
-                    break;
+            Span {
+                start: base + range.start,
+                end: (base + range.end).max(base + range.start),
+            }
+        },
+    };
+    let (content, base, single_quotes) = if raw {
+        let decoded = decode_raw_string(
+            source,
+            Span {
+                start: span.start + 1,
+                end: span.end,
+            },
+        )?;
+        (decoded, span.start, false)
+    } else {
+        let delimiter = lexeme[1..].chars().next().unwrap_or('"');
+        let inner = lexeme
+            .get(2..lexeme.len().saturating_sub(1))
+            .filter(|_| lexeme.len() >= 3 && lexeme.ends_with(delimiter))
+            .ok_or_else(|| error(0..0, span.start, "unterminated format string literal".into()))?;
+        (inner.to_owned(), span.start + 2, delimiter == '\'')
+    };
+    let parts = crate::lex::format_string_parts(&content, raw)
+        .map_err(|failure| error(failure.range, base, failure.message))?;
+    let mut value = String::with_capacity(content.len() + 8);
+    let mut specs = Vec::new();
+    for part in parts {
+        match part {
+            crate::lex::FormatPart::Text(range) => {
+                if raw {
+                    value.push_str(&content[range]);
+                } else {
+                    unescape_format_text_segment(&content[range.clone()], &mut value, single_quotes)
+                        .map_err(|message| error(range, base, message))?;
                 }
-                column += if character == '\t' { 4 - column % 4 } else { 1 };
-                bytes += character.len_utf8();
             }
-            if column < base {
-                let start = offset + bytes;
-                return Err(ParseError {
-                    kind: ParseErrorKind::Syntax,
-                    message: format!(
-                        "raw string line is indented {column} columns, but closing `\"\"\"` defines a base indent of {base} columns (column {}); indent this line or move the closing delimiter left",
-                        base + 1
-                    ),
-                    span: Span {
-                        start,
-                        end: start + content[bytes..].chars().next().map_or(0, char::len_utf8),
-                    },
-                });
+            crate::lex::FormatPart::Brace { brace, .. } => {
+                if brace == '{' && value.ends_with('$') {
+                    // Keep a literal `$` + `{` from reading as an interpolation.
+                    value.push_str("${\"{\"}");
+                    specs.push(None);
+                } else {
+                    value.push(brace);
+                }
             }
-            output.extend(std::iter::repeat_n(' ', column - base));
-            output.push_str(&content[bytes..]);
+            crate::lex::FormatPart::Expr { expr, spec, .. } => {
+                let expression = &content[expr.clone()];
+                if expression.trim().is_empty() {
+                    return Err(error(expr, base, "empty format string interpolation".into()));
+                }
+                let spec = match spec {
+                    Some(range) => {
+                        let text = &content[range.clone()];
+                        crate::format_spec::FormatSpec::parse(text)
+                            .map_err(|message| error(range, base, message))?;
+                        Some(text.to_owned())
+                    }
+                    None => None,
+                };
+                value.push_str("${");
+                value.push_str(expression);
+                value.push('}');
+                specs.push(spec);
+            }
         }
-        if newline {
-            output.push('\n');
-        }
-        offset += line.len();
     }
-    Ok(output)
+    if specs.is_empty() {
+        value.push_str("${\"\"}");
+        specs.push(None);
+    }
+    Ok((value, specs))
+}
+
+fn unescape_format_text_segment(
+    source: &str,
+    value: &mut String,
+    single_quotes: bool,
+) -> Result<(), String> {
+    let bytes = source.as_bytes();
+    let mut literal_start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            if bytes[i + 1] == b'$' {
+                unescape_string_segment(&source[literal_start..i], value, single_quotes)?;
+                value.push('$');
+                i += 2;
+                literal_start = i;
+                continue;
+            }
+            let next_len = source[i + 1..].chars().next().map_or(1, char::len_utf8);
+            i += 1 + next_len;
+            continue;
+        }
+        let ch_len = source[i..].chars().next().map_or(1, char::len_utf8);
+        i += ch_len;
+    }
+    unescape_string_segment(&source[literal_start..], value, single_quotes)
 }
 
 fn unescape_string(
@@ -590,28 +685,14 @@ fn unescape_string(
             i += 1 + next_len;
             continue;
         }
-        if bytes[i] == b'$' && i + 1 < bytes.len() {
-            if bytes[i + 1] == b'{' {
-                unescape_string_segment(&source[literal_start..i], &mut value, single_quotes)?;
-                let end = template_expression_end(source, i + 2)
-                    .ok_or_else(|| "unterminated template expression".to_string())?;
-                value.push_str(&source[i..=end]);
-                i = end + 1;
-                literal_start = i;
-                continue;
-            }
-            if let Some(ident_len) =
-                crate::lex::shorthand_interpolation_ident_len(&source[i + 1..])
-            {
-                unescape_string_segment(&source[literal_start..i], &mut value, single_quotes)?;
-                let end = i + 1 + ident_len;
-                value.push_str("${");
-                value.push_str(&source[i + 1..end]);
-                value.push('}');
-                i = end;
-                literal_start = i;
-                continue;
-            }
+        if bytes[i] == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+            unescape_string_segment(&source[literal_start..i], &mut value, single_quotes)?;
+            let end = template_expression_end(source, i + 2)
+                .ok_or_else(|| "unterminated template expression".to_string())?;
+            value.push_str(&source[i..=end]);
+            i = end + 1;
+            literal_start = i;
+            continue;
         }
         let ch_len = source[i..].chars().next().map_or(1, char::len_utf8);
         i += ch_len;
@@ -621,7 +702,7 @@ fn unescape_string(
 }
 
 fn desugar_raw_string_interpolations(source: &str) -> Result<String, String> {
-    if !source.contains('$') {
+    if !source.contains("${") {
         return Ok(source.to_owned());
     }
     let mut value = String::with_capacity(source.len());
@@ -629,28 +710,14 @@ fn desugar_raw_string_interpolations(source: &str) -> Result<String, String> {
     let mut literal_start = 0usize;
     let mut i = 0usize;
     while i < bytes.len() {
-        if bytes[i] == b'$' && i + 1 < bytes.len() {
-            if bytes[i + 1] == b'{' {
-                value.push_str(&source[literal_start..i]);
-                let end = template_expression_end(source, i + 2)
-                    .ok_or_else(|| "unterminated template expression".to_string())?;
-                value.push_str(&source[i..=end]);
-                i = end + 1;
-                literal_start = i;
-                continue;
-            }
-            if let Some(ident_len) =
-                crate::lex::shorthand_interpolation_ident_len(&source[i + 1..])
-            {
-                value.push_str(&source[literal_start..i]);
-                let end = i + 1 + ident_len;
-                value.push_str("${");
-                value.push_str(&source[i + 1..end]);
-                value.push('}');
-                i = end;
-                literal_start = i;
-                continue;
-            }
+        if bytes[i] == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+            value.push_str(&source[literal_start..i]);
+            let end = template_expression_end(source, i + 2)
+                .ok_or_else(|| "unterminated template expression".to_string())?;
+            value.push_str(&source[i..=end]);
+            i = end + 1;
+            literal_start = i;
+            continue;
         }
         let ch_len = source[i..].chars().next().map_or(1, char::len_utf8);
         i += ch_len;
@@ -664,21 +731,7 @@ fn unescape_string_segment(
     value: &mut String,
     single_quotes: bool,
 ) -> Result<(), String> {
-    let mut error = None;
-    crate::lex::unescape::unescape_literal(
-        source,
-        if single_quotes {
-            crate::lex::unescape::Mode::SingleStr
-        } else {
-            crate::lex::unescape::Mode::Str
-        },
-        &mut |_, character| match character {
-            Ok(character) => value.push(character),
-            Err(reason) if reason.is_fatal() => error = Some(format!("invalid escape: {reason:?}")),
-            Err(_) => {}
-        },
-    );
-    error.map_or(Ok(()), Err)
+    crate::lex::unescape_string_segment(source, value, single_quotes)
 }
 
 fn template_expression_end(source: &str, start: usize) -> Option<usize> {
@@ -729,6 +782,7 @@ struct Parser {
     warnings: Vec<SyntaxWarning>,
     construction: budget::Construction,
     budget_error: Option<ParseError>,
+    when_pattern_paren_depth: Option<usize>,
 }
 
 impl Parser {
@@ -812,6 +866,7 @@ impl Parser {
             warnings: Vec::new(),
             construction: budget::Construction::default(),
             budget_error: None,
+            when_pattern_paren_depth: None,
         }
     }
 
@@ -1254,14 +1309,17 @@ impl Parser {
         self.expect(TokenKind::LBrace, "expected `{` after protocol name");
         self.skip_separators();
         let mut associated_types = Vec::new();
+        let mut associated_type_spans = Vec::new();
         let mut methods = Vec::new();
         while !self.at(TokenKind::RBrace) && !self.at(TokenKind::Eof) {
             if matches!(&self.current().kind, TokenKind::Ident(name) if name == "type") {
                 self.advance();
-                match self.advance().kind {
+                let assoc_token = self.advance();
+                match assoc_token.kind {
                     TokenKind::Ident(name) => {
                         self.charge_syntax(1);
                         associated_types.push(name);
+                        associated_type_spans.push(assoc_token.span);
                     }
                     _ => self.error_here("expected associated type name"),
                 }
@@ -1285,6 +1343,7 @@ impl Parser {
             name,
             type_parameters,
             associated_types,
+            associated_type_spans,
             methods,
             span: Span::join(&start, &end),
         }
@@ -1426,38 +1485,77 @@ impl Parser {
             }
             self.charge_syntax(1);
             let arm_start = self.current().span;
-            self.expect(
-                TokenKind::Dot,
-                "expected variant pattern such as .some(value)",
-            );
-            let variant = match self.advance().kind {
-                TokenKind::Ident(name) => name,
-                _ => {
-                    self.error_here("expected variant name");
-                    "<error>".into()
-                }
-            };
-            let mut bindings = Vec::new();
-            if self.at(TokenKind::LParen) {
+            let (pattern, variant, bindings) = if self.at(TokenKind::Dot) {
                 self.advance();
-                self.skip_newlines();
-                while !self.at(TokenKind::RParen) && !self.at(TokenKind::Eof) {
-                    match self.advance().kind {
-                        TokenKind::Ident(name) => {
-                            self.charge_syntax(1);
-                            bindings.push(name);
-                        }
-                        _ => self.error_here("expected payload binding or _"),
+                let variant = match self.advance().kind {
+                    TokenKind::Ident(name) => name,
+                    _ => {
+                        self.error_here("expected variant name");
+                        "<error>".into()
                     }
-                    self.skip_newlines();
-                    if !self.at(TokenKind::Comma) {
-                        break;
-                    }
+                };
+                let mut bindings = Vec::new();
+                if self.at(TokenKind::LParen) {
                     self.advance();
                     self.skip_newlines();
+                    while !self.at(TokenKind::RParen) && !self.at(TokenKind::Eof) {
+                        match self.advance().kind {
+                            TokenKind::Ident(name) => {
+                                self.charge_syntax(1);
+                                bindings.push(name);
+                            }
+                            _ => self.error_here("expected payload binding or _"),
+                        }
+                        self.skip_newlines();
+                        if !self.at(TokenKind::Comma) {
+                            break;
+                        }
+                        self.advance();
+                        self.skip_newlines();
+                    }
+                    self.expect(TokenKind::RParen, "expected `)` after pattern");
                 }
-                self.expect(TokenKind::RParen, "expected `)` after pattern");
-            }
+                (
+                    crate::ast::WhenPattern::Variant {
+                        name: variant.clone(),
+                        bindings: bindings.clone(),
+                    },
+                    variant,
+                    bindings,
+                )
+            } else if matches!(&self.current().kind, TokenKind::Ident(name) if name == "is") {
+                self.advance();
+                let ty = self.parse_when_pattern_type();
+                (
+                    crate::ast::WhenPattern::Is { ty },
+                    "is".into(),
+                    Vec::new(),
+                )
+            } else if matches!(&self.current().kind, TokenKind::Ident(name) if name == "null") {
+                self.advance();
+                (crate::ast::WhenPattern::Null, "null".into(), Vec::new())
+            } else if matches!(&self.current().kind, TokenKind::Ident(name) if name == "else") {
+                self.advance();
+                (crate::ast::WhenPattern::Else, "else".into(), Vec::new())
+            } else {
+                self.error_here(
+                    "expected variant pattern such as .some(value), type pattern `is Type`, `null`, or `else`",
+                );
+                if !self.at(TokenKind::Minus)
+                    && !self.at(TokenKind::RBrace)
+                    && !self.at(TokenKind::Eof)
+                {
+                    self.advance();
+                }
+                (
+                    crate::ast::WhenPattern::Variant {
+                        name: "<error>".into(),
+                        bindings: Vec::new(),
+                    },
+                    "<error>".into(),
+                    Vec::new(),
+                )
+            };
             self.expect(TokenKind::Minus, "expected `->` after pattern");
             self.expect(TokenKind::Gt, "expected `->` after pattern");
             self.skip_newlines();
@@ -1477,6 +1575,7 @@ impl Parser {
             let span = Span::join(&arm_start, &body.span);
             self.leave_syntax();
             arms.push(crate::ast::WhenArm {
+                pattern,
                 variant,
                 bindings,
                 body,
@@ -1943,6 +2042,13 @@ impl Parser {
         }
     }
 
+    fn parse_when_pattern_type(&mut self) -> TypeExpr {
+        let saved = self.when_pattern_paren_depth.replace(0);
+        let ty = self.parse_type();
+        self.when_pattern_paren_depth = saved;
+        ty
+    }
+
     #[inline(always)]
     fn parse_type(&mut self) -> TypeExpr {
         if !self.enter_syntax(0, 4) {
@@ -2005,7 +2111,7 @@ impl Parser {
                 if self.peek().kind == TokenKind::LParen {
                     let start = ty.span;
                     self.advance();
-                    let mut fn_ty = self.parse_parenthesized_type(start);
+                    let mut fn_ty = self.parse_parenthesized_type(start, true);
                     match &mut fn_ty.kind {
                         TypeExprKind::Function { receiver, .. } => {
                             *receiver = Some(Box::new(ty));
@@ -2039,12 +2145,12 @@ impl Parser {
     fn parse_type_base(&mut self) -> TypeExpr {
         let start = self.current().span;
         if self.at(TokenKind::LParen) {
-            self.parse_parenthesized_type(start)
+            self.parse_parenthesized_type(start, false)
         } else if matches!(&self.current().kind, TokenKind::Ident(name) if name == "Fn")
             && matches!(self.peek().kind, TokenKind::LParen)
         {
             self.advance();
-            let ty = self.parse_parenthesized_type(start);
+            let ty = self.parse_parenthesized_type(start, true);
             if !matches!(ty.kind, TypeExprKind::Function { .. }) {
                 self.error_here("expected `-> ReturnType` after `Fn(...)` parameter list");
             }
@@ -2089,8 +2195,11 @@ impl Parser {
         }
     }
 
-    fn parse_parenthesized_type(&mut self, start: Span) -> TypeExpr {
+    fn parse_parenthesized_type(&mut self, start: Span, require_arrow: bool) -> TypeExpr {
         self.advance();
+        if let Some(depth) = &mut self.when_pattern_paren_depth {
+            *depth += 1;
+        }
         let mut parameters = Vec::new();
         let mut comma = false;
         while !self.at(TokenKind::RParen) && !self.at(TokenKind::Eof) {
@@ -2104,31 +2213,60 @@ impl Parser {
         let end = self
             .expect(TokenKind::RParen, "expected `)` after type")
             .span;
+        if let Some(depth) = &mut self.when_pattern_paren_depth {
+            *depth = depth.saturating_sub(1);
+        }
         if self.at(TokenKind::Minus) && self.peek().kind == TokenKind::Gt {
-            self.advance();
-            self.advance();
-            let result = self.parse_type();
-            let span = Span::join(&start, &result.span);
-            TypeExpr {
-                kind: TypeExprKind::Function {
-                    receiver: None,
-                    parameters,
-                    result: Box::new(result),
-                },
-                span,
-            }
-        } else {
-            let kind = if parameters.is_empty() {
-                TypeExprKind::Unit
-            } else if parameters.len() == 1 && !comma {
-                parameters.remove(0).kind
+            if !require_arrow && self.when_pattern_paren_depth == Some(0) {
+                let saved_index = self.index;
+                let saved_errors = self.errors.len();
+                let saved_warnings = self.warnings.len();
+                self.advance();
+                self.advance();
+                let result = self.parse_type();
+                if self.budget_error.is_some()
+                    || (self.errors.len() == saved_errors
+                        && self.at(TokenKind::Minus)
+                        && self.peek().kind == TokenKind::Gt)
+                {
+                    let span = Span::join(&start, &result.span);
+                    return TypeExpr {
+                        kind: TypeExprKind::Function {
+                            receiver: None,
+                            parameters,
+                            result: Box::new(result),
+                        },
+                        span,
+                    };
+                }
+                self.index = saved_index;
+                self.errors.truncate(saved_errors);
+                self.warnings.truncate(saved_warnings);
             } else {
-                TypeExprKind::Tuple(parameters)
-            };
-            TypeExpr {
-                kind,
-                span: Span::join(&start, &end),
+                self.advance();
+                self.advance();
+                let result = self.parse_type();
+                let span = Span::join(&start, &result.span);
+                return TypeExpr {
+                    kind: TypeExprKind::Function {
+                        receiver: None,
+                        parameters,
+                        result: Box::new(result),
+                    },
+                    span,
+                };
             }
+        }
+        let kind = if parameters.is_empty() {
+            TypeExprKind::Unit
+        } else if parameters.len() == 1 && !comma {
+            parameters.remove(0).kind
+        } else {
+            TypeExprKind::Tuple(parameters)
+        };
+        TypeExpr {
+            kind,
+            span: Span::join(&start, &end),
         }
     }
 
@@ -2248,6 +2386,41 @@ impl Parser {
         let mut pending: Vec<PendingInfix> = Vec::new();
         let mut operand = self.parse_operand(allow_trailing_block);
         while self.budget_error.is_none() {
+            if let Some(mode) = self.current_type_test_mode() {
+                while pending
+                    .last()
+                    .is_some_and(|previous| previous.operator.precedence >= 6)
+                {
+                    operand = self.reduce_infix(pending.pop().expect("pending operator"), operand);
+                    if self.budget_error.is_some() {
+                        break;
+                    }
+                }
+                if self.budget_error.is_some() {
+                    break;
+                }
+                self.advance();
+                let ty = self.parse_type();
+                let ty_height = self.construction.take_height();
+                self.construction.set_height(operand.height.max(ty_height));
+                if !self.wrap_syntax(1) {
+                    break;
+                }
+                let span = Span::join(&operand.expression.span, &ty.span);
+                let height = self.construction.take_height();
+                operand = Operand {
+                    expression: Expr {
+                        kind: ExprKind::Cast {
+                            value: Box::new(operand.expression),
+                            ty,
+                            mode,
+                        },
+                        span,
+                    },
+                    height,
+                };
+                continue;
+            }
             let Some(operator) = self.current_infix() else {
                 break;
             };
@@ -2290,6 +2463,14 @@ impl Parser {
         }
         self.construction.set_height(operand.height);
         operand.expression
+    }
+
+    fn current_type_test_mode(&self) -> Option<CastMode> {
+        match &self.current().kind {
+            TokenKind::Ident(name) if name == "is" => Some(CastMode::Is),
+            TokenKind::BangIs => Some(CastMode::IsNot),
+            _ => None,
+        }
     }
 
     fn current_infix(&self) -> Option<Infix> {
@@ -2792,7 +2973,10 @@ impl Parser {
     }
 
     fn parse_primary_leaf(&mut self, token: Token) -> Expr {
-        if matches!(&token.kind, TokenKind::String(_) | TokenKind::Ident(_))
+        if matches!(
+            &token.kind,
+            TokenKind::String(_) | TokenKind::FormatString(..) | TokenKind::Ident(_)
+        )
             && !matches!(&token.kind, TokenKind::Ident(name) if matches!(name.as_str(), "null" | "true" | "false"))
         {
             self.wrap_syntax(1);
@@ -2812,6 +2996,26 @@ impl Parser {
                 interpolations: self.parse_interpolations(&value, token.span),
                 value,
             },
+            TokenKind::FormatString(value, specs) => {
+                let mut interpolations = self.parse_interpolations(&value, token.span);
+                for (expression, spec) in interpolations.iter_mut().zip(specs) {
+                    let Some(spec) = spec else { continue };
+                    let span = expression.span;
+                    let inner = std::mem::replace(
+                        expression,
+                        Expr {
+                            kind: ExprKind::Unit,
+                            span,
+                        },
+                    );
+                    *expression = crate::format_spec::spec_call(inner, spec, token.span);
+                }
+                ExprKind::String {
+                    env: Vec::new(),
+                    interpolations,
+                    value,
+                }
+            }
             _ => return self.bad_expression(token.span, "expected expression"),
         };
         Expr {

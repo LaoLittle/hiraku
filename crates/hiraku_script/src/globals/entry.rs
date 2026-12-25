@@ -2638,6 +2638,21 @@ fn hash_instructions(h: &mut blake3::Hasher, instructions: &[Instruction], code:
                 }
             }
             I::Halt => hash_tag(h, 34),
+            I::FormatValue(format) => {
+                hash_tag(h, 35);
+                hash_u64(h, format.dst.0 as u64);
+                hash_u64(h, format.value.0 as u64);
+                let spec = &format.spec;
+                h.update(&(spec.fill as u32).to_le_bytes());
+                h.update(&[
+                    spec.align.map_or(0, |align| align as u8 + 1),
+                    u8::from(spec.plus),
+                    u8::from(spec.zero),
+                    spec.kind.map_or(0, |kind| kind as u8 + 1),
+                ]);
+                h.update(&spec.width.map_or(u32::MAX, u32::from).to_le_bytes());
+                h.update(&spec.precision.map_or(u32::MAX, u32::from).to_le_bytes());
+            }
         }
     }
 }

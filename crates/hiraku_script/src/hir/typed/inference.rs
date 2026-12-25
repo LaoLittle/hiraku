@@ -47,7 +47,9 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
             methods: self.methods,
             protocol_methods: self.protocol_methods,
             external_methods: self.external_methods,
+            external_protocol_methods: self.external_protocol_methods,
             ambiguous_external_methods: self.ambiguous_external_methods,
+            protocol_associated_types: self.protocol_associated_types,
             witness_locals: self.witness_locals,
             current_auto_bounds: self.current_auto_bounds,
             direct_callee: self.direct_callee,
@@ -61,6 +63,10 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
             loop_depth: self.loop_depth,
             implicit_receiver: self.implicit_receiver,
             refinements: self.refinements,
+            closure_depth: self.closure_depth,
+            closure_mutated_locals: self.closure_mutated_locals,
+            entry_closure_mutated_names: self.entry_closure_mutated_names,
+            function_closure_mutated_names: self.function_closure_mutated_names,
             errors: self.errors,
             numeric_hints: self.numeric_hints,
             inferred_numeric: self.inferred_numeric,
@@ -94,10 +100,12 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
         analysis.external_globals = self.external_globals.clone();
         analysis.external_statement_hooks = self.external_statement_hooks.clone();
         analysis.external_type_parameters = self.external_type_parameters.clone();
+        analysis.protocol_associated_types = self.protocol_associated_types.clone();
         analysis.declare_types(source);
         analysis.declare_globals(source);
         analysis.declare_functions(source);
         analysis.declare_external_methods();
+        analysis.prepare_entry_closure_mutations(source);
         if !analysis.errors.is_empty() {
             return Err(analysis.errors);
         }
@@ -175,6 +183,9 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
             analysis.numeric_dependencies.clear();
             analysis.float_requirements.clear();
             analysis.refinements.clear();
+            analysis.closure_depth = 0;
+            analysis.closure_mutated_locals.clear();
+            analysis.function_closure_mutated_names.clear();
             analysis.return_context.clear();
             let mut changed = Vec::new();
             let (position, statement) = units[unit];
@@ -333,6 +344,10 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                 continue;
             };
             let owner = self.types.intern(receiver.clone());
+            let raw_protocol_method = member
+                .strip_prefix("protocol#")
+                .and_then(|rest| rest.split_once('#'))
+                .map(|(_, raw)| raw.to_owned());
             let member = self.symbol(&member);
             if self
                 .external_methods
@@ -340,6 +355,16 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                 .is_some()
             {
                 self.ambiguous_external_methods.insert((owner, member));
+            }
+            if let Some(raw_method) = raw_protocol_method {
+                let raw_sym = self.symbol(&raw_method);
+                let list = self
+                    .external_protocol_methods
+                    .entry((owner, raw_sym))
+                    .or_default();
+                if !list.contains(&name) {
+                    list.push(name);
+                }
             }
         }
     }

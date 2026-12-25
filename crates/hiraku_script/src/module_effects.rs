@@ -796,7 +796,13 @@ impl<'a, 'b> Scanner<'a, 'b> {
                 let owner = tail_owner(then_block);
                 owner.filter(|name| tail_owner(other).as_ref() == Some(name))
             }
-            ExprKind::Cast { ty, .. } => type_name(ty),
+            ExprKind::Cast { ty, mode, .. } => {
+                if mode.is_type_test() {
+                    Some("Bool".into())
+                } else {
+                    type_name(ty)
+                }
+            }
             ExprKind::NonNull(value) => self.binding(value).owner,
             ExprKind::Call { callee, .. } => {
                 let (function, native) = self.resolved_call(callee);
@@ -820,7 +826,8 @@ impl<'a, 'b> Scanner<'a, 'b> {
             ExprKind::Tuple(values) | ExprKind::List(values) => values.iter().all(|value| self.binding(value).owned),
             ExprKind::StructLiteral(fields) | ExprKind::TypedStructLiteral { fields, .. } =>
                 fields.iter().all(|field| self.binding(&field.value).owned),
-            ExprKind::Cast { value, .. } | ExprKind::NonNull(value) => self.binding(value).owned,
+            ExprKind::Cast { value, mode, .. } => mode.is_type_test() || self.binding(value).owned,
+            ExprKind::NonNull(value) => self.binding(value).owned,
             ExprKind::UnaryMinus(value) if owner.as_deref() == Some("Duration") => self.binding(value).owned,
             ExprKind::Binary { left, op, right }
                 if duration_result_owner(*op, self.binding(left).owner.as_deref(), self.binding(right).owner.as_deref()).is_some() =>

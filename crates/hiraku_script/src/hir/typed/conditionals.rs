@@ -40,7 +40,25 @@ impl<'hir> Lowerer<'hir, '_> {
         let else_block = self.lower_refined_block(else_block, falsy, tail);
         let left = self.branch_type(then_block);
         let right = self.branch_type(else_block);
-        let ty = if left == ScriptType::Never || left == right {
+        let ty = self.unify_branch_type(left, right, expected, else_block.span, None);
+        let then_block = self.inject_optional_tail(then_block, &ty);
+        let else_block = self.inject_optional_tail(else_block, &ty);
+        self.alloc_expression(
+            HirExprKind::If { condition, then_block, else_block },
+            ty,
+            span,
+        )
+    }
+
+    pub(super) fn unify_branch_type(
+        &mut self,
+        left: ScriptType,
+        right: ScriptType,
+        expected: Option<&ScriptType>,
+        span: Span,
+        custom_error: Option<&str>,
+    ) -> ScriptType {
+        if left == ScriptType::Never || left == right {
             right
         } else if right == ScriptType::Never {
             left
@@ -52,23 +70,21 @@ impl<'hir> Lowerer<'hir, '_> {
             left
         } else if right.accepts(&left) {
             right
-        } else if let Some(expected) = expected.filter(|ty| ty.accepts(&left) && ty.accepts(&right)) {
+        } else if let Some(expected) =
+            expected.filter(|ty| ty.accepts(&left) && ty.accepts(&right))
+        {
             // An explicit union or Any context may accept different branch types.
             expected.clone()
         } else {
-            self.error(
-                format!("incompatible `if` branch types: {left:?} and {right:?}"),
-                else_block.span,
-            );
+            match custom_error {
+                Some(message) => self.error(message, span),
+                None => self.error(
+                    format!("incompatible `if` branch types: {left:?} and {right:?}"),
+                    span,
+                ),
+            }
             ScriptType::Never
-        };
-        let then_block = self.inject_optional_tail(then_block, &ty);
-        let else_block = self.inject_optional_tail(else_block, &ty);
-        self.alloc_expression(
-            HirExprKind::If { condition, then_block, else_block },
-            ty,
-            span,
-        )
+        }
     }
 
     pub(super) fn branch_type(&self, block: &HirBlock<'hir>) -> ScriptType {
@@ -81,7 +97,7 @@ impl<'hir> Lowerer<'hir, '_> {
 
     // Without an expected type, a sibling branch can be the first evidence
     // that a result is optional. Wrap the already lowered tail exactly once.
-    fn inject_optional_tail(
+    pub(super) fn inject_optional_tail(
         &mut self,
         block: &'hir HirBlock<'hir>,
         ty: &ScriptType,

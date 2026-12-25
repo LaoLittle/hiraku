@@ -352,4 +352,49 @@ mod tests {
             "Optional<String?>"
         );
     }
+
+    #[test]
+    fn smart_cast_call_arguments_report_narrowed_types_in_if_and_when() {
+        let source = concat!(
+            "struct Sword { attack: Int }\n",
+            "struct Shield { defense: Int }\n",
+            "fn useSword(s: Sword) -> Int { s.attack }\n",
+            "fn useShield(s: Shield) -> Int { s.defense }\n",
+            "fn inspect(gear: Sword | Shield) -> Int {\n",
+            "    if gear is Sword {\n",
+            "        return useSword(gear)\n",
+            "    }\n",
+            "    when (gear) {\n",
+            "        is Shield -> useShield(gear),\n",
+            "    }\n",
+            "}\n",
+        );
+        let manifest = BuiltinManifest::new(std::iter::empty::<(&str, hiraku_script::BuiltinId)>());
+        let mut calls = TypedCalls::default();
+        compile_project_with_policy_and_hir_pass(
+            vec![ScriptSource {
+                path: "gear.hks".into(),
+                namespace: None,
+                source: source.into(),
+            }],
+            &manifest,
+            &ProjectLinkPolicy::default(),
+            &mut calls,
+        )
+        .expect("Compile smart-cast HIR");
+
+        let sword_arg = source.find("useSword(gear)").unwrap() + "useSword(".len();
+        let sword_hint = calls
+            .argument("gear.hks", Span::new_with_end(sword_arg, sword_arg + 4))
+            .expect("smart-cast Sword argument");
+        assert_eq!(sword_hint.parameter.as_deref(), Some("s"));
+        assert_eq!(sword_hint.type_name, "gear.Sword");
+
+        let shield_arg = source.find("useShield(gear)").unwrap() + "useShield(".len();
+        let shield_hint = calls
+            .argument("gear.hks", Span::new_with_end(shield_arg, shield_arg + 4))
+            .expect("smart-cast Shield argument");
+        assert_eq!(shield_hint.parameter.as_deref(), Some("s"));
+        assert_eq!(shield_hint.type_name, "gear.Shield");
+    }
 }

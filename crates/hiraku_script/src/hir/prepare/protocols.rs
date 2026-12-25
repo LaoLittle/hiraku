@@ -3,22 +3,66 @@ use super::LoweringError;
 use crate::{Program, Stmt, TypeExpr, TypeExprKind};
 use std::collections::{BTreeMap, BTreeSet};
 
-pub(super) fn resolve(source: &Program, core: &Program, work: &std::cell::Cell<usize>) -> Result<Program, Vec<LoweringError>> {
+pub(super) fn resolve(
+    source: &Program,
+    core: &Program,
+    manifest: Option<&crate::BuiltinManifest>,
+    external_types: Option<&BTreeMap<String, std::sync::Arc<Stmt>>>,
+    work: &std::cell::Cell<usize>,
+) -> Result<Program, Vec<LoweringError>> {
     let mut declarations = BTreeMap::new();
+    let mut outer_types = BTreeSet::from([
+        "Any",
+        "Never",
+        "Bool",
+        "Int",
+        "UInt",
+        "Float",
+        "Duration",
+        "String",
+        "TextTemplate",
+        "Ellipsis",
+        "Symbol",
+        "Selector",
+        "Module",
+        "Function",
+        "Fn",
+        "Task",
+        "List",
+        "Map",
+        "Set",
+        "Unit",
+    ]);
+    for statement in core.statements.iter().chain(&source.statements) {
+        if let Stmt::Struct { name, .. }
+        | Stmt::Enum { name, .. }
+        | Stmt::TypeAlias { name, .. } = statement
+        {
+            outer_types.insert(name.as_str());
+        }
+    }
+    let is_known_outer_type = |ident: &str| -> bool {
+        outer_types.contains(ident)
+            || external_types.is_some_and(|types| types.contains_key(ident))
+            || manifest.is_some_and(|manifest| {
+                manifest.native_enum(ident).is_some() || manifest.symbols().find(ident).is_some()
+            })
+    };
     let mut errors = Vec::new();
     for statement in core.statements.iter().chain(&source.statements) {
         if let Stmt::Protocol {
             auto,
-            name,
+            name: proto_name,
             type_parameters,
             associated_types,
             methods,
             span,
+            ..
         } = statement
         {
-            if declarations.insert(name.clone(), statement).is_some() {
+            if declarations.insert(proto_name.clone(), statement).is_some() {
                 errors.push(LoweringError {
-                    message: format!("protocol `{name}` is defined more than once"),
+                    message: format!("protocol `{proto_name}` is defined more than once"),
                     span: *span,
                 });
             }
@@ -29,7 +73,7 @@ pub(super) fn resolve(source: &Program, core: &Program, work: &std::cell::Cell<u
             {
                 errors.push(LoweringError {
                     message: format!(
-                        "auto protocol `{name}` cannot declare type parameters, associated types, or methods"
+                        "auto protocol `{proto_name}` cannot declare type parameters, associated types, or methods"
                     ),
                     span: *span,
                 });
@@ -50,13 +94,13 @@ pub(super) fn resolve(source: &Program, core: &Program, work: &std::cell::Cell<u
                     name,
                     parameters,
                     return_type,
-                    type_parameters,
+                    type_parameters: method_generics,
                     span,
                     ..
                 } = method
                 {
                     if !method_names.insert(name)
-                        || !type_parameters.is_empty()
+                        || !method_generics.is_empty()
                         || return_type.is_none()
                         || !parameters.first().is_some_and(|parameter| {
                             parameter.name == "self" && parameter.ty.is_none()
@@ -67,6 +111,29 @@ pub(super) fn resolve(source: &Program, core: &Program, work: &std::cell::Cell<u
                             .any(|parameter| parameter.ty.is_none() || parameter.name == "self")
                     {
                         errors.push(LoweringError { message: "protocol methods require a unique name, first `self` receiver, typed operands and explicit return type; generic methods are not supported yet".into(), span: *span });
+                        continue;
+                    }
+                    for parameter in parameters.iter().skip(1) {
+                        if let Some(ty) = &parameter.ty {
+                            validate_protocol_type_expr(
+                                ty,
+                                proto_name,
+                                type_parameters,
+                                associated_types,
+                                &is_known_outer_type,
+                                &mut errors,
+                            );
+                        }
+                    }
+                    if let Some(ty) = return_type {
+                        validate_protocol_type_expr(
+                            ty,
+                            proto_name,
+                            type_parameters,
+                            associated_types,
+                            &is_known_outer_type,
+                            &mut errors,
+                        );
                     }
                 }
             }
@@ -208,11 +275,26 @@ pub(super) fn resolve(source: &Program, core: &Program, work: &std::cell::Cell<u
     for statement in &mut result.statements {
         let Stmt::Extend {
             target,
-            protocol: Some(protocol),
+            protocol,
             methods,
             span,
         } = statement
         else {
+            continue;
+        };
+        let Some(protocol) = protocol else {
+            for member in methods.iter() {
+                if let Stmt::TypeAlias {
+                    span: alias_span, ..
+                } = member
+                {
+                    errors.push(LoweringError {
+                        message: "associated type bindings are only allowed in protocol implementations (`extend Type: Protocol`)"
+                            .into(),
+                        span: *alias_span,
+                    });
+                }
+            }
             continue;
         };
         let (name, arguments) = match &protocol.kind {
@@ -363,9 +445,21 @@ pub(super) fn resolve(source: &Program, core: &Program, work: &std::cell::Cell<u
                 if expected.is_none()
                     || actual_type.as_ref().map(canonical) != expected.as_ref().map(canonical)
                 {
+                    let hint = actual
+                        .ty
+                        .as_ref()
+                        .and_then(|ty| {
+                            find_bare_associated_type(ty, type_parameters, associated_types)
+                        })
+                        .map(|assoc| {
+                            format!(
+                                "; use `Self.{assoc}` to refer to associated type `{assoc}`"
+                            )
+                        })
+                        .unwrap_or_default();
                     errors.push(LoweringError {
                         message: format!(
-                            "parameter `{}` does not match protocol `{name}.{method_name}`",
+                            "parameter `{}` does not match protocol `{name}.{method_name}`{hint}",
                             actual.name
                         ),
                         span: actual.span,
@@ -380,9 +474,16 @@ pub(super) fn resolve(source: &Program, core: &Program, work: &std::cell::Cell<u
                 if Some(canonical(&context.resolve(actual, &mut errors)))
                     != expected.as_ref().map(canonical)
                 {
+                    let hint = find_bare_associated_type(actual, type_parameters, associated_types)
+                        .map(|assoc| {
+                            format!(
+                                "; use `Self.{assoc}` to refer to associated type `{assoc}`"
+                            )
+                        })
+                        .unwrap_or_default();
                     errors.push(LoweringError {
                         message: format!(
-                            "return type does not match protocol `{name}.{method_name}`"
+                            "return type does not match protocol `{name}.{method_name}`{hint}"
                         ),
                         span: actual.span,
                     });
@@ -453,4 +554,240 @@ pub(crate) fn canonical(ty: &TypeExpr) -> TypeExpr {
     }
     clear(&mut result);
     result
+}
+
+fn validate_protocol_type_expr(
+    ty: &TypeExpr,
+    proto_name: &str,
+    type_parameters: &[String],
+    associated_types: &[String],
+    is_known_outer_type: &impl Fn(&str) -> bool,
+    errors: &mut Vec<LoweringError>,
+) {
+    match &ty.kind {
+        TypeExprKind::Named(ident) => {
+            if ident != "Self"
+                && !type_parameters.contains(ident)
+                && associated_types.contains(ident)
+                && !is_known_outer_type(ident)
+            {
+                errors.push(LoweringError {
+                    message: format!(
+                        "cannot refer to associated type `{ident}` without `Self.`; use `Self.{ident}` to refer to associated type `{ident}`"
+                    ),
+                    span: ty.span,
+                });
+            }
+        }
+        TypeExprKind::Member { object, name } => {
+            if matches!(&object.kind, TypeExprKind::Named(s) if s == "Self") {
+                if !associated_types.contains(name) {
+                    errors.push(LoweringError {
+                        message: format!(
+                            "protocol `{proto_name}` has no associated type `{name}`"
+                        ),
+                        span: ty.span,
+                    });
+                }
+            } else {
+                validate_protocol_type_expr(
+                    object,
+                    proto_name,
+                    type_parameters,
+                    associated_types,
+                    is_known_outer_type,
+                    errors,
+                );
+            }
+        }
+        TypeExprKind::Applied { name, arguments } => {
+            if let Some(rest) = name.strip_prefix("Self.") {
+                let assoc = rest.split('.').next().unwrap_or(rest);
+                if associated_types.contains(&assoc.to_owned()) {
+                    errors.push(LoweringError {
+                        message: format!(
+                            "associated type `Self.{assoc}` cannot take generic type arguments"
+                        ),
+                        span: ty.span,
+                    });
+                } else {
+                    errors.push(LoweringError {
+                        message: format!(
+                            "protocol `{proto_name}` has no associated type `{assoc}`"
+                        ),
+                        span: ty.span,
+                    });
+                }
+            } else if name != "Self"
+                && !type_parameters.contains(name)
+                && associated_types.contains(name)
+                && !is_known_outer_type(name)
+            {
+                errors.push(LoweringError {
+                    message: format!(
+                        "cannot refer to associated type `{name}` without `Self.`; use `Self.{name}` to refer to associated type `{name}`"
+                    ),
+                    span: ty.span,
+                });
+            }
+            for arg in arguments {
+                validate_protocol_type_expr(
+                    arg,
+                    proto_name,
+                    type_parameters,
+                    associated_types,
+                    is_known_outer_type,
+                    errors,
+                );
+            }
+        }
+        TypeExprKind::Qualified { owner, protocol } => {
+            validate_protocol_type_expr(
+                owner,
+                proto_name,
+                type_parameters,
+                associated_types,
+                is_known_outer_type,
+                errors,
+            );
+            validate_protocol_type_expr(
+                protocol,
+                proto_name,
+                type_parameters,
+                associated_types,
+                is_known_outer_type,
+                errors,
+            );
+        }
+        TypeExprKind::Tuple(types) | TypeExprKind::Union(types) => {
+            for inner in types {
+                validate_protocol_type_expr(
+                    inner,
+                    proto_name,
+                    type_parameters,
+                    associated_types,
+                    is_known_outer_type,
+                    errors,
+                );
+            }
+        }
+        TypeExprKind::Function {
+            receiver,
+            parameters,
+            result,
+        } => {
+            if let Some(recv) = receiver {
+                validate_protocol_type_expr(
+                    recv,
+                    proto_name,
+                    type_parameters,
+                    associated_types,
+                    is_known_outer_type,
+                    errors,
+                );
+            }
+            for param in parameters {
+                validate_protocol_type_expr(
+                    param,
+                    proto_name,
+                    type_parameters,
+                    associated_types,
+                    is_known_outer_type,
+                    errors,
+                );
+            }
+            validate_protocol_type_expr(
+                result,
+                proto_name,
+                type_parameters,
+                associated_types,
+                is_known_outer_type,
+                errors,
+            );
+        }
+        TypeExprKind::Nullable(inner) | TypeExprKind::List(inner) => {
+            validate_protocol_type_expr(
+                inner,
+                proto_name,
+                type_parameters,
+                associated_types,
+                is_known_outer_type,
+                errors,
+            );
+        }
+        TypeExprKind::Record(fields) => {
+            for field in fields {
+                validate_protocol_type_expr(
+                    &field.ty,
+                    proto_name,
+                    type_parameters,
+                    associated_types,
+                    is_known_outer_type,
+                    errors,
+                );
+            }
+        }
+        TypeExprKind::Unit => {}
+    }
+}
+
+fn find_bare_associated_type<'a>(
+    ty: &'a TypeExpr,
+    type_parameters: &[String],
+    associated_types: &[String],
+) -> Option<&'a str> {
+    match &ty.kind {
+        TypeExprKind::Named(ident) => {
+            (ident != "Self"
+                && !type_parameters.contains(ident)
+                && associated_types.contains(ident))
+            .then_some(ident.as_str())
+        }
+        TypeExprKind::Member { object, .. } => {
+            if matches!(&object.kind, TypeExprKind::Named(s) if s == "Self") {
+                None
+            } else {
+                find_bare_associated_type(object, type_parameters, associated_types)
+            }
+        }
+        TypeExprKind::Applied { name, arguments } => {
+            if name != "Self"
+                && !name.starts_with("Self.")
+                && !type_parameters.contains(name)
+                && associated_types.contains(name)
+            {
+                return Some(name.as_str());
+            }
+            arguments
+                .iter()
+                .find_map(|arg| find_bare_associated_type(arg, type_parameters, associated_types))
+        }
+        TypeExprKind::Qualified { owner, protocol } => {
+            find_bare_associated_type(owner, type_parameters, associated_types)
+                .or_else(|| find_bare_associated_type(protocol, type_parameters, associated_types))
+        }
+        TypeExprKind::Tuple(types) | TypeExprKind::Union(types) => types
+            .iter()
+            .find_map(|inner| find_bare_associated_type(inner, type_parameters, associated_types)),
+        TypeExprKind::Function {
+            receiver,
+            parameters,
+            result,
+        } => receiver
+            .as_deref()
+            .and_then(|recv| find_bare_associated_type(recv, type_parameters, associated_types))
+            .or_else(|| {
+                parameters.iter().find_map(|param| {
+                    find_bare_associated_type(param, type_parameters, associated_types)
+                })
+            })
+            .or_else(|| find_bare_associated_type(result, type_parameters, associated_types)),
+        TypeExprKind::Nullable(inner) | TypeExprKind::List(inner) => {
+            find_bare_associated_type(inner, type_parameters, associated_types)
+        }
+        TypeExprKind::Record(fields) => fields
+            .iter()
+            .find_map(|f| find_bare_associated_type(&f.ty, type_parameters, associated_types)),
+        TypeExprKind::Unit => None,
+    }
 }
