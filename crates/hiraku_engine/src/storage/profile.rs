@@ -62,6 +62,13 @@ static CACHE: std::sync::LazyLock<std::sync::Mutex<Option<ProfileCache>>> =
     std::sync::LazyLock::new(Default::default);
 static LOAD_GATE: std::sync::LazyLock<std::sync::Mutex<()>> =
     std::sync::LazyLock::new(Default::default);
+static BACKEND: std::sync::LazyLock<std::sync::Mutex<Option<(std::path::PathBuf, PlatformStorage)>>> =
+    std::sync::LazyLock::new(Default::default);
+
+pub(crate) fn clear_cache() {
+    *CACHE.lock().unwrap_or_else(|error| error.into_inner()) = None;
+    *BACKEND.lock().unwrap_or_else(|error| error.into_inner()) = None;
+}
 
 fn with_document<T>(
     store: PlatformStorage,
@@ -177,8 +184,6 @@ fn write_record(id: &str, value: HsonValue) -> Result<(), StorageError> {
 }
 
 pub(super) fn backend() -> PlatformStorage {
-    static BACKEND: std::sync::LazyLock<std::sync::Mutex<Option<(std::path::PathBuf, PlatformStorage)>>> =
-        std::sync::LazyLock::new(Default::default);
     let root = super::save_root_path();
     let mut backend = BACKEND.lock().unwrap_or_else(|error| error.into_inner());
     if let Some((cached_root, store)) = backend.as_ref()

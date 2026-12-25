@@ -1138,7 +1138,7 @@ pub(in crate::scene) fn stop_actor_clip_motion(commands: &mut Commands, actor_id
 
 /// Clears all multi-mode actor offscreen resources when restoring a `SceneSnapshot`
 /// or resetting a session.
-pub(in crate::scene) fn clear_multi_mode_actors_world(world: &mut World) {
+pub(crate) fn clear_multi_mode_actors_world(world: &mut World) {
     let mut command_queue = bevy::ecs::world::CommandQueue::default();
 
     if world.contains_resource::<VideoActorRuntime>()

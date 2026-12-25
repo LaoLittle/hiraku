@@ -204,6 +204,24 @@ pub(crate) struct HoldVisual {
     painted: Option<(f32, bool, f32)>,
 }
 
+pub(crate) fn clear_world(world: &mut World) {
+    if let Some(mut hold) = world.get_resource_mut::<TouchHold>() {
+        *hold = TouchHold::default();
+    }
+    let visual_entity = world
+        .get_resource_mut::<HoldVisual>()
+        .and_then(|mut visual| {
+            let entity = visual.entity.take();
+            *visual = HoldVisual::default();
+            entity
+        });
+    if let Some(entity) = visual_entity
+        && let Ok(entity_mut) = world.get_entity_mut(entity)
+    {
+        entity_mut.despawn();
+    }
+}
+
 fn paint(progress: f32, active: bool, glow: f32) -> Vec<u8> {
     let mut pixels = vec![0; IMAGE_SIZE * IMAGE_SIZE * 4];
     for y in 0..IMAGE_SIZE {

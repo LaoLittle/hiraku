@@ -116,6 +116,14 @@ pub(crate) fn revisions() -> [u64; 2] {
         .revisions
 }
 
+pub(crate) fn clear() {
+    let mut state = PREPARATIONS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    state.pending.clear();
+    state.errors.clear();
+}
+
 pub(crate) fn profile_record(id: &str, mode: ReadMode) -> Result<Option<HsonValue>, NativeError> {
     let store = profile::backend();
     if let Some(result) = profile::cached_record(&store, id) {

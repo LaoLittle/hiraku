@@ -78,7 +78,7 @@ pub(crate) struct SceneCommandContext<'w, 's> {
     pub(crate) waits: ResMut<'w, PendingWaits>,
     pub(crate) save_captures:
         Query<'w, 's, (), With<crate::scene::save_preview::PendingSlotMutation>>,
-    pub(crate) exit: Option<Res<'w, crate::runtime_control::ExitDrain>>,
+    pub(crate) exit: Option<ResMut<'w, crate::runtime_control::ExitDrain>>,
     pub(crate) stage_provenance: Option<ResMut<'w, crate::stage_inspect::StageProvenanceTable>>,
     pub(crate) stage_overrides: Option<ResMut<'w, crate::stage_inspect::StageOverrideState>>,
 }

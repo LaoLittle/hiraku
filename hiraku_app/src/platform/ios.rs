@@ -169,6 +169,7 @@ pub extern "C" fn hiraku_ios_create(
     }
 
     app.add_plugins(HirakuPluginGroup);
+    app.insert_resource(hiraku_engine::runtime_control::RuntimeExitPolicy::NotifyHost);
     app.add_plugins(crate::HirakuPresentationPlugin);
 
     if launcher_mode {
@@ -187,6 +188,8 @@ pub extern "C" fn hiraku_ios_create(
         app.insert_resource(crate::launcher::LauncherBridge::new(picker));
         app.insert_resource(crate::launcher::AppStage::Launcher);
         app.add_plugins(crate::launcher::HirakuLauncherPlugin);
+    } else {
+        app.add_plugins(crate::HirakuStandaloneExitPlugin);
     }
 
     let wrapper = WindowWrapper::new(IosWindowHandle {

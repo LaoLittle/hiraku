@@ -50,6 +50,50 @@ impl Plugin for HirakuRenderWakePlugin {
     }
 }
 
+/// Default host exit handler for standalone single-game executables: translates
+/// [`hiraku_engine::HirakuExit`] into [`AppExit::Success`] when the app is not
+/// running under [`launcher::HirakuLauncherPlugin`].
+///
+/// Commercial hosts that build a custom launcher or run SDK shutdown hooks around
+/// [`HirakuPresentationPlugin`] can omit this plugin and observe
+/// [`hiraku_engine::HirakuExit`] directly.
+pub struct HirakuStandaloneExitPlugin;
+
+impl Plugin for HirakuStandaloneExitPlugin {
+    fn build(&self, app: &mut App) {
+        app.add_message::<hiraku_engine::HirakuExit>()
+            .add_message::<AppExit>();
+        #[cfg(target_os = "android")]
+        app.add_systems(
+            Last,
+            forward_hiraku_exit_to_app_exit
+                .after(hiraku_engine::runtime_control::RuntimeExitSystems)
+                .before(android_exit)
+                .run_if(not_in_launcher_mode),
+        );
+        #[cfg(not(target_os = "android"))]
+        app.add_systems(
+            Last,
+            forward_hiraku_exit_to_app_exit
+                .after(hiraku_engine::runtime_control::RuntimeExitSystems)
+                .run_if(not_in_launcher_mode),
+        );
+    }
+}
+
+fn not_in_launcher_mode(stage: Option<Res<launcher::AppStage>>) -> bool {
+    stage.is_none()
+}
+
+fn forward_hiraku_exit_to_app_exit(
+    mut requests: MessageReader<hiraku_engine::HirakuExit>,
+    mut exit: MessageWriter<AppExit>,
+) {
+    if requests.read().count() > 0 {
+        exit.write(AppExit::Success);
+    }
+}
+
 impl Plugin for HirakuPresentationPlugin {
     fn build(&self, app: &mut App) {
         if !app.is_plugin_added::<HirakuRenderWakePlugin>() {
@@ -61,15 +105,26 @@ impl Plugin for HirakuPresentationPlugin {
             picking_mode: SpritePickingMode::BoundingBox,
         })
         .add_plugins(text_input::HirakuTextInputPlugin)
+        .init_resource::<display::DisplayHostState>()
         .init_resource::<shortcuts::CanvasMouse>()
         .init_resource::<hiraku_engine::input::shortcut::ClickModifiers>()
         .add_systems(First, shortcuts::flush.in_set(hiraku_engine::input::HirakuHostInput).run_if(launcher::in_game))
         .add_systems(PreUpdate, shortcuts::collect.after(bevy::input::InputSystems)
             .before(bridge_host_actions).before(bevy::picking::PickingSystems::Hover).run_if(launcher::in_game))
         .add_systems(Last, shortcuts::wake.run_if(launcher::in_game))
-        .add_systems(Update, present_hiraku_canvas)
-        .add_systems(Last, display::pointer.run_if(resource_exists::<hiraku_engine::UserSettings>))
-        .add_systems(PreUpdate, touch_capability::update.run_if(resource_exists::<hiraku_engine::UserSettings>))
+        .add_systems(Update, present_hiraku_canvas.run_if(launcher::in_game))
+        .add_systems(
+            Last,
+            display::pointer
+                .run_if(launcher::in_game)
+                .run_if(resource_exists::<hiraku_engine::UserSettings>),
+        )
+        .add_systems(
+            PreUpdate,
+            touch_capability::update
+                .run_if(launcher::in_game)
+                .run_if(resource_exists::<hiraku_engine::UserSettings>),
+        )
         .add_systems(First, touch::forward.in_set(hiraku_engine::input::HirakuHostInput).run_if(launcher::in_game))
         .add_systems(PreUpdate, (bridge_host_actions, bridge_device_presses)
             .chain().in_set(hiraku_engine::input::HirakuHostInput)
@@ -77,7 +132,9 @@ impl Plugin for HirakuPresentationPlugin {
             .run_if(launcher::in_game))
         .add_systems(
             Update,
-            display::apply_preferences.run_if(resource_exists::<hiraku_engine::UserSettings>),
+            display::apply_preferences
+                .run_if(launcher::in_game)
+                .run_if(resource_exists::<hiraku_engine::UserSettings>),
         );
 
         #[cfg(target_os = "android")]
@@ -132,9 +189,38 @@ pub fn build_app(config: RuntimeLaunchConfig) -> App {
     )
     .insert_resource(WinitSettings::desktop_app());
     app.add_plugins(HirakuPluginGroup);
+    app.insert_resource(hiraku_engine::runtime_control::RuntimeExitPolicy::NotifyHost);
     app.add_plugins(HirakuPresentationPlugin);
+    app.add_plugins(HirakuStandaloneExitPlugin);
 
     app
+}
+
+/// Tears down `hiraku_app`'s game presentation entities, resets game-only
+/// pointer/display host state, and restores primary window defaults for the launcher.
+pub(crate) fn teardown_presentation(world: &mut World) {
+    let entities: Vec<Entity> = world
+        .query_filtered::<Entity, Or<(
+            With<CanvasPresentation>,
+            With<CanvasBackdrop>,
+            With<PresentationCamera>,
+        )>>()
+        .iter(world)
+        .collect();
+    for entity in entities {
+        if let Ok(entity_mut) = world.get_entity_mut(entity) {
+            entity_mut.despawn();
+        }
+    }
+    if let Some(mut mouse) = world.get_resource_mut::<shortcuts::CanvasMouse>() {
+        *mouse = shortcuts::CanvasMouse::default();
+    }
+    if let Some(mut clicked) =
+        world.get_resource_mut::<hiraku_engine::input::shortcut::ClickModifiers>()
+    {
+        *clicked = hiraku_engine::input::shortcut::ClickModifiers::default();
+    }
+    display::reset_window_for_launcher(world);
 }
 
 fn bridge_host_actions(
@@ -873,6 +959,205 @@ mod tests {
             assert_eq!(sprite.image, canvas_image);
             assert_eq!(sprite.color, Color::WHITE);
             assert_eq!(*layer, RenderLayers::layer(PRESENTATION_LAYER));
+        }
+    }
+
+    #[test]
+    fn standalone_hiraku_exit_forwards_to_app_exit() {
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, HirakuStandaloneExitPlugin));
+
+        app.world_mut().write_message(hiraku_engine::HirakuExit);
+        app.update();
+
+        let exits: Vec<_> = app
+            .world_mut()
+            .resource_mut::<Messages<AppExit>>()
+            .drain()
+            .collect();
+        assert_eq!(exits, vec![AppExit::Success]);
+    }
+
+    #[test]
+    fn presentation_plugin_leaves_hiraku_exit_to_custom_host_while_window_close_exits() {
+        let mut app = App::new();
+        app.add_plugins((
+            MinimalPlugins,
+            bevy::window::WindowPlugin {
+                close_when_requested: false,
+                exit_condition: bevy::window::ExitCondition::DontExit,
+                ..default()
+            },
+            bevy::input::InputPlugin,
+            HirakuPresentationPlugin,
+        ))
+        .add_message::<hiraku_engine::HirakuExit>()
+        .add_message::<HirakuPointerInput>()
+        .add_message::<HirakuScrollInput>()
+        .add_message::<HirakuActionInput>()
+        .add_message::<hiraku_engine::input::HirakuTextInput>()
+        .init_resource::<hiraku_engine::input::HirakuTextFocus>();
+
+        // Custom commercial hosts omitting HirakuStandaloneExitPlugin must own HirakuExit.
+        app.world_mut().write_message(hiraku_engine::HirakuExit);
+        app.update();
+        assert!(
+            app.world().resource::<Messages<AppExit>>().is_empty(),
+            "HirakuPresentationPlugin must not unilaterally emit AppExit on HirakuExit"
+        );
+
+        // OS window close must still emit AppExit::Success.
+        let primary = app
+            .world_mut()
+            .query_filtered::<Entity, With<bevy::window::PrimaryWindow>>()
+            .single(app.world())
+            .expect("primary window");
+        app.world_mut()
+            .write_message(bevy::window::WindowCloseRequested { window: primary });
+        app.update();
+        let exits: Vec<_> = app
+            .world_mut()
+            .resource_mut::<Messages<AppExit>>()
+            .drain()
+            .collect();
+        assert_eq!(exits, vec![AppExit::Success]);
+    }
+
+    #[test]
+    fn presentation_is_gated_in_launcher_and_respawns_cleanly_after_teardown() {
+        let mut app = App::new();
+        app.init_resource::<Assets<Mesh>>()
+            .init_resource::<Assets<ColorMaterial>>()
+            .init_resource::<display::DisplayHostState>()
+            .init_resource::<shortcuts::CanvasMouse>()
+            .init_resource::<hiraku_engine::input::shortcut::ClickModifiers>()
+            .insert_resource(launcher::AppStage::Launcher)
+            .insert_resource(HirakuCanvas {
+                image: Handle::default(),
+                size: UVec2::new(1280, 720),
+            })
+            .add_systems(Update, present_hiraku_canvas.run_if(launcher::in_game));
+
+        app.update();
+        assert_eq!(
+            app.world_mut()
+                .query_filtered::<Entity, With<PresentationCamera>>()
+                .iter(app.world())
+                .count(),
+            0,
+            "PresentationCamera must not spawn while in AppStage::Launcher"
+        );
+
+        app.insert_resource(launcher::AppStage::Game);
+        app.update();
+        assert_eq!(
+            app.world_mut()
+                .query_filtered::<Entity, With<PresentationCamera>>()
+                .iter(app.world())
+                .count(),
+            1
+        );
+        assert_eq!(
+            app.world_mut()
+                .query_filtered::<Entity, With<CanvasPresentation>>()
+                .iter(app.world())
+                .count(),
+            1
+        );
+        assert_eq!(
+            app.world_mut()
+                .query_filtered::<Entity, With<CanvasBackdrop>>()
+                .iter(app.world())
+                .count(),
+            1
+        );
+
+        teardown_presentation(app.world_mut());
+        assert_eq!(
+            app.world_mut()
+                .query_filtered::<Entity, Or<(
+                    With<PresentationCamera>,
+                    With<CanvasPresentation>,
+                    With<CanvasBackdrop>,
+                )>>()
+                .iter(app.world())
+                .count(),
+            0
+        );
+
+        // Next game session re-spawns presentation cleanly.
+        app.update();
+        assert_eq!(
+            app.world_mut()
+                .query_filtered::<Entity, With<PresentationCamera>>()
+                .iter(app.world())
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn display_reset_restores_window_cursor_and_clears_cached_preferences() {
+        let mut app = App::new();
+        app.add_plugins((
+            MinimalPlugins,
+            bevy::window::WindowPlugin {
+                primary_window: Some(Window {
+                    title: "Game Title".to_string(),
+                    window_level: bevy::window::WindowLevel::AlwaysOnTop,
+                    ime_enabled: true,
+                    ..default()
+                }),
+                ..default()
+            },
+        ))
+        .init_resource::<display::DisplayHostState>()
+        .insert_resource(hiraku_engine::UserSettings {
+            fullscreen: true,
+            window_width: 1600,
+            window_height: 900,
+            ..default()
+        })
+        .add_systems(Update, display::apply_preferences);
+
+        app.update();
+
+        let primary = app
+            .world_mut()
+            .query_filtered::<Entity, With<bevy::window::PrimaryWindow>>()
+            .single(app.world())
+            .expect("primary window");
+        if let Some(mut cursor) = app
+            .world_mut()
+            .get_mut::<bevy::window::CursorOptions>(primary)
+        {
+            cursor.visible = false;
+        }
+
+        display::reset_window_for_launcher(app.world_mut());
+
+        let window = app.world().get::<Window>(primary).expect("primary window");
+        assert_eq!(window.title, "Hiraku");
+        assert_eq!(window.window_level, bevy::window::WindowLevel::Normal);
+        assert!(!window.ime_enabled);
+        if crate::platform::DISPLAY_PREFERENCES_AVAILABLE {
+            assert_eq!(window.mode, bevy::window::WindowMode::Windowed);
+        }
+        if let Some(cursor) = app.world().get::<bevy::window::CursorOptions>(primary) {
+            assert!(cursor.visible);
+        }
+
+        // Because DisplayHostState was cleared, re-running apply_preferences in a
+        // second game session with the same fullscreen preference applies it again.
+        app.update();
+        if crate::platform::DISPLAY_PREFERENCES_AVAILABLE {
+            let window = app.world().get::<Window>(primary).expect("primary window");
+            assert_eq!(
+                window.mode,
+                bevy::window::WindowMode::BorderlessFullscreen(
+                    bevy::window::MonitorSelection::Current
+                )
+            );
         }
     }
 }

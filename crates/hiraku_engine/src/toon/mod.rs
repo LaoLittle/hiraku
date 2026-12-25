@@ -141,6 +141,22 @@ struct ToonSource {
 #[derive(Component)]
 struct ToonOutlineLink(Entity);
 
+pub(crate) fn clear_world(world: &mut World) {
+    let companions: Vec<Entity> = world
+        .query::<&ToonOutlineLink>()
+        .iter(world)
+        .map(|link| link.0)
+        .collect();
+    for entity in companions {
+        if let Ok(entity_mut) = world.get_entity_mut(entity) {
+            entity_mut.despawn();
+        }
+    }
+    if let Some(mut cache) = world.get_resource_mut::<ToonCache>() {
+        cache.0.clear();
+    }
+}
+
 fn find_toon_root<'a>(
     entity: Entity,
     roots: &'a Query<&ToonSurfaceRoot>,

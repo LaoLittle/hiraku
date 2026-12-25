@@ -1050,15 +1050,24 @@ pub enum RuntimeExitPolicy {
     NotifyHost,
 }
 
-#[derive(Message, Clone, Copy, Debug)]
-pub struct RuntimeExitRequested;
+/// Emitted by the engine once a script- or UI-initiated `exit()` has finished
+/// draining storage durability (and optional suspend capture).
+#[derive(Message, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HirakuExit;
+
+pub use HirakuExit as RuntimeExitRequested;
 
 pub(crate) fn request_exit(
     policy: &RuntimeExitPolicy,
-    requests: &mut MessageWriter<RuntimeExitRequested>,
+    drain: Option<&mut ExitDrain>,
+    requests: &mut MessageWriter<HirakuExit>,
     application: &mut MessageWriter<AppExit>,
 ) {
-    requests.write(RuntimeExitRequested);
+    if let Some(drain) = drain {
+        drain.request_session_exit(*policy);
+        return;
+    }
+    requests.write(HirakuExit);
     if *policy == RuntimeExitPolicy::ExitApplication {
         application.write(AppExit::Success);
     }
@@ -1352,7 +1361,7 @@ pub(crate) fn install(app: &mut App) {
         .add_message::<TaggedRuntimeControl>()
         .add_message::<RuntimeStepFrame>()
         .add_message::<RuntimeProjectSwitchEvent>()
-        .add_message::<RuntimeExitRequested>()
+        .add_message::<HirakuExit>()
         .init_resource::<RuntimeExitPolicy>()
         .init_resource::<RuntimeControlStatus>()
         .init_resource::<HostSeekTarget>()
@@ -1377,6 +1386,25 @@ pub(crate) fn install(app: &mut App) {
                 .in_set(crate::RuntimePhase::Reconcile)
                 .before(crate::scene::update_builtin_ui_models),
         );
+}
+
+pub(crate) fn clear_session_world(world: &mut World) {
+    exit::clear_world(world);
+    if let Some(mut status) = world.get_resource_mut::<RuntimeControlStatus>() {
+        *status = RuntimeControlStatus::default();
+    }
+    if let Some(mut seek) = world.get_resource_mut::<HostSeekTarget>() {
+        *seek = HostSeekTarget::default();
+    }
+    if let Some(mut cache) = world.get_resource_mut::<HostCheckpointCache>() {
+        *cache = HostCheckpointCache::default();
+    }
+    if let Some(mut task) = world.get_resource_mut::<RestartTask>() {
+        *task = RestartTask::default();
+    }
+    if let Some(mut nav) = world.get_resource_mut::<PendingHostNavigationState>() {
+        nav.0 = None;
+    }
 }
 
 #[cfg(test)]
@@ -3311,7 +3339,7 @@ mod tests {
             mut requests: MessageWriter<RuntimeExitRequested>,
             mut exit: MessageWriter<AppExit>,
         ) {
-            request_exit(&policy, &mut requests, &mut exit);
+            request_exit(&policy, None, &mut requests, &mut exit);
         }
         for policy in [
             RuntimeExitPolicy::ExitApplication,

@@ -467,6 +467,18 @@ impl StageOverrideState {
 #[reflect(Default)]
 struct StageEditGizmoGroup;
 
+pub(crate) fn clear_world(world: &mut World) {
+    if let Some(mut snap) = world.get_resource_mut::<StageInspectSnapshot>() {
+        *snap = StageInspectSnapshot::default();
+    }
+    if let Some(mut table) = world.get_resource_mut::<StageProvenanceTable>() {
+        table.clear();
+    }
+    if let Some(mut overrides) = world.get_resource_mut::<StageOverrideState>() {
+        *overrides = StageOverrideState::default();
+    }
+}
+
 pub(crate) fn install(app: &mut App) {
     app.init_resource::<StageInspectSnapshot>()
         .init_resource::<HostPauseState>()

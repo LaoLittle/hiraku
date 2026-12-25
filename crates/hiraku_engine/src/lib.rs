@@ -26,7 +26,7 @@ mod redraw;
 pub use redraw::RuntimeRedrawDeadline;
 pub mod render;
 pub mod runtime_control;
-pub use runtime_control::SeekOutcome;
+pub use runtime_control::{HirakuExit, SeekOutcome};
 
 #[cfg(all(test, not(target_arch = "wasm32"), not(target_os = "android")))]
 mod runtime_benchmarks;
@@ -609,6 +609,7 @@ impl Plugin for HirakuPlugin {
             .init_asset_loader::<BytesAssetLoader>()
             .init_resource::<ProjectCanvasStatus>()
             .init_resource::<BootRuntimeState>()
+            .init_resource::<BootRuntimeCompileTask>()
             .add_systems(First, input::touch_hold::update
                 .run_if(runtime_initialized)
                 .after(bevy::time::TimeSystems)
@@ -660,24 +661,180 @@ pub fn publish_hdp_archive(
     storage_namespace: Option<String>,
     storage_root: Option<std::path::PathBuf>,
 ) -> Result<(), String> {
-    if let Some(root) = storage_root {
-        let _ = std::fs::create_dir_all(&root);
-        storage::set_storage_base_path(Some(root));
+    let store = world.resource::<HdpArchiveStore>().clone();
+    if store.is_ready() {
+        return Err("an HDP archive is already loaded".to_string());
+    }
+    if let Some(ref root) = storage_root {
+        let _ = std::fs::create_dir_all(root);
+        storage::set_storage_base_path(Some(root.clone()));
+    } else {
+        storage::set_storage_base_path(None);
     }
     let namespace = {
         let mut config = world.resource_mut::<RuntimeLaunchConfig>();
+        config.storage_root = storage_root;
         if let Some(ns) = storage_namespace {
             config.storage_namespace = ns;
         }
         config.storage_namespace.clone()
     };
     storage::initialize_runtime_storage_for_namespace(&namespace);
-    let store = world.resource::<HdpArchiveStore>().clone();
     store
         .publish(archive, archive_path)
         .map_err(|_| "an HDP archive is already loaded".to_string())?;
     world.write_message(bevy::window::RequestRedraw);
     Ok(())
+}
+
+fn clear_messages<M: bevy::ecs::message::Message>(world: &mut World) {
+    if let Some(mut messages) = world.get_resource_mut::<Messages<M>>() {
+        messages.clear();
+    }
+}
+
+/// Cleanly tears down an active Hiraku game session without touching host-owned
+/// entities (such as `PrimaryWindow` or launcher UI/cameras), returning the
+/// engine to deferred-HDP idle state so another (or the same) package can be
+/// published later via [`publish_hdp_archive`].
+pub fn unload_runtime_session(world: &mut World) {
+    scene::clear_session_world(world);
+    stage::clear_world(world);
+    toon::clear_world(world);
+    display::clear_world(world);
+    input::touch_hold::clear_world(world);
+    runtime_control::clear_session_world(world);
+    stage_inspect::clear_world(world);
+    effect::reading_hold::clear_world(world);
+
+    let engine_cameras: Vec<Entity> = world
+        .query_filtered::<
+            Entity,
+            Or<(
+                With<render::camera::WorldCamera>,
+                With<render::camera::WorldCamera3d>,
+            )>,
+        >()
+        .iter(world)
+        .collect();
+    for entity in engine_cameras {
+        if let Ok(entity_mut) = world.get_entity_mut(entity) {
+            entity_mut.despawn();
+        }
+    }
+
+    if let Some(mut gpu) = world.get_resource_mut::<effect::stage_composition::CompositionGpu>() {
+        gpu.clear();
+    }
+
+    world.remove_resource::<HirakuCanvas>();
+    world.remove_resource::<HirakuInputTarget>();
+    world.remove_resource::<HdpArchiveHandle>();
+    world.remove_resource::<input::HirakuKeyboardFocus>();
+    world.remove_resource::<input::HirakuGamepadNavigation>();
+
+    if let Some(mut runtime) = world.get_resource_mut::<ScriptRuntimeState>() {
+        *runtime = ScriptRuntimeState::default();
+    }
+    if let Some(mut boot) = world.get_resource_mut::<BootRuntimeState>() {
+        *boot = BootRuntimeState::default();
+    }
+    if let Some(mut boot_task) = world.get_resource_mut::<BootRuntimeCompileTask>() {
+        boot_task.0 = None;
+    }
+    if let Some(mut canvas_status) = world.get_resource_mut::<ProjectCanvasStatus>() {
+        *canvas_status = ProjectCanvasStatus::default();
+    }
+    if let Some(mut shared) = world.get_resource_mut::<SceneSharedState>() {
+        *shared = SceneSharedState::default();
+    }
+    if let Some(mut clear_color) = world.get_resource_mut::<ClearColor>() {
+        *clear_color = ClearColor(Color::BLACK);
+    }
+    if let Some(mut deps) = world.get_resource_mut::<dependencies::ScriptDependencies>() {
+        *deps = dependencies::ScriptDependencies::default();
+    }
+    if let Some(mut loading) = world.get_resource_mut::<dependencies::LoadingScreen>() {
+        *loading = dependencies::LoadingScreen::default();
+    }
+    if let Some(mut loads) = world.get_resource_mut::<HdpVolumeLoads>() {
+        *loads = HdpVolumeLoads::default();
+    }
+    if let Some(mut localization) = world.get_resource_mut::<localization::Localization>() {
+        *localization = localization::Localization::default();
+    }
+    if let Some(mut text_focus) = world.get_resource_mut::<input::HirakuTextFocus>() {
+        *text_focus = input::HirakuTextFocus::default();
+    }
+    if let Some(mut modifiers) = world.get_resource_mut::<input::shortcut::ClickModifiers>() {
+        *modifiers = input::shortcut::ClickModifiers::default();
+    }
+    if let Some(mut blend_space) = world.get_resource_mut::<BlendSpace>() {
+        *blend_space = BlendSpace::default();
+    }
+    if let Some(mut rendering) = world.get_resource_mut::<RenderingSettings>() {
+        *rendering = RenderingSettings::default();
+    }
+    if let Some(mut deadline) = world.get_resource_mut::<RuntimeRedrawDeadline>() {
+        *deadline = RuntimeRedrawDeadline::default();
+    }
+    if let Some(mut diag) = world.get_resource_mut::<memory::MemoryDiagnostics>() {
+        *diag = memory::MemoryDiagnostics::default();
+    }
+
+    let (asset_root, settings_path, default_startup_script) =
+        if let Some(mut config) = world.get_resource_mut::<RuntimeLaunchConfig>() {
+            let defaults = RuntimeLaunchConfig::default();
+            config.asset_mode = RuntimeAssetMode::Hdp;
+            config.defer_hdp_load = true;
+            config.settings_path = defaults.settings_path;
+            config.default_startup_script = defaults.default_startup_script;
+            config.window_title = defaults.window_title;
+            config.storage_namespace = defaults.storage_namespace;
+            config.storage_root = None;
+            config.initial_overlay = None;
+            config.canvas_size = defaults.canvas_size;
+            (
+                config.asset_root.clone(),
+                config.settings_path.clone(),
+                config.default_startup_script.clone(),
+            )
+        } else {
+            (
+                vfs::DEFAULT_ASSET_ROOT.to_string(),
+                vfs::DEFAULT_SETTINGS_PATH.to_string(),
+                vfs::DEFAULT_STARTUP_SCRIPT.to_string(),
+            )
+        };
+
+    if let Some(store) = world.get_resource::<HdpArchiveStore>().cloned() {
+        store.clear();
+        let fresh_vfs = vfs::HdpVfs::new_with_config_and_store(
+            std::path::PathBuf::from(asset_root),
+            settings_path,
+            default_startup_script,
+            store,
+        );
+        if let Some(mut vfs_res) = world.get_resource_mut::<VfsResource>() {
+            vfs_res.0 = Arc::new(fresh_vfs);
+        }
+    }
+
+    storage::reset_runtime_storage();
+
+    clear_messages::<input::HirakuPointerInput>(world);
+    clear_messages::<input::HirakuScrollInput>(world);
+    clear_messages::<input::HirakuActionInput>(world);
+    clear_messages::<input::HirakuTextInput>(world);
+    clear_messages::<ScriptResponseMessage>(world);
+    clear_messages::<scene::UiEffectMessage>(world);
+    clear_messages::<scene::widgets::UiCallbackRequest>(world);
+    clear_messages::<runtime_control::RuntimeControl>(world);
+    clear_messages::<runtime_control::TaggedRuntimeControl>(world);
+    clear_messages::<runtime_control::RuntimeStepFrame>(world);
+    clear_messages::<runtime_control::RuntimeProjectSwitchEvent>(world);
+    clear_messages::<stage_inspect::StageEditCommand>(world);
+    clear_messages::<stage_inspect::StagePickResult>(world);
 }
 
 fn register_runtime_frame(app: &mut App) {
@@ -971,7 +1128,10 @@ fn runtime_not_initialized(frontend: Option<Res<scene::FrontendState>>) -> bool 
 /// Wait for the package bootstrap on every platform; do not read the desktop
 /// filesystem in the presentation host or resize an already-created target.
 #[derive(Resource, Default)]
-struct ProjectCanvasStatus(Option<bool>);
+struct ProjectCanvasStatus(
+    Option<bool>,
+    Option<storage::StorageTask<vfs::PresentationSettings>>,
+);
 
 fn project_canvas_ready(status: Res<ProjectCanvasStatus>) -> bool {
     status.0 == Some(true)
@@ -983,12 +1143,11 @@ fn prepare_project_canvas(
     archives: Res<HdpArchiveStore>,
     mut config: ResMut<RuntimeLaunchConfig>,
     mut status: ResMut<ProjectCanvasStatus>,
-    mut task: Local<Option<storage::StorageTask<vfs::PresentationSettings>>>,
     mut redraw: redraw::Redraw,
     exit: Option<Res<runtime_control::ExitDrain>>,
 ) {
     if exit.is_some_and(|exit| exit.is_pending()) {
-        *task = None;
+        status.1 = None;
         status.0 = Some(false);
         return;
     }
@@ -998,19 +1157,19 @@ fn prepare_project_canvas(
     if config.asset_mode == RuntimeAssetMode::Hdp && !archives.is_ready() {
         return;
     }
-    if task.is_none() {
+    if status.1.is_none() {
         let vfs = vfs.clone();
-        *task = Some(storage::StorageTask::spawn(async move {
+        status.1 = Some(storage::StorageTask::spawn(async move {
             vfs.0.presentation_settings().map_err(|error| error.to_string())
         }));
         if !hiraku_storage::has_runtime_waker() { redraw.request(); }
         return;
     }
-    let Some(result) = task.as_mut().and_then(storage::StorageTask::take) else {
+    let Some(result) = status.1.as_mut().and_then(storage::StorageTask::take) else {
         if !hiraku_storage::has_runtime_waker() { redraw.request(); }
         return;
     };
-    *task = None;
+    status.1 = None;
     match result {
         Ok(settings) => {
             commands.insert_resource(settings.blend_space);
@@ -1193,6 +1352,11 @@ pub(crate) struct BootRuntimeState {
     pub(crate) finished: bool,
 }
 
+#[derive(Resource, Default)]
+struct BootRuntimeCompileTask(
+    Option<(String, storage::StorageTask<script::story::StoryProgram>)>,
+);
+
 /// Index the source snapshot and compile the startup entry off the frame thread.
 #[allow(clippy::too_many_arguments)]
 fn boot_runtime(
@@ -1201,24 +1365,26 @@ fn boot_runtime(
     mut dependencies: ResMut<dependencies::ScriptDependencies>,
     user_settings: Res<storage::UserSettings>,
     mut script_runtime: ResMut<ScriptRuntimeState>,
-    (mut host_seek, host_pause, control_status, mut boot_state): (
+    (mut host_seek, host_pause, control_status, mut boot_state, mut boot_task): (
         Option<ResMut<runtime_control::HostSeekTarget>>,
         Option<Res<stage_inspect::HostPauseState>>,
         Option<Res<runtime_control::RuntimeControlStatus>>,
         Option<ResMut<BootRuntimeState>>,
+        Option<ResMut<BootRuntimeCompileTask>>,
     ),
-    mut booted: Local<bool>,
-    mut compiling: Local<Option<(String, storage::StorageTask<script::story::StoryProgram>)>>,
+    mut fallback_booted: Local<bool>,
+    mut fallback_compiling: Local<Option<(String, storage::StorageTask<script::story::StoryProgram>)>>,
     mut redraw: redraw::Redraw,
 ) {
-    let finish_boot = |booted: &mut bool, boot_state: &mut Option<ResMut<BootRuntimeState>>| {
-        *booted = true;
-        if let Some(state) = boot_state.as_deref_mut() {
-            state.finished = true;
-        }
+    let finished = match boot_state.as_deref_mut() {
+        Some(state) => &mut state.finished,
+        None => &mut *fallback_booted,
     };
-    if *booted || boot_state.as_deref().is_some_and(|b| b.finished) {
-        *booted = true;
+    let compiling = match boot_task.as_deref_mut() {
+        Some(task) => &mut task.0,
+        None => &mut *fallback_compiling,
+    };
+    if *finished {
         return;
     }
     if script_runtime.story().is_some()
@@ -1227,7 +1393,7 @@ fn boot_runtime(
             .is_some_and(|s| s.restart != runtime_control::RestartState::Idle)
     {
         *compiling = None;
-        finish_boot(&mut booted, &mut boot_state);
+        *finished = true;
         return;
     }
     if compiling.is_none() {
@@ -1235,7 +1401,7 @@ fn boot_runtime(
             Ok(startup_script) => startup_script,
             Err(error) => {
                 crate::script::emit_script_diagnostic("failed to resolve startup script:", &error.to_string());
-                finish_boot(&mut booted, &mut boot_state);
+                *finished = true;
                 return;
             }
         };
@@ -1243,7 +1409,7 @@ fn boot_runtime(
             Ok(false) => return,
             Err(error) => {
                 crate::script::emit_script_diagnostic("failed to preload startup:", &error);
-                finish_boot(&mut booted, &mut boot_state);
+                *finished = true;
                 return;
             }
             Ok(true) => (),
@@ -1260,8 +1426,10 @@ fn boot_runtime(
         }
         return;
     };
-    let (startup_script, _) = compiling.take().expect("boot compile was polled");
-    finish_boot(&mut booted, &mut boot_state);
+    let Some((startup_script, _)) = compiling.take() else {
+        return;
+    };
+    *finished = true;
     let story = result.and_then(|program| {
         let mut story = StoryRuntime::new(program).map_err(|error| error.to_string())?;
         story
@@ -1373,6 +1541,204 @@ mod tests {
         app.update();
         assert_eq!(app.world().resource::<ScriptRuntimeState>().generation(), generation);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn deferred_hdp_publish_exit_unload_and_second_publish_roundtrip() {
+        const CHILD: &str = "HIRAKU_UNLOAD_TEST_CHILD";
+        const NAME: &str = "tests::deferred_hdp_publish_exit_unload_and_second_publish_roundtrip";
+        if std::env::var(CHILD).ok().as_deref() != Some(NAME) {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", NAME, "--nocapture", "--test-threads=1"])
+                .env(CHILD, NAME)
+                .status()
+                .expect("isolated unload roundtrip process");
+            assert!(status.success(), "isolated unload roundtrip process failed");
+            return;
+        }
+
+        use bevy::window::RequestRedraw;
+        use hiraku_hdp::{Archive, PackOptions, PackageBuilder};
+
+        #[derive(Component)]
+        struct HostOwnedEntity;
+
+        let build_archive = |settings: &str, startup: &str| {
+            let mut builder = PackageBuilder::new();
+            builder.add_file("settings.hson", settings.as_bytes()).unwrap();
+            builder.add_file("startup.hks", startup.as_bytes()).unwrap();
+            let packed = builder.build(PackOptions::default()).unwrap();
+            Arc::new(Archive::from_bytes(Arc::<[u8]>::from(packed.volumes[0].clone())).unwrap())
+        };
+
+        let storage_root_a =
+            std::env::temp_dir().join(format!("hiraku-unload-a-{}", uuid::Uuid::new_v4()));
+        let storage_root_b =
+            std::env::temp_dir().join(format!("hiraku-unload-b-{}", uuid::Uuid::new_v4()));
+        struct Cleanup(Vec<std::path::PathBuf>);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                for dir in &self.0 {
+                    let _ = std::fs::remove_dir_all(dir);
+                }
+            }
+        }
+        let _cleanup = Cleanup(vec![storage_root_a.clone(), storage_root_b.clone()]);
+
+        let mut app = App::new();
+        configure_runtime_app(
+            &mut app,
+            RuntimeLaunchConfig {
+                defer_hdp_load: true,
+                window_title: "Hiraku".into(),
+                ..RuntimeLaunchConfig::default()
+            },
+        );
+        app.add_plugins((
+            MinimalPlugins,
+            bevy::asset::AssetPlugin::default(),
+            bevy::image::ImagePlugin::default(),
+            bevy::mesh::MeshPlugin,
+            bevy::scene::ScenePlugin,
+            bevy::text::TextPlugin,
+            bevy::audio::AudioPlugin::default(),
+            bevy::picking::PickingPlugin,
+            bevy::picking::InteractionPlugin,
+        ))
+        .init_asset::<bevy::shader::Shader>()
+        .init_asset::<StandardMaterial>()
+        .init_asset::<AnimationGraph>()
+        .init_asset::<AnimationClip>()
+        .init_asset::<bevy::gltf::Gltf>()
+        .add_message::<RequestRedraw>()
+        .add_message::<bevy::picking::pointer::PointerInput>()
+        .add_plugins(HirakuPlugin)
+        .insert_resource(runtime_control::RuntimeExitPolicy::NotifyHost);
+
+        let host_entity = app.world_mut().spawn(HostOwnedEntity).id();
+        app.update();
+        assert!(!app.world().contains_resource::<scene::FrontendState>());
+        assert!(!app.world().resource::<HdpArchiveStore>().is_ready());
+
+        // 1. Publish Game A whose startup script calls `exit()`.
+        let archive_a = build_archive(
+            ".{ canvasSize: (800, 600) }",
+            "exit()\n",
+        );
+        let weak_a = Arc::downgrade(&archive_a);
+        publish_hdp_archive(
+            app.world_mut(),
+            archive_a,
+            "game_a.hdp".into(),
+            Some("game-a".into()),
+            Some(storage_root_a.clone()),
+        )
+        .expect("publish Game A");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut saw_hiraku_exit = false;
+        let mut saw_game_a_canvas = false;
+        while !saw_hiraku_exit {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "Game A never booted and emitted HirakuExit"
+            );
+            app.update();
+            if let Some(canvas) = app.world().get_resource::<HirakuCanvas>()
+                && canvas.size == UVec2::new(800, 600)
+            {
+                saw_game_a_canvas = true;
+            }
+            if !app.world().resource::<Messages<HirakuExit>>().is_empty() {
+                saw_hiraku_exit = true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(saw_game_a_canvas, "Game A must create canvas with its authored dimensions");
+        assert!(
+            app.world().resource::<Messages<AppExit>>().is_empty(),
+            "NotifyHost must not emit AppExit on script exit()"
+        );
+        assert!(
+            app.world().contains_resource::<scene::FrontendState>(),
+            "Game A must have initialized runtime before exiting"
+        );
+        app.world_mut().resource_mut::<Messages<HirakuExit>>().clear();
+
+        // 2. Unload Game A cleanly.
+        unload_runtime_session(app.world_mut());
+        assert!(
+            app.world().get_entity(host_entity).is_ok(),
+            "unload_runtime_session must preserve host-owned entities"
+        );
+        assert!(
+            !app.world().resource::<HdpArchiveStore>().is_ready(),
+            "HdpArchiveStore must be cleared"
+        );
+        assert!(
+            weak_a.upgrade().is_none(),
+            "Game A archive handle must be dropped by unload_runtime_session"
+        );
+        assert!(
+            !app.world().contains_resource::<scene::FrontendState>(),
+            "runtime_initialized must be false after unload"
+        );
+        assert!(!app.world().contains_resource::<HirakuCanvas>());
+        assert!(!app.world().contains_resource::<storage::UserSettings>());
+        assert!(app.world().resource::<RuntimeLaunchConfig>().defer_hdp_load);
+        assert_eq!(
+            app.world().resource::<RuntimeLaunchConfig>().asset_mode,
+            RuntimeAssetMode::Hdp
+        );
+        let remaining_cameras = app
+            .world_mut()
+            .query_filtered::<Entity, With<render::camera::WorldCamera>>()
+            .iter(app.world())
+            .count();
+        assert_eq!(remaining_cameras, 0, "engine WorldCamera must be despawned");
+
+        // Running idle frames after unload must keep the engine uninitialized and panic-free.
+        app.update();
+        app.update();
+        assert!(!app.world().contains_resource::<scene::FrontendState>());
+
+        // 3. Publish Game B with different canvas size and script; verify it boots cleanly!
+        let archive_b = build_archive(
+            ".{ canvasSize: (1024, 768) }",
+            "log(\"game-b-booted\")\n",
+        );
+        publish_hdp_archive(
+            app.world_mut(),
+            archive_b,
+            "game_b.hdp".into(),
+            Some("game-b".into()),
+            Some(storage_root_b.clone()),
+        )
+        .expect("publish Game B after unload");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while app.world().resource::<ScriptRuntimeState>().story().is_none() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "Game B never booted after unload_runtime_session"
+            );
+            app.update();
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(
+            app.world().resource::<HirakuCanvas>().size,
+            UVec2::new(1024, 768),
+            "Game B must use its own canvas dimensions"
+        );
+        assert_eq!(
+            app.world()
+                .resource::<ScriptRuntimeState>()
+                .current_script
+                .as_deref(),
+            Some("hdp://main.hdp/startup.hks")
+        );
+        assert!(app.world().get_entity(host_entity).is_ok());
     }
 }
 

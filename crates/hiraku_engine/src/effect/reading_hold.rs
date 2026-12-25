@@ -9,6 +9,12 @@ use crate::{effect::stage_composition::{FrozenStage, StageCompositionPass, Stage
 #[extract_app(RenderApp)]
 struct Hold(Option<RuntimeGeneration>);
 
+pub(crate) fn clear_world(world: &mut World) {
+    if let Some(mut hold) = world.get_resource_mut::<Hold>() {
+        *hold = Hold::default();
+    }
+}
+
 pub(crate) fn install(app: &mut App) {
     if app.get_sub_app(RenderApp).is_none() { return; }
     app.init_resource::<Hold>().add_plugins(ExtractResourcePlugin::<Hold>::default())

@@ -592,6 +592,10 @@ pub(crate) fn bridge_virtual_pointers(
             retire_touch_pointer(pointer, &mut pointers, &mut commands);
             gestures.remove(&pointer);
         });
+        for (_, (_, entity)) in pointers.drain() {
+            commands.entity(entity).try_insert(RetiredTouchPointer(false));
+        }
+        gestures.clear();
         input.clear();
         scrolls.clear();
         return;

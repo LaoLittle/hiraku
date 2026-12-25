@@ -113,6 +113,13 @@ struct SlotCache {
 static SLOT_CACHES: std::sync::LazyLock<std::sync::Mutex<BTreeMap<PathBuf, SlotCache>>> =
     std::sync::LazyLock::new(Default::default);
 
+pub(crate) fn clear_cache() {
+    SLOT_CACHES
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clear();
+}
+
 fn with_slot_cache<T>(
     root: &Path,
     apply: impl FnOnce(&mut SlotCache) -> Result<T, StorageError>,

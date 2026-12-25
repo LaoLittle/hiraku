@@ -207,6 +207,17 @@ pub(crate) struct LauncherState {
 }
 
 impl LauncherState {
+    pub(crate) fn reset_transient(&mut self) {
+        self.active_menu = None;
+        self.log_viewer = None;
+        self.error_message = None;
+        self.drag_hovering = false;
+        self.long_press = None;
+        self.suppress_next_click_for = None;
+        self.touch_scroll = TouchScrollState::default();
+        self.dirty = false;
+    }
+
     pub(crate) fn reload_library(&mut self, images: &mut Assets<Image>) {
         self.entries = scan_library(&library_dir());
         self.icon_handles.clear();
@@ -282,25 +293,70 @@ fn ui_font(size: f32, weight: FontWeight) -> TextFont {
     }
 }
 
-pub(crate) fn setup_launcher(
-    mut commands: Commands,
-    mut images: ResMut<Assets<Image>>,
-    #[allow(unused_variables, unused_mut)] mut fonts: ResMut<Assets<Font>>,
-    #[allow(unused_variables, unused_mut)] mut bundled_font: ResMut<LauncherBundledFont>,
-    mut state: ResMut<LauncherState>,
-    insets: Res<SafeAreaInsets>,
-    windows: Query<&Window, With<PrimaryWindow>>,
-) {
+pub(crate) fn setup_launcher(world: &mut World) {
+    // Ensure re-entry never duplicates the launcher camera or root UI tree.
+    let stale: Vec<Entity> = world
+        .query_filtered::<Entity, Or<(With<LauncherRoot>, With<LauncherCamera>)>>()
+        .iter(world)
+        .collect();
+    for entity in stale {
+        if let Ok(entity_mut) = world.get_entity_mut(entity) {
+            entity_mut.despawn();
+        }
+    }
+
     #[cfg(target_os = "ios")]
-    ensure_ios_bundled_font(&mut fonts, &mut bundled_font);
+    if world.contains_resource::<LauncherBundledFont>() {
+        world.resource_scope(|world, mut bundled_font: Mut<LauncherBundledFont>| {
+            if let Some(mut fonts) = world.get_resource_mut::<Assets<Font>>() {
+                ensure_ios_bundled_font(&mut fonts, &mut bundled_font);
+            }
+        });
+    }
 
-    let icons = LauncherIcons::load(&mut images);
-    commands.insert_resource(icons.clone());
+    let icons = if let Some(existing) = world.get_resource::<LauncherIcons>() {
+        existing.clone()
+    } else if let Some(mut images) = world.get_resource_mut::<Assets<Image>>() {
+        let loaded = LauncherIcons::load(&mut images);
+        world.insert_resource(loaded.clone());
+        loaded
+    } else {
+        return;
+    };
 
-    state.reload_library(&mut images);
-    state.applied_insets = *insets;
-    state.dirty = false;
+    let insets = world
+        .get_resource::<SafeAreaInsets>()
+        .copied()
+        .unwrap_or_default();
 
+    if world.contains_resource::<LauncherState>() {
+        world.resource_scope(|world, mut state: Mut<LauncherState>| {
+            if let Some(mut images) = world.get_resource_mut::<Assets<Image>>() {
+                state.reload_library(&mut images);
+            }
+            state.applied_insets = insets;
+            state.dirty = false;
+        });
+    }
+
+    let content_size = content_viewport_size_from_world(world, insets);
+
+    if world.contains_resource::<LauncherState>() {
+        world.resource_scope(|world, state: Mut<LauncherState>| {
+            let mut commands = world.commands();
+            spawn_launcher_shell(&mut commands, &state, &icons, insets, content_size);
+        });
+        world.flush();
+    }
+}
+
+fn spawn_launcher_shell(
+    commands: &mut Commands,
+    state: &LauncherState,
+    icons: &LauncherIcons,
+    insets: SafeAreaInsets,
+    content_size: Vec2,
+) {
     let layer = RenderLayers::layer(LAUNCHER_LAYER);
     commands.spawn((
         LauncherCamera,
@@ -321,7 +377,7 @@ pub(crate) fn setup_launcher(
                 width: percent(100.0),
                 height: percent(100.0),
                 flex_direction: FlexDirection::Column,
-                padding: insets_rect(*insets),
+                padding: insets_rect(insets),
                 ..default()
             },
             BackgroundColor(BG_ROOT),
@@ -343,8 +399,20 @@ pub(crate) fn setup_launcher(
         .id();
     commands.entity(root).add_child(host);
 
-    let content_size = content_viewport_size(&windows, *insets);
-    build_launcher_content(&mut commands, host, &state, &icons, *insets, content_size);
+    build_launcher_content(commands, host, state, icons, insets, content_size);
+}
+
+fn content_viewport_size_from_world(world: &mut World, insets: SafeAreaInsets) -> Vec2 {
+    let win = world
+        .query_filtered::<&Window, With<PrimaryWindow>>()
+        .iter(world)
+        .next()
+        .map(|w| Vec2::new(w.width(), w.height()))
+        .unwrap_or(Vec2::new(1280.0, 720.0));
+    Vec2::new(
+        (win.x - insets.left.max(0.0) - insets.right.max(0.0)).max(1.0),
+        (win.y - insets.top.max(0.0) - insets.bottom.max(0.0)).max(1.0),
+    )
 }
 
 fn content_viewport_size(
@@ -373,11 +441,7 @@ pub(crate) fn teardown_launcher(world: &mut World) {
         }
     }
     if let Some(mut state) = world.get_resource_mut::<LauncherState>() {
-        state.active_menu = None;
-        state.log_viewer = None;
-        state.long_press = None;
-        state.drag_hovering = false;
-        state.dirty = false;
+        state.reset_transient();
     }
 }
 

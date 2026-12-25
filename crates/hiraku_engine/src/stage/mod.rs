@@ -150,6 +150,34 @@ pub struct StageRoot;
 #[derive(Component, Debug)]
 pub struct StageAnchor(pub String);
 
+pub(crate) fn clear_world(world: &mut World) {
+    let mut to_despawn = Vec::new();
+    if let Some(mut runtime) = world.get_resource_mut::<runtime::StageRuntime>() {
+        if let Some(root) = runtime.root.take() {
+            to_despawn.push(root);
+        }
+        *runtime = runtime::StageRuntime::default();
+    }
+    to_despawn.extend(
+        world
+            .query_filtered::<
+                Entity,
+                Or<(
+                    With<StageRoot>,
+                    With<runtime::StageSurface>,
+                    With<runtime::StageLightMarker>,
+                )>,
+            >()
+            .iter(world),
+    );
+    for entity in to_despawn {
+        if let Ok(entity_mut) = world.get_entity_mut(entity) {
+            entity_mut.despawn();
+        }
+    }
+    views::clear_world(world);
+}
+
 impl StageDefinition {
     /// Instantiate only spatial data. Rendering continues through the embedding
     /// application's presentation camera; presets do not create view instances.

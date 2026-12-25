@@ -395,3 +395,223 @@ fn ui_text_font(ui_fonts: &UiFonts, font_size: f32) -> TextFont {
         TextFont::from_font_size(font_size).with_font(ui_fonts.regular.clone()),
     )
 }
+
+fn despawn_entities(world: &mut World, entities: impl IntoIterator<Item = Entity>) {
+    for entity in entities {
+        if let Ok(entity_mut) = world.get_entity_mut(entity) {
+            entity_mut.despawn();
+        }
+    }
+}
+
+pub(crate) fn clear_session_world(world: &mut World) {
+    speech::stop_playback(world);
+    if let Some(mut video) = world.get_resource_mut::<VideoPlayer>() {
+        video.stop_all();
+    }
+    actor_dispatch::clear_multi_mode_actors_world(world);
+    if let Some(mut video_rt) = world.get_resource_mut::<actor_video::VideoActorRuntime>() {
+        *video_rt = actor_video::VideoActorRuntime::default();
+    }
+    if let Some(mut gltf_rt) = world.get_resource_mut::<actor_gltf::GltfActorRuntime>() {
+        *gltf_rt = actor_gltf::GltfActorRuntime::default();
+    }
+    if let Some(mut pool) = world.get_resource_mut::<actor_video::OffscreenLayerPool>() {
+        *pool = actor_video::OffscreenLayerPool::default();
+    }
+    if let Some(mut layered_rt) = world.get_resource_mut::<actor_layered_motion::LayeredMotionRuntime>() {
+        *layered_rt = actor_layered_motion::LayeredMotionRuntime::default();
+    }
+    save_preview::clear_world(world);
+    screen_ui::printer_visibility::clear(world);
+
+    let mut to_despawn = Vec::new();
+    if let Some(mut stage) = world.remove_resource::<StageState>() {
+        to_despawn.extend(stage.background.take());
+        to_despawn.extend(stage.overlay.take());
+        to_despawn.extend(stage.transition.take());
+        to_despawn.extend(stage.screen_effect.take());
+        to_despawn.extend(stage.character_roots.drain().map(|(_, entity)| entity));
+        to_despawn.extend(stage.sprites.drain().map(|(_, entity)| entity));
+        to_despawn.extend(stage.bgm.take());
+        to_despawn.extend(stage.held_bgm.take());
+        to_despawn.extend(stage.music_channels.into_values());
+        to_despawn.extend(stage.held_music.into_values());
+    }
+    if let Some(mut voice) = world.remove_resource::<VoiceState>() {
+        if let Some(active) = voice.active.take() {
+            to_despawn.push(active.entity);
+        }
+        to_despawn.extend(voice.concurrent.drain().map(|(entity, _)| entity));
+    }
+    if let Some(mut screens) = world.remove_resource::<ScreenUiState>() {
+        to_despawn.extend(screens.active_root.take());
+        to_despawn.extend(screens.handoff_root.take());
+        if let Some(pending) = screens.pending_root.take() {
+            to_despawn.push(pending.entity);
+            to_despawn.extend(pending.previous);
+        }
+        to_despawn.extend(screens.stale_roots.drain(..).map(|stale| stale.entity));
+        to_despawn.extend(screens.stack.drain(..).map(|(root, _)| root));
+    }
+    if let Some(mut overlays) = world.remove_resource::<OverlayUiState>() {
+        to_despawn.extend(overlays.roots.drain().map(|(_, entity)| entity));
+        to_despawn.extend(overlays.retiring.drain().map(|(_, entity)| entity));
+    }
+
+    // Sweep remaining engine-owned stage, picture, effect, and wait entities.
+    to_despawn.extend(
+        world
+            .query_filtered::<
+                Entity,
+                Or<(
+                    With<BackgroundLayer>,
+                    With<OverlayMarker>,
+                    With<SpriteActor>,
+                    With<CharacterRoot>,
+                    With<crate::render::camera::World3dObject>,
+                    With<RuleTransitionPlayer>,
+                    With<CustomScreenEffectPlayer>,
+                    With<pictures::PictureEntity>,
+                )>,
+            >()
+            .iter(world),
+    );
+    to_despawn.extend(
+        world
+            .query_filtered::<
+                Entity,
+                Or<(
+                    With<video_pictures::VideoPicture>,
+                    With<curtain::CurtainWait>,
+                    With<effect_wait::SceneEffectWait>,
+                    With<picture_ready::PictureReadyWait>,
+                    With<character_composite::CompositeDisplayMarker>,
+                    With<actor_video::VideoActorCamera>,
+                    With<actor_gltf::GltfActorCamera>,
+                    With<actor_gltf::GltfActorLight>,
+                )>,
+            >()
+            .iter(world),
+    );
+    to_despawn.extend(
+        world
+            .query_filtered::<Entity, With<actor_gltf::GltfDecoratedSurface>>()
+            .iter(world),
+    );
+
+    // Sweep remaining engine-owned audio sinks and controllers.
+    to_despawn.extend(
+        world
+            .query_filtered::<
+                Entity,
+                Or<(
+                    With<audio_runtime::BgmChannel>,
+                    With<audio_runtime::BgmPrelude>,
+                    With<audio_runtime::VoiceChannel>,
+                    With<audio_runtime::PendingVoice>,
+                    With<audio_runtime::GuideChannel>,
+                    With<audio_runtime::SfxChannel>,
+                    With<audio_runtime::NamedSfxChannel>,
+                    With<audio_runtime::AudioFade>,
+                )>,
+            >()
+            .iter(world),
+    );
+    to_despawn.extend(
+        world
+            .query_filtered::<
+                Entity,
+                Or<(
+                    With<audio_runtime::SfxEnvelope>,
+                    With<audio_runtime::AudioFadeGroup>,
+                    With<audio_runtime::SfxCompletion>,
+                    With<story_loops::StoryLoop>,
+                    With<screen_ui::UiSoundOwner>,
+                    With<bevy::audio::AudioPlayer<crate::audio::EngineAudioSource>>,
+                    With<bevy::audio::AudioPlayer<crate::audio::PreludeLoopAudio>>,
+                    With<bevy::audio::AudioPlayer<crate::audio::tempo::VoiceAudio>>,
+                )>,
+            >()
+            .iter(world),
+    );
+
+    // Sweep remaining engine-owned UI roots, overlays, and loading screens.
+    to_despawn.extend(
+        world
+            .query_filtered::<
+                Entity,
+                Or<(
+                    With<ScreenUiRoot>,
+                    With<ChoiceUi>,
+                    With<DialogueRoot>,
+                    With<DialogueAdvanceSurface>,
+                    With<PauseMenuRoot>,
+                    With<loading::LoadingUi>,
+                    With<crate::dependencies::LoadingScreenRoot>,
+                )>,
+            >()
+            .iter(world),
+    );
+    to_despawn.extend(
+        world
+            .query_filtered::<
+                Entity,
+                Or<(
+                    With<ui_visuals::ClosingOverlay>,
+                    With<screen_ui::OverlayOperationWait>,
+                    With<screen_ui::OverlayOperationOwner>,
+                )>,
+            >()
+            .iter(world),
+    );
+
+    despawn_entities(world, to_despawn);
+
+    // Remove per-session resources created by setup_frontend / setup_stage.
+    world.remove_resource::<FrontendState>();
+    world.remove_resource::<UiFonts>();
+    world.remove_resource::<UiStyle>();
+    world.remove_resource::<TextureCatalog>();
+    world.remove_resource::<crate::effect::catalog::EffectCatalog>();
+    world.remove_resource::<AudioCatalog>();
+    world.remove_resource::<MovieCatalog>();
+    world.remove_resource::<TermCatalog>();
+    world.remove_resource::<CharacterCatalog>();
+    world.remove_resource::<UserSettings>();
+    world.remove_resource::<crate::vfs::settings::PrinterSettings>();
+    world.remove_resource::<DialogueState>();
+    world.remove_resource::<DialogueHistoryState>();
+    world.remove_resource::<SceneChoiceState>();
+    world.remove_resource::<PendingWaits>();
+    world.remove_resource::<CameraShakeState>();
+    world.remove_resource::<CameraState>();
+    world.remove_resource::<CameraTweenState>();
+    world.remove_resource::<AnimationState>();
+    world.remove_resource::<PendingAnimationCancels>();
+    world.remove_resource::<PendingScriptCommands>();
+    world.remove_resource::<PendingCharacterShows>();
+
+    // Reset plugin-initialized scene resources.
+    if let Some(mut prep) = world.get_resource_mut::<frontend::FrontendPreparation>() {
+        *prep = frontend::FrontendPreparation::Idle;
+    }
+    if let Some(mut waits) = world.get_resource_mut::<PendingMovieWaits>() {
+        *waits = PendingMovieWaits::default();
+    }
+    if let Some(mut owners) = world.get_resource_mut::<effect_wait::SceneEffectOwners>() {
+        *owners = effect_wait::SceneEffectOwners::default();
+    }
+    if let Some(mut ff) = world.get_resource_mut::<playback::FastForward>() {
+        *ff = playback::FastForward::default();
+    }
+    if let Some(mut clock) = world.get_resource_mut::<Time<clock::SceneClock>>() {
+        *clock = Time::<clock::SceneClock>::default();
+    }
+    if let Some(mut selection) = world.get_resource_mut::<focus::Selection>() {
+        *selection = focus::Selection::default();
+    }
+    if let Some(mut models) = world.get_resource_mut::<UiModels>() {
+        *models = UiModels::default();
+    }
+}

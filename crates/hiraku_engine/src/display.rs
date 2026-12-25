@@ -48,6 +48,25 @@ pub(crate) fn install(app: &mut App) {
         .add_systems(PostUpdate, fit_ui_viewport.before(bevy::ui::UiSystems::Layout));
 }
 
+pub(crate) fn clear_world(world: &mut World) {
+    if let Some(ext) = world.remove_resource::<ExtendedCanvas>() {
+        for entity in [ext.camera, ext.sprite] {
+            if let Ok(entity_mut) = world.get_entity_mut(entity) {
+                entity_mut.despawn();
+            }
+        }
+    }
+    let cameras: Vec<Entity> = world
+        .query_filtered::<Entity, With<CompositeCamera>>()
+        .iter(world)
+        .collect();
+    for entity in cameras {
+        if let Ok(entity_mut) = world.get_entity_mut(entity) {
+            entity_mut.despawn();
+        }
+    }
+}
+
 fn update_aspect(
     mut commands: Commands, settings: Res<UserSettings>, mut output: ResMut<HirakuCanvas>,
     extended: Option<Res<ExtendedCanvas>>, mut images: ResMut<Assets<Image>>,

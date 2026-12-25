@@ -74,6 +74,14 @@ pub(crate) fn set_storage_base_path(path: Option<PathBuf>) {
     }
 }
 
+pub(crate) fn reset_runtime_storage() {
+    set_storage_base_path(None);
+    profile::clear_cache();
+    slots::clear_cache();
+    ui_queries::clear();
+    hiraku_storage::initialize_runtime("", Vec::new());
+}
+
 pub(crate) fn storage_base_path() -> PathBuf {
     if let Ok(guard) = ACTIVE_STORAGE_BASE.read()
         && let Some(path) = guard.as_ref()

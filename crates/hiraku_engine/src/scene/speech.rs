@@ -64,6 +64,21 @@ impl DialogueSpeech {
     pub(crate) fn stop(&mut self) { self.request = Request::Stop; }
 }
 
+pub(crate) fn stop_playback(world: &mut World) {
+    #[cfg(any(target_vendor = "apple", windows, target_os = "linux", target_arch = "wasm32"))]
+    if let Some(mut player) = world.get_non_send_mut::<Player>() {
+        if player.active
+            && let Some(device) = &mut player.device
+        {
+            device.stop();
+        }
+        player.active = false;
+        player.last_recording = None;
+    }
+    #[cfg(not(any(target_vendor = "apple", windows, target_os = "linux", target_arch = "wasm32")))]
+    let _ = world;
+}
+
 pub(crate) fn install(app: &mut App) {
     // Unsupported embeddings keep the capability false; no synthesized audio,
     // process, or save-state callback is installed there.

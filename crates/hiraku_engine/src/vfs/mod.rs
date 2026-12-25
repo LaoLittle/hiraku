@@ -2,7 +2,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Component, Path, PathBuf},
     sync::{
-        Arc, OnceLock,
+        Arc, OnceLock, RwLock,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -107,41 +107,74 @@ struct HdpArchiveState {
 }
 
 #[derive(Resource, Clone, Debug, Default)]
-pub(crate) struct HdpArchiveStore(Arc<OnceLock<Arc<HdpArchiveState>>>);
+pub(crate) struct HdpArchiveStore(Arc<RwLock<Option<Arc<HdpArchiveState>>>>);
 
 impl HdpArchiveStore {
-    pub(crate) fn resident_bytes(&self) -> usize {
+    fn state(&self) -> Option<Arc<HdpArchiveState>> {
         self.0
-            .get()
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    pub(crate) fn resident_bytes(&self) -> usize {
+        self.state()
             .map_or(0, |state| state.archive.resident_bytes())
     }
+
     pub(crate) fn publish(
         &self,
         archive: Arc<Archive>,
         archive_path: PathBuf,
     ) -> Result<(), Arc<Archive>> {
+        let mut slot = self
+            .0
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if slot.is_some() {
+            return Err(archive);
+        }
         let volume_count = archive.index().volume_count as usize;
-        self.0
-            .set(Arc::new(HdpArchiveState {
-                archive,
-                archive_path,
-                requested: (0..volume_count).map(|_| AtomicBool::new(false)).collect(),
-                available: (0..volume_count).map(|_| Event::new()).collect(),
-                failures: (0..volume_count).map(|_| OnceLock::new()).collect(),
-            }))
-            .map_err(|state| state.archive.clone())
+        *slot = Some(Arc::new(HdpArchiveState {
+            archive,
+            archive_path,
+            requested: (0..volume_count).map(|_| AtomicBool::new(false)).collect(),
+            available: (0..volume_count).map(|_| Event::new()).collect(),
+            failures: (0..volume_count).map(|_| OnceLock::new()).collect(),
+        }));
+        Ok(())
+    }
+
+    pub(crate) fn clear(&self) {
+        let previous = self
+            .0
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(state) = previous {
+            for (volume, failure) in state.failures.iter().enumerate() {
+                let _ = failure.set("HDP archive unloaded".to_string());
+                if let Some(event) = state.available.get(volume) {
+                    event.notify(usize::MAX);
+                }
+            }
+            drop(state);
+        }
     }
 
     fn archive(&self) -> Option<Arc<Archive>> {
-        self.0.get().map(|state| state.archive.clone())
+        self.state().map(|state| state.archive.clone())
     }
 
     pub(crate) fn is_ready(&self) -> bool {
-        self.archive().is_some()
+        self.0
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_some()
     }
 
     pub(crate) fn requested_volumes(&self) -> Vec<(u32, PathBuf)> {
-        let Some(state) = self.0.get() else {
+        let Some(state) = self.state() else {
             return Vec::new();
         };
         state
@@ -162,7 +195,7 @@ impl HdpArchiveStore {
     }
 
     pub(crate) fn provide_volume(&self, volume: u32, bytes: Arc<[u8]>) -> Result<(), HdpError> {
-        let state = self.0.get().ok_or(HdpError::MissingVolume(volume))?;
+        let state = self.state().ok_or(HdpError::MissingVolume(volume))?;
         state.archive.provide_volume(volume, bytes)?;
         if let Some(event) = state.available.get(volume as usize) {
             event.notify(usize::MAX);
@@ -171,7 +204,7 @@ impl HdpArchiveStore {
     }
 
     pub(crate) fn fail_volume(&self, volume: u32, message: String) {
-        let Some(state) = self.0.get() else {
+        let Some(state) = self.state() else {
             return;
         };
         if let Some(failure) = state.failures.get(volume as usize) {
@@ -184,8 +217,7 @@ impl HdpArchiveStore {
 
     async fn wait_for_volume(&self, volume: u32) -> Result<(), VfsError> {
         let state = self
-            .0
-            .get()
+            .state()
             .ok_or_else(|| VfsError::NotFound("HDP archive".into()))?;
         let requested = state
             .requested
@@ -1432,5 +1464,49 @@ mod tests {
             split_hdp_asset_path("hdp://dir\\..\\main.hdp\\effects\\sub\\..\\c.wesl"),
             Some(("main.hdp".to_string(), "effects/c.wesl".to_string()))
         );
+    }
+
+    #[test]
+    fn archive_store_clear_releases_archive_and_allows_republish() {
+        let build_archive = |payload: &[u8]| {
+            let mut builder = PackageBuilder::new();
+            builder.add_file("data.txt", payload).unwrap();
+            let package = builder.build(PackOptions::default()).unwrap();
+            Arc::new(Archive::from_bytes(Arc::<[u8]>::from(package.volumes[0].clone())).unwrap())
+        };
+
+        let store = HdpArchiveStore::default();
+        let vfs = HdpVfs::new_with_config_and_store(
+            "assets",
+            DEFAULT_SETTINGS_PATH,
+            DEFAULT_STARTUP_SCRIPT,
+            store.clone(),
+        );
+
+        let archive_a = build_archive(b"game-a");
+        let weak_a = Arc::downgrade(&archive_a);
+        store
+            .publish(archive_a, PathBuf::from("game_a.hdp"))
+            .expect("initial publish must succeed");
+        assert!(store.is_ready());
+        assert_eq!(vfs.read_bytes("hdp://main.hdp/data.txt").unwrap(), b"game-a");
+
+        // Double publish must fail while occupied.
+        let archive_dup = build_archive(b"dup");
+        assert!(store.publish(archive_dup, PathBuf::from("dup.hdp")).is_err());
+
+        // Clear immediately drops the stored archive handle.
+        store.clear();
+        assert!(!store.is_ready());
+        assert!(weak_a.upgrade().is_none(), "clear must drop Arc<Archive>");
+        assert!(vfs.read_bytes("hdp://main.hdp/data.txt").is_err());
+
+        // Subsequent publish succeeds and serves the new archive.
+        let archive_b = build_archive(b"game-b");
+        store
+            .publish(archive_b, PathBuf::from("game_b.hdp"))
+            .expect("republish after clear must succeed");
+        assert!(store.is_ready());
+        assert_eq!(vfs.read_bytes("hdp://main.hdp/data.txt").unwrap(), b"game-b");
     }
 }

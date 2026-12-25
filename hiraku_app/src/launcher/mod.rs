@@ -276,7 +276,10 @@ impl Plugin for HirakuLauncherPlugin {
         if !app.world().contains_resource::<LauncherBridge>() {
             app.init_resource::<LauncherBridge>();
         }
-        app.init_resource::<PendingLaunch>()
+        app.insert_resource(hiraku_engine::runtime_control::RuntimeExitPolicy::NotifyHost)
+            .add_message::<hiraku_engine::HirakuExit>()
+            .add_message::<RequestRedraw>()
+            .init_resource::<PendingLaunch>()
             .init_resource::<ui::LauncherState>()
             .init_resource::<ui::LauncherBundledFont>();
 
@@ -300,6 +303,12 @@ impl Plugin for HirakuLauncherPlugin {
                 )
                     .chain()
                     .run_if(in_launcher),
+            )
+            .add_systems(
+                Last,
+                handle_launcher_hiraku_exit
+                    .after(hiraku_engine::runtime_control::RuntimeExitSystems)
+                    .run_if(in_game),
             );
     }
 }
@@ -532,5 +541,376 @@ fn execute_pending_launch(world: &mut World) {
             }
             world.write_message(RequestRedraw);
         }
+    }
+}
+
+fn handle_launcher_hiraku_exit(
+    world: &mut World,
+    mut cursor: Local<bevy::ecs::message::MessageCursor<hiraku_engine::HirakuExit>>,
+) {
+    let triggered = world
+        .get_resource::<Messages<hiraku_engine::HirakuExit>>()
+        .is_some_and(|messages| cursor.read(messages).count() > 0);
+    if !triggered {
+        return;
+    }
+    return_to_launcher(world);
+}
+
+fn return_to_launcher(world: &mut World) {
+    crate::teardown_presentation(world);
+    hiraku_engine::unload_runtime_session(world);
+    world.insert_resource(ClearColor(Color::BLACK));
+    world.insert_resource(AppStage::Launcher);
+    if let Some(mut pending) = world.get_resource_mut::<PendingLaunch>() {
+        pending.0 = None;
+    }
+    if let Some(mut state) = world.get_resource_mut::<ui::LauncherState>() {
+        state.reset_transient();
+    }
+    ui::setup_launcher(world);
+    world.write_message(RequestRedraw);
+    if let Some(mut latch) =
+        world.get_resource_mut::<crate::platform::ios_bridge::IosRedrawLatch>()
+    {
+        latch.arm_warmup(3);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use bevy::window::{CursorOptions, PrimaryWindow, WindowCloseRequested, WindowLevel};
+    use hiraku_engine::input::{
+        HirakuActionInput, HirakuPointerInput, HirakuScrollInput, HirakuTextFocus, HirakuTextInput,
+    };
+    use hiraku_hdp::{PackOptions, PackageBuilder};
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "hiraku-launcher-exit-{tag}-{}-{stamp}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write_test_hdp(dir: &std::path::Path, file_name: &str, id: &str, name: &str) -> PathBuf {
+        let mut builder = PackageBuilder::new();
+        let settings = format!(r#".{{ name: "{name}", id: "{id}" }}"#);
+        builder
+            .add_file("settings.hson", settings.as_bytes())
+            .unwrap();
+        builder
+            .add_file("startup.hks", b"label start:\n    exit()\n")
+            .unwrap();
+        let pkg = builder.build(PackOptions::default()).unwrap();
+        let path = dir.join(file_name);
+        std::fs::write(&path, &pkg.volumes[0]).unwrap();
+        path
+    }
+
+    fn build_headless_launcher_app(insets: SafeAreaInsets) -> App {
+        let mut app = App::new();
+        let config = hiraku_engine::RuntimeLaunchConfig {
+            defer_hdp_load: true,
+            window_title: "Hiraku".to_string(),
+            ..Default::default()
+        };
+        hiraku_engine::configure_runtime_app(&mut app, config);
+        app.add_plugins((
+            MinimalPlugins,
+            bevy::transform::TransformPlugin,
+            bevy::asset::AssetPlugin::default(),
+            bevy::window::WindowPlugin {
+                close_when_requested: false,
+                exit_condition: bevy::window::ExitCondition::DontExit,
+                primary_window: Some(Window {
+                    title: "Hiraku".to_string(),
+                    ..default()
+                }),
+                ..default()
+            },
+            bevy::input::InputPlugin,
+            bevy::picking::DefaultPickingPlugins,
+            bevy::image::ImagePlugin::default(),
+            bevy::text::TextPlugin,
+            bevy::ui::UiPlugin,
+            crate::platform::ios_bridge::IosWindowBridgePlugin,
+        ))
+        .init_asset::<TextureAtlasLayout>()
+        .init_resource::<Assets<Mesh>>()
+        .init_resource::<Assets<ColorMaterial>>()
+        .add_message::<HirakuPointerInput>()
+        .add_message::<HirakuScrollInput>()
+        .add_message::<HirakuActionInput>()
+        .add_message::<HirakuTextInput>()
+        .init_resource::<HirakuTextFocus>()
+        .insert_resource(insets)
+        .insert_resource(LauncherBridge::new(Some(Arc::new(|_| Ok(())))))
+        .insert_resource(AppStage::Launcher)
+        .add_plugins((
+            crate::HirakuPresentationPlugin,
+            crate::HirakuStandaloneExitPlugin,
+            HirakuLauncherPlugin,
+        ));
+        app
+    }
+
+    #[test]
+    fn launcher_hiraku_exit_unloads_restores_window_remounts_ui_and_allows_second_launch() {
+        let root = temp_dir("roundtrip");
+        let unique_a = format!("test_exit_a_{}", std::process::id());
+        let unique_b = format!("test_exit_b_{}", std::process::id());
+        let hdp_a = write_test_hdp(&root, "game_a.hdp", &unique_a, "Game A");
+        let hdp_b = write_test_hdp(&root, "game_b.hdp", &unique_b, "Game B");
+
+        let insets = SafeAreaInsets {
+            top: 20.0,
+            right: 44.0,
+            bottom: 21.0,
+            left: 44.0,
+        };
+        let mut app = build_headless_launcher_app(insets);
+
+        // Startup runs and mounts Launcher UI cleanly.
+        app.update();
+        assert_eq!(
+            *app.world()
+                .resource::<hiraku_engine::runtime_control::RuntimeExitPolicy>(),
+            hiraku_engine::runtime_control::RuntimeExitPolicy::NotifyHost
+        );
+        assert_eq!(*app.world().resource::<AppStage>(), AppStage::Launcher);
+        assert_eq!(
+            app.world_mut()
+                .query_filtered::<Entity, With<ui::LauncherCamera>>()
+                .iter(app.world())
+                .count(),
+            1
+        );
+        assert_eq!(
+            app.world_mut()
+                .query_filtered::<Entity, With<ui::LauncherRoot>>()
+                .iter(app.world())
+                .count(),
+            1
+        );
+        assert_eq!(
+            app.world_mut()
+                .query_filtered::<Entity, With<crate::PresentationCamera>>()
+                .iter(app.world())
+                .count(),
+            0
+        );
+
+        // Launch Game A through PendingLaunch.
+        app.world_mut().resource_mut::<PendingLaunch>().0 =
+            Some(LaunchTarget::DirectPackage(PickedHdp::Paths {
+                display_name: "game_a.hdp".to_string(),
+                volumes: vec![hdp_a],
+            }));
+        app.update();
+        assert_eq!(*app.world().resource::<AppStage>(), AppStage::Game);
+        assert_eq!(
+            app.world_mut()
+                .query_filtered::<Entity, Or<(With<ui::LauncherCamera>, With<ui::LauncherRoot>)>>()
+                .iter(app.world())
+                .count(),
+            0
+        );
+
+        // Simulate active game presentation + window/cursor/ClearColor mutations.
+        app.insert_resource(hiraku_engine::HirakuCanvas {
+            image: Handle::default(),
+            size: UVec2::new(1280, 720),
+        });
+        app.insert_resource(ClearColor(Color::srgb(0.8, 0.2, 0.1)));
+        let primary = app
+            .world_mut()
+            .query_filtered::<Entity, With<PrimaryWindow>>()
+            .single(app.world())
+            .expect("primary window");
+        {
+            let mut win = app.world_mut().get_mut::<Window>(primary).unwrap();
+            win.title = "Game A".to_string();
+            win.window_level = WindowLevel::AlwaysOnTop;
+            win.ime_enabled = true;
+        }
+        if let Some(mut cursor) = app.world_mut().get_mut::<CursorOptions>(primary) {
+            cursor.visible = false;
+        }
+        {
+            let mut state = app.world_mut().resource_mut::<ui::LauncherState>();
+            state.drag_hovering = true;
+            state.error_message = Some("stale".to_string());
+        }
+        app.update();
+        assert_eq!(
+            app.world_mut()
+                .query_filtered::<Entity, With<crate::PresentationCamera>>()
+                .iter(app.world())
+                .count(),
+            1
+        );
+        assert_eq!(
+            app.world_mut()
+                .query_filtered::<Entity, With<crate::CanvasPresentation>>()
+                .iter(app.world())
+                .count(),
+            1
+        );
+        assert_eq!(
+            app.world_mut()
+                .query_filtered::<Entity, With<crate::CanvasBackdrop>>()
+                .iter(app.world())
+                .count(),
+            1
+        );
+
+        // Drain initial iOS warmup frames and clear RequestRedraw before HirakuExit.
+        while app
+            .world_mut()
+            .resource_mut::<crate::platform::ios_bridge::IosRedrawLatch>()
+            .consume_should_continue()
+        {}
+        let mut redraw_cursor = bevy::ecs::message::MessageCursor::<RequestRedraw>::default();
+        let _ = redraw_cursor
+            .read(app.world().resource::<Messages<RequestRedraw>>())
+            .count();
+
+        // Emit HirakuExit (simulating script exit() after ExitDrain completes).
+        app.world_mut().write_message(hiraku_engine::HirakuExit);
+        app.update();
+
+        // 1. Must NOT emit AppExit in launcher mode.
+        assert!(
+            app.world().resource::<Messages<AppExit>>().is_empty(),
+            "HirakuExit in launcher mode must return to launcher instead of exiting the app"
+        );
+        // 2. Game presentation & runtime session unloaded.
+        assert_eq!(
+            app.world_mut()
+                .query_filtered::<Entity, Or<(
+                    With<crate::PresentationCamera>,
+                    With<crate::CanvasPresentation>,
+                    With<crate::CanvasBackdrop>,
+                )>>()
+                .iter(app.world())
+                .count(),
+            0
+        );
+        assert!(
+            !app.world().contains_resource::<hiraku_engine::HirakuCanvas>(),
+            "unload_runtime_session must remove HirakuCanvas"
+        );
+        // 3. Window, cursor, and ClearColor restored.
+        let win = app.world().get::<Window>(primary).unwrap();
+        assert_eq!(win.title, "Hiraku");
+        assert_eq!(win.window_level, WindowLevel::Normal);
+        assert!(!win.ime_enabled);
+        if let Some(cursor) = app.world().get::<CursorOptions>(primary) {
+            assert!(cursor.visible);
+        }
+        assert_eq!(app.world().resource::<ClearColor>().0, Color::BLACK);
+        // 4. AppStage switched back to Launcher and transient state reset.
+        assert_eq!(*app.world().resource::<AppStage>(), AppStage::Launcher);
+        let state = app.world().resource::<ui::LauncherState>();
+        assert!(state.active_menu.is_none());
+        assert!(state.error_message.is_none());
+        assert!(!state.drag_hovering);
+        // 5. Launcher UI re-mounted cleanly without duplication, preserving SafeAreaInsets & LauncherBridge.
+        assert_eq!(
+            app.world_mut()
+                .query_filtered::<Entity, With<ui::LauncherCamera>>()
+                .iter(app.world())
+                .count(),
+            1
+        );
+        assert_eq!(
+            app.world_mut()
+                .query_filtered::<Entity, With<ui::LauncherRoot>>()
+                .iter(app.world())
+                .count(),
+            1
+        );
+        assert_eq!(*app.world().resource::<SafeAreaInsets>(), insets);
+        assert!(app.world().contains_resource::<LauncherBridge>());
+        let root_node = app
+            .world_mut()
+            .query_filtered::<&Node, With<ui::LauncherRoot>>()
+            .single(app.world())
+            .expect("launcher root node");
+        assert_eq!(root_node.padding.top, px(insets.top));
+        assert_eq!(root_node.padding.left, px(insets.left));
+        // 6. Reactive redraw and iOS latch armed.
+        assert!(
+            redraw_cursor
+                .read(app.world().resource::<Messages<RequestRedraw>>())
+                .count()
+                > 0
+        );
+        assert!(
+            app.world_mut()
+                .resource_mut::<crate::platform::ios_bridge::IosRedrawLatch>()
+                .consume_should_continue()
+        );
+
+        // Launch Game B cleanly after returning to Launcher!
+        app.world_mut().resource_mut::<PendingLaunch>().0 =
+            Some(LaunchTarget::DirectPackage(PickedHdp::Paths {
+                display_name: "game_b.hdp".to_string(),
+                volumes: vec![hdp_b],
+            }));
+        app.update();
+        assert_eq!(*app.world().resource::<AppStage>(), AppStage::Game);
+        assert!(
+            app.world()
+                .resource::<ui::LauncherState>()
+                .error_message
+                .is_none(),
+            "second game launch after return-to-launcher must succeed without error"
+        );
+        assert_eq!(
+            app.world_mut()
+                .query_filtered::<Entity, Or<(With<ui::LauncherCamera>, With<ui::LauncherRoot>)>>()
+                .iter(app.world())
+                .count(),
+            0
+        );
+
+        // Presentation re-spawns cleanly for Game B.
+        app.insert_resource(hiraku_engine::HirakuCanvas {
+            image: Handle::default(),
+            size: UVec2::new(1920, 1080),
+        });
+        app.update();
+        assert_eq!(
+            app.world_mut()
+                .query_filtered::<Entity, With<crate::PresentationCamera>>()
+                .iter(app.world())
+                .count(),
+            1
+        );
+
+        // OS window close still emits AppExit::Success even in launcher mode.
+        app.world_mut()
+            .write_message(WindowCloseRequested { window: primary });
+        app.update();
+        let exits: Vec<_> = app
+            .world_mut()
+            .resource_mut::<Messages<AppExit>>()
+            .drain()
+            .collect();
+        assert_eq!(exits, vec![AppExit::Success]);
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(library::game_data_dir(&unique_a));
+        let _ = std::fs::remove_dir_all(library::game_data_dir(&unique_b));
     }
 }

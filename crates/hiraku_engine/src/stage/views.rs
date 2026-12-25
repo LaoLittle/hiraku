@@ -42,6 +42,30 @@ impl StageViews {
     }
 }
 
+pub(super) fn clear_world(world: &mut World) {
+    let mut to_despawn = Vec::new();
+    if let Some(mut rendered) = world.get_resource_mut::<StageViews>() {
+        if let Some(root) = rendered.root.take() {
+            to_despawn.push(root);
+        }
+        for (_, entities) in std::mem::take(&mut rendered.views) {
+            to_despawn.push(entities.camera);
+            to_despawn.push(entities.surface);
+        }
+        *rendered = StageViews::default();
+    }
+    to_despawn.extend(
+        world
+            .query_filtered::<Entity, Or<(With<ViewCamera>, With<ViewSurface>)>>()
+            .iter(world),
+    );
+    for entity in to_despawn {
+        if let Ok(entity_mut) = world.get_entity_mut(entity) {
+            entity_mut.despawn();
+        }
+    }
+}
+
 pub(crate) fn sync(
     mut commands: Commands,
     shared: Res<crate::state::SceneSharedState>,

@@ -355,6 +355,7 @@ pub(crate) fn process_script_commands(mut redraw: crate::redraw::Redraw, mut ctx
     let mut app_exit = ctx.app_exit;
     let exit_policy = ctx.exit_policy;
     let mut exit_requests = ctx.exit_requests;
+    let mut exit_drain = ctx.exit;
     let asset_server = ctx.asset_server;
     let images = render_assets.images;
     let vfs = ctx.vfs;
@@ -1552,9 +1553,15 @@ pub(crate) fn process_script_commands(mut redraw: crate::redraw::Redraw, mut ctx
             ScriptCommand::Runtime(RuntimeCommand::Exit) => {
                 crate::runtime_control::request_exit(
                     &exit_policy,
+                    exit_drain.as_deref_mut(),
                     &mut exit_requests,
                     &mut app_exit,
                 );
+                if exit_drain.as_ref().is_some_and(|exit| exit.is_pending()) {
+                    redraw.request();
+                    pending_script_commands.clear();
+                    return;
+                }
             }
             ScriptCommand::Runtime(RuntimeCommand::Navigate {
                 request: navigation,

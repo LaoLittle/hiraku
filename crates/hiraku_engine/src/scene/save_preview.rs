@@ -24,6 +24,31 @@ impl SavePreview {
     }
 }
 
+pub(crate) fn clear_world(world: &mut World) {
+    let mut to_despawn = Vec::new();
+    if let Some(mut preview) = world.get_resource_mut::<SavePreview>() {
+        if let Some(capture) = preview.capture.take() {
+            to_despawn.push(capture);
+        }
+        *preview = SavePreview::default();
+    }
+    if let Some(mut queue) = world.get_resource_mut::<SlotMutationQueue>() {
+        to_despawn.extend(queue.0.drain(..));
+    }
+    let mut query = world.query::<(Entity, &mut PendingSlotMutation)>();
+    for (entity, mut pending) in query.iter_mut(world) {
+        if let Some(screenshot) = pending.cancel() {
+            to_despawn.push(screenshot);
+        }
+        to_despawn.push(entity);
+    }
+    for entity in to_despawn {
+        if let Ok(entity_mut) = world.get_entity_mut(entity) {
+            entity_mut.despawn();
+        }
+    }
+}
+
 pub(crate) fn capture(commands: &mut Commands, canvas: &crate::HirakuCanvas, preview: &mut SavePreview) {
     if let Some(previous) = preview.capture.take() {
         commands.entity(previous).try_despawn();
