@@ -276,6 +276,7 @@ fn init_pipeline(
         TextureFormat::Bgra8Unorm,
         TextureFormat::Rgba16Float,
     ] {
+        let srgb_blend = !format.is_srgb() && format != TextureFormat::Rgba16Float;
         for stage in 0..4 {
             pipelines.insert(
                 (format, stage, default_shader.id()),
@@ -287,6 +288,7 @@ fn init_pipeline(
                         shader: default_shader.clone(),
                         shader_defs: vec![
                             bevy::shader::ShaderDefVal::Bool("HIRAKU_MATERIAL".into(), false),
+                            bevy::shader::ShaderDefVal::Bool("HIRAKU_SRGB_BLEND".into(), srgb_blend),
                             bevy::shader::ShaderDefVal::UInt("EFFECT_BINDING_GROUP".into(), 0),
                             bevy::shader::ShaderDefVal::UInt("EFFECT_STAGE".into(), stage),
                         ],
@@ -327,6 +329,7 @@ fn prepare_custom_pipelines(
             };
             let shader = &effect.shader.shader;
             let format = target.main_texture_format();
+            let srgb_blend = !format.is_srgb() && format != TextureFormat::Rgba16Float;
             let key = (format, stage, shader.id());
             if pipeline.pipelines.contains_key(&key) {
                 continue;
@@ -339,6 +342,7 @@ fn prepare_custom_pipelines(
                     shader: shader.clone(),
                     shader_defs: vec![
                         bevy::shader::ShaderDefVal::Bool("HIRAKU_MATERIAL".into(), false),
+                        bevy::shader::ShaderDefVal::Bool("HIRAKU_SRGB_BLEND".into(), srgb_blend),
                         bevy::shader::ShaderDefVal::UInt("EFFECT_BINDING_GROUP".into(), 0),
                         bevy::shader::ShaderDefVal::UInt("EFFECT_STAGE".into(), stage),
                     ],

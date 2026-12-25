@@ -2,7 +2,8 @@
 //!
 //! Covers the full `hiraku_engine::vfs::settings` and `hiraku_engine::storage::UserSettings`
 //! schema (`name`, `id`, `icon`, `canvasSize`, `startup` / `boot.startup`, asset directories,
-//! `keyboardFocus`, `gamepadNavigation`, `printer`, `localization`, and `userPreferences`),
+//! `keyboardFocus`, `gamepadNavigation`, `printer`, `blendSpace`, `rendering`, `localization`,
+//! and `userPreferences`),
 //! while preserving any unknown keys inside `userPreferences`, `userPreferences.reading`, and
 //! the root map losslessly across parse -> edit -> serialize round trips.
 
@@ -287,6 +288,7 @@ pub struct ProjectSettingsDocument {
     pub keyboard_focus: bool,
     pub gamepad_navigation: GamepadNavigationDoc,
     pub printer: PrinterSettingsDoc,
+    pub blend_space: hiraku_engine::BlendSpace,
     pub rendering: hiraku_engine::RenderingSettings,
     pub localization: Option<LocalizationDoc>,
     pub user_preferences: UserPreferencesDoc,
@@ -359,6 +361,11 @@ impl ProjectSettingsDocument {
         let keyboard_focus = take_opt_bool(&mut data, "keyboardFocus")?.unwrap_or(false);
         let gamepad_navigation = parse_gamepad_navigation(data.shift_remove("gamepadNavigation"))?;
         let printer = parse_printer(data.shift_remove("printer"))?;
+        let blend_space = match data.shift_remove("blendSpace") {
+            None => hiraku_engine::BlendSpace::default(),
+            Some(val) => hson::from_value::<hiraku_engine::BlendSpace>(val)
+                .map_err(|e| format!("Invalid `blendSpace`: {e}"))?,
+        };
         let rendering = match data.shift_remove("rendering") {
             None => hiraku_engine::RenderingSettings::default(),
             Some(val) => hson::from_value::<hiraku_engine::RenderingSettings>(val)
@@ -390,6 +397,7 @@ impl ProjectSettingsDocument {
             keyboard_focus,
             gamepad_navigation,
             printer,
+            blend_space,
             rendering,
             localization,
             user_preferences,
@@ -530,6 +538,13 @@ impl ProjectSettingsDocument {
                 self.printer.hide_duration_ms
             ));
             out.push_str("    },\n");
+        }
+
+        if !self.blend_space.is_default() {
+            out.push_str(&format!(
+                "    blendSpace: .{},\n",
+                self.blend_space.as_str()
+            ));
         }
 
         if !self.rendering.is_default() {
@@ -1399,5 +1414,77 @@ mod tests {
             }],
         };
         assert!(bad_csv.validate().is_err());
+    }
+
+    #[test]
+    fn blend_space_parses_symbol_and_string_forms_omits_linear_default_and_round_trips_srgb() {
+        use hiraku_engine::BlendSpace;
+
+        // Default when omitted is `BlendSpace::Linear`, and serializing omits `blendSpace`.
+        let default_doc = ProjectSettingsDocument::parse(".{ name: \"Linear Game\" }").unwrap();
+        assert_eq!(default_doc.blend_space, BlendSpace::Linear);
+        let default_hson = default_doc.to_hson();
+        assert!(
+            !default_hson.contains("blendSpace"),
+            "default BlendSpace::Linear must be omitted from settings.hson: {default_hson}"
+        );
+
+        // Explicit `.linear`, `BlendSpace.linear`, and `"linear"` parse to `BlendSpace::Linear` and omit on serialize.
+        for src in [
+            ".{ blendSpace: .linear }",
+            ".{ blendSpace: BlendSpace.linear }",
+            ".{ blendSpace: \"linear\" }",
+        ] {
+            let doc = ProjectSettingsDocument::parse(src).unwrap();
+            assert_eq!(doc.blend_space, BlendSpace::Linear, "source: {src}");
+            assert!(
+                !doc.extra.contains_key("blendSpace"),
+                "`blendSpace` must not leak into `extra`"
+            );
+            let emitted = doc.to_hson();
+            assert!(
+                !emitted.contains("blendSpace"),
+                "explicit Linear should normalize to clean omitted default: {emitted}"
+            );
+            assert_eq!(ProjectSettingsDocument::parse(&emitted).unwrap(), doc);
+        }
+
+        // `.srgb`, `BlendSpace.srgb`, and `"srgb"` parse to `BlendSpace::Srgb` and emit idiomatic `blendSpace: .srgb,`.
+        for src in [
+            ".{ blendSpace: .srgb }",
+            ".{ blendSpace: BlendSpace.srgb }",
+            ".{ blendSpace: \"srgb\" }",
+        ] {
+            let doc = ProjectSettingsDocument::parse(src).unwrap();
+            assert_eq!(doc.blend_space, BlendSpace::Srgb, "source: {src}");
+            assert!(
+                !doc.extra.contains_key("blendSpace"),
+                "`blendSpace` must not leak into `extra`"
+            );
+            let emitted = doc.to_hson();
+            assert!(
+                emitted.contains("    blendSpace: .srgb,\n"),
+                "expected idiomatic `blendSpace: .srgb,` in:\n{emitted}"
+            );
+            let reparsed = ProjectSettingsDocument::parse(&emitted)
+                .expect("emitted `blendSpace: .srgb,` must round-trip cleanly");
+            assert_eq!(reparsed, doc);
+        }
+
+        // Unknown or wrong-typed `blendSpace` values are rejected cleanly.
+        for invalid in [
+            ".{ blendSpace: .gamma22 }",
+            ".{ blendSpace: \"SRGB\" }",
+            ".{ blendSpace: true }",
+            ".{ blendSpace: 1 }",
+            ".{ blendSpace: null }",
+        ] {
+            let err = ProjectSettingsDocument::parse(invalid)
+                .expect_err(&format!("expected error for `{invalid}`"));
+            assert!(
+                err.contains("blendSpace"),
+                "error should mention `blendSpace` for `{invalid}`, got: {err}"
+            );
+        }
     }
 }

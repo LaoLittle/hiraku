@@ -62,7 +62,8 @@ fn composed_color(composed_uv: vec2<f32>) -> vec4<f32> {
         let size = select(layer.rect.zw, dimensions, layer.rect.z <= 0.0);
         var texel = vec4<f32>(0.0);
         if inside { texel = sample_layer(uv, origin, size); }
-        let sample_color = texel * vec4<f32>(layer.tint.rgb * layer.tint.a, layer.tint.a);
+        let layer_tint = resolve_tint(layer.tint);
+        let sample_color = texel * vec4<f32>(layer_tint.rgb * layer_tint.a, layer_tint.a);
         var alpha = sample_color.a;
         var coverage = 1.0;
         let mode = u32(layer.modes.y);
@@ -97,16 +98,31 @@ fn srgb_to_linear_channel(c: f32) -> f32 {
     return select(pow((x + 0.055) / 1.055, 2.4), x / 12.92, x <= 0.04045);
 }
 
+fn resolve_tint(t: vec4<f32>) -> vec4<f32> {
+    if sampling.w == 0u {
+        return t;
+    }
+    return vec4<f32>(
+        linear_to_srgb_channel(t.r),
+        linear_to_srgb_channel(t.g),
+        linear_to_srgb_channel(t.b),
+        t.a,
+    );
+}
+
 fn apply_color_grade(premul: vec4<f32>, overlay: vec4<f32>, grade: vec4<f32>) -> vec4<f32> {
     if premul.a <= 0.0001 || (overlay.a <= 0.0 && grade.x == 0.0 && grade.y == 0.0) {
         return premul;
     }
-    let linear = max(premul.rgb / premul.a, vec3<f32>(0.0));
-    var srgb = vec3<f32>(
-        linear_to_srgb_channel(linear.r),
-        linear_to_srgb_channel(linear.g),
-        linear_to_srgb_channel(linear.b),
-    );
+    let straight = max(premul.rgb / premul.a, vec3<f32>(0.0));
+    var srgb = clamp(straight, vec3<f32>(0.0), vec3<f32>(1.0));
+    if sampling.w == 0u {
+        srgb = vec3<f32>(
+            linear_to_srgb_channel(straight.r),
+            linear_to_srgb_channel(straight.g),
+            linear_to_srgb_channel(straight.b),
+        );
+    }
     if overlay.a > 0.0 {
         let src = overlay.rgb;
         let ov = select(
@@ -119,6 +135,9 @@ fn apply_color_grade(premul: vec4<f32>, overlay: vec4<f32>, grade: vec4<f32>) ->
     if grade.x != 0.0 || grade.y != 0.0 {
         let factor = max(0.0, 1.0 + grade.y);
         srgb = clamp((srgb - vec3<f32>(0.5)) * factor + vec3<f32>(0.5) + vec3<f32>(grade.x), vec3<f32>(0.0), vec3<f32>(1.0));
+    }
+    if sampling.w != 0u {
+        return vec4<f32>(srgb * premul.a, premul.a);
     }
     let out_linear = vec3<f32>(
         srgb_to_linear_channel(srgb.r),
@@ -152,7 +171,7 @@ fn fragment(mesh: VertexOutput, @builtin(front_facing) front: bool) -> @location
     }
     result = apply_color_grade(result, sprite.overlay, sprite.grade);
     // Apply group opacity only after internal overlaps have been resolved.
-    let tint = sprite.tint * select(sprite.backface_tint, vec4<f32>(1.0), front);
+    let tint = resolve_tint(sprite.tint) * select(resolve_tint(sprite.backface_tint), vec4<f32>(1.0), front);
     if outside { discard; }
     var clip_cov = 1.0;
     if sprite.clip_axes.w > 0.0 {

@@ -65,6 +65,9 @@ project_settings:
   tab_localization: "Localization"
   tab_preferences: "Preferences"
   canvas_resolution: "Canvas Size"
+  blend_space: "Blend Space"
+  blend_space_linear: "Linear (Default)"
+  blend_space_srgb: "sRGB"
 
 about:
   title: "About Hiraku Editor"

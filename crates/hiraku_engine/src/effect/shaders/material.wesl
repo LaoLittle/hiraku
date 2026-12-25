@@ -70,8 +70,13 @@ fn finish(mesh: VertexOutput, value: vec4<f32>) -> vec4<f32> {
         hash = hash ^ (hash >> 16u);
         let gray = f32(hash & 255u) / 255.0;
         // The original noise raster is display-referred, like an sRGB texture.
-        let linear = select(pow((gray + 0.055) / 1.055, 2.4), gray / 12.92, gray <= 0.04045);
-        sampled = vec4<f32>(vec3<f32>(linear), 1.0);
+        @if(HIRAKU_SRGB_BLEND) {
+            sampled = vec4<f32>(vec3<f32>(gray), 1.0);
+        }
+        @if(!HIRAKU_SRGB_BLEND) {
+            let linear = select(pow((gray + 0.055) / 1.055, 2.4), gray / 12.92, gray <= 0.04045);
+            sampled = vec4<f32>(vec3<f32>(linear), 1.0);
+        }
     }
     var color = sampled * material.tint;
     if material.dissolve.x != 0.0 {

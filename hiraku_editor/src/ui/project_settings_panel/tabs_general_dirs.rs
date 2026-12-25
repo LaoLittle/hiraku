@@ -5,8 +5,8 @@ use super::dialog::{
 };
 use super::observers::{
     on_add_char_voice_vol_clicked, on_browse_icon_clicked, on_remove_char_voice_vol_clicked,
-    quick_fill_char_voice, select_auto_voice, select_canvas_preset, select_deband,
-    select_startup_script, select_tonemapping,
+    quick_fill_char_voice, select_auto_voice, select_blend_space, select_canvas_preset,
+    select_deband, select_startup_script, select_tonemapping,
 };
 use super::state::{
     MAX_STARTUP_SCRIPT_CHIPS, RemoveCharVoiceVolBtn, SettingsBoolToggle, SettingsFieldKey,
@@ -36,6 +36,17 @@ pub(super) const AUTO_VOICE_CHOICES: [(Option<&str>, &str); 4] = [
     (Some("never"), "never"),
 ];
 
+/// Stable segment id for a 2D/UI canvas blend space mode (`"linear"` | `"srgb"`).
+pub(super) const fn blend_space_id(mode: hiraku_engine::BlendSpace) -> &'static str {
+    mode.as_str()
+}
+/// Localized display label for a `BlendSpace` choice chip.
+pub(super) fn blend_space_label(mode: hiraku_engine::BlendSpace) -> String {
+    match mode {
+        hiraku_engine::BlendSpace::Linear => tr("project_settings.blend_space_linear"),
+        hiraku_engine::BlendSpace::Srgb => tr("project_settings.blend_space_srgb"),
+    }
+}
 /// Stable segment id for a tonemapping mode.
 pub(super) fn tonemapping_id(mode: hiraku_engine::TonemappingMode) -> String {
     format!("{mode:?}")
@@ -156,8 +167,24 @@ pub(super) fn build_general_tab(
         commands.entity(res_sec).add_child(custom_row);
     }
 
-    // 3D Rendering (optional HDR + Tonemapping)
-    let render_sec = spawn_section_card(commands, parent, "3D Rendering (HDR & Tonemapping)");
+    // Rendering (2D/UI Blend Space + optional 3D HDR & Tonemapping)
+    let render_sec = spawn_section_card(
+        commands,
+        parent,
+        "Rendering (Blend Space, HDR & Tonemapping)",
+    );
+    let blend_label = tr("project_settings.blend_space");
+    let blend_row = spawn_choice_row(commands, render_sec, &blend_label, palette);
+    spawn_choice_chips(
+        commands,
+        blend_row,
+        blend_space_id(state.doc.blend_space),
+        hiraku_engine::BlendSpace::ALL
+            .into_iter()
+            .map(|mode| (blend_space_id(mode).to_string(), blend_space_label(mode)))
+            .collect(),
+        select_blend_space,
+    );
     spawn_bool_toggle_row(
         commands,
         render_sec,

@@ -46,21 +46,25 @@ use bevy::{
     winit::{EventLoopProxyWrapper, WinitUserEvent},
 };
 use hiraku_engine::{
-    HirakuCanvas, RenderingSettings, RuntimeRedrawDeadline, SceneClock,
+    BlendSpace, HirakuCanvas, HostPauseState, RenderingSettings, RuntimeRedrawDeadline, SceneClock,
+    StageCamera3dSnapshot, StageEditCommand, StageEditOverlayFlags, StageInspectElement,
+    StageInspectSnapshot, StageInspectTarget, StagePickResult, StageProvenance,
     input::{
         HirakuAction, HirakuActionInput, HirakuPointerId, HirakuPointerInput, HirakuPointerPhase,
         HirakuScrollInput, HirakuScrollUnit,
     },
     runtime_control::{
         RestartState, RuntimeControl, RuntimeControlStatus, RuntimeDiagnostic, RuntimeExitPolicy,
-        RuntimeExitRequested,
+        RuntimeExitRequested, SeekOutcome,
     },
 };
 use hiraku_ipc::{
     HostToRunner, IPC_PROTOCOL_VERSION, ImportedFds, ImportedSharedSurface, IpcAction,
     IpcLogLevel, IpcPointerPhase, IpcRestartState, IpcRuntimeControl, IpcRuntimeDiagnostic,
-    IpcRuntimeStatus, IpcScrollUnit, IpcServer, RunnerToHost, SharedPixelFormat,
-    SharedSurfaceBackend, SharedSurfaceHandle, generate_auth_token, shared_texture_descriptor,
+    IpcRuntimeStatus, IpcScrollUnit, IpcSeekOutcome, IpcServer, IpcStageCamera3dSnapshot,
+    IpcStageEditCommand, IpcStageInspectElement, IpcStageInspectSnapshot, IpcStageInspectTarget,
+    IpcStagePickResult, IpcStageProvenance, RunnerToHost, SharedPixelFormat, SharedSurfaceBackend,
+    SharedSurfaceHandle, generate_auth_token, shared_texture_descriptor,
 };
 
 use crate::model::EditorProject;
@@ -74,6 +78,20 @@ const CHILD_SHUTDOWN_GRACE: Duration = Duration::from_millis(350);
 
 /// Touch pointer namespace bit used to distinguish touch contacts from mouse pointers over IPC.
 const TOUCH_POINTER_ID_BIT: u64 = 1u64 << 63;
+
+/// Maximum bounded shared-surface import fallback attempts before surfacing a terminal host error.
+const MAX_SURFACE_IMPORT_RETRIES: u32 = 3;
+
+/// Host-side presented GPU frame tracking confirming which `project_epoch`, `frame_seq`, and
+/// applied `control_request_id` are currently bound (and SHM-uploaded if applicable) onto
+/// [`HirakuCanvas`] for viewport rendering.
+#[derive(Resource, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EnginePresentedFrameStatus {
+    pub presented_project_epoch: u64,
+    pub presented_frame_seq: u64,
+    pub presented_request_id: u64,
+    pub surface_generation: u64,
+}
 
 /// Dynamic project asset root for the Editor host's own Bevy `AssetServer` (used by 3D glTF
 /// character previews, video previews, and UASTC asset previews when switching projects from Hub).
@@ -295,16 +313,24 @@ impl Plugin for EngineIpcHostPlugin {
         let waker: WinitWaker = Arc::new(Mutex::new(None));
         let has_render_app = app.get_sub_app_mut(RenderApp).is_some();
 
+        let (initial_blend_space, initial_rendering_settings) =
+            load_host_visual_settings(&self.config.project_root);
+
         app.insert_resource(HirakuCanvas {
             image: initial_canvas_image.clone(),
             size: UVec2::new(1920, 1080),
         })
         .init_resource::<RuntimeControlStatus>()
+        .init_resource::<EnginePresentedFrameStatus>()
         .init_resource::<Time<SceneClock>>()
         .init_resource::<RuntimeRedrawDeadline>()
         .init_resource::<RuntimeExitPolicy>()
-        .init_resource::<RenderingSettings>()
+        .insert_resource(initial_blend_space)
+        .insert_resource(initial_rendering_settings)
         .init_resource::<EngineProcessState>()
+        .init_resource::<StageInspectSnapshot>()
+        .init_resource::<HostPauseState>()
+        .init_resource::<StageEditOverlayFlags>()
         .add_message::<RuntimeControl>()
         .add_message::<HirakuPointerInput>()
         .add_message::<HirakuScrollInput>()
@@ -312,6 +338,8 @@ impl Plugin for EngineIpcHostPlugin {
         .add_message::<RuntimeExitRequested>()
         .add_message::<EngineRestartRequest>()
         .add_message::<EngineStepFrameRequest>()
+        .add_message::<StageEditCommand>()
+        .add_message::<StagePickResult>()
         .insert_resource(EngineIpcHostState::new(
             self.config.clone(),
             initial_canvas_image,
@@ -352,6 +380,12 @@ impl Plugin for EngineIpcHostPlugin {
                 );
         }
     }
+}
+
+fn load_host_visual_settings(project_root: &Path) -> (BlendSpace, RenderingSettings) {
+    crate::model::settings_doc::ProjectSettingsDocument::load(&project_root.join("settings.hson"))
+        .map(|doc| (doc.blend_space, doc.rendering))
+        .unwrap_or_default()
 }
 
 fn make_placeholder_canvas_image() -> Image {
@@ -420,10 +454,23 @@ impl DeferredGpuAck {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PendingShmUpload {
+    generation: u64,
+    slot: u8,
+    width: u32,
+    height: u32,
+    frame_seq: u64,
+    project_epoch: u64,
+    applied_request_id: u64,
+}
+
 #[derive(Default)]
 struct HostRenderBridge {
     pending_imports: Vec<PendingSurfaceImport>,
-    pending_shm_syncs: Vec<(u64, u8)>,
+    pending_shm_syncs: Vec<PendingShmUpload>,
+    completed_shm_presentations: Vec<PendingShmUpload>,
+    shm_sync_errors: Vec<String>,
     pending_gpu_acks: Vec<DeferredGpuAck>,
     in_flight_gpu_acks: Arc<AtomicUsize>,
     retired_generations: Vec<u64>,
@@ -442,6 +489,7 @@ struct RenderImportedSurfaces {
 
 fn import_and_sync_shared_surfaces(
     bridge: Res<HostRenderBridgeResource>,
+    waker: Res<HostRenderWakerResource>,
     render_device: Res<RenderDevice>,
     render_queue: Res<RenderQueue>,
     mut gpu_images: ResMut<RenderAssets<GpuImage>>,
@@ -462,6 +510,7 @@ fn import_and_sync_shared_surfaces(
         imported.generations.remove(&retired);
     }
 
+    let mut finished_any_import = false;
     for req in pending_imports {
         let device = render_device.wgpu_device();
         let slot0 = ImportedSharedSurface::open_with_imported_fds(
@@ -515,6 +564,7 @@ fn import_and_sync_shared_surfaces(
 
                 imported.generations.insert(req.generation, [s0, s1]);
                 req.imported_ready.store(true, Ordering::Release);
+                finished_any_import = true;
             }
             (Err(err), _) | (_, Err(err)) => {
                 let msg = format!(
@@ -525,24 +575,49 @@ fn import_and_sync_shared_surfaces(
                 if let Ok(mut err_slot) = req.import_error.lock() {
                     *err_slot = Some(msg);
                 }
+                finished_any_import = true;
             }
         }
     }
+    if finished_any_import {
+        // Wake Winit's reactive desktop event loop (`WinitSettings::desktop_app`) immediately
+        // once `RenderApp` finishes importing a new shared GPU surface generation so
+        // `apply_pending_presented_frame` runs on the next `MainWorld` frame without waiting
+        // for an OS mouse/keyboard event.
+        poke_winit_loop(&waker.0);
+    }
 
-    for (generation, slot) in pending_shm_syncs {
-        let Some(pair) = imported.generations.get(&generation) else {
+    let mut completed_shm = Vec::new();
+    let mut shm_errors = Vec::new();
+    for upload in pending_shm_syncs {
+        let Some(pair) = imported.generations.get(&upload.generation) else {
             continue;
         };
-        let Some(surface) = pair.get(slot as usize) else {
+        let Some(surface) = pair.get(upload.slot as usize) else {
             continue;
         };
-        if !surface.backend().is_zero_copy()
-            && let Err(err) = surface.sync_from_shared_memory(&render_queue)
-        {
-            bevy::log::warn!(
-                "SHM shared surface upload failed (gen={generation}, slot={slot}): {err}"
-            );
+        if !surface.backend().is_zero_copy() {
+            match surface.sync_from_shared_memory(&render_queue) {
+                Ok(()) => completed_shm.push(upload),
+                Err(err) => {
+                    let msg = format!(
+                        "SHM shared surface upload failed (gen={}, slot={}): {err}",
+                        upload.generation, upload.slot
+                    );
+                    bevy::log::warn!("{msg}");
+                    shm_errors.push(msg);
+                }
+            }
+        } else {
+            completed_shm.push(upload);
         }
+    }
+    if !completed_shm.is_empty() || !shm_errors.is_empty() {
+        if let Ok(mut guard) = bridge.0.lock() {
+            guard.completed_shm_presentations.extend(completed_shm);
+            guard.shm_sync_errors.extend(shm_errors);
+        }
+        poke_winit_loop(&waker.0);
     }
 }
 
@@ -766,12 +841,15 @@ impl ActiveRunnerSession {
         })
     }
 
-    fn send(&self, msg: HostToRunner) {
-        if let Ok(guard) = self.outbound_tx.lock()
-            && let Some(tx) = guard.as_ref()
-        {
-            let _ = tx.send(msg);
-        }
+    fn try_send(&self, msg: HostToRunner) -> Result<(), String> {
+        let Ok(guard) = self.outbound_tx.lock() else {
+            return Err("Engine IPC outbound channel lock poisoned".to_string());
+        };
+        let Some(tx) = guard.as_ref() else {
+            return Err("Engine IPC outbound channel is closed".to_string());
+        };
+        tx.send(msg)
+            .map_err(|_| "Engine IPC writer thread disconnected".to_string())
     }
 
     fn ack_sink(&self) -> DeferredAckSink {
@@ -891,12 +969,20 @@ fn run_host_ipc_io_thread(
     };
 
     let writer_shutdown = Arc::clone(&shutdown_flag);
+    let writer_inbound_tx = inbound_tx.clone();
+    let writer_waker = Arc::clone(&waker);
     let writer_thread = std::thread::Builder::new()
         .name("hiraku-ipc-host-tx".into())
         .spawn(move || {
             while let Ok(msg) = outbound_rx.recv() {
                 let is_shutdown = matches!(msg, HostToRunner::Shutdown);
-                if writer_conn.send_message(&msg).is_err() {
+                if let Err(err) = writer_conn.send_message(&msg) {
+                    if !is_shutdown && !writer_shutdown.load(Ordering::Acquire) {
+                        let _ = writer_inbound_tx.send(IncomingIpcEvent::Disconnected(format!(
+                            "IPC send failed: {err}"
+                        )));
+                        poke_winit_loop(&writer_waker);
+                    }
                     break;
                 }
                 if is_shutdown || writer_shutdown.load(Ordering::Acquire) {
@@ -946,6 +1032,7 @@ struct SurfaceGenerationEntry {
     handles: [Handle<Image>; 2],
     imported_ready: Arc<AtomicBool>,
     import_error: Arc<Mutex<Option<String>>>,
+    import_failure_reported: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -972,6 +1059,8 @@ struct PendingFrame {
     width: u32,
     height: u32,
     frame_seq: u64,
+    project_epoch: u64,
+    applied_request_id: u64,
 }
 
 impl PendingFrame {
@@ -1170,7 +1259,9 @@ impl HostFrameAckTracker {
 }
 
 fn status_is_actively_seeking(status: &RuntimeControlStatus) -> bool {
-    status.seeking || matches!(status.restart, RestartState::Compiling | RestartState::Applying)
+    status.seeking
+        || status.settling
+        || matches!(status.restart, RestartState::Compiling | RestartState::Applying)
 }
 
 /// Returns `true` while the viewport is frozen and the target seek has not yet completed —
@@ -1208,11 +1299,47 @@ fn freeze_is_awaiting_seek(
     false
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum HostProjectSwitchState {
+    Active {
+        project_epoch: u64,
+        root: PathBuf,
+        storage_dir: Option<PathBuf>,
+    },
+    Switching {
+        from_epoch: u64,
+        from_root: PathBuf,
+        from_storage_dir: Option<PathBuf>,
+        target_epoch: u64,
+        target_root: PathBuf,
+        target_storage_dir: Option<PathBuf>,
+        request_id: u64,
+    },
+    Failed {
+        active_epoch: u64,
+        active_root: PathBuf,
+        active_storage_dir: Option<PathBuf>,
+        failed_epoch: u64,
+        failed_root: PathBuf,
+        failed_storage_dir: Option<PathBuf>,
+        request_id: u64,
+        error: String,
+    },
+}
+
 #[derive(Resource)]
-struct EngineIpcHostState {
+pub(crate) struct EngineIpcHostState {
     config: EngineIpcHostConfig,
     current_project_root: PathBuf,
     current_storage_dir: Option<PathBuf>,
+    active_project_epoch: u64,
+    expected_project_epoch: u64,
+    next_project_epoch: u64,
+    next_control_request_id: u64,
+    last_logged_presented_epoch: u64,
+    switch_state: HostProjectSwitchState,
+    surface_import_failures: u32,
+    persistent_surface_error: Option<String>,
     fallback_canvas_image: Handle<Image>,
     render_bridge: Arc<Mutex<HostRenderBridge>>,
     waker: WinitWaker,
@@ -1237,10 +1364,23 @@ impl EngineIpcHostState {
         let current_project_root = config.project_root.clone();
         let current_storage_dir = config.storage_dir.clone();
         let initial_paused = config.initial_paused;
+        let switch_state = HostProjectSwitchState::Active {
+            project_epoch: 1,
+            root: current_project_root.clone(),
+            storage_dir: current_storage_dir.clone(),
+        };
         Self {
             config,
             current_project_root,
             current_storage_dir,
+            active_project_epoch: 1,
+            expected_project_epoch: 1,
+            next_project_epoch: 1,
+            next_control_request_id: 0,
+            last_logged_presented_epoch: 0,
+            switch_state,
+            surface_import_failures: 0,
+            persistent_surface_error: None,
             fallback_canvas_image,
             render_bridge,
             waker,
@@ -1252,6 +1392,89 @@ impl EngineIpcHostState {
             prev_awaiting_seek_finish: false,
             last_sent_paused: initial_paused,
             last_runner_error: None,
+        }
+    }
+
+    pub(crate) fn current_project_root(&self) -> &Path {
+        &self.current_project_root
+    }
+
+    fn is_switch_quarantined(&self) -> bool {
+        matches!(
+            self.switch_state,
+            HostProjectSwitchState::Switching { .. } | HostProjectSwitchState::Failed { .. }
+        ) || self.expected_project_epoch != self.active_project_epoch
+    }
+
+    fn allows_inbound_epoch(&self, msg_epoch: u64) -> bool {
+        if self.is_switch_quarantined() {
+            msg_epoch == self.expected_project_epoch
+        } else {
+            msg_epoch == 0 || msg_epoch == self.expected_project_epoch
+        }
+    }
+
+    pub(crate) fn surface_import_status(&self) -> &'static str {
+        if self.persistent_surface_error.is_some() {
+            "failed"
+        } else if self.generations.values().any(|g| {
+            !g.imported_ready.load(Ordering::Acquire) && !g.import_failure_reported
+        }) {
+            "pending"
+        } else if let Some(entry) = self
+            .frame_acks
+            .displayed
+            .and_then(|d| self.generations.get(&d.generation))
+        {
+            if entry.backend.is_zero_copy() {
+                "ready_zero_copy"
+            } else {
+                "ready_shm_fallback"
+            }
+        } else if self
+            .generations
+            .values()
+            .any(|g| g.imported_ready.load(Ordering::Acquire))
+        {
+            "ready"
+        } else {
+            "uninitialized"
+        }
+    }
+
+    fn alloc_request_id(&mut self) -> u64 {
+        self.next_control_request_id = self.next_control_request_id.saturating_add(1);
+        self.next_control_request_id
+    }
+
+    fn alloc_project_epoch(&mut self) -> u64 {
+        self.next_project_epoch = self.next_project_epoch.saturating_add(1);
+        self.next_project_epoch
+    }
+
+    fn committed_origin(&self) -> (u64, PathBuf, Option<PathBuf>) {
+        match &self.switch_state {
+            HostProjectSwitchState::Active {
+                project_epoch,
+                root,
+                storage_dir,
+            } => (*project_epoch, root.clone(), storage_dir.clone()),
+            HostProjectSwitchState::Switching {
+                from_epoch,
+                from_root,
+                from_storage_dir,
+                ..
+            } => (*from_epoch, from_root.clone(), from_storage_dir.clone()),
+            HostProjectSwitchState::Failed {
+                active_epoch,
+                active_root,
+                active_storage_dir,
+                ..
+            } => (
+                *active_epoch,
+                active_root.clone(),
+                active_storage_dir.clone(),
+            ),
         }
     }
 
@@ -1272,6 +1495,8 @@ impl EngineIpcHostState {
         if let Ok(mut bridge) = self.render_bridge.lock() {
             bridge.pending_imports.clear();
             bridge.pending_shm_syncs.clear();
+            bridge.completed_shm_presentations.clear();
+            bridge.shm_sync_errors.clear();
             bridge.pending_gpu_acks.clear();
             if !retired.is_empty() {
                 bridge.retired_generations.extend(retired);
@@ -1354,14 +1579,40 @@ impl EngineIpcHostState {
     ) {
         self.shutdown_runner();
         self.clear_surface_state();
+        self.surface_import_failures = 0;
+        self.persistent_surface_error = None;
         self.last_runner_error = None;
         self.last_sent_paused = start_paused;
+        // Fresh child runner always boots at its own initial `committed_project_epoch = 1`
+        // rooted at `self.current_project_root`.
+        self.active_project_epoch = 1;
+        self.expected_project_epoch = 1;
+        self.next_project_epoch = 1;
+        self.next_control_request_id = 0;
+        self.last_logged_presented_epoch = 0;
+        self.switch_state = HostProjectSwitchState::Active {
+            project_epoch: 1,
+            root: self.current_project_root.clone(),
+            storage_dir: self.current_storage_dir.clone(),
+        };
         canvas.image = self.fallback_canvas_image.clone();
 
         *process_state = EngineProcessState::Starting;
+        status.project_epoch = 1;
+        status.expected_project_epoch = 1;
+        status.control_request_id = 0;
+        status.dispatched_control_request_id = 0;
+        status.presented_project_epoch = 0;
+        status.presented_frame_seq = 0;
+        status.presented_request_id = 0;
+        status.switch_pending = false;
+        status.switch_failed = false;
         status.ready = false;
         status.restart = RestartState::Idle;
         status.seeking = false;
+        status.seek_outcome = None;
+        status.settling = true;
+        status.settle_wait_reason = Some("starting_runner".to_string());
         status.last_error = None;
         status.diagnostics.clear();
 
@@ -1410,12 +1661,18 @@ impl EngineIpcHostState {
         }
     }
 
+    fn try_send(&self, msg: HostToRunner) -> Result<(), String> {
+        let Ok(guard) = self.session.lock() else {
+            return Err("Engine IPC session lock poisoned".to_string());
+        };
+        let Some(session) = guard.as_ref() else {
+            return Err("Engine IPC runner process is not running".to_string());
+        };
+        session.try_send(msg)
+    }
+
     fn send(&self, msg: HostToRunner) {
-        if let Ok(guard) = self.session.lock()
-            && let Some(session) = guard.as_ref()
-        {
-            session.send(msg);
-        }
+        let _ = self.try_send(msg);
     }
 }
 
@@ -1469,6 +1726,7 @@ fn handle_engine_restart_requests(
     mut process_state: ResMut<EngineProcessState>,
     mut status: ResMut<RuntimeControlStatus>,
     mut canvas: ResMut<HirakuCanvas>,
+    mut stage_inspect: ResMut<StageInspectSnapshot>,
     playback: Option<Res<ViewportPlaybackState>>,
     mut project: Option<ResMut<EditorProject>>,
     mut redraw: MessageWriter<RequestRedraw>,
@@ -1484,6 +1742,12 @@ fn handle_engine_restart_requests(
     let start_paused = playback
         .as_deref()
         .map_or(host.config.initial_paused, |p| p.paused);
+    stage_inspect.elements.clear();
+    stage_inspect.camera_3d = None;
+    stage_inspect.active_modal_ui = false;
+    stage_inspect.has_interactive_screen = false;
+    stage_inspect.has_editable_stage_elements = false;
+    stage_inspect.revision = stage_inspect.revision.wrapping_add(1).max(1);
     host.spawn_runner(start_paused, &mut process_state, &mut status, &mut canvas);
     redraw.write(RequestRedraw);
 }
@@ -1493,6 +1757,15 @@ fn poll_engine_process_and_ipc(
     mut host: ResMut<EngineIpcHostState>,
     mut process_state: ResMut<EngineProcessState>,
     mut status: ResMut<RuntimeControlStatus>,
+    mut canvas: ResMut<HirakuCanvas>,
+    (mut host_blend_space, mut host_rendering): (
+        Option<ResMut<BlendSpace>>,
+        Option<ResMut<RenderingSettings>>,
+    ),
+    dynamic_assets: Option<Res<EditorDynamicAssetRoot>>,
+    mut stage_inspect: ResMut<StageInspectSnapshot>,
+    overlay_flags: Option<Res<StageEditOverlayFlags>>,
+    mut pick_results: MessageWriter<StagePickResult>,
     freeze: Option<Res<ViewportSeekFreezeState>>,
     mut images: ResMut<Assets<Image>>,
     mut exit_requests: MessageWriter<RuntimeExitRequested>,
@@ -1561,6 +1834,13 @@ fn poll_engine_process_and_ipc(
         }
     }
 
+    if status.project_epoch == 0 {
+        status.project_epoch = host.active_project_epoch;
+    }
+    if status.expected_project_epoch == 0 {
+        status.expected_project_epoch = host.expected_project_epoch;
+    }
+
     host.sync_seek_observation(freeze.as_deref(), &status);
 
     for ev in drained_events {
@@ -1574,6 +1854,164 @@ fn poll_engine_process_and_ipc(
                     backend.display_label()
                 );
                 *process_state = EngineProcessState::Running { pid, backend };
+                if !host.is_switch_quarantined()
+                    && let Some(flags) = overlay_flags.as_deref()
+                    && (flags.show_3d_grid || flags.show_3d_anchors)
+                {
+                    host.send(HostToRunner::StageEdit {
+                        project_epoch: host.expected_project_epoch,
+                        command: IpcStageEditCommand::SetEditOverlayFlags {
+                            show_3d_grid: flags.show_3d_grid,
+                            show_3d_anchors: flags.show_3d_anchors,
+                        },
+                    });
+                }
+                redraw.write(RequestRedraw);
+            }
+            RunnerToHost::ProjectApplied {
+                request_id,
+                project_epoch,
+                active_root,
+                storage_root,
+                entry_script,
+                canvas_size,
+            } => {
+                if project_epoch < host.expected_project_epoch {
+                    continue;
+                }
+                bevy::log::info!(
+                    "Engine IPC project switch applied: control_request_id={request_id}, project_epoch={project_epoch}, applied_root={}, storage_root={:?}, entry_script={entry_script}, canvas_size={}x{}",
+                    active_root.display(),
+                    storage_root,
+                    canvas_size[0],
+                    canvas_size[1]
+                );
+                host.active_project_epoch = project_epoch;
+                host.expected_project_epoch = project_epoch;
+                host.current_project_root = active_root.clone();
+                host.current_storage_dir = storage_root.clone();
+                host.switch_state = HostProjectSwitchState::Active {
+                    project_epoch,
+                    root: active_root.clone(),
+                    storage_dir: storage_root,
+                };
+                let (applied_blend, applied_rendering) = load_host_visual_settings(&active_root);
+                if let Some(bs) = host_blend_space.as_mut() {
+                    bs.set_if_neq(applied_blend);
+                }
+                if let Some(rs) = host_rendering.as_mut() {
+                    rs.set_if_neq(applied_rendering);
+                }
+                if let Some(dyn_root) = dynamic_assets.as_deref() {
+                    dyn_root.set(active_root);
+                }
+                if let Some(flags) = overlay_flags.as_deref()
+                    && (flags.show_3d_grid || flags.show_3d_anchors)
+                {
+                    host.send(HostToRunner::StageEdit {
+                        project_epoch,
+                        command: IpcStageEditCommand::SetEditOverlayFlags {
+                            show_3d_grid: flags.show_3d_grid,
+                            show_3d_anchors: flags.show_3d_anchors,
+                        },
+                    });
+                }
+                status.project_epoch = project_epoch;
+                status.expected_project_epoch = project_epoch;
+                status.control_request_id = request_id;
+                status.switch_pending = false;
+                status.switch_failed = false;
+                if status.current_script.is_none() {
+                    status.current_script = Some(entry_script);
+                }
+                if canvas_size[0] > 0 && canvas_size[1] > 0 {
+                    canvas.size = UVec2::new(canvas_size[0], canvas_size[1]);
+                }
+                redraw.write(RequestRedraw);
+            }
+            RunnerToHost::ProjectSwitchFailed {
+                request_id,
+                failed_project_epoch,
+                active_project_epoch,
+                active_root,
+                active_storage_root,
+                error,
+                diagnostics,
+            } => {
+                if failed_project_epoch < host.expected_project_epoch {
+                    continue;
+                }
+                bevy::log::warn!(
+                    "Engine IPC project switch failed: control_request_id={request_id}, failed_project_epoch={failed_project_epoch}, active_project_epoch={active_project_epoch}, error={error}"
+                );
+                let (failed_root, failed_storage_dir) = match &host.switch_state {
+                    HostProjectSwitchState::Switching {
+                        target_root,
+                        target_storage_dir,
+                        ..
+                    } => (target_root.clone(), target_storage_dir.clone()),
+                    HostProjectSwitchState::Failed {
+                        failed_root,
+                        failed_storage_dir,
+                        ..
+                    } => (failed_root.clone(), failed_storage_dir.clone()),
+                    HostProjectSwitchState::Active {
+                        root, storage_dir, ..
+                    } => (root.clone(), storage_dir.clone()),
+                };
+                if let Some(ack) = host.frame_acks.drop_pending_frame() {
+                    host.send(ack);
+                }
+                host.active_project_epoch = active_project_epoch.max(1);
+                // Keep `expected_project_epoch` pinned to the Editor's target `failed_project_epoch`
+                // (NEVER restoring old Project A's `active_project_epoch`!) so old Project A's frames,
+                // status, diagnostics, and stage snapshots remain strictly quarantined from Project B!
+                host.expected_project_epoch = failed_project_epoch.max(host.expected_project_epoch);
+                host.current_project_root = active_root.clone();
+                host.current_storage_dir = active_storage_root.clone();
+                host.switch_state = HostProjectSwitchState::Failed {
+                    active_epoch: host.active_project_epoch,
+                    active_root,
+                    active_storage_dir: active_storage_root,
+                    failed_epoch: host.expected_project_epoch,
+                    failed_root,
+                    failed_storage_dir,
+                    request_id,
+                    error: error.clone(),
+                };
+                // Keep Runner paused on old Project A while `HostProjectSwitchState::Failed`
+                // so old Project A cannot run or emit unpaused gameplay behind Project B's UI.
+                if !host.last_sent_paused {
+                    host.last_sent_paused = true;
+                    host.send(HostToRunner::SetPaused(true));
+                }
+                canvas.image = host.fallback_canvas_image.clone();
+                stage_inspect.elements.clear();
+                stage_inspect.camera_3d = None;
+                stage_inspect.active_modal_ui = false;
+                stage_inspect.has_interactive_screen = false;
+                stage_inspect.has_editable_stage_elements = false;
+                stage_inspect.revision = 0;
+
+                status.project_epoch = host.active_project_epoch;
+                status.expected_project_epoch = host.expected_project_epoch;
+                status.control_request_id = request_id;
+                status.switch_pending = false;
+                status.switch_failed = true;
+                status.current_script = None;
+                status.current_line = None;
+                status.restart = RestartState::Failed;
+                status.seeking = false;
+                status.settling = false;
+                status.settle_wait_reason = None;
+                status.last_error = Some(error.clone());
+                status.diagnostics = diagnostics
+                    .into_iter()
+                    .map(convert_ipc_diagnostic)
+                    .collect();
+                if let Some(proj) = project.as_deref_mut() {
+                    proj.log_error(format!("Project switch failed: {error}"));
+                }
                 redraw.write(RequestRedraw);
             }
             RunnerToHost::SurfaceSet {
@@ -1584,6 +2022,18 @@ fn poll_engine_process_and_ipc(
                 slots,
             } => {
                 let backend = slots[0].backend();
+                if let EngineProcessState::Running {
+                    pid,
+                    backend: ref mut cur_backend,
+                } = *process_state
+                    && *cur_backend != backend
+                {
+                    bevy::log::info!(
+                        "Engine IPC runner surface backend updated (pid={pid}, backend={})",
+                        backend.display_label()
+                    );
+                    *cur_backend = backend;
+                }
                 let h0 = images.add(make_imported_slot_placeholder(width, height, format));
                 let h1 = images.add(make_imported_slot_placeholder(width, height, format));
                 let slot_ids = [h0.id(), h1.id()];
@@ -1599,6 +2049,7 @@ fn poll_engine_process_and_ipc(
                         handles: [h0, h1],
                         imported_ready: Arc::clone(&imported_ready),
                         import_error: Arc::clone(&import_error),
+                        import_failure_reported: false,
                     },
                 );
 
@@ -1623,9 +2074,26 @@ fn poll_engine_process_and_ipc(
                 width,
                 height,
                 frame_seq,
+                project_epoch,
+                applied_request_id,
             } => {
                 if slot >= 2 {
                     bevy::log::warn!("Ignoring FrameReady with invalid slot index {slot}");
+                    continue;
+                }
+                // Reject frames rendered for an outdated or quarantined `project_epoch` (e.g.
+                // two 1920x1080 projects sharing surface generation, or old Project A while a
+                // switch to Project B is pending or failed!), while immediately ACKing the slot
+                // so the runner's 2-slot double-buffer never stalls!
+                if !host.allows_inbound_epoch(project_epoch) {
+                    let stale_lease = SlotLease {
+                        generation,
+                        slot,
+                        frame_seq,
+                    };
+                    if !host.frame_acks.is_held(stale_lease) {
+                        host.send(stale_lease.ack_message());
+                    }
                     continue;
                 }
                 let is_frozen = freeze
@@ -1645,6 +2113,11 @@ fn poll_engine_process_and_ipc(
                     &status,
                     host.observed_seek_active_during_freeze,
                 );
+                let effective_epoch = if project_epoch == 0 {
+                    host.expected_project_epoch
+                } else {
+                    project_epoch
+                };
                 let acks = host.frame_acks.on_frame_ready(
                     PendingFrame {
                         generation,
@@ -1652,6 +2125,8 @@ fn poll_engine_process_and_ipc(
                         width,
                         height,
                         frame_seq,
+                        project_epoch: effective_epoch,
+                        applied_request_id,
                     },
                     discard_during_seek,
                 );
@@ -1662,12 +2137,35 @@ fn poll_engine_process_and_ipc(
                     redraw.write(RequestRedraw);
                 }
             }
-            RunnerToHost::StatusUpdate(ipc_status) => {
+            RunnerToHost::StatusUpdate(mut ipc_status) => {
+                if !host.allows_inbound_epoch(ipc_status.project_epoch) {
+                    continue;
+                }
+                if ipc_status.last_error.is_none()
+                    && let Some(ref surf_err) = host.persistent_surface_error
+                {
+                    ipc_status.last_error = Some(surf_err.clone());
+                }
                 if ipc_status_differs(&status, &ipc_status) {
                     apply_ipc_status_update(&mut status, ipc_status);
+                    status.expected_project_epoch = host.expected_project_epoch;
                     redraw.write(RequestRedraw);
                 }
                 host.sync_seek_observation(freeze.as_deref(), &status);
+            }
+            RunnerToHost::StageInspect(ipc_snapshot) => {
+                if !host.allows_inbound_epoch(ipc_snapshot.project_epoch) {
+                    continue;
+                }
+                *stage_inspect = convert_ipc_stage_inspect_snapshot(ipc_snapshot);
+                redraw.write(RequestRedraw);
+            }
+            RunnerToHost::StagePickResult(ipc_pick) => {
+                if !host.allows_inbound_epoch(ipc_pick.project_epoch) {
+                    continue;
+                }
+                pick_results.write(convert_ipc_stage_pick_result(ipc_pick));
+                redraw.write(RequestRedraw);
             }
             RunnerToHost::LogLine {
                 level,
@@ -1678,12 +2176,15 @@ fn poll_engine_process_and_ipc(
                 emit_engine_log_line(&formatted);
             }
             RunnerToHost::ExitRequested => {
-                exit_requests.write(RuntimeExitRequested);
-                redraw.write(RequestRedraw);
+                if !host.is_switch_quarantined() {
+                    exit_requests.write(RuntimeExitRequested);
+                    redraw.write(RequestRedraw);
+                }
             }
             RunnerToHost::Error(err_msg) => {
                 bevy::log::error!("Engine runner reported error: {err_msg}");
                 host.last_runner_error = Some(err_msg.clone());
+                host.persistent_surface_error = Some(err_msg.clone());
                 status.last_error = Some(err_msg);
                 redraw.write(RequestRedraw);
             }
@@ -1700,7 +2201,14 @@ fn poll_engine_process_and_ipc(
         };
         status.ready = false;
         status.seeking = false;
+        status.settling = false;
         status.last_error = Some(message.clone());
+        stage_inspect.elements.clear();
+        stage_inspect.camera_3d = None;
+        stage_inspect.active_modal_ui = false;
+        stage_inspect.has_interactive_screen = false;
+        stage_inspect.has_editable_stage_elements = false;
+        stage_inspect.revision = stage_inspect.revision.wrapping_add(1).max(1);
         if let Some(proj) = project.as_deref_mut() {
             proj.log_error(format!("Engine process crashed: {message}"));
         }
@@ -1708,13 +2216,149 @@ fn poll_engine_process_and_ipc(
     }
 }
 
+fn check_and_recover_surface_import_failures(
+    host: &mut EngineIpcHostState,
+    status: &mut RuntimeControlStatus,
+    redraw: &mut MessageWriter<RequestRedraw>,
+) {
+    let mut newly_failed: Vec<(u64, SharedSurfaceBackend, String)> = Vec::new();
+    for (&gen_id, entry) in &mut host.generations {
+        if entry.import_failure_reported || entry.imported_ready.load(Ordering::Acquire) {
+            continue;
+        }
+        let err_opt = entry.import_error.lock().ok().and_then(|g| g.clone());
+        if let Some(reason) = err_opt {
+            entry.import_failure_reported = true;
+            newly_failed.push((gen_id, entry.backend, reason));
+        }
+    }
+
+    for (gen_id, backend, reason) in newly_failed {
+        host.surface_import_failures = host.surface_import_failures.saturating_add(1);
+        if host
+            .frame_acks
+            .pending_frame()
+            .is_some_and(|f| f.generation == gen_id)
+            && let Some(ack) = host.frame_acks.drop_pending_frame()
+        {
+            host.send(ack);
+        }
+        if host.surface_import_failures <= MAX_SURFACE_IMPORT_RETRIES
+            && backend != SharedSurfaceBackend::ShmFallback
+        {
+            bevy::log::warn!(
+                "Notifying runner of surface import failure on generation {gen_id} (attempt {}): {reason}",
+                host.surface_import_failures
+            );
+            if let Err(send_err) = host.try_send(HostToRunner::SurfaceImportFailed {
+                generation: gen_id,
+                reason: reason.clone(),
+            }) {
+                let msg = format!(
+                    "Shared viewport surface import failed ({reason}) and recovery notification failed: {send_err}"
+                );
+                host.persistent_surface_error = Some(msg.clone());
+                status.last_error = Some(msg);
+            }
+        } else {
+            let msg = format!(
+                "Shared viewport surface import failed after {} attempt(s): {reason}",
+                host.surface_import_failures
+            );
+            host.persistent_surface_error = Some(msg.clone());
+            status.last_error = Some(msg);
+        }
+        redraw.write(RequestRedraw);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_presented_frame_telemetry(
+    host: &mut EngineIpcHostState,
+    status: &mut RuntimeControlStatus,
+    presented_status: Option<&mut EnginePresentedFrameStatus>,
+    generation: u64,
+    width: u32,
+    height: u32,
+    frame_seq: u64,
+    project_epoch: u64,
+    applied_request_id: u64,
+) {
+    let presented_epoch = if project_epoch == 0 {
+        host.expected_project_epoch
+    } else {
+        project_epoch
+    };
+    if host.last_logged_presented_epoch != presented_epoch {
+        host.last_logged_presented_epoch = presented_epoch;
+        bevy::log::info!(
+            "Engine IPC presented first frame of epoch: project_epoch={presented_epoch}, surface_generation={generation}, presented_frame_seq={frame_seq}, presented_request_id={applied_request_id}, canvas_size={}x{}",
+            width.max(1),
+            height.max(1)
+        );
+    }
+    if status.presented_project_epoch != presented_epoch {
+        status.presented_project_epoch = presented_epoch;
+    }
+    if status.presented_frame_seq != frame_seq {
+        status.presented_frame_seq = frame_seq;
+    }
+    if status.presented_request_id != applied_request_id {
+        status.presented_request_id = applied_request_id;
+    }
+    if let Some(p_status) = presented_status {
+        p_status.presented_project_epoch = presented_epoch;
+        p_status.presented_frame_seq = frame_seq;
+        p_status.presented_request_id = applied_request_id;
+        p_status.surface_generation = generation;
+    }
+}
+
 fn apply_pending_presented_frame(
     mut host: ResMut<EngineIpcHostState>,
     mut canvas: ResMut<HirakuCanvas>,
-    status: Res<RuntimeControlStatus>,
+    mut status: ResMut<RuntimeControlStatus>,
+    mut presented_status: Option<ResMut<EnginePresentedFrameStatus>>,
     freeze: Option<Res<ViewportSeekFreezeState>>,
     mut redraw: MessageWriter<RequestRedraw>,
 ) {
+    check_and_recover_surface_import_failures(&mut host, &mut status, &mut redraw);
+
+    // Drain completed SHM uploads & SHM sync errors reported by `RenderApp` (`import_and_sync_shared_surfaces`).
+    let (completed_shm, shm_errors) = host
+        .render_bridge
+        .lock()
+        .map(|mut bridge| {
+            (
+                std::mem::take(&mut bridge.completed_shm_presentations),
+                std::mem::take(&mut bridge.shm_sync_errors),
+            )
+        })
+        .unwrap_or_default();
+    if let Some(last_shm_err) = shm_errors.last() {
+        host.persistent_surface_error = Some(last_shm_err.clone());
+        status.last_error = Some(last_shm_err.clone());
+        redraw.write(RequestRedraw);
+    }
+    for done in completed_shm {
+        if done.project_epoch != 0 && done.project_epoch != host.expected_project_epoch {
+            continue;
+        }
+        host.persistent_surface_error = None;
+        record_presented_frame_telemetry(
+            &mut host,
+            &mut status,
+            presented_status.as_deref_mut(),
+            done.generation,
+            done.width,
+            done.height,
+            done.frame_seq,
+            done.project_epoch,
+            done.applied_request_id,
+        );
+        redraw.write(RequestRedraw);
+    }
+
     host.sync_seek_observation(freeze.as_deref(), &status);
     let is_frozen = freeze.as_deref().is_some_and(ViewportSeekFreezeState::is_frozen);
     let awaiting_seek = freeze_is_awaiting_seek(
@@ -1759,6 +2403,14 @@ fn apply_pending_presented_frame(
         return;
     };
 
+    // Never present a pending frame whose `project_epoch` was superseded after it arrived.
+    if frame.project_epoch != 0 && frame.project_epoch != host.expected_project_epoch {
+        if let Some(ack) = host.frame_acks.drop_pending_frame() {
+            host.send(ack);
+        }
+        return;
+    }
+
     let Some(entry) = host.generations.get(&frame.generation) else {
         if let Some(ack) = host.frame_acks.drop_pending_frame() {
             host.send(ack);
@@ -1781,20 +2433,51 @@ fn apply_pending_presented_frame(
 
     let new_handle = entry.handles[frame.slot as usize].clone();
     let needs_shm_sync = !entry.backend.is_zero_copy();
+    host.surface_import_failures = 0;
 
     let Some((presented, prev_ack)) = host.frame_acks.present_pending_frame() else {
         return;
     };
 
-    // Only queue SHM upload once this slot is actively owned/presented by the host.
-    if needs_shm_sync && let Ok(mut bridge) = host.render_bridge.lock() {
-        bridge
-            .pending_shm_syncs
-            .push((presented.generation, presented.slot));
-    }
+    let presented_epoch = if presented.project_epoch == 0 {
+        host.expected_project_epoch
+    } else {
+        presented.project_epoch
+    };
 
     canvas.image = new_handle;
     canvas.size = UVec2::new(presented.width.max(1), presented.height.max(1));
+
+    // When `ShmFallback` is active in a real `RenderApp`, only advance `presented_project_epoch` /
+    // `presented_frame_seq` / `presented_request_id` AFTER `RenderApp` completes `sync_from_shared_memory`!
+    if needs_shm_sync {
+        if let Ok(mut bridge) = host.render_bridge.lock() {
+            bridge.pending_shm_syncs.push(PendingShmUpload {
+                generation: presented.generation,
+                slot: presented.slot,
+                width: presented.width,
+                height: presented.height,
+                frame_seq: presented.frame_seq,
+                project_epoch: presented_epoch,
+                applied_request_id: presented.applied_request_id,
+            });
+        }
+    }
+    if !needs_shm_sync || !host.has_render_app {
+        host.persistent_surface_error = None;
+        host.last_runner_error = None;
+        record_presented_frame_telemetry(
+            &mut host,
+            &mut status,
+            presented_status.as_deref_mut(),
+            presented.generation,
+            presented.width,
+            presented.height,
+            presented.frame_seq,
+            presented_epoch,
+            presented.applied_request_id,
+        );
+    }
 
     // Defer ACKing the previously displayed slot until the host GPU finishes sampling any
     // previously submitted work that could still reference it.
@@ -1811,27 +2494,79 @@ fn apply_pending_presented_frame(
 #[allow(clippy::too_many_arguments)]
 fn forward_host_inputs_and_controls(
     mut host: ResMut<EngineIpcHostState>,
+    mut status: ResMut<RuntimeControlStatus>,
+    mut stage_inspect: ResMut<StageInspectSnapshot>,
+    mut canvas: ResMut<HirakuCanvas>,
+    project: Option<Res<EditorProject>>,
     dynamic_assets: Option<Res<EditorDynamicAssetRoot>>,
     playback: Option<Res<ViewportPlaybackState>>,
+    mut host_pause: Option<ResMut<HostPauseState>>,
+    mut overlay_flags: Option<ResMut<StageEditOverlayFlags>>,
     mut clock: Option<ResMut<Time<SceneClock>>>,
     mut controls: MessageReader<RuntimeControl>,
+    mut stage_edits: MessageReader<StageEditCommand>,
     mut pointers: MessageReader<HirakuPointerInput>,
     mut scrolls: MessageReader<HirakuScrollInput>,
     mut actions: MessageReader<HirakuActionInput>,
     mut steps: MessageReader<EngineStepFrameRequest>,
 ) {
+    if status.project_epoch == 0 {
+        status.project_epoch = host.active_project_epoch;
+    }
+    if status.expected_project_epoch == 0 {
+        status.expected_project_epoch = host.expected_project_epoch;
+    }
+    let switch_pending = matches!(host.switch_state, HostProjectSwitchState::Switching { .. });
+    let switch_failed = matches!(host.switch_state, HostProjectSwitchState::Failed { .. });
+    let switch_quarantined = host.is_switch_quarantined();
+    if status.switch_pending != switch_pending {
+        status.switch_pending = switch_pending;
+    }
+    if status.switch_failed != switch_failed {
+        status.switch_failed = switch_failed;
+    }
     if let Some(playback) = playback.as_deref() {
+        // While a project switch is either in-flight (`Switching`) OR `Failed`, keep Runner
+        // forced-paused so `SetPaused(false)` can never unpause old Project A while Project B
+        // is open in Editor!
+        let desired_paused = playback.paused || switch_quarantined;
+        if let Some(hp) = host_pause.as_deref_mut() {
+            hp.paused = desired_paused;
+        }
         if let Some(clock) = clock.as_deref_mut() {
-            clock.context_mut().paused = playback.paused;
+            clock.context_mut().paused = desired_paused;
         }
-        if playback.paused != host.last_sent_paused {
-            host.last_sent_paused = playback.paused;
-            host.send(HostToRunner::SetPaused(playback.paused));
+        if desired_paused != host.last_sent_paused {
+            host.last_sent_paused = desired_paused;
+            host.send(HostToRunner::SetPaused(desired_paused));
         }
+    } else if switch_quarantined && !host.last_sent_paused {
+        host.last_sent_paused = true;
+        host.send(HostToRunner::SetPaused(true));
     }
 
     for _ in steps.read() {
-        host.send(HostToRunner::StepFrame);
+        if !switch_quarantined {
+            host.send(HostToRunner::StepFrame);
+        }
+    }
+
+    for edit in stage_edits.read() {
+        if let StageEditCommand::SetEditOverlayFlags {
+            show_3d_grid,
+            show_3d_anchors,
+        } = edit
+            && let Some(flags) = overlay_flags.as_deref_mut()
+        {
+            flags.show_3d_grid = *show_3d_grid;
+            flags.show_3d_anchors = *show_3d_anchors;
+        }
+        if !switch_quarantined {
+            host.send(HostToRunner::StageEdit {
+                project_epoch: host.expected_project_epoch,
+                command: convert_stage_edit_to_ipc(edit),
+            });
+        }
     }
 
     for ctrl in controls.read() {
@@ -1845,32 +2580,129 @@ fn forward_host_inputs_and_controls(
         ) {
             host.observed_seek_active_during_freeze = false;
         }
-        let ipc_ctrl = match ctrl.clone() {
+        match ctrl.clone() {
             RuntimeControl::SwitchProject(root) => {
-                host.current_project_root = root.clone();
-                host.current_storage_dir = None;
-                if let Some(dyn_root) = dynamic_assets.as_deref() {
-                    dyn_root.set(root.clone());
-                }
-                IpcRuntimeControl::SwitchProjectWithStorage {
+                dispatch_host_project_switch(
+                    &mut host,
+                    &mut status,
+                    &mut stage_inspect,
+                    &mut canvas,
+                    dynamic_assets.as_deref(),
                     root,
-                    storage_root: None,
-                }
+                    None,
+                );
             }
             RuntimeControl::SwitchProjectWithStorage { root, storage_root } => {
-                host.current_project_root = root.clone();
-                host.current_storage_dir = storage_root.clone();
-                if let Some(dyn_root) = dynamic_assets.as_deref() {
-                    dyn_root.set(root.clone());
-                }
-                IpcRuntimeControl::SwitchProjectWithStorage { root, storage_root }
+                dispatch_host_project_switch(
+                    &mut host,
+                    &mut status,
+                    &mut stage_inspect,
+                    &mut canvas,
+                    dynamic_assets.as_deref(),
+                    root,
+                    storage_root,
+                );
             }
-            other => convert_runtime_control_to_ipc(other),
-        };
-        host.send(HostToRunner::RuntimeControl(ipc_ctrl));
+            other => {
+                // Guard against forwarding non-switch controls when `EditorProject.root` does not
+                // match the Host's target (or failed-active) project root.
+                enum FailedResolution {
+                    None,
+                    RetrySwitch(PathBuf, Option<PathBuf>),
+                    ReconcileActive(u64, PathBuf, Option<PathBuf>),
+                    DropMismatched,
+                }
+                let resolution = match &host.switch_state {
+                    HostProjectSwitchState::Active { root, .. } => {
+                        if project.as_deref().is_some_and(|p| p.root != *root) {
+                            FailedResolution::DropMismatched
+                        } else {
+                            FailedResolution::None
+                        }
+                    }
+                    HostProjectSwitchState::Switching { target_root, .. } => {
+                        if project.as_deref().is_some_and(|p| p.root != *target_root) {
+                            FailedResolution::DropMismatched
+                        } else {
+                            FailedResolution::None
+                        }
+                    }
+                    HostProjectSwitchState::Failed {
+                        active_epoch,
+                        active_root,
+                        active_storage_dir,
+                        failed_root,
+                        failed_storage_dir,
+                        ..
+                    } => match project.as_deref() {
+                        Some(p) if p.root == *active_root && p.root != *failed_root => {
+                            FailedResolution::ReconcileActive(
+                                *active_epoch,
+                                active_root.clone(),
+                                active_storage_dir.clone(),
+                            )
+                        }
+                        Some(p) if p.root != *failed_root => FailedResolution::DropMismatched,
+                        _ => FailedResolution::RetrySwitch(
+                            failed_root.clone(),
+                            failed_storage_dir.clone(),
+                        ),
+                    },
+                };
+                match resolution {
+                    FailedResolution::DropMismatched => continue,
+                    FailedResolution::ReconcileActive(ep, root, storage_dir) => {
+                        host.active_project_epoch = ep;
+                        host.expected_project_epoch = ep;
+                        host.switch_state = HostProjectSwitchState::Active {
+                            project_epoch: ep,
+                            root,
+                            storage_dir,
+                        };
+                        status.project_epoch = ep;
+                        status.expected_project_epoch = ep;
+                        status.switch_pending = false;
+                        status.switch_failed = false;
+                    }
+                    FailedResolution::RetrySwitch(retry_root, retry_storage) => {
+                        if !dispatch_host_project_switch(
+                            &mut host,
+                            &mut status,
+                            &mut stage_inspect,
+                            &mut canvas,
+                            dynamic_assets.as_deref(),
+                            retry_root,
+                            retry_storage,
+                        ) {
+                            continue;
+                        }
+                    }
+                    FailedResolution::None => {}
+                }
+                let request_id = host.alloc_request_id();
+                status.dispatched_control_request_id = request_id;
+                let target_epoch = host.expected_project_epoch;
+                let ipc_ctrl = convert_runtime_control_to_ipc(other);
+                if let Err(send_err) = host.try_send(HostToRunner::RuntimeControl {
+                    request_id,
+                    project_epoch: target_epoch,
+                    command: ipc_ctrl,
+                }) {
+                    status.control_request_id = request_id;
+                    status.restart = RestartState::Failed;
+                    status.seeking = false;
+                    status.settling = false;
+                    status.last_error = Some(send_err);
+                }
+            }
+        }
     }
 
+    let still_quarantined = host.is_switch_quarantined();
     for pointer in pointers.read() {
+        if still_quarantined {
+            continue;
+        }
         let id = match pointer.pointer {
             HirakuPointerId::Pointer(id) => id & !TOUCH_POINTER_ID_BIT,
             HirakuPointerId::Touch(id) => id | TOUCH_POINTER_ID_BIT,
@@ -1889,6 +2721,9 @@ fn forward_host_inputs_and_controls(
     }
 
     for scroll in scrolls.read() {
+        if still_quarantined {
+            continue;
+        }
         let unit = match scroll.unit {
             HirakuScrollUnit::Line => IpcScrollUnit::Line,
             HirakuScrollUnit::Pixel => IpcScrollUnit::Pixel,
@@ -1901,6 +2736,9 @@ fn forward_host_inputs_and_controls(
     }
 
     for action in actions.read() {
+        if still_quarantined {
+            continue;
+        }
         let ipc_action = match action.0 {
             HirakuAction::NextDialogue => Some(IpcAction::NextDialogue),
             HirakuAction::Back => Some(IpcAction::Back),
@@ -1912,6 +2750,119 @@ fn forward_host_inputs_and_controls(
             host.send(HostToRunner::ActionInput(act));
         }
     }
+}
+
+fn dispatch_host_project_switch(
+    host: &mut EngineIpcHostState,
+    status: &mut RuntimeControlStatus,
+    stage_inspect: &mut StageInspectSnapshot,
+    canvas: &mut HirakuCanvas,
+    _dynamic_assets: Option<&EditorDynamicAssetRoot>,
+    root: PathBuf,
+    storage_root: Option<PathBuf>,
+) -> bool {
+    host.observed_seek_active_during_freeze = false;
+    host.persistent_surface_error = None;
+    host.last_runner_error = None;
+    // Drop any queued unpresented frame from the previous project epoch immediately.
+    if let Some(ack) = host.frame_acks.drop_pending_frame() {
+        host.send(ack);
+    }
+    // Force-pause the runner immediately while switching so old Project A cannot continue
+    // advancing audio/gameplay behind Project B's Editor UI.
+    if !host.last_sent_paused {
+        host.last_sent_paused = true;
+        host.send(HostToRunner::SetPaused(true));
+    }
+
+    let (from_epoch, from_root, from_storage_dir) = host.committed_origin();
+    let request_id = host.alloc_request_id();
+    status.dispatched_control_request_id = request_id;
+    let target_epoch = host.alloc_project_epoch();
+
+    // Immediately quarantine old Project A's canvas, stage snapshot, and script cursor.
+    host.expected_project_epoch = target_epoch;
+    stage_inspect.elements.clear();
+    stage_inspect.camera_3d = None;
+    stage_inspect.active_modal_ui = false;
+    stage_inspect.has_interactive_screen = false;
+    stage_inspect.has_editable_stage_elements = false;
+    stage_inspect.revision = 0;
+    canvas.image = host.fallback_canvas_image.clone();
+
+    let msg = HostToRunner::RuntimeControl {
+        request_id,
+        project_epoch: target_epoch,
+        command: IpcRuntimeControl::SwitchProjectWithStorage {
+            root: root.clone(),
+            storage_root: storage_root.clone(),
+        },
+    };
+    if let Err(send_err) = host.try_send(msg) {
+        bevy::log::warn!(
+            "Engine IPC project switch dispatch failed: control_request_id={request_id}, project_epoch={target_epoch}, requested_root={}, storage_root={:?}, error={send_err}",
+            root.display(),
+            storage_root
+        );
+        host.switch_state = HostProjectSwitchState::Failed {
+            active_epoch: from_epoch,
+            active_root: from_root,
+            active_storage_dir: from_storage_dir,
+            failed_epoch: target_epoch,
+            failed_root: root,
+            failed_storage_dir: storage_root,
+            request_id,
+            error: send_err.clone(),
+        };
+        status.project_epoch = from_epoch;
+        status.expected_project_epoch = target_epoch;
+        status.control_request_id = request_id;
+        status.switch_pending = false;
+        status.switch_failed = true;
+        status.current_script = None;
+        status.current_line = None;
+        status.restart = RestartState::Failed;
+        status.seeking = false;
+        status.settling = false;
+        status.settle_wait_reason = None;
+        status.diagnostics.clear();
+        status.last_error = Some(send_err);
+        return false;
+    }
+
+    bevy::log::info!(
+        "Engine IPC project switch dispatched: control_request_id={request_id}, project_epoch={target_epoch}, requested_root={}, storage_root={:?}",
+        root.display(),
+        storage_root
+    );
+
+    // Do NOT mutate `host.current_project_root` or `EditorDynamicAssetRoot` until
+    // `RunnerToHost::ProjectApplied` confirms the Runner actually committed the new project!
+    host.switch_state = HostProjectSwitchState::Switching {
+        from_epoch,
+        from_root,
+        from_storage_dir,
+        target_epoch,
+        target_root: root,
+        target_storage_dir: storage_root,
+        request_id,
+    };
+
+    status.project_epoch = from_epoch;
+    status.expected_project_epoch = target_epoch;
+    status.control_request_id = request_id;
+    status.switch_pending = true;
+    status.switch_failed = false;
+    status.current_script = None;
+    status.current_line = None;
+    status.restart = RestartState::Compiling;
+    status.seeking = false;
+    status.seek_outcome = None;
+    status.settling = true;
+    status.settle_wait_reason = Some("switching_project".to_string());
+    status.last_error = None;
+    status.diagnostics.clear();
+    true
 }
 
 fn shutdown_engine_on_app_exit(
@@ -1926,6 +2877,142 @@ fn shutdown_engine_on_app_exit(
 // ---------------------------------------------------------------------------
 // Conversion Helpers
 // ---------------------------------------------------------------------------
+
+fn convert_stage_target_to_ipc(target: &StageInspectTarget) -> IpcStageInspectTarget {
+    match target {
+        StageInspectTarget::Background => IpcStageInspectTarget::Background,
+        StageInspectTarget::Character { id } => IpcStageInspectTarget::Character { id: id.clone() },
+        StageInspectTarget::Picture { id } => IpcStageInspectTarget::Picture { id: id.clone() },
+        StageInspectTarget::StageAnchor { id } => {
+            IpcStageInspectTarget::StageAnchor { id: id.clone() }
+        }
+        StageInspectTarget::StageCamera => IpcStageInspectTarget::StageCamera,
+    }
+}
+
+fn convert_ipc_stage_target(target: IpcStageInspectTarget) -> StageInspectTarget {
+    match target {
+        IpcStageInspectTarget::Background => StageInspectTarget::Background,
+        IpcStageInspectTarget::Character { id } => StageInspectTarget::Character { id },
+        IpcStageInspectTarget::Picture { id } => StageInspectTarget::Picture { id },
+        IpcStageInspectTarget::StageAnchor { id } => StageInspectTarget::StageAnchor { id },
+        IpcStageInspectTarget::StageCamera => StageInspectTarget::StageCamera,
+    }
+}
+
+fn convert_stage_edit_to_ipc(cmd: &StageEditCommand) -> IpcStageEditCommand {
+    match cmd {
+        StageEditCommand::PickAt { request_id, uv } => IpcStageEditCommand::PickAt {
+            request_id: *request_id,
+            uv: *uv,
+        },
+        StageEditCommand::SetTransform2dOverride {
+            target,
+            position_norm,
+            offset_px,
+            scale,
+            rotation_deg,
+        } => IpcStageEditCommand::SetTransform2dOverride {
+            target: convert_stage_target_to_ipc(target),
+            position_norm: *position_norm,
+            offset_px: *offset_px,
+            scale: *scale,
+            rotation_deg: *rotation_deg,
+        },
+        StageEditCommand::SetTransform3dOverride {
+            target,
+            world_pos,
+            world_rot_quat,
+            world_scale,
+        } => IpcStageEditCommand::SetTransform3dOverride {
+            target: convert_stage_target_to_ipc(target),
+            world_pos: *world_pos,
+            world_rot_quat: *world_rot_quat,
+            world_scale: *world_scale,
+        },
+        StageEditCommand::ClearTransformOverride { target } => {
+            IpcStageEditCommand::ClearTransformOverride {
+                target: target.as_ref().map(convert_stage_target_to_ipc),
+            }
+        }
+        StageEditCommand::SetEditOverlayFlags {
+            show_3d_grid,
+            show_3d_anchors,
+        } => IpcStageEditCommand::SetEditOverlayFlags {
+            show_3d_grid: *show_3d_grid,
+            show_3d_anchors: *show_3d_anchors,
+        },
+    }
+}
+
+fn convert_ipc_stage_provenance(prov: IpcStageProvenance) -> StageProvenance {
+    StageProvenance {
+        script_path: prov.script_path,
+        line: prov.line,
+        span: prov.span,
+        in_helper_call: prov.in_helper_call,
+    }
+}
+
+fn convert_ipc_stage_element(elem: IpcStageInspectElement) -> StageInspectElement {
+    StageInspectElement {
+        target: convert_ipc_stage_target(elem.target),
+        label: elem.label,
+        z_order: elem.z_order,
+        is_3d: elem.is_3d,
+        visible: elem.visible,
+        has_override: elem.has_override,
+        position_norm: elem.position_norm,
+        stage_pos_px: elem.stage_pos_px,
+        stage_rel_pct: elem.stage_rel_pct,
+        offset_px: elem.offset_px,
+        pivot_uv: elem.pivot_uv,
+        bounds_uv: elem.bounds_uv,
+        unrotated_bounds_uv: elem.unrotated_bounds_uv,
+        quad_corners_uv: elem.quad_corners_uv,
+        size_px: elem.size_px,
+        scale: elem.scale,
+        rotation_deg: elem.rotation_deg,
+        world_pos: elem.world_pos,
+        world_rot_quat: elem.world_rot_quat,
+        world_scale: elem.world_scale,
+        provenance: elem.provenance.map(convert_ipc_stage_provenance),
+        stage_asset_path: elem.stage_asset_path,
+        camera_id: elem.camera_id,
+        gizmo_pivot_3d: elem.gizmo_pivot_3d,
+    }
+}
+
+fn convert_ipc_stage_camera_3d(cam: IpcStageCamera3dSnapshot) -> StageCamera3dSnapshot {
+    StageCamera3dSnapshot {
+        view_proj: cam.view_proj,
+        camera_pos: cam.camera_pos,
+        fov_deg: cam.fov_deg,
+    }
+}
+
+fn convert_ipc_stage_inspect_snapshot(snap: IpcStageInspectSnapshot) -> StageInspectSnapshot {
+    StageInspectSnapshot {
+        revision: snap.revision,
+        canvas_size: snap.canvas_size,
+        elements: snap
+            .elements
+            .into_iter()
+            .map(convert_ipc_stage_element)
+            .collect(),
+        camera_3d: snap.camera_3d.map(convert_ipc_stage_camera_3d),
+        active_modal_ui: snap.active_modal_ui,
+        has_interactive_screen: snap.has_interactive_screen,
+        has_editable_stage_elements: snap.has_editable_stage_elements,
+    }
+}
+
+fn convert_ipc_stage_pick_result(pick: IpcStagePickResult) -> StagePickResult {
+    StagePickResult {
+        request_id: pick.request_id,
+        hit: pick.hit.map(convert_ipc_stage_target),
+    }
+}
 
 fn convert_runtime_control_to_ipc(ctrl: RuntimeControl) -> IpcRuntimeControl {
     match ctrl {
@@ -1975,13 +3062,30 @@ fn convert_ipc_restart_state(state: IpcRestartState) -> RestartState {
     }
 }
 
+fn convert_ipc_seek_outcome(outcome: IpcSeekOutcome) -> SeekOutcome {
+    match outcome {
+        IpcSeekOutcome::Arrived => SeekOutcome::Arrived,
+        IpcSeekOutcome::BlockedByChoice => SeekOutcome::BlockedByChoice,
+        IpcSeekOutcome::BlockedByModal => SeekOutcome::BlockedByModal,
+        IpcSeekOutcome::Unreachable => SeekOutcome::Unreachable,
+        IpcSeekOutcome::TimedOut => SeekOutcome::TimedOut,
+        IpcSeekOutcome::Failed => SeekOutcome::Failed,
+    }
+}
+
 fn ipc_status_differs(status: &RuntimeControlStatus, ipc: &IpcRuntimeStatus) -> bool {
     let restart = convert_ipc_restart_state(ipc.restart_state);
-    status.ready != ipc.ready
+    let seek_outcome = ipc.seek_outcome.map(convert_ipc_seek_outcome);
+    (ipc.project_epoch != 0 && status.project_epoch != ipc.project_epoch)
+        || (ipc.control_request_id != 0 && status.control_request_id != ipc.control_request_id)
+        || status.ready != ipc.ready
         || status.restart != restart
         || status.current_script != ipc.current_script
         || status.current_line != ipc.current_line
         || status.seeking != ipc.seek_active
+        || status.seek_outcome != seek_outcome
+        || status.settling != ipc.settling
+        || status.settle_wait_reason != ipc.settle_wait_reason
         || status.last_error != ipc.last_error
         || status.diagnostics.len() != ipc.diagnostics.len()
         || status
@@ -2001,11 +3105,20 @@ fn apply_ipc_status_update(status: &mut RuntimeControlStatus, ipc: IpcRuntimeSta
     if !ipc_status_differs(status, &ipc) {
         return false;
     }
+    if ipc.project_epoch != 0 {
+        status.project_epoch = ipc.project_epoch;
+    }
+    if ipc.control_request_id != 0 {
+        status.control_request_id = ipc.control_request_id;
+    }
     status.ready = ipc.ready;
     status.restart = convert_ipc_restart_state(ipc.restart_state);
     status.current_script = ipc.current_script;
     status.current_line = ipc.current_line;
     status.seeking = ipc.seek_active;
+    status.seek_outcome = ipc.seek_outcome.map(convert_ipc_seek_outcome);
+    status.settling = ipc.settling;
+    status.settle_wait_reason = ipc.settle_wait_reason;
     status.last_error = ipc.last_error;
     status.diagnostics = ipc
         .diagnostics
@@ -2059,6 +3172,8 @@ mod tests {
         let mut changed_second = false;
 
         let sample = IpcRuntimeStatus {
+            project_epoch: 2,
+            control_request_id: 7,
             ready: true,
             restart_state: IpcRestartState::Restarted,
             current_script: Some("startup.hks".into()),
@@ -2072,6 +3187,9 @@ mod tests {
                 message: "sample diag".into(),
             }],
             seek_active: false,
+            seek_outcome: Some(IpcSeekOutcome::Arrived),
+            settling: false,
+            settle_wait_reason: None,
             canvas_size: [1920, 1080],
             paused: false,
             pending_count: 0,
@@ -2412,6 +3530,8 @@ mod tests {
             width: 1280,
             height: 720,
             frame_seq: 1,
+            project_epoch: 1,
+            applied_request_id: 1,
         };
         let f2 = PendingFrame {
             generation: 1,
@@ -2419,6 +3539,8 @@ mod tests {
             width: 1280,
             height: 720,
             frame_seq: 2,
+            project_epoch: 1,
+            applied_request_id: 2,
         };
 
         assert!(tracker.on_frame_ready(f1, false).is_empty());
@@ -2453,6 +3575,8 @@ mod tests {
             width: 1920,
             height: 1080,
             frame_seq,
+            project_epoch: 1,
+            applied_request_id: 0,
         };
 
         // Present initial frame in slot 0 (seq 1): no prior slot to ACK.
@@ -2537,6 +3661,8 @@ mod tests {
             width: 1920,
             height: 1080,
             frame_seq,
+            project_epoch: 1,
+            applied_request_id: 0,
         };
 
         // Display slot 0 (seq 1).
@@ -2630,6 +3756,8 @@ mod tests {
             width: 1920,
             height: 1080,
             frame_seq,
+            project_epoch: 1,
+            applied_request_id: 0,
         };
 
         // Initial displayed frame on slot 0 (seq 1), then freeze begins (`awaiting_seek_finish`).
@@ -2738,8 +3866,12 @@ mod tests {
         app.add_plugins((MinimalPlugins, bevy::asset::AssetPlugin::default()))
             .init_asset::<Image>()
             .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<ButtonInput<MouseButton>>()
             .init_resource::<bevy::input_focus::InputFocus>()
             .init_resource::<crate::layout::EditorLayoutState>()
+            .init_resource::<crate::ui::multi_window::MultiWindowManager>()
+            .insert_resource(crate::model::EditorProject::load_embedded_demo())
+            .add_message::<crate::ui::toolbar::PreviewLaunchRequest>()
             .add_message::<RequestRedraw>();
 
         let mut cfg = EngineIpcHostConfig::new(std::env::temp_dir(), None, false);
@@ -2778,6 +3910,7 @@ mod tests {
                     handles: [slot0_handle.clone(), slot1_handle.clone()],
                     imported_ready: Arc::new(AtomicBool::new(true)),
                     import_error: Arc::new(Mutex::new(None)),
+                    import_failure_reported: false,
                 },
             );
             host.frame_acks.on_frame_ready(
@@ -2787,6 +3920,8 @@ mod tests {
                     width: 1280,
                     height: 720,
                     frame_seq: 1,
+                    project_epoch: 1,
+                    applied_request_id: 1,
                 },
                 false,
             );
@@ -2814,6 +3949,8 @@ mod tests {
             width: 1920,
             height: 1080,
             frame_seq,
+            project_epoch: 1,
+            applied_request_id: 0,
         };
 
         // Present slot A (gen 1, slot 0, seq 1) and pin it during freeze #1.
@@ -2888,6 +4025,7 @@ mod tests {
                     handles: [gen1_s0.clone(), gen1_s1.clone()],
                     imported_ready: Arc::new(AtomicBool::new(true)),
                     import_error: Arc::new(Mutex::new(None)),
+                    import_failure_reported: false,
                 },
             );
             host.generations.insert(
@@ -2899,6 +4037,7 @@ mod tests {
                     handles: [gen2_s0.clone(), gen2_s1.clone()],
                     imported_ready: Arc::new(AtomicBool::new(true)),
                     import_error: Arc::new(Mutex::new(None)),
+                    import_failure_reported: false,
                 },
             );
             // Gen 1 slot 0 (1280x720) was pinned by freeze, and Gen 2 slot 1 (1920x1080) was
@@ -2931,5 +4070,1119 @@ mod tests {
         let canvas = app.world().resource::<HirakuCanvas>();
         assert_eq!(canvas.image, gen1_s0);
         assert_eq!(canvas.size, UVec2::new(1280, 720));
+    }
+
+    #[test]
+    fn stage_inspect_and_edit_ipc_conversions_preserve_all_fields() {
+        let cmd = StageEditCommand::SetTransform2dOverride {
+            target: StageInspectTarget::Character { id: "alice".into() },
+            position_norm: Some([0.25, 0.75]),
+            offset_px: Some([12.0, -8.0]),
+            scale: Some(1.2),
+            rotation_deg: Some(-15.0),
+        };
+        let ipc_cmd = convert_stage_edit_to_ipc(&cmd);
+        assert_eq!(
+            ipc_cmd,
+            IpcStageEditCommand::SetTransform2dOverride {
+                target: IpcStageInspectTarget::Character { id: "alice".into() },
+                position_norm: Some([0.25, 0.75]),
+                offset_px: Some([12.0, -8.0]),
+                scale: Some(1.2),
+                rotation_deg: Some(-15.0),
+            }
+        );
+
+        let ipc_snap = IpcStageInspectSnapshot {
+            revision: 7,
+            project_epoch: 2,
+            control_request_id: 9,
+            canvas_size: [1920, 1080],
+            elements: vec![IpcStageInspectElement {
+                target: IpcStageInspectTarget::Picture { id: "cg1".into() },
+                label: "Picture (cg1)".into(),
+                z_order: 5.0,
+                is_3d: false,
+                visible: true,
+                has_override: true,
+                position_norm: [0.5, 0.5],
+                stage_pos_px: [0.0, 0.0],
+                stage_rel_pct: [50.0, 50.0],
+                offset_px: [0.0, 0.0],
+                pivot_uv: [0.5, 0.5],
+                bounds_uv: [0.2, 0.2, 0.8, 0.8],
+                unrotated_bounds_uv: [0.2, 0.2, 0.8, 0.8],
+                quad_corners_uv: [[0.2, 0.2], [0.8, 0.2], [0.8, 0.8], [0.2, 0.8]],
+                size_px: [600.0, 400.0],
+                scale: 1.0,
+                rotation_deg: 0.0,
+                world_pos: [0.0, 0.0, 5.0],
+                world_rot_quat: [0.0, 0.0, 0.0, 1.0],
+                world_scale: [1.0, 1.0, 1.0],
+                provenance: Some(IpcStageProvenance {
+                    script_path: "scripts/ch1.hks".into(),
+                    line: 14,
+                    span: Some([120, 168]),
+                    in_helper_call: false,
+                }),
+                stage_asset_path: Some("stages/room.stage.hson".into()),
+                camera_id: Some("mainCam".into()),
+                gizmo_pivot_3d: Some([0.0, 1.6, 1.5]),
+            }],
+            camera_3d: Some(IpcStageCamera3dSnapshot {
+                view_proj: [
+                    1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+                ],
+                camera_pos: [0.0, 1.6, 4.0],
+                fov_deg: 45.0,
+            }),
+            active_modal_ui: true,
+            has_interactive_screen: true,
+            has_editable_stage_elements: true,
+        };
+        let host_snap = convert_ipc_stage_inspect_snapshot(ipc_snap);
+        assert_eq!(host_snap.revision, 7);
+        assert_eq!(host_snap.canvas_size, [1920, 1080]);
+        assert!(host_snap.active_modal_ui);
+        assert!(host_snap.has_interactive_screen);
+        assert!(host_snap.has_editable_stage_elements);
+        assert_eq!(host_snap.elements.len(), 1);
+        assert_eq!(
+            host_snap.elements[0].stage_asset_path.as_deref(),
+            Some("stages/room.stage.hson")
+        );
+        assert_eq!(host_snap.elements[0].camera_id.as_deref(), Some("mainCam"));
+        assert_eq!(
+            host_snap.elements[0]
+                .provenance
+                .as_ref()
+                .map(|p| (p.script_path.as_str(), p.line, p.span)),
+            Some(("scripts/ch1.hks", 14, Some([120, 168])))
+        );
+        assert_eq!(host_snap.camera_3d.map(|c| c.fov_deg), Some(45.0));
+
+        let pick = convert_ipc_stage_pick_result(IpcStagePickResult {
+            request_id: 42,
+            project_epoch: 2,
+            control_request_id: 9,
+            hit: Some(IpcStageInspectTarget::Background),
+        });
+        assert_eq!(
+            pick,
+            StagePickResult {
+                request_id: 42,
+                hit: Some(StageInspectTarget::Background),
+            }
+        );
+    }
+
+    struct MockRunnerHarness {
+        inbound_tx: mpsc::Sender<IncomingIpcEvent>,
+        outbound_rx: mpsc::Receiver<HostToRunner>,
+        _child_stdin: Option<std::process::ChildStdin>,
+    }
+
+    fn attach_mock_runner_session(host: &mut EngineIpcHostState) -> MockRunnerHarness {
+        #[cfg(unix)]
+        let mut child_cmd = {
+            let mut c = Command::new("cat");
+            c.stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            c
+        };
+        #[cfg(windows)]
+        let mut child_cmd = {
+            let mut c = Command::new("cmd");
+            c.args(["/C", "more"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            c
+        };
+
+        let mut child = child_cmd.spawn().expect("spawn inert mock child process");
+        let child_stdin = child.stdin.take();
+        let (outbound_tx, outbound_rx) = mpsc::channel::<HostToRunner>();
+        let (inbound_tx, inbound_rx) = mpsc::channel::<IncomingIpcEvent>();
+        let session = ActiveRunnerSession {
+            child,
+            outbound_tx: Arc::new(Mutex::new(Some(outbound_tx))),
+            inbound_rx,
+            stderr_tail: Arc::new(Mutex::new(VecDeque::new())),
+            shutdown_flag: Arc::new(AtomicBool::new(false)),
+            io_thread: None,
+            stdout_thread: None,
+            stderr_thread: None,
+            shutdown_initiated: false,
+            connected: true,
+            ipc_disconnected: None,
+            disconnect_observed_at: None,
+        };
+        *host.session.lock().expect("lock session") = Some(session);
+        MockRunnerHarness {
+            inbound_tx,
+            outbound_rx,
+            _child_stdin: child_stdin,
+        }
+    }
+
+    fn drain_outbound(rx: &mpsc::Receiver<HostToRunner>) -> Vec<HostToRunner> {
+        let mut out = Vec::new();
+        while let Ok(msg) = rx.try_recv() {
+            out.push(msg);
+        }
+        out
+    }
+
+    #[test]
+    fn switch_same_resolution_rejects_stale_frame() {
+        let root_a = std::env::temp_dir().join("hiraku-host-epoch-a");
+        let storage_a = root_a.join("temp");
+        let root_b = std::env::temp_dir().join("hiraku-host-epoch-b");
+        let storage_b = root_b.join("temp");
+
+        let mut app = App::new();
+        configure_host_app(&mut app, root_a.clone());
+        app.add_plugins((MinimalPlugins, bevy::asset::AssetPlugin::default()))
+            .init_asset::<Image>()
+            .add_message::<RequestRedraw>();
+
+        let mut cfg = EngineIpcHostConfig::new(root_a.clone(), Some(storage_a.clone()), true);
+        cfg.auto_spawn = false;
+        app.add_plugins(EngineIpcHostPlugin::with_config(cfg));
+
+        let (slot0_handle, slot1_handle) = {
+            let mut images = app.world_mut().resource_mut::<Assets<Image>>();
+            (
+                images.add(make_placeholder_canvas_image()),
+                images.add(make_placeholder_canvas_image()),
+            )
+        };
+        let fallback_handle = app
+            .world()
+            .resource::<EngineIpcHostState>()
+            .fallback_canvas_image
+            .clone();
+
+        let mut mock = {
+            let mut host = app.world_mut().resource_mut::<EngineIpcHostState>();
+            // Shared 1920x1080 SurfaceSet generation 1 used across both Project A and Project B!
+            host.generations.insert(
+                1,
+                SurfaceGenerationEntry {
+                    backend: SharedSurfaceBackend::MacOsIoSurface,
+                    width: 1920,
+                    height: 1080,
+                    handles: [slot0_handle.clone(), slot1_handle.clone()],
+                    imported_ready: Arc::new(AtomicBool::new(true)),
+                    import_error: Arc::new(Mutex::new(None)),
+                    import_failure_reported: false,
+                },
+            );
+            attach_mock_runner_session(&mut host)
+        };
+
+        // 1. Present initial Project A (`project_epoch = 1`) 1920x1080 frame on slot 0.
+        mock.inbound_tx
+            .send(IncomingIpcEvent::Message(
+                RunnerToHost::FrameReady {
+                    generation: 1,
+                    slot: 0,
+                    width: 1920,
+                    height: 1080,
+                    frame_seq: 1,
+                    project_epoch: 1,
+                    applied_request_id: 0,
+                },
+                ImportedFds::default(),
+            ))
+            .unwrap();
+        app.update();
+        assert_eq!(app.world().resource::<HirakuCanvas>().image, slot0_handle);
+        assert_eq!(
+            app.world()
+                .resource::<RuntimeControlStatus>()
+                .presented_project_epoch,
+            1
+        );
+        assert_eq!(
+            app.world()
+                .resource::<EnginePresentedFrameStatus>()
+                .presented_project_epoch,
+            1
+        );
+
+        // 2. Host initiates switch to Project B (`1920x1080`, `target_epoch = 2`).
+        app.world_mut()
+            .write_message(RuntimeControl::SwitchProjectWithStorage {
+                root: root_b.clone(),
+                storage_root: Some(storage_b.clone()),
+            });
+        app.update();
+
+        let sent_switch = drain_outbound(&mock.outbound_rx);
+        assert!(
+            sent_switch.iter().any(|m| matches!(
+                m,
+                HostToRunner::RuntimeControl {
+                    request_id: 1,
+                    project_epoch: 2,
+                    command: IpcRuntimeControl::SwitchProjectWithStorage { root, .. },
+                } if root == &root_b
+            )),
+            "expected tagged SwitchProjectWithStorage(epoch=2), got {sent_switch:?}"
+        );
+        assert_eq!(
+            app.world().resource::<HirakuCanvas>().image,
+            fallback_handle,
+            "canvas must reset to placeholder while project switch is pending"
+        );
+        // Active root & dynamic asset root MUST remain `root_a` until `ProjectApplied` arrives!
+        assert_eq!(
+            app.world()
+                .resource::<EngineIpcHostState>()
+                .current_project_root,
+            root_a
+        );
+        assert_eq!(
+            app.world().resource::<EditorDynamicAssetRoot>().current(),
+            root_a
+        );
+
+        // 3. Stale `project_epoch = 1` FrameReady (same 1920x1080 generation 1!), StatusUpdate,
+        // StageInspect, and StagePickResult arrive while awaiting `project_epoch = 2`.
+        mock.inbound_tx
+            .send(IncomingIpcEvent::Message(
+                RunnerToHost::FrameReady {
+                    generation: 1,
+                    slot: 1,
+                    width: 1920,
+                    height: 1080,
+                    frame_seq: 2,
+                    project_epoch: 1,
+                    applied_request_id: 0,
+                },
+                ImportedFds::default(),
+            ))
+            .unwrap();
+        mock.inbound_tx
+            .send(IncomingIpcEvent::Message(
+                RunnerToHost::StatusUpdate(IpcRuntimeStatus {
+                    project_epoch: 1,
+                    control_request_id: 0,
+                    ready: true,
+                    restart_state: IpcRestartState::Restarted,
+                    current_script: Some("stale_a.hks".into()),
+                    current_line: Some(88),
+                    last_error: None,
+                    diagnostics: Vec::new(),
+                    seek_active: false,
+                    seek_outcome: None,
+                    settling: false,
+                    settle_wait_reason: None,
+                    canvas_size: [1920, 1080],
+                    paused: true,
+                    pending_count: 0,
+                }),
+                ImportedFds::default(),
+            ))
+            .unwrap();
+        mock.inbound_tx
+            .send(IncomingIpcEvent::Message(
+                RunnerToHost::StageInspect(IpcStageInspectSnapshot {
+                    revision: 55,
+                    project_epoch: 1,
+                    control_request_id: 0,
+                    canvas_size: [1920, 1080],
+                    elements: Vec::new(),
+                    camera_3d: None,
+                    active_modal_ui: false,
+                    has_interactive_screen: false,
+                    has_editable_stage_elements: true,
+                }),
+                ImportedFds::default(),
+            ))
+            .unwrap();
+        mock.inbound_tx
+            .send(IncomingIpcEvent::Message(
+                RunnerToHost::StagePickResult(IpcStagePickResult {
+                    request_id: 77,
+                    project_epoch: 1,
+                    control_request_id: 0,
+                    hit: Some(IpcStageInspectTarget::Background),
+                }),
+                ImportedFds::default(),
+            ))
+            .unwrap();
+        app.update();
+
+        // Stale FrameReady MUST be immediately ACKed so 2-slot double-buffering never deadlocks,
+        // and MUST NEVER be bound to `HirakuCanvas`!
+        let stale_acks = drain_outbound(&mock.outbound_rx);
+        assert_eq!(
+            stale_acks,
+            vec![HostToRunner::AckFrame {
+                surface_generation: 1,
+                slot: 1,
+                frame_seq: 2,
+            }],
+            "stale-epoch FrameReady must be immediately ACKed"
+        );
+        assert_eq!(
+            app.world().resource::<HirakuCanvas>().image,
+            fallback_handle,
+            "stale-epoch 1920x1080 frame must NEVER be displayed on the new project"
+        );
+        let status_mid = app.world().resource::<RuntimeControlStatus>();
+        assert_eq!(status_mid.current_script, None, "stale StatusUpdate must be ignored");
+        assert_ne!(status_mid.presented_project_epoch, 2);
+        assert_eq!(
+            app.world().resource::<StageInspectSnapshot>().revision,
+            0,
+            "stale StageInspect must be ignored"
+        );
+        let mut pick_cursor = bevy::ecs::message::MessageCursor::<StagePickResult>::default();
+        assert_eq!(
+            pick_cursor
+                .read(app.world().resource::<Messages<StagePickResult>>())
+                .count(),
+            0,
+            "stale StagePickResult must be ignored"
+        );
+
+        // 4. Runner commits Project B (`ProjectApplied { project_epoch: 2 }`) and publishes a
+        // fresh `project_epoch = 2` frame on the same 1920x1080 `generation = 1` surface!
+        mock.inbound_tx
+            .send(IncomingIpcEvent::Message(
+                RunnerToHost::ProjectApplied {
+                    request_id: 1,
+                    project_epoch: 2,
+                    active_root: root_b.clone(),
+                    storage_root: Some(storage_b.clone()),
+                    entry_script: "boot_b.hks".into(),
+                    canvas_size: [1920, 1080],
+                },
+                ImportedFds::default(),
+            ))
+            .unwrap();
+        mock.inbound_tx
+            .send(IncomingIpcEvent::Message(
+                RunnerToHost::FrameReady {
+                    generation: 1,
+                    slot: 1,
+                    width: 1920,
+                    height: 1080,
+                    frame_seq: 3,
+                    project_epoch: 2,
+                    applied_request_id: 1,
+                },
+                ImportedFds::default(),
+            ))
+            .unwrap();
+        app.update();
+
+        assert_eq!(
+            app.world()
+                .resource::<EngineIpcHostState>()
+                .current_project_root,
+            root_b
+        );
+        assert_eq!(
+            app.world().resource::<EditorDynamicAssetRoot>().current(),
+            root_b
+        );
+        assert!(
+            !app.world().resource::<RuntimeControlStatus>().switch_failed,
+            "ProjectApplied must clear status.switch_failed"
+        );
+        assert_eq!(app.world().resource::<HirakuCanvas>().image, slot1_handle);
+        let status_done = app.world().resource::<RuntimeControlStatus>();
+        assert_eq!(status_done.project_epoch, 2);
+        assert_eq!(status_done.presented_project_epoch, 2);
+        assert_eq!(status_done.presented_frame_seq, 3);
+        assert_eq!(
+            *app.world().resource::<EnginePresentedFrameStatus>(),
+            EnginePresentedFrameStatus {
+                presented_project_epoch: 2,
+                presented_frame_seq: 3,
+                presented_request_id: 1,
+                surface_generation: 1,
+            }
+        );
+
+        drop(mock._child_stdin.take());
+    }
+
+    #[test]
+    fn failed_switch_does_not_desynchronize_host_runner() {
+        let root_a = std::env::temp_dir().join("hiraku-host-sync-a");
+        let storage_a = root_a.join("temp");
+        let root_b = std::env::temp_dir().join("hiraku-host-sync-b");
+        let storage_b = root_b.join("temp");
+        let root_c = std::env::temp_dir().join("hiraku-host-sync-c");
+
+        let mut app = App::new();
+        configure_host_app(&mut app, root_a.clone());
+        app.add_plugins((MinimalPlugins, bevy::asset::AssetPlugin::default()))
+            .init_asset::<Image>()
+            .add_message::<RequestRedraw>();
+
+        let mut cfg = EngineIpcHostConfig::new(root_a.clone(), Some(storage_a.clone()), true);
+        cfg.auto_spawn = false;
+        app.add_plugins(EngineIpcHostPlugin::with_config(cfg));
+
+        let (slot0_handle, slot1_handle) = {
+            let mut images = app.world_mut().resource_mut::<Assets<Image>>();
+            (
+                images.add(make_placeholder_canvas_image()),
+                images.add(make_placeholder_canvas_image()),
+            )
+        };
+        let fallback_handle = app
+            .world()
+            .resource::<EngineIpcHostState>()
+            .fallback_canvas_image
+            .clone();
+
+        let mut mock = {
+            let mut host = app.world_mut().resource_mut::<EngineIpcHostState>();
+            host.generations.insert(
+                1,
+                SurfaceGenerationEntry {
+                    backend: SharedSurfaceBackend::MacOsIoSurface,
+                    width: 1920,
+                    height: 1080,
+                    handles: [slot0_handle.clone(), slot1_handle.clone()],
+                    imported_ready: Arc::new(AtomicBool::new(true)),
+                    import_error: Arc::new(Mutex::new(None)),
+                    import_failure_reported: false,
+                },
+            );
+            attach_mock_runner_session(&mut host)
+        };
+
+        // 1. Dispatch SwitchProjectWithStorage to broken Project B (`target_epoch = 2`).
+        app.world_mut().insert_resource(ViewportPlaybackState {
+            paused: false,
+            ..Default::default()
+        });
+        app.world_mut()
+            .write_message(RuntimeControl::SwitchProjectWithStorage {
+                root: root_b.clone(),
+                storage_root: Some(storage_b.clone()),
+            });
+        app.update();
+        let _ = drain_outbound(&mock.outbound_rx);
+
+        // While `Switching` (`Pending`) to Project B (`expected_project_epoch = 2`), old Project A's
+        // playback/input MUST ALREADY be quarantined!
+        assert!(app.world().resource::<RuntimeControlStatus>().switch_pending);
+        assert_eq!(
+            app.world()
+                .resource::<RuntimeControlStatus>()
+                .expected_project_epoch,
+            2
+        );
+        app.world_mut().write_message(HirakuPointerInput {
+            pointer: HirakuPointerId::Pointer(1),
+            phase: HirakuPointerPhase::Press,
+            uv: Vec2::new(0.5, 0.5),
+        });
+        app.world_mut()
+            .write_message(HirakuActionInput(HirakuAction::NextDialogue));
+        app.world_mut().write_message(EngineStepFrameRequest);
+        app.update();
+        let pending_outbound = drain_outbound(&mock.outbound_rx);
+        assert!(
+            pending_outbound.is_empty(),
+            "playback/pointer/action/step inputs must be quarantined while switch to B is pending: {pending_outbound:?}"
+        );
+
+        // Before Runner replies, Host MUST NOT detach `current_project_root` or `EditorDynamicAssetRoot` from `root_a`!
+        assert_eq!(
+            app.world()
+                .resource::<EngineIpcHostState>()
+                .current_project_root,
+            root_a
+        );
+        assert_eq!(
+            app.world().resource::<EditorDynamicAssetRoot>().current(),
+            root_a
+        );
+
+        // 2. Runner fails to compile Project B and keeps running Project A (`active_project_epoch = 1`).
+        mock.inbound_tx
+            .send(IncomingIpcEvent::Message(
+                RunnerToHost::ProjectSwitchFailed {
+                    request_id: 1,
+                    failed_project_epoch: 2,
+                    active_project_epoch: 1,
+                    active_root: root_a.clone(),
+                    active_storage_root: Some(storage_a.clone()),
+                    error: "syntax error in boot_b.hks".into(),
+                    diagnostics: vec![IpcRuntimeDiagnostic {
+                        path: "boot_b.hks".into(),
+                        span: Some([0, 6]),
+                        line: Some(1),
+                        column: Some(1),
+                        message: "unexpected EOF".into(),
+                    }],
+                },
+                ImportedFds::default(),
+            ))
+            .unwrap();
+        app.update();
+
+        {
+            let host = app.world().resource::<EngineIpcHostState>();
+            assert_eq!(host.current_project_root, root_a);
+            assert_eq!(host.active_project_epoch, 1);
+            assert_eq!(
+                host.expected_project_epoch, 2,
+                "failed switch to B must keep expected_project_epoch on B (2) so A (1) stays quarantined"
+            );
+        }
+        assert_eq!(
+            app.world().resource::<EditorDynamicAssetRoot>().current(),
+            root_a
+        );
+        {
+            let status = app.world().resource::<RuntimeControlStatus>();
+            assert_eq!(status.project_epoch, 1);
+            assert_eq!(status.expected_project_epoch, 2);
+            assert_eq!(status.control_request_id, 1);
+            assert_eq!(status.dispatched_control_request_id, 1);
+            assert!(!status.switch_pending);
+            assert!(status.switch_failed, "failed switch must set status.switch_failed = true");
+            assert!(status.is_switch_quarantined());
+            assert_eq!(status.restart, RestartState::Failed);
+            assert_eq!(status.last_error.as_deref(), Some("syntax error in boot_b.hks"));
+            assert_eq!(status.diagnostics.len(), 1);
+            assert_eq!(status.diagnostics[0].path, "boot_b.hks");
+        }
+
+        // While `switch_failed` is true, Project A (`project_epoch = 1`) sends a `FrameReady`,
+        // `StatusUpdate` (with A's `current_script`, `current_line`, and A's own diagnostics!),
+        // `StageInspect`, and `StagePickResult`, AND Editor attempts pointer/scroll/action/step/stage-edit:
+        // - A's `FrameReady` MUST be immediately ACKed (no double-buffer stall!) yet quarantined from `HirakuCanvas`!
+        // - A's `StatusUpdate` MUST NOT leak `startup_a.hks`, line `3`, or A's diagnostics into B's `RuntimeControlStatus`!
+        // - A's `StageInspect` MUST NOT populate B's `StageInspectSnapshot`!
+        // - Editor playback/input MUST NOT forward `SetPaused(false)` or inputs to A!
+        mock.inbound_tx
+            .send(IncomingIpcEvent::Message(
+                RunnerToHost::FrameReady {
+                    generation: 1,
+                    slot: 0,
+                    width: 1920,
+                    height: 1080,
+                    frame_seq: 9,
+                    project_epoch: 1,
+                    applied_request_id: 0,
+                },
+                ImportedFds::default(),
+            ))
+            .unwrap();
+        mock.inbound_tx
+            .send(IncomingIpcEvent::Message(
+                RunnerToHost::StatusUpdate(IpcRuntimeStatus {
+                    project_epoch: 1,
+                    control_request_id: 0,
+                    ready: true,
+                    restart_state: IpcRestartState::Restarted,
+                    current_script: Some("startup_a.hks".into()),
+                    current_line: Some(3),
+                    last_error: None,
+                    diagnostics: vec![IpcRuntimeDiagnostic {
+                        path: "startup_a.hks".into(),
+                        span: None,
+                        line: Some(3),
+                        column: Some(1),
+                        message: "project A diagnostic".into(),
+                    }],
+                    seek_active: false,
+                    seek_outcome: None,
+                    settling: false,
+                    settle_wait_reason: None,
+                    canvas_size: [1920, 1080],
+                    paused: true,
+                    pending_count: 0,
+                }),
+                ImportedFds::default(),
+            ))
+            .unwrap();
+        mock.inbound_tx
+            .send(IncomingIpcEvent::Message(
+                RunnerToHost::StageInspect(IpcStageInspectSnapshot {
+                    revision: 42,
+                    project_epoch: 1,
+                    control_request_id: 0,
+                    canvas_size: [1920, 1080],
+                    elements: Vec::new(),
+                    camera_3d: None,
+                    active_modal_ui: false,
+                    has_interactive_screen: true,
+                    has_editable_stage_elements: true,
+                }),
+                ImportedFds::default(),
+            ))
+            .unwrap();
+        app.world_mut().write_message(HirakuPointerInput {
+            pointer: HirakuPointerId::Pointer(2),
+            phase: HirakuPointerPhase::Press,
+            uv: Vec2::new(0.25, 0.25),
+        });
+        app.world_mut().write_message(HirakuScrollInput {
+            pointer: HirakuPointerId::Pointer(0),
+            unit: HirakuScrollUnit::Line,
+            delta: Vec2::new(0.0, -1.0),
+            uv: Vec2::new(0.5, 0.5),
+        });
+        app.world_mut()
+            .write_message(HirakuActionInput(HirakuAction::NextDialogue));
+        app.world_mut().write_message(EngineStepFrameRequest);
+        app.world_mut().write_message(StageEditCommand::PickAt {
+            request_id: 501,
+            uv: [0.5, 0.5],
+        });
+        app.update();
+
+        let blocked_msgs = drain_outbound(&mock.outbound_rx);
+        assert_eq!(
+            blocked_msgs,
+            vec![HostToRunner::AckFrame {
+                surface_generation: 1,
+                slot: 0,
+                frame_seq: 9,
+            }],
+            "failed-switch quarantine must ACK Project A's frame immediately while blocking SetPaused(false) and all Editor inputs: {blocked_msgs:?}"
+        );
+        assert_eq!(
+            app.world().resource::<HirakuCanvas>().image,
+            fallback_handle,
+            "Project A's frame must NEVER be bound onto Project B's HirakuCanvas during failed-switch quarantine"
+        );
+        assert_eq!(
+            app.world().resource::<StageInspectSnapshot>().revision,
+            0,
+            "Project A's StageInspectSnapshot must be quarantined from Project B"
+        );
+        {
+            let status_guarded = app.world().resource::<RuntimeControlStatus>();
+            assert!(status_guarded.switch_failed);
+            assert_eq!(status_guarded.restart, RestartState::Failed);
+            assert_eq!(
+                status_guarded.current_script, None,
+                "Project A's current_script must NEVER leak into Project B's RuntimeControlStatus"
+            );
+            assert_eq!(
+                status_guarded.current_line, None,
+                "Project A's current_line must NEVER leak into Project B's RuntimeControlStatus"
+            );
+            assert_eq!(status_guarded.diagnostics.len(), 1);
+            assert_eq!(
+                status_guarded.diagnostics[0].path, "boot_b.hks",
+                "Project B's failed-switch diagnostics must NOT be overwritten by Project A's diagnostics"
+            );
+            assert_eq!(
+                status_guarded.last_error.as_deref(),
+                Some("syntax error in boot_b.hks")
+            );
+        }
+
+        // 3. User fixes `boot_b.hks` and triggers `RestartSavedProject` (F5): Host MUST automatically
+        // re-send `SwitchProjectWithStorage(root_b)` at `project_epoch = 3` so Runner switches to B!
+        app.world_mut()
+            .write_message(RuntimeControl::RestartSavedProject);
+        app.update();
+
+        let retry_msgs = drain_outbound(&mock.outbound_rx);
+        assert_eq!(retry_msgs.len(), 2, "expected switch + restart retry, got {retry_msgs:?}");
+        assert!(matches!(
+            &retry_msgs[0],
+            HostToRunner::RuntimeControl {
+                request_id: 2,
+                project_epoch: 3,
+                command: IpcRuntimeControl::SwitchProjectWithStorage { root, storage_root: Some(st) },
+            } if root == &root_b && st == &storage_b
+        ));
+        assert!(matches!(
+            &retry_msgs[1],
+            HostToRunner::RuntimeControl {
+                request_id: 3,
+                project_epoch: 3,
+                command: IpcRuntimeControl::RestartSavedProject,
+            }
+        ));
+
+        mock.inbound_tx
+            .send(IncomingIpcEvent::Message(
+                RunnerToHost::ProjectApplied {
+                    request_id: 3,
+                    project_epoch: 3,
+                    active_root: root_b.clone(),
+                    storage_root: Some(storage_b.clone()),
+                    entry_script: "boot_b.hks".into(),
+                    canvas_size: [1920, 1080],
+                },
+                ImportedFds::default(),
+            ))
+            .unwrap();
+        app.update();
+        assert_eq!(
+            app.world()
+                .resource::<EngineIpcHostState>()
+                .current_project_root,
+            root_b
+        );
+        assert_eq!(
+            app.world()
+                .resource::<EngineIpcHostState>()
+                .active_project_epoch,
+            3
+        );
+        assert_eq!(
+            app.world().resource::<EditorDynamicAssetRoot>().current(),
+            root_b
+        );
+        assert!(
+            !app.world().resource::<RuntimeControlStatus>().switch_failed,
+            "ProjectApplied must clear status.switch_failed"
+        );
+
+        // 4. IPC send failure during a switch attempt (closed outbound channel) must NOT advance
+        // `current_project_root` or `active_project_epoch`, MUST advance `expected_project_epoch`
+        // to quarantine old Project B from target Project C, and must surface `RestartState::Failed`.
+        drop(mock.outbound_rx);
+        app.world_mut()
+            .write_message(RuntimeControl::SwitchProject(root_c));
+        app.update();
+
+        let host_after_drop = app.world().resource::<EngineIpcHostState>();
+        assert_eq!(host_after_drop.current_project_root, root_b);
+        assert_eq!(host_after_drop.active_project_epoch, 3);
+        assert_eq!(host_after_drop.expected_project_epoch, 4);
+        let status_after_drop = app.world().resource::<RuntimeControlStatus>();
+        assert_eq!(status_after_drop.project_epoch, 3);
+        assert_eq!(status_after_drop.expected_project_epoch, 4);
+        assert!(status_after_drop.switch_failed);
+        assert_eq!(status_after_drop.restart, RestartState::Failed);
+        assert!(
+            status_after_drop
+                .last_error
+                .as_deref()
+                .is_some_and(|e| e.contains("disconnected")),
+            "expected IPC send error in status.last_error, got {:?}",
+            status_after_drop.last_error
+        );
+
+        drop(mock._child_stdin.take());
+    }
+
+    #[test]
+    fn iosurface_import_failure_recovers() {
+        let root = std::env::temp_dir().join("hiraku-host-surface-recover");
+        let mut app = App::new();
+        configure_host_app(&mut app, root.clone());
+        app.add_plugins((MinimalPlugins, bevy::asset::AssetPlugin::default()))
+            .init_asset::<Image>()
+            .add_message::<RequestRedraw>();
+
+        let mut cfg = EngineIpcHostConfig::new(root, None, true);
+        cfg.auto_spawn = false;
+        app.add_plugins(EngineIpcHostPlugin::with_config(cfg));
+
+        let (gen1_s0, gen1_s1, gen2_s0, gen2_s1, gen3_s0, gen3_s1) = {
+            let mut images = app.world_mut().resource_mut::<Assets<Image>>();
+            (
+                images.add(make_placeholder_canvas_image()),
+                images.add(make_placeholder_canvas_image()),
+                images.add(make_placeholder_canvas_image()),
+                images.add(make_placeholder_canvas_image()),
+                images.add(make_placeholder_canvas_image()),
+                images.add(make_placeholder_canvas_image()),
+            )
+        };
+        let fallback_handle = app
+            .world()
+            .resource::<EngineIpcHostState>()
+            .fallback_canvas_image
+            .clone();
+
+        let mut mock = {
+            let mut host = app.world_mut().resource_mut::<EngineIpcHostState>();
+            // Generation 1 (`MacOsIoSurface`) fails GPU import on the Host!
+            host.generations.insert(
+                1,
+                SurfaceGenerationEntry {
+                    backend: SharedSurfaceBackend::MacOsIoSurface,
+                    width: 640,
+                    height: 360,
+                    handles: [gen1_s0, gen1_s1],
+                    imported_ready: Arc::new(AtomicBool::new(false)),
+                    import_error: Arc::new(Mutex::new(Some(
+                        "IOSurfaceLookup returned NULL".into(),
+                    ))),
+                    import_failure_reported: false,
+                },
+            );
+            attach_mock_runner_session(&mut host)
+        };
+
+        mock.inbound_tx
+            .send(IncomingIpcEvent::Message(
+                RunnerToHost::FrameReady {
+                    generation: 1,
+                    slot: 0,
+                    width: 640,
+                    height: 360,
+                    frame_seq: 1,
+                    project_epoch: 1,
+                    applied_request_id: 0,
+                },
+                ImportedFds::default(),
+            ))
+            .unwrap();
+        app.update();
+
+        // Host must immediately ACK the unpresentable slot AND notify Runner via `SurfaceImportFailed`!
+        let recovery_msgs = drain_outbound(&mock.outbound_rx);
+        assert!(
+            recovery_msgs.contains(&HostToRunner::AckFrame {
+                surface_generation: 1,
+                slot: 0,
+                frame_seq: 1,
+            }),
+            "failed-import FrameReady must be ACKed immediately: {recovery_msgs:?}"
+        );
+        assert!(
+            recovery_msgs.contains(&HostToRunner::SurfaceImportFailed {
+                generation: 1,
+                reason: "IOSurfaceLookup returned NULL".into(),
+            }),
+            "Host must send SurfaceImportFailed to trigger ShmFallback recreation: {recovery_msgs:?}"
+        );
+        assert_eq!(app.world().resource::<HirakuCanvas>().image, fallback_handle);
+
+        // Runner responds by allocating `generation = 2` on `SharedSurfaceBackend::ShmFallback`
+        // and publishing `FrameReady { generation: 2, slot: 0, frame_seq: 2 }`.
+        {
+            let mut host = app.world_mut().resource_mut::<EngineIpcHostState>();
+            host.generations.insert(
+                2,
+                SurfaceGenerationEntry {
+                    backend: SharedSurfaceBackend::ShmFallback,
+                    width: 640,
+                    height: 360,
+                    handles: [gen2_s0.clone(), gen2_s1],
+                    imported_ready: Arc::new(AtomicBool::new(true)),
+                    import_error: Arc::new(Mutex::new(None)),
+                    import_failure_reported: false,
+                },
+            );
+        }
+        mock.inbound_tx
+            .send(IncomingIpcEvent::Message(
+                RunnerToHost::FrameReady {
+                    generation: 2,
+                    slot: 0,
+                    width: 640,
+                    height: 360,
+                    frame_seq: 2,
+                    project_epoch: 1,
+                    applied_request_id: 0,
+                },
+                ImportedFds::default(),
+            ))
+            .unwrap();
+        app.update();
+
+        assert_eq!(
+            app.world().resource::<HirakuCanvas>().image,
+            gen2_s0,
+            "Host must recover and display ShmFallback generation 2"
+        );
+        assert_eq!(
+            app.world()
+                .resource::<EngineIpcHostState>()
+                .surface_import_failures,
+            0,
+            "successful fallback presentation must reset import failure counter"
+        );
+        assert_eq!(
+            app.world()
+                .resource::<EnginePresentedFrameStatus>()
+                .surface_generation,
+            2
+        );
+
+        // If `ShmFallback` itself fails to import, Host must NOT enter an unbounded retry loop
+        // and must surface a clear error in `RuntimeControlStatus.last_error`.
+        {
+            let mut host = app.world_mut().resource_mut::<EngineIpcHostState>();
+            host.generations.insert(
+                3,
+                SurfaceGenerationEntry {
+                    backend: SharedSurfaceBackend::ShmFallback,
+                    width: 640,
+                    height: 360,
+                    handles: [gen3_s0, gen3_s1],
+                    imported_ready: Arc::new(AtomicBool::new(false)),
+                    import_error: Arc::new(Mutex::new(Some("shm segment mapping failed".into()))),
+                    import_failure_reported: false,
+                },
+            );
+        }
+        app.update();
+
+        let terminal_msgs = drain_outbound(&mock.outbound_rx);
+        assert!(
+            !terminal_msgs
+                .iter()
+                .any(|m| matches!(m, HostToRunner::SurfaceImportFailed { generation: 3, .. })),
+            "failed ShmFallback must not trigger infinite SurfaceImportFailed retries: {terminal_msgs:?}"
+        );
+        assert!(
+            app.world()
+                .resource::<RuntimeControlStatus>()
+                .last_error
+                .as_deref()
+                .is_some_and(|e| e.contains("shm segment mapping failed")),
+            "terminal surface import failure must populate RuntimeControlStatus.last_error"
+        );
+        assert_eq!(
+            app.world()
+                .resource::<EngineIpcHostState>()
+                .surface_import_status(),
+            "failed"
+        );
+
+        // A subsequent Runner `StatusUpdate` with `last_error: None` must NOT erase the persistent
+        // host-side surface error!
+        mock.inbound_tx
+            .send(IncomingIpcEvent::Message(
+                RunnerToHost::StatusUpdate(IpcRuntimeStatus {
+                    project_epoch: 1,
+                    control_request_id: 0,
+                    ready: true,
+                    restart_state: IpcRestartState::Idle,
+                    current_script: Some("startup.hks".into()),
+                    current_line: Some(1),
+                    last_error: None,
+                    diagnostics: Vec::new(),
+                    seek_active: false,
+                    seek_outcome: None,
+                    settling: false,
+                    settle_wait_reason: None,
+                    canvas_size: [640, 360],
+                    paused: true,
+                    pending_count: 0,
+                }),
+                ImportedFds::default(),
+            ))
+            .unwrap();
+        app.update();
+        assert!(
+            app.world()
+                .resource::<RuntimeControlStatus>()
+                .last_error
+                .as_deref()
+                .is_some_and(|e| e.contains("shm segment mapping failed")),
+            "Runner StatusUpdate(last_error: None) must not overwrite persistent host surface error"
+        );
+
+        drop(mock._child_stdin.take());
+    }
+
+    #[test]
+    fn host_syncs_blend_space_from_initial_project_and_across_project_applied_switches() {
+        struct TempDirGuard(PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let tmp = TempDirGuard(std::env::temp_dir().join(format!(
+            "hiraku-host-blend-space-switch-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        )));
+        let proj_srgb = tmp.0.join("proj_srgb");
+        let proj_linear = tmp.0.join("proj_linear");
+        std::fs::create_dir_all(&proj_srgb).unwrap();
+        std::fs::create_dir_all(&proj_linear).unwrap();
+        std::fs::write(
+            proj_srgb.join("settings.hson"),
+            ".{ name: \"Srgb Project\", blendSpace: .srgb }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            proj_linear.join("settings.hson"),
+            ".{ name: \"Linear Project\" }\n",
+        )
+        .unwrap();
+
+        let mut app = App::new();
+        configure_host_app(&mut app, proj_srgb.clone());
+        app.add_plugins((MinimalPlugins, bevy::asset::AssetPlugin::default()))
+            .init_asset::<Image>()
+            .add_message::<RequestRedraw>();
+
+        let mut cfg = EngineIpcHostConfig::new(proj_srgb.clone(), None, true);
+        cfg.auto_spawn = false;
+        app.add_plugins(EngineIpcHostPlugin::with_config(cfg));
+
+        // Frame 0: Host resource must initialize to `BlendSpace::Srgb` from `proj_srgb/settings.hson`.
+        assert_eq!(*app.world().resource::<BlendSpace>(), BlendSpace::Srgb);
+
+        let mut mock = {
+            let mut host = app.world_mut().resource_mut::<EngineIpcHostState>();
+            attach_mock_runner_session(&mut host)
+        };
+
+        // Switch to `proj_linear` (default omitted `blendSpace`) -> `ProjectApplied` updates Host `BlendSpace` to `Linear`.
+        app.world_mut()
+            .write_message(RuntimeControl::SwitchProject(proj_linear.clone()));
+        app.update();
+        mock.inbound_tx
+            .send(IncomingIpcEvent::Message(
+                RunnerToHost::ProjectApplied {
+                    request_id: 1,
+                    project_epoch: 2,
+                    active_root: proj_linear.clone(),
+                    storage_root: None,
+                    entry_script: "startup.hks".into(),
+                    canvas_size: [1920, 1080],
+                },
+                ImportedFds::default(),
+            ))
+            .unwrap();
+        app.update();
+        assert_eq!(*app.world().resource::<BlendSpace>(), BlendSpace::Linear);
+
+        // Switch back to `proj_srgb` -> `ProjectApplied` updates Host `BlendSpace` back to `Srgb`.
+        app.world_mut()
+            .write_message(RuntimeControl::SwitchProject(proj_srgb.clone()));
+        app.update();
+        mock.inbound_tx
+            .send(IncomingIpcEvent::Message(
+                RunnerToHost::ProjectApplied {
+                    request_id: 2,
+                    project_epoch: 3,
+                    active_root: proj_srgb,
+                    storage_root: None,
+                    entry_script: "startup.hks".into(),
+                    canvas_size: [1920, 1080],
+                },
+                ImportedFds::default(),
+            ))
+            .unwrap();
+        app.update();
+        assert_eq!(*app.world().resource::<BlendSpace>(), BlendSpace::Srgb);
+
+        drop(mock._child_stdin.take());
     }
 }

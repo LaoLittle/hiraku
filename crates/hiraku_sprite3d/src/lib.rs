@@ -59,6 +59,7 @@ fn sync_sampling(
     sampling: Res<sampling::ImageSampling>,
     mut materials: ResMut<Assets<Sprite3dMaterial>>,
 ) {
+    let srgb_flag = sampling.blend_space_flag();
     let updates: Vec<_> = materials
         .iter()
         .filter_map(|(id, material)| {
@@ -66,12 +67,14 @@ fn sync_sampling(
                 .image
                 .as_ref()
                 .map_or(0, |image| sampling.mode(image, &images));
-            (material.sampling.x != mode).then_some((id, mode))
+            (material.sampling.x != mode || material.sampling.w != srgb_flag)
+                .then_some((id, mode, srgb_flag))
         })
         .collect();
-    for (id, mode) in updates {
+    for (id, mode, flag) in updates {
         if let Some(mut material) = materials.get_mut(id) {
             material.sampling.x = mode;
+            material.sampling.w = flag;
         }
     }
 }

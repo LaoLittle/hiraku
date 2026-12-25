@@ -196,6 +196,7 @@ pub struct WorldSpriteMaterial {
 pub struct WorldSpriteKey {
     shader: Option<Handle<bevy::shader::Shader>>,
     blend_mode: PictureBlendMode,
+    srgb_blend: bool,
 }
 
 impl From<&WorldSpriteMaterial> for WorldSpriteKey {
@@ -206,6 +207,7 @@ impl From<&WorldSpriteMaterial> for WorldSpriteKey {
                 .as_ref()
                 .map(|effect| effect.shader.shader.clone()),
             blend_mode: material.blend_mode,
+            srgb_blend: material.sampling.w != 0,
         }
     }
 }
@@ -252,6 +254,10 @@ impl Material for WorldSpriteMaterial {
             fragment.shader_defs.push(bevy::shader::ShaderDefVal::Bool(
                 "HIRAKU_MATERIAL".into(),
                 true,
+            ));
+            fragment.shader_defs.push(bevy::shader::ShaderDefVal::Bool(
+                "HIRAKU_SRGB_BLEND".into(),
+                key.bind_group_data.srgb_blend,
             ));
             fragment.shader_defs.push(bevy::shader::ShaderDefVal::UInt(
                 "EFFECT_BINDING_GROUP".into(),
@@ -373,7 +379,7 @@ pub(crate) fn sync_world_sprites(
             if background && sprite.custom_size.is_none() {
                 canvas
                     .get()
-                    .map_or(size, |canvas| fit_background(size, canvas.size.as_vec2()))
+                    .map_or(size, |canvas| fit_background_size(size, canvas.size.as_vec2()))
             } else {
                 size
             }
@@ -411,7 +417,7 @@ pub(crate) fn sync_world_sprites(
     }
 }
 
-fn fit_background(source: Vec2, viewport: Vec2) -> Vec2 {
+pub(crate) fn fit_background_size(source: Vec2, viewport: Vec2) -> Vec2 {
     if !source.is_finite()
         || source.min_element() <= 0.0
         || !viewport.is_finite()
@@ -424,7 +430,7 @@ fn fit_background(source: Vec2, viewport: Vec2) -> Vec2 {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{fit_background_size as fit_background, *};
 
     #[test]
     fn off_center_pivot_moves_geometry_not_the_entity_and_resolves_lazily() {

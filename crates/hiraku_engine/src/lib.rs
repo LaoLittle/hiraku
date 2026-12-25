@@ -26,6 +26,7 @@ mod redraw;
 pub use redraw::RuntimeRedrawDeadline;
 pub mod render;
 pub mod runtime_control;
+pub use runtime_control::SeekOutcome;
 
 #[cfg(all(test, not(target_arch = "wasm32"), not(target_os = "android")))]
 mod runtime_benchmarks;
@@ -36,6 +37,12 @@ pub use scene::clock::SceneClock;
 pub use scene::playback::FastForward;
 mod script;
 pub mod stage;
+pub mod stage_inspect;
+pub use stage_inspect::{
+    HostPauseState, StageCamera3dSnapshot, StageEditCommand, StageEditOverlayFlags,
+    StageInspectElement, StageInspectSnapshot, StageInspectTarget, StagePickResult,
+    StageProvenance,
+};
 mod state;
 mod storage;
 pub use storage::{AutoVoice, PreferenceChange, ReadingPreferences, StorageError, UserSettings};
@@ -69,7 +76,7 @@ pub fn validate_story_project(
 }
 
 pub use vfs::VfsOverlay;
-pub use vfs::settings::{RenderingSettings, TonemappingMode};
+pub use vfs::settings::{BlendSpace, RenderingSettings, TonemappingMode};
 
 /// Validate the entry the desktop runtime would actually start. The fallback
 /// is consulted only when the project settings do not select a startup script.
@@ -557,6 +564,7 @@ impl Plugin for HirakuPlugin {
         effect::reading_hold::install(app);
         scene::picture_ready::install(app);
         scene::character_composite::install(app);
+        stage_inspect::install(app);
 
         let archive_path = archive_path_from_config(app.world().resource::<RuntimeLaunchConfig>());
         let archive_store = app.world().resource::<HdpArchiveStore>().clone();
@@ -603,6 +611,7 @@ impl Plugin for HirakuPlugin {
             .register_asset_loader(HdpArchiveLoader::new(archive_store, archive_root))
             .init_asset_loader::<BytesAssetLoader>()
             .init_resource::<ProjectCanvasStatus>()
+            .init_resource::<BootRuntimeState>()
             .add_systems(First, input::touch_hold::update
                 .run_if(runtime_initialized)
                 .after(bevy::time::TimeSystems)
@@ -675,7 +684,9 @@ pub fn publish_hdp_archive(
 }
 
 fn register_runtime_frame(app: &mut App) {
-    app.init_resource::<RenderingSettings>();
+    app.init_resource::<BlendSpace>()
+        .init_resource::<RenderingSettings>()
+        .add_plugins(bevy::render::extract_resource::ExtractResourcePlugin::<BlendSpace>::default());
     display::install(app);
     app.configure_sets(Update, HirakuRuntimeSystems.run_if(scene::clock::foreground));
     app.add_systems(Update, (
@@ -735,8 +746,12 @@ fn register_runtime_frame(app: &mut App) {
 
     app.add_systems(Update, drive_story_runtime
         .in_set(RuntimePhase::StoryStep).in_set(HirakuRuntimeSystems));
-    app.add_systems(Update, (process_script_commands, apply_animation_cancellations,
-            localization::Localization::follow_preference.run_if(resource_exists::<storage::UserSettings>))
+    app.add_systems(Update, (
+        process_script_commands,
+        scene::screen_ui::retire_unclaimed_handoff_screen_ui,
+        apply_animation_cancellations,
+        localization::Localization::follow_preference.run_if(resource_exists::<storage::UserSettings>),
+    )
         .chain().in_set(RuntimePhase::Dispatch).in_set(HirakuRuntimeSystems));
 
     app.add_systems(Update, (
@@ -782,12 +797,10 @@ fn register_runtime_frame(app: &mut App) {
     app.add_systems(Update, (
         scene::screen_ui::cleanup_ui_sounds,
         update_builtin_ui_models,
+        scene::recompose_screen_ui.in_set(scene::screen_ui::ScreenUiPhase::Structure),
         (
             scene::widgets::sync_inputs,
             scene::widgets::sync_toggles,
-            scene::recompose_screen_ui,
-        ).chain().in_set(scene::screen_ui::ScreenUiPhase::Structure),
-        (
             update_ui_text_bindings,
             scene::screen_ui::update_ui_geometry,
             update_ui_reactive_bindings,
@@ -1003,6 +1016,7 @@ fn prepare_project_canvas(
     *task = None;
     match result {
         Ok(settings) => {
+            commands.insert_resource(settings.blend_space);
             commands.insert_resource(settings.rendering);
             if settings.keyboard_focus { commands.insert_resource(input::HirakuKeyboardFocus); }
             if let Some(navigation) = settings.gamepad_navigation { commands.insert_resource(navigation); }
@@ -1120,10 +1134,66 @@ mod project_canvas_tests {
             }
         }
     }
+
+    #[test]
+    fn prepare_project_canvas_applies_project_blend_space_resource() {
+        for (settings, expected_space, valid) in [
+            (".{}", BlendSpace::Linear, true),
+            (".{ blendSpace: .linear }", BlendSpace::Linear, true),
+            (".{ blendSpace: .srgb }", BlendSpace::Srgb, true),
+            (r#".{ blendSpace: "srgb" }"#, BlendSpace::Srgb, true),
+            (".{ blendSpace: .invalidSpace }", BlendSpace::Linear, false),
+        ] {
+            let store = HdpArchiveStore::default();
+            let vfs = vfs::HdpVfs::new_with_config_and_store(
+                "unused-fixture-root",
+                "hdp://fixture.hdp/settings.hson",
+                "startup.hks",
+                store.clone(),
+            );
+            let mut app = App::new();
+            app.add_plugins(MinimalPlugins)
+                .add_message::<bevy::window::RequestRedraw>()
+                .insert_resource(VfsResource(Arc::new(vfs)))
+                .insert_resource(store.clone())
+                .insert_resource(RuntimeLaunchConfig::default())
+                .init_resource::<BlendSpace>()
+                .init_resource::<ProjectCanvasStatus>()
+                .add_systems(Update, prepare_project_canvas);
+
+            let mut package = hiraku_hdp::PackageBuilder::new();
+            package
+                .add_file("settings.hson", settings.as_bytes())
+                .expect("settings fixture");
+            let packed = package
+                .build(hiraku_hdp::PackOptions::default())
+                .expect("fixture package");
+            let archive =
+                hiraku_hdp::Archive::from_bytes(Arc::<[u8]>::from(packed.volumes[0].clone()))
+                    .expect("archive");
+            store
+                .publish(Arc::new(archive), "fixture.hdp".into())
+                .expect("publish");
+
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while app.world().resource::<ProjectCanvasStatus>().0.is_none() {
+                assert!(std::time::Instant::now() < deadline, "canvas preparation timed out");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                app.update();
+            }
+            assert_eq!(app.world().resource::<ProjectCanvasStatus>().0, Some(valid));
+            assert_eq!(*app.world().resource::<BlendSpace>(), expected_space, "{settings}");
+        }
+    }
 }
 
 fn runtime_initialized(frontend: Option<Res<scene::FrontendState>>) -> bool {
     frontend.is_some()
+}
+
+#[derive(Resource, Default)]
+pub(crate) struct BootRuntimeState {
+    pub(crate) finished: bool,
 }
 
 /// Index the source snapshot and compile the startup entry off the frame thread.
@@ -1134,11 +1204,33 @@ fn boot_runtime(
     mut dependencies: ResMut<dependencies::ScriptDependencies>,
     user_settings: Res<storage::UserSettings>,
     mut script_runtime: ResMut<ScriptRuntimeState>,
+    (mut host_seek, host_pause, control_status, mut boot_state): (
+        Option<ResMut<runtime_control::HostSeekTarget>>,
+        Option<Res<stage_inspect::HostPauseState>>,
+        Option<Res<runtime_control::RuntimeControlStatus>>,
+        Option<ResMut<BootRuntimeState>>,
+    ),
     mut booted: Local<bool>,
     mut compiling: Local<Option<(String, storage::StorageTask<script::story::StoryProgram>)>>,
     mut redraw: redraw::Redraw,
 ) {
-    if *booted {
+    let finish_boot = |booted: &mut bool, boot_state: &mut Option<ResMut<BootRuntimeState>>| {
+        *booted = true;
+        if let Some(state) = boot_state.as_deref_mut() {
+            state.finished = true;
+        }
+    };
+    if *booted || boot_state.as_deref().is_some_and(|b| b.finished) {
+        *booted = true;
+        return;
+    }
+    if script_runtime.story().is_some()
+        || control_status
+            .as_deref()
+            .is_some_and(|s| s.restart != runtime_control::RestartState::Idle)
+    {
+        *compiling = None;
+        finish_boot(&mut booted, &mut boot_state);
         return;
     }
     if compiling.is_none() {
@@ -1146,6 +1238,7 @@ fn boot_runtime(
             Ok(startup_script) => startup_script,
             Err(error) => {
                 crate::script::emit_script_diagnostic("failed to resolve startup script:", &error.to_string());
+                finish_boot(&mut booted, &mut boot_state);
                 return;
             }
         };
@@ -1153,7 +1246,7 @@ fn boot_runtime(
             Ok(false) => return,
             Err(error) => {
                 crate::script::emit_script_diagnostic("failed to preload startup:", &error);
-                *booted = true;
+                finish_boot(&mut booted, &mut boot_state);
                 return;
             }
             Ok(true) => (),
@@ -1171,7 +1264,7 @@ fn boot_runtime(
         return;
     };
     let (startup_script, _) = compiling.take().expect("boot compile was polled");
-    *booted = true;
+    finish_boot(&mut booted, &mut boot_state);
     let story = result.and_then(|program| {
         let mut story = StoryRuntime::new(program).map_err(|error| error.to_string())?;
         story
@@ -1192,6 +1285,11 @@ fn boot_runtime(
                 .unwrap_or_else(|| startup_script.clone());
             script_runtime.current_script = Some(startup_script);
             script_runtime.schedule_entry_capture(entry_script);
+            if host_pause.is_some_and(|p| p.paused)
+                && let Some(seek) = host_seek.as_deref_mut()
+            {
+                seek.arm_paused_settle();
+            }
             redraw.request();
         }
         Err(error) => crate::script::emit_script_diagnostic(

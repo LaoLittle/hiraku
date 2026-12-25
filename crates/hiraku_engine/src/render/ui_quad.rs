@@ -115,10 +115,16 @@ impl AsBindGroup for UiQuadMaterial {
         force_no_bindless: bool,
         output: &mut BindGroupBuilder,
     ) -> Result<(), AsBindGroupError> {
+        let color = if self.sampling.w != 0 {
+            let srgb = bevy::color::Srgba::from(self.color);
+            LinearRgba::new(srgb.red, srgb.green, srgb.blue, srgb.alpha)
+        } else {
+            self.color
+        };
         UiQuadBindings {
             image_uv_rect: self.image_uv_rect,
             sampling: self.sampling,
-            color: self.color,
+            color,
             uv_u: self.uv_u,
             uv_v: self.uv_v,
             image: self.image.clone(),

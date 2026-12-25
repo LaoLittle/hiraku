@@ -4,7 +4,8 @@ use super::state::{
     SettingsFieldInput, SettingsFieldKey, SettingsTab,
 };
 use super::tabs_general_dirs::{
-    AUTO_VOICE_CHOICES, DEBAND_CHOICES, TONEMAPPING_CHOICES, deband_id, tonemapping_id,
+    AUTO_VOICE_CHOICES, DEBAND_CHOICES, TONEMAPPING_CHOICES, blend_space_id, deband_id,
+    tonemapping_id,
 };
 use super::*;
 
@@ -58,8 +59,27 @@ pub(super) fn on_settings_save_clicked(
     _: On<Activate>,
     mut project: ResMut<EditorProject>,
     mut state: ResMut<ProjectSettingsPanelState>,
+    mut blend_space: Option<ResMut<hiraku_engine::BlendSpace>>,
+    mut rendering: Option<ResMut<hiraku_engine::RenderingSettings>>,
+    mut preview_requests: Option<ResMut<Messages<crate::ui::toolbar::PreviewLaunchRequest>>>,
 ) {
-    save_settings_to_project(&mut state, &mut project);
+    if save_settings_to_project(&mut state, &mut project) {
+        if let Some(bs) = blend_space.as_mut() {
+            bs.set_if_neq(state.doc.blend_space);
+        }
+        if let Some(rs) = rendering.as_mut() {
+            rs.set_if_neq(state.doc.rendering);
+        }
+        if let Some(msgs) = preview_requests.as_deref_mut() {
+            msgs.write(crate::ui::toolbar::PreviewLaunchRequest {
+                origin_project_root: project.root.clone(),
+                origin_project_epoch: project.session_id,
+                script_path: None,
+                target_line: None,
+                preserve_pause: true,
+            });
+        }
+    }
 }
 
 pub(super) fn select_settings_tab(state: &mut ProjectSettingsPanelState, id: &str) {
@@ -239,6 +259,15 @@ pub(super) fn apply_bool_toggle(
                 true,
             );
         }
+    }
+}
+
+pub(super) fn select_blend_space(state: &mut ProjectSettingsPanelState, id: &str) {
+    if let Some(mode) = hiraku_engine::BlendSpace::ALL
+        .into_iter()
+        .find(|mode| blend_space_id(*mode) == id)
+    {
+        state.doc.blend_space = mode;
     }
 }
 

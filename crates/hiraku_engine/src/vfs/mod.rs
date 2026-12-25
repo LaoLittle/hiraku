@@ -36,6 +36,7 @@ pub(crate) struct PresentationSettings {
     pub canvas_size: Option<[u32; 2]>,
     pub keyboard_focus: bool,
     pub gamepad_navigation: Option<crate::input::HirakuGamepadNavigation>,
+    pub blend_space: settings::BlendSpace,
     pub rendering: settings::RenderingSettings,
 }
 
@@ -268,7 +269,7 @@ impl VfsOverlay {
         }
     }
 
-    fn normalized(mut self) -> Self {
+    pub(crate) fn normalized(mut self) -> Self {
         let files = std::mem::take(&mut self.files)
             .into_iter()
             .filter_map(|(k, v)| {
@@ -316,6 +317,43 @@ fn overlay_key_matches_dir(key: &str, norm_dir: &str) -> bool {
             .is_some_and(|rest| rest.starts_with('/'))
 }
 
+/// Immutable point-in-time byte snapshot of `settings.hson`, `.hiraku/bytecode.bhson`, and all
+/// `.hks` sources under a project/archive script root so settings resolution, dependency freshness
+/// digests, and HKS/bundle compilation read the exact same bytes once per compile request.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct VfsCompileSnapshot {
+    pub(crate) root_prefix: String,
+    pub(crate) settings_path: String,
+    pub(crate) settings_bytes: Option<Arc<[u8]>>,
+    pub(crate) bundle_path: String,
+    pub(crate) bundle_bytes: Option<Arc<[u8]>>,
+    pub(crate) hks_files: BTreeMap<String, Arc<[u8]>>,
+}
+
+impl VfsCompileSnapshot {
+    /// Computes deterministic `blake3` digests over the exact snapshotted bytes without re-reading disk.
+    pub(crate) fn source_digests(&self) -> BTreeMap<String, Option<[u8; 32]>> {
+        let mut digests = BTreeMap::new();
+        if !self.settings_path.is_empty() {
+            let digest = self
+                .settings_bytes
+                .as_deref()
+                .map(|b| *blake3::hash(b).as_bytes());
+            digests.insert(self.settings_path.clone(), digest);
+        }
+        if let Some(bundle) = self.bundle_bytes.as_deref() {
+            digests.insert(
+                self.bundle_path.clone(),
+                Some(*blake3::hash(bundle).as_bytes()),
+            );
+        }
+        for (path, bytes) in &self.hks_files {
+            digests.insert(path.clone(), Some(*blake3::hash(bytes).as_bytes()));
+        }
+        digests
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct HdpVfs {
     root: PathBuf,
@@ -323,6 +361,7 @@ pub(crate) struct HdpVfs {
     default_startup_script: String,
     archive_store: HdpArchiveStore,
     overlay: Arc<VfsOverlay>,
+    pinned_settings: Option<Option<Arc<[u8]>>>,
     pub(crate) scripts: Arc<crate::script::project::ProjectCatalogs>,
 }
 
@@ -364,6 +403,7 @@ impl HdpVfs {
             default_startup_script: default_startup_script.into(),
             archive_store: HdpArchiveStore::default(),
             overlay: Arc::default(),
+            pinned_settings: None,
             scripts: Default::default(),
         }
     }
@@ -380,6 +420,7 @@ impl HdpVfs {
             default_startup_script: default_startup_script.into(),
             archive_store,
             overlay: Arc::default(),
+            pinned_settings: None,
             scripts: Default::default(),
         }
     }
@@ -391,6 +432,7 @@ impl HdpVfs {
             default_startup_script: self.default_startup_script.clone(),
             archive_store: self.archive_store.clone(),
             overlay: Arc::default(),
+            pinned_settings: None,
             scripts: Default::default(),
         }
     }
@@ -402,7 +444,22 @@ impl HdpVfs {
             default_startup_script: self.default_startup_script.clone(),
             archive_store: self.archive_store.clone(),
             overlay: Arc::new(overlay.normalized()),
+            pinned_settings: None,
             scripts: Default::default(),
+        }
+    }
+
+    /// Returns a shallow clone pinning `self.settings_path` reads to `settings_bytes` during a
+    /// single-snapshot compile pass, sharing `self.scripts` (`ProjectCatalogs`).
+    pub(crate) fn with_pinned_settings_bytes(&self, settings_bytes: Option<Arc<[u8]>>) -> Self {
+        Self {
+            root: self.root.clone(),
+            settings_path: self.settings_path.clone(),
+            default_startup_script: self.default_startup_script.clone(),
+            archive_store: self.archive_store.clone(),
+            overlay: Arc::clone(&self.overlay),
+            pinned_settings: Some(settings_bytes),
+            scripts: Arc::clone(&self.scripts),
         }
     }
 
@@ -410,8 +467,117 @@ impl HdpVfs {
         Arc::clone(&self.overlay)
     }
 
+    pub(crate) fn root_path(&self) -> &Path {
+        &self.root
+    }
+
     pub(crate) fn settings_path(&self) -> &str {
         &self.settings_path
+    }
+
+    pub(crate) fn file_content_digest(&self, virtual_path: &str) -> Option<[u8; 32]> {
+        if virtual_path.is_empty() {
+            return None;
+        }
+        let bytes = self.read_bytes(virtual_path).ok()?;
+        Some(*blake3::hash(&bytes).as_bytes())
+    }
+
+    pub(crate) fn script_root_prefix(path: &str) -> &str {
+        path.strip_prefix("hdp://")
+            .and_then(|rest| rest.find('/'))
+            .map_or("", |slash| &path[.."hdp://".len() + slash + 1])
+    }
+
+    /// Computes `blake3` content digests for `settings.hson` and every `.hks` source file under
+    /// the package/directory root containing `script_path`, honoring any active [`VfsOverlay`].
+    pub(crate) fn project_script_and_settings_digests(
+        &self,
+        script_path: &str,
+    ) -> BTreeMap<String, Option<[u8; 32]>> {
+        let mut digests = BTreeMap::new();
+        let settings = self.settings_path().to_owned();
+        if !settings.is_empty() {
+            let digest = self.file_content_digest(&settings);
+            digests.insert(settings, digest);
+        }
+        let root = Self::script_root_prefix(script_path);
+        let bundle_path = format!(
+            "{root}{}",
+            crate::script::bytecode_bundle::BYTECODE_BUNDLE_PATH
+        );
+        if self.exists(&bundle_path) {
+            let digest = self.file_content_digest(&bundle_path);
+            digests.insert(bundle_path, digest);
+        }
+        if let Ok(files) = self.list_files_with_suffix(root, ".hks") {
+            for file in files {
+                let digest = self.file_content_digest(&file);
+                digests.insert(file, digest);
+            }
+        }
+        digests
+    }
+
+    /// Captures a single immutable point-in-time snapshot of `settings.hson`, the resolved entry
+    /// script path, `.hiraku/bytecode.bhson` (if present), and all `.hks` files under the entry's
+    /// script root so settings resolution, digest hashing, and compilation share identical bytes.
+    pub(crate) fn capture_compile_snapshot(
+        &self,
+        target_override: Option<&str>,
+    ) -> Result<(String, VfsCompileSnapshot), VfsError> {
+        let settings_path = self.settings_path().to_owned();
+        let settings_bytes = if settings_path.is_empty() {
+            None
+        } else {
+            match self.read_bytes(&settings_path) {
+                Ok(bytes) => Some(Arc::<[u8]>::from(bytes)),
+                Err(VfsError::NotFound(_)) => None,
+                Err(err) => return Err(err),
+            }
+        };
+        let pinned = self.with_pinned_settings_bytes(settings_bytes.clone());
+        let resolved_entry = match target_override {
+            Some(target) => pinned.resolve_path(Some(""), target),
+            None => pinned.load_startup_script_path()?,
+        };
+        let root_prefix = Self::script_root_prefix(&resolved_entry).to_owned();
+        let bundle_path = format!(
+            "{root_prefix}{}",
+            crate::script::bytecode_bundle::BYTECODE_BUNDLE_PATH
+        );
+        let bundle_bytes = match self.read_bytes(&bundle_path) {
+            Ok(bytes) => Some(Arc::<[u8]>::from(bytes)),
+            Err(VfsError::NotFound(_)) => None,
+            Err(err) => return Err(err),
+        };
+        let mut hks_files = BTreeMap::new();
+        match self.list_files_with_suffix(&root_prefix, ".hks") {
+            Ok(files) => {
+                for file in files {
+                    match self.read_bytes(&file) {
+                        Ok(bytes) => {
+                            hks_files.insert(file, Arc::<[u8]>::from(bytes));
+                        }
+                        Err(VfsError::NotFound(_)) => {}
+                        Err(err) => return Err(err),
+                    }
+                }
+            }
+            Err(VfsError::NotFound(_)) => {}
+            Err(err) => return Err(err),
+        }
+        Ok((
+            resolved_entry,
+            VfsCompileSnapshot {
+                root_prefix,
+                settings_path,
+                settings_bytes,
+                bundle_path,
+                bundle_bytes,
+                hks_files,
+            },
+        ))
     }
 
     /// Host presentation settings loaded together before the canvas is exposed.
@@ -421,6 +587,7 @@ impl HdpVfs {
                 canvas_size: s.canvas_size,
                 keyboard_focus: s.keyboard_focus,
                 gamepad_navigation: s.gamepad_navigation,
+                blend_space: s.blend_space,
                 rendering: s.rendering,
             }),
             Err(VfsError::NotFound(_)) => Ok(PresentationSettings::default()),
@@ -719,6 +886,14 @@ impl HdpVfs {
     }
 
     pub(crate) fn read_bytes(&self, path: &str) -> Result<Vec<u8>, VfsError> {
+        if let Some(ref pinned) = self.pinned_settings
+            && path == self.settings_path
+        {
+            return match pinned {
+                Some(bytes) => Ok(bytes.to_vec()),
+                None => Err(VfsError::NotFound(path.to_string())),
+            };
+        }
         if !self.overlay.is_empty() && split_hdp_asset_path(path).is_none() {
             let key = normalize_overlay_key(path);
             if self.overlay.deleted.contains(&key) {
@@ -961,6 +1136,13 @@ impl AssetReader for HdpAssetReader {
 }
 
 pub(crate) fn split_hdp_asset_path(raw: &str) -> Option<(String, String)> {
+    let normalized_slashes;
+    let raw = if raw.contains('\\') {
+        normalized_slashes = raw.replace('\\', "/");
+        normalized_slashes.as_str()
+    } else {
+        raw
+    };
     let raw = raw.strip_prefix("hdp://").unwrap_or(raw);
     let marker = ".hdp/";
     let (archive, entry) = if let Some(index) = raw.find(marker) {
@@ -1234,5 +1416,21 @@ mod tests {
         };
         let (bytes, ()) = futures_lite::future::block_on(futures_lite::future::zip(read, provide));
         assert_eq!(bytes.unwrap(), voice_payload);
+    }
+
+    #[test]
+    fn split_hdp_asset_path_normalizes_windows_backslashes() {
+        assert_eq!(
+            split_hdp_asset_path("main.hdp\\effects\\a.wesl"),
+            Some(("main.hdp".to_string(), "effects/a.wesl".to_string()))
+        );
+        assert_eq!(
+            split_hdp_asset_path("hdp://dir\\main.hdp\\ui\\b.track"),
+            Some(("dir/main.hdp".to_string(), "ui/b.track".to_string()))
+        );
+        assert_eq!(
+            split_hdp_asset_path("hdp://dir\\..\\main.hdp\\effects\\sub\\..\\c.wesl"),
+            Some(("main.hdp".to_string(), "effects/c.wesl".to_string()))
+        );
     }
 }

@@ -345,3 +345,165 @@ fn preferences_editor_tab_delegates_toggles_to_shared_preferences_and_syncs_proj
         !before
     );
 }
+
+#[test]
+fn project_general_tab_mounts_blend_space_chips_updates_observer_state_and_persists_hson() {
+    use std::path::PathBuf;
+
+    use hiraku_engine::BlendSpace;
+
+    use crate::model::scaffold_new_project_at;
+    use crate::ui::preferences::{EditorPreferencesPlugin, PreferencesPersistence};
+    use crate::ui::toolbar::PreviewLaunchRequest;
+    use crate::ui::widgets::{EditorWidgetsPlugin, SegmentChip};
+
+    struct TempDirGuard(PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let tmp = TempDirGuard(std::env::temp_dir().join(format!(
+        "hiraku-editor-blend-space-panel-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    )));
+    let ws_dir = scaffold_new_project_at(&tmp.0.join("sample_proj"), "Sample Blend", (1920, 1080))
+        .expect("scaffold test project");
+    let project = EditorProject::load_directory(&ws_dir);
+    let settings_path = project.root.join("settings.hson");
+
+    let mut app = App::new();
+    app.add_plugins((
+        TaskPoolPlugin::default(),
+        bevy::asset::AssetPlugin::default(),
+        bevy::scene::ScenePlugin,
+        EditorWidgetsPlugin,
+        EditorPreferencesPlugin,
+        ProjectSettingsPanelPlugin,
+    ))
+    .init_asset::<Font>()
+    .insert_resource(PreferencesPersistence {
+        save_to_disk: false,
+    })
+    .insert_resource(AppViewMode::Workbench)
+    .insert_resource(project)
+    .insert_resource(HubState::load())
+    .init_resource::<ThemeManager>()
+    .init_resource::<LanguageState>()
+    .init_resource::<ButtonInput<KeyCode>>()
+    .init_resource::<BlendSpace>()
+    .add_message::<PreviewLaunchRequest>()
+    .add_message::<RequestRedraw>();
+
+    app.world_mut()
+        .spawn_scene(project_settings_overlay_scene())
+        .expect("spawn preferences scene");
+
+    // Open Preferences on Project -> General tab.
+    app.world_mut().write_message(OpenProjectSettingsRequest);
+    app.update();
+
+    assert_eq!(
+        app.world()
+            .resource::<ProjectSettingsPanelState>()
+            .doc
+            .blend_space,
+        BlendSpace::Linear
+    );
+
+    // Find the `srgb` and `linear` SegmentChip entities mounted under General -> Rendering.
+    let srgb_chip = app
+        .world_mut()
+        .query::<(Entity, &SegmentChip)>()
+        .iter(app.world())
+        .find(|(_, chip)| chip.id == "srgb")
+        .map(|(e, _)| e)
+        .expect("Project -> General tab must mount `srgb` Blend Space chip");
+    let linear_chip_exists = app
+        .world_mut()
+        .query::<&SegmentChip>()
+        .iter(app.world())
+        .any(|chip| chip.id == "linear");
+    assert!(
+        linear_chip_exists,
+        "Project -> General tab must mount `linear` Blend Space chip"
+    );
+
+    // Activate `srgb` chip -> observer updates `state.doc.blend_space` to `BlendSpace::Srgb`.
+    app.world_mut().trigger(Activate { entity: srgb_chip });
+    app.update();
+    assert_eq!(
+        app.world()
+            .resource::<ProjectSettingsPanelState>()
+            .doc
+            .blend_space,
+        BlendSpace::Srgb
+    );
+
+    // Press Cmd+S inside Project Settings -> writes `blendSpace: .srgb,` to disk, syncs Host
+    // `Res<BlendSpace>`, and queues a pause-preserving `PreviewLaunchRequest`!
+    app.world_mut()
+        .resource_mut::<ButtonInput<KeyCode>>()
+        .press(KeyCode::SuperLeft);
+    app.world_mut()
+        .resource_mut::<ButtonInput<KeyCode>>()
+        .press(KeyCode::KeyS);
+    app.update();
+    app.world_mut()
+        .resource_mut::<ButtonInput<KeyCode>>()
+        .reset_all();
+
+    let saved_srgb = std::fs::read_to_string(&settings_path).expect("read saved settings.hson");
+    assert!(
+        saved_srgb.contains("    blendSpace: .srgb,\n"),
+        "expected `blendSpace: .srgb,` in saved settings.hson:\n{saved_srgb}"
+    );
+    assert_eq!(*app.world().resource::<BlendSpace>(), BlendSpace::Srgb);
+    let launches: Vec<PreviewLaunchRequest> = app
+        .world_mut()
+        .resource_mut::<Messages<PreviewLaunchRequest>>()
+        .drain()
+        .collect();
+    assert_eq!(launches.len(), 1);
+    assert!(launches[0].preserve_pause);
+
+    // Switch back to `linear` chip and save -> `blendSpace` is omitted from `settings.hson`
+    // and Host `Res<BlendSpace>` returns to `BlendSpace::Linear`.
+    let linear_chip = app
+        .world_mut()
+        .query::<(Entity, &SegmentChip)>()
+        .iter(app.world())
+        .find(|(_, chip)| chip.id == "linear")
+        .map(|(e, _)| e)
+        .expect("rebuilt General tab must mount `linear` Blend Space chip");
+    app.world_mut().trigger(Activate {
+        entity: linear_chip,
+    });
+    app.update();
+    assert_eq!(
+        app.world()
+            .resource::<ProjectSettingsPanelState>()
+            .doc
+            .blend_space,
+        BlendSpace::Linear
+    );
+
+    app.world_mut()
+        .resource_mut::<ButtonInput<KeyCode>>()
+        .press(KeyCode::SuperLeft);
+    app.world_mut()
+        .resource_mut::<ButtonInput<KeyCode>>()
+        .press(KeyCode::KeyS);
+    app.update();
+
+    let saved_linear = std::fs::read_to_string(&settings_path).expect("read re-saved settings.hson");
+    assert!(
+        !saved_linear.contains("blendSpace"),
+        "default Linear must omit `blendSpace` on save:\n{saved_linear}"
+    );
+    assert_eq!(*app.world().resource::<BlendSpace>(), BlendSpace::Linear);
+}

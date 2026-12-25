@@ -40,7 +40,54 @@ pub(super) struct SettingsFile {
     pub(super) boot: BootSection,
     pub(super) localization: Option<LocalizationSettings>,
     pub(super) printer: PrinterSettings,
+    pub(super) blend_space: BlendSpace,
     pub(super) rendering: RenderingSettings,
+}
+
+/// Project-wide 2D and UI alpha compositing color space declared via top-level
+/// `blendSpace` in `settings.hson`.
+///
+/// Defaults to [`Self::Linear`] (physical linear-light alpha blending). Traditional
+/// 2D visual novels and ports authored for direct gamma/sRGB-space alpha blending
+/// (`out_srgb = src_srgb * a + dst_srgb * (1 - a)`) can opt into [`Self::Srgb`].
+#[derive(
+    bevy::prelude::Resource,
+    bevy::render::extract_resource::ExtractResource,
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+#[extract_app(bevy::render::RenderApp)]
+#[serde(rename_all = "camelCase")]
+pub enum BlendSpace {
+    #[default]
+    Linear,
+    Srgb,
+}
+
+impl BlendSpace {
+    pub const ALL: [Self; 2] = [Self::Linear, Self::Srgb];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Linear => "linear",
+            Self::Srgb => "srgb",
+        }
+    }
+
+    pub const fn is_default(self) -> bool {
+        matches!(self, Self::Linear)
+    }
+
+    pub const fn is_srgb(self) -> bool {
+        matches!(self, Self::Srgb)
+    }
 }
 
 /// Tonemapping operator applied to 3D stage and 3D actor cameras.
@@ -337,6 +384,16 @@ pub(super) fn settings_from_data(mut data: HsonMap, path: &str) -> Result<Settin
         PrinterSettings::default()
     };
 
+    let blend_space = data
+        .shift_remove("blendSpace")
+        .map(|value| {
+            hiraku_script::hson::from_value::<BlendSpace>(value).map_err(|error| {
+                invalid_settings_data(path, format!("invalid `blendSpace`: {error}"))
+            })
+        })
+        .transpose()?
+        .unwrap_or_default();
+
     let rendering = data
         .shift_remove("rendering")
         .map(|value| {
@@ -368,6 +425,7 @@ pub(super) fn settings_from_data(mut data: HsonMap, path: &str) -> Result<Settin
         boot,
         localization,
         printer,
+        blend_space,
         rendering,
     })
 }
@@ -554,5 +612,68 @@ mod tests {
 
         assert!(parse(r#".{ rendering: .{ tonemapping: "unknownMode" } }"#).is_err());
         assert!(parse(r#".{ rendering: .{ hdr: true, extra: 1 } }"#).is_err());
+    }
+
+    #[test]
+    fn blend_space_parses_enum_and_string_literals_defaults_to_linear_and_rejects_invalid() {
+        let parse = |source: &str| {
+            settings_from_data(
+                hiraku_script::hson::from_str(source).expect("valid HSON syntax"),
+                "settings.hson",
+            )
+        };
+
+        assert_eq!(BlendSpace::ALL, [BlendSpace::Linear, BlendSpace::Srgb]);
+        assert_eq!(BlendSpace::default(), BlendSpace::Linear);
+        assert!(BlendSpace::Linear.is_default());
+        assert!(!BlendSpace::Linear.is_srgb());
+        assert_eq!(BlendSpace::Linear.as_str(), "linear");
+        assert!(!BlendSpace::Srgb.is_default());
+        assert!(BlendSpace::Srgb.is_srgb());
+        assert_eq!(BlendSpace::Srgb.as_str(), "srgb");
+
+        assert_eq!(parse(".{}").expect("default settings").blend_space, BlendSpace::Linear);
+        for linear_src in [
+            ".{ blendSpace: .linear }",
+            r#".{ blendSpace: "linear" }"#,
+            ".{ blendSpace: BlendSpace.linear }",
+        ] {
+            assert_eq!(
+                parse(linear_src).expect(linear_src).blend_space,
+                BlendSpace::Linear,
+                "{linear_src}"
+            );
+        }
+        for srgb_src in [
+            ".{ blendSpace: .srgb }",
+            r#".{ blendSpace: "srgb" }"#,
+            ".{ blendSpace: BlendSpace.srgb }",
+        ] {
+            assert_eq!(
+                parse(srgb_src).expect(srgb_src).blend_space,
+                BlendSpace::Srgb,
+                "{srgb_src}"
+            );
+        }
+
+        let encoded = hiraku_script::hson::to_string(&BlendSpace::Srgb).expect("serialize");
+        let roundtrip: BlendSpace =
+            hiraku_script::hson::from_str(&encoded).expect("deserialize round-trip");
+        assert_eq!(roundtrip, BlendSpace::Srgb);
+
+        for invalid in [
+            ".{ blendSpace: .oklab }",
+            r#".{ blendSpace: "gamma" }"#,
+            r#".{ blendSpace: "Linear" }"#,
+            ".{ blendSpace: 123 }",
+            ".{ blendSpace: true }",
+            ".{ blendSpace: .{} }",
+        ] {
+            let err = parse(invalid).expect_err(invalid).to_string();
+            assert!(
+                err.contains("blendSpace"),
+                "expected clear blendSpace validation error for `{invalid}`, got: {err}"
+            );
+        }
     }
 }

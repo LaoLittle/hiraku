@@ -64,8 +64,13 @@ pub struct AlphaMaskUniform {
 
 impl From<&AlphaMaskMaterial> for AlphaMaskUniform {
     fn from(material: &AlphaMaskMaterial) -> Self {
+        let tint = if material.sampling.w != 0 {
+            linear_vec4_to_srgb(material.tint)
+        } else {
+            material.tint
+        };
         Self {
-            tint: material.tint,
+            tint,
             main_rect: material.main_rect,
             mask_rect: material.mask_rect,
             offsets: material.offsets,
@@ -131,8 +136,13 @@ pub struct MultiplyUniform {
 
 impl From<&MultiplyMaterial> for MultiplyUniform {
     fn from(material: &MultiplyMaterial) -> Self {
+        let tint = if material.sampling.w != 0 {
+            linear_vec4_to_srgb(material.tint)
+        } else {
+            material.tint
+        };
         Self {
-            tint: material.tint,
+            tint,
             rect: material.rect,
             opacity: material.opacity,
             _padding: Vec3::ZERO,
@@ -199,6 +209,13 @@ pub fn rgba8_color(color: [u8; 4]) -> Color {
 
 pub fn rgba8_linear(color: [u8; 4]) -> Vec4 {
     rgba8_color(color).to_linear().to_f32_array().into()
+}
+
+pub(crate) fn linear_vec4_to_srgb(linear: Vec4) -> Vec4 {
+    let srgb = bevy::color::Srgba::from(bevy::color::LinearRgba::new(
+        linear.x, linear.y, linear.z, linear.w,
+    ));
+    Vec4::new(srgb.red, srgb.green, srgb.blue, srgb.alpha)
 }
 
 #[cfg(test)]

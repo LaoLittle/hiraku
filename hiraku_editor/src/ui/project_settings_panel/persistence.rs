@@ -3,28 +3,30 @@ use super::*;
 pub(super) fn save_settings_to_project(
     state: &mut ProjectSettingsPanelState,
     project: &mut EditorProject,
-) {
+) -> bool {
     if let Err(err) = state.apply_numeric_buffers() {
         state.status_message = Some(err);
         state.status_is_error = true;
         state.dirty = true;
-        return;
+        return false;
     }
 
     if let Err(errs) = state.doc.validate() {
         state.status_message = Some(format!("Validation failed: {}", errs.join("; ")));
         state.status_is_error = true;
         state.dirty = true;
-        return;
+        return false;
     }
 
     let settings_path = project.root.join("settings.hson");
+    let serialized = state.doc.to_hson();
     if let Err(err) = state.doc.save(&settings_path) {
         state.status_message = Some(err);
         state.status_is_error = true;
         state.dirty = true;
-        return;
+        return false;
     }
+    project.mark_hson_saved("settings.hson", &serialized);
 
     // Sync live EditorProject fields immediately.
     if let Some(name) = state.doc.name.as_deref().filter(|s| !s.trim().is_empty()) {
@@ -46,6 +48,7 @@ pub(super) fn save_settings_to_project(
     state.status_message = Some("Saved settings.hson".to_string());
     state.status_is_error = false;
     state.dirty = true;
+    true
 }
 
 // ---------------------------------------------------------------------------

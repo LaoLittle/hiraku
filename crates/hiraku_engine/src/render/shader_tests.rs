@@ -90,18 +90,20 @@ fn native_ui_sampling_links_against_bevys_real_shader_interfaces() {
             id(10),
             Shader::from_wesl(source, format!("embedded://fixture/{name}.wesl")),
         );
-        for mode in 0..=5 {
+        for mode in 0..=8 {
             for aa in [false, true] {
-                cache
-                    .get(
-                        index,
-                        id(10),
-                        &[
-                            ShaderDefVal::UInt("COLOR_SAMPLING".into(), mode),
-                            ShaderDefVal::Bool("ANTI_ALIAS".into(), aa),
-                        ],
-                    )
-                    .unwrap_or_else(|error| panic!("{name}, mode {mode}: {error}"));
+                for srgb_blend in [None, Some(false), Some(true)] {
+                    let mut defs = vec![
+                        ShaderDefVal::UInt("COLOR_SAMPLING".into(), mode),
+                        ShaderDefVal::Bool("ANTI_ALIAS".into(), aa),
+                    ];
+                    if let Some(flag) = srgb_blend {
+                        defs.push(ShaderDefVal::Bool("SRGB_BLEND_SPACE".into(), flag));
+                    }
+                    cache
+                        .get(index, id(10), &defs)
+                        .unwrap_or_else(|error| panic!("{name}, mode {mode}, srgb={srgb_blend:?}: {error}"));
+                }
             }
         }
     }
@@ -212,31 +214,34 @@ fn embedded_wesl_modules_link_for_material_variants() {
             (true, false, 0),
             (true, true, 0),
         ] {
-            let linked = cache
-                .get(
-                    index,
-                    shader,
-                    &[
-                        ShaderDefVal::UInt("MATERIAL_BIND_GROUP".into(), 3),
-                        ShaderDefVal::UInt("EFFECT_STAGE".into(), stage),
-                        ShaderDefVal::Bool("MASK_MULTIPLY".into(), multiply),
-                        ShaderDefVal::Bool("HIRAKU_MATERIAL".into(), material),
-                        ShaderDefVal::UInt(
-                            "EFFECT_BINDING_GROUP".into(),
-                            if material { 3 } else { 0 },
-                        ),
-                    ],
-                )
-                .unwrap_or_else(|error| panic!("{name}: {error}"));
-            if name == "standard" && material {
-                let module = naga::front::wgsl::parse_str(&linked).expect("material WGSL");
-                for (_, function) in module.functions.iter() {
-                    for (_, expression) in function.expressions.iter() {
-                        if let naga::Expression::ImageSample { level, .. } = expression {
-                            assert!(
-                                matches!(level, naga::SampleLevel::Exact(_)),
-                                "material samples must not require implicit derivatives after per-pixel branches"
-                            );
+            for srgb_blend in [false, true] {
+                let linked = cache
+                    .get(
+                        index,
+                        shader,
+                        &[
+                            ShaderDefVal::UInt("MATERIAL_BIND_GROUP".into(), 3),
+                            ShaderDefVal::UInt("EFFECT_STAGE".into(), stage),
+                            ShaderDefVal::Bool("MASK_MULTIPLY".into(), multiply),
+                            ShaderDefVal::Bool("HIRAKU_MATERIAL".into(), material),
+                            ShaderDefVal::Bool("HIRAKU_SRGB_BLEND".into(), srgb_blend),
+                            ShaderDefVal::UInt(
+                                "EFFECT_BINDING_GROUP".into(),
+                                if material { 3 } else { 0 },
+                            ),
+                        ],
+                    )
+                    .unwrap_or_else(|error| panic!("{name} (srgb_blend={srgb_blend}): {error}"));
+                if name == "standard" && material {
+                    let module = naga::front::wgsl::parse_str(&linked).expect("material WGSL");
+                    for (_, function) in module.functions.iter() {
+                        for (_, expression) in function.expressions.iter() {
+                            if let naga::Expression::ImageSample { level, .. } = expression {
+                                assert!(
+                                    matches!(level, naga::SampleLevel::Exact(_)),
+                                    "material samples must not require implicit derivatives after per-pixel branches"
+                                );
+                            }
                         }
                     }
                 }
@@ -345,6 +350,99 @@ fn embedded_wesl_modules_link_for_material_variants() {
                         binding.group, expected_group,
                         "target bindings must not leak between specializations"
                     );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn yuv420_srgb_shader_links_and_validates_all_video_variants() {
+    use bevy::prelude::*;
+
+    let mut cache = ShaderCache::new((), |_, source, _| match source {
+        ShaderCacheSource::Wgsl(source) => {
+            let module = naga::front::wgsl::parse_str(&source)
+                .unwrap_or_else(|error| panic!("{}", error.emit_to_string(&source)));
+            naga::valid::Validator::new(
+                naga::valid::ValidationFlags::all(),
+                naga::valid::Capabilities::all(),
+            )
+            .validate(&module)
+            .unwrap_or_else(|error| panic!("{}", error.emit_to_string(&source)));
+            Ok(source)
+        }
+        _ => panic!("expected linked WGSL"),
+    });
+    let id = |n| AssetId::Uuid {
+        uuid: uuid::Uuid::from_u128(n),
+    };
+    cache.set_shader(
+        id(1),
+        Shader::from_wesl(
+            "struct VertexOutput { @builtin(position) position: vec4<f32>, @location(0) world_position: vec4<f32>, @location(1) world_normal: vec3<f32>, @location(2) uv: vec2<f32>, };",
+            "embedded://bevy_pbr/render/forward_io.wesl",
+        ),
+    );
+    cache.set_shader(
+        id(2),
+        Shader::from_wesl(
+            "struct UiVertexOutput { @builtin(position) position: vec4<f32>, @location(0) uv: vec2<f32>, @location(1) color: vec4<f32>, };",
+            "embedded://bevy_ui_render/ui_vertex_output.wesl",
+        ),
+    );
+    cache.set_shader(
+        id(3),
+        Shader::from_wesl(
+            include_str!("../../../hiraku_sprite3d/src/sampling.wesl"),
+            "embedded://hiraku_sprite3d/sampling.wesl",
+        ),
+    );
+    let yuv_shader = id(10);
+    cache.set_shader(
+        yuv_shader,
+        Shader::from_wesl(
+            include_str!("shaders/yuv420_srgb.wesl"),
+            "embedded://hiraku_engine/render/shaders/yuv420_srgb.wesl",
+        ),
+    );
+
+    let mut index = 0usize;
+    for world_video in [false, true] {
+        for format_def in ["FORMAT_I420", "FORMAT_NV12", "FORMAT_RGBA"] {
+            for alpha_def in [None, Some("ALPHA_VERTICAL"), Some("ALPHA_HORIZONTAL")] {
+                for transfer_def in [
+                    None,
+                    Some("TRANSFER_LINEAR"),
+                    Some("TRANSFER_SRGB"),
+                    Some("TRANSFER_GAMMA_22"),
+                    Some("TRANSFER_GAMMA_28"),
+                    Some("TRANSFER_PQ"),
+                    Some("TRANSFER_HLG"),
+                ] {
+                    let mut defs = vec![
+                        ShaderDefVal::UInt("MATERIAL_BIND_GROUP".into(), 3),
+                        ShaderDefVal::Bool("WORLD_VIDEO".into(), world_video),
+                        ShaderDefVal::Bool(format_def.into(), true),
+                    ];
+                    // FORMAT_RGBA binds texture 0 through FORMAT_I420 in hiraku_video::Yuv420Material::specialize.
+                    if format_def == "FORMAT_RGBA" {
+                        defs.push(ShaderDefVal::Bool("FORMAT_I420".into(), true));
+                    }
+                    if let Some(alpha) = alpha_def {
+                        defs.push(ShaderDefVal::Bool(alpha.into(), true));
+                    }
+                    if let Some(transfer) = transfer_def {
+                        defs.push(ShaderDefVal::Bool(transfer.into(), true));
+                    }
+                    cache
+                        .get(index, yuv_shader, &defs)
+                        .unwrap_or_else(|error| {
+                            panic!(
+                                "yuv420_srgb (world={world_video}, fmt={format_def}, alpha={alpha_def:?}, transfer={transfer_def:?}): {error}"
+                            )
+                        });
+                    index += 1;
                 }
             }
         }

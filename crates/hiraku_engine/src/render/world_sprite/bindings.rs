@@ -62,6 +62,9 @@ impl AsBindGroup for WorldSpriteMaterial {
     ) -> Result<(), AsBindGroupError> {
         let (base, images, pipelines, blur, queue, blurred_images) = param;
         let mut geometry: WorldSpriteUniform = self.into();
+        if self.sampling.w != 0 {
+            geometry.tint = crate::render::character_part::linear_vec4_to_srgb(geometry.tint);
+        }
         let mut sampling = self.sampling;
         let filtered = if self.effect_shader.is_none()
             && self.post_process.blur_radius > 0.001

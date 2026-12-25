@@ -382,10 +382,14 @@ pub(super) fn consume_open_project_settings_requests(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn handle_project_settings_keyboard(
     keys: Res<ButtonInput<KeyCode>>,
     mut project: ResMut<EditorProject>,
     mut state: ResMut<ProjectSettingsPanelState>,
+    mut blend_space: Option<ResMut<hiraku_engine::BlendSpace>>,
+    mut rendering: Option<ResMut<hiraku_engine::RenderingSettings>>,
+    mut preview_requests: Option<ResMut<Messages<crate::ui::toolbar::PreviewLaunchRequest>>>,
     mut redraw: MessageWriter<RequestRedraw>,
 ) {
     if !state.open {
@@ -396,7 +400,23 @@ pub(super) fn handle_project_settings_keyboard(
         || keys.pressed(KeyCode::ControlLeft)
         || keys.pressed(KeyCode::ControlRight);
     if modifier && keys.just_pressed(KeyCode::KeyS) {
-        save_settings_to_project(&mut state, &mut project);
+        if save_settings_to_project(&mut state, &mut project) {
+            if let Some(bs) = blend_space.as_mut() {
+                bs.set_if_neq(state.doc.blend_space);
+            }
+            if let Some(rs) = rendering.as_mut() {
+                rs.set_if_neq(state.doc.rendering);
+            }
+            if let Some(msgs) = preview_requests.as_deref_mut() {
+                msgs.write(crate::ui::toolbar::PreviewLaunchRequest {
+                    origin_project_root: project.root.clone(),
+                    origin_project_epoch: project.session_id,
+                    script_path: None,
+                    target_line: None,
+                    preserve_pause: true,
+                });
+            }
+        }
         redraw.write(RequestRedraw);
     }
 }

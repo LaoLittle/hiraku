@@ -3,7 +3,8 @@
 //!
 //! Listens to `OpenProjectSettingsRequest` and `EditorProject::show_project_settings` to open a
 //! 5-tab modal covering the complete engine `settings.hson` schema:
-//! - **General**: Name, ID, Icon, custom Canvas W×H + presets, any-script Startup picker
+//! - **General**: Name, ID, Icon, custom Canvas W×H + presets, `blendSpace` (`Linear` / `sRGB`),
+//!   3D `rendering` (HDR, Tonemapping, Deband Dither), and any-script Startup picker
 //! - **Directories**: `texturesDir`, `charactersDir`, `backgroundsDir`, `bgmDir`,
 //!   `soundeffectsDir`, `voiceDir`, `moviesDir`, `resRoot`, `fonts.path`
 //! - **Input & Printer**: `keyboardFocus`, `gamepadNavigation` (Disabled / Default / Custom),

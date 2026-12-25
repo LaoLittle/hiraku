@@ -65,6 +65,9 @@ project_settings:
   tab_localization: "本地化"
   tab_preferences: "运行偏好"
   canvas_resolution: "画布分辨率"
+  blend_space: "混合色彩空间"
+  blend_space_linear: "Linear 线性 (默认)"
+  blend_space_srgb: "sRGB"
 
 about:
   title: "关于 Hiraku Editor"
