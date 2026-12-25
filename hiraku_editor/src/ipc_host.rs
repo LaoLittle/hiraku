@@ -13,9 +13,8 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{
-    Arc, Condvar, Mutex, RwLock,
+    Arc, Condvar, Mutex, OnceLock,
     atomic::{AtomicBool, AtomicUsize, Ordering},
-    mpsc,
 };
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -29,7 +28,7 @@ use bevy::{
     image::ImageSamplerDescriptor,
     prelude::*,
     render::{
-        Render, RenderApp, RenderSystems,
+        ExtractSchedule, MainWorld, Render, RenderApp, RenderSystems,
         render_asset::{RenderAssets, prepare_assets},
         render_resource::{
             Extent3d, PollType, Texture as BevyTexture, TextureDimension, TextureFormat,
@@ -97,27 +96,26 @@ pub struct EnginePresentedFrameStatus {
 /// character previews, video previews, and UASTC asset previews when switching projects from Hub).
 #[derive(Resource, Clone)]
 pub struct EditorDynamicAssetRoot {
-    root: Arc<RwLock<PathBuf>>,
+    root: Arc<arc_swap::ArcSwap<PathBuf>>,
 }
 
 impl EditorDynamicAssetRoot {
     pub fn set(&self, root: PathBuf) {
-        let mut guard = self.root.write().unwrap_or_else(|e| e.into_inner());
-        *guard = root;
+        self.root.store(Arc::new(root));
     }
 
     pub fn current(&self) -> PathBuf {
-        self.root.read().unwrap_or_else(|e| e.into_inner()).clone()
+        (*self.root.load_full()).clone()
     }
 }
 
 struct EditorDirectoryAssetReader {
-    root: Arc<RwLock<PathBuf>>,
+    root: Arc<arc_swap::ArcSwap<PathBuf>>,
 }
 
 impl EditorDirectoryAssetReader {
     fn full_path(&self, path: &Path) -> PathBuf {
-        let root = self.root.read().unwrap_or_else(|e| e.into_inner());
+        let root = self.root.load_full();
         root.join(path)
     }
 }
@@ -172,7 +170,7 @@ impl AssetReader for EditorDirectoryAssetReader {
 /// Must be called **before** `DefaultPlugins` is added to `app`.
 pub fn configure_host_app(app: &mut App, initial_asset_root: PathBuf) {
     init_editor_task_pools();
-    let shared_root = Arc::new(RwLock::new(initial_asset_root));
+    let shared_root = Arc::new(arc_swap::ArcSwap::from_pointee(initial_asset_root));
     app.insert_resource(EditorDynamicAssetRoot {
         root: Arc::clone(&shared_root),
     });
@@ -309,8 +307,11 @@ impl Plugin for EngineIpcHostPlugin {
             images.add(make_placeholder_canvas_image())
         };
 
-        let render_bridge = Arc::new(Mutex::new(HostRenderBridge::default()));
-        let waker: WinitWaker = Arc::new(Mutex::new(None));
+        let (completions_tx, completions_rx) =
+            crossbeam_channel::unbounded::<HostRenderCompletion>();
+        let in_flight_gpu_acks = Arc::new(AtomicUsize::new(0));
+        let gpu_poller = HostGpuFencePoller::new(Arc::clone(&in_flight_gpu_acks));
+        let waker: WinitWaker = Arc::new(OnceLock::new());
         let has_render_app = app.get_sub_app_mut(RenderApp).is_some();
 
         let (initial_blend_space, initial_rendering_settings) =
@@ -343,7 +344,9 @@ impl Plugin for EngineIpcHostPlugin {
         .insert_resource(EngineIpcHostState::new(
             self.config.clone(),
             initial_canvas_image,
-            Arc::clone(&render_bridge),
+            completions_rx,
+            Arc::clone(&in_flight_gpu_acks),
+            gpu_poller.clone(),
             Arc::clone(&waker),
             has_render_app,
         ))
@@ -366,9 +369,15 @@ impl Plugin for EngineIpcHostPlugin {
 
         if let Some(render_app) = app.get_sub_app_mut(RenderApp) {
             render_app
-                .insert_resource(HostRenderBridgeResource(render_bridge))
-                .insert_resource(HostRenderWakerResource(waker))
+                .insert_resource(HostRenderSharedHandles {
+                    completions_tx,
+                    in_flight_gpu_acks,
+                    gpu_poller,
+                    waker,
+                })
+                .init_resource::<ExtractedHostRenderWork>()
                 .init_resource::<RenderImportedSurfaces>()
+                .add_systems(ExtractSchedule, extract_host_render_work)
                 .add_systems(
                     Render,
                     (
@@ -434,10 +443,10 @@ struct PendingSurfaceImport {
     fds: ImportedFds,
     slot_ids: [AssetId<Image>; SHARED_SURFACE_SLOTS],
     imported_ready: Arc<AtomicBool>,
-    import_error: Arc<Mutex<Option<String>>>,
+    import_error: Arc<OnceLock<String>>,
 }
 
-type DeferredAckSink = Arc<Mutex<Option<mpsc::Sender<HostToRunner>>>>;
+type DeferredAckSink = Arc<arc_swap::ArcSwapOption<crossbeam_channel::Sender<HostToRunner>>>;
 
 struct DeferredGpuAck {
     ack: HostToRunner,
@@ -446,9 +455,7 @@ struct DeferredGpuAck {
 
 impl DeferredGpuAck {
     fn deliver(self) {
-        if let Ok(guard) = self.sink.lock()
-            && let Some(tx) = guard.as_ref()
-        {
+        if let Some(tx) = self.sink.load().as_ref() {
             let _ = tx.send(self.ack);
         }
     }
@@ -456,6 +463,7 @@ impl DeferredGpuAck {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PendingShmUpload {
+    session_id: u64,
     generation: u64,
     slot: u8,
     width: u32,
@@ -577,63 +585,70 @@ impl Drop for HostInFlightAckGuard {
     }
 }
 
-struct HostRenderBridge {
+enum HostRenderCompletion {
+    ShmPresented(PendingShmUpload),
+    ShmSyncError { session_id: u64, message: String },
+}
+
+#[derive(Resource, Default)]
+struct ExtractedHostRenderWork {
+    clear_imported_surfaces: bool,
     pending_imports: Vec<PendingSurfaceImport>,
     pending_shm_syncs: Vec<PendingShmUpload>,
-    completed_shm_presentations: Vec<PendingShmUpload>,
-    shm_sync_errors: Vec<String>,
     pending_gpu_acks: Vec<DeferredGpuAck>,
-    in_flight_gpu_acks: Arc<AtomicUsize>,
-    gpu_poller: HostGpuFencePoller,
     retired_generations: Vec<u64>,
 }
 
-impl Default for HostRenderBridge {
-    fn default() -> Self {
-        let in_flight_gpu_acks = Arc::new(AtomicUsize::new(0));
-        let gpu_poller = HostGpuFencePoller::new(Arc::clone(&in_flight_gpu_acks));
-        Self {
-            pending_imports: Vec::new(),
-            pending_shm_syncs: Vec::new(),
-            completed_shm_presentations: Vec::new(),
-            shm_sync_errors: Vec::new(),
-            pending_gpu_acks: Vec::new(),
-            in_flight_gpu_acks,
-            gpu_poller,
-            retired_generations: Vec::new(),
-        }
-    }
+#[derive(Resource, Clone)]
+struct HostRenderSharedHandles {
+    completions_tx: crossbeam_channel::Sender<HostRenderCompletion>,
+    in_flight_gpu_acks: Arc<AtomicUsize>,
+    gpu_poller: HostGpuFencePoller,
+    waker: WinitWaker,
 }
-
-#[derive(Resource)]
-struct HostRenderBridgeResource(Arc<Mutex<HostRenderBridge>>);
-
-#[derive(Resource)]
-struct HostRenderWakerResource(WinitWaker);
 
 #[derive(Resource, Default)]
 struct RenderImportedSurfaces {
     generations: HashMap<u64, [ImportedSharedSurface; SHARED_SURFACE_SLOTS]>,
 }
 
+fn extract_host_render_work(
+    mut main_world: ResMut<MainWorld>,
+    mut work: ResMut<ExtractedHostRenderWork>,
+) {
+    let Some(mut host_res) = main_world.get_resource_mut::<EngineIpcHostState>() else {
+        return;
+    };
+    let host = host_res.bypass_change_detection();
+    if host.clear_all_render_surfaces {
+        host.clear_all_render_surfaces = false;
+        work.clear_imported_surfaces = true;
+        work.pending_imports.clear();
+        work.pending_shm_syncs.clear();
+        work.pending_gpu_acks.clear();
+        work.retired_generations.clear();
+    }
+    work.pending_imports.append(&mut host.pending_imports);
+    work.pending_shm_syncs.append(&mut host.pending_shm_syncs);
+    work.pending_gpu_acks.append(&mut host.pending_gpu_acks);
+    work.retired_generations
+        .append(&mut host.retired_generations);
+}
+
 fn import_and_sync_shared_surfaces(
-    bridge: Res<HostRenderBridgeResource>,
-    waker: Res<HostRenderWakerResource>,
+    mut work: ResMut<ExtractedHostRenderWork>,
+    shared: Res<HostRenderSharedHandles>,
     render_device: Res<RenderDevice>,
     render_queue: Res<RenderQueue>,
     mut gpu_images: ResMut<RenderAssets<GpuImage>>,
     mut imported: ResMut<RenderImportedSurfaces>,
 ) {
-    let (pending_imports, pending_shm_syncs, retired_generations) = {
-        let Ok(mut guard) = bridge.0.lock() else {
-            return;
-        };
-        (
-            std::mem::take(&mut guard.pending_imports),
-            std::mem::take(&mut guard.pending_shm_syncs),
-            std::mem::take(&mut guard.retired_generations),
-        )
-    };
+    if std::mem::take(&mut work.clear_imported_surfaces) {
+        imported.generations.clear();
+    }
+    let pending_imports = std::mem::take(&mut work.pending_imports);
+    let pending_shm_syncs = std::mem::take(&mut work.pending_shm_syncs);
+    let retired_generations = std::mem::take(&mut work.retired_generations);
 
     for retired in retired_generations {
         imported.generations.remove(&retired);
@@ -706,9 +721,7 @@ fn import_and_sync_shared_surfaces(
                     req.generation
                 );
                 bevy::log::error!("{msg}");
-                if let Ok(mut err_slot) = req.import_error.lock() {
-                    *err_slot = Some(msg);
-                }
+                let _ = req.import_error.set(msg);
                 finished_any_import = true;
             }
             (None, Err(_)) => unreachable!("opened exactly SHARED_SURFACE_SLOTS surfaces"),
@@ -719,11 +732,10 @@ fn import_and_sync_shared_surfaces(
         // once `RenderApp` finishes importing a new shared GPU surface generation so
         // `apply_pending_presented_frame` runs on the next `MainWorld` frame without waiting
         // for an OS mouse/keyboard event.
-        poke_winit_loop(&waker.0);
+        poke_winit_loop(&shared.waker);
     }
 
-    let mut completed_shm = Vec::new();
-    let mut shm_errors = Vec::new();
+    let mut sent_any_completion = false;
     for upload in pending_shm_syncs {
         let Some(pair) = imported.generations.get(&upload.generation) else {
             continue;
@@ -733,41 +745,52 @@ fn import_and_sync_shared_surfaces(
         };
         if !surface.backend().is_zero_copy() {
             match surface.sync_from_shared_memory(&render_queue) {
-                Ok(()) => completed_shm.push(upload),
+                Ok(()) => {
+                    let _ = shared
+                        .completions_tx
+                        .send(HostRenderCompletion::ShmPresented(upload));
+                    sent_any_completion = true;
+                }
                 Err(err) => {
                     let msg = format!(
                         "SHM shared surface upload failed (gen={}, slot={}): {err}",
                         upload.generation, upload.slot
                     );
                     bevy::log::warn!("{msg}");
-                    shm_errors.push(msg);
+                    let _ = shared
+                        .completions_tx
+                        .send(HostRenderCompletion::ShmSyncError {
+                            session_id: upload.session_id,
+                            message: msg,
+                        });
+                    sent_any_completion = true;
                 }
             }
         } else {
-            completed_shm.push(upload);
+            let _ = shared
+                .completions_tx
+                .send(HostRenderCompletion::ShmPresented(upload));
+            sent_any_completion = true;
         }
     }
-    if !completed_shm.is_empty() || !shm_errors.is_empty() {
-        if let Ok(mut guard) = bridge.0.lock() {
-            guard.completed_shm_presentations.extend(completed_shm);
-            guard.shm_sync_errors.extend(shm_errors);
-        }
-        poke_winit_loop(&waker.0);
+    if sent_any_completion {
+        poke_winit_loop(&shared.waker);
     }
 }
 
 fn flush_deferred_gpu_acks_with<F>(
-    bridge: &mut HostRenderBridge,
+    pending_gpu_acks: &mut Vec<DeferredGpuAck>,
+    in_flight_gpu_acks: &Arc<AtomicUsize>,
     waker: WinitWaker,
     register_gpu_fence: F,
 ) where
     F: FnOnce(Box<dyn FnOnce() + Send + 'static>),
 {
-    let batch = std::mem::take(&mut bridge.pending_gpu_acks);
+    let batch = std::mem::take(pending_gpu_acks);
     if batch.is_empty() {
         return;
     }
-    let in_flight = Arc::clone(&bridge.in_flight_gpu_acks);
+    let in_flight = Arc::clone(in_flight_gpu_acks);
     let count = batch.len();
     in_flight.fetch_add(count, Ordering::AcqRel);
     let guard = HostInFlightAckGuard { in_flight, count };
@@ -782,25 +805,26 @@ fn flush_deferred_gpu_acks_with<F>(
 }
 
 fn flush_deferred_gpu_acks(
-    bridge: Res<HostRenderBridgeResource>,
-    waker: Res<HostRenderWakerResource>,
+    mut work: ResMut<ExtractedHostRenderWork>,
+    shared: Res<HostRenderSharedHandles>,
     render_device: Res<RenderDevice>,
     render_queue: Res<RenderQueue>,
 ) {
     // Non-blocking poll so completed GPU fences fire promptly.
     let _ = render_device.poll(PollType::Poll);
 
-    let poller = {
-        let Ok(mut guard) = bridge.0.lock() else {
-            return;
-        };
-        flush_deferred_gpu_acks_with(&mut guard, Arc::clone(&waker.0), |cb| {
+    flush_deferred_gpu_acks_with(
+        &mut work.pending_gpu_acks,
+        &shared.in_flight_gpu_acks,
+        Arc::clone(&shared.waker),
+        |cb| {
             render_queue.on_submitted_work_done(cb);
-        });
-        (guard.in_flight_gpu_acks.load(Ordering::Acquire) > 0).then(|| guard.gpu_poller.clone())
-    };
-    if let Some(poller) = poller {
-        poller.notify_submitted(render_device.wgpu_device());
+        },
+    );
+    if shared.in_flight_gpu_acks.load(Ordering::Acquire) > 0 {
+        shared
+            .gpu_poller
+            .notify_submitted(render_device.wgpu_device());
     }
 }
 
@@ -814,12 +838,10 @@ enum IncomingIpcEvent {
     Disconnected(String),
 }
 
-type WinitWaker = Arc<Mutex<Option<bevy::winit::EventLoopProxy<WinitUserEvent>>>>;
+type WinitWaker = Arc<OnceLock<bevy::winit::EventLoopProxy<WinitUserEvent>>>;
 
 fn poke_winit_loop(waker: &WinitWaker) {
-    if let Ok(guard) = waker.lock()
-        && let Some(proxy) = guard.as_ref()
-    {
+    if let Some(proxy) = waker.get() {
         let _ = proxy.send_event(WinitUserEvent::WakeUp);
     }
 }
@@ -827,7 +849,7 @@ fn poke_winit_loop(waker: &WinitWaker) {
 struct ActiveRunnerSession {
     child: Child,
     outbound_tx: DeferredAckSink,
-    inbound_rx: mpsc::Receiver<IncomingIpcEvent>,
+    inbound_rx: crossbeam_channel::Receiver<IncomingIpcEvent>,
     stderr_tail: Arc<Mutex<VecDeque<String>>>,
     shutdown_flag: Arc<AtomicBool>,
     io_thread: Option<JoinHandle<()>>,
@@ -956,8 +978,8 @@ impl ActiveRunnerSession {
                 .ok()
         });
 
-        let (outbound_tx, outbound_rx) = mpsc::channel::<HostToRunner>();
-        let (inbound_tx, inbound_rx) = mpsc::channel::<IncomingIpcEvent>();
+        let (outbound_tx, outbound_rx) = crossbeam_channel::unbounded::<HostToRunner>();
+        let (inbound_tx, inbound_rx) = crossbeam_channel::unbounded::<IncomingIpcEvent>();
         let shutdown_flag = Arc::new(AtomicBool::new(false));
         let bg_shutdown = Arc::clone(&shutdown_flag);
 
@@ -970,7 +992,7 @@ impl ActiveRunnerSession {
 
         Ok(Self {
             child,
-            outbound_tx: Arc::new(Mutex::new(Some(outbound_tx))),
+            outbound_tx: Arc::new(arc_swap::ArcSwapOption::from_pointee(outbound_tx)),
             inbound_rx,
             stderr_tail,
             shutdown_flag,
@@ -985,9 +1007,7 @@ impl ActiveRunnerSession {
     }
 
     fn try_send(&self, msg: HostToRunner) -> Result<(), String> {
-        let Ok(guard) = self.outbound_tx.lock() else {
-            return Err("Engine IPC outbound channel lock poisoned".to_string());
-        };
+        let guard = self.outbound_tx.load();
         let Some(tx) = guard.as_ref() else {
             return Err("Engine IPC outbound channel is closed".to_string());
         };
@@ -1020,9 +1040,7 @@ impl ActiveRunnerSession {
         if !self.shutdown_initiated {
             self.shutdown_initiated = true;
             self.shutdown_flag.store(true, Ordering::Release);
-            if let Ok(mut guard) = self.outbound_tx.lock()
-                && let Some(tx) = guard.take()
-            {
+            if let Some(tx) = self.outbound_tx.swap(None) {
                 let _ = tx.send(HostToRunner::Shutdown);
             }
         }
@@ -1064,8 +1082,8 @@ impl Drop for ActiveRunnerSession {
 fn run_host_ipc_io_thread(
     server: IpcServer,
     token: String,
-    outbound_rx: mpsc::Receiver<HostToRunner>,
-    inbound_tx: mpsc::Sender<IncomingIpcEvent>,
+    outbound_rx: crossbeam_channel::Receiver<HostToRunner>,
+    inbound_tx: crossbeam_channel::Sender<IncomingIpcEvent>,
     shutdown_flag: Arc<AtomicBool>,
     waker: WinitWaker,
 ) {
@@ -1174,7 +1192,7 @@ struct SurfaceGenerationEntry {
     height: u32,
     handles: [Handle<Image>; SHARED_SURFACE_SLOTS],
     imported_ready: Arc<AtomicBool>,
-    import_error: Arc<Mutex<Option<String>>>,
+    import_error: Arc<OnceLock<String>>,
     import_failure_reported: bool,
 }
 
@@ -1484,10 +1502,19 @@ pub(crate) struct EngineIpcHostState {
     surface_import_failures: u32,
     persistent_surface_error: Option<String>,
     fallback_canvas_image: Handle<Image>,
-    render_bridge: Arc<Mutex<HostRenderBridge>>,
+    runner_session_id: u64,
+    clear_all_render_surfaces: bool,
+    pending_imports: Vec<PendingSurfaceImport>,
+    pending_shm_syncs: Vec<PendingShmUpload>,
+    pending_gpu_acks: Vec<DeferredGpuAck>,
+    retired_generations: Vec<u64>,
+    render_completions_rx: crossbeam_channel::Receiver<HostRenderCompletion>,
+    #[allow(dead_code)]
+    in_flight_gpu_acks: Arc<AtomicUsize>,
+    gpu_poller: HostGpuFencePoller,
     waker: WinitWaker,
     has_render_app: bool,
-    session: Mutex<Option<ActiveRunnerSession>>,
+    session: Option<ActiveRunnerSession>,
     generations: HashMap<u64, SurfaceGenerationEntry>,
     frame_acks: HostFrameAckTracker,
     observed_seek_active_during_freeze: bool,
@@ -1500,7 +1527,9 @@ impl EngineIpcHostState {
     fn new(
         config: EngineIpcHostConfig,
         fallback_canvas_image: Handle<Image>,
-        render_bridge: Arc<Mutex<HostRenderBridge>>,
+        render_completions_rx: crossbeam_channel::Receiver<HostRenderCompletion>,
+        in_flight_gpu_acks: Arc<AtomicUsize>,
+        gpu_poller: HostGpuFencePoller,
         waker: WinitWaker,
         has_render_app: bool,
     ) -> Self {
@@ -1525,10 +1554,18 @@ impl EngineIpcHostState {
             surface_import_failures: 0,
             persistent_surface_error: None,
             fallback_canvas_image,
-            render_bridge,
+            runner_session_id: 1,
+            clear_all_render_surfaces: false,
+            pending_imports: Vec::new(),
+            pending_shm_syncs: Vec::new(),
+            pending_gpu_acks: Vec::new(),
+            retired_generations: Vec::new(),
+            render_completions_rx,
+            in_flight_gpu_acks,
+            gpu_poller,
             waker,
             has_render_app,
-            session: Mutex::new(None),
+            session: None,
             generations: HashMap::new(),
             frame_acks: HostFrameAckTracker::default(),
             observed_seek_active_during_freeze: false,
@@ -1635,16 +1672,17 @@ impl EngineIpcHostState {
         self.frame_acks.clear();
         self.observed_seek_active_during_freeze = false;
         self.prev_awaiting_seek_finish = false;
-        if let Ok(mut bridge) = self.render_bridge.lock() {
-            bridge.pending_imports.clear();
-            bridge.pending_shm_syncs.clear();
-            bridge.completed_shm_presentations.clear();
-            bridge.shm_sync_errors.clear();
-            bridge.pending_gpu_acks.clear();
+        self.runner_session_id = self.runner_session_id.wrapping_add(1).max(1);
+        self.pending_imports.clear();
+        self.pending_shm_syncs.clear();
+        self.pending_gpu_acks.clear();
+        if self.has_render_app {
+            self.clear_all_render_surfaces = true;
             if !retired.is_empty() {
-                bridge.retired_generations.extend(retired);
+                self.retired_generations.extend(retired);
             }
         }
+        while self.render_completions_rx.try_recv().is_ok() {}
     }
 
     fn sync_seek_observation(&mut self, freeze: Option<&ViewportSeekFreezeState>, status: &RuntimeControlStatus) {
@@ -1673,31 +1711,22 @@ impl EngineIpcHostState {
     }
 
     /// Returns `true` only when there are deferred displayed-slot ACKs waiting in `MainWorld` that
-    /// have not yet been flushed to `RenderApp::Cleanup` (`flush_deferred_gpu_acks`). Once flushed
-    /// into `in_flight_gpu_acks`, `HostGpuFencePoller` and `on_submitted_work_done` complete them
-    /// asynchronously without spinning full-Editor `RequestRedraw` frames.
+    /// have not yet been extracted into `RenderApp` (`extract_host_render_work`). Once extracted
+    /// and flushed into `in_flight_gpu_acks`, `HostGpuFencePoller` and `on_submitted_work_done`
+    /// complete them asynchronously without spinning full-Editor `RequestRedraw` frames.
     fn has_pending_gpu_acks(&self) -> bool {
-        self.render_bridge
-            .lock()
-            .is_ok_and(|bridge| !bridge.pending_gpu_acks.is_empty())
+        !self.pending_gpu_acks.is_empty()
     }
 
-    fn defer_displayed_ack(&self, ack: HostToRunner) {
+    fn defer_displayed_ack(&mut self, ack: HostToRunner) {
         if !self.has_render_app {
             self.send(ack);
             return;
         }
-        let sink = self
-            .session
-            .lock()
-            .ok()
-            .and_then(|guard| guard.as_ref().map(ActiveRunnerSession::ack_sink));
-        let Some(sink) = sink else {
+        let Some(sink) = self.session.as_ref().map(ActiveRunnerSession::ack_sink) else {
             return;
         };
-        if let Ok(mut bridge) = self.render_bridge.lock() {
-            bridge.pending_gpu_acks.push(DeferredGpuAck { ack, sink });
-        }
+        self.pending_gpu_acks.push(DeferredGpuAck { ack, sink });
     }
 
     fn retire_superseded_generations(&mut self) {
@@ -1708,8 +1737,8 @@ impl EngineIpcHostState {
             for g in &retired {
                 self.generations.remove(g);
             }
-            if let Ok(mut bridge) = self.render_bridge.lock() {
-                bridge.retired_generations.extend(retired);
+            if self.has_render_app {
+                self.retired_generations.extend(retired);
             }
         }
     }
@@ -1781,9 +1810,7 @@ impl EngineIpcHostState {
             Arc::clone(&self.waker),
         ) {
             Ok(session) => {
-                if let Ok(mut guard) = self.session.lock() {
-                    *guard = Some(session);
-                }
+                self.session = Some(session);
             }
             Err(err) => {
                 bevy::log::error!("{err}");
@@ -1798,18 +1825,13 @@ impl EngineIpcHostState {
     }
 
     fn shutdown_runner(&mut self) {
-        if let Ok(mut guard) = self.session.lock()
-            && let Some(mut session) = guard.take()
-        {
+        if let Some(mut session) = self.session.take() {
             session.shutdown_and_reap();
         }
     }
 
     fn try_send(&self, msg: HostToRunner) -> Result<(), String> {
-        let Ok(guard) = self.session.lock() else {
-            return Err("Engine IPC session lock poisoned".to_string());
-        };
-        let Some(session) = guard.as_ref() else {
+        let Some(session) = self.session.as_ref() else {
             return Err("Engine IPC runner process is not running".to_string());
         };
         session.try_send(msg)
@@ -1822,9 +1844,7 @@ impl EngineIpcHostState {
 
 impl Drop for EngineIpcHostState {
     fn drop(&mut self) {
-        if let Ok(bridge) = self.render_bridge.lock() {
-            bridge.gpu_poller.shutdown();
-        }
+        self.gpu_poller.shutdown();
         self.shutdown_runner();
     }
 }
@@ -1860,10 +1880,8 @@ fn sync_winit_event_loop_proxy(
     let Some(proxy) = proxy else {
         return;
     };
-    if let Ok(mut guard) = host.waker.lock() {
-        *guard = Some((**proxy).clone());
-        *synced = true;
-    }
+    let _ = host.waker.set((**proxy).clone());
+    *synced = true;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1922,60 +1940,62 @@ fn poll_engine_process_and_ipc(
     let mut drained_events: Vec<IncomingIpcEvent> = Vec::new();
     let mut crash_report: Option<(Option<i32>, String, Vec<String>)> = None;
 
-    if let Ok(mut guard) = host.session.lock()
-        && let Some(session) = guard.as_mut()
     {
-        while let Ok(ev) = session.inbound_rx.try_recv() {
-            match ev {
-                IncomingIpcEvent::Connected => {
-                    session.connected = true;
-                }
-                IncomingIpcEvent::Disconnected(reason) => {
-                    if session.ipc_disconnected.is_none() {
-                        session.ipc_disconnected = Some(reason);
-                        session.disconnect_observed_at = Some(Instant::now());
+        let host_inner = &mut *host;
+        if let Some(session) = host_inner.session.as_mut() {
+            while let Ok(ev) = session.inbound_rx.try_recv() {
+                match ev {
+                    IncomingIpcEvent::Connected => {
+                        session.connected = true;
                     }
-                }
-                IncomingIpcEvent::Message(msg, fds) => {
-                    drained_events.push(IncomingIpcEvent::Message(msg, fds));
+                    IncomingIpcEvent::Disconnected(reason) => {
+                        if session.ipc_disconnected.is_none() {
+                            session.ipc_disconnected = Some(reason);
+                            session.disconnect_observed_at = Some(Instant::now());
+                        }
+                    }
+                    IncomingIpcEvent::Message(msg, fds) => {
+                        drained_events.push(IncomingIpcEvent::Message(msg, fds));
+                    }
                 }
             }
-        }
 
-        if !session.shutdown_initiated {
-            match session.child.try_wait() {
-                Ok(Some(exit_status)) => {
-                    let tail = session.drain_stderr_lines();
-                    let code = exit_status.code();
-                    let msg = format_crash_message(
-                        host.last_runner_error.as_deref(),
-                        session.ipc_disconnected.as_deref(),
-                        &tail,
-                        code,
-                    );
-                    crash_report = Some((code, msg, tail));
-                }
-                Ok(None) => {
-                    // If the IPC socket dropped unexpectedly and the child hasn't exited after a
-                    // brief grace period, treat it as a crash and reap the wedged child.
-                    if let Some(reason) = session.ipc_disconnected.clone()
-                        && session
-                            .disconnect_observed_at
-                            .is_some_and(|t| t.elapsed() >= Duration::from_millis(250))
-                    {
-                        let tail = session.stderr_lines();
+            if !session.shutdown_initiated {
+                match session.child.try_wait() {
+                    Ok(Some(exit_status)) => {
+                        let tail = session.drain_stderr_lines();
+                        let code = exit_status.code();
                         let msg = format_crash_message(
-                            host.last_runner_error.as_deref(),
-                            Some(&reason),
+                            host_inner.last_runner_error.as_deref(),
+                            session.ipc_disconnected.as_deref(),
                             &tail,
-                            None,
+                            code,
                         );
-                        crash_report = Some((None, msg, tail));
+                        crash_report = Some((code, msg, tail));
                     }
-                }
-                Err(err) => {
-                    let tail = session.stderr_lines();
-                    crash_report = Some((None, format!("Engine process wait error: {err}"), tail));
+                    Ok(None) => {
+                        // If the IPC socket dropped unexpectedly and the child hasn't exited after a
+                        // brief grace period, treat it as a crash and reap the wedged child.
+                        if let Some(reason) = session.ipc_disconnected.clone()
+                            && session
+                                .disconnect_observed_at
+                                .is_some_and(|t| t.elapsed() >= Duration::from_millis(250))
+                        {
+                            let tail = session.stderr_lines();
+                            let msg = format_crash_message(
+                                host_inner.last_runner_error.as_deref(),
+                                Some(&reason),
+                                &tail,
+                                None,
+                            );
+                            crash_report = Some((None, msg, tail));
+                        }
+                    }
+                    Err(err) => {
+                        let tail = session.stderr_lines();
+                        crash_report =
+                            Some((None, format!("Engine process wait error: {err}"), tail));
+                    }
                 }
             }
         }
@@ -2186,7 +2206,7 @@ fn poll_engine_process_and_ipc(
                 });
                 let slot_ids = std::array::from_fn(|i| handles[i].id());
                 let imported_ready = Arc::new(AtomicBool::new(false));
-                let import_error = Arc::new(Mutex::new(None));
+                let import_error = Arc::new(OnceLock::new());
 
                 host.generations.insert(
                     generation,
@@ -2201,8 +2221,8 @@ fn poll_engine_process_and_ipc(
                     },
                 );
 
-                if let Ok(mut bridge) = host.render_bridge.lock() {
-                    bridge.pending_imports.push(PendingSurfaceImport {
+                if host.has_render_app {
+                    host.pending_imports.push(PendingSurfaceImport {
                         generation,
                         width,
                         height,
@@ -2374,8 +2394,7 @@ fn check_and_recover_surface_import_failures(
         if entry.import_failure_reported || entry.imported_ready.load(Ordering::Acquire) {
             continue;
         }
-        let err_opt = entry.import_error.lock().ok().and_then(|g| g.clone());
-        if let Some(reason) = err_opt {
+        if let Some(reason) = entry.import_error.get().cloned() {
             entry.import_failure_reported = true;
             newly_failed.push((gen_id, entry.backend, reason));
         }
@@ -2473,19 +2492,27 @@ fn apply_pending_presented_frame(
     check_and_recover_surface_import_failures(&mut host, &mut status, &mut redraw);
 
     // Drain completed SHM uploads & SHM sync errors reported by `RenderApp` (`import_and_sync_shared_surfaces`).
-    let (completed_shm, shm_errors) = host
-        .render_bridge
-        .lock()
-        .map(|mut bridge| {
-            (
-                std::mem::take(&mut bridge.completed_shm_presentations),
-                std::mem::take(&mut bridge.shm_sync_errors),
-            )
-        })
-        .unwrap_or_default();
-    if let Some(last_shm_err) = shm_errors.last() {
-        host.persistent_surface_error = Some(last_shm_err.clone());
-        status.last_error = Some(last_shm_err.clone());
+    let mut completed_shm = Vec::new();
+    let mut last_shm_err: Option<String> = None;
+    let active_session_id = host.runner_session_id;
+    while let Ok(completion) = host.render_completions_rx.try_recv() {
+        match completion {
+            HostRenderCompletion::ShmPresented(done) if done.session_id == active_session_id => {
+                completed_shm.push(done);
+            }
+            HostRenderCompletion::ShmSyncError {
+                session_id,
+                message,
+            } if session_id == active_session_id => {
+                last_shm_err = Some(message);
+            }
+            HostRenderCompletion::ShmPresented(_)
+            | HostRenderCompletion::ShmSyncError { .. } => {}
+        }
+    }
+    if let Some(err) = last_shm_err {
+        host.persistent_surface_error = Some(err.clone());
+        status.last_error = Some(err);
         redraw.write(RequestRedraw);
     }
     for done in completed_shm {
@@ -2567,7 +2594,7 @@ fn apply_pending_presented_frame(
     };
 
     if !entry.imported_ready.load(Ordering::Acquire) {
-        let import_failed = entry.import_error.lock().is_ok_and(|g| g.is_some());
+        let import_failed = entry.import_error.get().is_some();
         if import_failed {
             if let Some(ack) = host.frame_acks.drop_pending_frame() {
                 host.send(ack);
@@ -2598,18 +2625,18 @@ fn apply_pending_presented_frame(
 
     // When `ShmFallback` is active in a real `RenderApp`, only advance `presented_project_epoch` /
     // `presented_frame_seq` / `presented_request_id` AFTER `RenderApp` completes `sync_from_shared_memory`!
-    if needs_shm_sync {
-        if let Ok(mut bridge) = host.render_bridge.lock() {
-            bridge.pending_shm_syncs.push(PendingShmUpload {
-                generation: presented.generation,
-                slot: presented.slot,
-                width: presented.width,
-                height: presented.height,
-                frame_seq: presented.frame_seq,
-                project_epoch: presented_epoch,
-                applied_request_id: presented.applied_request_id,
-            });
-        }
+    if needs_shm_sync && host.has_render_app {
+        let session_id = host.runner_session_id;
+        host.pending_shm_syncs.push(PendingShmUpload {
+            session_id,
+            generation: presented.generation,
+            slot: presented.slot,
+            width: presented.width,
+            height: presented.height,
+            frame_seq: presented.frame_seq,
+            project_epoch: presented_epoch,
+            applied_request_id: presented.applied_request_id,
+        });
     }
     if !needs_shm_sync || !host.has_render_app {
         host.persistent_surface_error = None;
@@ -3854,41 +3881,50 @@ mod tests {
         cfg.auto_spawn = false;
         app.add_plugins(EngineIpcHostPlugin::with_config(cfg));
 
-        let host = app.world().resource::<EngineIpcHostState>();
-        assert!(!host.has_pending_gpu_acks());
+        assert!(!app.world().resource::<EngineIpcHostState>().has_pending_gpu_acks());
 
-        let (tx, _rx) = mpsc::channel::<HostToRunner>();
-        let sink: DeferredAckSink = Arc::new(Mutex::new(Some(tx)));
+        let (tx, rx) = crossbeam_channel::unbounded::<HostToRunner>();
+        let sink: DeferredAckSink = Arc::new(arc_swap::ArcSwapOption::from_pointee(tx));
+        let expected_ack = HostToRunner::AckFrame {
+            surface_generation: 1,
+            slot: 2,
+            frame_seq: 3,
+        };
         {
-            let mut bridge = host.render_bridge.lock().expect("lock bridge");
-            bridge.pending_gpu_acks.push(DeferredGpuAck {
-                ack: HostToRunner::AckFrame {
-                    surface_generation: 1,
-                    slot: 2,
-                    frame_seq: 3,
-                },
+            let mut host = app.world_mut().resource_mut::<EngineIpcHostState>();
+            host.pending_gpu_acks.push(DeferredGpuAck {
+                ack: expected_ack.clone(),
                 sink,
             });
         }
         assert!(
-            host.has_pending_gpu_acks(),
+            app.world()
+                .resource::<EngineIpcHostState>()
+                .has_pending_gpu_acks(),
             "unflushed pending_gpu_acks must request RenderApp redraw"
         );
 
-        let waker: WinitWaker = Arc::new(Mutex::new(None));
+        let waker: WinitWaker = Arc::new(OnceLock::new());
         let mut held_cb: Option<Box<dyn FnOnce() + Send + 'static>> = None;
-        {
-            let mut bridge = host.render_bridge.lock().expect("lock bridge");
-            flush_deferred_gpu_acks_with(&mut bridge, waker, |cb| {
+        let in_flight = {
+            let mut host = app.world_mut().resource_mut::<EngineIpcHostState>();
+            let in_flight = Arc::clone(&host.in_flight_gpu_acks);
+            let mut extracted_acks = std::mem::take(&mut host.pending_gpu_acks);
+            flush_deferred_gpu_acks_with(&mut extracted_acks, &in_flight, waker, |cb| {
                 held_cb = Some(cb);
             });
-            assert_eq!(bridge.in_flight_gpu_acks.load(Ordering::Acquire), 1);
-        }
+            assert_eq!(in_flight.load(Ordering::Acquire), 1);
+            in_flight
+        };
         assert!(
-            !host.has_pending_gpu_acks(),
-            "already-registered in_flight_gpu_acks must NOT spin redundant Host RequestRedraw frames"
+            !app.world()
+                .resource::<EngineIpcHostState>()
+                .has_pending_gpu_acks(),
+            "already-extracted in_flight_gpu_acks must NOT spin redundant Host RequestRedraw frames"
         );
         held_cb.take().expect("fence cb")();
+        assert_eq!(in_flight.load(Ordering::Acquire), 0);
+        assert_eq!(rx.try_recv().ok(), Some(expected_ack));
     }
 
     #[test]
@@ -4044,17 +4080,18 @@ mod tests {
 
     #[test]
     fn deferred_displayed_slot_acks_wait_for_gpu_completion_and_ignore_closed_sessions() {
-        let mut bridge = HostRenderBridge::default();
-        let waker: WinitWaker = Arc::new(Mutex::new(None));
-        let (tx, rx) = mpsc::channel::<HostToRunner>();
-        let sink: DeferredAckSink = Arc::new(Mutex::new(Some(tx)));
+        let mut pending_gpu_acks = Vec::new();
+        let in_flight_gpu_acks = Arc::new(AtomicUsize::new(0));
+        let waker: WinitWaker = Arc::new(OnceLock::new());
+        let (tx, rx) = crossbeam_channel::unbounded::<HostToRunner>();
+        let sink: DeferredAckSink = Arc::new(arc_swap::ArcSwapOption::from_pointee(tx));
 
         let ack1 = HostToRunner::AckFrame {
             surface_generation: 1,
             slot: 0,
             frame_seq: 1,
         };
-        bridge.pending_gpu_acks.push(DeferredGpuAck {
+        pending_gpu_acks.push(DeferredGpuAck {
             ack: ack1.clone(),
             sink: Arc::clone(&sink),
         });
@@ -4063,11 +4100,16 @@ mod tests {
         assert!(rx.try_recv().is_err());
 
         let mut fence_cb: Option<Box<dyn FnOnce() + Send + 'static>> = None;
-        flush_deferred_gpu_acks_with(&mut bridge, Arc::clone(&waker), |cb| {
-            fence_cb = Some(cb);
-        });
-        assert!(bridge.pending_gpu_acks.is_empty());
-        assert_eq!(bridge.in_flight_gpu_acks.load(Ordering::Acquire), 1);
+        flush_deferred_gpu_acks_with(
+            &mut pending_gpu_acks,
+            &in_flight_gpu_acks,
+            Arc::clone(&waker),
+            |cb| {
+                fence_cb = Some(cb);
+            },
+        );
+        assert!(pending_gpu_acks.is_empty());
+        assert_eq!(in_flight_gpu_acks.load(Ordering::Acquire), 1);
         assert!(
             rx.try_recv().is_err(),
             "displayed-slot ACK must not be sent before GPU work completes"
@@ -4076,7 +4118,7 @@ mod tests {
         // Once the GPU completion callback runs, the deferred ACK is delivered and in-flight drops to 0.
         fence_cb.take().expect("registered GPU fence")();
         assert_eq!(rx.try_recv().ok(), Some(ack1));
-        assert_eq!(bridge.in_flight_gpu_acks.load(Ordering::Acquire), 0);
+        assert_eq!(in_flight_gpu_acks.load(Ordering::Acquire), 0);
 
         // If a session shuts down before its GPU fence fires, the ACK is cleanly ignored.
         let ack2 = HostToRunner::AckFrame {
@@ -4084,19 +4126,138 @@ mod tests {
             slot: 1,
             frame_seq: 2,
         };
-        bridge.pending_gpu_acks.push(DeferredGpuAck {
+        pending_gpu_acks.push(DeferredGpuAck {
             ack: ack2,
             sink: Arc::clone(&sink),
         });
         let mut stale_cb: Option<Box<dyn FnOnce() + Send + 'static>> = None;
-        flush_deferred_gpu_acks_with(&mut bridge, waker, |cb| {
-            stale_cb = Some(cb);
-        });
-        // Simulate session shutdown dropping the Sender immediately.
-        sink.lock().expect("lock").take();
+        flush_deferred_gpu_acks_with(
+            &mut pending_gpu_acks,
+            &in_flight_gpu_acks,
+            waker,
+            |cb| {
+                stale_cb = Some(cb);
+            },
+        );
+        // Simulate session shutdown clearing the Sender immediately.
+        sink.swap(None);
         stale_cb.take().expect("registered stale fence")();
-        assert_eq!(bridge.in_flight_gpu_acks.load(Ordering::Acquire), 0);
+        assert_eq!(in_flight_gpu_acks.load(Ordering::Acquire), 0);
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn extract_schedule_and_render_completion_channel_round_trip_without_locks() {
+        use bevy::app::SubApp;
+
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, bevy::asset::AssetPlugin::default()))
+            .init_asset::<Image>()
+            .add_message::<RequestRedraw>();
+
+        // Install a lightweight RenderApp sub-app before EngineIpcHostPlugin so `has_render_app`
+        // is `true` and `extract_host_render_work` runs in `ExtractSchedule`.
+        let mut render_sub_app = SubApp::new();
+        render_sub_app.set_extract(|main_world, render_world| {
+            let mut mw = MainWorld::default();
+            std::mem::swap(main_world, &mut *mw);
+            render_world.insert_resource(mw);
+            render_world.run_schedule(ExtractSchedule);
+            let mut restored = render_world
+                .remove_resource::<MainWorld>()
+                .expect("MainWorld resource");
+            std::mem::swap(main_world, &mut *restored);
+        });
+        app.insert_sub_app(RenderApp, render_sub_app);
+
+        let mut cfg = EngineIpcHostConfig::new(std::env::temp_dir(), None, true);
+        cfg.auto_spawn = false;
+        app.add_plugins(EngineIpcHostPlugin::with_config(cfg));
+
+        let (s0, s1, s2) = {
+            let mut images = app.world_mut().resource_mut::<Assets<Image>>();
+            (
+                images.add(make_placeholder_canvas_image()),
+                images.add(make_placeholder_canvas_image()),
+                images.add(make_placeholder_canvas_image()),
+            )
+        };
+        let mut mock = {
+            let mut host = app.world_mut().resource_mut::<EngineIpcHostState>();
+            assert!(host.has_render_app);
+            host.generations.insert(
+                1,
+                SurfaceGenerationEntry {
+                    backend: SharedSurfaceBackend::ShmFallback,
+                    width: 640,
+                    height: 360,
+                    handles: [s0.clone(), s1, s2],
+                    imported_ready: Arc::new(AtomicBool::new(true)),
+                    import_error: Arc::new(OnceLock::new()),
+                    import_failure_reported: false,
+                },
+            );
+            attach_mock_runner_session(&mut host)
+        };
+
+        // 1. Send ShmFallback FrameReady -> MainWorld presents canvas handle & queues `pending_shm_syncs`,
+        //    waiting for RenderApp completion before advancing `EnginePresentedFrameStatus`!
+        mock.inbound_tx
+            .send(IncomingIpcEvent::Message(
+                RunnerToHost::FrameReady {
+                    generation: 1,
+                    slot: 0,
+                    width: 640,
+                    height: 360,
+                    frame_seq: 7,
+                    project_epoch: 1,
+                    applied_request_id: 2,
+                },
+                ImportedFds::default(),
+            ))
+            .unwrap();
+        app.update();
+
+        assert_eq!(app.world().resource::<HirakuCanvas>().image, s0);
+        assert_eq!(
+            app.world()
+                .resource::<EnginePresentedFrameStatus>()
+                .presented_frame_seq,
+            0,
+            "ShmFallback with RenderApp must wait for RenderApp SHM upload completion before reporting presented_frame_seq"
+        );
+
+        // 2. Verify ExtractSchedule drained `pending_shm_syncs` into RenderApp's `ExtractedHostRenderWork`
+        //    and simulate RenderApp sending `HostRenderCompletion::ShmPresented` back over the channel.
+        {
+            let render_app = app.sub_app_mut(RenderApp);
+            let mut work = render_app
+                .world_mut()
+                .resource_mut::<ExtractedHostRenderWork>();
+            assert_eq!(work.pending_shm_syncs.len(), 1);
+            let upload = work.pending_shm_syncs.pop().unwrap();
+            assert_eq!(upload.frame_seq, 7);
+            let tx = render_app
+                .world()
+                .resource::<HostRenderSharedHandles>()
+                .completions_tx
+                .clone();
+            tx.send(HostRenderCompletion::ShmPresented(upload)).unwrap();
+        }
+
+        // 3. Next MainWorld update drains the completion channel and records presented telemetry!
+        app.update();
+        assert_eq!(
+            *app.world().resource::<EnginePresentedFrameStatus>(),
+            EnginePresentedFrameStatus {
+                presented_project_epoch: 1,
+                presented_frame_seq: 7,
+                presented_request_id: 2,
+                surface_generation: 1,
+            }
+        );
+
+        drop(mock._child_stdin.take());
     }
 
     #[test]
@@ -4153,7 +4314,7 @@ mod tests {
                         slot2_handle.clone(),
                     ],
                     imported_ready: Arc::new(AtomicBool::new(true)),
-                    import_error: Arc::new(Mutex::new(None)),
+                    import_error: Arc::new(OnceLock::new()),
                     import_failure_reported: false,
                 },
             );
@@ -4270,7 +4431,7 @@ mod tests {
                     height: 720,
                     handles: [gen1_s0.clone(), gen1_s1.clone(), gen1_s2.clone()],
                     imported_ready: Arc::new(AtomicBool::new(true)),
-                    import_error: Arc::new(Mutex::new(None)),
+                    import_error: Arc::new(OnceLock::new()),
                     import_failure_reported: false,
                 },
             );
@@ -4282,7 +4443,7 @@ mod tests {
                     height: 1080,
                     handles: [gen2_s0.clone(), gen2_s1.clone(), gen2_s2.clone()],
                     imported_ready: Arc::new(AtomicBool::new(true)),
-                    import_error: Arc::new(Mutex::new(None)),
+                    import_error: Arc::new(OnceLock::new()),
                     import_failure_reported: false,
                 },
             );
@@ -4423,8 +4584,8 @@ mod tests {
     }
 
     struct MockRunnerHarness {
-        inbound_tx: mpsc::Sender<IncomingIpcEvent>,
-        outbound_rx: mpsc::Receiver<HostToRunner>,
+        inbound_tx: crossbeam_channel::Sender<IncomingIpcEvent>,
+        outbound_rx: crossbeam_channel::Receiver<HostToRunner>,
         _child_stdin: Option<std::process::ChildStdin>,
     }
 
@@ -4449,11 +4610,11 @@ mod tests {
 
         let mut child = child_cmd.spawn().expect("spawn inert mock child process");
         let child_stdin = child.stdin.take();
-        let (outbound_tx, outbound_rx) = mpsc::channel::<HostToRunner>();
-        let (inbound_tx, inbound_rx) = mpsc::channel::<IncomingIpcEvent>();
+        let (outbound_tx, outbound_rx) = crossbeam_channel::unbounded::<HostToRunner>();
+        let (inbound_tx, inbound_rx) = crossbeam_channel::unbounded::<IncomingIpcEvent>();
         let session = ActiveRunnerSession {
             child,
-            outbound_tx: Arc::new(Mutex::new(Some(outbound_tx))),
+            outbound_tx: Arc::new(arc_swap::ArcSwapOption::from_pointee(outbound_tx)),
             inbound_rx,
             stderr_tail: Arc::new(Mutex::new(VecDeque::new())),
             shutdown_flag: Arc::new(AtomicBool::new(false)),
@@ -4465,7 +4626,7 @@ mod tests {
             ipc_disconnected: None,
             disconnect_observed_at: None,
         };
-        *host.session.lock().expect("lock session") = Some(session);
+        host.session = Some(session);
         MockRunnerHarness {
             inbound_tx,
             outbound_rx,
@@ -4473,7 +4634,7 @@ mod tests {
         }
     }
 
-    fn drain_outbound(rx: &mpsc::Receiver<HostToRunner>) -> Vec<HostToRunner> {
+    fn drain_outbound(rx: &crossbeam_channel::Receiver<HostToRunner>) -> Vec<HostToRunner> {
         let mut out = Vec::new();
         while let Ok(msg) = rx.try_recv() {
             out.push(msg);
@@ -4527,7 +4688,7 @@ mod tests {
                         slot2_handle.clone(),
                     ],
                     imported_ready: Arc::new(AtomicBool::new(true)),
-                    import_error: Arc::new(Mutex::new(None)),
+                    import_error: Arc::new(OnceLock::new()),
                     import_failure_reported: false,
                 },
             );
@@ -4811,7 +4972,7 @@ mod tests {
                         slot2_handle.clone(),
                     ],
                     imported_ready: Arc::new(AtomicBool::new(true)),
-                    import_error: Arc::new(Mutex::new(None)),
+                    import_error: Arc::new(OnceLock::new()),
                     import_failure_reported: false,
                 },
             );
@@ -5189,9 +5350,9 @@ mod tests {
                     height: 360,
                     handles: [gen1_s0, gen1_s1, gen1_s2],
                     imported_ready: Arc::new(AtomicBool::new(false)),
-                    import_error: Arc::new(Mutex::new(Some(
-                        "IOSurfaceLookup returned NULL".into(),
-                    ))),
+                    import_error: Arc::new(OnceLock::from(
+                        "IOSurfaceLookup returned NULL".to_string(),
+                    )),
                     import_failure_reported: false,
                 },
             );
@@ -5245,7 +5406,7 @@ mod tests {
                     height: 360,
                     handles: [gen2_s0.clone(), gen2_s1, gen2_s2],
                     imported_ready: Arc::new(AtomicBool::new(true)),
-                    import_error: Arc::new(Mutex::new(None)),
+                    import_error: Arc::new(OnceLock::new()),
                     import_failure_reported: false,
                 },
             );
@@ -5297,7 +5458,9 @@ mod tests {
                     height: 360,
                     handles: [gen3_s0, gen3_s1, gen3_s2],
                     imported_ready: Arc::new(AtomicBool::new(false)),
-                    import_error: Arc::new(Mutex::new(Some("shm segment mapping failed".into()))),
+                    import_error: Arc::new(OnceLock::from(
+                        "shm segment mapping failed".to_string(),
+                    )),
                     import_failure_reported: false,
                 },
             );

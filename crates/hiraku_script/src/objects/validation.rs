@@ -1,6 +1,6 @@
 use super::{GraphValidator, IdScope, ObjectHeap};
 use crate::{VmError, limits::{MAX_GRAPH_VALUES, MAX_VALUE_BYTES}};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, OnceLock};
 
 #[derive(Clone, Copy)]
 pub(super) struct HeapProof {
@@ -10,32 +10,35 @@ pub(super) struct HeapProof {
     pub copy_bytes: usize,
 }
 
-#[derive(Default)]
-pub(super) struct ValidationCache(Mutex<Option<HeapProof>>);
+#[derive(Clone, Default)]
+pub(super) struct ValidationCache(OnceLock<HeapProof>);
 
 impl ObjectHeap {
     // A proof describes only immutable internal data. External roots are always
     // checked independently, and failures are never memoized.
     pub(super) fn internal_proof(&self) -> Result<HeapProof, VmError> {
-        let mut cache = self.validation.0.lock().map_err(|_| VmError::ResourceLimit("heap validation cache poisoned"))?;
-        if let Some(proof) = *cache { return Ok(proof); }
+        if let Some(&proof) = self.validation.0.get() {
+            return Ok(proof);
+        }
         let mut validator = GraphValidator::default();
         let scope = IdScope::Heap(&self.objects);
         validator.scope(scope, self.next_id, &self.read_only)?;
-        for slot in self.objects.values() { validator.value(&self.storage.unpack(*slot), scope, 0)?; }
+        for slot in self.objects.values() {
+            validator.value(&self.storage.unpack(*slot), scope, 0)?;
+        }
         let proof = HeapProof {
             values: MAX_GRAPH_VALUES - validator.remaining,
             bytes: MAX_VALUE_BYTES - validator.remaining_bytes,
             depth: validator.max_depth,
             copy_bytes: validator.copy_bytes,
         };
-        *cache = Some(proof);
+        let _ = self.validation.0.set(proof);
         Ok(proof)
     }
 
     pub(super) fn invalidate_validation(&mut self) -> Result<(), VmError> {
         if let Some(cache) = Arc::get_mut(&mut self.validation) {
-            *cache.0.get_mut().map_err(|_| VmError::ResourceLimit("heap validation cache poisoned"))? = None;
+            cache.0.take();
         } else {
             self.validation = Arc::new(ValidationCache::default());
         }
@@ -85,5 +88,33 @@ mod tests {
         assert!(matches!(outer.allocate(closure), Err(VmError::ResourceLimit(_))));
         let reference = outer.allocate(Value::Int(19)).unwrap();
         assert_eq!(outer.export(&reference).unwrap(), Value::Int(19));
+    }
+
+    #[test]
+    fn validation_cache_clone_and_concurrent_reads_share_proof_cleanly() {
+        let mut heap = ObjectHeap::default();
+        let root = heap
+            .import(Value::Map(IndexMap::from([("x".into(), Value::Int(42))])))
+            .unwrap();
+        let unvalidated_cache_clone = (*heap.validation).clone();
+        assert!(unvalidated_cache_clone.0.get().is_none());
+
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let snapshot = heap.clone();
+                let root = root.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..64 {
+                        snapshot.validate_roots([&root]).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap();
+        }
+
+        let validated_cache_clone = (*heap.validation).clone();
+        assert!(validated_cache_clone.0.get().is_some());
     }
 }

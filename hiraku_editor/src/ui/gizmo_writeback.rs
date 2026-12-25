@@ -19,9 +19,9 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::ops::Range;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::Arc;
 
-use bevy::prelude::{EulerRot, Quat, Vec3};
+use bevy::prelude::{EulerRot, Quat, Resource, Vec3};
 use hiraku_engine::stage::{StageCameraPose, StageDefinition};
 use hiraku_script::ast::{
     Argument, BinaryOp, Expr, ExprKind, FunctionParameter, MapField, NumberUnit, Program, Stmt,
@@ -871,9 +871,11 @@ struct CachedProjectGizmoEntry {
 
 const MAX_CACHED_PROJECTS: usize = 8;
 
-fn project_gizmo_cache() -> &'static Mutex<Vec<CachedProjectGizmoEntry>> {
-    static CACHE: OnceLock<Mutex<Vec<CachedProjectGizmoEntry>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(Vec::new()))
+/// Main-world ECS resource caching parsed project-wide `.hks` global actor bindings and
+/// function call counts across Viewport Gizmo selections and drag frames without a global mutex.
+#[derive(Resource, Default)]
+pub struct ProjectGizmoCache {
+    entries: Vec<CachedProjectGizmoEntry>,
 }
 
 fn summarize_single_hks_source(
@@ -955,6 +957,7 @@ fn documents_generation_fingerprint(project: &EditorProject) -> u64 {
 /// Returns cached project-wide `global let <var> = char("<id>")` bindings and function call counts,
 /// re-parsing ONLY scripts whose `(source_generation, source_len, source_hash)` actually changed.
 fn cached_project_gizmo_summary(
+    cache: &mut ProjectGizmoCache,
     project: &EditorProject,
     live_override: Option<(&str, &str)>,
 ) -> Arc<ProjectGizmoSummary> {
@@ -963,27 +966,24 @@ fn cached_project_gizmo_summary(
         project.documents.len(),
         documents_generation_fingerprint(project),
     );
-    let mut guard = match project_gizmo_cache().lock() {
-        Ok(g) => g,
-        Err(poisoned) => poisoned.into_inner(),
-    };
+    let entries = &mut cache.entries;
 
-    let idx = if let Some(pos) = guard.iter().position(|e| e.root == project.root) {
+    let idx = if let Some(pos) = entries.iter().position(|e| e.root == project.root) {
         pos
     } else {
-        if guard.len() >= MAX_CACHED_PROJECTS {
-            guard.remove(0);
+        if entries.len() >= MAX_CACHED_PROJECTS {
+            entries.remove(0);
         }
-        guard.push(CachedProjectGizmoEntry {
+        entries.push(CachedProjectGizmoEntry {
             root: project.root.clone(),
             last_fast_key: None,
             per_doc: BTreeMap::new(),
             summary: Arc::new(ProjectGizmoSummary::default()),
         });
-        guard.len() - 1
+        entries.len() - 1
     };
 
-    let entry = &mut guard[idx];
+    let entry = &mut entries[idx];
     if entry.last_fast_key != Some(fast_key) {
         let mut changed = entry.per_doc.len() != project.documents.len();
         entry
@@ -2432,6 +2432,27 @@ pub fn analyze_gizmo_source(
     provenance: Option<&GizmoSourceProvenance>,
     desired: &GizmoTransform2d,
 ) -> GizmoWritebackPlan {
+    let mut cache = ProjectGizmoCache::default();
+    analyze_gizmo_source_with_cache(
+        project,
+        script_editor,
+        target,
+        provenance,
+        desired,
+        &mut cache,
+    )
+}
+
+/// Analyzes the provenance of a Viewport Gizmo edit using the ECS [`ProjectGizmoCache`] resource
+/// so untouched project `.hks` files are never re-parsed across frames or drags.
+pub fn analyze_gizmo_source_with_cache(
+    project: &EditorProject,
+    script_editor: Option<&ScriptEditorState>,
+    target: &GizmoWritebackTarget,
+    provenance: Option<&GizmoSourceProvenance>,
+    desired: &GizmoTransform2d,
+    cache: &mut ProjectGizmoCache,
+) -> GizmoWritebackPlan {
     let Some(prov) = provenance else {
         let snippet = build_standalone_override_snippet(target, None, desired);
         return GizmoWritebackPlan::DynamicFallback {
@@ -2502,6 +2523,7 @@ pub fn analyze_gizmo_source(
     };
 
     let project_summary = cached_project_gizmo_summary(
+        cache,
         project,
         live_unflushed.map(|live_src| (script_path.as_str(), live_src)),
     );
@@ -4612,16 +4634,18 @@ alice.at(.center).show()
             .map(|(p, s)| (p.as_str(), s.as_str()))
             .collect();
         let mut fixture = TempTestProject::new(&borrowed);
+        let mut cache = ProjectGizmoCache::default();
 
         TEST_CACHE_DOC_PARSE_COUNT.with(|c| c.set(0));
 
         // 1. Initial analysis indexes all 122 documents once.
-        let p1 = analyze_gizmo_source(
+        let p1 = analyze_gizmo_source_with_cache(
             &fixture.project,
             None,
             &GizmoWritebackTarget::character("alice"),
             Some(&GizmoSourceProvenance::new("startup.hks", 2, None, false)),
             &GizmoTransform2d::new([1920, 1080]).with_rel_percent([55.0, 45.0]),
+            &mut cache,
         );
         assert!(p1.is_in_place());
         let initial_parses = TEST_CACHE_DOC_PARSE_COUNT.with(|c| c.get());
@@ -4630,12 +4654,13 @@ alice.at(.center).show()
         // 2. 40 consecutive drag/selection analyses at the same `content_revision` do 0 project-cache parses!
         TEST_CACHE_DOC_PARSE_COUNT.with(|c| c.set(0));
         for step in 0..40 {
-            let plan = analyze_gizmo_source(
+            let plan = analyze_gizmo_source_with_cache(
                 &fixture.project,
                 None,
                 &GizmoWritebackTarget::character("alice"),
                 Some(&GizmoSourceProvenance::new("startup.hks", 2, None, false)),
                 &GizmoTransform2d::new([1920, 1080]).with_rel_percent([40.0 + step as f32 * 0.5, 50.0]),
+                &mut cache,
             );
             assert!(plan.is_in_place());
         }
@@ -4648,12 +4673,13 @@ alice.at(.center).show()
         // 3. Committing an edit to `startup.hks` bumps `content_revision` and re-parses ONLY `startup.hks` (1 doc, not 122!).
         assert!(commit_gizmo_plan(&mut fixture.project, None, &p1).unwrap());
         TEST_CACHE_DOC_PARSE_COUNT.with(|c| c.set(0));
-        let p2 = analyze_gizmo_source(
+        let p2 = analyze_gizmo_source_with_cache(
             &fixture.project,
             None,
             &GizmoWritebackTarget::character("alice"),
             Some(&GizmoSourceProvenance::new("startup.hks", 2, None, false)),
             &GizmoTransform2d::new([1920, 1080]).with_rel_percent([70.0, 45.0]),
+            &mut cache,
         );
         assert!(p2.is_in_place());
         assert_eq!(
@@ -4672,12 +4698,13 @@ alice.at(.center).show()
         se.flush_pending_edits(&mut fixture.project);
 
         TEST_CACHE_DOC_PARSE_COUNT.with(|c| c.set(0));
-        let p_clara = analyze_gizmo_source(
+        let p_clara = analyze_gizmo_source_with_cache(
             &fixture.project,
             Some(&se),
             &GizmoWritebackTarget::character("clara"),
             Some(&GizmoSourceProvenance::new("startup.hks", 2, None, false)),
             &GizmoTransform2d::new([1920, 1080]).with_rel_percent([60.0, 50.0]),
+            &mut cache,
         );
         assert!(
             p_clara.is_in_place(),

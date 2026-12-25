@@ -206,14 +206,16 @@ pub(crate) fn cached_ui_document(
     manifest: &hiraku_script::BuiltinManifest,
 ) -> Result<std::sync::Arc<hiraku_ui::UiDocument>, UiVmError> {
     let key = ui_sources_fingerprint(path, entry_function, sources, manifest.hash());
-    let mut cache = UI_DOCUMENTS
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
-    if let Some(index) = cache.iter().position(|(candidate, _)| *candidate == key) {
-        let entry = cache.remove(index).expect("located cached document");
-        let document = entry.1.clone();
-        cache.push_back(entry);
-        return Ok(document);
+    {
+        let mut cache = UI_DOCUMENTS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(index) = cache.iter().position(|(candidate, _)| *candidate == key) {
+            let entry = cache.remove(index).expect("located cached document");
+            let document = entry.1.clone();
+            cache.push_back(entry);
+            return Ok(document);
+        }
     }
     let policy = ui_project_policy(path, sources);
     let document = std::sync::Arc::new(
@@ -228,7 +230,16 @@ pub(crate) fn cached_ui_document(
         .map_err(|error| UiVmError::Invalid(error.to_string()))?,
     );
     const KEPT_UI_DOCUMENTS: usize = 12;
-    if cache.len() == KEPT_UI_DOCUMENTS {
+    let mut cache = UI_DOCUMENTS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if let Some(index) = cache.iter().position(|(candidate, _)| *candidate == key) {
+        let entry = cache.remove(index).expect("located cached document");
+        let existing = entry.1.clone();
+        cache.push_back(entry);
+        return Ok(existing);
+    }
+    if cache.len() >= KEPT_UI_DOCUMENTS {
         cache.pop_front();
     }
     cache.push_back((key, document.clone()));
@@ -294,7 +305,8 @@ pub(super) enum ProfileSubscription {
 #[derive(Debug)]
 pub(super) struct ProfileSnapshot {
     reads: ProfileReads,
-    checked: std::sync::Mutex<Option<(u64, bool)>>,
+    /// Packed `((revision & (u64::MAX >> 1)) << 1) | u64::from(changed)`, or `u64::MAX` for `None`.
+    checked: std::sync::atomic::AtomicU64,
 }
 
 impl From<ProfileReads> for ProfileSubscription {
@@ -302,16 +314,23 @@ impl From<ProfileReads> for ProfileSubscription {
         if reads.0.is_empty() {
             Self::Empty
         } else {
-            Self::Observed(std::sync::Arc::new(ProfileSnapshot { reads, checked: Default::default() }))
+            Self::Observed(std::sync::Arc::new(ProfileSnapshot {
+                reads,
+                checked: std::sync::atomic::AtomicU64::new(ProfileSnapshot::UNCHECKED),
+            }))
         }
     }
 }
 
 impl ProfileSnapshot {
+    const UNCHECKED: u64 = u64::MAX;
+    const REVISION_MASK: u64 = u64::MAX >> 1;
+
     pub(super) fn changed(&self, revision: u64, mut cached: impl FnMut(&str) -> Result<Option<Value>, NativeError>) -> bool {
-        let mut checked = self.checked.lock().unwrap_or_else(|err| err.into_inner());
-        if let Some((last, changed)) = *checked && last == revision {
-            return changed;
+        let rev_key = revision & Self::REVISION_MASK;
+        let packed = self.checked.load(std::sync::atomic::Ordering::Acquire);
+        if packed != Self::UNCHECKED && (packed >> 1) == rev_key {
+            return (packed & 1) != 0;
         }
         let changed = self.reads.0.iter().any(|(key, expected)| {
             if expected.present.is_none() && !expected.missing { return true; }
@@ -323,7 +342,10 @@ impl ProfileSnapshot {
                 Err(_) => true,
             }
         });
-        *checked = Some((revision, changed));
+        self.checked.store(
+            (rev_key << 1) | u64::from(changed),
+            std::sync::atomic::Ordering::Release,
+        );
         changed
     }
 }
@@ -1815,5 +1837,53 @@ mod sync_cached_recompose_tests {
             "unexpected children: {:?}",
             warm.children
         );
+    }
+
+    #[test]
+    fn profile_snapshot_atomic_packing_handles_zero_and_sentinel_revisions() {
+        let mut reads = ProfileReads::default();
+        reads.record("lang".into(), Some(&Value::String("en".into())));
+        let ProfileSubscription::Observed(snapshot) = ProfileSubscription::from(reads) else {
+            panic!("expected Observed subscription");
+        };
+
+        // Initial UNCHECKED sentinel must evaluate even when revision == 0 or u64::MAX.
+        let mut calls = 0usize;
+        let changed = snapshot.changed(0, |_| {
+            calls += 1;
+            Ok(Some(Value::String("en".into())))
+        });
+        assert!(!changed);
+        assert_eq!(calls, 1);
+
+        // Repeat at revision 0 hits packed AtomicU64 cache without invoking closure.
+        let changed_cached = snapshot.changed(0, |_| {
+            calls += 1;
+            Ok(Some(Value::String("ja".into())))
+        });
+        assert!(!changed_cached);
+        assert_eq!(calls, 1);
+
+        // New revision recomputes and caches `true`.
+        let changed_next = snapshot.changed(7, |_| {
+            calls += 1;
+            Ok(Some(Value::String("ja".into())))
+        });
+        assert!(changed_next);
+        assert_eq!(calls, 2);
+        assert!(snapshot.changed(7, |_| {
+            calls += 1;
+            Ok(Some(Value::String("en".into())))
+        }));
+        assert_eq!(calls, 2);
+
+        // Sentinel revision u64::MAX never returns a bogus result.
+        let mut sentinel_reads = ProfileReads::default();
+        sentinel_reads.record("k".into(), None);
+        let ProfileSubscription::Observed(s2) = ProfileSubscription::from(sentinel_reads) else {
+            panic!("expected Observed subscription");
+        };
+        assert!(!s2.changed(u64::MAX, |_| Ok(None)));
+        assert!(s2.changed(u64::MAX - 2, |_| Ok(Some(Value::Int(1)))));
     }
 }

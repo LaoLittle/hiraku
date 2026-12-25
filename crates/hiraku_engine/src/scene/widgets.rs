@@ -556,6 +556,7 @@ pub(super) fn spawn_input(
     spec: &InputNode,
     fonts: &UiFonts,
     assets: &AssetServer,
+    mut preview_cache: Option<&mut super::save_preview::SavePreviewCache>,
     image_handles: &mut Vec<Handle<Image>>,
 ) -> Entity {
     let vertical = matches!(spec.kind, InputKind::Slider { vertical: true, .. });
@@ -636,7 +637,11 @@ pub(super) fn spawn_input(
         commands.entity(entity).insert(BackgroundColor(Color::NONE));
         commands.entity(label).insert(Visibility::Hidden);
         let mut image = |texture: &crate::ui::ScreenTexture, mode| {
-            let handle = super::save_preview::load_image(assets, &texture.path);
+            let handle = super::save_preview::load_image(
+                assets,
+                preview_cache.as_mut().map(|c| &mut **c),
+                &texture.path,
+            );
             image_handles.push(handle.clone());
             let mut image = ImageNode::new(handle).with_mode(mode);
             image.rect = texture.rect.map(|r| {

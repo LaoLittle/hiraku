@@ -2,7 +2,10 @@
 use crate::storage::{BTreeMap, PathBuf, PlatformStorage, SAVE_NAMESPACE, StorageError, StorageTask, profile, sanitize_slot_name, save_root_path, slots};
 use bevy::prelude::*;
 use hiraku_script::{hson::HsonValue, native::NativeError};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{
+    LazyLock, Mutex,
+    atomic::{AtomicU64, Ordering},
+};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum ReadMode {
@@ -46,11 +49,22 @@ impl Key {
 struct Preparations {
     pending: BTreeMap<Key, StorageTask<()>>,
     errors: std::collections::VecDeque<(Key, String)>,
-    revisions: [u64; 2],
 }
 static PREPARATIONS: LazyLock<Mutex<Preparations>> = LazyLock::new(Default::default);
+static REVISIONS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 const MAX_PENDING: usize = 64;
 const MAX_ERRORS: usize = 128;
+
+fn bump_revision(domain: usize, delta: u64) {
+    if delta == 0 {
+        return;
+    }
+    REVISIONS[domain]
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |revision| {
+            revision.checked_add(delta)
+        })
+        .expect("UI query revision exhausted");
+}
 
 fn defer(
     key: Key,
@@ -82,46 +96,55 @@ fn defer(
 /// First-stage polling consumes published outputs before changing UI inputs.
 /// A result must be visible before its readiness revision can cause a retry.
 pub(super) fn poll() -> bool {
-    let mut state = PREPARATIONS
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
-    let Preparations {
-        pending,
-        errors,
-        revisions,
-    } = &mut *state;
-    pending.retain(|key, task| {
-        let Some(result) = task.take() else {
-            return true;
-        };
-        let revision = &mut revisions[key.domain()];
-        *revision = revision
-            .checked_add(1)
-            .expect("UI query revision exhausted");
-        if let Err(error) = result {
-            if errors.len() == MAX_ERRORS {
-                errors.pop_front();
+    let mut deltas = [0u64; 2];
+    let has_pending = {
+        let mut state = PREPARATIONS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let Preparations { pending, errors } = &mut *state;
+        pending.retain(|key, task| {
+            let Some(result) = task.take() else {
+                return true;
+            };
+            deltas[key.domain()] = deltas[key.domain()]
+                .checked_add(1)
+                .expect("UI query revision exhausted");
+            if let Err(error) = result {
+                if errors.len() == MAX_ERRORS {
+                    errors.pop_front();
+                }
+                errors.push_back((key.clone(), error));
             }
-            errors.push_back((key.clone(), error));
-        }
-        false
-    });
-    !pending.is_empty()
+            false
+        });
+        !pending.is_empty()
+    };
+    bump_revision(0, deltas[0]);
+    bump_revision(1, deltas[1]);
+    has_pending
 }
 
 pub(crate) fn revisions() -> [u64; 2] {
-    PREPARATIONS
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .revisions
+    [
+        REVISIONS[0].load(Ordering::Acquire),
+        REVISIONS[1].load(Ordering::Acquire),
+    ]
 }
 
 pub(crate) fn clear() {
-    let mut state = PREPARATIONS
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
-    state.pending.clear();
-    state.errors.clear();
+    let had_state = {
+        let mut state = PREPARATIONS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let had_state = !state.pending.is_empty() || !state.errors.is_empty();
+        state.pending.clear();
+        state.errors.clear();
+        had_state
+    };
+    if had_state {
+        bump_revision(0, 1);
+        bump_revision(1, 1);
+    }
 }
 
 pub(crate) fn profile_record(id: &str, mode: ReadMode) -> Result<Option<HsonValue>, NativeError> {

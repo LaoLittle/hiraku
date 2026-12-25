@@ -1,6 +1,6 @@
 //! Optional script-defined loading presentation. It is not a modal story call
 //! and never participates in the story's response/wait protocol.
-use crate::scene::{BTreeMap, PendingScriptCommands, ScriptRuntimeState, StoredValue, TermCatalog, TextureCatalog, UiFonts, UiStyle, UserSettings, VfsResource, command_runtime, spawn_screen_ui};
+use crate::scene::{BTreeMap, PendingScriptCommands, ScriptRuntimeState, StoredValue, TermCatalog, TextureCatalog, UiFonts, UiStyle, UserSettings, VfsResource, command_runtime, spawn_screen_ui_with_cache};
 use bevy::prelude::*;
 use command_runtime::ui_preparation::{UiInput, UiPoll, UiPreparation};
 
@@ -23,8 +23,11 @@ pub(crate) fn sync(
     mut attempted: Local<Option<(String, u32)>>,
     mut pending: Local<Option<UiPreparation>>,
     mut redraw: crate::redraw::Redraw,
-    exit: Option<Res<crate::runtime_control::ExitDrain>>,
-    script_commands: Option<Res<PendingScriptCommands>>,
+    (exit, script_commands, mut preview_cache): (
+        Option<Res<crate::runtime_control::ExitDrain>>,
+        Option<Res<PendingScriptCommands>>,
+        Option<ResMut<super::save_preview::SavePreviewCache>>,
+    ),
 ) {
     let source_loading = script_commands.as_ref().is_some_and(|commands| commands.is_preparing_navigation());
     if (!state.loading && !source_loading) || exit.as_ref().is_some_and(|exit| exit.is_pending()) {
@@ -90,9 +93,10 @@ pub(crate) fn sync(
             for entity in &roots {
                 commands.entity(entity).try_despawn();
             }
-            let spawned = spawn_screen_ui(
+            let spawned = spawn_screen_ui_with_cache(
                 &mut commands,
                 &assets,
+                preview_cache.as_deref_mut(),
                 &fonts,
                 &style,
                 &prepared.screen,

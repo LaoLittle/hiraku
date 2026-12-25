@@ -38,9 +38,9 @@ use crate::model::EditorProject;
 use crate::theme::{ThemeLockedColor, colors};
 use crate::ui::gizmo_writeback::{
     GizmoSourceProvenance, GizmoTransform2d, GizmoTransform3d, GizmoWritebackPlan,
-    GizmoWritebackTarget, StageHsonTarget, analyze_gizmo_source, apply_stage_hson_transform,
-    commit_gizmo_plan, format_3d_placement_snippet, insert_gizmo_override_at_line,
-    insert_gizmo_override_command,
+    GizmoWritebackTarget, ProjectGizmoCache, StageHsonTarget, analyze_gizmo_source_with_cache,
+    apply_stage_hson_transform, commit_gizmo_plan, format_3d_placement_snippet,
+    insert_gizmo_override_at_line, insert_gizmo_override_command,
 };
 use crate::ui::multi_window::{DetachablePanel, PanelWindowQuery};
 use crate::ui::script_editor::{CodeEditorSurface, ScriptEditorState};
@@ -1517,6 +1517,7 @@ pub struct ViewportGizmoPlugin;
 impl Plugin for ViewportGizmoPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<ViewportGizmoState>()
+            .init_resource::<ProjectGizmoCache>()
             .init_resource::<StageInspectSnapshot>()
             .add_message::<StageEditCommand>()
             .add_message::<StagePickResult>()
@@ -1727,6 +1728,7 @@ fn build_writeback_plan_for_element(
     snapshot: &StageInspectSnapshot,
     el: &StageInspectElement,
     gizmo: &ViewportGizmoState,
+    gizmo_cache: &mut ProjectGizmoCache,
 ) -> GizmoWritebackPlan {
     let canvas_size = if snapshot.canvas_size[0] > 0 && snapshot.canvas_size[1] > 0 {
         snapshot.canvas_size
@@ -1753,21 +1755,42 @@ fn build_writeback_plan_for_element(
         .with_rotation_deg(rot_deg);
     let wb_target = to_writeback_target(el);
 
-    analyze_gizmo_source(
+    analyze_gizmo_source_with_cache(
         project,
         script_editor,
         &wb_target,
         prov.as_ref(),
         &desired,
+        gizmo_cache,
     )
 }
 
+#[cfg(test)]
 fn commit_current_element_writeback(
+    project: &mut EditorProject,
+    script_editor: Option<&mut ScriptEditorState>,
+    snapshot: &StageInspectSnapshot,
+    el: &StageInspectElement,
+    gizmo: &mut ViewportGizmoState,
+) -> bool {
+    let mut cache = ProjectGizmoCache::default();
+    commit_current_element_writeback_with_cache(
+        project,
+        script_editor,
+        snapshot,
+        el,
+        gizmo,
+        &mut cache,
+    )
+}
+
+fn commit_current_element_writeback_with_cache(
     project: &mut EditorProject,
     mut script_editor: Option<&mut ScriptEditorState>,
     snapshot: &StageInspectSnapshot,
     el: &StageInspectElement,
     gizmo: &mut ViewportGizmoState,
+    gizmo_cache: &mut ProjectGizmoCache,
 ) -> bool {
     // Always flush any pending `.hks` / `.hson` code-editor drafts BEFORE analyzing or writing back
     // so byte ranges, content revisions, and Undo baselines reflect the latest live text (§6.1 & §6.3).
@@ -1821,6 +1844,7 @@ fn commit_current_element_writeback(
         snapshot,
         el,
         gizmo,
+        gizmo_cache,
     );
     if let GizmoWritebackPlan::InPlaceEdit {
         ref script_path,
@@ -1941,18 +1965,22 @@ fn on_gizmo_apply_press(
     mut project: ResMut<EditorProject>,
     mut script_editor: Option<ResMut<ScriptEditorState>>,
     mut gizmo: ResMut<ViewportGizmoState>,
+    mut gizmo_cache: Option<ResMut<ProjectGizmoCache>>,
     mut redraw: MessageWriter<RequestRedraw>,
 ) {
     if press.button != PointerButton::Primary {
         return;
     }
     if let Some(el) = find_selected_element(&snapshot, gizmo.selected.as_ref()).cloned() {
-        commit_current_element_writeback(
+        let mut fallback_cache = ProjectGizmoCache::default();
+        let cache = gizmo_cache.as_deref_mut().unwrap_or(&mut fallback_cache);
+        commit_current_element_writeback_with_cache(
             &mut project,
             script_editor.as_deref_mut(),
             &snapshot,
             &el,
             &mut gizmo,
+            cache,
         );
         redraw.write(RequestRedraw);
     }
@@ -1965,6 +1993,7 @@ fn on_gizmo_copy_snippet_press(
     mut project: ResMut<EditorProject>,
     script_editor: Option<Res<ScriptEditorState>>,
     gizmo: Res<ViewportGizmoState>,
+    mut gizmo_cache: Option<ResMut<ProjectGizmoCache>>,
     mut clipboard: Option<ResMut<Clipboard>>,
 ) {
     if press.button != PointerButton::Primary {
@@ -1979,12 +2008,15 @@ fn on_gizmo_copy_snippet_press(
                 world_scale,
             ))
         } else {
+            let mut fallback_cache = ProjectGizmoCache::default();
+            let cache = gizmo_cache.as_deref_mut().unwrap_or(&mut fallback_cache);
             let plan = build_writeback_plan_for_element(
                 &project,
                 script_editor.as_deref(),
                 &snapshot,
                 el,
                 &gizmo,
+                cache,
             );
             match plan {
                 GizmoWritebackPlan::DynamicFallback { copy_snippet, .. } => Some(copy_snippet),
@@ -2017,6 +2049,7 @@ fn on_gizmo_insert_override_press(
     mut project: ResMut<EditorProject>,
     mut script_editor: Option<ResMut<ScriptEditorState>>,
     mut gizmo: ResMut<ViewportGizmoState>,
+    mut gizmo_cache: Option<ResMut<ProjectGizmoCache>>,
     mut redraw: MessageWriter<RequestRedraw>,
 ) {
     if press.button != PointerButton::Primary {
@@ -2030,12 +2063,15 @@ fn on_gizmo_insert_override_press(
         if let Some(se) = script_editor.as_deref_mut() {
             se.flush_pending_edits(&mut project);
         }
+        let mut fallback_cache = ProjectGizmoCache::default();
+        let cache = gizmo_cache.as_deref_mut().unwrap_or(&mut fallback_cache);
         let plan = build_writeback_plan_for_element(
             &project,
             script_editor.as_deref(),
             &snapshot,
             el,
             &gizmo,
+            cache,
         );
         let inserted = match insert_gizmo_override_command(
             &mut project,
@@ -2573,6 +2609,7 @@ fn drive_active_gizmo_drag(
     mut project: ResMut<EditorProject>,
     mut script_editor: Option<ResMut<ScriptEditorState>>,
     mut gizmo: ResMut<ViewportGizmoState>,
+    mut gizmo_cache: Option<ResMut<ProjectGizmoCache>>,
     mut stage_cmds: MessageWriter<StageEditCommand>,
     mut redraw: MessageWriter<RequestRedraw>,
 ) {
@@ -2771,12 +2808,15 @@ fn drive_active_gizmo_drag(
             gizmo.auto_apply
         }
     {
-        commit_current_element_writeback(
+        let mut fallback_cache = ProjectGizmoCache::default();
+        let cache = gizmo_cache.as_deref_mut().unwrap_or(&mut fallback_cache);
+        commit_current_element_writeback_with_cache(
             &mut project,
             script_editor.as_deref_mut(),
             &snapshot,
             &el,
             &mut gizmo,
+            cache,
         );
     }
     redraw.write(RequestRedraw);
@@ -3206,6 +3246,7 @@ struct CachedUiPlanKey {
     span_invalidated: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn sync_gizmo_bars_ui(
     playback: Res<ViewportPlaybackState>,
     status: Option<Res<RuntimeControlStatus>>,
@@ -3213,6 +3254,7 @@ fn sync_gizmo_bars_ui(
     project: Res<EditorProject>,
     script_editor: Option<Res<ScriptEditorState>>,
     gizmo: Res<ViewportGizmoState>,
+    mut gizmo_cache: Option<ResMut<ProjectGizmoCache>>,
     mut cached_2d_plan: Local<Option<(CachedUiPlanKey, GizmoWritebackPlan)>>,
     mut q: GizmoBarsQueries,
 ) {
@@ -3352,12 +3394,15 @@ fn sync_gizmo_bars_ui(
         {
             Some(prev_plan.clone())
         } else {
+            let mut fallback_cache = ProjectGizmoCache::default();
+            let cache = gizmo_cache.as_deref_mut().unwrap_or(&mut fallback_cache);
             let computed = build_writeback_plan_for_element(
                 &project,
                 script_editor.as_deref(),
                 &snapshot,
                 el,
                 &gizmo,
+                cache,
             );
             if !un_flushed {
                 *cached_2d_plan = Some((key, computed.clone()));

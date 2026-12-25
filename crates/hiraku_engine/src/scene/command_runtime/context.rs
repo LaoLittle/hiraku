@@ -45,6 +45,7 @@ pub(crate) struct RenderAssetCommandContext<'w> {
     pub(crate) textures: Option<Res<'w, TextureCatalog>>,
     pub(crate) canvas: crate::display::SceneCanvas<'w>,
     pub(crate) preview: ResMut<'w, crate::scene::save_preview::SavePreview>,
+    pub(crate) preview_cache: Option<ResMut<'w, crate::scene::save_preview::SavePreviewCache>>,
     pub(crate) images: Res<'w, Assets<Image>>,
     pub(crate) uploaded_images: Option<Res<'w, crate::scene::screen_ui::deferred_image::UploadedImages>>,
     pub(crate) characters: Res<'w, CharacterCatalog>,

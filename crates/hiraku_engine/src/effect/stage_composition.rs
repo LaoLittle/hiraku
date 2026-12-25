@@ -10,7 +10,10 @@ use bevy::{
         extract_resource::{ExtractResource, ExtractResourcePlugin},
     },
 };
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, OnceLock,
+    atomic::{AtomicU8, Ordering},
+};
 
 mod frozen;
 pub(crate) use frozen::FrozenStage;
@@ -28,6 +31,114 @@ pub(crate) enum CompositionGpuStatus {
     Failed(&'static str),
 }
 
+#[derive(Debug)]
+pub(super) struct AtomicCompositionStatus {
+    tag: AtomicU8,
+    error: OnceLock<&'static str>,
+}
+
+impl AtomicCompositionStatus {
+    const TAG_IDLE: u8 = 0;
+    const TAG_PENDING: u8 = 1;
+    const TAG_CAPTURED: u8 = 2;
+    const TAG_REVEAL_READY: u8 = 3;
+    const TAG_COMPLETE: u8 = 4;
+    const TAG_FAILED: u8 = 5;
+
+    const fn tag_of(status: CompositionGpuStatus) -> u8 {
+        match status {
+            CompositionGpuStatus::Idle => Self::TAG_IDLE,
+            CompositionGpuStatus::Pending => Self::TAG_PENDING,
+            CompositionGpuStatus::Captured => Self::TAG_CAPTURED,
+            CompositionGpuStatus::RevealReady => Self::TAG_REVEAL_READY,
+            CompositionGpuStatus::Complete => Self::TAG_COMPLETE,
+            CompositionGpuStatus::Failed(_) => Self::TAG_FAILED,
+        }
+    }
+
+    pub(super) fn new(initial: CompositionGpuStatus) -> Self {
+        let error = OnceLock::new();
+        if let CompositionGpuStatus::Failed(msg) = initial {
+            let _ = error.set(msg);
+        }
+        Self {
+            tag: AtomicU8::new(Self::tag_of(initial)),
+            error,
+        }
+    }
+
+    pub(super) fn load(&self) -> CompositionGpuStatus {
+        match self.tag.load(Ordering::Acquire) {
+            Self::TAG_IDLE => CompositionGpuStatus::Idle,
+            Self::TAG_PENDING => CompositionGpuStatus::Pending,
+            Self::TAG_CAPTURED => CompositionGpuStatus::Captured,
+            Self::TAG_REVEAL_READY => CompositionGpuStatus::RevealReady,
+            Self::TAG_COMPLETE => CompositionGpuStatus::Complete,
+            Self::TAG_FAILED => CompositionGpuStatus::Failed(
+                self.error
+                    .get()
+                    .copied()
+                    .unwrap_or("stage composition failed"),
+            ),
+            _ => unreachable!("invalid CompositionGpuStatus tag"),
+        }
+    }
+
+    pub(super) fn fail(&self, msg: &'static str) {
+        let _ = self.error.set(msg);
+        self.tag.store(Self::TAG_FAILED, Ordering::Release);
+    }
+
+    pub(super) fn acknowledge(&self, outcome: CompositionGpuStatus) -> CompositionGpuStatus {
+        let mut current = self.tag.load(Ordering::Acquire);
+        loop {
+            if current == Self::TAG_FAILED {
+                return CompositionGpuStatus::Failed(
+                    self.error
+                        .get()
+                        .copied()
+                        .unwrap_or("stage composition failed"),
+                );
+            }
+            if current == Self::TAG_COMPLETE {
+                return CompositionGpuStatus::Complete;
+            }
+            if let CompositionGpuStatus::Failed(msg) = outcome {
+                let _ = self.error.set(msg);
+            }
+            let next = Self::tag_of(outcome);
+            match self.tag.compare_exchange(
+                current,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    return if next == Self::TAG_FAILED {
+                        CompositionGpuStatus::Failed(
+                            self.error
+                                .get()
+                                .copied()
+                                .unwrap_or("stage composition failed"),
+                        )
+                    } else {
+                        outcome
+                    };
+                }
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn store_for_test(&self, status: CompositionGpuStatus) {
+        if let CompositionGpuStatus::Failed(msg) = status {
+            let _ = self.error.set(msg);
+        }
+        self.tag.store(Self::tag_of(status), Ordering::Release);
+    }
+}
+
 #[derive(Clone)]
 struct Reveal {
     mask: Option<Handle<Image>>,
@@ -38,10 +149,10 @@ struct Reveal {
 #[derive(Clone)]
 struct Request {
     reveal: Option<Reveal>,
-    interrupted: Option<(u64, Arc<Mutex<CompositionGpuStatus>>)>,
+    interrupted: Option<(u64, Arc<AtomicCompositionStatus>)>,
     // A new receipt per command: pipelined rendering may acknowledge an old
     // capture after main has started a reveal, cleared, or begun another pair.
-    receipt: Arc<Mutex<CompositionGpuStatus>>,
+    receipt: Arc<AtomicCompositionStatus>,
 }
 
 #[derive(Clone, Resource, ExtractResource)]
@@ -82,12 +193,12 @@ impl CompositionGpu {
         self.begin_capture(prior);
     }
 
-    fn begin_capture(&mut self, interrupted: Option<(u64, Arc<Mutex<CompositionGpuStatus>>)>) {
+    fn begin_capture(&mut self, interrupted: Option<(u64, Arc<AtomicCompositionStatus>)>) {
         self.generation = self.generation.wrapping_add(1);
         self.request = Some(Request {
             reveal: None,
             interrupted,
-            receipt: Arc::new(Mutex::new(CompositionGpuStatus::Pending)),
+            receipt: Arc::new(AtomicCompositionStatus::new(CompositionGpuStatus::Pending)),
         });
     }
 
@@ -102,7 +213,7 @@ impl CompositionGpu {
         self.request = Some(Request {
             reveal: Some(Reveal { mask, softness, progress: 0.0 }),
             interrupted: None,
-            receipt: Arc::new(Mutex::new(status)),
+            receipt: Arc::new(AtomicCompositionStatus::new(status)),
         });
     }
 
@@ -113,14 +224,15 @@ impl CompositionGpu {
             if (0.0..=1.0).contains(&progress) {
                 reveal.progress = progress;
             } else {
-                *request.receipt.lock().unwrap() =
-                    CompositionGpuStatus::Failed("invalid stage reveal progress");
+                request.receipt.fail("invalid stage reveal progress");
             }
         }
     }
 
     pub(crate) fn status(&self) -> CompositionGpuStatus {
-        self.request.as_ref().map_or(CompositionGpuStatus::Idle, |r| *r.receipt.lock().unwrap())
+        self.request
+            .as_ref()
+            .map_or(CompositionGpuStatus::Idle, |r| r.receipt.load())
     }
 
     pub(crate) fn clear(&mut self) {
@@ -131,7 +243,7 @@ impl CompositionGpu {
     #[cfg(test)]
     pub(crate) fn mark_captured_for_test(&mut self) {
         if let Some(request) = &self.request {
-            *request.receipt.lock().unwrap() = CompositionGpuStatus::Captured;
+            request.receipt.store_for_test(CompositionGpuStatus::Captured);
         }
     }
 }
@@ -169,18 +281,35 @@ mod tests {
         assert_eq!(gpu.status(), Idle);
         gpu.capture();
         let capture_frame = gpu.clone();
-        *capture_frame.request.as_ref().unwrap().receipt.lock().unwrap() = Captured;
+        capture_frame.request.as_ref().unwrap().receipt.store_for_test(Captured);
         gpu.reveal(None, 0.0);
         assert_eq!(capture_frame.status(), Captured);
         assert_eq!(gpu.status(), Pending);
         let reveal_frame = gpu.clone();
         gpu.clear();
         gpu.capture();
-        *reveal_frame.request.unwrap().receipt.lock().unwrap() = Complete;
+        reveal_frame.request.unwrap().receipt.store_for_test(Complete);
         assert_ne!(gpu.generation, capture_frame.generation);
         assert_eq!(gpu.status(), Pending);
         gpu.clear();
         assert_eq!(gpu.status(), Idle);
+    }
+
+    #[test]
+    fn atomic_status_preserves_terminal_failed_and_complete_states() {
+        let status = AtomicCompositionStatus::new(Pending);
+        assert_eq!(status.acknowledge(Captured), Captured);
+        assert_eq!(status.acknowledge(RevealReady), RevealReady);
+        assert_eq!(status.acknowledge(Complete), Complete);
+        assert_eq!(status.acknowledge(Failed("late failure")), Complete);
+        assert_eq!(status.acknowledge(Pending), Complete);
+        assert_eq!(status.load(), Complete);
+
+        let failed = AtomicCompositionStatus::new(Pending);
+        assert_eq!(failed.acknowledge(Failed("gpu lost")), Failed("gpu lost"));
+        assert_eq!(failed.acknowledge(Complete), Failed("gpu lost"));
+        assert_eq!(failed.acknowledge(Failed("other error")), Failed("gpu lost"));
+        assert_eq!(failed.load(), Failed("gpu lost"));
     }
 
     #[test]

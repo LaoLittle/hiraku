@@ -1,6 +1,7 @@
 use super::{native::PlatformStorage, native_queue::{self, Backend}};
 use crate::{ByteStorage, Mutation, RuntimeStorageStatus, StorageError, WriteQueued};
-use std::{path::PathBuf, sync::{Arc, LazyLock, Mutex}};
+use arc_swap::ArcSwap;
+use std::{path::PathBuf, sync::{Arc, LazyLock}};
 
 #[derive(Clone, Debug)]
 pub struct BufferedStorage {
@@ -77,7 +78,8 @@ impl BufferedStorage {
     }
 }
 
-static RUNTIME: LazyLock<Mutex<Vec<Arc<Backend>>>> = LazyLock::new(Default::default);
+static RUNTIME: LazyLock<ArcSwap<Vec<Arc<Backend>>>> =
+    LazyLock::new(|| ArcSwap::from_pointee(Vec::new()));
 
 pub fn initialize_runtime(_project: &str, stores: Vec<BufferedStorage>) {
     let mut backends = Vec::<Arc<Backend>>::new();
@@ -87,12 +89,12 @@ pub fn initialize_runtime(_project: &str, stores: Vec<BufferedStorage>) {
             backends.push(store.backend);
         }
     }
-    *RUNTIME.lock().unwrap_or_else(|error| error.into_inner()) = backends;
+    RUNTIME.store(Arc::new(backends));
     crate::notify_runtime();
 }
 
 pub fn runtime_status() -> RuntimeStorageStatus {
-    let backends = RUNTIME.lock().unwrap_or_else(|error| error.into_inner());
+    let backends = RUNTIME.load();
     let mut status = RuntimeStorageStatus::Ready;
     for backend in backends.iter() {
         match backend.status() {
@@ -105,8 +107,11 @@ pub fn runtime_status() -> RuntimeStorageStatus {
 }
 
 pub async fn wait_for_durability() -> Result<(), StorageError> {
-    let tickets: Vec<_> = RUNTIME.lock().unwrap_or_else(|error| error.into_inner())
-        .iter().map(Backend::checkpoint).collect();
+    let tickets: Vec<_> = RUNTIME
+        .load_full()
+        .iter()
+        .map(Backend::checkpoint)
+        .collect();
     let mut failure = None;
     for ticket in tickets {
         if let Err(error) = ticket.wait().await

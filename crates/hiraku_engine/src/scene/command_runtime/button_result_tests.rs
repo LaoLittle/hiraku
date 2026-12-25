@@ -83,6 +83,7 @@ fn text_and_image_value_buttons_resume_typed_ui_and_navigate_once() {
             &mut app.world_mut().commands(),
             root,
             &server,
+            None,
             &UiFonts {
                 regular: Handle::default(),
                 _fonts: vec![],
@@ -214,6 +215,7 @@ fn choice_option_button_resumes_the_selected_branch() {
         &mut app.world_mut().commands(),
         root,
         &server,
+        None,
         &UiFonts {
             regular: Handle::default(),
             _fonts: vec![],

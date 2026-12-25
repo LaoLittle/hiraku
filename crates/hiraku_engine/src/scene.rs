@@ -109,7 +109,10 @@ pub(crate) use screen_ui::{
     recompose_screen_ui, update_builtin_ui_models, update_ui_reactive_bindings,
     update_ui_text_bindings,
 };
-use screen_ui::{clear_overlay_ui, clear_screen_ui, should_clear_stale_screen_before_command, spawn_screen_ui};
+use screen_ui::{
+    clear_overlay_ui, clear_screen_ui, should_clear_stale_screen_before_command,
+    spawn_screen_ui_with_cache,
+};
 use snapshot::restore_scene_snapshot;
 pub(crate) use snapshot::sync_scene_snapshot;
 use video_runtime::dispatch_video_command;

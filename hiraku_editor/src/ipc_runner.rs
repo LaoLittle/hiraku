@@ -15,7 +15,6 @@ use std::process::ExitCode;
 use std::sync::{
     Arc, Condvar, Mutex,
     atomic::{AtomicBool, AtomicUsize, Ordering},
-    mpsc,
 };
 use std::time::{Duration, Instant};
 
@@ -335,13 +334,6 @@ impl WakeSignal {
 const MAX_SURFACE_RECREATE_ATTEMPTS: u32 = 3;
 const PLAY_FRAME_INTERVAL: Duration = Duration::from_millis(16);
 
-#[derive(Default)]
-struct SharedSurfaceRecoveryState {
-    failed_generation: u64,
-    force_shm_fallback: bool,
-    recreate_attempts: u32,
-}
-
 /// Lightweight background poller that sleeps on a `Condvar` at 0% CPU when idle and non-blockingly
 /// polls `wgpu::Device::poll(PollType::Poll)` while zero-copy GPU copy callbacks are in flight so
 /// `wgpu_core` fires `on_submitted_work_done` within sub-millisecond latency without stalling
@@ -600,8 +592,7 @@ impl Drop for ZeroCopyCallbackGuard {
 struct RunnerIpcChannel {
     writer: IpcWriter,
     ack_state: Arc<Mutex<SharedAckState>>,
-    surface_recovery: Arc<Mutex<SharedSurfaceRecoveryState>>,
-    rx: Mutex<mpsc::Receiver<HostToRunner>>,
+    rx: crossbeam_channel::Receiver<HostToRunner>,
     disconnected: Arc<AtomicBool>,
     shutdown_requested: Arc<AtomicBool>,
     urgent_host_message: Arc<AtomicBool>,
@@ -627,6 +618,9 @@ struct RunnerControlState {
     post_seek_settle_frames: u32,
     settled_project_epoch: u64,
     settled_applied_request_id: u64,
+    failed_generation: u64,
+    force_shm_fallback: bool,
+    recreate_attempts: u32,
     presentation_dirty: Arc<AtomicBool>,
     next_redraw_deadline: Option<bevy::platform::time::Instant>,
     last_play_frame_tick: Option<Instant>,
@@ -646,6 +640,9 @@ impl RunnerControlState {
             post_seek_settle_frames: if start_paused { 8 } else { 0 },
             settled_project_epoch: 1,
             settled_applied_request_id: 0,
+            failed_generation: 0,
+            force_shm_fallback: false,
+            recreate_attempts: 0,
             presentation_dirty,
             next_redraw_deadline: None,
             last_play_frame_tick: None,
@@ -671,7 +668,6 @@ struct RunnerPausedAudio;
 struct RenderIpcBridge {
     writer: IpcWriter,
     ack_state: Arc<Mutex<SharedAckState>>,
-    surface_recovery: Arc<Mutex<SharedSurfaceRecoveryState>>,
     presentation_dirty: Arc<AtomicBool>,
     ready_sent: Arc<AtomicBool>,
     wake: WakeSignal,
@@ -684,7 +680,6 @@ impl RenderIpcBridge {
     fn new(
         writer: IpcWriter,
         ack_state: Arc<Mutex<SharedAckState>>,
-        surface_recovery: Arc<Mutex<SharedSurfaceRecoveryState>>,
         presentation_dirty: Arc<AtomicBool>,
         wake: WakeSignal,
     ) -> Self {
@@ -693,7 +688,6 @@ impl RenderIpcBridge {
         Self {
             writer,
             ack_state,
-            surface_recovery,
             presentation_dirty,
             ready_sent: Arc::new(AtomicBool::new(false)),
             wake,
@@ -711,6 +705,10 @@ struct ExtractedCanvasTarget {
     project_epoch: u64,
     applied_request_id: u64,
     should_publish: bool,
+    failed_generation: u64,
+    force_shm_fallback: bool,
+    #[allow(dead_code)]
+    recreate_attempts: u32,
 }
 
 /// Persistent triple-buffered exported shared GPU surface state inside `RenderApp`.
@@ -809,7 +807,6 @@ pub fn run_engine_ipc_runner(args: EngineRunnerArgs) -> ExitCode {
     let shutdown_requested = Arc::new(AtomicBool::new(false));
     let urgent_host_message = Arc::new(AtomicBool::new(false));
     let ack_state = Arc::new(Mutex::new(SharedAckState::default()));
-    let surface_recovery = Arc::new(Mutex::new(SharedSurfaceRecoveryState::default()));
     let presentation_dirty = Arc::new(AtomicBool::new(true));
     let wake = WakeSignal::default();
     let writer = IpcWriter::new(conn, Arc::clone(&disconnected));
@@ -860,25 +857,23 @@ pub fn run_engine_ipc_runner(args: EngineRunnerArgs) -> ExitCode {
         let render_bridge = RenderIpcBridge::new(
             writer.clone(),
             Arc::clone(&ack_state),
-            Arc::clone(&surface_recovery),
             Arc::clone(&presentation_dirty),
             wake.clone(),
         );
         let gpu_poller = render_bridge.gpu_poller.clone();
-        app.add_plugins(EngineIpcRunnerPlugin {
+        app.insert_resource(RunnerIpcChannel {
+            writer,
+            ack_state,
+            rx,
+            disconnected,
+            shutdown_requested,
+            urgent_host_message,
+            wake,
+            gpu_poller,
+        })
+        .add_plugins(EngineIpcRunnerPlugin {
             start_paused: args.start_paused,
             presentation_dirty: Arc::clone(&presentation_dirty),
-            channel: Mutex::new(Some(RunnerIpcChannel {
-                writer,
-                ack_state,
-                surface_recovery,
-                rx: Mutex::new(rx),
-                disconnected,
-                shutdown_requested,
-                urgent_host_message,
-                wake,
-                gpu_poller,
-            })),
             render_bridge,
         });
 
@@ -979,8 +974,8 @@ fn spawn_reader_thread(
     urgent_host_message: Arc<AtomicBool>,
     ack_state: Arc<Mutex<SharedAckState>>,
     wake: WakeSignal,
-) -> mpsc::Receiver<HostToRunner> {
-    let (tx, rx) = mpsc::channel::<HostToRunner>();
+) -> crossbeam_channel::Receiver<HostToRunner> {
+    let (tx, rx) = crossbeam_channel::unbounded::<HostToRunner>();
     let _ = std::thread::Builder::new()
         .name("hiraku-ipc-runner-rx".into())
         .spawn(move || {
@@ -1029,7 +1024,6 @@ fn spawn_reader_thread(
 struct EngineIpcRunnerPlugin {
     start_paused: bool,
     presentation_dirty: Arc<AtomicBool>,
-    channel: Mutex<Option<RunnerIpcChannel>>,
     render_bridge: RenderIpcBridge,
 }
 
@@ -1041,21 +1035,20 @@ fn install_runner_storage_waker(wake: WakeSignal) {
 
 impl Plugin for EngineIpcRunnerPlugin {
     fn build(&self, app: &mut App) {
-        let channel = self
-            .channel
-            .lock()
-            .ok()
-            .and_then(|mut guard| guard.take())
-            .expect("EngineIpcRunnerPlugin must only be built once");
+        let wake = app
+            .world()
+            .get_resource::<RunnerIpcChannel>()
+            .expect("RunnerIpcChannel must be inserted before EngineIpcRunnerPlugin")
+            .wake
+            .clone();
 
-        install_runner_storage_waker(channel.wake.clone());
+        install_runner_storage_waker(wake);
 
-        app.insert_resource(channel)
-            .insert_resource(RunnerControlState::new(
-                self.start_paused,
-                Arc::clone(&self.presentation_dirty),
-            ))
-            .add_systems(
+        app.insert_resource(RunnerControlState::new(
+            self.start_paused,
+            Arc::clone(&self.presentation_dirty),
+        ))
+        .add_systems(
                 First,
                 drain_host_messages
                     .in_set(HirakuHostInput)
@@ -1123,132 +1116,128 @@ fn drain_host_messages(
 
     let mut received_any = false;
     channel.urgent_host_message.store(false, Ordering::Release);
-    if let Ok(rx) = channel.rx.lock() {
-        while let Ok(msg) = rx.try_recv() {
-            received_any = true;
-            match msg {
-                HostToRunner::Hello { .. } | HostToRunner::AckFrame { .. } => {}
-                HostToRunner::RuntimeControl {
+    while let Ok(msg) = channel.rx.try_recv() {
+        received_any = true;
+        match msg {
+            HostToRunner::Hello { .. } | HostToRunner::AckFrame { .. } => {}
+            HostToRunner::RuntimeControl {
+                request_id,
+                project_epoch,
+                command,
+            } => {
+                if project_epoch == 0 {
+                    bevy::log::warn!(
+                        "Rejecting IPC RuntimeControl request_id={request_id} with invalid project_epoch=0"
+                    );
+                    continue;
+                }
+                tagged_control.write(TaggedRuntimeControl {
                     request_id,
-                    project_epoch,
-                    command,
-                } => {
-                    if project_epoch == 0 {
+                    project_epoch: Some(project_epoch),
+                    control: convert_runtime_control(command),
+                });
+                runner.pending_control_frames = runner.pending_control_frames.max(4);
+                runner.force_render_frames = runner.force_render_frames.max(8);
+                runner.mark_presentation_dirty();
+            }
+            HostToRunner::StageEdit {
+                project_epoch,
+                command,
+            } => {
+                if project_epoch != 0 && project_epoch == current_epoch {
+                    stage_edits.write(convert_stage_edit_command(command));
+                    runner.force_render_frames = runner.force_render_frames.max(3);
+                    runner.mark_presentation_dirty();
+                }
+            }
+            HostToRunner::SetPaused(paused) => {
+                runner.user_paused = paused;
+                if !paused {
+                    runner.step_frames_remaining = 0;
+                    runner.force_render_frames = runner.force_render_frames.max(2);
+                    runner.mark_presentation_dirty();
+                }
+            }
+            HostToRunner::StepFrame => {
+                if runner.user_paused {
+                    runner.step_frames_remaining =
+                        runner.step_frames_remaining.saturating_add(1);
+                    runner.force_render_frames = runner.force_render_frames.max(2);
+                    runner.mark_presentation_dirty();
+                    step_frames.write(RuntimeStepFrame);
+                }
+            }
+            HostToRunner::PointerInput {
+                id,
+                phase,
+                normalized,
+            } => {
+                pointers.write(HirakuPointerInput {
+                    pointer: HirakuPointerId::Pointer(id),
+                    uv: Vec2::new(normalized[0], normalized[1]),
+                    phase: match phase {
+                        IpcPointerPhase::Move => HirakuPointerPhase::Move,
+                        IpcPointerPhase::Press => HirakuPointerPhase::Press,
+                        IpcPointerPhase::Release => HirakuPointerPhase::Release,
+                        IpcPointerPhase::Cancel => HirakuPointerPhase::Cancel,
+                    },
+                });
+                runner.force_render_frames = runner.force_render_frames.max(2);
+                runner.mark_presentation_dirty();
+            }
+            HostToRunner::ScrollInput {
+                unit,
+                delta,
+                normalized,
+            } => {
+                scrolls.write(HirakuScrollInput {
+                    pointer: HirakuPointerId::Pointer(0),
+                    uv: Vec2::new(normalized[0], normalized[1]),
+                    delta: Vec2::new(delta[0], delta[1]),
+                    unit: match unit {
+                        IpcScrollUnit::Line => HirakuScrollUnit::Line,
+                        IpcScrollUnit::Pixel => HirakuScrollUnit::Pixel,
+                    },
+                });
+                runner.force_render_frames = runner.force_render_frames.max(2);
+                runner.mark_presentation_dirty();
+            }
+            HostToRunner::ActionInput(action) => {
+                actions.write(HirakuActionInput(match action {
+                    IpcAction::NextDialogue => HirakuAction::NextDialogue,
+                    IpcAction::Back => HirakuAction::Back,
+                    IpcAction::Choice(index) => HirakuAction::Choice(index),
+                    IpcAction::FastForwardHeld(held) => HirakuAction::FastForwardHeld(held),
+                }));
+                runner.force_render_frames = runner.force_render_frames.max(2);
+                runner.mark_presentation_dirty();
+            }
+            HostToRunner::SurfaceImportFailed { generation, reason } => {
+                if generation > runner.failed_generation {
+                    if runner.recreate_attempts < MAX_SURFACE_RECREATE_ATTEMPTS {
+                        runner.failed_generation = generation;
+                        runner.force_shm_fallback = true;
+                        runner.recreate_attempts = runner.recreate_attempts.saturating_add(1);
                         bevy::log::warn!(
-                            "Rejecting IPC RuntimeControl request_id={request_id} with invalid project_epoch=0"
+                            "Host reported shared surface import failure for generation {generation} ({reason}); falling back to ShmFallback (attempt {})",
+                            runner.recreate_attempts
                         );
-                        continue;
-                    }
-                    tagged_control.write(TaggedRuntimeControl {
-                        request_id,
-                        project_epoch: Some(project_epoch),
-                        control: convert_runtime_control(command),
-                    });
-                    runner.pending_control_frames = runner.pending_control_frames.max(4);
-                    runner.force_render_frames = runner.force_render_frames.max(8);
-                    runner.mark_presentation_dirty();
-                }
-                HostToRunner::StageEdit {
-                    project_epoch,
-                    command,
-                } => {
-                    if project_epoch != 0 && project_epoch == current_epoch {
-                        stage_edits.write(convert_stage_edit_command(command));
-                        runner.force_render_frames = runner.force_render_frames.max(3);
+                        runner.force_render_frames = runner.force_render_frames.max(4);
                         runner.mark_presentation_dirty();
+                    } else {
+                        let err_msg = format!(
+                            "Shared viewport surface recovery exhausted after {} attempts (generation {generation}: {reason})",
+                            runner.recreate_attempts
+                        );
+                        bevy::log::error!("{err_msg}");
+                        let _ = channel.writer.send(&RunnerToHost::Error(err_msg));
                     }
                 }
-                HostToRunner::SetPaused(paused) => {
-                    runner.user_paused = paused;
-                    if !paused {
-                        runner.step_frames_remaining = 0;
-                        runner.force_render_frames = runner.force_render_frames.max(2);
-                        runner.mark_presentation_dirty();
-                    }
-                }
-                HostToRunner::StepFrame => {
-                    if runner.user_paused {
-                        runner.step_frames_remaining =
-                            runner.step_frames_remaining.saturating_add(1);
-                        runner.force_render_frames = runner.force_render_frames.max(2);
-                        runner.mark_presentation_dirty();
-                        step_frames.write(RuntimeStepFrame);
-                    }
-                }
-                HostToRunner::PointerInput {
-                    id,
-                    phase,
-                    normalized,
-                } => {
-                    pointers.write(HirakuPointerInput {
-                        pointer: HirakuPointerId::Pointer(id),
-                        uv: Vec2::new(normalized[0], normalized[1]),
-                        phase: match phase {
-                            IpcPointerPhase::Move => HirakuPointerPhase::Move,
-                            IpcPointerPhase::Press => HirakuPointerPhase::Press,
-                            IpcPointerPhase::Release => HirakuPointerPhase::Release,
-                            IpcPointerPhase::Cancel => HirakuPointerPhase::Cancel,
-                        },
-                    });
-                    runner.force_render_frames = runner.force_render_frames.max(2);
-                    runner.mark_presentation_dirty();
-                }
-                HostToRunner::ScrollInput {
-                    unit,
-                    delta,
-                    normalized,
-                } => {
-                    scrolls.write(HirakuScrollInput {
-                        pointer: HirakuPointerId::Pointer(0),
-                        uv: Vec2::new(normalized[0], normalized[1]),
-                        delta: Vec2::new(delta[0], delta[1]),
-                        unit: match unit {
-                            IpcScrollUnit::Line => HirakuScrollUnit::Line,
-                            IpcScrollUnit::Pixel => HirakuScrollUnit::Pixel,
-                        },
-                    });
-                    runner.force_render_frames = runner.force_render_frames.max(2);
-                    runner.mark_presentation_dirty();
-                }
-                HostToRunner::ActionInput(action) => {
-                    actions.write(HirakuActionInput(match action {
-                        IpcAction::NextDialogue => HirakuAction::NextDialogue,
-                        IpcAction::Back => HirakuAction::Back,
-                        IpcAction::Choice(index) => HirakuAction::Choice(index),
-                        IpcAction::FastForwardHeld(held) => HirakuAction::FastForwardHeld(held),
-                    }));
-                    runner.force_render_frames = runner.force_render_frames.max(2);
-                    runner.mark_presentation_dirty();
-                }
-                HostToRunner::SurfaceImportFailed { generation, reason } => {
-                    if let Ok(mut rec) = channel.surface_recovery.lock() {
-                        if generation > rec.failed_generation {
-                            if rec.recreate_attempts < MAX_SURFACE_RECREATE_ATTEMPTS {
-                                rec.failed_generation = generation;
-                                rec.force_shm_fallback = true;
-                                rec.recreate_attempts = rec.recreate_attempts.saturating_add(1);
-                                bevy::log::warn!(
-                                    "Host reported shared surface import failure for generation {generation} ({reason}); falling back to ShmFallback (attempt {})",
-                                    rec.recreate_attempts
-                                );
-                                runner.force_render_frames = runner.force_render_frames.max(4);
-                                runner.mark_presentation_dirty();
-                            } else {
-                                let err_msg = format!(
-                                    "Shared viewport surface recovery exhausted after {} attempts (generation {generation}: {reason})",
-                                    rec.recreate_attempts
-                                );
-                                bevy::log::error!("{err_msg}");
-                                let _ = channel.writer.send(&RunnerToHost::Error(err_msg));
-                            }
-                        }
-                    }
-                }
-                HostToRunner::Shutdown => {
-                    channel.shutdown_requested.store(true, Ordering::Release);
-                    app_exit.write(AppExit::Success);
-                    return;
-                }
+            }
+            HostToRunner::Shutdown => {
+                channel.shutdown_requested.store(true, Ordering::Release);
+                app_exit.write(AppExit::Success);
+                return;
             }
         }
     }
@@ -1966,6 +1955,9 @@ fn extract_canvas_target(
         .then_some(s.control_request_id)
     });
     extracted.applied_request_id = status_applied_id.unwrap_or(runner.settled_applied_request_id);
+    extracted.failed_generation = runner.failed_generation;
+    extracted.force_shm_fallback = runner.force_shm_fallback;
+    extracted.recreate_attempts = runner.recreate_attempts;
     if let Some(canvas) = canvas.as_ref() {
         extracted.image_id = Some(canvas.image.id());
         extracted.should_publish = !runner.effective_paused
@@ -2019,16 +2011,9 @@ fn export_canvas_to_shared_surface(
     }
 
     let wgpu_device = render_device.wgpu_device();
-    let (recovery_recreate, force_shm, min_failed_gen) = bridge
-        .surface_recovery
-        .lock()
-        .map_or((false, false, 0), |rec| {
-            (
-                state.generation > 0 && rec.failed_generation >= state.generation,
-                rec.force_shm_fallback,
-                rec.failed_generation,
-            )
-        });
+    let min_failed_gen = extracted.failed_generation;
+    let force_shm = extracted.force_shm_fallback;
+    let recovery_recreate = state.generation > 0 && min_failed_gen >= state.generation;
     let needs_recreate =
         state.slots.is_none() || state.width != width || state.height != height || recovery_recreate;
     if needs_recreate {
@@ -2709,7 +2694,7 @@ mod tests {
         );
         queue.submit(std::iter::once(encoder.finish()));
         let slice = readback.slice(..);
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = crossbeam_channel::bounded(1);
         slice.map_async(wgpu::MapMode::Read, move |res| {
             let _ = tx.send(res);
         });
@@ -2845,7 +2830,6 @@ mod tests {
                 let shutdown_requested = Arc::new(AtomicBool::new(false));
                 let urgent_host_message = Arc::new(AtomicBool::new(false));
                 let ack_state = Arc::new(Mutex::new(SharedAckState::default()));
-                let surface_recovery = Arc::new(Mutex::new(SharedSurfaceRecoveryState::default()));
                 let presentation_dirty = Arc::new(AtomicBool::new(true));
                 let wake = WakeSignal::default();
                 let writer = IpcWriter::new(conn, Arc::clone(&disconnected));
@@ -2887,25 +2871,23 @@ mod tests {
                 let render_bridge = RenderIpcBridge::new(
                     writer.clone(),
                     Arc::clone(&ack_state),
-                    Arc::clone(&surface_recovery),
                     Arc::clone(&presentation_dirty),
                     wake.clone(),
                 );
                 let gpu_poller = render_bridge.gpu_poller.clone();
-                app.add_plugins(EngineIpcRunnerPlugin {
+                app.insert_resource(RunnerIpcChannel {
+                    writer,
+                    ack_state,
+                    rx,
+                    disconnected,
+                    shutdown_requested,
+                    urgent_host_message,
+                    wake,
+                    gpu_poller,
+                })
+                .add_plugins(EngineIpcRunnerPlugin {
                     start_paused: true,
                     presentation_dirty: Arc::clone(&presentation_dirty),
-                    channel: Mutex::new(Some(RunnerIpcChannel {
-                        writer,
-                        ack_state,
-                        surface_recovery,
-                        rx: Mutex::new(rx),
-                        disconnected,
-                        shutdown_requested,
-                        urgent_host_message,
-                        wake,
-                        gpu_poller,
-                    })),
                     render_bridge,
                 });
                 app.run()
@@ -3203,7 +3185,6 @@ mod tests {
                 let shutdown_requested = Arc::new(AtomicBool::new(false));
                 let urgent_host_message = Arc::new(AtomicBool::new(false));
                 let ack_state = Arc::new(Mutex::new(SharedAckState::default()));
-                let surface_recovery = Arc::new(Mutex::new(SharedSurfaceRecoveryState::default()));
                 let presentation_dirty = Arc::new(AtomicBool::new(true));
                 let wake = WakeSignal::default();
                 let writer = IpcWriter::new(conn, Arc::clone(&disconnected));
@@ -3246,25 +3227,23 @@ mod tests {
                 let render_bridge = RenderIpcBridge::new(
                     writer.clone(),
                     Arc::clone(&ack_state),
-                    Arc::clone(&surface_recovery),
                     Arc::clone(&presentation_dirty),
                     wake.clone(),
                 );
                 let gpu_poller = render_bridge.gpu_poller.clone();
-                app.add_plugins(EngineIpcRunnerPlugin {
+                app.insert_resource(RunnerIpcChannel {
+                    writer,
+                    ack_state,
+                    rx,
+                    disconnected,
+                    shutdown_requested,
+                    urgent_host_message,
+                    wake,
+                    gpu_poller,
+                })
+                .add_plugins(EngineIpcRunnerPlugin {
                     start_paused: true,
                     presentation_dirty: Arc::clone(&presentation_dirty),
-                    channel: Mutex::new(Some(RunnerIpcChannel {
-                        writer,
-                        ack_state,
-                        surface_recovery,
-                        rx: Mutex::new(rx),
-                        disconnected,
-                        shutdown_requested,
-                        urgent_host_message,
-                        wake,
-                        gpu_poller,
-                    })),
                     render_bridge,
                 });
                 app.add_systems(Update, drive_late_paused_texture_upload);
@@ -3512,7 +3491,7 @@ mod tests {
         let mut host = server.accept().expect("accept client");
         let client_conn = connect_thread.join().expect("join client");
 
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = crossbeam_channel::unbounded();
         let wake = WakeSignal::default();
         let disconnected = Arc::new(AtomicBool::new(false));
         let presentation_dirty = Arc::new(AtomicBool::new(true));
@@ -3533,8 +3512,7 @@ mod tests {
             .insert_resource(RunnerIpcChannel {
                 writer: IpcWriter::new(client_conn, disconnected.clone()),
                 ack_state: Arc::new(Mutex::new(SharedAckState::default())),
-                surface_recovery: Arc::new(Mutex::new(SharedSurfaceRecoveryState::default())),
-                rx: Mutex::new(rx),
+                rx,
                 disconnected,
                 shutdown_requested: Arc::new(AtomicBool::new(false)),
                 urgent_host_message: Arc::new(AtomicBool::new(false)),
@@ -3642,7 +3620,7 @@ mod tests {
         host.set_nonblocking(true).expect("nonblocking host");
         let client_conn = connect_thread.join().expect("join client");
 
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = crossbeam_channel::unbounded();
         let wake = WakeSignal::default();
         let disconnected = Arc::new(AtomicBool::new(false));
         let presentation_dirty = Arc::new(AtomicBool::new(true));
@@ -3663,8 +3641,7 @@ mod tests {
             .insert_resource(RunnerIpcChannel {
                 writer: IpcWriter::new(client_conn, disconnected.clone()),
                 ack_state: Arc::new(Mutex::new(SharedAckState::default())),
-                surface_recovery: Arc::new(Mutex::new(SharedSurfaceRecoveryState::default())),
-                rx: Mutex::new(rx),
+                rx,
                 disconnected,
                 shutdown_requested: Arc::new(AtomicBool::new(false)),
                 urgent_host_message: Arc::new(AtomicBool::new(false)),
@@ -3890,7 +3867,7 @@ mod tests {
             );
             host_queue.submit(std::iter::once(encoder.finish()));
             let slice = readback.slice(..);
-            let (tx, rx) = mpsc::channel();
+            let (tx, rx) = crossbeam_channel::bounded(1);
             slice.map_async(wgpu::MapMode::Read, move |res| {
                 let _ = tx.send(res);
             });
@@ -3928,7 +3905,6 @@ mod tests {
                 let shutdown_requested = Arc::new(AtomicBool::new(false));
                 let urgent_host_message = Arc::new(AtomicBool::new(false));
                 let ack_state = Arc::new(Mutex::new(SharedAckState::default()));
-                let surface_recovery = Arc::new(Mutex::new(SharedSurfaceRecoveryState::default()));
                 let presentation_dirty = Arc::new(AtomicBool::new(true));
                 let wake = WakeSignal::default();
                 let writer = IpcWriter::new(conn, Arc::clone(&disconnected));
@@ -3970,25 +3946,23 @@ mod tests {
                 let render_bridge = RenderIpcBridge::new(
                     writer.clone(),
                     Arc::clone(&ack_state),
-                    Arc::clone(&surface_recovery),
                     Arc::clone(&presentation_dirty),
                     wake.clone(),
                 );
                 let gpu_poller = render_bridge.gpu_poller.clone();
-                app.add_plugins(EngineIpcRunnerPlugin {
+                app.insert_resource(RunnerIpcChannel {
+                    writer,
+                    ack_state,
+                    rx,
+                    disconnected,
+                    shutdown_requested,
+                    urgent_host_message,
+                    wake,
+                    gpu_poller,
+                })
+                .add_plugins(EngineIpcRunnerPlugin {
                     start_paused: true,
                     presentation_dirty: Arc::clone(&presentation_dirty),
-                    channel: Mutex::new(Some(RunnerIpcChannel {
-                        writer,
-                        ack_state,
-                        surface_recovery,
-                        rx: Mutex::new(rx),
-                        disconnected,
-                        shutdown_requested,
-                        urgent_host_message,
-                        wake,
-                        gpu_poller,
-                    })),
                     render_bridge,
                 });
                 app.run()

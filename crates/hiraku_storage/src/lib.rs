@@ -35,25 +35,28 @@ pub fn runtime_status() -> RuntimeStorageStatus {
     }
 }
 
-static RUNTIME_WAKER: std::sync::LazyLock<
-    std::sync::Mutex<Option<std::sync::Arc<dyn Fn() + Send + Sync>>>,
-> = std::sync::LazyLock::new(Default::default);
+struct RuntimeWaker(std::sync::Arc<dyn Fn() + Send + Sync>);
+
+static RUNTIME_WAKER: arc_swap::ArcSwapOption<RuntimeWaker> =
+    arc_swap::ArcSwapOption::const_empty();
 
 /// Installs the host's event-loop wake, invoked after asynchronous storage work.
 pub fn set_runtime_waker(wake: Option<std::sync::Arc<dyn Fn() + Send + Sync>>) {
-    *RUNTIME_WAKER.lock().unwrap_or_else(|error| error.into_inner()) = wake;
+    RUNTIME_WAKER.store(wake.map(|wake| std::sync::Arc::new(RuntimeWaker(wake))));
     notify_runtime();
 }
 
 /// Wakes the host after a background result has been published for consumption.
 pub fn notify_runtime() {
-    let wake = RUNTIME_WAKER.lock().unwrap_or_else(|error| error.into_inner()).clone();
-    if let Some(wake) = wake { wake(); }
+    let wake = RUNTIME_WAKER.load().as_ref().map(|waker| waker.0.clone());
+    if let Some(wake) = wake {
+        wake();
+    }
 }
 
 /// Reactive hosts install a wake; other embeddings retain frame polling.
 pub fn has_runtime_waker() -> bool {
-    RUNTIME_WAKER.lock().unwrap_or_else(|error| error.into_inner()).is_some()
+    RUNTIME_WAKER.load().is_some()
 }
 
 /// Identity and visible-content revision of one actual backend domain. Revisions

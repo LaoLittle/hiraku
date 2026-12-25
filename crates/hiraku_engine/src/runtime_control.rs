@@ -1405,6 +1405,11 @@ pub(crate) fn clear_session_world(world: &mut World) {
     if let Some(mut nav) = world.get_resource_mut::<PendingHostNavigationState>() {
         nav.0 = None;
     }
+    if let Some(mut preview_cache) =
+        world.get_resource_mut::<crate::scene::save_preview::SavePreviewCache>()
+    {
+        preview_cache.clear();
+    }
 }
 
 #[cfg(test)]
@@ -1551,6 +1556,7 @@ struct ReloadWorldContext<'w, 's> {
     images: Option<ResMut<'w, Assets<Image>>>,
     world_cameras: Query<'w, 's, (&'static mut Projection, &'static mut WorldCamera3d), With<WorldCamera>>,
     frontend_state: Option<ResMut<'w, FrontendState>>,
+    preview_cache: Option<ResMut<'w, crate::scene::save_preview::SavePreviewCache>>,
     models: Option<ResMut<'w, crate::ui::UiModels>>,
     dependencies: Option<ResMut<'w, crate::dependencies::ScriptDependencies>>,
     textures: Option<ResMut<'w, TextureCatalog>>,
@@ -2403,6 +2409,9 @@ fn apply_reloaded_world(
         None
     };
     if let Some(storage_base) = effective_storage_base {
+        if let Some(preview_cache) = ctx.preview_cache.as_deref_mut() {
+            preview_cache.clear();
+        }
         let _ = std::fs::create_dir_all(&storage_base);
         crate::storage::set_storage_base_path(Some(storage_base));
         let namespace = ctx

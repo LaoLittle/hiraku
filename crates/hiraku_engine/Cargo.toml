@@ -34,6 +34,8 @@ uuid.workspace = true
 time.workspace = true
 blake3.workspace = true
 foldhash.workspace = true
+arc-swap.workspace = true
+crossbeam-channel.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 bevy = { workspace = true, features = ["system_font_discovery"] }

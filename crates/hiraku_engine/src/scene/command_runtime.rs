@@ -1055,6 +1055,7 @@ pub(crate) fn process_script_commands(mut redraw: crate::redraw::Redraw, mut ctx
                 &mut overlay_state,
                 render_assets.canvas.output(),
                 &mut render_assets.preview,
+                render_assets.preview_cache.as_deref_mut(),
                 &mut shared_state,
             ),
             ScriptCommand::Character(CharacterCommand::StartJitter { actor_id, spec }) => {

@@ -4,7 +4,7 @@ use std::{
     io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicU64, Ordering},
     },
     time::{SystemTime, UNIX_EPOCH},
@@ -36,7 +36,7 @@ pub(crate) struct ImportProgress {
     pub(crate) display_name: String,
     pub(crate) copied_bytes: AtomicU64,
     pub(crate) total_bytes: AtomicU64,
-    pub(crate) result: Mutex<Option<Result<LibraryEntry, String>>>,
+    pub(crate) result: crossbeam_channel::Receiver<Result<LibraryEntry, String>>,
 }
 
 impl ImportProgress {
@@ -58,7 +58,7 @@ impl ImportProgress {
     }
 
     pub(crate) fn take_result(&self) -> Option<Result<LibraryEntry, String>> {
-        self.result.lock().ok()?.take()
+        self.result.try_recv().ok()
     }
 }
 
@@ -362,18 +362,17 @@ pub(crate) fn start_import(
             display_name.clone()
         }
     };
+    let (result_tx, result_rx) = crossbeam_channel::bounded(1);
     let progress = Arc::new(ImportProgress {
         display_name,
         copied_bytes: AtomicU64::new(0),
         total_bytes: AtomicU64::new(0),
-        result: Mutex::new(None),
+        result: result_rx,
     });
     let progress_bg = progress.clone();
     std::thread::spawn(move || {
         let outcome = run_import_blocking(&root, package, &progress_bg, wake.as_deref());
-        if let Ok(mut guard) = progress_bg.result.lock() {
-            *guard = Some(outcome);
-        }
+        let _ = result_tx.send(outcome);
         if let Some(wake) = wake {
             wake();
         }

@@ -7,7 +7,7 @@
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use bevy::{
@@ -145,17 +145,17 @@ enum RpcCommand {
 
 struct PendingRpc {
     command: RpcCommand,
-    reply: mpsc::Sender<Value>,
+    reply: crossbeam_channel::Sender<Value>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-type AutomationWaker = Arc<Mutex<Option<bevy::winit::EventLoopProxy<WinitUserEvent>>>>;
+type AutomationWaker = Arc<OnceLock<bevy::winit::EventLoopProxy<WinitUserEvent>>>;
 #[cfg(target_arch = "wasm32")]
-type AutomationWaker = Arc<Mutex<Option<()>>>;
+type AutomationWaker = Arc<OnceLock<()>>;
 
 #[derive(Resource)]
 struct AutomationBridge {
-    rx: Mutex<mpsc::Receiver<PendingRpc>>,
+    rx: crossbeam_channel::Receiver<PendingRpc>,
     socket_path: Option<PathBuf>,
     waker: AutomationWaker,
 }
@@ -207,11 +207,11 @@ enum ScreenshotCaptureOutcome {
 }
 
 struct ActiveJob {
-    reply: mpsc::Sender<Value>,
+    reply: crossbeam_channel::Sender<Value>,
     wait_frames: u32,
     beats: VecDeque<InputBeat>,
     awaiting_screenshot: Option<Entity>,
-    screenshot_result: Arc<Mutex<Option<ScreenshotCaptureOutcome>>>,
+    screenshot_result: Option<ScreenshotCaptureOutcome>,
     screenshot_out_path: Option<PathBuf>,
     occluded_fallback_target: Option<bevy::camera::ImageRenderTarget>,
     occluded_fallback_pending_spawn: bool,
@@ -271,10 +271,8 @@ fn sync_automation_winit_waker(
     let Some(proxy) = proxy else {
         return;
     };
-    if let Ok(mut guard) = bridge.waker.lock() {
-        *guard = Some((**proxy).clone());
-        *synced = true;
-    }
+    let _ = bridge.waker.set((**proxy).clone());
+    *synced = true;
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -282,9 +280,7 @@ fn sync_automation_winit_waker() {}
 
 #[cfg(not(target_arch = "wasm32"))]
 fn wake_automation_event_loop(waker: &AutomationWaker) {
-    if let Ok(guard) = waker.lock()
-        && let Some(proxy) = guard.as_ref()
-    {
+    if let Some(proxy) = waker.get() {
         let _ = proxy.send_event(WinitUserEvent::WakeUp);
     }
 }
@@ -316,8 +312,8 @@ fn start_socket_server(socket_path: PathBuf) -> Option<AutomationBridge> {
         socket_path.display()
     );
 
-    let (tx, rx) = mpsc::channel::<PendingRpc>();
-    let waker: AutomationWaker = Arc::new(Mutex::new(None));
+    let (tx, rx) = crossbeam_channel::unbounded::<PendingRpc>();
+    let waker: AutomationWaker = Arc::new(OnceLock::new());
     let bg_waker = Arc::clone(&waker);
     let _ = std::thread::Builder::new()
         .name("hiraku-editor-automation-rpc".into())
@@ -341,7 +337,7 @@ fn start_socket_server(socket_path: PathBuf) -> Option<AutomationBridge> {
                     let parsed: Result<RpcCommand, _> = serde_json::from_str(trimmed);
                     let response = match parsed {
                         Ok(command) => {
-                            let (reply_tx, reply_rx) = mpsc::channel();
+                            let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
                             if tx.send(PendingRpc { command, reply: reply_tx }).is_err() {
                                 break;
                             }
@@ -365,7 +361,7 @@ fn start_socket_server(socket_path: PathBuf) -> Option<AutomationBridge> {
         });
 
     Some(AutomationBridge {
-        rx: Mutex::new(rx),
+        rx,
         socket_path: Some(socket_path),
         waker,
     })
@@ -689,22 +685,25 @@ fn spawn_occluded_fallback_screenshot(world: &mut World) {
             Some((
                 job.occluded_fallback_target.clone()?,
                 job.screenshot_out_path.clone()?,
-                Arc::clone(&job.screenshot_result),
             ))
         })
     };
-    let Some((img_target, out_path, result_slot)) = params else {
+    let Some((img_target, out_path)) = params else {
         return;
     };
 
     let ent = world
         .spawn(Screenshot(bevy::camera::RenderTarget::Image(img_target)))
-        .observe(move |event: On<ScreenshotCaptured>| {
-            let save_res = save_captured_image(&event.image, &out_path, "occluded_fallback");
-            if let Ok(mut guard) = result_slot.lock() {
-                *guard = Some(ScreenshotCaptureOutcome::Saved(save_res));
-            }
-        })
+        .observe(
+            move |event: On<ScreenshotCaptured>, mut driver: ResMut<AutomationDriver>| {
+                let save_res = save_captured_image(&event.image, &out_path, "occluded_fallback");
+                if let Some(job) = driver.active.as_mut()
+                    && job.awaiting_screenshot == Some(event.entity)
+                {
+                    job.screenshot_result = Some(ScreenshotCaptureOutcome::Saved(save_res));
+                }
+            },
+        )
         .id();
 
     if let Some(job) = world.resource_mut::<AutomationDriver>().active.as_mut() {
@@ -723,7 +722,7 @@ fn poll_automation_requests(world: &mut World) {
         BeginOccludedFallback,
         SpawnOccludedFallbackCapture,
         Finish {
-            reply: mpsc::Sender<Value>,
+            reply: crossbeam_channel::Sender<Value>,
             payload: Value,
             cleanup_target: Option<bevy::camera::ImageRenderTarget>,
         },
@@ -733,11 +732,7 @@ fn poll_automation_requests(world: &mut World) {
         let mut driver = world.resource_mut::<AutomationDriver>();
         if let Some(job) = driver.active.as_mut() {
             if job.awaiting_screenshot.is_some() {
-                let done = job
-                    .screenshot_result
-                    .lock()
-                    .ok()
-                    .and_then(|mut g| g.take());
+                let done = job.screenshot_result.take();
                 match done {
                     Some(ScreenshotCaptureOutcome::OccludedZeroBuffer) => {
                         JobStepAction::BeginOccludedFallback
@@ -829,12 +824,9 @@ fn poll_automation_requests(world: &mut World) {
     }
 
     // 2. Pop next RPC command from the socket bridge if idle.
-    let next_req = {
-        let Some(bridge) = world.get_resource::<AutomationBridge>() else {
-            return;
-        };
-        bridge.rx.lock().ok().and_then(|rx| rx.try_recv().ok())
-    };
+    let next_req = world
+        .get_resource::<AutomationBridge>()
+        .and_then(|bridge| bridge.rx.try_recv().ok());
     let Some(PendingRpc { command, reply }) = next_req else {
         return;
     };
@@ -979,7 +971,7 @@ fn poll_automation_requests(world: &mut World) {
                         wait_frames: 0,
                         beats: VecDeque::new(),
                         awaiting_screenshot: None,
-                        screenshot_result: Arc::new(Mutex::new(None)),
+                        screenshot_result: None,
                         screenshot_out_path: None,
                         occluded_fallback_target: None,
                         occluded_fallback_pending_spawn: false,
@@ -1002,7 +994,7 @@ fn poll_automation_requests(world: &mut World) {
 
 fn start_job(
     world: &mut World,
-    reply: mpsc::Sender<Value>,
+    reply: crossbeam_channel::Sender<Value>,
     beats: VecDeque<InputBeat>,
     wait_frames: u32,
 ) {
@@ -1013,7 +1005,7 @@ fn start_job(
             wait_frames,
             beats,
             awaiting_screenshot: None,
-            screenshot_result: Arc::new(Mutex::new(None)),
+            screenshot_result: None,
             screenshot_out_path: None,
             occluded_fallback_target: None,
             occluded_fallback_pending_spawn: false,
@@ -1023,9 +1015,11 @@ fn start_job(
     request_automation_redraw(world);
 }
 
-fn start_screenshot_job(world: &mut World, reply: mpsc::Sender<Value>, out_path: PathBuf) {
-    let result_slot: Arc<Mutex<Option<ScreenshotCaptureOutcome>>> = Arc::new(Mutex::new(None));
-    let slot_cb = Arc::clone(&result_slot);
+fn start_screenshot_job(
+    world: &mut World,
+    reply: crossbeam_channel::Sender<Value>,
+    out_path: PathBuf,
+) {
     let path_cb = out_path.clone();
     let is_headless = world.contains_resource::<HeadlessRenderTarget>();
 
@@ -1037,21 +1031,29 @@ fn start_screenshot_job(world: &mut World, reply: mpsc::Sender<Value>, out_path:
 
     let ent = world
         .spawn(screenshot_component)
-        .observe(move |event: On<ScreenshotCaptured>| {
-            let outcome = if !is_headless && is_captured_image_all_zero(&event.image) {
-                ScreenshotCaptureOutcome::OccludedZeroBuffer
-            } else {
-                let route = if is_headless {
-                    "headless"
+        .observe(
+            move |event: On<ScreenshotCaptured>, mut driver: ResMut<AutomationDriver>| {
+                let outcome = if !is_headless && is_captured_image_all_zero(&event.image) {
+                    ScreenshotCaptureOutcome::OccludedZeroBuffer
                 } else {
-                    "primary_window"
+                    let route = if is_headless {
+                        "headless"
+                    } else {
+                        "primary_window"
+                    };
+                    ScreenshotCaptureOutcome::Saved(save_captured_image(
+                        &event.image,
+                        &path_cb,
+                        route,
+                    ))
                 };
-                ScreenshotCaptureOutcome::Saved(save_captured_image(&event.image, &path_cb, route))
-            };
-            if let Ok(mut guard) = slot_cb.lock() {
-                *guard = Some(outcome);
-            }
-        })
+                if let Some(job) = driver.active.as_mut()
+                    && job.awaiting_screenshot == Some(event.entity)
+                {
+                    job.screenshot_result = Some(outcome);
+                }
+            },
+        )
         .id();
 
     set_active_job(
@@ -1061,7 +1063,7 @@ fn start_screenshot_job(world: &mut World, reply: mpsc::Sender<Value>, out_path:
             wait_frames: 0,
             beats: VecDeque::new(),
             awaiting_screenshot: Some(ent),
-            screenshot_result: result_slot,
+            screenshot_result: None,
             screenshot_out_path: Some(out_path),
             occluded_fallback_target: None,
             occluded_fallback_pending_spawn: false,
@@ -1905,7 +1907,7 @@ mod tests {
             .insert_resource(crate::layout::EditorCamera(cam_ent));
 
         // 1. Start primary-window screenshot job.
-        let (reply_tx, reply_rx) = mpsc::channel();
+        let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
         start_screenshot_job(app.world_mut(), reply_tx, out_path.clone());
         let first_shot_ent = app
             .world()
@@ -2038,7 +2040,7 @@ mod tests {
 
         // 6. Replacement cleanup check: if an ActiveJob in occluded fallback is replaced mid-flight,
         // `set_active_job` must still restore `EditorCamera` and remove the temporary `Image`.
-        let (reply_tx2, _reply_rx2) = mpsc::channel();
+        let (reply_tx2, _reply_rx2) = crossbeam_channel::bounded(1);
         start_screenshot_job(app.world_mut(), reply_tx2, out_dir.join("aborted.png"));
         let abort_ent = app
             .world()
@@ -2059,7 +2061,7 @@ mod tests {
             .as_ref()
             .and_then(|j| j.occluded_fallback_target.as_ref().map(|t| t.handle.clone()))
             .expect("second fallback handle");
-        let (step_tx, _step_rx) = mpsc::channel();
+        let (step_tx, _step_rx) = crossbeam_channel::bounded(1);
         start_job(app.world_mut(), step_tx, VecDeque::new(), 1);
         assert!(matches!(
             app.world().get::<bevy::camera::RenderTarget>(cam_ent),
@@ -2132,7 +2134,7 @@ mod tests {
         assert_eq!(open_target, expected_fp_target);
 
         let pos = Vec2::new(240.0, 180.0);
-        let (reply_tx, _reply_rx) = mpsc::channel();
+        let (reply_tx, _reply_rx) = crossbeam_channel::bounded(1);
         let mut beats = VecDeque::new();
         beats.push_back(InputBeat {
             events: vec![
@@ -2208,7 +2210,7 @@ mod tests {
             NormalizedRenderTarget::Window(WindowRef::Primary.normalize(Some(primary_win)).unwrap())
         );
 
-        let (reply_tx2, _reply_rx2) = mpsc::channel();
+        let (reply_tx2, _reply_rx2) = crossbeam_channel::bounded(1);
         let mut move_beats = VecDeque::new();
         move_beats.push_back(InputBeat {
             events: vec![InputEmit::Move(Vec2::new(60.0, 40.0))],

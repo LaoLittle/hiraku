@@ -880,11 +880,32 @@ fn recv_bytes_with_fds(
     Ok(ret as usize)
 }
 
+#[cfg(any(windows, test))]
+fn encode_timeout_nanos(timeout: Option<Duration>, kind: &'static str) -> Result<u64, IpcError> {
+    match timeout {
+        None => Ok(0),
+        Some(dur) if dur.is_zero() => Err(IpcError::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("cannot set a 0 duration {kind} timeout"),
+        ))),
+        Some(dur) => Ok(dur.as_nanos().min(u128::from(u64::MAX)) as u64),
+    }
+}
+
+#[cfg(any(windows, test))]
+fn decode_timeout_nanos(nanos: u64) -> Option<Duration> {
+    if nanos == 0 {
+        None
+    } else {
+        Some(Duration::from_nanos(nanos))
+    }
+}
+
 #[cfg(windows)]
 mod windows_pipe {
     use std::io;
     use std::sync::Mutex;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::time::{Duration, Instant};
 
     use windows::Win32::Foundation::{
@@ -1164,8 +1185,8 @@ mod windows_pipe {
 
     pub(super) struct WindowsPipeStream {
         handle: OwnedHandle,
-        read_timeout: Mutex<Option<Duration>>,
-        write_timeout: Mutex<Option<Duration>>,
+        read_timeout_ns: AtomicU64,
+        write_timeout_ns: AtomicU64,
         nonblocking: AtomicBool,
     }
 
@@ -1173,8 +1194,8 @@ mod windows_pipe {
         fn new(handle: OwnedHandle) -> Self {
             Self {
                 handle,
-                read_timeout: Mutex::new(None),
-                write_timeout: Mutex::new(None),
+                read_timeout_ns: AtomicU64::new(0),
+                write_timeout_ns: AtomicU64::new(0),
                 nonblocking: AtomicBool::new(false),
             }
         }
@@ -1230,32 +1251,14 @@ mod windows_pipe {
         }
 
         pub(super) fn set_read_timeout(&self, timeout: Option<Duration>) -> Result<(), IpcError> {
-            if timeout == Some(Duration::ZERO) {
-                return Err(IpcError::Io(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "cannot set a 0 duration read timeout",
-                )));
-            }
-            let mut guard = self
-                .read_timeout
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            *guard = timeout;
+            let nanos = super::encode_timeout_nanos(timeout, "read")?;
+            self.read_timeout_ns.store(nanos, Ordering::Release);
             Ok(())
         }
 
         pub(super) fn set_write_timeout(&self, timeout: Option<Duration>) -> Result<(), IpcError> {
-            if timeout == Some(Duration::ZERO) {
-                return Err(IpcError::Io(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "cannot set a 0 duration write timeout",
-                )));
-            }
-            let mut guard = self
-                .write_timeout
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            *guard = timeout;
+            let nanos = super::encode_timeout_nanos(timeout, "write")?;
+            self.write_timeout_ns.store(nanos, Ordering::Release);
             Ok(())
         }
 
@@ -1279,20 +1282,14 @@ mod windows_pipe {
             }
             .map_err(|err| IpcError::Io(io_error_from_win(err)))?;
 
-            let read_timeout = *self
-                .read_timeout
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let write_timeout = *self
-                .write_timeout
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let read_timeout_ns = self.read_timeout_ns.load(Ordering::Acquire);
+            let write_timeout_ns = self.write_timeout_ns.load(Ordering::Acquire);
             let nonblocking = self.nonblocking.load(Ordering::Acquire);
 
             Ok(Self {
                 handle: OwnedHandle(dup_handle),
-                read_timeout: Mutex::new(read_timeout),
-                write_timeout: Mutex::new(write_timeout),
+                read_timeout_ns: AtomicU64::new(read_timeout_ns),
+                write_timeout_ns: AtomicU64::new(write_timeout_ns),
                 nonblocking: AtomicBool::new(nonblocking),
             })
         }
@@ -1306,10 +1303,8 @@ mod windows_pipe {
                 return Ok(Some(0));
             }
 
-            let read_timeout = *self
-                .read_timeout
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let read_timeout =
+                super::decode_timeout_nanos(self.read_timeout_ns.load(Ordering::Acquire));
             let is_nonblocking = self.nonblocking.load(Ordering::Acquire);
 
             if is_nonblocking || allow_would_block {
@@ -1418,10 +1413,7 @@ mod windows_pipe {
             let timeout = if is_nonblocking {
                 Some(Duration::ZERO)
             } else {
-                *self
-                    .write_timeout
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                super::decode_timeout_nanos(self.write_timeout_ns.load(Ordering::Acquire))
             };
 
             let event = create_manual_reset_event()?;
@@ -1473,5 +1465,44 @@ mod windows_pipe {
                 },
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn atomic_timeout_nanos_preserves_none_rejects_zero_and_saturates_overflow() {
+        assert_eq!(encode_timeout_nanos(None, "read").unwrap(), 0);
+        assert_eq!(decode_timeout_nanos(0), None);
+
+        for kind in ["read", "write"] {
+            let err = encode_timeout_nanos(Some(Duration::ZERO), kind)
+                .expect_err("zero timeout must return InvalidInput");
+            match err {
+                IpcError::Io(io_err) => {
+                    assert_eq!(io_err.kind(), io::ErrorKind::InvalidInput);
+                }
+                other => panic!("expected InvalidInput Io error, got {other:?}"),
+            }
+        }
+
+        for dur in [
+            Duration::from_nanos(1),
+            Duration::from_millis(250),
+            Duration::from_secs(30),
+        ] {
+            let encoded = encode_timeout_nanos(Some(dur), "read").unwrap();
+            assert_ne!(encoded, 0);
+            assert_eq!(decode_timeout_nanos(encoded), Some(dur));
+        }
+
+        let saturated = encode_timeout_nanos(Some(Duration::MAX), "write").unwrap();
+        assert_eq!(saturated, u64::MAX);
+        assert_eq!(
+            decode_timeout_nanos(saturated),
+            Some(Duration::from_nanos(u64::MAX))
+        );
     }
 }

@@ -8,7 +8,9 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+arc-swap.workspace = true
 blake3.workspace = true
+crossbeam-channel.workspace = true
 foldhash.workspace = true
 bevy = { version = "0.20", features = [
     "3d",

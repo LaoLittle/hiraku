@@ -66,12 +66,11 @@ pub enum StorageError {
     SameSlot,
 }
 
-static ACTIVE_STORAGE_BASE: std::sync::RwLock<Option<PathBuf>> = std::sync::RwLock::new(None);
+static ACTIVE_STORAGE_BASE: arc_swap::ArcSwapOption<PathBuf> =
+    arc_swap::ArcSwapOption::const_empty();
 
 pub(crate) fn set_storage_base_path(path: Option<PathBuf>) {
-    if let Ok(mut guard) = ACTIVE_STORAGE_BASE.write() {
-        *guard = path;
-    }
+    ACTIVE_STORAGE_BASE.store(path.map(std::sync::Arc::new));
 }
 
 pub(crate) fn reset_runtime_storage() {
@@ -83,10 +82,8 @@ pub(crate) fn reset_runtime_storage() {
 }
 
 pub(crate) fn storage_base_path() -> PathBuf {
-    if let Ok(guard) = ACTIVE_STORAGE_BASE.read()
-        && let Some(path) = guard.as_ref()
-    {
-        return path.clone();
+    if let Some(path) = ACTIVE_STORAGE_BASE.load().as_ref() {
+        return (**path).clone();
     }
     workspace_base_path()
 }

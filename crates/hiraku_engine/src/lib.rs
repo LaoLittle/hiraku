@@ -604,6 +604,7 @@ impl Plugin for HirakuPlugin {
             .init_resource::<scene::playback::FastForward>()
             .init_resource::<Time<scene::clock::SceneClock>>()
             .init_resource::<scene::save_preview::SavePreview>()
+            .init_resource::<scene::save_preview::SavePreviewCache>()
             .init_resource::<scene::save_preview::SlotMutationQueue>()
             .register_asset_loader(HdpArchiveLoader::new(archive_store, archive_root))
             .init_asset_loader::<BytesAssetLoader>()
@@ -780,6 +781,21 @@ pub fn unload_runtime_session(world: &mut World) {
     }
     if let Some(mut diag) = world.get_resource_mut::<memory::MemoryDiagnostics>() {
         *diag = memory::MemoryDiagnostics::default();
+    }
+    if let Some(mut preview_cache) =
+        world.get_resource_mut::<scene::save_preview::SavePreviewCache>()
+    {
+        preview_cache.clear();
+    }
+    if let Some(mut image_cursor) =
+        world.get_resource_mut::<scene::screen_ui::deferred_image::ImageEventCursor>()
+    {
+        *image_cursor = scene::screen_ui::deferred_image::ImageEventCursor::default();
+    }
+    if let Some(mut uploads) =
+        world.get_resource_mut::<scene::screen_ui::deferred_image::UploadedImages>()
+    {
+        uploads.drain_receipts();
     }
 
     let (asset_root, settings_path, default_startup_script) =

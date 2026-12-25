@@ -13,6 +13,7 @@ crate-type = ["lib", "cdylib", "staticlib"]
 
 [dependencies]
 bevy = { workspace = true, features = ["android-game-activity"] }
+crossbeam-channel.workspace = true
 hiraku-engine.workspace = true
 hiraku-hdp.workspace = true
 hiraku-storage.workspace = true

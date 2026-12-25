@@ -1,7 +1,5 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-#[cfg(not(target_os = "android"))]
-use std::sync::RwLock;
 
 #[cfg(not(target_os = "android"))]
 use bevy::asset::{
@@ -15,51 +13,52 @@ use futures_lite::stream;
 #[cfg(target_os = "android")]
 mod android;
 
+#[cfg(not(target_os = "android"))]
+#[derive(Clone, Debug)]
+struct DynamicAssetState {
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    root: PathBuf,
+    overlay: Arc<super::VfsOverlay>,
+}
+
 /// Shared active asset directory (and optional in-memory [`super::VfsOverlay`]) for
 /// `RuntimeAssetMode::Directory` hosts that switch or live-edit projects at runtime
 /// (including in-memory projects on `wasm32`) without recreating the Bevy `App`.
 #[derive(Resource, Clone)]
 #[cfg(not(target_os = "android"))]
 pub(crate) struct DynamicAssetRoot {
-    pub(crate) root: Arc<RwLock<PathBuf>>,
-    pub(crate) overlay: Arc<RwLock<Arc<super::VfsOverlay>>>,
+    state: Arc<arc_swap::ArcSwap<DynamicAssetState>>,
 }
 
 #[cfg(not(target_os = "android"))]
 impl DynamicAssetRoot {
+    fn new(root: PathBuf, overlay: Arc<super::VfsOverlay>) -> Self {
+        Self {
+            state: Arc::new(arc_swap::ArcSwap::from_pointee(DynamicAssetState {
+                root,
+                overlay,
+            })),
+        }
+    }
+
     pub(crate) fn set(&self, root: PathBuf) {
-        let mut guard = self.root.write().unwrap_or_else(|e| e.into_inner());
-        *guard = root;
+        self.state.rcu(|current| DynamicAssetState {
+            root: root.clone(),
+            overlay: Arc::clone(&current.overlay),
+        });
     }
 
     pub(crate) fn set_overlay(&self, overlay: Arc<super::VfsOverlay>) {
-        let mut guard = self.overlay.write().unwrap_or_else(|e| e.into_inner());
-        *guard = overlay;
+        self.state.rcu(|current| DynamicAssetState {
+            root: current.root.clone(),
+            overlay: Arc::clone(&overlay),
+        });
     }
-}
-
-#[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
-struct DynamicDirectoryAssetReader {
-    root: Arc<RwLock<PathBuf>>,
-    overlay: Arc<RwLock<Arc<super::VfsOverlay>>>,
-}
-
-#[cfg(target_arch = "wasm32")]
-struct DynamicDirectoryAssetReader {
-    overlay: Arc<RwLock<Arc<super::VfsOverlay>>>,
 }
 
 #[cfg(not(target_os = "android"))]
-impl DynamicDirectoryAssetReader {
-    #[cfg(not(target_arch = "wasm32"))]
-    fn full_path(&self, path: &Path) -> PathBuf {
-        let root = self.root.read().unwrap_or_else(|e| e.into_inner());
-        root.join(path)
-    }
-
-    fn current_overlay(&self) -> Arc<super::VfsOverlay> {
-        self.overlay.read().unwrap_or_else(|e| e.into_inner()).clone()
-    }
+struct DynamicDirectoryAssetReader {
+    state: Arc<arc_swap::ArcSwap<DynamicAssetState>>,
 }
 
 #[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
@@ -74,7 +73,8 @@ fn map_io_error(error: std::io::Error, path: &Path) -> AssetReaderError {
 #[cfg(not(target_os = "android"))]
 impl AssetReader for DynamicDirectoryAssetReader {
     async fn read<'a>(&'a self, path: &'a Path) -> Result<VecReader, AssetReaderError> {
-        let overlay = self.current_overlay();
+        let snapshot = self.state.load_full();
+        let overlay = &snapshot.overlay;
         if !overlay.is_empty() {
             let key = super::normalize_overlay_key(&path.to_string_lossy());
             if overlay.deleted.contains(&key) {
@@ -95,7 +95,7 @@ impl AssetReader for DynamicDirectoryAssetReader {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let full = self.full_path(path);
+            let full = snapshot.root.join(path);
             let bytes = std::fs::read(&full).map_err(|err| map_io_error(err, path))?;
             Ok(VecReader::new(bytes))
         }
@@ -108,7 +108,8 @@ impl AssetReader for DynamicDirectoryAssetReader {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let mut meta_os = self.full_path(path).into_os_string();
+            let snapshot = self.state.load_full();
+            let mut meta_os = snapshot.root.join(path).into_os_string();
             meta_os.push(".meta");
             let meta_full = PathBuf::from(meta_os);
             let bytes = std::fs::read(&meta_full).map_err(|err| map_io_error(err, path))?;
@@ -120,13 +121,14 @@ impl AssetReader for DynamicDirectoryAssetReader {
         &'a self,
         path: &'a Path,
     ) -> Result<Box<PathStream>, AssetReaderError> {
-        let overlay = self.current_overlay();
+        let snapshot = self.state.load_full();
+        let overlay = &snapshot.overlay;
         let norm_dir = super::normalize_overlay_key(&path.to_string_lossy());
         let mut entries = std::collections::BTreeSet::<PathBuf>::new();
 
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let full = self.full_path(path);
+            let full = snapshot.root.join(path);
             if let Ok(dir) = std::fs::read_dir(&full) {
                 for entry in dir.flatten() {
                     let child = path.join(entry.file_name());
@@ -160,7 +162,8 @@ impl AssetReader for DynamicDirectoryAssetReader {
     }
 
     async fn is_directory<'a>(&'a self, path: &'a Path) -> Result<bool, AssetReaderError> {
-        let overlay = self.current_overlay();
+        let snapshot = self.state.load_full();
+        let overlay = &snapshot.overlay;
         let norm_dir = super::normalize_overlay_key(&path.to_string_lossy());
         if overlay
             .files
@@ -176,7 +179,7 @@ impl AssetReader for DynamicDirectoryAssetReader {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            Ok(self.full_path(path).is_dir())
+            Ok(snapshot.root.join(path).is_dir())
         }
     }
 }
@@ -195,29 +198,16 @@ pub(crate) fn register_asset_source(
     #[cfg(not(target_os = "android"))]
     {
         if directory_mode {
-            let shared_root = Arc::new(RwLock::new(PathBuf::from(root)));
-            let shared_overlay = Arc::new(RwLock::new(initial_overlay.unwrap_or_default()));
-            app.insert_resource(DynamicAssetRoot {
-                root: shared_root.clone(),
-                overlay: shared_overlay.clone(),
-            });
+            let dynamic_root =
+                DynamicAssetRoot::new(PathBuf::from(root), initial_overlay.unwrap_or_default());
+            let shared_state = Arc::clone(&dynamic_root.state);
+            app.insert_resource(dynamic_root);
             app.register_asset_source(
                 AssetSourceId::Default,
                 AssetSourceBuilder::new(move || {
-                    #[cfg(not(target_arch = "wasm32"))]
-                    {
-                        Box::new(DynamicDirectoryAssetReader {
-                            root: shared_root.clone(),
-                            overlay: shared_overlay.clone(),
-                        })
-                    }
-                    #[cfg(target_arch = "wasm32")]
-                    {
-                        let _ = &shared_root;
-                        Box::new(DynamicDirectoryAssetReader {
-                            overlay: shared_overlay.clone(),
-                        })
-                    }
+                    Box::new(DynamicDirectoryAssetReader {
+                        state: Arc::clone(&shared_state),
+                    })
                 }),
             );
         }
@@ -298,4 +288,51 @@ fn collect_files(
         }
     }
     Ok(())
+}
+
+#[cfg(all(test, not(any(target_os = "android", target_arch = "wasm32"))))]
+mod tests {
+    use super::*;
+    use futures_lite::io::AsyncReadExt;
+
+    #[test]
+    fn dynamic_asset_root_updates_root_and_overlay_lock_free() {
+        let dir_a = std::env::temp_dir().join(format!("hiraku-dyn-a-{}", uuid::Uuid::new_v4()));
+        let dir_b = std::env::temp_dir().join(format!("hiraku-dyn-b-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+        std::fs::write(dir_a.join("scene.txt"), b"from-a").unwrap();
+        std::fs::write(dir_b.join("scene.txt"), b"from-b").unwrap();
+
+        let dynamic = DynamicAssetRoot::new(dir_a.clone(), Arc::default());
+        let reader = DynamicDirectoryAssetReader {
+            state: Arc::clone(&dynamic.state),
+        };
+
+        let read_str = |p: &str| -> Result<String, AssetReaderError> {
+            futures_lite::future::block_on(async {
+                let mut vec_reader = reader.read(Path::new(p)).await?;
+                let mut buf = String::new();
+                vec_reader.read_to_string(&mut buf).await.unwrap();
+                Ok(buf)
+            })
+        };
+
+        assert_eq!(read_str("scene.txt").unwrap(), "from-a");
+
+        let mut overlay = super::super::VfsOverlay::default();
+        overlay.insert_text("scene.txt", "overlay-a");
+        dynamic.set_overlay(Arc::new(overlay));
+        assert_eq!(read_str("scene.txt").unwrap(), "overlay-a");
+
+        // Switching root preserves active overlay via RCU until overlay is updated.
+        dynamic.set(dir_b.clone());
+        assert_eq!(read_str("scene.txt").unwrap(), "overlay-a");
+
+        dynamic.set_overlay(Arc::default());
+        assert_eq!(read_str("scene.txt").unwrap(), "from-b");
+
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
+    }
 }

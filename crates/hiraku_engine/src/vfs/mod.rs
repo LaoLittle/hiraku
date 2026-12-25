@@ -2,7 +2,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Component, Path, PathBuf},
     sync::{
-        Arc, OnceLock, RwLock,
+        Arc, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -107,18 +107,17 @@ struct HdpArchiveState {
 }
 
 #[derive(Resource, Clone, Debug, Default)]
-pub(crate) struct HdpArchiveStore(Arc<RwLock<Option<Arc<HdpArchiveState>>>>);
+pub(crate) struct HdpArchiveStore(Arc<arc_swap::ArcSwapOption<HdpArchiveState>>);
 
 impl HdpArchiveStore {
     fn state(&self) -> Option<Arc<HdpArchiveState>> {
-        self.0
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
+        self.0.load_full()
     }
 
     pub(crate) fn resident_bytes(&self) -> usize {
-        self.state()
+        self.0
+            .load()
+            .as_ref()
             .map_or(0, |state| state.archive.resident_bytes())
     }
 
@@ -127,50 +126,44 @@ impl HdpArchiveStore {
         archive: Arc<Archive>,
         archive_path: PathBuf,
     ) -> Result<(), Arc<Archive>> {
-        let mut slot = self
-            .0
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if slot.is_some() {
+        if self.0.load().is_some() {
             return Err(archive);
         }
         let volume_count = archive.index().volume_count as usize;
-        *slot = Some(Arc::new(HdpArchiveState {
-            archive,
+        let new_state = Arc::new(HdpArchiveState {
+            archive: Arc::clone(&archive),
             archive_path,
             requested: (0..volume_count).map(|_| AtomicBool::new(false)).collect(),
             available: (0..volume_count).map(|_| Event::new()).collect(),
             failures: (0..volume_count).map(|_| OnceLock::new()).collect(),
-        }));
+        });
+        if self
+            .0
+            .compare_and_swap(&None::<Arc<HdpArchiveState>>, Some(new_state))
+            .is_some()
+        {
+            return Err(archive);
+        }
         Ok(())
     }
 
     pub(crate) fn clear(&self) {
-        let previous = self
-            .0
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take();
-        if let Some(state) = previous {
+        if let Some(state) = self.0.swap(None) {
             for (volume, failure) in state.failures.iter().enumerate() {
                 let _ = failure.set("HDP archive unloaded".to_string());
                 if let Some(event) = state.available.get(volume) {
                     event.notify(usize::MAX);
                 }
             }
-            drop(state);
         }
     }
 
     fn archive(&self) -> Option<Arc<Archive>> {
-        self.state().map(|state| state.archive.clone())
+        self.0.load_full().map(|state| Arc::clone(&state.archive))
     }
 
     pub(crate) fn is_ready(&self) -> bool {
-        self.0
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .is_some()
+        self.0.load().is_some()
     }
 
     pub(crate) fn requested_volumes(&self) -> Vec<(u32, PathBuf)> {

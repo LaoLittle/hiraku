@@ -20,6 +20,7 @@ pub(crate) fn build_screen_ui_children(
     commands: &mut Commands,
     root: Entity,
     asset_server: &AssetServer,
+    mut preview_cache: Option<&mut crate::scene::save_preview::SavePreviewCache>,
     ui_fonts: &UiFonts,
     ui_style: &UiStyle,
     screen: &ScreenSpec,
@@ -28,7 +29,11 @@ pub(crate) fn build_screen_ui_children(
     let mut top_level = Vec::new();
 
     if let Some(texture) = screen.background_texture.as_ref() {
-        let image = crate::scene::save_preview::load_image(asset_server, &texture.path);
+        let image = crate::scene::save_preview::load_image(
+            asset_server,
+            preview_cache.as_mut().map(|c| &mut **c),
+            &texture.path,
+        );
         image_handles.push(image.clone());
         let background = commands
             .spawn((
@@ -54,6 +59,7 @@ pub(crate) fn build_screen_ui_children(
                 commands,
                 root,
                 asset_server,
+                preview_cache.as_mut().map(|c| &mut **c),
                 ui_fonts,
                 ui_style,
                 child,
@@ -146,6 +152,7 @@ pub(crate) fn build_screen_ui_children(
             commands,
             root,
             asset_server,
+            preview_cache.as_mut().map(|c| &mut **c),
             ui_fonts,
             ui_style,
             child,
@@ -333,6 +340,7 @@ pub(crate) fn spawn_screen_node_entity(
     commands: &mut Commands,
     root: Entity,
     asset_server: &AssetServer,
+    preview_cache: Option<&mut crate::scene::save_preview::SavePreviewCache>,
     ui_fonts: &UiFonts,
     ui_style: &UiStyle,
     node: &ScreenNode,
@@ -342,6 +350,7 @@ pub(crate) fn spawn_screen_node_entity(
         commands,
         root,
         asset_server,
+        preview_cache,
         ui_fonts,
         ui_style,
         node,
@@ -354,6 +363,7 @@ pub(crate) fn spawn_screen_node_in_container(
     commands: &mut Commands,
     root: Entity,
     asset_server: &AssetServer,
+    mut preview_cache: Option<&mut crate::scene::save_preview::SavePreviewCache>,
     ui_fonts: &UiFonts,
     ui_style: &UiStyle,
     node: &ScreenNode,
@@ -367,6 +377,7 @@ pub(crate) fn spawn_screen_node_in_container(
             input,
             ui_fonts,
             asset_server,
+            preview_cache,
             image_handles,
         ),
         ScreenNode::Text(TextNode {
@@ -471,8 +482,11 @@ pub(crate) fn spawn_screen_node_in_container(
             }
             commands.entity(wrapper).add_child(entity);
             if let Some(underline) = &layout.text_underline {
-                let image =
-                    crate::scene::save_preview::load_image(asset_server, &underline.texture.path);
+                let image = crate::scene::save_preview::load_image(
+                    asset_server,
+                    preview_cache,
+                    &underline.texture.path,
+                );
                 image_handles.push(image.clone());
                 let mut artwork = screen_image_node(image, underline.texture.rect, layout);
                 artwork.image_mode = NodeImageMode::Stretch;
@@ -529,12 +543,20 @@ pub(crate) fn spawn_screen_node_in_container(
             layout,
         }) => {
             let callback = on_click.clone();
-            let normal_texture = background_texture
-                .as_ref()
-                .map(|texture| crate::scene::save_preview::load_image(asset_server, &texture.path));
-            let hovered_texture = hovered_background_texture
-                .as_ref()
-                .map(|texture| crate::scene::save_preview::load_image(asset_server, &texture.path));
+            let normal_texture = background_texture.as_ref().map(|texture| {
+                crate::scene::save_preview::load_image(
+                    asset_server,
+                    preview_cache.as_mut().map(|c| &mut **c),
+                    &texture.path,
+                )
+            });
+            let hovered_texture = hovered_background_texture.as_ref().map(|texture| {
+                crate::scene::save_preview::load_image(
+                    asset_server,
+                    preview_cache.as_mut().map(|c| &mut **c),
+                    &texture.path,
+                )
+            });
             image_handles.extend(normal_texture.iter().cloned());
             image_handles.extend(hovered_texture.iter().cloned());
             // A textured button uses its image as the complete visual surface.
@@ -715,6 +737,7 @@ pub(crate) fn spawn_screen_node_in_container(
                     commands,
                     root,
                     asset_server,
+                    preview_cache.as_mut().map(|c| &mut **c),
                     ui_fonts,
                     ui_style,
                     child,
@@ -740,6 +763,7 @@ pub(crate) fn spawn_screen_node_in_container(
                             commands,
                             root,
                             asset_server,
+                            preview_cache.as_mut().map(|c| &mut **c),
                             ui_fonts,
                             ui_style,
                             content,
@@ -760,7 +784,13 @@ pub(crate) fn spawn_screen_node_in_container(
             button
         }
         ScreenNode::Image(crate::scene::ScreenImageNode { texture, placeholder, layout }) => {
-            let (image, rect, pending) = mount_texture(asset_server, texture, placeholder.as_ref(), image_handles);
+            let (image, rect, pending) = mount_texture(
+                asset_server,
+                preview_cache.as_mut().map(|c| &mut **c),
+                texture,
+                placeholder.as_ref(),
+                image_handles,
+            );
             let mut node = Node::default();
             apply_screen_layout(&mut node, layout);
             let mut image = screen_image_node(image, rect, layout);
@@ -792,7 +822,13 @@ pub(crate) fn spawn_screen_node_in_container(
                 let textures: Vec<_> = shader
                     .textures
                     .iter()
-                    .map(|path| crate::scene::save_preview::load_image(asset_server, path))
+                    .map(|path| {
+                        crate::scene::save_preview::load_image(
+                            asset_server,
+                            preview_cache.as_mut().map(|c| &mut **c),
+                            path,
+                        )
+                    })
                     .collect();
                 if placeholder.is_none() {
                     image_handles.extend(textures.iter().cloned());
@@ -834,7 +870,13 @@ pub(crate) fn spawn_screen_node_in_container(
             let mut targets = [None, None, None];
             let mut mount = |index: usize, texture: &crate::ui::ScreenTexture| {
                 let placeholder = placeholders.as_ref().and_then(|states| states[index].as_ref());
-                let (handle, rect, target) = mount_texture(asset_server, texture, placeholder, image_handles);
+                let (handle, rect, target) = mount_texture(
+                    asset_server,
+                    preview_cache.as_mut().map(|c| &mut **c),
+                    texture,
+                    placeholder,
+                    image_handles,
+                );
                 targets[index] = target;
                 (handle, rect)
             };
@@ -1030,6 +1072,7 @@ pub(crate) fn spawn_screen_node_in_container(
                         commands,
                         root,
                         asset_server,
+                        preview_cache.as_mut().map(|c| &mut **c),
                         ui_fonts,
                         ui_style,
                         child,
@@ -1086,6 +1129,7 @@ pub(crate) fn spawn_screen_node_in_container(
                         commands,
                         root,
                         asset_server,
+                        preview_cache.as_mut().map(|c| &mut **c),
                         ui_fonts,
                         ui_style,
                         child,
@@ -1127,6 +1171,7 @@ pub(crate) fn spawn_screen_node_in_container(
                         commands,
                         root,
                         asset_server,
+                        preview_cache.as_mut().map(|c| &mut **c),
                         ui_fonts,
                         ui_style,
                         child,
@@ -1140,10 +1185,20 @@ pub(crate) fn spawn_screen_node_in_container(
             container
         }
         ScreenNode::Toggle(toggle) => {
-            let (unchecked_image, unchecked_rect, pending_off) =
-                mount_texture(asset_server, &toggle.unchecked.texture, toggle.unchecked.placeholder.as_ref(), image_handles);
-            let (checked_image, checked_rect, pending_on) =
-                mount_texture(asset_server, &toggle.checked.texture, toggle.checked.placeholder.as_ref(), image_handles);
+            let (unchecked_image, unchecked_rect, pending_off) = mount_texture(
+                asset_server,
+                preview_cache.as_mut().map(|c| &mut **c),
+                &toggle.unchecked.texture,
+                toggle.unchecked.placeholder.as_ref(),
+                image_handles,
+            );
+            let (checked_image, checked_rect, pending_on) = mount_texture(
+                asset_server,
+                preview_cache,
+                &toggle.checked.texture,
+                toggle.checked.placeholder.as_ref(),
+                image_handles,
+            );
             let mut unchecked_node = Node::default();
             apply_screen_layout(&mut unchecked_node, &toggle.unchecked.layout);
             let mut checked_node = Node::default();

@@ -35,17 +35,15 @@ pub struct AndroidPickedPackage {
 type LauncherPickerHandler =
     std::sync::Arc<dyn Fn(Result<AndroidPickedPackage, String>) + Send + Sync>;
 
-fn launcher_picker_slot() -> &'static std::sync::Mutex<Option<LauncherPickerHandler>> {
-    static SLOT: OnceLock<std::sync::Mutex<Option<LauncherPickerHandler>>> = OnceLock::new();
-    SLOT.get_or_init(|| std::sync::Mutex::new(None))
-}
+struct PickerHandlerSlot(LauncherPickerHandler);
+
+static LAUNCHER_PICKER_SLOT: arc_swap::ArcSwapOption<PickerHandlerSlot> =
+    arc_swap::ArcSwapOption::const_empty();
 
 pub fn set_android_picker_handler(
     handler: Option<std::sync::Arc<dyn Fn(Result<AndroidPickedPackage, String>) + Send + Sync>>,
 ) {
-    if let Ok(mut guard) = launcher_picker_slot().lock() {
-        *guard = handler;
-    }
+    LAUNCHER_PICKER_SLOT.store(handler.map(|h| std::sync::Arc::new(PickerHandlerSlot(h))));
 }
 
 pub fn open_android_hdp_picker() -> Result<(), String> {
@@ -67,14 +65,10 @@ pub fn open_android_hdp_picker() -> Result<(), String> {
 }
 
 fn dispatch_launcher_picker(result: Result<AndroidPickedPackage, String>) -> bool {
-    let handler = launcher_picker_slot()
-        .lock()
-        .ok()
-        .and_then(|guard| guard.clone());
-    let Some(handler) = handler else {
+    let Some(slot) = LAUNCHER_PICKER_SLOT.load_full() else {
         return false;
     };
-    handler(result);
+    (slot.0)(result);
     true
 }
 
@@ -398,11 +392,7 @@ fn install_descriptors<'local>(
         Err(error) => return env.new_string(error.to_string()),
     };
 
-    if launcher_picker_slot()
-        .lock()
-        .ok()
-        .is_some_and(|guard| guard.is_some())
-    {
+    if let Some(slot) = LAUNCHER_PICKER_SLOT.load_full() {
         // Validate the HDP header/volumes before accepting so the picker can display
         // an error toast and let the user retry if a volume is corrupt or mismatched.
         let cloned = files
@@ -414,7 +404,7 @@ fn install_descriptors<'local>(
             .and_then(Archive::open_volume_files)
         {
             Ok(_) => {
-                dispatch_launcher_picker(Ok(AndroidPickedPackage {
+                (slot.0)(Ok(AndroidPickedPackage {
                     display_name,
                     files,
                 }));

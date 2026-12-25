@@ -32,6 +32,9 @@ pub(crate) fn clear_world(world: &mut World) {
         }
         *preview = SavePreview::default();
     }
+    if let Some(mut preview_cache) = world.get_resource_mut::<SavePreviewCache>() {
+        preview_cache.clear();
+    }
     if let Some(mut queue) = world.get_resource_mut::<SlotMutationQueue>() {
         to_despawn.extend(queue.0.drain(..));
     }
@@ -360,41 +363,52 @@ struct CachedPreview {
     stamp: hiraku_storage::CacheStamp,
     handle: std::sync::Weak<bevy::asset::StrongHandle>,
 }
-static PREVIEW_HANDLES: std::sync::LazyLock<std::sync::Mutex<std::collections::BTreeMap<String, CachedPreview>>> =
-    std::sync::LazyLock::new(Default::default);
 
-pub(crate) fn load_image(server: &AssetServer, path: &str) -> Handle<Image> {
+#[derive(Resource, Default)]
+pub(crate) struct SavePreviewCache(std::collections::BTreeMap<String, CachedPreview>);
+
+impl SavePreviewCache {
+    pub(crate) fn clear(&mut self) {
+        self.0.clear();
+    }
+}
+
+pub(crate) fn load_image(
+    server: &AssetServer,
+    cache: Option<&mut SavePreviewCache>,
+    path: &str,
+) -> Handle<Image> {
     let Some(slot) = path.strip_prefix("save-thumbnail://") else {
         return crate::texture::load_static_image(server, path);
     };
     let root = crate::storage::save_root_path();
-    load_thumbnail_with(server, slot, crate::storage::slots_revision_at(&root), root, |root, slot| {
-        crate::storage::thumbnail_from_root(root, slot).map_err(|error| error.to_string())
-    })
+    load_thumbnail_with(
+        server,
+        cache,
+        slot,
+        crate::storage::slots_revision_at(&root),
+        root,
+        |root, slot| crate::storage::thumbnail_from_root(root, slot).map_err(|error| error.to_string()),
+    )
 }
 
 fn load_thumbnail_with(
     server: &AssetServer,
+    mut cache: Option<&mut SavePreviewCache>,
     slot: &str,
     stamp: hiraku_storage::CacheStamp,
     root: std::path::PathBuf,
     read_preview: impl FnOnce(&std::path::Path, &str) -> Result<Vec<u8>, String> + Send + 'static,
 ) -> Handle<Image> {
-    let mut cache = PREVIEW_HANDLES.lock().unwrap_or_else(|error| error.into_inner());
-    if let Some(cached) = cache.get(slot)
-        && cached.stamp == stamp
-        && let Some(strong) = cached.handle.upgrade()
-    {
-        let handle = Handle::<Image>::Strong(strong);
-        // Asset IDs alone are not unique across AssetServers (e.g. two Apps).
-        if let (Handle::Strong(expected), Some(Handle::Strong(owner))) =
-            (&handle, server.get_id_handle(handle.id()))
-            && std::sync::Arc::ptr_eq(expected, &owner)
+    if let Some(cache) = cache.as_mut() {
+        if let Some(cached) = cache.0.get(slot)
+            && cached.stamp == stamp
+            && let Some(strong) = cached.handle.upgrade()
         {
-            return handle;
+            return Handle::Strong(strong);
         }
+        cache.0.retain(|_, cached| cached.handle.strong_count() != 0);
     }
-    cache.retain(|_, cached| cached.handle.strong_count() != 0);
     let key = slot.to_owned();
     let handle = server.add_async(async move {
         #[cfg(target_arch = "wasm32")]
@@ -406,8 +420,14 @@ fn load_thumbnail_with(
         };
         result.map_err(|error| std::io::Error::other(format!("save thumbnail `{key}`: {error}")))
     });
-    if let Handle::Strong(strong) = &handle {
-        cache.insert(slot.to_owned(), CachedPreview { stamp, handle: std::sync::Arc::downgrade(strong) });
+    if let (Some(cache), Handle::Strong(strong)) = (cache, &handle) {
+        cache.0.insert(
+            slot.to_owned(),
+            CachedPreview {
+                stamp,
+                handle: std::sync::Arc::downgrade(strong),
+            },
+        );
     }
     handle
 }
@@ -477,10 +497,21 @@ mod tests {
     fn corrupt_png_fails_the_asset_instead_of_replacing_the_placeholder() {
         let mut app = App::new();
         app.add_plugins((MinimalPlugins, bevy::asset::AssetPlugin::default()))
-            .init_asset::<Image>();
-        let server = app.world().resource::<AssetServer>();
+            .init_asset::<Image>()
+            .init_resource::<SavePreviewCache>();
+        let server = app.world().resource::<AssetServer>().clone();
         let stamp = hiraku_storage::CacheStamp { identity: 0, revision: 1 };
-        let handle = load_thumbnail_with(server, "corrupt-png", stamp, Default::default(), |_, _| Ok(vec![0xff]));
+        let handle = {
+            let mut cache = app.world_mut().resource_mut::<SavePreviewCache>();
+            load_thumbnail_with(
+                &server,
+                Some(&mut cache),
+                "corrupt-png",
+                stamp,
+                Default::default(),
+                |_, _| Ok(vec![0xff]),
+            )
+        };
         assert!(handle.path().is_none());
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
@@ -495,22 +526,171 @@ mod tests {
     fn thumbnail_is_an_in_memory_asset_not_a_named_asset_source() {
         let mut app = App::new();
         app.add_plugins((MinimalPlugins, bevy::asset::AssetPlugin::default()))
-            .init_asset::<Image>();
-        let server = app.world().resource::<AssetServer>();
+            .init_asset::<Image>()
+            .init_resource::<SavePreviewCache>();
+        let server = app.world().resource::<AssetServer>().clone();
         let source = image::DynamicImage::new_rgb8(16, 9);
         let mut output = std::io::Cursor::new(Vec::new());
         source.write_to(&mut output, image::ImageFormat::Png).expect("synthetic PNG");
         let png = output.into_inner();
         let stamp = hiraku_storage::CacheStamp { identity: 0, revision: 1 };
-        let handle = load_thumbnail_with(server, "preview-reuse", stamp, Default::default(), move |_, _| Ok(png));
-        assert!(handle.path().is_none());
-        let rerender = load_thumbnail_with(server, "preview-reuse", stamp, Default::default(), |_, _| panic!("duplicate thumbnail read"));
-        assert_eq!(rerender.id(), handle.id());
-        let next = load_thumbnail_with(server, "preview-reuse", hiraku_storage::CacheStamp { revision: 2, ..stamp }, Default::default(), |_, _| Err("slot deleted".into()));
-        assert_ne!(next.id(), handle.id(), "an old decode must never publish into a replacement handle");
+        let (handle, rerender, next) = {
+            let mut cache = app.world_mut().resource_mut::<SavePreviewCache>();
+            let handle = load_thumbnail_with(
+                &server,
+                Some(&mut cache),
+                "preview-reuse",
+                stamp,
+                Default::default(),
+                move |_, _| Ok(png),
+            );
+            assert!(handle.path().is_none());
+            let rerender = load_thumbnail_with(
+                &server,
+                Some(&mut cache),
+                "preview-reuse",
+                stamp,
+                Default::default(),
+                |_, _| panic!("duplicate thumbnail read"),
+            );
+            assert_eq!(rerender.id(), handle.id());
+            let next = load_thumbnail_with(
+                &server,
+                Some(&mut cache),
+                "preview-reuse",
+                hiraku_storage::CacheStamp { revision: 2, ..stamp },
+                Default::default(),
+                |_, _| Err("slot deleted".into()),
+            );
+            assert_ne!(
+                next.id(),
+                handle.id(),
+                "an old decode must never publish into a replacement handle"
+            );
+            (handle, rerender, next)
+        };
+        let _ = (rerender, next);
         finish_image(&mut app, &handle);
         let assets = app.world().resource::<Assets<Image>>();
         assert_eq!(assets.get(&handle).expect("decoded preview").size(), UVec2::new(16, 9));
+    }
+
+    #[test]
+    fn save_preview_cache_is_isolated_across_multiple_apps_and_cleared_on_teardown() {
+        let make_png = |w, h| {
+            let source = image::DynamicImage::new_rgb8(w, h);
+            let mut output = std::io::Cursor::new(Vec::new());
+            source
+                .write_to(&mut output, image::ImageFormat::Png)
+                .expect("synthetic PNG");
+            output.into_inner()
+        };
+        let mut app_a = App::new();
+        app_a
+            .add_plugins((MinimalPlugins, bevy::asset::AssetPlugin::default()))
+            .init_asset::<Image>()
+            .init_resource::<SavePreviewCache>();
+        let mut app_b = App::new();
+        app_b
+            .add_plugins((MinimalPlugins, bevy::asset::AssetPlugin::default()))
+            .init_asset::<Image>()
+            .init_resource::<SavePreviewCache>();
+
+        let stamp = hiraku_storage::CacheStamp {
+            identity: 7,
+            revision: 3,
+        };
+        let png_a = make_png(16, 9);
+        let png_b = make_png(32, 18);
+        let server_a = app_a.world().resource::<AssetServer>().clone();
+        let server_b = app_b.world().resource::<AssetServer>().clone();
+
+        let handle_a = {
+            let mut cache_a = app_a.world_mut().resource_mut::<SavePreviewCache>();
+            load_thumbnail_with(
+                &server_a,
+                Some(&mut cache_a),
+                "shared-slot-name",
+                stamp,
+                Default::default(),
+                move |_, _| Ok(png_a),
+            )
+        };
+        let handle_b = {
+            let mut cache_b = app_b.world_mut().resource_mut::<SavePreviewCache>();
+            load_thumbnail_with(
+                &server_b,
+                Some(&mut cache_b),
+                "shared-slot-name",
+                stamp,
+                Default::default(),
+                move |_, _| Ok(png_b),
+            )
+        };
+
+        finish_image(&mut app_a, &handle_a);
+        finish_image(&mut app_b, &handle_b);
+        assert_eq!(
+            app_a
+                .world()
+                .resource::<Assets<Image>>()
+                .get(&handle_a)
+                .expect("app_a preview")
+                .size(),
+            UVec2::new(16, 9)
+        );
+        assert_eq!(
+            app_b
+                .world()
+                .resource::<Assets<Image>>()
+                .get(&handle_b)
+                .expect("app_b preview")
+                .size(),
+            UVec2::new(32, 18)
+        );
+
+        // Clearing app_a's world resets app_a's SavePreviewCache without touching app_b's cache.
+        clear_world(app_a.world_mut());
+        let reused_b = {
+            let mut cache_b = app_b.world_mut().resource_mut::<SavePreviewCache>();
+            load_thumbnail_with(
+                &server_b,
+                Some(&mut cache_b),
+                "shared-slot-name",
+                stamp,
+                Default::default(),
+                |_, _| panic!("app_b cache must remain warm after app_a teardown"),
+            )
+        };
+        assert_eq!(reused_b.id(), handle_b.id());
+
+        let reloaded_a_png = make_png(24, 12);
+        let reloaded_a = {
+            let mut cache_a = app_a.world_mut().resource_mut::<SavePreviewCache>();
+            load_thumbnail_with(
+                &server_a,
+                Some(&mut cache_a),
+                "shared-slot-name",
+                stamp,
+                Default::default(),
+                move |_, _| Ok(reloaded_a_png),
+            )
+        };
+        assert_ne!(
+            reloaded_a.id(),
+            handle_a.id(),
+            "cleared SavePreviewCache must load fresh handle even while old handle is alive"
+        );
+        finish_image(&mut app_a, &reloaded_a);
+        assert_eq!(
+            app_a
+                .world()
+                .resource::<Assets<Image>>()
+                .get(&reloaded_a)
+                .expect("reloaded app_a preview")
+                .size(),
+            UVec2::new(24, 12)
+        );
     }
     #[test]
     fn thumbnail_is_bounded_and_png_encoded() {

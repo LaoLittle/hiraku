@@ -1,7 +1,10 @@
 //! Cross-platform Bevy UI launcher for opening and importing HDP packages.
 use std::{
     path::PathBuf,
-    sync::{Arc, Mutex, mpsc},
+    sync::{
+        Arc,
+        atomic::{AtomicU8, Ordering},
+    },
 };
 
 use bevy::{
@@ -67,13 +70,57 @@ pub enum PickerResult {
 
 pub type PlatformPickerFn = Arc<dyn Fn(PickerIntent) -> Result<(), String> + Send + Sync>;
 
+const PENDING_INTENT_NONE: u8 = 0;
+const PENDING_INTENT_OPEN: u8 = 1;
+const PENDING_INTENT_IMPORT: u8 = 2;
+
+#[inline]
+fn encode_picker_intent(intent: PickerIntent) -> u8 {
+    match intent {
+        PickerIntent::Open => PENDING_INTENT_OPEN,
+        PickerIntent::Import => PENDING_INTENT_IMPORT,
+    }
+}
+
+#[cfg(any(target_os = "android", test))]
+#[inline]
+fn decode_picker_intent(raw: u8) -> Option<PickerIntent> {
+    match raw {
+        PENDING_INTENT_OPEN => Some(PickerIntent::Open),
+        PENDING_INTENT_IMPORT => Some(PickerIntent::Import),
+        _ => None,
+    }
+}
+
+#[inline]
+fn try_claim_pending_intent(slot: &AtomicU8, intent: PickerIntent) -> bool {
+    slot.compare_exchange(
+        PENDING_INTENT_NONE,
+        encode_picker_intent(intent),
+        Ordering::AcqRel,
+        Ordering::Acquire,
+    )
+    .is_ok()
+}
+
+#[inline]
+fn clear_pending_intent(slot: &AtomicU8) {
+    slot.store(PENDING_INTENT_NONE, Ordering::Release);
+}
+
+#[cfg(any(target_os = "android", test))]
+#[inline]
+fn take_pending_intent(slot: &AtomicU8) -> Option<PickerIntent> {
+    decode_picker_intent(slot.swap(PENDING_INTENT_NONE, Ordering::AcqRel))
+}
+
 /// Connects platform-native file pickers (desktop `rfd`, Android SAF, iOS `UIDocumentPicker`)
 /// with the Bevy UI launcher.
 #[derive(Resource)]
 pub struct LauncherBridge {
-    tx: mpsc::Sender<PickerResult>,
-    rx: Mutex<mpsc::Receiver<PickerResult>>,
-    pending_intent: Arc<Mutex<Option<PickerIntent>>>,
+    tx: crossbeam_channel::Sender<PickerResult>,
+    rx: crossbeam_channel::Receiver<PickerResult>,
+    pending_intent: Arc<AtomicU8>,
     platform_picker: Option<PlatformPickerFn>,
 }
 
@@ -85,27 +132,25 @@ impl Default for LauncherBridge {
 
 impl LauncherBridge {
     pub fn new(platform_picker: Option<PlatformPickerFn>) -> Self {
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = crossbeam_channel::unbounded();
         Self {
             tx,
-            rx: Mutex::new(rx),
-            pending_intent: Arc::new(Mutex::new(None)),
+            rx,
+            pending_intent: Arc::new(AtomicU8::new(PENDING_INTENT_NONE)),
             platform_picker,
         }
     }
 
-    pub fn sender(&self) -> mpsc::Sender<PickerResult> {
+    pub fn sender(&self) -> crossbeam_channel::Sender<PickerResult> {
         self.tx.clone()
     }
 
-    pub fn pending_intent_slot(&self) -> Arc<Mutex<Option<PickerIntent>>> {
+    pub fn pending_intent_slot(&self) -> Arc<AtomicU8> {
         self.pending_intent.clone()
     }
 
     pub fn push_result(&self, result: PickerResult) {
-        if let Ok(mut pending) = self.pending_intent.lock() {
-            *pending = None;
-        }
+        clear_pending_intent(&self.pending_intent);
         let _ = self.tx.send(result);
     }
 
@@ -114,18 +159,13 @@ impl LauncherBridge {
         intent: PickerIntent,
         wake: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> Result<(), String> {
-        if let Ok(mut pending) = self.pending_intent.lock() {
-            if pending.is_some() {
-                return Ok(());
-            }
-            *pending = Some(intent);
+        if !try_claim_pending_intent(&self.pending_intent, intent) {
+            return Ok(());
         }
 
         if let Some(picker) = &self.platform_picker {
             if let Err(error) = picker(intent) {
-                if let Ok(mut pending) = self.pending_intent.lock() {
-                    *pending = None;
-                }
+                clear_pending_intent(&self.pending_intent);
                 return Err(error);
             }
             return Ok(());
@@ -135,9 +175,7 @@ impl LauncherBridge {
         {
             let _ = wake;
             if let Err(error) = hiraku_engine::open_android_hdp_picker() {
-                if let Ok(mut pending) = self.pending_intent.lock() {
-                    *pending = None;
-                }
+                clear_pending_intent(&self.pending_intent);
                 return Err(error);
             }
             return Ok(());
@@ -158,22 +196,13 @@ impl LauncherBridge {
         #[allow(unreachable_code)]
         {
             let _ = wake;
-            if let Ok(mut pending) = self.pending_intent.lock() {
-                *pending = None;
-            }
+            clear_pending_intent(&self.pending_intent);
             Err("File picker is not configured for this platform".to_string())
         }
     }
 
     pub(crate) fn drain_results(&self) -> Vec<PickerResult> {
-        let Ok(rx) = self.rx.lock() else {
-            return Vec::new();
-        };
-        let mut results = Vec::new();
-        while let Ok(item) = rx.try_recv() {
-            results.push(item);
-        }
-        results
+        self.rx.try_iter().collect()
     }
 }
 
@@ -184,8 +213,8 @@ impl LauncherBridge {
 ))]
 fn spawn_desktop_file_picker(
     intent: PickerIntent,
-    tx: mpsc::Sender<PickerResult>,
-    pending_slot: Arc<Mutex<Option<PickerIntent>>>,
+    tx: crossbeam_channel::Sender<PickerResult>,
+    pending_slot: Arc<AtomicU8>,
     wake: Option<Arc<dyn Fn() + Send + Sync>>,
 ) {
     let title = match intent {
@@ -201,9 +230,7 @@ fn spawn_desktop_file_picker(
             .set_title(title)
             .add_filter("Hiraku Data Package", &["hdp"])
             .pick_file();
-        if let Ok(mut pending) = pending_slot.lock() {
-            *pending = None;
-        }
+        clear_pending_intent(&pending_slot);
         let result = match picked {
             Some(path) => resolve_picked_desktop_path(intent, path),
             None => PickerResult::Cancelled,
@@ -221,9 +248,7 @@ fn spawn_desktop_file_picker(
                 .set_title(title)
                 .add_filter("Hiraku Data Package", &["hdp"])
                 .pick_file();
-            if let Ok(mut pending) = pending_slot.lock() {
-                *pending = None;
-            }
+            clear_pending_intent(&pending_slot);
             let result = match picked {
                 Some(path) => resolve_picked_desktop_path(intent, path),
                 None => PickerResult::Cancelled,
@@ -323,11 +348,7 @@ fn install_android_picker_bridge(app: &mut App) {
         .get_resource::<HostWaker>()
         .map(|w| w.0.clone());
     hiraku_engine::set_android_picker_handler(Some(Arc::new(move |result| {
-        let intent = pending
-            .lock()
-            .ok()
-            .and_then(|mut guard| guard.take())
-            .unwrap_or(PickerIntent::Open);
+        let intent = take_pending_intent(&pending).unwrap_or(PickerIntent::Open);
         let mapped = match result {
             Ok(picked) => PickerResult::Selected {
                 intent,
@@ -912,5 +933,34 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(library::game_data_dir(&unique_a));
         let _ = std::fs::remove_dir_all(library::game_data_dir(&unique_b));
+    }
+
+    #[test]
+    fn launcher_bridge_atomic_pending_intent_deduplicates_and_drains_lock_free() {
+        let calls = Arc::new(AtomicU8::new(0));
+        let calls_cb = Arc::clone(&calls);
+        let bridge = LauncherBridge::new(Some(Arc::new(move |_| {
+            calls_cb.fetch_add(1, Ordering::AcqRel);
+            Ok(())
+        })));
+
+        assert_eq!(take_pending_intent(&bridge.pending_intent_slot()), None);
+        bridge.request_pick(PickerIntent::Import, None).unwrap();
+        // Second concurrent pick request while pending is ignored via CAS.
+        bridge.request_pick(PickerIntent::Open, None).unwrap();
+        assert_eq!(calls.load(Ordering::Acquire), 1);
+        assert_eq!(
+            take_pending_intent(&bridge.pending_intent_slot()),
+            Some(PickerIntent::Import)
+        );
+        assert_eq!(take_pending_intent(&bridge.pending_intent_slot()), None);
+
+        // Next pick succeeds once taken, and push_result clears pending + enqueues result.
+        bridge.request_pick(PickerIntent::Open, None).unwrap();
+        assert_eq!(calls.load(Ordering::Acquire), 2);
+        bridge.push_result(PickerResult::Cancelled);
+        assert_eq!(take_pending_intent(&bridge.pending_intent_slot()), None);
+        assert_eq!(bridge.drain_results().len(), 1);
+        assert!(bridge.drain_results().is_empty());
     }
 }

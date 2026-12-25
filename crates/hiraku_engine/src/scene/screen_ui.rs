@@ -725,6 +725,7 @@ fn preserve_scroll_positions(world: &mut World, root: Entity, next: &[Entity]) {
 pub(crate) fn recompose_screen_ui(
     mut commands: Commands,
     assets: Res<AssetServer>,
+    mut preview_cache: Option<ResMut<super::save_preview::SavePreviewCache>>,
     textures: Res<TextureCatalog>,
     terms: Res<TermCatalog>,
     fonts: Res<UiFonts>,
@@ -915,6 +916,7 @@ pub(crate) fn recompose_screen_ui(
             &mut commands,
             root,
             &assets,
+            preview_cache.as_deref_mut(),
             &fonts,
             &style,
             &screen,
@@ -1091,9 +1093,30 @@ pub(crate) fn sync_allowed_overlays(
     }
 }
 
+#[cfg(test)]
 pub(super) fn spawn_screen_ui(
     commands: &mut Commands,
     asset_server: &AssetServer,
+    ui_fonts: &UiFonts,
+    ui_style: &UiStyle,
+    screen: &ScreenSpec,
+    capture_background_input: bool,
+) -> SpawnedScreenUi {
+    spawn_screen_ui_with_cache(
+        commands,
+        asset_server,
+        None,
+        ui_fonts,
+        ui_style,
+        screen,
+        capture_background_input,
+    )
+}
+
+pub(super) fn spawn_screen_ui_with_cache(
+    commands: &mut Commands,
+    asset_server: &AssetServer,
+    preview_cache: Option<&mut super::save_preview::SavePreviewCache>,
     ui_fonts: &UiFonts,
     ui_style: &UiStyle,
     screen: &ScreenSpec,
@@ -1168,6 +1191,7 @@ pub(super) fn spawn_screen_ui(
         commands,
         root,
         asset_server,
+        preview_cache,
         ui_fonts,
         ui_style,
         screen,

@@ -2,7 +2,7 @@ use crate::scene::command_runtime::{OverlayUiState, SceneSharedState, ScreenUiSt
 #[cfg(test)]
 use crate::scene::command_runtime::{BTreeMap, PendingScriptCommands, ScriptResponseMessage};
 use bevy::prelude::*;
-use crate::{script::story::UiCommand, scene::{screen_ui::{spawn_screen_ui, screen_images_ready}, SCREEN_MODAL_ACTIVE_Z, SCREEN_MODAL_PENDING_Z, SCREEN_MODAL_STRIDE, SCREEN_READY_FRAMES, SCREEN_ACTIVE_Z}};
+use crate::{script::story::UiCommand, scene::{screen_ui::{spawn_screen_ui_with_cache, screen_images_ready}, SCREEN_MODAL_ACTIVE_Z, SCREEN_MODAL_PENDING_Z, SCREEN_MODAL_STRIDE, SCREEN_READY_FRAMES, SCREEN_ACTIVE_Z}};
 
 pub(super) fn cancel_ui_overlay(
     world: &mut World,
@@ -114,6 +114,7 @@ pub(in crate::scene) fn dispatch_ui_command(
     overlay_state: &mut OverlayUiState,
     canvas: &crate::HirakuCanvas,
     preview: &mut crate::scene::save_preview::SavePreview,
+    preview_cache: Option<&mut crate::scene::save_preview::SavePreviewCache>,
     scene: &mut SceneSharedState,
 ) {
     match command {
@@ -129,8 +130,15 @@ pub(in crate::scene) fn dispatch_ui_command(
             if !screen_state.has_modal() && screen_state.stack.is_empty() {
                 crate::scene::save_preview::capture(commands, canvas, preview);
             }
-            let spawned =
-                spawn_screen_ui(commands, asset_server, ui_fonts, ui_style, &screen, true);
+            let spawned = spawn_screen_ui_with_cache(
+                commands,
+                asset_server,
+                preview_cache,
+                ui_fonts,
+                ui_style,
+                &screen,
+                true,
+            );
             let root = spawned.root;
             let mut previous = screen_state.active_root.take().or_else(|| {
                 (!push).then(|| screen_state.handoff_root.take()).flatten()
@@ -189,8 +197,15 @@ pub(in crate::scene) fn dispatch_ui_command(
             } else if let Some(root) = overlay_state.roots.remove(&name) {
                 commands.entity(root).try_despawn();
             }
-            let spawned =
-                spawn_screen_ui(commands, asset_server, ui_fonts, ui_style, &screen, false);
+            let spawned = spawn_screen_ui_with_cache(
+                commands,
+                asset_server,
+                preview_cache,
+                ui_fonts,
+                ui_style,
+                &screen,
+                false,
+            );
             let order = screen.effective_overlay_order(printer);
             commands.entity(spawned.root).insert((
                 Visibility::Inherited,
@@ -254,7 +269,7 @@ mod tests {
             dispatch_ui_command(command, &mut Commands::new(&mut queue, world), &assets, &Assets::default(), None,
                 &UiFonts { regular: Handle::default(), _fonts: vec![] }, &UiStyle::default(),
                 &mut screens, &mut overlays, &crate::HirakuCanvas { image: Handle::default(), size: UVec2::ONE },
-                &mut Default::default(), &mut scene);
+                &mut Default::default(), None, &mut scene);
             world.insert_resource(screens);
             world.insert_resource(overlays);
             queue.apply(world);
@@ -531,6 +546,7 @@ mod tests {
                 &mut overlay_state,
                 &canvas,
                 &mut preview,
+                None,
                 &mut scene,
             );
             dispatch_ui_command(
@@ -550,6 +566,7 @@ mod tests {
                 &mut overlay_state,
                 &canvas,
                 &mut preview,
+                None,
                 &mut scene,
             );
             dispatch_ui_command(
@@ -569,6 +586,7 @@ mod tests {
                 &mut overlay_state,
                 &canvas,
                 &mut preview,
+                None,
                 &mut scene,
             );
         }

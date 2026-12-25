@@ -200,7 +200,7 @@ pub(super) fn compose(
     mut ctx: RenderContext,
 ) {
     let Some(request) = &gpu.request else { return };
-    let status = *request.receipt.lock().unwrap();
+    let status = request.receipt.load();
     if status == Status::Complete { return; }
     let (target, view, visible, settings, programs, background) = view.into_inner();
     let state = &mut *state;
@@ -211,7 +211,7 @@ pub(super) fn compose(
                 return Err("captured stage was lost before reveal");
             }
             if let Some((previous, receipt)) = &request.interrupted {
-                let prior_status = *receipt.lock().unwrap();
+                let prior_status = receipt.load();
                 if let Status::Failed(error) = prior_status { return Err(error); }
                 if prior_status != Status::Complete {
                     let previous = state.frozen.as_mut().filter(|f| f.generation == *previous)
@@ -332,11 +332,7 @@ pub(super) fn acknowledge(gpu: Res<CompositionGpu>, mut state: ResMut<StagePass>
         return;
     };
     let outcome = state.outcome.take().unwrap_or(Status::Failed("stage camera did not render"));
-    let mut receipt = request.receipt.lock().unwrap();
-    if !matches!(*receipt, Status::Failed(_) | Status::Complete) {
-        *receipt = outcome;
-    }
-    if *receipt == Status::Complete {
+    if request.receipt.acknowledge(outcome) == Status::Complete {
         state.frozen = None;
     }
 }

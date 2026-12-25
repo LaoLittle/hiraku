@@ -8,10 +8,8 @@
 //! Character or Texture.
 
 use std::path::{Path, PathBuf};
-use std::sync::{
-    Mutex,
-    mpsc::{self, Receiver},
-};
+
+use crossbeam_channel::{Receiver, Sender, TryRecvError};
 
 use bevy::{
     feathers::{
@@ -142,7 +140,7 @@ enum AsyncImportEvent {
 
 #[derive(Resource, Default)]
 struct AsyncAssetImportWorker {
-    active_rx: Option<Mutex<Receiver<AsyncImportEvent>>>,
+    active_rx: Option<Receiver<AsyncImportEvent>>,
 }
 
 #[derive(Resource)]
@@ -663,7 +661,7 @@ fn start_async_import(
     }
 
     let assets_root = project.root.clone();
-    let (tx, rx) = mpsc::channel::<AsyncImportEvent>();
+    let (tx, rx) = crossbeam_channel::unbounded::<AsyncImportEvent>();
     project.async_busy = true;
     state.status_message = match &kind {
         ImportJobKind::FolderRecursive { .. } => "Scanning folder for assets...".to_string(),
@@ -687,7 +685,7 @@ fn start_async_import(
         run_job();
     }
 
-    worker.active_rx = Some(Mutex::new(rx));
+    worker.active_rx = Some(rx);
 }
 
 fn execute_import_job(
@@ -695,7 +693,7 @@ fn execute_import_job(
     paths: Vec<PathBuf>,
     kind: ImportJobKind,
     tab_after: Option<AssetTab>,
-    tx: &mpsc::Sender<AsyncImportEvent>,
+    tx: &Sender<AsyncImportEvent>,
 ) {
     if let ImportJobKind::FolderRecursive {
         default_texture_category,
@@ -878,14 +876,12 @@ fn poll_async_asset_import(
 ) {
     let mut events = Vec::new();
     let mut disconnected = false;
-    if let Some(rx_mutex) = &worker.active_rx
-        && let Ok(rx) = rx_mutex.lock()
-    {
+    if let Some(rx) = &worker.active_rx {
         loop {
             match rx.try_recv() {
                 Ok(ev) => events.push(ev),
-                Err(mpsc::TryRecvError::Empty) => break,
-                Err(mpsc::TryRecvError::Disconnected) => {
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
                     disconnected = true;
                     break;
                 }

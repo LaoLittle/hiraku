@@ -1012,6 +1012,7 @@ fn modal_close_retains_handoff_until_replacement_show_screen_without_blank_frame
             size: UVec2::ONE,
         },
         &mut preview,
+        None,
         &mut scene,
     );
     queue.apply(world);
@@ -1970,6 +1971,7 @@ fn slider_drag_matching_follows_item_identity_on_reorder_and_clears_ambiguous_du
             &mut app.world_mut().commands(),
             root,
             &server,
+            None,
             &fonts,
             &style,
             &next_spec,
@@ -2044,6 +2046,7 @@ fn slider_drag_matching_follows_item_identity_on_reorder_and_clears_ambiguous_du
             &mut app.world_mut().commands(),
             dup_root,
             &server,
+            None,
             &fonts,
             &style,
             &dup_spec,

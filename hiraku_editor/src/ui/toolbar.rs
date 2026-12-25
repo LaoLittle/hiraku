@@ -131,7 +131,7 @@ pub struct ToolbarPlugin;
 
 #[derive(Resource, Default)]
 struct HdpBuildJob {
-    rx: Option<std::sync::Mutex<std::sync::mpsc::Receiver<Result<crate::model::HdpBuildReport, String>>>>,
+    rx: Option<crossbeam_channel::Receiver<Result<crate::model::HdpBuildReport, String>>>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -2145,8 +2145,8 @@ fn on_build_confirm_clicked(
         project.open_logs_drawer();
         redraw.write(RequestRedraw);
 
-        let (tx, rx) = std::sync::mpsc::channel();
-        build_job.rx = Some(std::sync::Mutex::new(rx));
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        build_job.rx = Some(rx);
         std::thread::spawn(move || {
             let res = crate::model::build_hdp_package(
                 &project_root,
@@ -2732,16 +2732,13 @@ fn poll_hdp_build_job(
     mut project: ResMut<EditorProject>,
 ) {
     let result = {
-        let Some(rx_mutex) = build_job.rx.as_ref() else {
-            return;
-        };
-        let Ok(rx) = rx_mutex.lock() else {
+        let Some(rx) = build_job.rx.as_ref() else {
             return;
         };
         match rx.try_recv() {
             Ok(res) => Some(res),
-            Err(std::sync::mpsc::TryRecvError::Empty) => None,
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+            Err(crossbeam_channel::TryRecvError::Empty) => None,
+            Err(crossbeam_channel::TryRecvError::Disconnected) => {
                 Some(Err("Build worker exited unexpectedly".to_string()))
             }
         }

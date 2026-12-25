@@ -13,7 +13,7 @@ const DOCUMENT_LIMITS: hiraku_script::bhson::Limits = hiraku_script::bhson::Limi
     max_values: 262_144,
 };
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ProfileDocument {
     version: u32,
@@ -52,59 +52,185 @@ impl ProfileDocument {
     }
 }
 
-struct ProfileCache {
+const MAX_CACHED_BACKENDS: usize = 16;
+
+struct CachedProfile {
     store: PlatformStorage,
     stamp: hiraku_storage::CacheStamp,
-    document: Result<ProfileDocument, String>,
+    publishing: std::sync::atomic::AtomicBool,
+    document: Result<std::sync::Arc<ProfileDocument>, String>,
 }
 
-static CACHE: std::sync::LazyLock<std::sync::Mutex<Option<ProfileCache>>> =
-    std::sync::LazyLock::new(Default::default);
+impl CachedProfile {
+    fn matches_live(&self, store: &PlatformStorage, stamp_before: hiraku_storage::CacheStamp) -> bool {
+        self.stamp.identity == stamp_before.identity
+            && (self.stamp.revision == stamp_before.revision
+                || self.stamp.revision == store.cache_stamp().revision
+                || self.publishing.load(std::sync::atomic::Ordering::Acquire))
+    }
+}
+
+struct ProfileCache {
+    entries: Vec<std::sync::Arc<CachedProfile>>,
+}
+
+impl ProfileCache {
+    fn find_live(
+        &self,
+        store: &PlatformStorage,
+        stamp_before: hiraku_storage::CacheStamp,
+    ) -> Option<&std::sync::Arc<CachedProfile>> {
+        self.entries
+            .iter()
+            .rev()
+            .find(|entry| entry.matches_live(store, stamp_before))
+    }
+
+    fn find_exact(&self, stamp: hiraku_storage::CacheStamp) -> Option<&std::sync::Arc<CachedProfile>> {
+        self.entries.iter().rev().find(|entry| entry.stamp == stamp)
+    }
+
+    fn find_identity(&self, identity: u64) -> Option<&std::sync::Arc<CachedProfile>> {
+        self.entries
+            .iter()
+            .rev()
+            .find(|entry| entry.stamp.identity == identity)
+    }
+
+    fn with_upserted(current: Option<&Self>, entry: std::sync::Arc<CachedProfile>) -> Self {
+        let mut entries = current
+            .map(|cache| {
+                cache
+                    .entries
+                    .iter()
+                    .filter(|existing| existing.stamp.identity != entry.stamp.identity)
+                    .cloned()
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        if entries.len() >= MAX_CACHED_BACKENDS {
+            entries.remove(0);
+        }
+        entries.push(entry);
+        Self { entries }
+    }
+}
+
+struct PublishingGuard<'a>(Option<&'a std::sync::atomic::AtomicBool>);
+
+impl Drop for PublishingGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(flag) = self.0 {
+            flag.store(false, std::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
+static CACHE: arc_swap::ArcSwapOption<ProfileCache> = arc_swap::ArcSwapOption::const_empty();
 static LOAD_GATE: std::sync::LazyLock<std::sync::Mutex<()>> =
     std::sync::LazyLock::new(Default::default);
-static BACKEND: std::sync::LazyLock<std::sync::Mutex<Option<(std::path::PathBuf, PlatformStorage)>>> =
-    std::sync::LazyLock::new(Default::default);
+static BACKEND: arc_swap::ArcSwapOption<(std::path::PathBuf, PlatformStorage)> =
+    arc_swap::ArcSwapOption::const_empty();
 
 pub(crate) fn clear_cache() {
-    *CACHE.lock().unwrap_or_else(|error| error.into_inner()) = None;
-    *BACKEND.lock().unwrap_or_else(|error| error.into_inner()) = None;
+    let _gate = LOAD_GATE.lock().unwrap_or_else(|error| error.into_inner());
+    CACHE.store(None);
+    BACKEND.store(None);
 }
 
+fn load_under_gate(
+    _gate: &std::sync::MutexGuard<'_, ()>,
+    store: &PlatformStorage,
+) -> Result<std::sync::Arc<CachedProfile>, StorageError> {
+    store.check_available()?;
+    loop {
+        let stamp = store.cache_stamp();
+        let snapshot = CACHE.load_full();
+        if let Some(existing) = snapshot.as_deref().and_then(|cache| cache.find_exact(stamp)) {
+            return Ok(existing.clone());
+        }
+        let document = ProfileDocument::decode(
+            store
+                .read_with_limit(DOCUMENT_KEY, DOCUMENT_LIMITS.max_bytes)?
+                .as_deref(),
+        )
+        .map(std::sync::Arc::new);
+        if store.cache_stamp() != stamp {
+            continue;
+        }
+        let installed = std::sync::Arc::new(CachedProfile {
+            store: store.clone(),
+            stamp,
+            publishing: std::sync::atomic::AtomicBool::new(false),
+            document,
+        });
+        let next_cache = ProfileCache::with_upserted(snapshot.as_deref(), installed.clone());
+        CACHE.store(Some(std::sync::Arc::new(next_cache)));
+        return Ok(installed);
+    }
+}
+
+fn find_live_entry(store: &PlatformStorage) -> Option<std::sync::Arc<CachedProfile>> {
+    for _ in 0..8 {
+        let stamp_before = store.cache_stamp();
+        let cache = CACHE.load();
+        if let Some(entry) = cache
+            .as_deref()
+            .and_then(|cache| cache.find_live(store, stamp_before))
+        {
+            return Some(entry.clone());
+        }
+        let cache_after = CACHE.load();
+        let same_cache = match (cache.as_ref(), cache_after.as_ref()) {
+            (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        if same_cache && store.cache_stamp() == stamp_before {
+            return None;
+        }
+    }
+    let stamp_before = store.cache_stamp();
+    CACHE
+        .load()
+        .as_deref()
+        .and_then(|cache| cache.find_live(store, stamp_before))
+        .cloned()
+}
+
+fn load_cached_or_warm(store: &PlatformStorage) -> Result<std::sync::Arc<CachedProfile>, StorageError> {
+    store.check_available()?;
+    if let Some(existing) = find_live_entry(store) {
+        return Ok(existing);
+    }
+    // Serialize cold loads without making hot readers wait for filesystem
+    // IO or decoding. Recheck after admission and before installation.
+    let gate = LOAD_GATE.lock().unwrap_or_else(|error| error.into_inner());
+    load_under_gate(&gate, store)
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
 fn with_document<T>(
     store: PlatformStorage,
-    apply: impl FnOnce(&mut ProfileDocument, &PlatformStorage, &mut hiraku_storage::CacheStamp) -> Result<T, StorageError>,
+    apply: impl FnOnce(
+        &mut std::sync::Arc<ProfileDocument>,
+        &PlatformStorage,
+        &mut hiraku_storage::CacheStamp,
+    ) -> Result<T, StorageError>,
 ) -> Result<T, StorageError> {
-    store.check_available()?;
-    let mut cache = loop {
-        let cache = CACHE.lock().unwrap_or_else(|error| error.into_inner());
-        if cache.as_ref().is_some_and(|cache| cache.stamp == store.cache_stamp()) {
-            break cache;
-        }
-        drop(cache);
-        // Serialize cold loads without making hot readers wait for filesystem
-        // IO or decoding. Recheck after admission and before installation.
-        let _loading = LOAD_GATE.lock().unwrap_or_else(|error| error.into_inner());
-        let cache = CACHE.lock().unwrap_or_else(|error| error.into_inner());
-        let stamp = store.cache_stamp();
-        if cache.as_ref().is_some_and(|cache| cache.stamp == stamp) {
-            break cache;
-        }
-        drop(cache);
-        let document = ProfileDocument::decode(
-            store.read_with_limit(DOCUMENT_KEY, DOCUMENT_LIMITS.max_bytes)?.as_deref(),
-        );
-        let mut cache = CACHE.lock().unwrap_or_else(|error| error.into_inner());
-        if store.cache_stamp() != stamp { continue; }
-        *cache = Some(ProfileCache { store, stamp, document });
-        break cache;
-    };
-    let cache = cache.as_mut().expect("decoded profile cache");
-    let document = cache.document.as_mut().map_err(|error| StorageError::Corrupt(error.clone()))?;
-    apply(document, &cache.store, &mut cache.stamp)
+    let cache = load_cached_or_warm(&store)?;
+    let mut document = cache
+        .document
+        .as_ref()
+        .map_err(|error| StorageError::Corrupt(error.clone()))?
+        .clone();
+    let mut stamp = cache.stamp;
+    apply(&mut document, &cache.store, &mut stamp)
 }
 
 pub(crate) fn warm() -> Result<(), StorageError> {
-    with_document(backend(), |_, _, _| Ok(()))
+    let _ = load_cached_or_warm(&backend())?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -121,20 +247,22 @@ pub(super) fn cached_record(
         Ok(key) => key,
         Err(error) => return Some(Err(error)),
     };
-    if let Err(error) = store.check_available() { return Some(Err(error)); }
-    let cache = match CACHE.try_lock() {
-        Ok(cache) => cache,
-        Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
-        Err(std::sync::TryLockError::WouldBlock) => return None,
-    };
-    let cache = cache.as_ref().filter(|cache| cache.stamp == store.cache_stamp())?;
-    Some(cache.document.as_ref()
-        .map(|document| document.entries.get(key).cloned())
-        .map_err(|error| StorageError::Corrupt(error.clone())))
+    if let Err(error) = store.check_available() {
+        return Some(Err(error));
+    }
+    let entry = find_live_entry(store)?;
+    Some(
+        entry
+            .document
+            .as_ref()
+            .map(|document| document.entries.get(key).cloned())
+            .map_err(|error| StorageError::Corrupt(error.clone())),
+    )
 }
 
 pub(super) fn warm_backend(store: PlatformStorage) -> Result<(), StorageError> {
-    with_document(store, |_, _, _| Ok(()))
+    let _ = load_cached_or_warm(&store)?;
+    Ok(())
 }
 
 /// Observers compare the backend's visible revision, not individual callback
@@ -145,54 +273,108 @@ pub(crate) fn revision() -> hiraku_storage::CacheStamp {
 
 fn read_record(id: &str) -> Result<Option<HsonValue>, StorageError> {
     let key = key(id)?;
-    with_document(backend(), |document, _, _| Ok(document.entries.get(key).cloned()))
+    let cache = load_cached_or_warm(&backend())?;
+    let document = cache
+        .document
+        .as_ref()
+        .map_err(|error| StorageError::Corrupt(error.clone()))?;
+    Ok(document.entries.get(key).cloned())
 }
 
-fn write_cached(
-    document: &mut ProfileDocument,
+fn write_cached_locked(
+    _gate: &std::sync::MutexGuard<'_, ()>,
+    document: &mut std::sync::Arc<ProfileDocument>,
     store: &PlatformStorage,
     stamp: &mut hiraku_storage::CacheStamp,
     id: &str,
     value: HsonValue,
 ) -> Result<(), StorageError> {
     let key = key(id)?;
-    if document.entries.get(key) == Some(&value) { return Ok(()); }
-    let previous = document.entries.insert(key.to_owned(), value);
-    let result = document.encode().and_then(|payload| {
-        store.enqueue_generation(vec![hiraku_storage::GenerationRecord {
-            key: DOCUMENT_KEY.into(), extension: "bhson".into(), payload,
-        }]).map(|receipt| receipt.cache_stamp())
-    });
-    match result {
-        Ok(accepted_stamp) => {
-            *stamp = accepted_stamp;
-            Ok(())
-        }
-        Err(error) => {
-            if let Some(previous) = previous { document.entries.insert(key.to_owned(), previous); }
-            else { document.entries.remove(key); }
-            // Keep the prior stamp: uncertain publication must reload the
-            // actual backend, never bless the speculative decoded document.
-            Err(error)
-        }
+    if document.entries.get(key) == Some(&value) {
+        return Ok(());
     }
+    let mut updated = (**document).clone();
+    updated.entries.insert(key.to_owned(), value);
+    // Keep the prior stamp on encoding or queue failure: uncertain publication
+    // must reload the actual backend, never bless the speculative decoded document.
+    let payload = updated.encode()?;
+    let snapshot = CACHE.load_full();
+    let publishing_entry = snapshot
+        .as_deref()
+        .and_then(|cache| cache.find_identity(stamp.identity))
+        .filter(|entry| entry.stamp == *stamp);
+    if let Some(entry) = publishing_entry {
+        entry
+            .publishing
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+    let _publishing_guard = PublishingGuard(publishing_entry.map(|entry| &entry.publishing));
+    let accepted_stamp = store
+        .enqueue_generation(vec![hiraku_storage::GenerationRecord {
+            key: DOCUMENT_KEY.into(),
+            extension: "bhson".into(),
+            payload,
+        }])?
+        .cache_stamp();
+    let updated = std::sync::Arc::new(updated);
+    let next_entry = std::sync::Arc::new(CachedProfile {
+        store: store.clone(),
+        stamp: accepted_stamp,
+        publishing: std::sync::atomic::AtomicBool::new(false),
+        document: Ok(updated.clone()),
+    });
+    let next_cache = ProfileCache::with_upserted(snapshot.as_deref(), next_entry);
+    CACHE.store(Some(std::sync::Arc::new(next_cache)));
+    *document = updated;
+    *stamp = accepted_stamp;
+    Ok(())
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+fn write_cached(
+    document: &mut std::sync::Arc<ProfileDocument>,
+    store: &PlatformStorage,
+    stamp: &mut hiraku_storage::CacheStamp,
+    id: &str,
+    value: HsonValue,
+) -> Result<(), StorageError> {
+    key(id)?;
+    let gate = LOAD_GATE.lock().unwrap_or_else(|error| error.into_inner());
+    if *stamp != store.cache_stamp() {
+        let latest = load_under_gate(&gate, store)?;
+        *document = latest
+            .document
+            .as_ref()
+            .map_err(|error| StorageError::Corrupt(error.clone()))?
+            .clone();
+        *stamp = latest.stamp;
+    }
+    write_cached_locked(&gate, document, store, stamp, id, value)
 }
 
 fn write_record(id: &str, value: HsonValue) -> Result<(), StorageError> {
     key(id)?;
-    with_document(backend(), |document, store, stamp| write_cached(document, store, stamp, id, value))
+    let store = backend();
+    let gate = LOAD_GATE.lock().unwrap_or_else(|error| error.into_inner());
+    let cache = load_under_gate(&gate, &store)?;
+    let mut document = cache
+        .document
+        .as_ref()
+        .map_err(|error| StorageError::Corrupt(error.clone()))?
+        .clone();
+    let mut stamp = cache.stamp;
+    write_cached_locked(&gate, &mut document, &cache.store, &mut stamp, id, value)
 }
 
 pub(super) fn backend() -> PlatformStorage {
     let root = super::save_root_path();
-    let mut backend = BACKEND.lock().unwrap_or_else(|error| error.into_inner());
-    if let Some((cached_root, store)) = backend.as_ref()
-        && cached_root == &root
+    if let Some(cached) = BACKEND.load().as_ref()
+        && cached.0 == root
     {
-        return store.clone();
+        return cached.1.clone();
     }
     let store = PlatformStorage::new(&root, "hiraku.profile.bhson", "bhson");
-    *backend = Some((root, store.clone()));
+    BACKEND.store(Some(std::sync::Arc::new((root, store.clone()))));
     store
 }
 
@@ -247,12 +429,36 @@ fn reading_progress_in(store: PlatformStorage, section: &str, index: u32, comple
     let index = index.checked_sub(1).ok_or(StorageError::InvalidKey)?;
     let id = format!("hiraku/read/{section}/{}", index / 64);
     let mask = 1_i64 << (index % 64);
-    with_document(store, |doc, store, stamp| {
-        let bits = decode_int(doc.entries.get(&id).cloned())?;
-        if bits & mask != 0 { return Ok(true); }
-        if complete { write_cached(doc, store, stamp, &id, scalar_record(&Value::Int(bits | mask))?)?; }
-        Ok(false)
-    })
+    let fast_cache = load_cached_or_warm(&store)?;
+    let fast_doc = fast_cache
+        .document
+        .as_ref()
+        .map_err(|error| StorageError::Corrupt(error.clone()))?;
+    let already_read = decode_int(fast_doc.entries.get(&id).cloned())? & mask != 0;
+    if already_read || !complete {
+        return Ok(already_read);
+    }
+    let gate = LOAD_GATE.lock().unwrap_or_else(|error| error.into_inner());
+    let cache = load_under_gate(&gate, &store)?;
+    let mut doc = cache
+        .document
+        .as_ref()
+        .map_err(|error| StorageError::Corrupt(error.clone()))?
+        .clone();
+    let mut stamp = cache.stamp;
+    let bits = decode_int(doc.entries.get(&id).cloned())?;
+    if bits & mask != 0 {
+        return Ok(true);
+    }
+    write_cached_locked(
+        &gate,
+        &mut doc,
+        &cache.store,
+        &mut stamp,
+        &id,
+        scalar_record(&Value::Int(bits | mask))?,
+    )?;
+    Ok(false)
 }
 
 fn scalar_record(value: &Value) -> Result<HsonValue, StorageError> {
@@ -565,5 +771,98 @@ mod tests {
         assert!(ProfileDocument::decode(Some(b".{ version: 1, entries: .{} }")).is_err());
         assert!(ProfileDocument::decode(Some(b"true")).is_err());
         assert!(ProfileDocument::decode(Some(b"int:42")).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cached_record_is_wait_free_during_concurrent_reads_and_cow_writes() {
+        const CHILD: &str = "HIRAKU_PROFILE_WAIT_FREE_CHILD";
+        let name = "storage::profile::tests::cached_record_is_wait_free_during_concurrent_reads_and_cow_writes";
+        if std::env::var(CHILD).ok().as_deref() != Some(name) {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name, "--nocapture", "--test-threads=1"])
+                .env(CHILD, name)
+                .status()
+                .unwrap();
+            assert!(status.success(), "isolated wait-free profile cache test failed");
+            return;
+        }
+
+        let root = std::env::temp_dir().join(format!(
+            "hiraku-profile-waitfree-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let store = PlatformStorage::new(&root, "waitfree.profile", "bhson");
+        with_document(store.clone(), |doc, store, stamp| {
+            write_cached(doc, store, stamp, "counter", scalar_record(&Value::Int(1))?)
+        })
+        .unwrap();
+
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(5));
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut handles = Vec::new();
+
+        // Three UI probe threads calling `cached_record` tightly: must NEVER see `None`.
+        for _ in 0..3 {
+            let store = store.clone();
+            let barrier = barrier.clone();
+            let done = done.clone();
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                let mut probes = 0usize;
+                while !done.load(std::sync::atomic::Ordering::Acquire) || probes < 1_000 {
+                    let hit = cached_record(&store, "counter")
+                        .expect("cached_record must never miss with WouldBlock during concurrent COW writes");
+                    let val = decode_int(hit.expect("valid profile document")).expect("int counter");
+                    assert!(val >= 1, "unexpected counter value {val}");
+                    probes += 1;
+                }
+            }));
+        }
+
+        // Concurrent blocking reader thread.
+        {
+            let store = store.clone();
+            let barrier = barrier.clone();
+            let done = done.clone();
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                while !done.load(std::sync::atomic::Ordering::Acquire) {
+                    let val = with_document(store.clone(), |doc, _, _| {
+                        decode_int(doc.entries.get("counter").cloned())
+                    })
+                    .unwrap();
+                    assert!(val >= 1);
+                }
+            }));
+        }
+
+        // Serialized COW writer thread updating the document 200 times.
+        barrier.wait();
+        for i in 2..=201 {
+            with_document(store.clone(), |doc, store, stamp| {
+                write_cached(doc, store, stamp, "counter", scalar_record(&Value::Int(i))?)
+            })
+            .unwrap();
+        }
+        done.store(true, std::sync::atomic::Ordering::Release);
+
+        for handle in handles {
+            handle.join().expect("profile concurrency thread panicked");
+        }
+
+        let final_val = decode_int(
+            cached_record(&store, "counter")
+                .expect("warm after writes")
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(final_val, 201);
+
+        clear_cache();
+        assert!(cached_record(&store, "counter").is_none());
+
+        let _ = futures_lite::future::block_on(store.wait_for_durability());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
