@@ -559,6 +559,7 @@ pub fn viewport_panel_scene() -> impl Scene {
         Node {
             width: percent(100),
             height: percent(100),
+            min_width: px(0),
             min_height: px(0),
             display: Display::Flex,
             flex_direction: FlexDirection::Column,
@@ -660,6 +661,7 @@ pub fn viewport_panel_scene() -> impl Scene {
                 width: percent(100),
                 flex_grow: 1.0,
                 flex_basis: px(0),
+                min_width: px(0),
                 min_height: px(0),
                 display: Display::Flex,
                 justify_content: JustifyContent::Center,

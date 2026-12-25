@@ -77,15 +77,40 @@ impl Plugin for WindowChromePlugin {
     }
 }
 
-/// Builds the OS-appropriate `Window` configuration for Hiraku Editor (primary and secondary windows).
+/// Builds the OS-appropriate `Window` configuration for the primary Hiraku Editor window.
 pub fn configure_editor_window(title: String, resolution: (u32, u32)) -> Window {
+    configure_editor_window_with_present_mode(
+        title,
+        resolution,
+        bevy::window::PresentMode::AutoVsync,
+    )
+}
+
+/// Builds the OS-appropriate `Window` configuration for secondary detached editor OS windows.
+///
+/// Uses `PresentMode::AutoNoVsync` on native desktop so Bevy's single `RenderApp` does not block on
+/// two `AutoVsync` swapchains in the same frame (preventing dual-VSync serialization/stutter on
+/// macOS Metal while the primary window keeps `AutoVsync` pacing).
+pub fn configure_secondary_editor_window(title: String, resolution: (u32, u32)) -> Window {
+    #[cfg(target_arch = "wasm32")]
+    let present_mode = bevy::window::PresentMode::AutoVsync;
+    #[cfg(not(target_arch = "wasm32"))]
+    let present_mode = bevy::window::PresentMode::AutoNoVsync;
+    configure_editor_window_with_present_mode(title, resolution, present_mode)
+}
+
+fn configure_editor_window_with_present_mode(
+    title: String,
+    resolution: (u32, u32),
+    present_mode: bevy::window::PresentMode,
+) -> Window {
     #[cfg(target_arch = "wasm32")]
     {
         let _ = resolution;
         Window {
             title,
             resizable: true,
-            present_mode: bevy::window::PresentMode::AutoVsync,
+            present_mode,
             decorations: true,
             fit_canvas_to_parent: true,
             canvas: Some("#hiraku-editor-canvas".to_string()),
@@ -99,7 +124,7 @@ pub fn configure_editor_window(title: String, resolution: (u32, u32)) -> Window 
             title,
             resolution: resolution.into(),
             resizable: true,
-            present_mode: bevy::window::PresentMode::AutoVsync,
+            present_mode,
             decorations: true,
             fullsize_content_view: true,
             titlebar_shown: true,
@@ -115,7 +140,7 @@ pub fn configure_editor_window(title: String, resolution: (u32, u32)) -> Window 
             title,
             resolution: resolution.into(),
             resizable: true,
-            present_mode: bevy::window::PresentMode::AutoVsync,
+            present_mode,
             decorations: false,
             ..default()
         }
@@ -439,5 +464,19 @@ mod tests {
         assert_eq!(detect_resize_octant(Vec2::new(2.0, 400.0), size), Some(CompassOctant::West));
         assert_eq!(detect_resize_octant(Vec2::new(1198.0, 400.0), size), Some(CompassOctant::East));
         assert_eq!(detect_resize_octant(Vec2::new(600.0, 400.0), size), None);
+    }
+
+    #[test]
+    fn primary_uses_auto_vsync_and_secondary_uses_auto_no_vsync_on_desktop() {
+        let primary = configure_editor_window("Primary".into(), (1280, 760));
+        let secondary = configure_secondary_editor_window("Secondary".into(), (1280, 760));
+        assert_eq!(primary.present_mode, bevy::window::PresentMode::AutoVsync);
+        #[cfg(not(target_arch = "wasm32"))]
+        assert_eq!(
+            secondary.present_mode,
+            bevy::window::PresentMode::AutoNoVsync
+        );
+        #[cfg(target_arch = "wasm32")]
+        assert_eq!(secondary.present_mode, bevy::window::PresentMode::AutoVsync);
     }
 }

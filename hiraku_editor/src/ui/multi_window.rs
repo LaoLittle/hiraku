@@ -13,14 +13,15 @@
 
 use std::collections::HashMap;
 
+#[cfg(not(target_arch = "wasm32"))]
+use bevy::ui::UiSystems;
 use bevy::{
-    camera::{ComputedCameraValues, RenderTarget, RenderTargetInfo, visibility::RenderLayers},
+    camera::{RenderTarget, visibility::RenderLayers},
     ecs::system::SystemParam,
     feathers::constants::fonts,
     picking::cursor::EntityCursor,
     prelude::*,
     text::{EditableText, FontSourceTemplate, TextLayoutInfo},
-    ui::UiSystems,
     ui_widgets::Activate,
     window::{
         PrimaryWindow, RequestRedraw, SystemCursorIcon, WindowCloseRequested, WindowClosed,
@@ -53,7 +54,7 @@ use crate::ui::{
     viewport::{GameViewportHeader, GameViewportPanelRoot, ViewportExpandButton},
     window_chrome::{
         MACOS_TRAFFIC_LIGHT_PADDING, WindowChromeTarget, WindowDragRegion,
-        configure_editor_window, on_titlebar_drag_press, window_controls_scene_for,
+        configure_secondary_editor_window, on_titlebar_drag_press, window_controls_scene_for,
     },
 };
 
@@ -359,30 +360,16 @@ fn spawn_secondary_window_shell(
     title: String,
     width: u32,
     height: u32,
-    primary_scale: f32,
     palette: &EditorPalette,
 ) -> (Entity, Entity, Entity, Entity, Option<Entity>) {
-    let mut new_win = configure_editor_window(title.clone(), (width, height));
-    if primary_scale > 0.0 {
-        new_win
-            .resolution
-            .set_scale_factor_and_apply_to_physical_size(primary_scale);
-    }
-    let init_phys = new_win.resolution.physical_size();
-    let init_scale = new_win.resolution.scale_factor();
-    let win_entity = commands.spawn(new_win).id();
+    let win_entity = commands
+        .spawn(configure_secondary_editor_window(title.clone(), (width, height)))
+        .id();
     let cam_entity = commands
         .spawn((
             Camera2d,
             Camera {
                 order: 10,
-                computed: ComputedCameraValues {
-                    target_info: Some(RenderTargetInfo {
-                        physical_size: init_phys,
-                        scale_factor: init_scale,
-                    }),
-                    ..default()
-                },
                 ..default()
             },
             RenderTarget::Window(WindowRef::Entity(win_entity)),
@@ -557,6 +544,7 @@ fn spawn_secondary_window_shell(
             width: percent(100),
             flex_grow: 1.0,
             flex_basis: px(0),
+            min_width: px(0),
             min_height: px(0),
             display: Display::Flex,
             flex_direction: FlexDirection::Column,
@@ -575,7 +563,6 @@ fn spawn_secondary_window_shell(
 
 #[derive(SystemParam)]
 struct PanelRootQueries<'w, 's> {
-    primary_window: Query<'w, 's, &'static Window, With<PrimaryWindow>>,
     editor_root: Query<'w, 's, Entity, With<EditorRootNode>>,
     workbench_root: Query<'w, 's, Entity, With<WorkbenchRootNode>>,
     vp_slot: Query<'w, 's, Entity, With<CenterTopViewportSlot>>,
@@ -604,14 +591,6 @@ struct PanelRootQueries<'w, 's> {
 }
 
 impl<'w, 's> PanelRootQueries<'w, 's> {
-    fn primary_scale_factor(&self) -> f32 {
-        self.primary_window
-            .single()
-            .ok()
-            .map(|win| win.resolution.scale_factor())
-            .unwrap_or(0.0)
-    }
-
     fn panel_root(&self, panel: DetachablePanel) -> Option<Entity> {
         match panel {
             DetachablePanel::GameViewport => self.vp_root.single().ok(),
@@ -672,9 +651,8 @@ fn detach_panel_now(
 
     let (w, h) = panel.default_window_size();
     let title = title_override.unwrap_or_else(|| panel.default_window_title().to_string());
-    let primary_scale = roots.primary_scale_factor();
     let (win_entity, cam_entity, shell_root, content_slot, header_slot) =
-        spawn_secondary_window_shell(commands, panel, title, w, h, primary_scale, palette);
+        spawn_secondary_window_shell(commands, panel, title, w, h, palette);
 
     commands
         .entity(panel_root)
@@ -1852,7 +1830,7 @@ mod tests {
     }
 
     #[test]
-    fn opening_dialogs_with_project_open_detaches_same_frame_and_inherits_primary_hidpi_without_flash() {
+    fn opening_dialogs_with_project_open_detaches_same_frame_without_flash() {
         use crate::model::project::OpenProjectSettingsRequest;
         use crate::ui::about_window::{AboutWindowPlugin, OpenAboutWindowRequest};
         use crate::ui::file_dialog::{
@@ -1953,7 +1931,8 @@ mod tests {
         );
 
         // Spawn a 2.0x HiDPI PrimaryWindow.
-        let mut primary_win = configure_editor_window("Hiraku Editor".into(), (1540, 920));
+        let mut primary_win =
+            crate::ui::window_chrome::configure_editor_window("Hiraku Editor".into(), (1540, 920));
         primary_win
             .resolution
             .set_scale_factor_and_apply_to_physical_size(2.0);
@@ -2034,34 +2013,135 @@ mod tests {
                 "{panel:?} must be Display::Flex inside secondary window shell on Frame 0"
             );
 
-            // Secondary Window inherits PrimaryWindow's 2.0x scale factor and 2x physical size immediately.
-            let expected_phys = UVec2::new(expected_logical.0 * 2, expected_logical.1 * 2);
             let sec_win = app
                 .world()
                 .get::<Window>(info.window)
                 .expect("secondary Window must exist");
             assert!(
-                (sec_win.resolution.scale_factor() - 2.0).abs() < 1e-4,
-                "{panel:?} secondary Window must inherit 2.0x PrimaryWindow scale_factor on Frame 0"
+                (sec_win.resolution.scale_factor() - 1.0).abs() < 1e-4,
+                "{panel:?} secondary Window must stay at 1.0x until winit applies OS scale once"
             );
             assert_eq!(
                 sec_win.resolution.physical_size(),
-                expected_phys,
-                "{panel:?} secondary Window must apply 2.0x scale_factor to physical_size on Frame 0"
+                UVec2::new(expected_logical.0, expected_logical.1),
+                "{panel:?} secondary Window physical_size must stay logical until winit create_windows"
             );
             assert!(
                 (sec_win.width() - expected_logical.0 as f32).abs() < 1e-3
                     && (sec_win.height() - expected_logical.1 as f32).abs() < 1e-3,
                 "{panel:?} secondary Window logical size must match default_window_size"
             );
-
-            // Secondary UI Camera target_info is pre-seeded to 2.0x and 2x physical size on Frame 0.
-            let sec_cam = app
-                .world()
-                .get::<Camera>(info.camera)
-                .expect("secondary Camera must exist");
-            assert_eq!(sec_cam.target_scaling_factor(), Some(2.0));
-            assert_eq!(sec_cam.physical_viewport_size(), Some(expected_phys));
         }
+    }
+
+    #[test]
+    fn secondary_window_does_not_double_scale_after_winit_create_windows() {
+        #[derive(Resource, Default)]
+        struct ProjChangeSpy(usize);
+
+        fn spy_proj(q: Query<(), Changed<Projection>>, mut spy: ResMut<ProjChangeSpy>) {
+            spy.0 += q.iter().count();
+        }
+
+        let mut app = App::new();
+        app.add_plugins((
+            TaskPoolPlugin::default(),
+            bevy::asset::AssetPlugin::default(),
+            bevy::scene::ScenePlugin,
+        ))
+        .init_asset::<Font>()
+        .init_resource::<MultiWindowManager>()
+        .init_resource::<ProjChangeSpy>()
+        .add_message::<WindowCreated>()
+        .add_message::<WindowScaleFactorChanged>()
+        .add_message::<RequestRedraw>()
+        .add_systems(Update, (sync_secondary_window_camera_dpi, spy_proj).chain());
+
+        let palette = EditorPalette::dark();
+        let (width, height) = DetachablePanel::GameViewport.default_window_size();
+        assert_eq!((width, height), (1280, 760));
+
+        let (win_entity, cam_entity, shell_root, _content_slot, _header_slot) = {
+            let mut commands = app.world_mut().commands();
+            spawn_secondary_window_shell(
+                &mut commands,
+                DetachablePanel::GameViewport,
+                "Game Preview".into(),
+                width,
+                height,
+                &palette,
+            )
+        };
+        app.world_mut().flush();
+
+        let win_before = app.world().get::<Window>(win_entity).unwrap();
+        assert_eq!(win_before.resolution.physical_size(), UVec2::new(1280, 760));
+        assert!((win_before.resolution.scale_factor() - 1.0).abs() < 1e-4);
+        assert_eq!(
+            win_before.present_mode,
+            bevy::window::PresentMode::AutoNoVsync
+        );
+
+        // Simulate `bevy_winit::system::create_windows` applying a 2.0x HiDPI scale factor.
+        app.world_mut()
+            .entity_mut(win_entity)
+            .get_mut::<Window>()
+            .unwrap()
+            .resolution
+            .set_scale_factor_and_apply_to_physical_size(2.0);
+
+        let win_after = app.world().get::<Window>(win_entity).unwrap();
+        assert_eq!(
+            win_after.resolution.physical_size(),
+            UVec2::new(2560, 1520),
+            "2.0x HiDPI secondary window must be 2560x1520 physical, NOT double-scaled 5120x3040"
+        );
+        assert!((win_after.resolution.scale_factor() - 2.0).abs() < 1e-4);
+        assert!((win_after.width() - 1280.0).abs() < 1e-3);
+        assert!((win_after.height() - 760.0).abs() < 1e-3);
+
+        // Verify `sync_secondary_window_camera_dpi` handles `WindowCreated` and a move to a
+        // different-DPI monitor (`WindowScaleFactorChanged` -> 1.0x) cleanly.
+        app.world_mut().resource_mut::<MultiWindowManager>().detached.insert(
+            DetachablePanel::GameViewport,
+            DetachedWindowInfo {
+                window: win_entity,
+                camera: cam_entity,
+                shell_root,
+                panel_root: Entity::PLACEHOLDER,
+                transferred_header: None,
+            },
+        );
+        app.update();
+        app.world_mut().resource_mut::<ProjChangeSpy>().0 = 0;
+
+        app.world_mut()
+            .write_message(WindowCreated { window: win_entity });
+        app.update();
+        assert!(
+            app.world().resource::<ProjChangeSpy>().0 >= 1,
+            "WindowCreated must trigger camera Projection refresh"
+        );
+
+        // Now simulate opening/moving onto a 1.0x monitor after camera was pre-seeded at 2.0x.
+        app.world_mut().resource_mut::<ProjChangeSpy>().0 = 0;
+        {
+            let mut w = app
+                .world_mut()
+                .entity_mut(win_entity)
+                .into_mut::<Window>()
+                .unwrap();
+            w.resolution.set_physical_resolution(1280, 760);
+            w.resolution.set_scale_factor(1.0);
+        }
+        app.world_mut().write_message(WindowScaleFactorChanged {
+            window: win_entity,
+            scale_factor: 1.0,
+        });
+        app.update();
+        assert!(
+            app.world().resource::<ProjChangeSpy>().0 >= 1,
+            "Moving to a 1.0x monitor must trigger camera Projection refresh"
+        );
     }
 }
