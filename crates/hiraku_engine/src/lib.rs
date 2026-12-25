@@ -565,6 +565,7 @@ impl Plugin for HirakuPlugin {
         scene::picture_ready::install(app);
         scene::character_composite::install(app);
         stage_inspect::install(app);
+        fonts::install(app);
 
         let archive_path = archive_path_from_config(app.world().resource::<RuntimeLaunchConfig>());
         let archive_store = app.world().resource::<HdpArchiveStore>().clone();
@@ -598,10 +599,6 @@ impl Plugin for HirakuPlugin {
             .init_resource::<dependencies::LoadingScreen>()
             .init_resource::<UiModels>()
             .init_resource::<localization::Localization>()
-            .add_systems(PostUpdate, fonts::publish
-                .after(bevy::asset::AssetEventSystems)
-                .after(bevy::text::load_font_assets_into_font_collection)
-                .run_if(resource_exists::<bevy::text::FontCx>))
             .init_resource::<scene::PendingMovieWaits>()
             .init_resource::<scene::effect_wait::SceneEffectOwners>()
             .init_resource::<scene::playback::FastForward>()

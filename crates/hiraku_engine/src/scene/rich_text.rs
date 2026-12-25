@@ -20,7 +20,7 @@ fn span_font(document: &RichText, index: usize, ch: char, font: &TextFont) -> Te
     let mut font = font.clone();
     if let Some(&style) = document.styles.get(index) {
         if let Some(family) = document.family(style) {
-            font = font.with_family(family.clone());
+            font = crate::fonts::with_family_fallback(font, family);
         }
         if style.bold {
             font.weight = bevy::text::FontWeight::BOLD;
@@ -36,7 +36,7 @@ fn span_font(document: &RichText, index: usize, ch: char, font: &TextFont) -> Te
             font.font_size = font.font_size * scale;
         }
     }
-    font
+    crate::fonts::with_explicit_weight_variation(font)
 }
 
 fn ruby_font(document: &RichText, range: &Ruby, base: &TextFont) -> TextFont {
@@ -47,10 +47,10 @@ fn ruby_font(document: &RichText, range: &Ruby, base: &TextFont) -> TextFont {
         .copied()
         .unwrap_or_default();
     if let Some(family) = document.family(style) {
-        font = font.with_family(family.clone());
+        font = crate::fonts::with_family_fallback(font, family);
     }
     font.font_size = base.font_size * (0.5 * style.size_scale());
-    font
+    crate::fonts::with_explicit_weight_variation(font)
 }
 use bevy::math::Affine2;
 use bevy::prelude::*;
@@ -1181,5 +1181,74 @@ mod tests {
             .expect("active wipe on superscript glyph");
         assert_eq!(wipe.0.len(), 1);
         assert!((wipe.0[0].position.y - 24.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn span_and_ruby_fonts_carry_explicit_wght_variations_and_preserve_bundled_handle_fallback() {
+        use bevy::text::{FontSource, FontVariationTag, FontVariations};
+
+        let regular_handle: Handle<Font> = Handle::default();
+        let ui_fonts = crate::scene::UiFonts {
+            regular: regular_handle.clone(),
+            _fonts: vec![regular_handle.clone()],
+        };
+        let root_font = crate::scene::ui_text_font(&ui_fonts, 32.0);
+        assert_eq!(
+            root_font.font_variations,
+            FontVariations::builder()
+                .set(FontVariationTag::WEIGHT, 400.0)
+                .build()
+        );
+
+        let doc = hiraku_text::parse(r#"A#strong[B]#family("思源黑体")[#ruby("じ")[字]]"#)
+            .expect("parse rich text");
+
+        let normal_span = span_font(&doc, 0, 'A', &root_font);
+        assert_eq!(normal_span.weight, bevy::text::FontWeight::NORMAL);
+        assert_eq!(
+            normal_span.font_variations,
+            FontVariations::builder()
+                .set(FontVariationTag::WEIGHT, 400.0)
+                .build()
+        );
+
+        let bold_span = span_font(&doc, 1, 'B', &root_font);
+        assert_eq!(bold_span.weight, bevy::text::FontWeight::BOLD);
+        assert_eq!(
+            bold_span.font_variations,
+            FontVariations::builder()
+                .set(FontVariationTag::WEIGHT, 700.0)
+                .build()
+        );
+
+        let fam_span = span_font(&doc, 2, '字', &root_font);
+        assert_eq!(
+            fam_span.font,
+            FontSource::List(vec![
+                FontSource::Family("思源黑体".into()),
+                FontSource::Handle(regular_handle.clone()),
+            ])
+        );
+        assert_eq!(
+            fam_span.font_variations,
+            FontVariations::builder()
+                .set(FontVariationTag::WEIGHT, 400.0)
+                .build()
+        );
+
+        let ruby = ruby_font(&doc, &doc.ruby[0], &root_font);
+        assert_eq!(
+            ruby.font,
+            FontSource::List(vec![
+                FontSource::Family("思源黑体".into()),
+                FontSource::Handle(regular_handle),
+            ])
+        );
+        assert_eq!(
+            ruby.font_variations,
+            FontVariations::builder()
+                .set(FontVariationTag::WEIGHT, 400.0)
+                .build()
+        );
     }
 }

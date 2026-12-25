@@ -305,10 +305,11 @@ pub(crate) fn apply_screen_layout(node: &mut Node, layout: &ScreenLayout) {
 
 pub(crate) fn screen_text_font(ui_fonts: &UiFonts, size: f32, layout: &ScreenLayout) -> TextFont {
     let font = ui_text_font(ui_fonts, size);
-    match &layout.font_family {
-        Some(family) => font.with_family(family.clone()),
+    let font = match &layout.font_family {
+        Some(family) => crate::fonts::with_family_fallback(font, family),
         None => font,
-    }
+    };
+    crate::fonts::with_explicit_weight_variation(font)
 }
 
 pub(crate) fn screen_text_initial(source: &str, layout: &ScreenLayout) -> String {
@@ -1352,5 +1353,47 @@ pub(crate) fn apply_live_layout_bindings_inner(
                 continuous_rotation: false,
             },
         ));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bevy::text::{FontSource, FontVariationTag, FontVariations};
+
+    #[test]
+    fn screen_text_font_sets_explicit_wght_variation_and_keeps_handle_fallback() {
+        let regular: Handle<Font> = Handle::default();
+        let ui_fonts = UiFonts {
+            regular: regular.clone(),
+            _fonts: vec![regular.clone()],
+        };
+
+        let plain = screen_text_font(&ui_fonts, 30.0, &ScreenLayout::default());
+        assert_eq!(plain.font, FontSource::Handle(regular.clone()));
+        assert_eq!(plain.weight, FontWeight::NORMAL);
+        assert_eq!(
+            plain.font_variations,
+            FontVariations::builder()
+                .set(FontVariationTag::WEIGHT, 400.0)
+                .build()
+        );
+
+        let mut layout = ScreenLayout::default();
+        layout.font_family = Some("Source Han Sans SC Regular".to_string());
+        let named = screen_text_font(&ui_fonts, 30.0, &layout);
+        assert_eq!(
+            named.font,
+            FontSource::List(vec![
+                FontSource::Family("Source Han Sans SC Regular".into()),
+                FontSource::Handle(regular),
+            ])
+        );
+        assert_eq!(
+            named.font_variations,
+            FontVariations::builder()
+                .set(FontVariationTag::WEIGHT, 400.0)
+                .build()
+        );
     }
 }

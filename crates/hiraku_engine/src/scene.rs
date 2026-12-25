@@ -391,5 +391,7 @@ fn align_items_from_align(value: f32) -> AlignItems {
 }
 
 fn ui_text_font(ui_fonts: &UiFonts, font_size: f32) -> TextFont {
-    TextFont::from_font_size(font_size).with_font(ui_fonts.regular.clone())
+    crate::fonts::with_explicit_weight_variation(
+        TextFont::from_font_size(font_size).with_font(ui_fonts.regular.clone()),
+    )
 }
