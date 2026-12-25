@@ -8,6 +8,7 @@ members = [
     "crates/hiraku_engine",
     "crates/hiraku_errors",
     "crates/hiraku_hdp",
+    "crates/hiraku_hson",
     "crates/hiraku_ipc",
     "crates/hiraku_lsp",
     "crates/hiraku_petals",
@@ -56,6 +57,10 @@ version = "0.4.3"
 
 [workspace.dependencies.hiraku-hdp]
 path = "crates/hiraku_hdp"
+version = "0.4.3"
+
+[workspace.dependencies.hiraku-hson]
+path = "crates/hiraku_hson"
 version = "0.4.3"
 
 [workspace.dependencies.hiraku-ipc]
@@ -152,8 +157,8 @@ opt-level = 3
 # compact-unwind offset limit without optimizing the entire dependency graph.
 [profile.test.package]
 hiraku-engine = { opt-level = 1 }
+hiraku-hson = { opt-level = 1 }
 hiraku-script = { opt-level = 1 }
-typst-library = { opt-level = 1 }
 bevy_ui = { opt-level = 1 }
 bevy_ui_widgets = { opt-level = 1 }
 clap_builder = { opt-level = 1 }

@@ -1,0 +1,14 @@
+[package]
+name = "hiraku-hson"
+description = "Hiraku Script Object Notation (HSON) and Binary HSON (BHSON) serialization"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+hiraku-errors.workspace = true
+indexmap = { version = "2.15.0", features = ["serde"] }
+serde = { workspace = true, features = ["rc"] }
+unic-emoji-char = "0.9.0"
+unicode-xid = "0.2.6"
