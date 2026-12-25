@@ -11,8 +11,8 @@ use hiraku_ipc::{
     IpcRuntimeDiagnostic, IpcRuntimeStatus, IpcScrollUnit, IpcSeekOutcome, IpcServer,
     IpcStageCamera3dSnapshot, IpcStageEditCommand, IpcStageInspectElement,
     IpcStageInspectSnapshot, IpcStageInspectTarget, IpcStagePickResult, IpcStageProvenance,
-    RunnerToHost, SharedPixelFormat, SharedSurfaceBackend, SharedSurfaceHandle,
-    generate_auth_token,
+    RunnerToHost, SHARED_SURFACE_SLOTS, SharedPixelFormat, SharedSurfaceBackend,
+    SharedSurfaceHandle, generate_auth_token,
 };
 
 #[test]
@@ -44,7 +44,8 @@ fn endpoint_cli_roundtrip_and_validation() {
 
 #[test]
 fn protocol_serialization_roundtrip() {
-    assert_eq!(IPC_PROTOCOL_VERSION, 4);
+    assert_eq!(IPC_PROTOCOL_VERSION, 5);
+    assert_eq!(SHARED_SURFACE_SLOTS, 3);
     let mut overlay_files = BTreeMap::new();
     overlay_files.insert("scripts/test.hks".to_string(), b"label start\n".to_vec());
     let mut overlay_redirects = BTreeMap::new();
@@ -208,6 +209,10 @@ fn protocol_serialization_roundtrip() {
                 },
                 SharedSurfaceHandle::MacOsIoSurface {
                     iosurface_id: 102,
+                    bytes_per_row: 7680,
+                },
+                SharedSurfaceHandle::MacOsIoSurface {
+                    iosurface_id: 103,
                     bytes_per_row: 7680,
                 },
             ],
@@ -513,24 +518,24 @@ fn accept_timeout_and_full_duplex_clone() {
         let mut client_rx = client;
 
         let sender = thread::spawn(move || {
-            for seq in 0..8u64 {
+            for seq in 0..9u64 {
                 client_tx
                     .send_message(&HostToRunner::AckFrame {
                         surface_generation: 1,
-                        slot: (seq % 2) as u8,
+                        slot: (seq % SHARED_SURFACE_SLOTS as u64) as u8,
                         frame_seq: seq,
                     })
                     .unwrap();
             }
         });
 
-        for seq in 0..8u64 {
+        for seq in 0..9u64 {
             let msg: RunnerToHost = client_rx.recv_message().unwrap();
             assert_eq!(
                 msg,
                 RunnerToHost::FrameReady {
                     generation: 1,
-                    slot: (seq % 2) as u8,
+                    slot: (seq % SHARED_SURFACE_SLOTS as u64) as u8,
                     width: 64,
                     height: 64,
                     frame_seq: seq,
@@ -549,11 +554,11 @@ fn accept_timeout_and_full_duplex_clone() {
     let mut server_rx = server_conn;
 
     let host_sender = thread::spawn(move || {
-        for seq in 0..8u64 {
+        for seq in 0..9u64 {
             server_tx
                 .send_message(&RunnerToHost::FrameReady {
                     generation: 1,
-                    slot: (seq % 2) as u8,
+                    slot: (seq % SHARED_SURFACE_SLOTS as u64) as u8,
                     width: 64,
                     height: 64,
                     frame_seq: seq,
@@ -564,13 +569,13 @@ fn accept_timeout_and_full_duplex_clone() {
         }
     });
 
-    for seq in 0..8u64 {
+    for seq in 0..9u64 {
         let msg: HostToRunner = server_rx.recv_message().unwrap();
         assert_eq!(
             msg,
             HostToRunner::AckFrame {
                 surface_generation: 1,
-                slot: (seq % 2) as u8,
+                slot: (seq % SHARED_SURFACE_SLOTS as u64) as u8,
                 frame_seq: seq,
             }
         );
@@ -604,6 +609,12 @@ fn unix_scm_rights_fd_passing_roundtrip() {
             height: 64,
             format: SharedPixelFormat::Rgba8UnormSrgb,
             slots: [
+                SharedSurfaceHandle::LinuxVulkanExternalFd {
+                    fd_index: 0,
+                    allocation_size: 16384,
+                    memory_type_index: 0,
+                    dedicated: true,
+                },
                 SharedSurfaceHandle::LinuxVulkanExternalFd {
                     fd_index: 0,
                     allocation_size: 16384,
@@ -949,4 +960,25 @@ fn shm_fallback_two_device_pixel_transfer_and_cleanup() {
         !shm_path.exists(),
         "SHM temp file should be cleaned up on drop"
     );
+
+    let triple_shm = ExportedSharedSurface::create_triple_buffered_shm_fallback(
+        &runner_device,
+        width,
+        height,
+        SharedPixelFormat::Rgba8UnormSrgb,
+    )
+    .expect("create triple-buffered SHM surfaces");
+    assert_eq!(triple_shm.len(), SHARED_SURFACE_SLOTS);
+    for s in &triple_shm {
+        assert_eq!(s.backend(), SharedSurfaceBackend::ShmFallback);
+    }
+
+    let triple = ExportedSharedSurface::create_triple_buffered(
+        &runner_device,
+        width,
+        height,
+        SharedPixelFormat::Rgba8UnormSrgb,
+    )
+    .expect("create triple-buffered shared surfaces");
+    assert_eq!(triple.len(), SHARED_SURFACE_SLOTS);
 }

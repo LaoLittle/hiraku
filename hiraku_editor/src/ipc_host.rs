@@ -1,7 +1,7 @@
 //! Native multi-process embedded viewport host (`EngineIpcHostPlugin`).
 //!
 //! Spawns the Hiraku Engine in an isolated headless child process (`--engine-ipc ...`), imports
-//! its double-buffered zero-copy shared GPU textures (`IOSurface` on macOS, DX12 shared handles
+//! its triple-buffered zero-copy shared GPU textures (`IOSurface` on macOS, DX12 shared handles
 //! on Windows, Vulkan external memory FDs on Linux, or SHM fallback) directly into Bevy's
 //! `RenderAssets<GpuImage>`, and exposes the exact same Bevy ECS resource & message surface
 //! (`HirakuCanvas`, `RuntimeControl`, `RuntimeControlStatus`, `Time<SceneClock>`,
@@ -13,7 +13,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{
-    Arc, Mutex, RwLock,
+    Arc, Condvar, Mutex, RwLock,
     atomic::{AtomicBool, AtomicUsize, Ordering},
     mpsc,
 };
@@ -63,8 +63,8 @@ use hiraku_ipc::{
     IpcLogLevel, IpcPointerPhase, IpcRestartState, IpcRuntimeControl, IpcRuntimeDiagnostic,
     IpcRuntimeStatus, IpcScrollUnit, IpcSeekOutcome, IpcServer, IpcStageCamera3dSnapshot,
     IpcStageEditCommand, IpcStageInspectElement, IpcStageInspectSnapshot, IpcStageInspectTarget,
-    IpcStagePickResult, IpcStageProvenance, RunnerToHost, SharedPixelFormat, SharedSurfaceBackend,
-    SharedSurfaceHandle, generate_auth_token, shared_texture_descriptor,
+    IpcStagePickResult, IpcStageProvenance, RunnerToHost, SHARED_SURFACE_SLOTS, SharedPixelFormat,
+    SharedSurfaceBackend, SharedSurfaceHandle, generate_auth_token, shared_texture_descriptor,
 };
 
 use crate::model::EditorProject;
@@ -430,9 +430,9 @@ struct PendingSurfaceImport {
     width: u32,
     height: u32,
     format: SharedPixelFormat,
-    slots: [SharedSurfaceHandle; 2],
+    slots: [SharedSurfaceHandle; SHARED_SURFACE_SLOTS],
     fds: ImportedFds,
-    slot_ids: [AssetId<Image>; 2],
+    slot_ids: [AssetId<Image>; SHARED_SURFACE_SLOTS],
     imported_ready: Arc<AtomicBool>,
     import_error: Arc<Mutex<Option<String>>>,
 }
@@ -465,7 +465,118 @@ struct PendingShmUpload {
     applied_request_id: u64,
 }
 
-#[derive(Default)]
+/// Lightweight background poller that parks on a `Condvar` at 0% CPU when idle and non-blockingly
+/// polls `wgpu::Device::poll(PollType::Poll)` while deferred displayed-slot `AckFrame` fences are
+/// in flight so `wgpu_core` fires `on_submitted_work_done` within sub-millisecond latency without
+/// forcing redundant full-Editor `RequestRedraw` frames.
+struct HostGpuFencePollerInner {
+    device: Mutex<Option<wgpu::Device>>,
+    cvar: Condvar,
+    in_flight: Arc<AtomicUsize>,
+    shutdown: AtomicBool,
+}
+
+#[derive(Clone)]
+struct HostGpuFencePoller {
+    inner: Arc<HostGpuFencePollerInner>,
+}
+
+impl HostGpuFencePoller {
+    fn new(in_flight: Arc<AtomicUsize>) -> Self {
+        Self {
+            inner: Arc::new(HostGpuFencePollerInner {
+                device: Mutex::new(None),
+                cvar: Condvar::new(),
+                in_flight,
+                shutdown: AtomicBool::new(false),
+            }),
+        }
+    }
+
+    fn notify_submitted(&self, device: &wgpu::Device) {
+        if self.inner.shutdown.load(Ordering::Acquire) {
+            return;
+        }
+        let mut guard = match self.inner.device.lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        let should_spawn = guard.is_none();
+        if should_spawn {
+            *guard = Some(device.clone());
+        }
+        drop(guard);
+        if should_spawn {
+            let inner = Arc::clone(&self.inner);
+            let _ = std::thread::Builder::new()
+                .name("hiraku-ipc-host-gpu-poll".into())
+                .spawn(move || run_host_gpu_fence_poller(inner));
+        } else {
+            self.inner.cvar.notify_one();
+        }
+    }
+
+    fn shutdown(&self) {
+        self.inner.shutdown.store(true, Ordering::Release);
+        if let Ok(mut guard) = self.inner.device.lock() {
+            *guard = None;
+        }
+        self.inner.cvar.notify_all();
+    }
+}
+
+fn run_host_gpu_fence_poller(inner: Arc<HostGpuFencePollerInner>) {
+    loop {
+        if inner.shutdown.load(Ordering::Acquire) {
+            return;
+        }
+        let device = {
+            let mut guard = match inner.device.lock() {
+                Ok(g) => g,
+                Err(e) => e.into_inner(),
+            };
+            while !inner.shutdown.load(Ordering::Acquire)
+                && inner.in_flight.load(Ordering::Acquire) == 0
+            {
+                guard = match inner.cvar.wait(guard) {
+                    Ok(g) => g,
+                    Err(e) => e.into_inner(),
+                };
+            }
+            if inner.shutdown.load(Ordering::Acquire) {
+                return;
+            }
+            guard.clone()
+        };
+        let Some(device) = device else {
+            return;
+        };
+        let _ = device.poll(wgpu::PollType::Poll);
+        if inner.in_flight.load(Ordering::Acquire) > 0 && !inner.shutdown.load(Ordering::Acquire) {
+            let guard = match inner.device.lock() {
+                Ok(g) => g,
+                Err(e) => e.into_inner(),
+            };
+            if !inner.shutdown.load(Ordering::Acquire)
+                && inner.in_flight.load(Ordering::Acquire) > 0
+            {
+                let _ = inner.cvar.wait_timeout(guard, Duration::from_micros(500));
+            }
+        }
+    }
+}
+
+struct HostInFlightAckGuard {
+    in_flight: Arc<AtomicUsize>,
+    count: usize,
+}
+
+impl Drop for HostInFlightAckGuard {
+    fn drop(&mut self) {
+        self.in_flight.fetch_sub(self.count, Ordering::AcqRel);
+    }
+}
+
 struct HostRenderBridge {
     pending_imports: Vec<PendingSurfaceImport>,
     pending_shm_syncs: Vec<PendingShmUpload>,
@@ -473,7 +584,25 @@ struct HostRenderBridge {
     shm_sync_errors: Vec<String>,
     pending_gpu_acks: Vec<DeferredGpuAck>,
     in_flight_gpu_acks: Arc<AtomicUsize>,
+    gpu_poller: HostGpuFencePoller,
     retired_generations: Vec<u64>,
+}
+
+impl Default for HostRenderBridge {
+    fn default() -> Self {
+        let in_flight_gpu_acks = Arc::new(AtomicUsize::new(0));
+        let gpu_poller = HostGpuFencePoller::new(Arc::clone(&in_flight_gpu_acks));
+        Self {
+            pending_imports: Vec::new(),
+            pending_shm_syncs: Vec::new(),
+            completed_shm_presentations: Vec::new(),
+            shm_sync_errors: Vec::new(),
+            pending_gpu_acks: Vec::new(),
+            in_flight_gpu_acks,
+            gpu_poller,
+            retired_generations: Vec::new(),
+        }
+    }
 }
 
 #[derive(Resource)]
@@ -484,7 +613,7 @@ struct HostRenderWakerResource(WinitWaker);
 
 #[derive(Resource, Default)]
 struct RenderImportedSurfaces {
-    generations: HashMap<u64, [ImportedSharedSurface; 2]>,
+    generations: HashMap<u64, [ImportedSharedSurface; SHARED_SURFACE_SLOTS]>,
 }
 
 fn import_and_sync_shared_surfaces(
@@ -513,25 +642,30 @@ fn import_and_sync_shared_surfaces(
     let mut finished_any_import = false;
     for req in pending_imports {
         let device = render_device.wgpu_device();
-        let slot0 = ImportedSharedSurface::open_with_imported_fds(
-            device,
-            req.width,
-            req.height,
-            req.format,
-            &req.slots[0],
-            &req.fds,
-        );
-        let slot1 = ImportedSharedSurface::open_with_imported_fds(
-            device,
-            req.width,
-            req.height,
-            req.format,
-            &req.slots[1],
-            &req.fds,
-        );
+        let mut opened = Vec::with_capacity(SHARED_SURFACE_SLOTS);
+        let mut open_err = None;
+        for handle in &req.slots {
+            match ImportedSharedSurface::open_with_imported_fds(
+                device,
+                req.width,
+                req.height,
+                req.format,
+                handle,
+                &req.fds,
+            ) {
+                Ok(surface) => opened.push(surface),
+                Err(err) => {
+                    open_err = Some(err);
+                    break;
+                }
+            }
+        }
 
-        match (slot0, slot1) {
-            (Ok(s0), Ok(s1)) => {
+        match (
+            open_err,
+            <[ImportedSharedSurface; SHARED_SURFACE_SLOTS]>::try_from(opened),
+        ) {
+            (None, Ok(surfaces)) => {
                 let sampler =
                     render_device.create_sampler(&ImageSamplerDescriptor::linear().as_wgpu());
                 let view_desc = TextureViewDescriptor {
@@ -546,7 +680,7 @@ fn import_and_sync_shared_surfaces(
                     req.format,
                 );
 
-                for (slot_id, surface) in [(req.slot_ids[0], &s0), (req.slot_ids[1], &s1)] {
+                for (slot_id, surface) in req.slot_ids.into_iter().zip(surfaces.iter()) {
                     let bevy_tex = BevyTexture::from(surface.texture().clone());
                     let texture_view = bevy_tex.create_view(&view_desc);
                     gpu_images.insert(
@@ -562,11 +696,11 @@ fn import_and_sync_shared_surfaces(
                     );
                 }
 
-                imported.generations.insert(req.generation, [s0, s1]);
+                imported.generations.insert(req.generation, surfaces);
                 req.imported_ready.store(true, Ordering::Release);
                 finished_any_import = true;
             }
-            (Err(err), _) | (_, Err(err)) => {
+            (Some(err), _) => {
                 let msg = format!(
                     "Failed to import shared GPU surface generation {}: {err}",
                     req.generation
@@ -577,6 +711,7 @@ fn import_and_sync_shared_surfaces(
                 }
                 finished_any_import = true;
             }
+            (None, Err(_)) => unreachable!("opened exactly SHARED_SURFACE_SLOTS surfaces"),
         }
     }
     if finished_any_import {
@@ -635,11 +770,13 @@ fn flush_deferred_gpu_acks_with<F>(
     let in_flight = Arc::clone(&bridge.in_flight_gpu_acks);
     let count = batch.len();
     in_flight.fetch_add(count, Ordering::AcqRel);
+    let guard = HostInFlightAckGuard { in_flight, count };
     register_gpu_fence(Box::new(move || {
+        let _guard = guard;
         for deferred in batch {
             deferred.deliver();
         }
-        in_flight.fetch_sub(count, Ordering::AcqRel);
+        drop(_guard);
         poke_winit_loop(&waker);
     }));
 }
@@ -650,15 +787,21 @@ fn flush_deferred_gpu_acks(
     render_device: Res<RenderDevice>,
     render_queue: Res<RenderQueue>,
 ) {
-    // Non-blocking poll so completed GPU fences on Vulkan/DX12 fire promptly in reactive mode.
+    // Non-blocking poll so completed GPU fences fire promptly.
     let _ = render_device.poll(PollType::Poll);
 
-    let Ok(mut guard) = bridge.0.lock() else {
-        return;
+    let poller = {
+        let Ok(mut guard) = bridge.0.lock() else {
+            return;
+        };
+        flush_deferred_gpu_acks_with(&mut guard, Arc::clone(&waker.0), |cb| {
+            render_queue.on_submitted_work_done(cb);
+        });
+        (guard.in_flight_gpu_acks.load(Ordering::Acquire) > 0).then(|| guard.gpu_poller.clone())
     };
-    flush_deferred_gpu_acks_with(&mut guard, Arc::clone(&waker.0), |cb| {
-        render_queue.on_submitted_work_done(cb);
-    });
+    if let Some(poller) = poller {
+        poller.notify_submitted(render_device.wgpu_device());
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1029,7 +1172,7 @@ struct SurfaceGenerationEntry {
     backend: SharedSurfaceBackend,
     width: u32,
     height: u32,
-    handles: [Handle<Image>; 2],
+    handles: [Handle<Image>; SHARED_SURFACE_SLOTS],
     imported_ready: Arc<AtomicBool>,
     import_error: Arc<Mutex<Option<String>>>,
     import_failure_reported: bool,
@@ -1521,21 +1664,22 @@ impl EngineIpcHostState {
     fn resolve_frozen_slot(&self, freeze: Option<&ViewportSeekFreezeState>) -> Option<(u64, u8)> {
         let frozen_id = freeze?.frozen_frame.as_ref()?.id();
         self.generations.iter().find_map(|(&gen_id, entry)| {
-            if entry.handles[0].id() == frozen_id {
-                Some((gen_id, 0))
-            } else if entry.handles[1].id() == frozen_id {
-                Some((gen_id, 1))
-            } else {
-                None
-            }
+            entry
+                .handles
+                .iter()
+                .position(|h| h.id() == frozen_id)
+                .map(|idx| (gen_id, idx as u8))
         })
     }
 
+    /// Returns `true` only when there are deferred displayed-slot ACKs waiting in `MainWorld` that
+    /// have not yet been flushed to `RenderApp::Cleanup` (`flush_deferred_gpu_acks`). Once flushed
+    /// into `in_flight_gpu_acks`, `HostGpuFencePoller` and `on_submitted_work_done` complete them
+    /// asynchronously without spinning full-Editor `RequestRedraw` frames.
     fn has_pending_gpu_acks(&self) -> bool {
-        self.render_bridge.lock().is_ok_and(|bridge| {
-            !bridge.pending_gpu_acks.is_empty()
-                || bridge.in_flight_gpu_acks.load(Ordering::Acquire) > 0
-        })
+        self.render_bridge
+            .lock()
+            .is_ok_and(|bridge| !bridge.pending_gpu_acks.is_empty())
     }
 
     fn defer_displayed_ack(&self, ack: HostToRunner) {
@@ -1678,6 +1822,9 @@ impl EngineIpcHostState {
 
 impl Drop for EngineIpcHostState {
     fn drop(&mut self) {
+        if let Ok(bridge) = self.render_bridge.lock() {
+            bridge.gpu_poller.shutdown();
+        }
         self.shutdown_runner();
     }
 }
@@ -2034,9 +2181,10 @@ fn poll_engine_process_and_ipc(
                     );
                     *cur_backend = backend;
                 }
-                let h0 = images.add(make_imported_slot_placeholder(width, height, format));
-                let h1 = images.add(make_imported_slot_placeholder(width, height, format));
-                let slot_ids = [h0.id(), h1.id()];
+                let handles: [Handle<Image>; SHARED_SURFACE_SLOTS] = std::array::from_fn(|_| {
+                    images.add(make_imported_slot_placeholder(width, height, format))
+                });
+                let slot_ids = std::array::from_fn(|i| handles[i].id());
                 let imported_ready = Arc::new(AtomicBool::new(false));
                 let import_error = Arc::new(Mutex::new(None));
 
@@ -2046,7 +2194,7 @@ fn poll_engine_process_and_ipc(
                         backend,
                         width,
                         height,
-                        handles: [h0, h1],
+                        handles,
                         imported_ready: Arc::clone(&imported_ready),
                         import_error: Arc::clone(&import_error),
                         import_failure_reported: false,
@@ -2077,7 +2225,7 @@ fn poll_engine_process_and_ipc(
                 project_epoch,
                 applied_request_id,
             } => {
-                if slot >= 2 {
+                if usize::from(slot) >= SHARED_SURFACE_SLOTS {
                     bevy::log::warn!("Ignoring FrameReady with invalid slot index {slot}");
                     continue;
                 }
@@ -3650,6 +3798,97 @@ mod tests {
         assert!(tracker.on_frame_ready(mk(2, 0, 4), false).is_empty());
         let (_presented, ack) = tracker.present_pending_frame().expect("re-present same lease");
         assert_eq!(ack, None);
+
+        // Triple-buffer rotation across slots 0 -> 1 -> 2 -> 0:
+        assert!(tracker.on_frame_ready(mk(2, 1, 5), false).is_empty());
+        let (_, ack) = tracker.present_pending_frame().expect("present slot 1");
+        assert_eq!(
+            ack,
+            Some(HostToRunner::AckFrame {
+                surface_generation: 2,
+                slot: 0,
+                frame_seq: 4,
+            })
+        );
+        assert!(tracker.on_frame_ready(mk(2, 2, 6), false).is_empty());
+        let (_, ack) = tracker.present_pending_frame().expect("present slot 2");
+        assert_eq!(
+            ack,
+            Some(HostToRunner::AckFrame {
+                surface_generation: 2,
+                slot: 1,
+                frame_seq: 5,
+            })
+        );
+        // Pin slot 2 during seek freeze and verify slots 0 and 1 are discarded & ACKed immediately.
+        assert_eq!(
+            tracker.sync_freeze_and_seek(true, true, Some((2, 2))),
+            SyncFreezeAcks::default()
+        );
+        assert_eq!(
+            tracker.on_frame_ready(mk(2, 0, 7), true),
+            vec![HostToRunner::AckFrame {
+                surface_generation: 2,
+                slot: 0,
+                frame_seq: 7,
+            }]
+        );
+        assert_eq!(
+            tracker.on_frame_ready(mk(2, 1, 8), true),
+            vec![HostToRunner::AckFrame {
+                surface_generation: 2,
+                slot: 1,
+                frame_seq: 8,
+            }]
+        );
+    }
+
+    #[test]
+    fn has_pending_gpu_acks_only_requests_redraw_for_unflushed_acks() {
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, bevy::asset::AssetPlugin::default()))
+            .init_asset::<Image>()
+            .add_message::<RequestRedraw>();
+
+        let mut cfg = EngineIpcHostConfig::new(std::env::temp_dir(), None, false);
+        cfg.auto_spawn = false;
+        app.add_plugins(EngineIpcHostPlugin::with_config(cfg));
+
+        let host = app.world().resource::<EngineIpcHostState>();
+        assert!(!host.has_pending_gpu_acks());
+
+        let (tx, _rx) = mpsc::channel::<HostToRunner>();
+        let sink: DeferredAckSink = Arc::new(Mutex::new(Some(tx)));
+        {
+            let mut bridge = host.render_bridge.lock().expect("lock bridge");
+            bridge.pending_gpu_acks.push(DeferredGpuAck {
+                ack: HostToRunner::AckFrame {
+                    surface_generation: 1,
+                    slot: 2,
+                    frame_seq: 3,
+                },
+                sink,
+            });
+        }
+        assert!(
+            host.has_pending_gpu_acks(),
+            "unflushed pending_gpu_acks must request RenderApp redraw"
+        );
+
+        let waker: WinitWaker = Arc::new(Mutex::new(None));
+        let mut held_cb: Option<Box<dyn FnOnce() + Send + 'static>> = None;
+        {
+            let mut bridge = host.render_bridge.lock().expect("lock bridge");
+            flush_deferred_gpu_acks_with(&mut bridge, waker, |cb| {
+                held_cb = Some(cb);
+            });
+            assert_eq!(bridge.in_flight_gpu_acks.load(Ordering::Acquire), 1);
+        }
+        assert!(
+            !host.has_pending_gpu_acks(),
+            "already-registered in_flight_gpu_acks must NOT spin redundant Host RequestRedraw frames"
+        );
+        held_cb.take().expect("fence cb")();
     }
 
     #[test]
@@ -3881,9 +4120,10 @@ mod tests {
             crate::ui::viewport::ViewportPlugin,
         ));
 
-        let (slot0_handle, slot1_handle) = {
+        let (slot0_handle, slot1_handle, slot2_handle) = {
             let mut images = app.world_mut().resource_mut::<Assets<Image>>();
             (
+                images.add(make_placeholder_canvas_image()),
                 images.add(make_placeholder_canvas_image()),
                 images.add(make_placeholder_canvas_image()),
             )
@@ -3907,7 +4147,11 @@ mod tests {
                     backend: SharedSurfaceBackend::MacOsIoSurface,
                     width: 1280,
                     height: 720,
-                    handles: [slot0_handle.clone(), slot1_handle.clone()],
+                    handles: [
+                        slot0_handle.clone(),
+                        slot1_handle.clone(),
+                        slot2_handle.clone(),
+                    ],
                     imported_ready: Arc::new(AtomicBool::new(true)),
                     import_error: Arc::new(Mutex::new(None)),
                     import_failure_reported: false,
@@ -3916,7 +4160,7 @@ mod tests {
             host.frame_acks.on_frame_ready(
                 PendingFrame {
                     generation: 1,
-                    slot: 1,
+                    slot: 2,
                     width: 1280,
                     height: 720,
                     frame_seq: 1,
@@ -3927,17 +4171,17 @@ mod tests {
             );
         }
 
-        // A single Update tick must both present slot 1 onto HirakuCanvas AND sync ImageNode to
-        // slot 1 before RenderApp runs.
+        // A single Update tick must both present slot 2 onto HirakuCanvas AND sync ImageNode to
+        // slot 2 before RenderApp runs.
         app.update();
 
-        assert_eq!(app.world().resource::<HirakuCanvas>().image, slot1_handle);
+        assert_eq!(app.world().resource::<HirakuCanvas>().image, slot2_handle);
         let image_node = app
             .world()
             .entity(img_entity)
             .get::<ImageNode>()
             .expect("ImageNode");
-        assert_eq!(image_node.image, slot1_handle);
+        assert_eq!(image_node.image, slot2_handle);
     }
 
     #[test]
@@ -4004,9 +4248,11 @@ mod tests {
         cfg.auto_spawn = false;
         app.add_plugins(EngineIpcHostPlugin::with_config(cfg));
 
-        let (gen1_s0, gen1_s1, gen2_s0, gen2_s1) = {
+        let (gen1_s0, gen1_s1, gen1_s2, gen2_s0, gen2_s1, gen2_s2) = {
             let mut images = app.world_mut().resource_mut::<Assets<Image>>();
             (
+                images.add(make_placeholder_canvas_image()),
+                images.add(make_placeholder_canvas_image()),
                 images.add(make_placeholder_canvas_image()),
                 images.add(make_placeholder_canvas_image()),
                 images.add(make_placeholder_canvas_image()),
@@ -4022,7 +4268,7 @@ mod tests {
                     backend: SharedSurfaceBackend::MacOsIoSurface,
                     width: 1280,
                     height: 720,
-                    handles: [gen1_s0.clone(), gen1_s1.clone()],
+                    handles: [gen1_s0.clone(), gen1_s1.clone(), gen1_s2.clone()],
                     imported_ready: Arc::new(AtomicBool::new(true)),
                     import_error: Arc::new(Mutex::new(None)),
                     import_failure_reported: false,
@@ -4034,17 +4280,17 @@ mod tests {
                     backend: SharedSurfaceBackend::MacOsIoSurface,
                     width: 1920,
                     height: 1080,
-                    handles: [gen2_s0.clone(), gen2_s1.clone()],
+                    handles: [gen2_s0.clone(), gen2_s1.clone(), gen2_s2.clone()],
                     imported_ready: Arc::new(AtomicBool::new(true)),
                     import_error: Arc::new(Mutex::new(None)),
                     import_failure_reported: false,
                 },
             );
-            // Gen 1 slot 0 (1280x720) was pinned by freeze, and Gen 2 slot 1 (1920x1080) was
+            // Gen 1 slot 2 (1280x720) was pinned by freeze, and Gen 2 slot 1 (1920x1080) was
             // subsequently promoted to displayed during Phase 3 settle.
             host.frame_acks.pinned_freeze = Some(SlotLease {
                 generation: 1,
-                slot: 0,
+                slot: 2,
                 frame_seq: 1,
             });
             host.frame_acks.displayed = Some(SlotLease {
@@ -4060,15 +4306,15 @@ mod tests {
         }
         {
             let mut freeze = app.world_mut().resource_mut::<ViewportSeekFreezeState>();
-            freeze.frozen_frame = Some(gen1_s0.clone());
+            freeze.frozen_frame = Some(gen1_s2.clone());
             freeze.awaiting_seek_finish = true;
         }
 
-        // Rapid re-seek restores pinned Gen 1 slot 0 -> both canvas.image AND canvas.size must match 1280x720!
+        // Rapid re-seek restores pinned Gen 1 slot 2 -> both canvas.image AND canvas.size must match 1280x720!
         app.update();
 
         let canvas = app.world().resource::<HirakuCanvas>();
-        assert_eq!(canvas.image, gen1_s0);
+        assert_eq!(canvas.image, gen1_s2);
         assert_eq!(canvas.size, UVec2::new(1280, 720));
     }
 
@@ -4252,9 +4498,10 @@ mod tests {
         cfg.auto_spawn = false;
         app.add_plugins(EngineIpcHostPlugin::with_config(cfg));
 
-        let (slot0_handle, slot1_handle) = {
+        let (slot0_handle, slot1_handle, slot2_handle) = {
             let mut images = app.world_mut().resource_mut::<Assets<Image>>();
             (
+                images.add(make_placeholder_canvas_image()),
                 images.add(make_placeholder_canvas_image()),
                 images.add(make_placeholder_canvas_image()),
             )
@@ -4274,7 +4521,11 @@ mod tests {
                     backend: SharedSurfaceBackend::MacOsIoSurface,
                     width: 1920,
                     height: 1080,
-                    handles: [slot0_handle.clone(), slot1_handle.clone()],
+                    handles: [
+                        slot0_handle.clone(),
+                        slot1_handle.clone(),
+                        slot2_handle.clone(),
+                    ],
                     imported_ready: Arc::new(AtomicBool::new(true)),
                     import_error: Arc::new(Mutex::new(None)),
                     import_failure_reported: false,
@@ -4532,9 +4783,10 @@ mod tests {
         cfg.auto_spawn = false;
         app.add_plugins(EngineIpcHostPlugin::with_config(cfg));
 
-        let (slot0_handle, slot1_handle) = {
+        let (slot0_handle, slot1_handle, slot2_handle) = {
             let mut images = app.world_mut().resource_mut::<Assets<Image>>();
             (
+                images.add(make_placeholder_canvas_image()),
                 images.add(make_placeholder_canvas_image()),
                 images.add(make_placeholder_canvas_image()),
             )
@@ -4553,7 +4805,11 @@ mod tests {
                     backend: SharedSurfaceBackend::MacOsIoSurface,
                     width: 1920,
                     height: 1080,
-                    handles: [slot0_handle.clone(), slot1_handle.clone()],
+                    handles: [
+                        slot0_handle.clone(),
+                        slot1_handle.clone(),
+                        slot2_handle.clone(),
+                    ],
                     imported_ready: Arc::new(AtomicBool::new(true)),
                     import_error: Arc::new(Mutex::new(None)),
                     import_failure_reported: false,
@@ -4892,9 +5148,22 @@ mod tests {
         cfg.auto_spawn = false;
         app.add_plugins(EngineIpcHostPlugin::with_config(cfg));
 
-        let (gen1_s0, gen1_s1, gen2_s0, gen2_s1, gen3_s0, gen3_s1) = {
+        let (
+            gen1_s0,
+            gen1_s1,
+            gen1_s2,
+            gen2_s0,
+            gen2_s1,
+            gen2_s2,
+            gen3_s0,
+            gen3_s1,
+            gen3_s2,
+        ) = {
             let mut images = app.world_mut().resource_mut::<Assets<Image>>();
             (
+                images.add(make_placeholder_canvas_image()),
+                images.add(make_placeholder_canvas_image()),
+                images.add(make_placeholder_canvas_image()),
                 images.add(make_placeholder_canvas_image()),
                 images.add(make_placeholder_canvas_image()),
                 images.add(make_placeholder_canvas_image()),
@@ -4918,7 +5187,7 @@ mod tests {
                     backend: SharedSurfaceBackend::MacOsIoSurface,
                     width: 640,
                     height: 360,
-                    handles: [gen1_s0, gen1_s1],
+                    handles: [gen1_s0, gen1_s1, gen1_s2],
                     imported_ready: Arc::new(AtomicBool::new(false)),
                     import_error: Arc::new(Mutex::new(Some(
                         "IOSurfaceLookup returned NULL".into(),
@@ -4974,7 +5243,7 @@ mod tests {
                     backend: SharedSurfaceBackend::ShmFallback,
                     width: 640,
                     height: 360,
-                    handles: [gen2_s0.clone(), gen2_s1],
+                    handles: [gen2_s0.clone(), gen2_s1, gen2_s2],
                     imported_ready: Arc::new(AtomicBool::new(true)),
                     import_error: Arc::new(Mutex::new(None)),
                     import_failure_reported: false,
@@ -5026,7 +5295,7 @@ mod tests {
                     backend: SharedSurfaceBackend::ShmFallback,
                     width: 640,
                     height: 360,
-                    handles: [gen3_s0, gen3_s1],
+                    handles: [gen3_s0, gen3_s1, gen3_s2],
                     imported_ready: Arc::new(AtomicBool::new(false)),
                     import_error: Arc::new(Mutex::new(Some("shm segment mapping failed".into()))),
                     import_failure_reported: false,

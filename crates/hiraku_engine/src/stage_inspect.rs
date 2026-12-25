@@ -1337,8 +1337,33 @@ fn resolve_character_unscaled_local_bounds(
 fn sync_stage_inspect_snapshot(
     ctx: StageInspectContext,
     overrides: Res<StageOverrideState>,
+    host_pause: Option<Res<HostPauseState>>,
+    runtime_status: Option<Res<crate::runtime_control::RuntimeControlStatus>>,
+    mut stage_commands: MessageReader<StageEditCommand>,
     mut snapshot: ResMut<StageInspectSnapshot>,
 ) {
+    // Always drain incoming commands so the reader cursor stays in sync across frames.
+    let has_stage_commands = stage_commands.read().count() > 0;
+    let live_unpaused = host_pause.as_deref().is_some_and(|hp| !hp.paused);
+    let runtime_transitioning = runtime_status.as_deref().is_some_and(|s| {
+        s.seeking
+            || s.settling
+            || matches!(
+                s.restart,
+                crate::runtime_control::RestartState::Compiling
+                    | crate::runtime_control::RestartState::Applying
+            )
+    });
+    if live_unpaused
+        && snapshot.revision > 0
+        && !runtime_transitioning
+        && !has_stage_commands
+        && !overrides.is_changed()
+        && overrides.pending_picks.is_empty()
+    {
+        return;
+    }
+
     let canvas_u32 = ctx
         .canvas
         .as_ref()
@@ -3039,6 +3064,7 @@ mod tests {
             .init_resource::<crate::ui::OverlayUiState>()
             .init_resource::<crate::scene::SceneChoiceState>();
         install(&mut app);
+        app.world_mut().resource_mut::<HostPauseState>().paused = true;
 
         // Spawn an invisible (alpha = 0.0) background picture + active modal ScreenUi root!
         let modal_root = app.world_mut().spawn_empty().id();
@@ -3339,5 +3365,201 @@ mod tests {
                 .is_empty(),
             "StageOverrideState::clear_all() must purge pending_picks"
         );
+    }
+
+    #[test]
+    fn live_play_skips_snapshot_rebuild_until_paused_or_pick_command() {
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, bevy::asset::AssetPlugin::default()))
+            .init_asset::<Image>()
+            .init_asset::<AtlasSource>()
+            .add_message::<bevy::window::RequestRedraw>()
+            .insert_resource(HirakuCanvas {
+                image: Handle::default(),
+                size: UVec2::new(1920, 1080),
+            })
+            .init_resource::<SceneSharedState>()
+            .init_resource::<StageState>();
+        install(&mut app);
+
+        {
+            let mut shared = app.world_mut().resource_mut::<SceneSharedState>();
+            crate::scene::pictures::apply_picture_command(
+                &mut shared.0.pictures,
+                crate::scene::pictures::PictureCommand::Show {
+                    ease: Default::default(),
+                    view: PictureView::Scene,
+                    dissolve: None,
+                    post_process: None,
+                    blend_mode: Default::default(),
+                    shader: None,
+                    video: None,
+                    replace: false,
+                    screen_space: false,
+                    size: Some([400.0, 400.0]),
+                    slice: None,
+                    color: None,
+                    id: "prop".into(),
+                    path: "prop.png".into(),
+                    rect: None,
+                    position: [50.0, 50.0],
+                    scale: [1.0, 1.0],
+                    rotation: 0.0,
+                    layer: 5.0,
+                    seconds: 0.0,
+                },
+            )
+            .unwrap();
+        }
+        let prop_entity = app
+            .world_mut()
+            .spawn((
+                PictureEntity("prop".into()),
+                WorldSprite::from_color(Color::WHITE, Vec2::splat(400.0)),
+                Transform::from_xyz(0.0, 0.0, 5.0),
+            ))
+            .id();
+
+        // 1. First frame after boot (`revision == 0`) always populates initial snapshot even when unpaused.
+        assert!(!app.world().resource::<HostPauseState>().paused);
+        app.update();
+        let initial_rev = {
+            let snap = app.world().resource::<StageInspectSnapshot>();
+            assert!(snap.revision > 0);
+            let elem = snap
+                .find(&StageInspectTarget::Picture { id: "prop".into() })
+                .expect("initial prop element");
+            assert!((elem.position_norm[0] - 0.5).abs() < 1e-4);
+            snap.revision
+        };
+
+        // 2. Live Play (`HostPauseState { paused: false }`): animating/moving scene actors must NOT
+        //    rebuild `StageInspectSnapshot` or bump `revision`.
+        app.world_mut()
+            .resource_mut::<SceneSharedState>()
+            .0
+            .pictures
+            .get_mut("prop")
+            .unwrap()
+            .position = [75.0, 50.0];
+        app.world_mut()
+            .get_mut::<Transform>(prop_entity)
+            .unwrap()
+            .translation
+            .x = 480.0;
+        app.update();
+        {
+            let snap = app.world().resource::<StageInspectSnapshot>();
+            assert_eq!(
+                snap.revision, initial_rev,
+                "live Play must skip StageInspectSnapshot rebuild and not bump revision"
+            );
+            let elem = snap
+                .find(&StageInspectTarget::Picture { id: "prop".into() })
+                .unwrap();
+            assert!(
+                (elem.position_norm[0] - 0.5).abs() < 1e-4,
+                "snapshot must remain untouched during live Play"
+            );
+        }
+
+        // 3. Flipping `HostPauseState.paused = true` immediately refreshes `StageInspectSnapshot`
+        //    and bumps `revision` on the very first paused frame.
+        app.world_mut().resource_mut::<HostPauseState>().paused = true;
+        app.update();
+        let paused_rev = {
+            let snap = app.world().resource::<StageInspectSnapshot>();
+            assert!(
+                snap.revision > initial_rev,
+                "pausing must immediately refresh StageInspectSnapshot and bump revision"
+            );
+            let elem = snap
+                .find(&StageInspectTarget::Picture { id: "prop".into() })
+                .unwrap();
+            assert!(
+                (elem.position_norm[0] - 0.75).abs() < 1e-4,
+                "paused snapshot must immediately reflect latest moved position"
+            );
+            snap.revision
+        };
+
+        // 4. Resuming Live Play skips rebuilds again until an explicit `PickAt` command arrives.
+        app.world_mut().resource_mut::<HostPauseState>().paused = false;
+        app.world_mut()
+            .resource_mut::<SceneSharedState>()
+            .0
+            .pictures
+            .get_mut("prop")
+            .unwrap()
+            .position = [20.0, 50.0];
+        app.world_mut()
+            .get_mut::<Transform>(prop_entity)
+            .unwrap()
+            .translation
+            .x = -576.0;
+        app.update();
+        assert_eq!(
+            app.world().resource::<StageInspectSnapshot>().revision,
+            paused_rev,
+            "resuming live Play must skip snapshot rebuild again"
+        );
+
+        // Sending `StageEditCommand::PickAt` forces an immediate snapshot refresh even while unpaused.
+        app.world_mut().write_message(StageEditCommand::PickAt {
+            request_id: 42,
+            uv: [0.2, 0.5],
+        });
+        app.update();
+        {
+            let snap = app.world().resource::<StageInspectSnapshot>();
+            assert!(
+                snap.revision > paused_rev,
+                "PickAt command must immediately refresh StageInspectSnapshot and bump revision"
+            );
+            let elem = snap
+                .find(&StageInspectTarget::Picture { id: "prop".into() })
+                .unwrap();
+            assert!((elem.position_norm[0] - 0.2).abs() < 1e-4);
+        }
+        let mut cursor = MessageCursor::<StagePickResult>::default();
+        let picks: Vec<StagePickResult> = cursor
+            .read(app.world().resource::<Messages<StagePickResult>>())
+            .cloned()
+            .collect();
+        assert_eq!(
+            picks,
+            vec![StagePickResult {
+                request_id: 42,
+                hit: Some(StageInspectTarget::Picture { id: "prop".into() }),
+            }]
+        );
+
+        // 5. Backward compatibility: when `HostPauseState` is absent (`None`), snapshots update normally.
+        app.world_mut().remove_resource::<HostPauseState>();
+        let rev_before_remove = app.world().resource::<StageInspectSnapshot>().revision;
+        app.world_mut()
+            .resource_mut::<SceneSharedState>()
+            .0
+            .pictures
+            .get_mut("prop")
+            .unwrap()
+            .position = [60.0, 50.0];
+        app.world_mut()
+            .get_mut::<Transform>(prop_entity)
+            .unwrap()
+            .translation
+            .x = 192.0;
+        app.update();
+        {
+            let snap = app.world().resource::<StageInspectSnapshot>();
+            assert!(
+                snap.revision > rev_before_remove,
+                "missing HostPauseState must remain backward-compatible and rebuild snapshot"
+            );
+            let elem = snap
+                .find(&StageInspectTarget::Picture { id: "prop".into() })
+                .unwrap();
+            assert!((elem.position_norm[0] - 0.6).abs() < 1e-4);
+        }
     }
 }

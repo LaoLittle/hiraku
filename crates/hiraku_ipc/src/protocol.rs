@@ -6,7 +6,10 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 /// Wire protocol version verified during the initial [`HostToRunner::Hello`] handshake.
-pub const IPC_PROTOCOL_VERSION: u32 = 4;
+pub const IPC_PROTOCOL_VERSION: u32 = 5;
+
+/// Number of shared GPU surface slots per [`RunnerToHost::SurfaceSet`] generation (triple-buffered).
+pub const SHARED_SURFACE_SLOTS: usize = 3;
 
 /// Messages sent from the Editor host process to the headless Engine runner process.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -139,18 +142,18 @@ pub enum RunnerToHost {
         error: String,
         diagnostics: Vec<IpcRuntimeDiagnostic>,
     },
-    /// Announces a newly allocated double-buffered shared GPU surface pair.
+    /// Announces a newly allocated triple-buffered shared GPU surface set.
     ///
-    /// On Linux with [`SharedSurfaceBackend::LinuxVulkanExternalFd`], the two external memory
+    /// On Linux with [`SharedSurfaceBackend::LinuxVulkanExternalFd`], the three external memory
     /// file descriptors are attached to this message via Unix `SCM_RIGHTS` in slot index order.
     SurfaceSet {
         generation: u64,
         width: u32,
         height: u32,
         format: SharedPixelFormat,
-        slots: [SharedSurfaceHandle; 2],
+        slots: [SharedSurfaceHandle; SHARED_SURFACE_SLOTS],
     },
-    /// Signals that `slot` (`0` or `1`) of `generation` contains a completed frame.
+    /// Signals that `slot` (`0..SHARED_SURFACE_SLOTS`) of `generation` contains a completed frame.
     FrameReady {
         generation: u64,
         slot: u8,

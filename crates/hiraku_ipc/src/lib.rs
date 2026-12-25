@@ -12,7 +12,8 @@ pub use protocol::{
     IpcRuntimeControl, IpcRuntimeDiagnostic, IpcRuntimeStatus, IpcScrollUnit, IpcSeekOutcome,
     IpcStageCamera3dSnapshot, IpcStageEditCommand, IpcStageInspectElement,
     IpcStageInspectSnapshot, IpcStageInspectTarget, IpcStagePickResult, IpcStageProvenance,
-    RunnerToHost, SharedPixelFormat, SharedSurfaceBackend, SharedSurfaceHandle,
+    RunnerToHost, SHARED_SURFACE_SLOTS, SharedPixelFormat, SharedSurfaceBackend,
+    SharedSurfaceHandle,
 };
 pub use shared_surface::{
     ExportedSharedSurface, ImportedSharedSurface, SHARED_TEXTURE_USAGES, detect_preferred_backend,

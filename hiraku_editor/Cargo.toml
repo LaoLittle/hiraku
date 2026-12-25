@@ -37,6 +37,7 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 hiraku-ipc.workspace = true
+hiraku-storage.workspace = true
 hiraku-tools.workspace = true
 hiraku-uastc.workspace = true
 wgpu = "30.0.2"

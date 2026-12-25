@@ -2,18 +2,19 @@
 //!
 //! Runs `hiraku_engine` in an isolated OS process with no OS window, Editor UI, Hub, LSP, or
 //! Node Graph. Renders `HirakuCanvas` offscreen and performs a zero-copy GPU-to-GPU blit into a
-//! double-buffered `hiraku_ipc::ExportedSharedSurface` pair (`IOSurface` on macOS, DX12 shared
+//! triple-buffered `hiraku_ipc::ExportedSharedSurface` set (`IOSurface` on macOS, DX12 shared
 //! handle on Windows, Vulkan external FD + `SCM_RIGHTS` on Linux, or `ShmFallback` on software
 //! adapters), notifying the Editor Host over local IPC.
 
 #![cfg(not(target_arch = "wasm32"))]
 
+use std::collections::VecDeque;
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::{
     Arc, Condvar, Mutex,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
     mpsc,
 };
 use std::time::{Duration, Instant};
@@ -53,7 +54,7 @@ use hiraku_ipc::{
     IpcRuntimeDiagnostic, IpcRuntimeStatus, IpcScrollUnit, IpcSeekOutcome,
     IpcStageCamera3dSnapshot, IpcStageEditCommand, IpcStageInspectElement,
     IpcStageInspectSnapshot, IpcStageInspectTarget, IpcStagePickResult, IpcStageProvenance,
-    RunnerToHost, SharedPixelFormat, detect_preferred_backend,
+    RunnerToHost, SHARED_SURFACE_SLOTS, SharedPixelFormat, detect_preferred_backend,
 };
 
 /// Command-line launch arguments for headless Engine Runner mode.
@@ -99,12 +100,12 @@ impl IpcWriter {
     fn send_surface_set(
         &self,
         msg: &RunnerToHost,
-        slots: &[ExportedSharedSurface; 2],
+        slots: &[ExportedSharedSurface; SHARED_SURFACE_SLOTS],
     ) -> Result<(), IpcError> {
         let mut guard = self.conn.lock().map_err(|_| IpcError::Disconnected)?;
         let res = std::cfg_select! {
             unix => {{
-                let mut fds = Vec::with_capacity(2);
+                let mut fds = Vec::with_capacity(SHARED_SURFACE_SLOTS);
                 for slot in slots {
                     if let Some(fd) = slot.export_raw_fd() {
                         fds.push(fd);
@@ -153,9 +154,9 @@ fn export_retry_backoff(consecutive_failures: u32) -> Duration {
 #[derive(Default)]
 struct SharedAckState {
     generation: u64,
-    slots: [SlotLease; 2],
+    slots: [SlotLease; SHARED_SURFACE_SLOTS],
     next_preferred_slot: usize,
-    /// Set only when publishing was deferred because both slots were in-flight.
+    /// Set only when publishing was deferred because all slots were in-flight.
     pending_redraw: bool,
     /// Separate bounded backoff for GPU poll / SHM sync / IPC send failures so paused
     /// runners sleep instead of spinning on persistent export errors.
@@ -178,9 +179,9 @@ impl SharedAckState {
         if generation == 0 || generation != self.generation {
             return None;
         }
-        let preferred = self.next_preferred_slot % 2;
-        [preferred, 1 - preferred]
-            .into_iter()
+        let preferred = self.next_preferred_slot % SHARED_SURFACE_SLOTS;
+        (0..SHARED_SURFACE_SLOTS)
+            .map(|offset| (preferred + offset) % SHARED_SURFACE_SLOTS)
             .find(|&slot| self.slots[slot] == SlotLease::Free)
     }
 
@@ -193,7 +194,7 @@ impl SharedAckState {
             return false;
         }
         self.slots[slot] = SlotLease::InFlight { frame_seq };
-        self.next_preferred_slot = 1 - slot;
+        self.next_preferred_slot = (slot + 1) % SHARED_SURFACE_SLOTS;
         self.pending_redraw = false;
         self.export_retry_after = None;
         self.consecutive_export_failures = 0;
@@ -332,12 +333,266 @@ impl WakeSignal {
 }
 
 const MAX_SURFACE_RECREATE_ATTEMPTS: u32 = 3;
+const PLAY_FRAME_INTERVAL: Duration = Duration::from_millis(16);
 
 #[derive(Default)]
 struct SharedSurfaceRecoveryState {
     failed_generation: u64,
     force_shm_fallback: bool,
     recreate_attempts: u32,
+}
+
+/// Lightweight background poller that sleeps on a `Condvar` at 0% CPU when idle and non-blockingly
+/// polls `wgpu::Device::poll(PollType::Poll)` while zero-copy GPU copy callbacks are in flight so
+/// `wgpu_core` fires `on_submitted_work_done` within sub-millisecond latency without stalling
+/// `RenderApp` or waiting for the next 16ms/50ms `MainWorld` tick.
+struct GpuFencePollerInner {
+    device: Mutex<Option<wgpu::Device>>,
+    cvar: Condvar,
+    in_flight: Arc<AtomicUsize>,
+    shutdown: AtomicBool,
+}
+
+#[derive(Clone)]
+struct GpuFencePoller {
+    inner: Arc<GpuFencePollerInner>,
+}
+
+impl GpuFencePoller {
+    fn new(in_flight: Arc<AtomicUsize>) -> Self {
+        Self {
+            inner: Arc::new(GpuFencePollerInner {
+                device: Mutex::new(None),
+                cvar: Condvar::new(),
+                in_flight,
+                shutdown: AtomicBool::new(false),
+            }),
+        }
+    }
+
+    fn notify_submitted(&self, device: &wgpu::Device) {
+        if self.inner.shutdown.load(Ordering::Acquire) {
+            return;
+        }
+        let mut guard = match self.inner.device.lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        let should_spawn = guard.is_none();
+        if should_spawn {
+            *guard = Some(device.clone());
+        }
+        drop(guard);
+        if should_spawn {
+            let inner = Arc::clone(&self.inner);
+            let _ = std::thread::Builder::new()
+                .name("hiraku-ipc-runner-gpu-poll".into())
+                .spawn(move || run_runner_gpu_fence_poller(inner));
+        } else {
+            self.inner.cvar.notify_one();
+        }
+    }
+
+    fn shutdown(&self) {
+        self.inner.shutdown.store(true, Ordering::Release);
+        if let Ok(mut guard) = self.inner.device.lock() {
+            *guard = None;
+        }
+        self.inner.cvar.notify_all();
+    }
+}
+
+fn run_runner_gpu_fence_poller(inner: Arc<GpuFencePollerInner>) {
+    loop {
+        if inner.shutdown.load(Ordering::Acquire) {
+            return;
+        }
+        let device = {
+            let mut guard = match inner.device.lock() {
+                Ok(g) => g,
+                Err(e) => e.into_inner(),
+            };
+            while !inner.shutdown.load(Ordering::Acquire)
+                && inner.in_flight.load(Ordering::Acquire) == 0
+            {
+                guard = match inner.cvar.wait(guard) {
+                    Ok(g) => g,
+                    Err(e) => e.into_inner(),
+                };
+            }
+            if inner.shutdown.load(Ordering::Acquire) {
+                return;
+            }
+            guard.clone()
+        };
+        let Some(device) = device else {
+            return;
+        };
+        let _ = device.poll(wgpu::PollType::Poll);
+        if inner.in_flight.load(Ordering::Acquire) > 0 && !inner.shutdown.load(Ordering::Acquire) {
+            let guard = match inner.device.lock() {
+                Ok(g) => g,
+                Err(e) => e.into_inner(),
+            };
+            if !inner.shutdown.load(Ordering::Acquire)
+                && inner.in_flight.load(Ordering::Acquire) > 0
+            {
+                let _ = inner.cvar.wait_timeout(guard, Duration::from_micros(500));
+            }
+        }
+    }
+}
+
+enum ZeroCopyTicketState {
+    Pending,
+    Ready(RunnerToHost),
+    Cancelled,
+}
+
+/// Enforces strict FIFO socket delivery order across asynchronous zero-copy
+/// `on_submitted_work_done` callbacks even if `RenderApp` and `GpuFencePoller` poll concurrently.
+#[derive(Default)]
+struct ZeroCopyPublishQueue {
+    next_ticket: u64,
+    entries: VecDeque<(u64, ZeroCopyTicketState)>,
+}
+
+impl ZeroCopyPublishQueue {
+    fn reserve_ticket(&mut self) -> u64 {
+        let ticket = self.next_ticket;
+        self.next_ticket = self.next_ticket.wrapping_add(1);
+        self.entries.push_back((ticket, ZeroCopyTicketState::Pending));
+        ticket
+    }
+
+    fn complete_ticket(&mut self, ticket: u64, msg: RunnerToHost) -> Vec<RunnerToHost> {
+        if let Some((_, slot_state)) = self.entries.iter_mut().find(|(t, _)| *t == ticket) {
+            *slot_state = ZeroCopyTicketState::Ready(msg);
+        }
+        self.drain_ready()
+    }
+
+    fn cancel_ticket(&mut self, ticket: u64) -> Vec<RunnerToHost> {
+        if let Some((_, slot_state)) = self.entries.iter_mut().find(|(t, _)| *t == ticket)
+            && matches!(slot_state, ZeroCopyTicketState::Pending)
+        {
+            *slot_state = ZeroCopyTicketState::Cancelled;
+        }
+        self.drain_ready()
+    }
+
+    fn drain_ready(&mut self) -> Vec<RunnerToHost> {
+        let mut ready = Vec::new();
+        while let Some((_, front)) = self.entries.front() {
+            match front {
+                ZeroCopyTicketState::Pending => break,
+                ZeroCopyTicketState::Ready(_) => {
+                    if let Some((_, ZeroCopyTicketState::Ready(msg))) = self.entries.pop_front() {
+                        ready.push(msg);
+                    }
+                }
+                ZeroCopyTicketState::Cancelled => {
+                    self.entries.pop_front();
+                }
+            }
+        }
+        ready
+    }
+}
+
+fn deliver_zero_copy_frame(
+    frame: &RunnerToHost,
+    writer: &IpcWriter,
+    ack_state: &Arc<Mutex<SharedAckState>>,
+    presentation_dirty: &Arc<AtomicBool>,
+    wake: &WakeSignal,
+) {
+    let RunnerToHost::FrameReady {
+        generation,
+        slot,
+        frame_seq,
+        ..
+    } = *frame
+    else {
+        return;
+    };
+    let still_active_generation = ack_state
+        .lock()
+        .is_ok_and(|ack| ack.generation == generation);
+    if !still_active_generation {
+        return;
+    }
+    if let Err(err) = writer.send(frame) {
+        let exhausted = ack_state
+            .lock()
+            .is_ok_and(|mut ack| ack.release_unpublished(generation, slot, frame_seq));
+        presentation_dirty.store(true, Ordering::Release);
+        wake.notify();
+        if exhausted {
+            let err_msg = format!(
+                "Shared viewport FrameReady delivery failed after {MAX_CONSECUTIVE_EXPORT_FAILURES} consecutive attempts (generation {generation}): {err}"
+            );
+            bevy::log::error!("{err_msg}");
+            let _ = writer.send(&RunnerToHost::Error(err_msg));
+        }
+        bevy::log::warn!("IPC runner failed to send FrameReady: {err}");
+    }
+}
+
+struct ZeroCopyCallbackGuard {
+    ticket: u64,
+    generation: u64,
+    slot: u8,
+    frame_seq: u64,
+    completed: bool,
+    in_flight: Arc<AtomicUsize>,
+    publish_queue: Arc<Mutex<ZeroCopyPublishQueue>>,
+    writer: IpcWriter,
+    ack_state: Arc<Mutex<SharedAckState>>,
+    presentation_dirty: Arc<AtomicBool>,
+    wake: WakeSignal,
+}
+
+impl ZeroCopyCallbackGuard {
+    fn complete(&mut self, frame: RunnerToHost) {
+        self.completed = true;
+        if let Ok(mut queue) = self.publish_queue.lock() {
+            let ready = queue.complete_ticket(self.ticket, frame);
+            for msg in &ready {
+                deliver_zero_copy_frame(
+                    msg,
+                    &self.writer,
+                    &self.ack_state,
+                    &self.presentation_dirty,
+                    &self.wake,
+                );
+            }
+        }
+    }
+}
+
+impl Drop for ZeroCopyCallbackGuard {
+    fn drop(&mut self) {
+        self.in_flight.fetch_sub(1, Ordering::AcqRel);
+        if !self.completed {
+            if let Ok(mut ack) = self.ack_state.lock() {
+                ack.record_ack(self.generation, self.slot, self.frame_seq);
+            }
+            if let Ok(mut queue) = self.publish_queue.lock() {
+                let ready = queue.cancel_ticket(self.ticket);
+                for msg in &ready {
+                    deliver_zero_copy_frame(
+                        msg,
+                        &self.writer,
+                        &self.ack_state,
+                        &self.presentation_dirty,
+                        &self.wake,
+                    );
+                }
+            }
+            self.wake.notify();
+        }
+    }
 }
 
 /// Main-world handle to the IPC transport and reader thread state.
@@ -349,7 +604,15 @@ struct RunnerIpcChannel {
     rx: Mutex<mpsc::Receiver<HostToRunner>>,
     disconnected: Arc<AtomicBool>,
     shutdown_requested: Arc<AtomicBool>,
+    urgent_host_message: Arc<AtomicBool>,
     wake: WakeSignal,
+    gpu_poller: GpuFencePoller,
+}
+
+impl Drop for RunnerIpcChannel {
+    fn drop(&mut self) {
+        self.gpu_poller.shutdown();
+    }
 }
 
 /// Main-world simulation pause and single-step state.
@@ -366,6 +629,7 @@ struct RunnerControlState {
     settled_applied_request_id: u64,
     presentation_dirty: Arc<AtomicBool>,
     next_redraw_deadline: Option<bevy::platform::time::Instant>,
+    last_play_frame_tick: Option<Instant>,
 }
 
 impl RunnerControlState {
@@ -384,6 +648,7 @@ impl RunnerControlState {
             settled_applied_request_id: 0,
             presentation_dirty,
             next_redraw_deadline: None,
+            last_play_frame_tick: None,
         }
     }
 
@@ -409,6 +674,34 @@ struct RenderIpcBridge {
     surface_recovery: Arc<Mutex<SharedSurfaceRecoveryState>>,
     presentation_dirty: Arc<AtomicBool>,
     ready_sent: Arc<AtomicBool>,
+    wake: WakeSignal,
+    in_flight_exports: Arc<AtomicUsize>,
+    publish_queue: Arc<Mutex<ZeroCopyPublishQueue>>,
+    gpu_poller: GpuFencePoller,
+}
+
+impl RenderIpcBridge {
+    fn new(
+        writer: IpcWriter,
+        ack_state: Arc<Mutex<SharedAckState>>,
+        surface_recovery: Arc<Mutex<SharedSurfaceRecoveryState>>,
+        presentation_dirty: Arc<AtomicBool>,
+        wake: WakeSignal,
+    ) -> Self {
+        let in_flight_exports = Arc::new(AtomicUsize::new(0));
+        let gpu_poller = GpuFencePoller::new(Arc::clone(&in_flight_exports));
+        Self {
+            writer,
+            ack_state,
+            surface_recovery,
+            presentation_dirty,
+            ready_sent: Arc::new(AtomicBool::new(false)),
+            wake,
+            in_flight_exports,
+            publish_queue: Arc::new(Mutex::new(ZeroCopyPublishQueue::default())),
+            gpu_poller,
+        }
+    }
 }
 
 /// Extracted `HirakuCanvas` target descriptor for the current frame.
@@ -420,13 +713,13 @@ struct ExtractedCanvasTarget {
     should_publish: bool,
 }
 
-/// Persistent double-buffered exported shared GPU surface state inside `RenderApp`.
+/// Persistent triple-buffered exported shared GPU surface state inside `RenderApp`.
 #[derive(Resource, Default)]
 struct SharedSurfaceExportState {
     generation: u64,
     width: u32,
     height: u32,
-    slots: Option<[ExportedSharedSurface; 2]>,
+    slots: Option<[ExportedSharedSurface; SHARED_SURFACE_SLOTS]>,
     last_published_generation: u64,
     frame_seq: u64,
 }
@@ -514,6 +807,7 @@ pub fn run_engine_ipc_runner(args: EngineRunnerArgs) -> ExitCode {
 
     let disconnected = Arc::new(AtomicBool::new(false));
     let shutdown_requested = Arc::new(AtomicBool::new(false));
+    let urgent_host_message = Arc::new(AtomicBool::new(false));
     let ack_state = Arc::new(Mutex::new(SharedAckState::default()));
     let surface_recovery = Arc::new(Mutex::new(SharedSurfaceRecoveryState::default()));
     let presentation_dirty = Arc::new(AtomicBool::new(true));
@@ -526,6 +820,7 @@ pub fn run_engine_ipc_runner(args: EngineRunnerArgs) -> ExitCode {
         reader_conn,
         Arc::clone(&disconnected),
         Arc::clone(&shutdown_requested),
+        Arc::clone(&urgent_host_message),
         Arc::clone(&ack_state),
         wake.clone(),
     );
@@ -557,30 +852,34 @@ pub fn run_engine_ipc_runner(args: EngineRunnerArgs) -> ExitCode {
                     exit_condition: ExitCondition::DontExit,
                     ..default()
                 }),
-            ScheduleRunnerPlugin::run_loop(Duration::from_millis(8)),
+            ScheduleRunnerPlugin::run_loop(Duration::from_millis(4)),
         ));
 
         app.insert_resource(RuntimeExitPolicy::NotifyHost);
         app.add_plugins(HirakuPluginGroup);
+        let render_bridge = RenderIpcBridge::new(
+            writer.clone(),
+            Arc::clone(&ack_state),
+            Arc::clone(&surface_recovery),
+            Arc::clone(&presentation_dirty),
+            wake.clone(),
+        );
+        let gpu_poller = render_bridge.gpu_poller.clone();
         app.add_plugins(EngineIpcRunnerPlugin {
             start_paused: args.start_paused,
             presentation_dirty: Arc::clone(&presentation_dirty),
             channel: Mutex::new(Some(RunnerIpcChannel {
-                writer: writer.clone(),
-                ack_state: Arc::clone(&ack_state),
-                surface_recovery: Arc::clone(&surface_recovery),
-                rx: Mutex::new(rx),
-                disconnected,
-                shutdown_requested,
-                wake,
-            })),
-            render_bridge: RenderIpcBridge {
                 writer,
                 ack_state,
                 surface_recovery,
-                presentation_dirty,
-                ready_sent: Arc::new(AtomicBool::new(false)),
-            },
+                rx: Mutex::new(rx),
+                disconnected,
+                shutdown_requested,
+                urgent_host_message,
+                wake,
+                gpu_poller,
+            })),
+            render_bridge,
         });
 
         app.run()
@@ -662,10 +961,22 @@ fn install_ipc_panic_hook(writer: IpcWriter) {
     }));
 }
 
+fn is_urgent_host_message(msg: &HostToRunner) -> bool {
+    !matches!(
+        msg,
+        HostToRunner::AckFrame { .. }
+            | HostToRunner::PointerInput {
+                phase: IpcPointerPhase::Move,
+                ..
+            }
+    )
+}
+
 fn spawn_reader_thread(
     mut reader_conn: IpcConnection,
     disconnected: Arc<AtomicBool>,
     shutdown_requested: Arc<AtomicBool>,
+    urgent_host_message: Arc<AtomicBool>,
     ack_state: Arc<Mutex<SharedAckState>>,
     wake: WakeSignal,
 ) -> mpsc::Receiver<HostToRunner> {
@@ -687,12 +998,17 @@ fn spawn_reader_thread(
                     }
                     Ok(HostToRunner::Shutdown) => {
                         shutdown_requested.store(true, Ordering::Release);
+                        urgent_host_message.store(true, Ordering::Release);
                         let _ = tx.send(HostToRunner::Shutdown);
                         break;
                     }
                     Ok(msg) => {
+                        let urgent = is_urgent_host_message(&msg);
                         if tx.send(msg).is_err() {
                             break;
+                        }
+                        if urgent {
+                            urgent_host_message.store(true, Ordering::Release);
                         }
                         wake.notify();
                     }
@@ -717,6 +1033,12 @@ struct EngineIpcRunnerPlugin {
     render_bridge: RenderIpcBridge,
 }
 
+fn install_runner_storage_waker(wake: WakeSignal) {
+    hiraku_storage::set_runtime_waker(Some(Arc::new(move || {
+        wake.notify();
+    })));
+}
+
 impl Plugin for EngineIpcRunnerPlugin {
     fn build(&self, app: &mut App) {
         let channel = self
@@ -725,6 +1047,8 @@ impl Plugin for EngineIpcRunnerPlugin {
             .ok()
             .and_then(|mut guard| guard.take())
             .expect("EngineIpcRunnerPlugin must only be built once");
+
+        install_runner_storage_waker(channel.wake.clone());
 
         app.insert_resource(channel)
             .insert_resource(RunnerControlState::new(
@@ -798,6 +1122,7 @@ fn drain_host_messages(
         .map_or(1, |s| s.project_epoch.max(1));
 
     let mut received_any = false;
+    channel.urgent_host_message.store(false, Ordering::Release);
     if let Ok(rx) = channel.rx.lock() {
         while let Ok(msg) = rx.try_recv() {
             received_any = true;
@@ -1228,6 +1553,14 @@ fn sync_runner_audio_pause(
     }
 }
 
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+struct SentStageInspectState {
+    project_epoch: u64,
+    control_request_id: u64,
+    revision: u64,
+    was_seeking: bool,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn publish_runtime_status_and_exit(
     channel: Res<RunnerIpcChannel>,
@@ -1249,7 +1582,7 @@ fn publish_runtime_status_and_exit(
     mut exit_requests: MessageReader<RuntimeExitRequested>,
     mut app_exit: MessageWriter<AppExit>,
     mut last_sent: Local<Option<IpcRuntimeStatus>>,
-    mut last_sent_inspect: Local<(u64, u64)>,
+    mut last_sent_inspect: Local<SentStageInspectState>,
 ) {
     let saw_redraw = redraw_requests.read().count() > 0;
     let saw_image_upload = image_events.read().any(|ev| {
@@ -1336,16 +1669,44 @@ fn publish_runtime_status_and_exit(
         .as_deref()
         .map_or(1, |s| s.project_epoch.max(1));
     let current_req_id = status.as_deref().map_or(0, |s| s.control_request_id);
+    let status_seeking = status.as_deref().is_some_and(|s| {
+        !s.ready
+            || s.settling
+            || s.seeking
+            || matches!(s.restart, RestartState::Compiling | RestartState::Applying)
+    });
+    let seek_just_finished = last_sent_inspect.was_seeking && !status_seeking;
+    last_sent_inspect.was_seeking = status_seeking;
 
+    let mut answered_pick = false;
     for pick in pick_results.read() {
+        answered_pick = true;
         let _ = channel.writer.send(&RunnerToHost::StagePickResult(
             convert_stage_pick_result(pick, current_epoch, current_req_id),
         ));
     }
 
-    if let Some(inspect) = stage_inspect.as_deref()
+    // Suppress per-frame `StageInspect` JSON serialization & IPC traffic during live gameplay
+    // after the initial snapshot for `(current_epoch, current_req_id)`, while sending immediately
+    // whenever paused, seeking finishes, project epoch / control request changes, or a pick query
+    // is answered.
+    let suppress_live_play_inspect = !runner.user_paused
+        && !status_seeking
+        && !seek_just_finished
+        && !answered_pick
+        && last_sent_inspect.project_epoch == current_epoch
+        && last_sent_inspect.control_request_id == current_req_id
+        && last_sent_inspect.revision > 0;
+
+    if !suppress_live_play_inspect
+        && let Some(inspect) = stage_inspect.as_deref()
         && inspect.revision > 0
-        && (current_epoch, inspect.revision) != *last_sent_inspect
+        && (current_epoch, current_req_id, inspect.revision)
+            != (
+                last_sent_inspect.project_epoch,
+                last_sent_inspect.control_request_id,
+                last_sent_inspect.revision,
+            )
         && channel
             .writer
             .send(&RunnerToHost::StageInspect(convert_stage_inspect_snapshot(
@@ -1355,7 +1716,9 @@ fn publish_runtime_status_and_exit(
             )))
             .is_ok()
     {
-        *last_sent_inspect = (current_epoch, inspect.revision);
+        last_sent_inspect.project_epoch = current_epoch;
+        last_sent_inspect.control_request_id = current_req_id;
+        last_sent_inspect.revision = inspect.revision;
         runner.mark_presentation_dirty();
         runner.force_render_frames = runner.force_render_frames.max(2);
     }
@@ -1483,29 +1846,91 @@ fn idle_sleep_when_paused(
             || s.seeking
             || matches!(s.restart, RestartState::Compiling | RestartState::Applying)
     });
-    if initialized && runner.effective_paused && runner.force_render_frames == 0 && !busy {
-        if channel.ack_state.lock().is_ok_and(|ack| {
-            ack.should_wake_for_deferred_redraw()
-                || (runner.is_presentation_dirty()
-                    && (ack.generation == 0
-                        || (!ack.is_export_failed_terminally(ack.generation)
-                            && ack.pick_free_slot(ack.generation).is_some()
-                            && !ack.is_in_export_backoff_at(ack.generation, Instant::now()))))
-        }) {
-            return;
+    if busy || !initialized {
+        runner.last_play_frame_tick = None;
+        return;
+    }
+
+    if runner.effective_paused {
+        runner.last_play_frame_tick = None;
+        if runner.force_render_frames == 0 {
+            if channel.ack_state.lock().is_ok_and(|ack| {
+                ack.should_wake_for_deferred_redraw()
+                    || (runner.is_presentation_dirty()
+                        && (ack.generation == 0
+                            || (!ack.is_export_failed_terminally(ack.generation)
+                                && ack.pick_free_slot(ack.generation).is_some()
+                                && !ack.is_in_export_backoff_at(ack.generation, Instant::now()))))
+            }) {
+                return;
+            }
+            let max_sleep = Duration::from_millis(50);
+            let sleep_dur = match runner.next_redraw_deadline {
+                Some(due) => due
+                    .checked_duration_since(bevy::platform::time::Instant::now())
+                    .unwrap_or(Duration::ZERO)
+                    .min(max_sleep),
+                None => max_sleep,
+            };
+            if !sleep_dur.is_zero() {
+                channel.wake.wait_timeout(sleep_dur);
+            }
         }
-        let max_sleep = Duration::from_millis(50);
-        let sleep_dur = match runner.next_redraw_deadline {
-            Some(due) => due
-                .checked_duration_since(bevy::platform::time::Instant::now())
-                .unwrap_or(Duration::ZERO)
-                .min(max_sleep),
-            None => max_sleep,
-        };
-        if !sleep_dur.is_zero() {
-            channel.wake.wait_timeout(sleep_dur);
+        return;
+    }
+
+    // Playing (`!runner.effective_paused && !busy`):
+    // 1. Backpressure-sleep when all shared-surface slots are occupied on the Host so MainWorld +
+    //    RenderApp never wastefully render 2560x1440 frames on the GPU just to discard them. Wakes
+    //    immediately when `AckFrame` frees a slot or an urgent host control/input message arrives.
+    let backpressure_deadline = Instant::now() + PLAY_FRAME_INTERVAL;
+    while !channel.shutdown_requested.load(Ordering::Acquire)
+        && !channel.disconnected.load(Ordering::Acquire)
+        && !channel.urgent_host_message.load(Ordering::Acquire)
+    {
+        let all_slots_in_flight = channel.ack_state.lock().is_ok_and(|ack| {
+            ack.generation > 0
+                && !ack.is_export_failed_terminally(ack.generation)
+                && ack.pick_free_slot(ack.generation).is_none()
+        });
+        if !all_slots_in_flight {
+            break;
+        }
+        let rem = backpressure_deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            break;
+        }
+        channel.wake.wait_timeout(rem);
+    }
+
+    // 2. Pace normal gameplay frames to ~60fps (`16ms` target interval), waking early on discrete
+    //    host control/action/click messages without letting `AckFrame` or mouse-hover `Move` events
+    //    spin the runner above 60fps.
+    if let Some(prev_tick) = runner.last_play_frame_tick {
+        let target_due = prev_tick + PLAY_FRAME_INTERVAL;
+        let deadline_cap = runner.next_redraw_deadline;
+        while !channel.shutdown_requested.load(Ordering::Acquire)
+            && !channel.disconnected.load(Ordering::Acquire)
+            && !channel.urgent_host_message.load(Ordering::Acquire)
+        {
+            let now = Instant::now();
+            if now >= target_due {
+                break;
+            }
+            let mut rem = target_due.saturating_duration_since(now);
+            if let Some(dl) = deadline_cap {
+                let dl_rem = dl
+                    .checked_duration_since(bevy::platform::time::Instant::now())
+                    .unwrap_or(Duration::ZERO);
+                if dl_rem.is_zero() {
+                    break;
+                }
+                rem = rem.min(dl_rem);
+            }
+            channel.wake.wait_timeout(rem);
         }
     }
+    runner.last_play_frame_tick = Some(Instant::now());
 }
 
 fn send_runner_ready_on_startup(
@@ -1576,6 +2001,9 @@ fn export_canvas_to_shared_surface(
         });
     }
 
+    // Non-blocking poll up front so completed zero-copy GPU copy callbacks fire promptly.
+    let _ = render_device.poll(PollType::Poll);
+
     let Some(image_id) = extracted.image_id else {
         return;
     };
@@ -1604,15 +2032,23 @@ fn export_canvas_to_shared_surface(
     let needs_recreate =
         state.slots.is_none() || state.width != width || state.height != height || recovery_recreate;
     if needs_recreate {
+        if state.slots.is_some() {
+            // Drain any in-flight zero-copy GPU blits referencing the previous surface generation
+            // before dropping its textures or advancing `ack_state.generation`.
+            let _ = render_device.poll(PollType::Wait {
+                submission_index: None,
+                timeout: Some(Duration::from_secs(2)),
+            });
+        }
         let alloc_res = if force_shm {
-            ExportedSharedSurface::create_double_buffered_shm_fallback(
+            ExportedSharedSurface::create_triple_buffered_shm_fallback(
                 wgpu_device,
                 width,
                 height,
                 SharedPixelFormat::Rgba8UnormSrgb,
             )
         } else {
-            ExportedSharedSurface::create_double_buffered(
+            ExportedSharedSurface::create_triple_buffered(
                 wgpu_device,
                 width,
                 height,
@@ -1620,7 +2056,7 @@ fn export_canvas_to_shared_surface(
             )
         };
         match alloc_res {
-            Ok(pair) => {
+            Ok(triple) => {
                 let next_gen = state
                     .generation
                     .max(min_failed_gen)
@@ -1631,16 +2067,16 @@ fn export_canvas_to_shared_surface(
                     width,
                     height,
                     format: SharedPixelFormat::Rgba8UnormSrgb,
-                    slots: [pair[0].handle().clone(), pair[1].handle().clone()],
+                    slots: std::array::from_fn(|i| triple[i].handle().clone()),
                 };
-                if let Err(err) = bridge.writer.send_surface_set(&msg, &pair) {
+                if let Err(err) = bridge.writer.send_surface_set(&msg, &triple) {
                     bevy::log::warn!("IPC runner failed to send SurfaceSet: {err}");
                     return;
                 }
                 state.generation = next_gen;
                 state.width = width;
                 state.height = height;
-                state.slots = Some(pair);
+                state.slots = Some(triple);
                 state.last_published_generation = 0;
                 if let Ok(mut ack) = bridge.ack_state.lock() {
                     ack.reset_for_generation(next_gen);
@@ -1700,8 +2136,70 @@ fn export_canvas_to_shared_surface(
             depth_or_array_layers: 1,
         },
     );
-    let submission_index = render_queue.submit([encoder.finish()]);
 
+    let next_frame_seq = state.frame_seq.wrapping_add(1).max(1);
+    let slot = back_slot as u8;
+    let frame = RunnerToHost::FrameReady {
+        generation: state.generation,
+        slot,
+        width,
+        height,
+        frame_seq: next_frame_seq,
+        project_epoch: extracted.project_epoch.max(1),
+        applied_request_id: extracted.applied_request_id,
+    };
+
+    if dst_surface.backend().is_zero_copy() {
+        // Zero-copy GPU path (`IOSurface`, DX12 shared handle, Vulkan external FD):
+        // Mark the slot in-flight before submitting, then deliver `FrameReady` asynchronously via
+        // `on_submitted_work_done` without blocking `RenderApp` in `PollType::Wait`.
+        if !bridge
+            .ack_state
+            .lock()
+            .is_ok_and(|mut ack| ack.mark_published(state.generation, slot, next_frame_seq))
+        {
+            return;
+        }
+        let Ok(ticket) = bridge
+            .publish_queue
+            .lock()
+            .map(|mut q| q.reserve_ticket())
+        else {
+            if let Ok(mut ack) = bridge.ack_state.lock() {
+                ack.record_ack(state.generation, slot, next_frame_seq);
+            }
+            return;
+        };
+
+        bridge.presentation_dirty.store(false, Ordering::Release);
+        state.frame_seq = next_frame_seq;
+        state.last_published_generation = state.generation;
+
+        bridge.in_flight_exports.fetch_add(1, Ordering::AcqRel);
+        let mut cb_guard = ZeroCopyCallbackGuard {
+            ticket,
+            generation: state.generation,
+            slot,
+            frame_seq: next_frame_seq,
+            completed: false,
+            in_flight: Arc::clone(&bridge.in_flight_exports),
+            publish_queue: Arc::clone(&bridge.publish_queue),
+            writer: bridge.writer.clone(),
+            ack_state: Arc::clone(&bridge.ack_state),
+            presentation_dirty: Arc::clone(&bridge.presentation_dirty),
+            wake: bridge.wake.clone(),
+        };
+
+        render_queue.submit([encoder.finish()]);
+        render_queue.on_submitted_work_done(move || {
+            cb_guard.complete(frame);
+        });
+        bridge.gpu_poller.notify_submitted(wgpu_device);
+        return;
+    }
+
+    // `ShmFallback` path: synchronously wait for the texture blit and copy into shared memory.
+    let submission_index = render_queue.submit([encoder.finish()]);
     let poll_result = render_device.poll(PollType::Wait {
         submission_index: Some(submission_index),
         timeout: Some(Duration::from_secs(5)),
@@ -1740,8 +2238,6 @@ fn export_canvas_to_shared_surface(
     }
 
     // Install the lease before sending so even an immediate ACK can release it.
-    let next_frame_seq = state.frame_seq.wrapping_add(1).max(1);
-    let slot = back_slot as u8;
     if !bridge
         .ack_state
         .lock()
@@ -1750,16 +2246,7 @@ fn export_canvas_to_shared_surface(
         return;
     }
 
-    let frame = RunnerToHost::FrameReady {
-        generation: state.generation,
-        slot,
-        width,
-        height,
-        frame_seq: next_frame_seq,
-        project_epoch: extracted.project_epoch.max(1),
-        applied_request_id: extracted.applied_request_id,
-    };
-        if let Err(err) = bridge.writer.send(&frame) {
+    if let Err(err) = bridge.writer.send(&frame) {
         let exhausted = bridge
             .ack_state
             .lock()
@@ -1795,20 +2282,22 @@ mod tests {
         ack.reset_for_generation(1);
         assert_eq!(ack.pick_free_slot(2), None);
         assert!(!ack.mark_published(2, 0, 1));
-        assert!(!ack.mark_published(1, 2, 1));
+        assert!(!ack.mark_published(1, 3, 1));
 
-        // No ACKs between frames 1, 2 and 3. Neither slot may be overwritten.
+        // No ACKs between frames 1, 2, 3 and 4. None of the 3 slots may be overwritten.
         assert_eq!(ack.pick_free_slot(1), Some(0));
         assert!(ack.mark_published(1, 0, 1));
         assert_eq!(ack.pick_free_slot(1), Some(1));
         assert!(ack.mark_published(1, 1, 2));
+        assert_eq!(ack.pick_free_slot(1), Some(2));
+        assert!(ack.mark_published(1, 2, 3));
         assert_eq!(ack.pick_free_slot(1), None);
         ack.note_redraw_deferred(1);
-        assert!(!ack.mark_published(1, 0, 3));
+        assert!(!ack.mark_published(1, 0, 4));
         assert!(ack.has_pending_redraw(1));
         assert!(!ack.has_pending_redraw(2));
         assert!(!ack.should_wake_for_deferred_redraw());
-        assert!(!ack.record_ack(1, 2, 1));
+        assert!(!ack.record_ack(1, 3, 1));
         assert!(!ack.record_ack(1, 0, 2));
         assert_eq!(ack.pick_free_slot(1), None);
 
@@ -1816,7 +2305,7 @@ mod tests {
         assert!(!ack.record_ack(1, 0, 1));
         assert!(ack.should_wake_for_deferred_redraw());
         assert_eq!(ack.pick_free_slot(1), Some(0));
-        assert!(ack.mark_published(1, 0, 3));
+        assert!(ack.mark_published(1, 0, 4));
         assert!(!ack.has_pending_redraw(1));
         assert!(!ack.record_ack(1, 0, 1));
         assert_eq!(ack.pick_free_slot(1), None);
@@ -1826,15 +2315,15 @@ mod tests {
         ack.note_redraw_deferred(1);
         assert!(!ack.has_pending_redraw(2));
         assert_eq!(ack.pick_free_slot(2), Some(0));
-        assert!(ack.mark_published(2, 0, 3));
-        assert!(!ack.record_ack(1, 0, 3));
+        assert!(ack.mark_published(2, 0, 4));
+        assert!(!ack.record_ack(1, 0, 4));
         assert_eq!(ack.pick_free_slot(2), Some(1));
         ack.note_redraw_deferred(2);
         ack.reset();
         assert_eq!(ack.pick_free_slot(2), None);
         assert_eq!(ack.pick_free_slot(0), None);
         assert!(!ack.has_pending_redraw(0));
-        assert!(!ack.record_ack(2, 0, 3));
+        assert!(!ack.record_ack(2, 0, 4));
         ack.reset_for_generation(1);
         assert_eq!(ack.pick_free_slot(1), Some(0));
     }
@@ -1846,6 +2335,7 @@ mod tests {
         ack.reset_for_generation(4);
         assert!(ack.mark_published(4, 0, 10));
         assert!(ack.mark_published(4, 1, 11));
+        assert!(ack.mark_published(4, 2, 12));
         ack.release_unpublished_at(3, 1, 11, t0);
         ack.release_unpublished_at(4, 1, 9, t0);
         assert_eq!(ack.pick_free_slot(4), None);
@@ -1864,7 +2354,41 @@ mod tests {
         assert!(ack.record_ack(4, 1, 11));
         assert!(!ack.should_wake_for_deferred_redraw_at(due));
         assert!(ack.record_ack(4, 0, 10));
-        assert_eq!(ack.pick_free_slot(4), Some(0));
+        assert!(ack.record_ack(4, 2, 12));
+        assert_eq!(ack.pick_free_slot(4), Some(2));
+    }
+
+    #[test]
+    fn zero_copy_publish_queue_preserves_strict_fifo_order_across_out_of_order_completions() {
+        let mk_frame = |slot, frame_seq| RunnerToHost::FrameReady {
+            generation: 1,
+            slot,
+            width: 2560,
+            height: 1440,
+            frame_seq,
+            project_epoch: 1,
+            applied_request_id: 0,
+        };
+        let mut q = ZeroCopyPublishQueue::default();
+        let t0 = q.reserve_ticket();
+        let t1 = q.reserve_ticket();
+        let t2 = q.reserve_ticket();
+
+        // Ticket 1 completes before Ticket 0: must hold until Ticket 0 completes or cancels.
+        assert!(q.complete_ticket(t1, mk_frame(1, 2)).is_empty());
+        // Ticket 0 completes: drains [Ticket 0, Ticket 1] in strict FIFO order.
+        assert_eq!(
+            q.complete_ticket(t0, mk_frame(0, 1)),
+            vec![mk_frame(0, 1), mk_frame(1, 2)]
+        );
+        // Ticket 2 completes normally.
+        assert_eq!(q.complete_ticket(t2, mk_frame(2, 3)), vec![mk_frame(2, 3)]);
+
+        // Cancelled head ticket unblocks ready trailing tickets cleanly.
+        let t3 = q.reserve_ticket();
+        let t4 = q.reserve_ticket();
+        assert!(q.complete_ticket(t4, mk_frame(0, 5)).is_empty());
+        assert_eq!(q.cancel_ticket(t3), vec![mk_frame(0, 5)]);
     }
 
     #[test]
@@ -2319,6 +2843,7 @@ mod tests {
 
                 let disconnected = Arc::new(AtomicBool::new(false));
                 let shutdown_requested = Arc::new(AtomicBool::new(false));
+                let urgent_host_message = Arc::new(AtomicBool::new(false));
                 let ack_state = Arc::new(Mutex::new(SharedAckState::default()));
                 let surface_recovery = Arc::new(Mutex::new(SharedSurfaceRecoveryState::default()));
                 let presentation_dirty = Arc::new(AtomicBool::new(true));
@@ -2328,6 +2853,7 @@ mod tests {
                     reader_conn,
                     Arc::clone(&disconnected),
                     Arc::clone(&shutdown_requested),
+                    Arc::clone(&urgent_host_message),
                     Arc::clone(&ack_state),
                     wake.clone(),
                 );
@@ -2358,25 +2884,29 @@ mod tests {
                 ));
                 app.insert_resource(RuntimeExitPolicy::NotifyHost);
                 app.add_plugins(HirakuPluginGroup);
+                let render_bridge = RenderIpcBridge::new(
+                    writer.clone(),
+                    Arc::clone(&ack_state),
+                    Arc::clone(&surface_recovery),
+                    Arc::clone(&presentation_dirty),
+                    wake.clone(),
+                );
+                let gpu_poller = render_bridge.gpu_poller.clone();
                 app.add_plugins(EngineIpcRunnerPlugin {
                     start_paused: true,
                     presentation_dirty: Arc::clone(&presentation_dirty),
                     channel: Mutex::new(Some(RunnerIpcChannel {
-                        writer: writer.clone(),
-                        ack_state: Arc::clone(&ack_state),
-                        surface_recovery: Arc::clone(&surface_recovery),
-                        rx: Mutex::new(rx),
-                        disconnected,
-                        shutdown_requested,
-                        wake,
-                    })),
-                    render_bridge: RenderIpcBridge {
                         writer,
                         ack_state,
                         surface_recovery,
-                        presentation_dirty,
-                        ready_sent: Arc::new(AtomicBool::new(false)),
-                    },
+                        rx: Mutex::new(rx),
+                        disconnected,
+                        shutdown_requested,
+                        urgent_host_message,
+                        wake,
+                        gpu_poller,
+                    })),
+                    render_bridge,
                 });
                 app.run()
             })
@@ -2393,7 +2923,12 @@ mod tests {
 
         let mut surfaces: BTreeMap<
             u64,
-            (u32, u32, SharedPixelFormat, [hiraku_ipc::SharedSurfaceHandle; 2]),
+            (
+                u32,
+                u32,
+                SharedPixelFormat,
+                [hiraku_ipc::SharedSurfaceHandle; SHARED_SURFACE_SLOTS],
+            ),
         > = BTreeMap::new();
         let mut last_status: Option<IpcRuntimeStatus> = None;
         let mut last_rgb: Option<[u8; 3]> = None;
@@ -2402,7 +2937,12 @@ mod tests {
             |host: &mut IpcConnection,
              surfaces: &mut BTreeMap<
                 u64,
-                (u32, u32, SharedPixelFormat, [hiraku_ipc::SharedSurfaceHandle; 2]),
+                (
+                    u32,
+                    u32,
+                    SharedPixelFormat,
+                    [hiraku_ipc::SharedSurfaceHandle; SHARED_SURFACE_SLOTS],
+                ),
             >,
              last_status: &mut Option<IpcRuntimeStatus>,
              last_rgb: &mut Option<[u8; 3]>,
@@ -2661,6 +3201,7 @@ mod tests {
 
                 let disconnected = Arc::new(AtomicBool::new(false));
                 let shutdown_requested = Arc::new(AtomicBool::new(false));
+                let urgent_host_message = Arc::new(AtomicBool::new(false));
                 let ack_state = Arc::new(Mutex::new(SharedAckState::default()));
                 let surface_recovery = Arc::new(Mutex::new(SharedSurfaceRecoveryState::default()));
                 let presentation_dirty = Arc::new(AtomicBool::new(true));
@@ -2670,6 +3211,7 @@ mod tests {
                     reader_conn,
                     Arc::clone(&disconnected),
                     Arc::clone(&shutdown_requested),
+                    Arc::clone(&urgent_host_message),
                     Arc::clone(&ack_state),
                     wake.clone(),
                 );
@@ -2701,25 +3243,29 @@ mod tests {
                 app.insert_resource(RuntimeExitPolicy::NotifyHost);
                 app.insert_resource(LateTextureTrigger(late_phase_runner));
                 app.add_plugins(HirakuPluginGroup);
+                let render_bridge = RenderIpcBridge::new(
+                    writer.clone(),
+                    Arc::clone(&ack_state),
+                    Arc::clone(&surface_recovery),
+                    Arc::clone(&presentation_dirty),
+                    wake.clone(),
+                );
+                let gpu_poller = render_bridge.gpu_poller.clone();
                 app.add_plugins(EngineIpcRunnerPlugin {
                     start_paused: true,
                     presentation_dirty: Arc::clone(&presentation_dirty),
                     channel: Mutex::new(Some(RunnerIpcChannel {
-                        writer: writer.clone(),
-                        ack_state: Arc::clone(&ack_state),
-                        surface_recovery: Arc::clone(&surface_recovery),
-                        rx: Mutex::new(rx),
-                        disconnected,
-                        shutdown_requested,
-                        wake,
-                    })),
-                    render_bridge: RenderIpcBridge {
                         writer,
                         ack_state,
                         surface_recovery,
-                        presentation_dirty,
-                        ready_sent: Arc::new(AtomicBool::new(false)),
-                    },
+                        rx: Mutex::new(rx),
+                        disconnected,
+                        shutdown_requested,
+                        urgent_host_message,
+                        wake,
+                        gpu_poller,
+                    })),
+                    render_bridge,
                 });
                 app.add_systems(Update, drive_late_paused_texture_upload);
                 app.run()
@@ -2741,7 +3287,7 @@ mod tests {
                 u32,
                 u32,
                 SharedPixelFormat,
-                [hiraku_ipc::SharedSurfaceHandle; 2],
+                [hiraku_ipc::SharedSurfaceHandle; SHARED_SURFACE_SLOTS],
             ),
         > = BTreeMap::new();
         let mut last_status: Option<IpcRuntimeStatus> = None;
@@ -2991,7 +3537,9 @@ mod tests {
                 rx: Mutex::new(rx),
                 disconnected,
                 shutdown_requested: Arc::new(AtomicBool::new(false)),
+                urgent_host_message: Arc::new(AtomicBool::new(false)),
                 wake,
+                gpu_poller: GpuFencePoller::new(Arc::new(AtomicUsize::new(0))),
             })
             .insert_resource(RunnerControlState::new(true, presentation_dirty))
             .insert_resource(RuntimeControlStatus {
@@ -3081,6 +3629,132 @@ mod tests {
         assert_eq!(
             runner_state.settled_applied_request_id, 1,
             "Request 1's first post-switch frame must carry applied_request_id == 1 even while settling quiescence"
+        );
+    }
+
+    #[test]
+    fn stage_inspect_suppressed_during_live_play_and_resumes_on_pause_seek_or_pick() {
+        let server = IpcServer::bind_local().expect("bind local ipc server");
+        let endpoint = server.endpoint().clone();
+        let connect_thread =
+            std::thread::spawn(move || IpcConnection::connect(&endpoint).expect("connect client"));
+        let mut host = server.accept().expect("accept client");
+        host.set_nonblocking(true).expect("nonblocking host");
+        let client_conn = connect_thread.join().expect("join client");
+
+        let (tx, rx) = mpsc::channel();
+        let wake = WakeSignal::default();
+        let disconnected = Arc::new(AtomicBool::new(false));
+        let presentation_dirty = Arc::new(AtomicBool::new(true));
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .add_message::<TaggedRuntimeControl>()
+            .add_message::<RuntimeStepFrame>()
+            .add_message::<StageEditCommand>()
+            .add_message::<HirakuPointerInput>()
+            .add_message::<HirakuScrollInput>()
+            .add_message::<HirakuActionInput>()
+            .add_message::<StagePickResult>()
+            .add_message::<RuntimeProjectSwitchEvent>()
+            .add_message::<RequestRedraw>()
+            .add_message::<AssetEvent<Image>>()
+            .add_message::<AssetEvent<Font>>()
+            .add_message::<RuntimeExitRequested>()
+            .insert_resource(RunnerIpcChannel {
+                writer: IpcWriter::new(client_conn, disconnected.clone()),
+                ack_state: Arc::new(Mutex::new(SharedAckState::default())),
+                surface_recovery: Arc::new(Mutex::new(SharedSurfaceRecoveryState::default())),
+                rx: Mutex::new(rx),
+                disconnected,
+                shutdown_requested: Arc::new(AtomicBool::new(false)),
+                urgent_host_message: Arc::new(AtomicBool::new(false)),
+                wake,
+                gpu_poller: GpuFencePoller::new(Arc::new(AtomicUsize::new(0))),
+            })
+            .insert_resource(RunnerControlState::new(false, presentation_dirty))
+            .insert_resource(RuntimeControlStatus {
+                project_epoch: 1,
+                expected_project_epoch: 1,
+                ready: true,
+                restart: RestartState::Restarted,
+                ..Default::default()
+            })
+            .insert_resource(StageInspectSnapshot {
+                revision: 1,
+                canvas_size: [2560, 1440],
+                ..Default::default()
+            })
+            .add_systems(First, drain_host_messages)
+            .add_systems(Last, publish_runtime_status_and_exit);
+
+        let drain_inspects = |host: &mut IpcConnection| -> Vec<u64> {
+            let mut revs = Vec::new();
+            while let Ok(Some(msg)) = host.try_recv_message::<RunnerToHost>() {
+                if let RunnerToHost::StageInspect(snap) = msg {
+                    revs.push(snap.revision);
+                }
+            }
+            revs
+        };
+
+        // 1. Initial frame of epoch 1 in live Play mode MUST publish initial StageInspect(rev=1).
+        app.update();
+        assert_eq!(drain_inspects(&mut host), vec![1]);
+
+        // 2. Subsequent animated gameplay frames (rev 2, rev 3) while Playing (`!user_paused && !seeking`)
+        //    MUST NOT spam StageInspect over IPC!
+        app.world_mut().resource_mut::<StageInspectSnapshot>().revision = 2;
+        app.update();
+        app.world_mut().resource_mut::<StageInspectSnapshot>().revision = 3;
+        app.update();
+        assert!(
+            drain_inspects(&mut host).is_empty(),
+            "live gameplay frames must not spam StageInspect over IPC"
+        );
+
+        // 3. Answering a StagePickResult while Playing immediately delivers updated StageInspect(rev=4).
+        app.world_mut().resource_mut::<StageInspectSnapshot>().revision = 4;
+        app.world_mut().write_message(StagePickResult {
+            request_id: 9,
+            hit: None,
+        });
+        app.update();
+        assert_eq!(drain_inspects(&mut host), vec![4]);
+
+        // 4. Pausing (`SetPaused(true)`) immediately delivers the latest StageInspect(rev=6).
+        app.world_mut().resource_mut::<StageInspectSnapshot>().revision = 5;
+        app.update();
+        assert!(drain_inspects(&mut host).is_empty());
+        app.world_mut().resource_mut::<StageInspectSnapshot>().revision = 6;
+        tx.send(HostToRunner::SetPaused(true)).unwrap();
+        app.update();
+        assert_eq!(drain_inspects(&mut host), vec![6]);
+
+        // While Paused, every revision update (e.g. Gizmo transform drag) publishes immediately.
+        app.world_mut().resource_mut::<StageInspectSnapshot>().revision = 7;
+        app.update();
+        assert_eq!(drain_inspects(&mut host), vec![7]);
+    }
+
+    #[test]
+    fn storage_runtime_waker_wakes_paused_runner_wait_immediately() {
+        let wake = WakeSignal::default();
+        install_runner_storage_waker(wake.clone());
+        assert!(hiraku_storage::has_runtime_waker());
+
+        // Consume the initial `notify_runtime()` emitted by `set_runtime_waker`.
+        wake.wait_timeout(Duration::ZERO);
+
+        let started = Instant::now();
+        let notifier = std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_millis(15));
+            hiraku_storage::notify_runtime();
+        });
+        wake.wait_timeout(Duration::from_secs(5));
+        notifier.join().expect("join storage notifier");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "hiraku_storage::notify_runtime() must wake paused runner sleep immediately"
         );
     }
 
@@ -3252,6 +3926,7 @@ mod tests {
 
                 let disconnected = Arc::new(AtomicBool::new(false));
                 let shutdown_requested = Arc::new(AtomicBool::new(false));
+                let urgent_host_message = Arc::new(AtomicBool::new(false));
                 let ack_state = Arc::new(Mutex::new(SharedAckState::default()));
                 let surface_recovery = Arc::new(Mutex::new(SharedSurfaceRecoveryState::default()));
                 let presentation_dirty = Arc::new(AtomicBool::new(true));
@@ -3261,6 +3936,7 @@ mod tests {
                     reader_conn,
                     Arc::clone(&disconnected),
                     Arc::clone(&shutdown_requested),
+                    Arc::clone(&urgent_host_message),
                     Arc::clone(&ack_state),
                     wake.clone(),
                 );
@@ -3291,25 +3967,29 @@ mod tests {
                 ));
                 app.insert_resource(RuntimeExitPolicy::NotifyHost);
                 app.add_plugins(HirakuPluginGroup);
+                let render_bridge = RenderIpcBridge::new(
+                    writer.clone(),
+                    Arc::clone(&ack_state),
+                    Arc::clone(&surface_recovery),
+                    Arc::clone(&presentation_dirty),
+                    wake.clone(),
+                );
+                let gpu_poller = render_bridge.gpu_poller.clone();
                 app.add_plugins(EngineIpcRunnerPlugin {
                     start_paused: true,
                     presentation_dirty: Arc::clone(&presentation_dirty),
                     channel: Mutex::new(Some(RunnerIpcChannel {
-                        writer: writer.clone(),
-                        ack_state: Arc::clone(&ack_state),
-                        surface_recovery: Arc::clone(&surface_recovery),
-                        rx: Mutex::new(rx),
-                        disconnected,
-                        shutdown_requested,
-                        wake,
-                    })),
-                    render_bridge: RenderIpcBridge {
                         writer,
                         ack_state,
                         surface_recovery,
-                        presentation_dirty,
-                        ready_sent: Arc::new(AtomicBool::new(false)),
-                    },
+                        rx: Mutex::new(rx),
+                        disconnected,
+                        shutdown_requested,
+                        urgent_host_message,
+                        wake,
+                        gpu_poller,
+                    })),
+                    render_bridge,
                 });
                 app.run()
             })
@@ -3326,7 +4006,12 @@ mod tests {
 
         let mut surfaces: BTreeMap<
             u64,
-            (u32, u32, SharedPixelFormat, [hiraku_ipc::SharedSurfaceHandle; 2]),
+            (
+                u32,
+                u32,
+                SharedPixelFormat,
+                [hiraku_ipc::SharedSurfaceHandle; SHARED_SURFACE_SLOTS],
+            ),
         > = BTreeMap::new();
 
         let wait_for_epoch_pixels = |host: &mut IpcConnection,
@@ -3336,7 +4021,7 @@ mod tests {
                                             u32,
                                             u32,
                                             SharedPixelFormat,
-                                            [hiraku_ipc::SharedSurfaceHandle; 2],
+                                            [hiraku_ipc::SharedSurfaceHandle; SHARED_SURFACE_SLOTS],
                                         ),
                                     >,
                                      expected_epoch: u64,

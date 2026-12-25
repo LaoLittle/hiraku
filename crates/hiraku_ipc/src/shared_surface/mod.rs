@@ -29,7 +29,9 @@ use std::os::fd::AsRawFd;
 use std::os::fd::{OwnedFd, RawFd};
 
 use crate::error::IpcError;
-use crate::protocol::{SharedPixelFormat, SharedSurfaceBackend, SharedSurfaceHandle};
+use crate::protocol::{
+    SHARED_SURFACE_SLOTS, SharedPixelFormat, SharedSurfaceBackend, SharedSurfaceHandle,
+};
 use crate::transport::ImportedFds;
 
 /// Default texture usages enabled on all exported and imported shared surfaces.
@@ -172,32 +174,36 @@ impl ExportedSharedSurface {
         Self::create_shm_fallback(device, width, height, format)
     }
 
-    /// Allocates a double-buffered pair of cross-process shared GPU surfaces (`slot 0`, `slot 1`)
-    /// with sequential `fd_index` values (`0`, `1`) ready for [`crate::protocol::RunnerToHost::SurfaceSet`].
-    pub fn create_double_buffered(
+    /// Allocates a triple-buffered set of cross-process shared GPU surfaces (`slot 0..3`)
+    /// with sequential `fd_index` values (`0`, `1`, `2`) ready for
+    /// [`crate::protocol::RunnerToHost::SurfaceSet`].
+    pub fn create_triple_buffered(
         device: &wgpu::Device,
         width: u32,
         height: u32,
         format: SharedPixelFormat,
-    ) -> Result<[Self; 2], IpcError> {
+    ) -> Result<[Self; SHARED_SURFACE_SLOTS], IpcError> {
         let mut slot0 = Self::create(device, width, height, format)?;
         let mut slot1 = Self::create(device, width, height, format)?;
+        let mut slot2 = Self::create(device, width, height, format)?;
         slot0.handle = slot0.handle.with_fd_index(0);
         slot1.handle = slot1.handle.with_fd_index(1);
-        Ok([slot0, slot1])
+        slot2.handle = slot2.handle.with_fd_index(2);
+        Ok([slot0, slot1, slot2])
     }
 
-    /// Allocates a double-buffered pair explicitly backed by [`SharedSurfaceBackend::ShmFallback`]
+    /// Allocates a triple-buffered set explicitly backed by [`SharedSurfaceBackend::ShmFallback`]
     /// (used when recovering from a zero-copy GPU surface import failure on the host).
-    pub fn create_double_buffered_shm_fallback(
+    pub fn create_triple_buffered_shm_fallback(
         device: &wgpu::Device,
         width: u32,
         height: u32,
         format: SharedPixelFormat,
-    ) -> Result<[Self; 2], IpcError> {
+    ) -> Result<[Self; SHARED_SURFACE_SLOTS], IpcError> {
         let slot0 = Self::create_shm_fallback(device, width, height, format)?;
         let slot1 = Self::create_shm_fallback(device, width, height, format)?;
-        Ok([slot0, slot1])
+        let slot2 = Self::create_shm_fallback(device, width, height, format)?;
+        Ok([slot0, slot1, slot2])
     }
 
     /// Explicitly allocates a shared-memory fallback surface (useful for testing or software
