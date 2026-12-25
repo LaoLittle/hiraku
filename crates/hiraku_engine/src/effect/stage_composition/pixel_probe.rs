@@ -398,6 +398,8 @@ fn project_transition_frame_probe() {
             CompositionState::Idle => "Idle",
             CompositionState::Capture { .. } => "Capture",
             CompositionState::Held(_) => "Held",
+            CompositionState::HeldBypassed(_) => "HeldBypassed",
+            CompositionState::Reveal { bypassed: true, .. } => "Reveal(bypass)",
             CompositionState::Reveal { submitted, .. } => if *submitted { "Reveal(sub)" } else { "Reveal(wait)" },
         };
         let pic_state_n = world.resource::<SceneSharedState>().0.pictures.len();

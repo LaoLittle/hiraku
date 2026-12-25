@@ -1,7 +1,5 @@
-use crate::scene::command_runtime::{AnimationCommand, AudioCommand, BTreeMap, CameraCommand, CharacterCommand, DialogueCommand, DialogueHistoryState, PendingScriptCommands, RuntimeCommand, SceneSharedState, ScriptCommand, ScriptResponse, ScriptResponseMessage, ScriptRuntimeState, StageCommand, StoredValue, StoryRuntime, TextureCatalog, UiFailure, UiInput, UiPlacement, UserSettings, VfsResource, warn};
+use crate::scene::command_runtime::{AnimationCommand, AudioCommand, BTreeMap, CameraCommand, CharacterCommand, DialogueCommand, DialogueHistoryState, PendingScriptCommands, QueuedSceneCommand, RuntimeCommand, SceneSharedState, ScriptCommand, ScriptResponse, ScriptResponseMessage, ScriptRuntimeState, StageCommand, StoredValue, StoryRuntime, TextureCatalog, UiFailure, UiInput, UiPlacement, UserSettings, VfsResource, warn};
 use crate::scene::DialogueState;
-#[cfg(test)]
-use crate::scene::command_runtime::{QueuedSceneCommand};
 use bevy::prelude::*;
 use crate::script::story::StoryRuntimeEvent;
 use crate::script::capabilities::StoryEffect;
@@ -39,6 +37,367 @@ fn register_request(runtime: &mut ScriptRuntimeState, pending: &mut PendingScrip
     match result {
         Ok(request) => Some(request),
         Err(error) => { fail_runtime(runtime, pending, "failed to bind script request", &error); None }
+    }
+}
+
+fn complete_short_circuited_task(
+    runtime: &mut ScriptRuntimeState,
+    pending: &mut PendingScriptCommands,
+    instance: crate::script::story::EffectInstanceId,
+) -> bool {
+    if let Some(story) = runtime.story_mut()
+        && let Err(error) = story.complete_task_effect(instance)
+    {
+        fail_runtime(
+            runtime,
+            pending,
+            "failed to complete task effect",
+            &error.to_string(),
+        );
+        return false;
+    }
+    true
+}
+
+fn pending_has_curtain_wait(pending: &PendingScriptCommands) -> bool {
+    pending.items.iter().any(|queued| {
+        matches!(
+            queued.command,
+            QueuedSceneCommand::Script(ScriptCommand::Stage(StageCommand::AwaitCurtain { .. }))
+        )
+    })
+}
+
+fn pending_has_scene_effect_wait(pending: &PendingScriptCommands) -> bool {
+    pending.items.iter().any(|queued| {
+        matches!(
+            queued.command,
+            QueuedSceneCommand::Script(ScriptCommand::Animation(AnimationCommand::Scene { .. }))
+        )
+    })
+}
+
+fn pending_has_dialogue_mutation(pending: &PendingScriptCommands) -> bool {
+    pending.items.iter().any(|queued| {
+        matches!(
+            queued.command,
+            QueuedSceneCommand::Script(ScriptCommand::Dialogue(
+                DialogueCommand::Say { .. }
+                    | DialogueCommand::Present { .. }
+                    | DialogueCommand::Continue { .. }
+                    | DialogueCommand::ClearText
+            ))
+        )
+    })
+}
+
+fn picture_known_non_video(
+    id: &str,
+    shared: &SceneSharedState,
+    pending: &PendingScriptCommands,
+) -> bool {
+    use crate::scene::pictures::PictureCommand as P;
+    let mut state = shared.0.pictures.get(id).map(|picture| picture.video.is_none());
+    for queued in &pending.items {
+        let QueuedSceneCommand::Script(ScriptCommand::Stage(StageCommand::Picture(command))) =
+            &queued.command
+        else {
+            continue;
+        };
+        match command {
+            P::Show {
+                id: target, video, ..
+            } if target == id => {
+                state = Some(video.is_none());
+            }
+            P::Hide {
+                id: target,
+                seconds,
+                ..
+            }
+            | P::Exit {
+                id: target,
+                seconds,
+                ..
+            } if target == id && *seconds <= 0.0 => {
+                state = None;
+            }
+            P::Clear => {
+                state = None;
+            }
+            _ => {}
+        }
+    }
+    state == Some(true)
+}
+
+fn actor_motion_ready_for_instant_snap(
+    actor_id: &str,
+    shared: &SceneSharedState,
+    pending: &PendingScriptCommands,
+    stage: Option<&crate::scene::StageState>,
+) -> bool {
+    if shared
+        .0
+        .actor_motions
+        .get(actor_id)
+        .is_some_and(|motion| !motion.finished)
+    {
+        return false;
+    }
+    if stage.is_some_and(|stage| {
+        stage.character_exiting.contains(actor_id)
+            || stage.pending_character_restore.iter().any(|part| {
+                crate::scene::character::restored_character_actor_id(&part.id) == Some(actor_id)
+            })
+    }) {
+        return false;
+    }
+    !pending.items.iter().any(|queued| match &queued.command {
+        QueuedSceneCommand::Script(ScriptCommand::Character(
+            CharacterCommand::Motion { actor_id: id, .. }
+            | CharacterCommand::StopMotion { actor_id: id }
+            | CharacterCommand::StartJitter { actor_id: id, .. }
+            | CharacterCommand::Show { actor_id: id, .. },
+        )) => id == actor_id,
+        QueuedSceneCommand::Script(ScriptCommand::Character(CharacterCommand::Hide {
+            actor_id: target,
+            ..
+        })) => target.as_deref().is_none_or(|id| id == actor_id),
+        _ => false,
+    })
+}
+
+fn try_short_circuit_task_command(
+    command: &mut ScriptCommand,
+    instance: crate::script::story::EffectInstanceId,
+    commands: &mut Commands,
+    shared_state: &SceneSharedState,
+    pending_script_commands: &PendingScriptCommands,
+    stage: Option<&crate::scene::StageState>,
+) -> bool {
+    use crate::scene::effect_wait::{SceneEffect, SceneEffectOwners};
+    use crate::scene::pictures::PictureCommand as P;
+
+    match command {
+        ScriptCommand::Stage(StageCommand::SetBackground {
+            fade, animation_id, ..
+        }) => {
+            *fade = None;
+            *animation_id = None;
+            true
+        }
+        ScriptCommand::Stage(StageCommand::SetCurtain { fade, mask, .. })
+            if mask.is_none()
+                && !stage.is_some_and(|s| s.overlay.is_none())
+                && !pending_has_curtain_wait(pending_script_commands) =>
+        {
+            *fade = None;
+            commands.queue(|world: &mut World| {
+                if let Some(mut owners) = world.get_resource_mut::<SceneEffectOwners>() {
+                    owners.0.remove("curtain");
+                }
+            });
+            true
+        }
+        ScriptCommand::Stage(StageCommand::Picture(picture))
+            if !pending_has_scene_effect_wait(pending_script_commands) =>
+        {
+            match picture {
+                P::Show {
+                    id,
+                    video: None,
+                    seconds,
+                    ..
+                } => {
+                    *seconds = 0.0;
+                    let id = id.clone();
+                    commands.queue(move |world: &mut World| {
+                        if let Some(mut owners) = world.get_resource_mut::<SceneEffectOwners>() {
+                            owners.2.remove(&id);
+                            owners.0.remove(&format!("picture-show:{id}"));
+                            owners.0.remove(&format!("picture-motion:{id}"));
+                            owners.0.remove(&format!("picture-tint:{id}"));
+                            owners.0.remove(&format!("picture-blur:{id}"));
+                        }
+                    });
+                    true
+                }
+                P::Hide { id, seconds, .. } => {
+                    *seconds = 0.0;
+                    let id = id.clone();
+                    commands.queue(move |world: &mut World| {
+                        if let Some(mut owners) = world.get_resource_mut::<SceneEffectOwners>() {
+                            owners.2.remove(&id);
+                            owners.0.remove(&format!("picture-show:{id}"));
+                        }
+                    });
+                    true
+                }
+                P::Exit { id, seconds, .. } => {
+                    *seconds = 0.0;
+                    let id = id.clone();
+                    commands.queue(move |world: &mut World| {
+                        if let Some(mut owners) = world.get_resource_mut::<SceneEffectOwners>() {
+                            owners.2.remove(&id);
+                            owners.0.remove(&format!("picture-motion:{id}"));
+                        }
+                    });
+                    true
+                }
+                P::Clear => {
+                    commands.queue(|world: &mut World| {
+                        if let Some(mut owners) = world.get_resource_mut::<SceneEffectOwners>() {
+                            owners.2.clear();
+                            owners.0.remove("picture-clear");
+                        }
+                    });
+                    true
+                }
+                P::StopMotion { id } => {
+                    let key = format!("picture-motion:{id}");
+                    commands.queue(move |world: &mut World| {
+                        if let Some(mut owners) = world.get_resource_mut::<SceneEffectOwners>() {
+                            owners.0.remove(&key);
+                        }
+                    });
+                    true
+                }
+                P::Transform { id, seconds, .. } | P::Oscillate { id, seconds, .. }
+                    if picture_known_non_video(id, shared_state, pending_script_commands) =>
+                {
+                    *seconds = 0.0;
+                    let key = format!("picture-motion:{id}");
+                    commands.queue(move |world: &mut World| {
+                        if let Some(mut owners) = world.get_resource_mut::<SceneEffectOwners>() {
+                            owners.0.remove(&key);
+                        }
+                    });
+                    true
+                }
+                P::AnimateX {
+                    id, step_seconds, ..
+                } if picture_known_non_video(id, shared_state, pending_script_commands) => {
+                    *step_seconds = 0.0;
+                    let key = format!("picture-motion:{id}");
+                    commands.queue(move |world: &mut World| {
+                        if let Some(mut owners) = world.get_resource_mut::<SceneEffectOwners>() {
+                            owners.0.remove(&key);
+                        }
+                    });
+                    true
+                }
+                P::Tint { id, seconds, .. }
+                    if picture_known_non_video(id, shared_state, pending_script_commands) =>
+                {
+                    *seconds = 0.0;
+                    let key = format!("picture-tint:{id}");
+                    commands.queue(move |world: &mut World| {
+                        if let Some(mut owners) = world.get_resource_mut::<SceneEffectOwners>() {
+                            owners.0.remove(&key);
+                        }
+                    });
+                    true
+                }
+                P::Blur { id, seconds, .. }
+                    if picture_known_non_video(id, shared_state, pending_script_commands) =>
+                {
+                    *seconds = 0.0;
+                    let key = format!("picture-blur:{id}");
+                    commands.queue(move |world: &mut World| {
+                        if let Some(mut owners) = world.get_resource_mut::<SceneEffectOwners>() {
+                            owners.0.remove(&key);
+                        }
+                    });
+                    true
+                }
+                _ => false,
+            }
+        }
+        ScriptCommand::Camera(CameraCommand::Set {
+            duration,
+            animation_id,
+            ..
+        }) => {
+            *duration = std::time::Duration::ZERO;
+            *animation_id = None;
+            true
+        }
+        ScriptCommand::Camera(CameraCommand::Shake {
+            duration,
+            animation_id,
+            instance: owner,
+            reconnect,
+            ..
+        }) => {
+            *owner = Some(instance);
+            *reconnect = false;
+            *duration = std::time::Duration::ZERO;
+            *animation_id = None;
+            true
+        }
+        ScriptCommand::Character(
+            CharacterCommand::Tint {
+                actor_id,
+                animation,
+                animation_id,
+                ..
+            }
+            | CharacterCommand::ColorGrade {
+                actor_id,
+                animation,
+                animation_id,
+                ..
+            }
+            | CharacterCommand::Blur {
+                actor_id,
+                animation,
+                animation_id,
+                ..
+            },
+        ) if !shared_state.0.actor_exits.contains_key(actor_id) => {
+            animation.seconds = 0.0;
+            *animation_id = None;
+            true
+        }
+        ScriptCommand::Character(CharacterCommand::Motion {
+            actor_id,
+            transition,
+            animation_id,
+            ..
+        }) if actor_motion_ready_for_instant_snap(
+            actor_id,
+            shared_state,
+            pending_script_commands,
+            stage,
+        ) =>
+        {
+            transition.animation.seconds = 0.0;
+            *animation_id = None;
+            true
+        }
+        ScriptCommand::Character(CharacterCommand::Hide {
+            actor_id, duration, ..
+        }) if !pending_has_scene_effect_wait(pending_script_commands) => {
+            *duration = std::time::Duration::ZERO;
+            let key = SceneEffect::HideCharacter(actor_id.clone()).key();
+            commands.queue(move |world: &mut World| {
+                if let Some(mut owners) = world.get_resource_mut::<SceneEffectOwners>() {
+                    owners.0.remove(&key);
+                }
+            });
+            true
+        }
+        ScriptCommand::Camera(
+            CameraCommand::PostProcess { .. }
+            | CameraCommand::LayerShader { .. }
+            | CameraCommand::SetPersistentShake(_),
+        )
+        | ScriptCommand::Stage(StageCommand::SetActorDepth { .. })
+        | ScriptCommand::Character(
+            CharacterCommand::StopMotion { .. } | CharacterCommand::StartJitter { .. },
+        ) => true,
+        _ => false,
     }
 }
 
@@ -161,13 +520,14 @@ pub(crate) fn drive_story_runtime(
     mut shared_state: ResMut<SceneSharedState>,
     mut history: ResMut<DialogueHistoryState>,
     mut playback: Option<ResMut<DialogueState>>,
-    (save_captures, exit, stage, mut host_seek, host_pause, scene_clock): (
+    (save_captures, exit, stage, mut host_seek, host_pause, scene_clock, fast_forward): (
         Query<(), With<crate::scene::save_preview::PendingSlotMutation>>,
         Option<Res<crate::runtime_control::ExitDrain>>,
         Option<Res<crate::scene::StageState>>,
         Option<ResMut<crate::runtime_control::HostSeekTarget>>,
         Option<Res<crate::stage_inspect::HostPauseState>>,
         Option<Res<Time<crate::scene::clock::SceneClock>>>,
+        Option<Res<crate::scene::playback::FastForward>>,
     ),
 ) {
     if runtime.is_failed() || runtime.needs_failure_cleanup() {
@@ -191,7 +551,7 @@ pub(crate) fn drive_story_runtime(
     // character reconciliation. Do not dispatch residual actor commands or bind
     // restored exits before baseline actor roots exist.
     if (!shared_state.0.actor_exits.is_empty() || runtime.restore_batch_size > 0)
-        && stage.is_some_and(|stage| !stage.pending_character_restore.is_empty()) {
+        && stage.as_deref().is_some_and(|stage| !stage.pending_character_restore.is_empty()) {
         redraw.request();
         return;
     }
@@ -256,6 +616,14 @@ pub(crate) fn drive_story_runtime(
     // frame per effect exposes intermediate states (clear -> hide -> show).
     // Navigation and host waits remain barriers: later code must observe ECS
     // dispatch/results, not run ahead of them. Bound work for responsive input.
+    let clock_instant = !is_paused
+        && scene_clock
+            .as_deref()
+            .is_some_and(|clock| clock.context().instant);
+    let mut input_allows_skip = shared_state.0.input_mode.enabled
+        && shared_state.0.input_mode.permissions.fast_forward;
+    let mut was_latched_ff = shared_state.0.input_mode.fast_forward;
+    let mut script_stopped_latched_ff = false;
     let batch_size = 256usize.saturating_add(std::mem::take(&mut runtime.restore_batch_size));
     let mut instruction_allowance = 10_000u32;
     for _ in 0..batch_size {
@@ -280,11 +648,47 @@ pub(crate) fn drive_story_runtime(
         record_native_progress(&mut runtime);
         pending_script_commands.current_provenance =
             runtime.story().and_then(StoryRuntime::last_event_provenance);
+        let host_seeking = host_seek.as_deref().is_some_and(|seek_res| {
+            let Some(seek) = seek_res.current.as_ref() else {
+                return false;
+            };
+            let has_paused_barrier = is_paused
+                && seek_res.paused_barrier.as_ref().is_some_and(|b| {
+                    b.target_script == seek.target_script && b.target_line == seek.target_line
+                })
+                && runtime
+                    .story()
+                    .is_some_and(StoryRuntime::has_paused_line_barrier);
+            if has_paused_barrier {
+                true
+            } else {
+                let arrived = runtime.current_script.as_deref()
+                    == Some(seek.target_script.as_str())
+                    && runtime
+                        .story()
+                        .and_then(StoryRuntime::current_line)
+                        .is_some_and(|line| line >= seek.target_line);
+                !arrived
+            }
+        });
+        let player_instant_skip = !is_paused
+            && input_allows_skip
+            && !fast_forward
+                .as_deref()
+                .is_some_and(|ff| ff.active && ff.capturing_world)
+            && (history.seek.forward.is_some()
+                || (!script_stopped_latched_ff
+                    && fast_forward
+                        .as_deref()
+                        .is_some_and(|ff| ff.active && ff.duration_scale == 0.0)));
+        let instant_skip_active = host_seeking || clock_instant || player_instant_skip;
         if let Some(event) = event {
             let effect_instance = match &event {
                 StoryRuntimeEvent::TaskEffect { instance, .. } => Some(*instance),
                 _ => None,
             };
+            let instant_skip = instant_skip_active
+                && effect_instance.is_some_and(|instance| restored_instance != Some(instance));
             let continue_batch = matches!(&event,
                 StoryRuntimeEvent::Effect(effect) | StoryRuntimeEvent::TaskEffect { effect, .. }
                     if !matches!(effect, StoryEffect::Navigate(_) | StoryEffect::Exit
@@ -443,16 +847,48 @@ pub(crate) fn drive_story_runtime(
                         StoryRuntimeEvent::TaskEffect { instance, effect: StoryEffect::HidePrinter { duration, clear }, .. } => (duration, clear, Some(instance)),
                         _ => unreachable!("printer hide event"),
                     };
-                    let duration = duration.unwrap_or_else(|| {
-                        printer_settings.as_deref().map_or(std::time::Duration::ZERO, |s| s.hide_duration)
-                    });
-                    let done = if let Some(instance) = instance {
-                        let Some(request) = register_request(&mut runtime, &mut pending_script_commands, Some(instance)) else { return; };
-                        Some(request)
-                    } else { None };
-                    pending_script_commands.enqueue(ScriptCommand::Ui(UiCommand::SetPrinterVisible {
-                        visible: false, duration, clear, done,
-                    }));
+                    if instant_skip
+                        && (!clear || !pending_has_dialogue_mutation(&pending_script_commands))
+                        && let Some(instance) = instance
+                    {
+                        if clear {
+                            DialogueHistoryState::clear_dialogue_page(&mut shared_state.0);
+                            if let Some(d) = playback.as_deref_mut() {
+                                d.reveal = None;
+                                d.utterance_start = 0;
+                                d.keep_on_advance = false;
+                                for entity in std::mem::take(&mut d.span_entities) {
+                                    commands.entity(entity).try_despawn();
+                                }
+                            }
+                        }
+                        pending_script_commands.enqueue(ScriptCommand::Ui(
+                            UiCommand::SetPrinterVisible {
+                                visible: false,
+                                duration: std::time::Duration::ZERO,
+                                clear: false,
+                                done: None,
+                            },
+                        ));
+                        if !complete_short_circuited_task(
+                            &mut runtime,
+                            &mut pending_script_commands,
+                            instance,
+                        ) {
+                            return;
+                        }
+                    } else {
+                        let duration = duration.unwrap_or_else(|| {
+                            printer_settings.as_deref().map_or(std::time::Duration::ZERO, |s| s.hide_duration)
+                        });
+                        let done = if let Some(instance) = instance {
+                            let Some(request) = register_request(&mut runtime, &mut pending_script_commands, Some(instance)) else { return; };
+                            Some(request)
+                        } else { None };
+                        pending_script_commands.enqueue(ScriptCommand::Ui(UiCommand::SetPrinterVisible {
+                            visible: false, duration, clear, done,
+                        }));
+                    }
                 }
                 event @ (StoryRuntimeEvent::Effect(StoryEffect::UnmountUiOverlay { .. })
                 | StoryRuntimeEvent::TaskEffect { effect: StoryEffect::UnmountUiOverlay { .. }, .. }) => {
@@ -604,6 +1040,21 @@ pub(crate) fn drive_story_runtime(
                     }));
                 }
                 StoryRuntimeEvent::Effect(effect) => {
+                    if let StoryEffect::InputMode(mode) = &effect {
+                        let mut effective = mode.clone();
+                        effective.clamp_playback();
+                        input_allows_skip = effective.enabled && effective.permissions.fast_forward;
+                        if was_latched_ff
+                            && !effective.fast_forward
+                            && !playback.as_ref().is_some_and(|d| d.fast_forward_held)
+                            && history.seek.forward.is_none()
+                        {
+                            script_stopped_latched_ff = true;
+                        } else if effective.fast_forward {
+                            script_stopped_latched_ff = false;
+                        }
+                        was_latched_ff = effective.fast_forward;
+                    }
                     match script_command_from_effect(effect, textures.as_deref()) {
                         Ok(command) => {
                             pending_script_commands.enqueue(command);
@@ -738,27 +1189,39 @@ pub(crate) fn drive_story_runtime(
                     .and_then(|catalog| catalog.resolve_voice(&path))
                 {
                     Some(definition) => {
-                        let Some(request) = register_request(&mut runtime, &mut pending_script_commands, Some(instance)) else { return; };
-                        let animation_id = crate::script::story::AnimationId::new(request);
-                        pending_script_commands.enqueue(ScriptCommand::Audio(
-                            AudioCommand::PlayVoice {
-                                path: definition.path.clone(),
-                                volume,
-                                character: channel.or_else(|| definition.character.clone()),
-                                mode: runtime
-                                    .story()
-                                    .map_or(VoicePlaybackMode::Exclusive, |story| {
-                                        story.voice_playback_mode(task)
-                                    }),
-                                animation_id: Some(animation_id),
-                            },
-                        ));
-                        pending_script_commands.enqueue(ScriptCommand::Animation(
-                            AnimationCommand::Wait {
-                                ids: vec![animation_id],
-                                done: request,
-                            },
-                        ));
+                        if instant_skip && (host_seeking || player_instant_skip) {
+                            pending_script_commands
+                                .enqueue(ScriptCommand::Audio(AudioCommand::StopVoice));
+                            if !complete_short_circuited_task(
+                                &mut runtime,
+                                &mut pending_script_commands,
+                                instance,
+                            ) {
+                                return;
+                            }
+                        } else {
+                            let Some(request) = register_request(&mut runtime, &mut pending_script_commands, Some(instance)) else { return; };
+                            let animation_id = crate::script::story::AnimationId::new(request);
+                            pending_script_commands.enqueue(ScriptCommand::Audio(
+                                AudioCommand::PlayVoice {
+                                    path: definition.path.clone(),
+                                    volume,
+                                    character: channel.or_else(|| definition.character.clone()),
+                                    mode: runtime
+                                        .story()
+                                        .map_or(VoicePlaybackMode::Exclusive, |story| {
+                                            story.voice_playback_mode(task)
+                                        }),
+                                    animation_id: Some(animation_id),
+                                },
+                            ));
+                            pending_script_commands.enqueue(ScriptCommand::Animation(
+                                AnimationCommand::Wait {
+                                    ids: vec![animation_id],
+                                    done: request,
+                                },
+                            ));
+                        }
                     }
                     None => {
                         fail_runtime(&mut runtime, &mut pending_script_commands, "voice missing", &format!("voice `{path}` is not defined"));
@@ -775,15 +1238,31 @@ pub(crate) fn drive_story_runtime(
                             unscaled,
                         },
                 } => {
-                    let Some(request) = register_request(&mut runtime, &mut pending_script_commands, Some(instance)) else { return; };
-                    pending_script_commands.enqueue(ScriptCommand::Animation(
-                        AnimationCommand::Delay {
-                            duration,
-                            done: request,
-                            interruptible,
-                            unscaled,
-                        },
-                    ));
+                    let bypass_delay = restored_instance != Some(instance)
+                        && if unscaled {
+                            duration.is_zero()
+                        } else {
+                            duration.is_zero() || instant_skip
+                        };
+                    if bypass_delay {
+                        if !complete_short_circuited_task(
+                            &mut runtime,
+                            &mut pending_script_commands,
+                            instance,
+                        ) {
+                            return;
+                        }
+                    } else {
+                        let Some(request) = register_request(&mut runtime, &mut pending_script_commands, Some(instance)) else { return; };
+                        pending_script_commands.enqueue(ScriptCommand::Animation(
+                            AnimationCommand::Delay {
+                                duration,
+                                done: request,
+                                interruptible,
+                                unscaled,
+                            },
+                        ));
+                    }
                 }
                 StoryRuntimeEvent::TaskEffect {
                     task: _,
@@ -937,6 +1416,74 @@ pub(crate) fn drive_story_runtime(
                     };
                     if let ScriptCommand::Stage(StageCommand::Spatial(crate::stage::runtime::StageRuntimeCommand::Open { path, .. })) = &mut command {
                         *path = vfs.0.resolve_path(effect_origin(&runtime, Some(instance)), path);
+                    }
+                    let skip_bypass = crate::scene::composition::skip_bypass_active(
+                        fast_forward.as_deref(),
+                        Some(&*history),
+                        host_seek.as_deref(),
+                    );
+                    if skip_bypass
+                        && let ScriptCommand::Stage(StageCommand::Composition { transition, .. }) = &command
+                    {
+                        match runtime.composition.try_bypass_immediate(transition) {
+                            Ok(true) => {
+                                if let Some(story) = runtime.story_mut()
+                                    && let Err(error) = story.complete_task_effect(instance)
+                                {
+                                    fail_runtime(
+                                        &mut runtime,
+                                        &mut pending_script_commands,
+                                        "stage composition failed",
+                                        &error.to_string(),
+                                    );
+                                    return;
+                                }
+                                pending_script_commands.current_provenance = None;
+                                if continue_batch && instruction_allowance > 0 && !pending_script_commands.is_preparing()
+                                    && !runtime.story().is_some_and(StoryRuntime::has_pending_native_io) {
+                                    continue;
+                                }
+                                return;
+                            }
+                            Ok(false) => (),
+                            Err(error) => {
+                                fail_runtime(
+                                    &mut runtime,
+                                    &mut pending_script_commands,
+                                    "stage composition failed",
+                                    error,
+                                );
+                                return;
+                            }
+                        }
+                    }
+                    if instant_skip
+                        && try_short_circuit_task_command(
+                            &mut command,
+                            instance,
+                            &mut commands,
+                            &shared_state,
+                            &pending_script_commands,
+                            stage.as_deref(),
+                        )
+                    {
+                        pending_script_commands.enqueue(command);
+                        if !complete_short_circuited_task(
+                            &mut runtime,
+                            &mut pending_script_commands,
+                            instance,
+                        ) {
+                            return;
+                        }
+                        pending_script_commands.current_provenance = None;
+                        if continue_batch
+                            && instruction_allowance > 0
+                            && !pending_script_commands.is_preparing()
+                            && !runtime.story().is_some_and(StoryRuntime::has_pending_native_io)
+                        {
+                            continue;
+                        }
+                        return;
                     }
                     let Some(request) = register_request(&mut runtime, &mut pending_script_commands, Some(instance)) else { return; };
                     let id = crate::script::story::AnimationId::new(request);
@@ -1316,6 +1863,790 @@ mod batch_tests {
         assert!(!app.world().resource::<ScriptRuntimeState>().is_failed());
         assert!(app.world().resource::<PendingScriptCommands>().items.iter().any(|queued|
             matches!(&queued.command, QueuedSceneCommand::Script(ScriptCommand::Runtime(RuntimeCommand::Log(text))) if text == "recovered")));
+    }
+
+    #[test]
+    fn composition_capture_and_reveal_bypass_in_zero_gpu_frames_during_skip_or_seek() {
+        enum Trigger {
+            FastForward,
+            HistorySeek,
+            HostSeek,
+        }
+
+        for trigger in [Trigger::FastForward, Trigger::HistorySeek, Trigger::HostSeek] {
+            let code = crate::script::story::compile_story_bytecode(
+                "ff_comp.hks",
+                "scene.captureComposition().await()\nlog(\"mid\")\nscene.revealComposition().time(500ms).await()\nlog(\"after\")",
+            )
+            .unwrap();
+            let mut runtime = ScriptRuntimeState::default();
+            runtime.start_story(StoryRuntime::new(code).unwrap());
+            runtime.current_script = Some("ff_comp.hks".into());
+            let mut app = App::new();
+            app.init_resource::<crate::dependencies::ScriptDependencies>()
+                .insert_resource(runtime)
+                .init_resource::<PendingScriptCommands>()
+                .insert_resource(VfsResource(std::sync::Arc::new(crate::vfs::HdpVfs::new(
+                    "unused-fixture-root",
+                ))))
+                .init_resource::<UserSettings>()
+                .init_resource::<crate::ui::UiModels>()
+                .init_resource::<DialogueHistoryState>()
+                .init_resource::<SceneSharedState>()
+                .add_systems(Update, drive_story_runtime);
+
+            match trigger {
+                Trigger::FastForward => {
+                    app.insert_resource(crate::scene::playback::FastForward {
+                        active: true,
+                        ..Default::default()
+                    });
+                }
+                Trigger::HistorySeek => {
+                    app.world_mut()
+                        .resource_mut::<DialogueHistoryState>()
+                        .seek
+                        .forward = Some(crate::state::SeekKind::Scene);
+                }
+                Trigger::HostSeek => {
+                    let mut seek = crate::runtime_control::HostSeekTarget::default();
+                    seek.current = Some(crate::runtime_control::HostLineSeek::new(
+                        "ff_comp.hks".into(),
+                        99,
+                    ));
+                    app.insert_resource(seek);
+                }
+            }
+
+            // Single frame: Capture + log("mid") + Reveal + log("after") all execute with 0 GPU frames!
+            app.update();
+            let runtime = app.world().resource::<ScriptRuntimeState>();
+            assert!(!runtime.is_failed(), "unexpected failure: {:?}", runtime.failure());
+            assert!(!runtime.composition.active());
+            let queue = app.world().resource::<PendingScriptCommands>();
+            assert!(!queue.items.iter().any(|q| matches!(
+                q.command,
+                QueuedSceneCommand::Script(ScriptCommand::Stage(StageCommand::Composition { .. }))
+            )));
+            let logs: Vec<&str> = queue
+                .items
+                .iter()
+                .filter_map(|q| match &q.command {
+                    QueuedSceneCommand::Script(ScriptCommand::Runtime(RuntimeCommand::Log(s))) => {
+                        Some(s.as_str())
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(logs, vec!["mid", "after"]);
+        }
+    }
+
+    #[test]
+    fn paused_host_barrier_does_not_bypass_composition_in_ingress() {
+        let code = crate::script::story::compile_story_bytecode(
+            "paused_barrier.hks",
+            "scene.captureComposition().await()\nlog(\"after_capture\")",
+        )
+        .unwrap();
+        let mut runtime = ScriptRuntimeState::default();
+        runtime.start_story(StoryRuntime::new(code).unwrap());
+        runtime.current_script = Some("paused_barrier.hks".into());
+        let mut seek = crate::runtime_control::HostSeekTarget::default();
+        seek.paused_barrier = Some(crate::runtime_control::PausedLineBarrier {
+            target_script: "paused_barrier.hks".into(),
+            target_line: 10,
+        });
+        let mut app = App::new();
+        app.init_resource::<crate::dependencies::ScriptDependencies>()
+            .insert_resource(runtime)
+            .insert_resource(seek)
+            .insert_resource(crate::stage_inspect::HostPauseState { paused: true })
+            .init_resource::<PendingScriptCommands>()
+            .insert_resource(VfsResource(std::sync::Arc::new(crate::vfs::HdpVfs::new(
+                "unused-fixture-root",
+            ))))
+            .init_resource::<UserSettings>()
+            .init_resource::<crate::ui::UiModels>()
+            .init_resource::<DialogueHistoryState>()
+            .init_resource::<SceneSharedState>()
+            .add_systems(Update, drive_story_runtime);
+
+        app.update();
+        let queue = app.world().resource::<PendingScriptCommands>();
+        assert!(queue.items.iter().any(|q| matches!(
+            q.command,
+            QueuedSceneCommand::Script(ScriptCommand::Stage(StageCommand::Composition {
+                transition: crate::scene::composition::CompositionCommand::Capture,
+                done: Some(_),
+            }))
+        )));
+        assert!(!queue.items.iter().any(|q| matches!(
+            q.command,
+            QueuedSceneCommand::Script(ScriptCommand::Runtime(RuntimeCommand::Log(_)))
+        )));
+    }
+
+    #[test]
+    fn mid_gpu_held_falls_through_on_skip_bypass_so_gpu_can_clear() {
+        let code = crate::script::story::compile_story_bytecode(
+            "held_fallthrough.hks",
+            "scene.revealComposition().time(500ms).await()\nlog(\"after\")",
+        )
+        .unwrap();
+        let mut runtime = ScriptRuntimeState::default();
+        runtime.start_story(StoryRuntime::new(code).unwrap());
+        runtime.current_script = Some("held_fallthrough.hks".into());
+        runtime.composition = crate::scene::composition::CompositionState::Held(ScriptRequestId(9));
+
+        let mut app = App::new();
+        app.init_resource::<crate::dependencies::ScriptDependencies>()
+            .insert_resource(runtime)
+            .insert_resource(crate::scene::playback::FastForward {
+                active: true,
+                ..Default::default()
+            })
+            .init_resource::<PendingScriptCommands>()
+            .insert_resource(VfsResource(std::sync::Arc::new(crate::vfs::HdpVfs::new(
+                "unused-fixture-root",
+            ))))
+            .init_resource::<UserSettings>()
+            .init_resource::<crate::ui::UiModels>()
+            .init_resource::<DialogueHistoryState>()
+            .init_resource::<SceneSharedState>()
+            .add_systems(Update, drive_story_runtime);
+
+        app.update();
+        let runtime = app.world().resource::<ScriptRuntimeState>();
+        assert!(!runtime.is_failed());
+        let queue = app.world().resource::<PendingScriptCommands>();
+        assert!(queue.items.iter().any(|q| matches!(
+            q.command,
+            QueuedSceneCommand::Script(ScriptCommand::Stage(StageCommand::Composition {
+                transition: crate::scene::composition::CompositionCommand::Reveal { .. },
+                done: Some(_),
+            }))
+        )));
+    }
+
+    #[test]
+    fn skip_bypass_still_rejects_invalid_composition_sequence() {
+        let code = crate::script::story::compile_story_bytecode(
+            "invalid_reveal.hks",
+            "scene.revealComposition().time(500ms).await()",
+        )
+        .unwrap();
+        let mut runtime = ScriptRuntimeState::default();
+        runtime.start_story(StoryRuntime::new(code).unwrap());
+        runtime.current_script = Some("invalid_reveal.hks".into());
+
+        let mut app = App::new();
+        app.init_resource::<crate::dependencies::ScriptDependencies>()
+            .insert_resource(runtime)
+            .insert_resource(crate::scene::playback::FastForward {
+                active: true,
+                ..Default::default()
+            })
+            .init_resource::<PendingScriptCommands>()
+            .insert_resource(VfsResource(std::sync::Arc::new(crate::vfs::HdpVfs::new(
+                "unused-fixture-root",
+            ))))
+            .init_resource::<UserSettings>()
+            .init_resource::<crate::ui::UiModels>()
+            .init_resource::<DialogueHistoryState>()
+            .init_resource::<SceneSharedState>()
+            .add_systems(Update, drive_story_runtime);
+
+        app.update();
+        let runtime = app.world().resource::<ScriptRuntimeState>();
+        assert!(runtime
+            .failure()
+            .is_some_and(|e| e.contains("revealComposition requires an awaited composition capture")));
+    }
+
+    struct TempFixtureDir(std::path::PathBuf);
+
+    impl TempFixtureDir {
+        fn new(tag: &str) -> Self {
+            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "hiraku-ingress-ff-{tag}-{}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos(),
+                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            ));
+            std::fs::create_dir_all(dir.join("textures")).unwrap();
+            std::fs::create_dir_all(dir.join("voice")).unwrap();
+            std::fs::write(
+                dir.join("textures/room.texture.hson"),
+                ".{ name: \"room\", image: \"room.png\" }",
+            )
+            .unwrap();
+            image::RgbaImage::from_pixel(1, 1, image::Rgba([23, 42, 77, 255]))
+                .save(dir.join("textures/room.png"))
+                .unwrap();
+            std::fs::write(
+                dir.join("voice/greeting.voice.hson"),
+                ".{ name: \"greeting\", audio: \"greeting.ogg\" }",
+            )
+            .unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempFixtureDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn tick_test_actor_appearance(
+        time: crate::scene::playback::StoryTime,
+        mut shared: ResMut<SceneSharedState>,
+        mut animations: ResMut<crate::scene::AnimationState>,
+    ) {
+        let delta = time.transition_delta().as_secs_f32();
+        if delta <= 0.0 {
+            return;
+        }
+        for blur in shared.0.actor_blurs.values_mut() {
+            if blur.elapsed < blur.animation.duration() && blur.advance(delta) {
+                crate::scene::complete_missing_animation(&mut animations, blur.animation_id.take());
+            }
+        }
+        for tint in shared.0.actor_tints.values_mut() {
+            if tint.elapsed < tint.animation.duration() && tint.advance(delta) {
+                crate::scene::complete_missing_animation(&mut animations, tint.animation_id.take());
+            }
+        }
+        for grade in shared.0.actor_color_grades.values_mut() {
+            if grade.elapsed < grade.animation.duration() && grade.advance(delta) {
+                crate::scene::complete_missing_animation(
+                    &mut animations,
+                    grade.animation_id.take(),
+                );
+            }
+        }
+    }
+
+    fn build_visual_chain_app(dir: &std::path::Path, script_name: &str, source: &str) -> App {
+        let vfs = crate::vfs::HdpVfs::new_with_config(dir, "settings.hson", script_name);
+        let textures = crate::texture::load_texture_catalog(&vfs).unwrap();
+        let audio = crate::audio::load_audio_catalog(&vfs).unwrap();
+
+        let code = crate::script::story::compile_story_bytecode(script_name, source).unwrap();
+        let mut runtime = ScriptRuntimeState::default();
+        runtime.start_story(StoryRuntime::new(code).unwrap());
+        runtime.current_script = Some(script_name.into());
+        runtime
+            .ui_registry
+            .insert("dialogue".into(), "printer::main".into());
+        crate::script::story::restore_dialogue_mount(
+            &mut runtime.mounted_ui_overlays,
+            "printer::main",
+        )
+        .unwrap();
+
+        let mut app = App::new();
+        let dir_str = dir.to_string_lossy().into_owned();
+        crate::vfs::register_platform_asset_source(&mut app, &dir_str, true, None);
+        app.add_plugins((
+            MinimalPlugins,
+            bevy::asset::AssetPlugin::default(),
+            bevy::image::ImagePlugin::default(),
+        ))
+        .register_asset_loader(bevy::image::ImageLoader::new(
+            bevy::image::CompressedImageFormats::NONE,
+        ))
+        .init_asset::<Mesh>()
+        .init_asset::< crate::render::character_part::AlphaMaskMaterial>()
+        .init_asset::<crate::render::character_part::MultiplyMaterial>()
+        .init_asset::<crate::render::world_sprite::WorldSpriteMaterial>()
+        .init_asset::<crate::audio::EngineAudioSource>()
+        .init_asset::<hiraku_video::VideoAsset>()
+        .insert_resource(crate::HirakuCanvas {
+            image: Handle::default(),
+            size: UVec2::new(1920, 1080),
+        })
+        .insert_resource(VfsResource(std::sync::Arc::new(vfs)))
+        .insert_resource(textures)
+        .insert_resource(audio)
+        .insert_resource(runtime)
+        .init_resource::<crate::dependencies::ScriptDependencies>()
+        .init_resource::<PendingScriptCommands>()
+        .init_resource::<SceneSharedState>()
+        .init_resource::<UserSettings>()
+        .init_resource::<crate::ui::UiModels>()
+        .init_resource::<DialogueHistoryState>()
+        .init_resource::<DialogueState>()
+        .init_resource::<crate::scene::SceneChoiceState>()
+        .init_resource::<crate::ui::ScreenUiState>()
+        .init_resource::<crate::ui::OverlayUiState>()
+        .init_resource::<crate::scene::UiStyle>()
+        .insert_resource(crate::scene::UiFonts {
+            regular: Handle::default(),
+            _fonts: vec![],
+        })
+        .init_resource::<crate::scene::FrontendState>()
+        .init_resource::<crate::scene::AnimationState>()
+        .init_resource::<crate::scene::PendingAnimationCancels>()
+        .init_resource::<hiraku_video::VideoPlayer>()
+        .init_resource::<crate::scene::PendingMovieWaits>()
+        .init_resource::<crate::runtime_control::RuntimeControlStatus>()
+        .init_resource::<crate::runtime_control::RuntimeExitPolicy>()
+        .init_resource::<crate::scene::save_preview::SavePreview>()
+        .init_resource::<crate::character::CharacterCatalog>()
+        .init_resource::<crate::render::camera::CameraState>()
+        .init_resource::<crate::render::camera::CameraTweenState>()
+        .init_resource::<crate::render::camera::CameraShakeState>()
+        .init_resource::<crate::scene::VoiceState>()
+        .init_resource::<crate::scene::PendingCharacterShows>()
+        .init_resource::<crate::scene::PendingWaits>()
+        .init_resource::<crate::scene::effect_wait::SceneEffectOwners>()
+        .init_resource::<Time<crate::scene::clock::SceneClock>>()
+        .init_resource::<crate::stage::runtime::StageRuntime>()
+        .add_message::<bevy::app::AppExit>()
+        .add_message::<crate::runtime_control::RuntimeExitRequested>()
+        .add_message::<ScriptResponseMessage>()
+        .add_message::<bevy::window::RequestRedraw>()
+        .add_systems(PreUpdate, crate::scene::clock::advance);
+
+        let printer_root = app
+            .world_mut()
+            .spawn((
+                crate::scene::screen_ui::printer_visibility::PrinterUiRoot::default(),
+                crate::scene::ui_keyframes::Opacity(1.0),
+                Visibility::Inherited,
+            ))
+            .id();
+        app.world_mut()
+            .resource_mut::<crate::ui::OverlayUiState>()
+            .roots
+            .insert(
+                crate::scene::screen_ui::printer_visibility::DIALOGUE_OVERLAY.into(),
+                printer_root,
+            );
+
+        let overlay = app
+            .world_mut()
+            .spawn((
+                crate::scene::OverlayMarker,
+                crate::render::world_sprite::WorldSprite::from_color(
+                    Color::BLACK.with_alpha(0.0),
+                    Vec2::splat(6000.0),
+                ),
+                Transform::default(),
+            ))
+            .id();
+        app.insert_resource(crate::scene::StageState {
+            overlay: Some(overlay),
+            ..default()
+        });
+
+        app.add_systems(
+            Update,
+            (
+                crate::scene::tick_pending_waits,
+                crate::scene::tick_animation_waits,
+                poll_story_completions,
+                drive_story_runtime,
+                crate::scene::process_script_commands,
+                (
+                    crate::scene::curtain::update_curtains,
+                    crate::scene::animate_visual_tweens,
+                    crate::scene::curtain::complete_curtain_waits,
+                )
+                    .chain(),
+                (
+                    crate::render::camera::animate_camera_transition,
+                    crate::render::camera::animate_camera_shake,
+                )
+                    .chain(),
+                crate::scene::animate_character_motion_effects,
+                tick_test_actor_appearance,
+                crate::scene::actor_motion::animate,
+                crate::scene::pictures::sync_pictures,
+                crate::scene::effect_wait::complete,
+                crate::scene::screen_ui::printer_visibility::tick,
+                crate::scene::sync_scene_snapshot,
+            )
+                .chain(),
+        );
+        app
+    }
+
+    #[test]
+    fn instant_skip_and_host_seek_reach_dialogue_in_one_frame_with_multi_frame_state_parity() {
+        let fixture = TempFixtureDir::new("parity");
+        let source = r#"
+            let alice = char("alice")
+            delay().time(500ms).await()
+            bg("room").time(400ms).await()
+            camera().zoom(1.25).offset(40.0, -20.0, 0.0).time(300ms).await()
+            scene.shake(12.0, 8.0, 16ms).time(200ms).await()
+            scene.curtain(0.35).color(16, 32, 64).time(250ms).await()
+            alice.tint(200, 150, 100, 255).blur(2.5).time(300ms).await()
+            alice.offset(.pos(24.0, -12.0)).time(250ms).await()
+            printer.hide().time(200ms).await()
+            "Alice": "Arrived in one frame!"
+        "#;
+
+        // 1. Baseline: normal non-skip playback (`duration_scale = 1.0`) must wait across frames.
+        let mut baseline_app = build_visual_chain_app(&fixture.0, "chain.hks", source);
+        baseline_app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+            Duration::from_millis(100),
+        ));
+        baseline_app.insert_resource(crate::scene::playback::FastForward {
+            active: false,
+            duration_scale: 1.0,
+            ..Default::default()
+        });
+        let mut baseline_frames = 0usize;
+        for _ in 0..200 {
+            baseline_app.update();
+            baseline_frames += 1;
+            assert!(
+                !baseline_app.world().resource::<ScriptRuntimeState>().is_failed(),
+                "baseline failed: {:?}",
+                baseline_app.world().resource::<ScriptRuntimeState>().failure()
+            );
+            if baseline_app.world().resource::<DialogueState>().waiting.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(
+            baseline_app.world().resource::<DialogueState>().waiting.is_some(),
+            "baseline must eventually reach DialogueState.waiting (line={:?}, pending_waits={}, anim_waits={}, effect_waits={:?}, curtain_waits={})",
+            baseline_app
+                .world()
+                .resource::<ScriptRuntimeState>()
+                .story()
+                .and_then(StoryRuntime::current_line),
+            baseline_app.world().resource::<crate::scene::PendingWaits>().items.len(),
+            baseline_app.world().resource::<crate::scene::AnimationState>().waits.len(),
+            baseline_app
+                .world_mut()
+                .query::<&crate::scene::effect_wait::SceneEffectWait>()
+                .iter(baseline_app.world())
+                .map(|w| w.key.clone())
+                .collect::<Vec<_>>(),
+            baseline_app
+                .world_mut()
+                .query::<&crate::scene::curtain::CurtainWait>()
+                .iter(baseline_app.world())
+                .count(),
+        );
+        assert!(
+            baseline_frames >= 8,
+            "normal non-skip playback must wait across frames for each awaited effect (took {baseline_frames} frames)"
+        );
+        let baseline_scene = baseline_app.world().resource::<SceneSharedState>().0.clone();
+
+        // 2. Instant skip triggers (`FastForward` with `duration_scale == 0.0`, `HostSeekTarget`, `HistorySeek`)
+        //    must all reach `DialogueState.waiting` in 1 single `app.update()` frame with identical final state!
+        enum Mode {
+            FastForwardZeroScale,
+            HostSeek,
+            HistorySeek,
+        }
+
+        for mode in [
+            Mode::FastForwardZeroScale,
+            Mode::HostSeek,
+            Mode::HistorySeek,
+        ] {
+            let mut app = build_visual_chain_app(
+                &fixture.0,
+                "chain.hks",
+                &format!("{source}\nvoice(\"greeting\").await()"),
+            );
+            // Re-install the exact same script (plus an intermediate `voice().await()` before Say) to verify voice skip too:
+            let source_with_voice = r#"
+                let alice = char("alice")
+                delay().time(500ms).await()
+                bg("room").time(400ms).await()
+                camera().zoom(1.25).offset(40.0, -20.0, 0.0).time(300ms).await()
+                scene.shake(12.0, 8.0, 16ms).time(200ms).await()
+                scene.curtain(0.35).color(16, 32, 64).time(250ms).await()
+                alice.tint(200, 150, 100, 255).blur(2.5).time(300ms).await()
+                alice.offset(.pos(24.0, -12.0)).time(250ms).await()
+                voice("greeting").await()
+                printer.hide().time(200ms).await()
+                "Alice": "Arrived in one frame!"
+            "#;
+            let code =
+                crate::script::story::compile_story_bytecode("chain.hks", source_with_voice)
+                    .unwrap();
+            app.world_mut()
+                .resource_mut::<ScriptRuntimeState>()
+                .start_story(StoryRuntime::new(code).unwrap());
+
+            match mode {
+                Mode::FastForwardZeroScale => {
+                    app.insert_resource(crate::scene::playback::FastForward {
+                        active: true,
+                        duration_scale: 0.0,
+                        ..Default::default()
+                    });
+                }
+                Mode::HostSeek => {
+                    let mut seek = crate::runtime_control::HostSeekTarget::default();
+                    seek.current = Some(crate::runtime_control::HostLineSeek::new(
+                        "chain.hks".into(),
+                        99,
+                    ));
+                    app.insert_resource(seek);
+                }
+                Mode::HistorySeek => {
+                    app.world_mut()
+                        .resource_mut::<DialogueHistoryState>()
+                        .seek
+                        .forward = Some(crate::state::SeekKind::Scene);
+                }
+            }
+
+            // Single frame!
+            app.update();
+
+            let runtime = app.world().resource::<ScriptRuntimeState>();
+            assert!(
+                !runtime.is_failed(),
+                "instant skip failed: {:?}",
+                runtime.failure()
+            );
+            assert!(
+                app.world().resource::<DialogueState>().waiting.is_some(),
+                "must reach DialogueState.waiting in 1 single app.update() frame"
+            );
+            assert!(app.world().resource::<crate::scene::PendingWaits>().items.is_empty());
+            assert!(app.world().resource::<crate::scene::AnimationState>().waits.is_empty());
+
+            let scene = &app.world().resource::<SceneSharedState>().0;
+            assert_eq!(scene.dialogue, baseline_scene.dialogue);
+            assert_eq!(scene.printer_visible, baseline_scene.printer_visible);
+            assert_eq!(scene.pictures, baseline_scene.pictures);
+            assert_eq!(scene.camera.views.view(crate::script::story::CameraEffectScope::World),
+                baseline_scene.camera.views.view(crate::script::story::CameraEffectScope::World));
+            assert_eq!(scene.camera.shake, baseline_scene.camera.shake);
+            assert_eq!(scene.overlay_alpha, baseline_scene.overlay_alpha);
+            let curtain = scene.curtain.as_ref().expect("curtain snapshot");
+            let baseline_curtain = baseline_scene
+                .curtain
+                .as_ref()
+                .expect("baseline curtain snapshot");
+            assert_eq!(curtain.color, baseline_curtain.color);
+            assert_eq!(curtain.target_color, baseline_curtain.target_color);
+            assert_eq!(curtain.mask, baseline_curtain.mask);
+            assert_eq!(curtain.softness, baseline_curtain.softness);
+            assert_eq!(curtain.target, baseline_curtain.target);
+            assert_eq!(curtain.remaining, baseline_curtain.remaining);
+            assert_eq!(
+                scene.actor_tints["alice"].color,
+                baseline_scene.actor_tints["alice"].color
+            );
+            assert_eq!(
+                scene.actor_blurs["alice"].radius,
+                baseline_scene.actor_blurs["alice"].radius
+            );
+            assert_eq!(
+                scene.actor_motions["alice"].offset,
+                baseline_scene.actor_motions["alice"].offset
+            );
+            assert!(scene.actor_motions["alice"].finished);
+        }
+
+        // 3. Direct unit check on legacy `StageCommand::SetBackground`: short-circuit clears fade and animation_id.
+        let mut legacy_bg = ScriptCommand::Stage(StageCommand::SetBackground {
+            path: "textures/room.png".into(),
+            fade: Some(Duration::from_millis(400)),
+            animation_id: Some(crate::script::story::AnimationId::new(ScriptRequestId(42))),
+        });
+        let mut tiny_story = StoryRuntime::new(
+            crate::script::story::compile_story_bytecode("tiny.hks", "delay().time(1s).await()")
+                .unwrap(),
+        )
+        .unwrap();
+        let Some(StoryRuntimeEvent::TaskEffect {
+            instance: sample_instance,
+            ..
+        }) = tiny_story.step().unwrap()
+        else {
+            panic!("expected sample TaskEffect");
+        };
+        let mut check_app = App::new();
+        let shared = SceneSharedState::default();
+        let pending = PendingScriptCommands::default();
+        let mut system_state: bevy::ecs::system::SystemState<Commands> =
+            bevy::ecs::system::SystemState::new(check_app.world_mut());
+        let mut cmds = system_state.get_mut(check_app.world_mut()).unwrap();
+        assert!(try_short_circuit_task_command(
+            &mut legacy_bg,
+            sample_instance,
+            &mut cmds,
+            &shared,
+            &pending,
+            None,
+        ));
+        system_state.apply(check_app.world_mut());
+        assert!(matches!(
+            legacy_bg,
+            ScriptCommand::Stage(StageCommand::SetBackground {
+                fade: None,
+                animation_id: None,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn checkpoint_restore_and_nonzero_skip_scale_do_not_short_circuit_tasks() {
+        let fixture = TempFixtureDir::new("restore_and_scaled");
+        let source = r#"
+            delay().time(500ms).await()
+            "Alice": "After delay"
+        "#;
+
+        // 1. Non-zero `duration_scale` (e.g. latched Toggle Skip at `1/32` or normal `1.0`) must NOT short-circuit in ingress.
+        for (active, scale) in [(true, 0.03125f32), (false, 1.0f32)] {
+            let mut app = build_visual_chain_app(&fixture.0, "scaled.hks", source);
+            app.insert_resource(crate::scene::playback::FastForward {
+                active,
+                duration_scale: scale,
+                ..Default::default()
+            });
+            app.update();
+            assert!(
+                app.world().resource::<DialogueState>().waiting.is_none(),
+                "duration_scale={scale} (active={active}) must not bypass timed delay in frame 1"
+            );
+            assert_eq!(
+                app.world().resource::<crate::scene::PendingWaits>().items.len(),
+                1
+            );
+        }
+
+        // 2. Checkpoint restoration (`restored_instance == Some(instance)`) must NEVER short-circuit
+        //    even when `FastForward { active: true, duration_scale: 0.0 }` is active!
+        let restore_source = r#"
+            let d = delay().time(500ms)
+            let b = bg("room").time(400ms)
+            let c = camera().zoom(1.5).time(300ms)
+            let k = scene.curtain(0.5).time(250ms)
+            d.await()
+            b.await()
+            c.await()
+            k.await()
+            "Alice": "After restored waits"
+        "#;
+        let code =
+            crate::script::story::compile_story_bytecode("restored.hks", restore_source).unwrap();
+        let mut live = StoryRuntime::new(code.clone()).unwrap();
+        while live.step().unwrap().is_some() {}
+        let snapshot = live.snapshot().unwrap();
+
+        let mut app = build_visual_chain_app(&fixture.0, "restored.hks", restore_source);
+        app.world_mut()
+            .resource_mut::<ScriptRuntimeState>()
+            .start_story(StoryRuntime::restore(code, snapshot).unwrap());
+        app.insert_resource(crate::scene::playback::FastForward {
+            active: true,
+            duration_scale: 0.0,
+            ..Default::default()
+        });
+
+        app.update();
+        assert!(
+            app.world().resource::<DialogueState>().waiting.is_none(),
+            "restored_instance tasks must never be short-circuited in ingress on the restore frame"
+        );
+        assert_eq!(
+            app.world().resource::<crate::scene::PendingWaits>().items.len(),
+            1,
+            "restored delay must still register its PendingWait"
+        );
+    }
+
+    #[test]
+    fn unscaled_delay_input_permission_scope_and_host_seek_target_line_preserve_barriers() {
+        let fixture = TempFixtureDir::new("barriers");
+
+        // 1. `delay().unscaled().time(500ms).await()` must NOT be short-circuited even under `duration_scale == 0.0`.
+        let mut unscaled_app = build_visual_chain_app(
+            &fixture.0,
+            "unscaled.hks",
+            "delay().unscaled().time(0s).await()\ndelay().unscaled().time(500ms).await()\n\"Alice\": \"After unscaled\"",
+        );
+        unscaled_app.insert_resource(crate::scene::playback::FastForward {
+            active: true,
+            duration_scale: 0.0,
+            ..Default::default()
+        });
+        unscaled_app.update();
+        assert!(unscaled_app.world().resource::<DialogueState>().waiting.is_none());
+        let waits = &unscaled_app.world().resource::<crate::scene::PendingWaits>().items;
+        assert_eq!(waits.len(), 1);
+        assert!(waits[0].unscaled);
+        assert_eq!(waits[0].timer.duration(), Duration::from_millis(500));
+
+        // 2. Disabling `fastForward` permission mid-batch stops player fast-forward short-circuiting immediately.
+        let mut locked_app = build_visual_chain_app(
+            &fixture.0,
+            "locked.hks",
+            "delay().time(500ms).await()\nstory.withInput(.{ permissions: .{ fastForward: false } }) {\n    delay().time(400ms).await()\n}\n\"Alice\": \"After lock\"",
+        );
+        locked_app.insert_resource(crate::scene::playback::FastForward {
+            active: true,
+            duration_scale: 0.0,
+            ..Default::default()
+        });
+        locked_app.update();
+        assert!(
+            locked_app.world().resource::<DialogueState>().waiting.is_none(),
+            "withoutSkip / fastForward:false scope must stop player skip short-circuiting in the same batch"
+        );
+        assert_eq!(
+            locked_app.world().resource::<crate::scene::PendingWaits>().items[0]
+                .timer
+                .duration(),
+            Duration::from_millis(400)
+        );
+
+        // 3. Unpaused `HostSeekTarget` short-circuits lines `< target_line` and stops at `target_line` without overshooting.
+        let mut seek_app = build_visual_chain_app(
+            &fixture.0,
+            "seek_line.hks",
+            "delay().time(500ms).await()\nbg(\"room\").time(400ms).await()\ndelay().time(600ms).await()\n\"Alice\": \"Line 4\"",
+        );
+        let mut seek = crate::runtime_control::HostSeekTarget::default();
+        seek.current = Some(crate::runtime_control::HostLineSeek::new(
+            "seek_line.hks".into(),
+            3,
+        ));
+        seek_app.insert_resource(seek);
+        seek_app.update();
+        assert!(
+            seek_app.world().resource::<DialogueState>().waiting.is_none(),
+            "PlayScriptAtLine(3) must not skip past line 3's own timed delay onto line 4"
+        );
+        assert!(
+            seek_app
+                .world()
+                .resource::<SceneSharedState>()
+                .0
+                .pictures
+                .contains_key("Backgrounds"),
+            "lines 1..2 before target_line=3 must have executed and settled in frame 1"
+        );
+        assert_eq!(
+            seek_app.world().resource::<crate::scene::PendingWaits>().items[0]
+                .timer
+                .duration(),
+            Duration::from_millis(600)
+        );
     }
 
 }

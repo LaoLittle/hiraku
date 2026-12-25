@@ -33,14 +33,56 @@ pub(crate) enum CompositionState {
     Idle,
     Capture { request: ScriptRequestId, recapture: bool, submitted: bool },
     Held(ScriptRequestId),
+    HeldBypassed(Option<ScriptRequestId>),
     Reveal {
         request: ScriptRequestId, mask: Option<Handle<Image>>, softness: f32,
         duration: Duration, easing: Easing, elapsed: Duration, submitted: bool,
+        bypassed: bool,
     },
+}
+
+pub(crate) fn skip_bypass_active(
+    fast_forward: Option<&super::playback::FastForward>,
+    history: Option<&super::DialogueHistoryState>,
+    host_seek: Option<&crate::runtime_control::HostSeekTarget>,
+) -> bool {
+    fast_forward.is_some_and(|ff| ff.active)
+        || history.is_some_and(|h| h.seek.forward.is_some())
+        || host_seek.is_some_and(|s| s.current.is_some())
 }
 
 impl CompositionState {
     pub(crate) fn active(&self) -> bool { !matches!(self, Self::Idle) }
+
+    pub(crate) fn is_held(&self) -> bool {
+        matches!(self, Self::Held(_) | Self::HeldBypassed(_))
+    }
+
+    /// Single-owner fast-path transition for `skip_bypass` ingress.
+    /// Returns `Ok(true)` if the command completed immediately with 0 GPU frames,
+    /// `Ok(false)` if an active GPU state (`Held` / `Reveal`) must fall through
+    /// to normal dispatch + `tick(..., skip_bypass = true)` so GPU clears cleanly,
+    /// or `Err` if the state transition is invalid.
+    pub(super) fn try_bypass_immediate(&mut self, command: &CompositionCommand) -> Result<bool, &'static str> {
+        match (command, &*self) {
+            (CompositionCommand::Capture, Self::Idle) => {
+                *self = Self::HeldBypassed(None);
+                Ok(true)
+            }
+            (CompositionCommand::Reveal { .. }, Self::HeldBypassed(_)) => {
+                *self = Self::Idle;
+                Ok(true)
+            }
+            (CompositionCommand::Capture, Self::Reveal { .. })
+            | (CompositionCommand::Reveal { .. }, Self::Held(_)) => Ok(false),
+            (CompositionCommand::Capture, Self::Capture { .. } | Self::Held(_) | Self::HeldBypassed(_)) => {
+                Err("a composition capture is already active")
+            }
+            (CompositionCommand::Reveal { .. }, Self::Idle | Self::Capture { .. } | Self::Reveal { .. }) => {
+                Err("revealComposition requires an awaited composition capture")
+            }
+        }
+    }
 
     /// A capture can interrupt a reveal, but it must freeze the last presented
     /// mixture, not the live destination. Retire the interrupted VM request now;
@@ -49,20 +91,43 @@ impl CompositionState {
         let mut superseded = None;
         *self = match command {
             CompositionCommand::Capture => {
+                let mut recapture = false;
                 match self {
                     Self::Idle => (),
-                    Self::Reveal { request: previous, .. } => superseded = Some(*previous),
-                    Self::Capture { .. } | Self::Held(_) => return Err("a composition capture is already active"),
+                    Self::Reveal { request: previous, bypassed, .. } => {
+                        superseded = Some(*previous);
+                        recapture = !*bypassed;
+                    }
+                    Self::Capture { .. } | Self::Held(_) | Self::HeldBypassed(_) => {
+                        return Err("a composition capture is already active");
+                    }
                 }
-                Self::Capture { request, recapture: superseded.is_some(), submitted: false }
+                Self::Capture { request, recapture, submitted: false }
             }
             CompositionCommand::Reveal { mask, softness, duration, easing } => {
-                if !matches!(self, Self::Held(_)) { return Err("revealComposition requires an awaited composition capture"); }
-                let mask = mask.map(|path| server.load_builder().with_settings(|settings: &mut bevy::image::ImageLoaderSettings| {
-                    settings.is_srgb = false;
-                    settings.asset_usage = bevy::asset::RenderAssetUsages::RENDER_WORLD;
-                }).load(path));
-                Self::Reveal { request, mask, softness, duration, easing, elapsed: Duration::ZERO, submitted: false }
+                let bypassed = match self {
+                    Self::Held(_) => false,
+                    Self::HeldBypassed(_) => true,
+                    _ => return Err("revealComposition requires an awaited composition capture"),
+                };
+                let mask = if bypassed {
+                    None
+                } else {
+                    mask.map(|path| server.load_builder().with_settings(|settings: &mut bevy::image::ImageLoaderSettings| {
+                        settings.is_srgb = false;
+                        settings.asset_usage = bevy::asset::RenderAssetUsages::RENDER_WORLD;
+                    }).load(path))
+                };
+                Self::Reveal {
+                    request,
+                    mask,
+                    softness,
+                    duration,
+                    easing,
+                    elapsed: Duration::ZERO,
+                    submitted: false,
+                    bypassed,
+                }
             }
         };
         Ok(superseded)
@@ -71,28 +136,43 @@ impl CompositionState {
     fn request(&self) -> Option<ScriptRequestId> {
         match self {
             Self::Capture { request, .. } | Self::Reveal { request, .. } => Some(*request),
-            Self::Idle | Self::Held(_) => None,
+            Self::Idle | Self::Held(_) | Self::HeldBypassed(_) => None,
         }
     }
 
     pub(super) fn cancel(&mut self, request: ScriptRequestId) {
-        if self.request() == Some(request) || matches!(self, Self::Held(owner) if *owner == request) {
+        if self.request() == Some(request)
+            || matches!(self, Self::Held(owner) if *owner == request)
+            || matches!(self, Self::HeldBypassed(Some(owner)) if *owner == request)
+        {
             *self = Self::Idle;
         }
     }
 
     fn tick(
         &mut self,
-        gpu: &mut ResMut<CompositionGpu>,
+        mut gpu: Option<&mut CompositionGpu>,
         assets: &AssetServer,
         delta: Duration,
         finish: bool,
         destination_ready: bool,
+        skip_bypass: bool,
     ) -> Result<Option<ScriptRequestId>, String> {
         use CompositionGpuStatus as Status;
         match self {
-            Self::Idle => Ok(None),
+            Self::Idle | Self::HeldBypassed(_) => Ok(None),
             Self::Capture { request, recapture, submitted } => {
+                if skip_bypass {
+                    let request = *request;
+                    if let Some(gpu) = gpu.as_deref_mut() {
+                        gpu.clear();
+                    }
+                    *self = Self::HeldBypassed(Some(request));
+                    return Ok(Some(request));
+                }
+                let Some(gpu) = gpu else {
+                    return Err("stage composition renderer is unavailable".into());
+                };
                 if !*submitted {
                     if *recapture {
                         match gpu.status() {
@@ -118,12 +198,36 @@ impl CompositionState {
                 }
                 Ok(None)
             }
-            Self::Held(_) => match gpu.status() {
-                Status::Captured => Ok(None),
-                Status::Failed(message) => Err(message.into()),
-                _ => Err("renderer lost the frozen stage".into()),
-            },
-            Self::Reveal { request, mask, softness, duration, easing, elapsed, submitted } => {
+            Self::Held(owner) => {
+                if skip_bypass {
+                    let owner = *owner;
+                    if let Some(gpu) = gpu.as_deref_mut() {
+                        gpu.clear();
+                    }
+                    *self = Self::HeldBypassed(Some(owner));
+                    return Ok(None);
+                }
+                let Some(gpu) = gpu else {
+                    return Err("stage composition renderer is unavailable".into());
+                };
+                match gpu.status() {
+                    Status::Captured => Ok(None),
+                    Status::Failed(message) => Err(message.into()),
+                    _ => Err("renderer lost the frozen stage".into()),
+                }
+            }
+            Self::Reveal { request, mask, softness, duration, easing, elapsed, submitted, bypassed } => {
+                if skip_bypass || *bypassed {
+                    let request = *request;
+                    if let Some(gpu) = gpu.as_deref_mut() {
+                        gpu.clear();
+                    }
+                    *self = Self::Idle;
+                    return Ok(Some(request));
+                }
+                let Some(gpu) = gpu else {
+                    return Err("stage composition renderer is unavailable".into());
+                };
                 if !*submitted {
                     match gpu.status() {
                         Status::Captured => (),
@@ -361,12 +465,17 @@ pub(crate) fn update(
     time: super::playback::StoryTime,
     readiness: DestinationReadiness,
     exit: Option<Res<crate::runtime_control::ExitDrain>>,
+    (fast_forward, history, host_seek): (
+        Option<Res<super::playback::FastForward>>,
+        Option<Res<super::DialogueHistoryState>>,
+        Option<Res<crate::runtime_control::HostSeekTarget>>,
+    ),
     mut responses: MessageWriter<ScriptResponseMessage>,
     mut redraw: crate::redraw::Redraw,
 ) {
     if runtime.composition.active() && (exit.is_some_and(|exit| exit.is_pending())
         || runtime.is_failed() || runtime.composition.request().is_some_and(|id| !runtime.owns_request(id))
-        || (matches!(runtime.composition, CompositionState::Held(_)) && !runtime.story().is_some_and(|story| story.has_executions()))) {
+        || (runtime.composition.is_held() && !runtime.story().is_some_and(|story| story.has_executions()))) {
         runtime.composition = CompositionState::Idle;
     }
     if !runtime.composition.active() {
@@ -376,18 +485,57 @@ pub(crate) fn update(
         }
         return;
     }
-    if !matches!(runtime.composition, CompositionState::Held(_)) { redraw.request(); }
-    let destination_ready = readiness.is_ready(&assets);
-    if let Some(gpu) = gpu.as_mut() {
-        gpu.set_destination_ready(destination_ready);
+    let skip_bypass = skip_bypass_active(
+        fast_forward.as_deref(),
+        history.as_deref(),
+        host_seek.as_deref(),
+    );
+    let immediate_bypass = skip_bypass
+        || matches!(
+            runtime.composition,
+            CompositionState::HeldBypassed(_) | CompositionState::Reveal { bypassed: true, .. }
+        );
+    if !runtime.composition.is_held()
+        || (skip_bypass && matches!(runtime.composition, CompositionState::Held(_)))
+    {
+        redraw.request();
     }
+    let destination_ready = if immediate_bypass {
+        true
+    } else {
+        let ready = readiness.is_ready(&assets);
+        if let Some(gpu) = gpu.as_mut() {
+            gpu.set_destination_ready(ready);
+        }
+        ready
+    };
     // Request the endpoint; only the renderer can acknowledge it.
     let finish = runtime.composition.request().is_some_and(|request| runtime.story()
         .is_some_and(|story| story.click_finish_requested(request)));
-    let result = match gpu.as_mut() {
-        None => Err("stage composition renderer is unavailable".into()),
-        Some(_) if !cameras.single().is_ok_and(|camera| camera.is_active) => Err("stage composition requires an active primary stage camera".into()),
-        Some(gpu) => runtime.composition.tick(gpu, &assets, time.transition_delta(), finish, destination_ready),
+    let result = if immediate_bypass {
+        runtime.composition.tick(
+            gpu.as_deref_mut(),
+            &assets,
+            time.transition_delta(),
+            finish,
+            destination_ready,
+            skip_bypass,
+        )
+    } else {
+        match gpu.as_deref_mut() {
+            None => Err("stage composition renderer is unavailable".into()),
+            Some(_) if !cameras.single().is_ok_and(|camera| camera.is_active) => {
+                Err("stage composition requires an active primary stage camera".into())
+            }
+            Some(gpu) => runtime.composition.tick(
+                Some(gpu),
+                &assets,
+                time.transition_delta(),
+                finish,
+                destination_ready,
+                skip_bypass,
+            ),
+        }
     };
     match result {
         Ok(Some(request)) => { responses.write(ScriptResponseMessage { request, response: ScriptResponse::Continue }); }
@@ -498,7 +646,7 @@ mod tests {
         app.insert_resource(gpu).add_systems(Update, |mut gpu: ResMut<CompositionGpu>, server: Res<AssetServer>| {
             let CompositionGpuStatus::Failed(message) = gpu.status() else { panic!("expected failed reveal receipt") };
             let mut state = CompositionState::Capture { request: ScriptRequestId(9), recapture: true, submitted: false };
-            assert_eq!(state.tick(&mut gpu, &server, Duration::from_secs(60), true, true), Err(message.into()));
+            assert_eq!(state.tick(Some(&mut gpu), &server, Duration::from_secs(60), true, true, false), Err(message.into()));
             assert_eq!(gpu.status(), CompositionGpuStatus::Failed(message));
         });
         app.update();
@@ -772,5 +920,445 @@ mod tests {
         app.update();
         assert!(app.world().resource::<CompositionGpu>().destination_ready());
         assert_eq!(app.world().resource::<CompositionGpu>().status(), CompositionGpuStatus::Pending);
+    }
+
+    #[test]
+    fn skip_bypass_completes_capture_and_reveal_without_destination_readiness_or_camera() {
+        enum Trigger {
+            FastForward,
+            HistorySeek,
+            HostSeek,
+        }
+
+        for trigger in [Trigger::FastForward, Trigger::HistorySeek, Trigger::HostSeek] {
+            let mut app = App::new();
+            app.add_plugins((MinimalPlugins, bevy::asset::AssetPlugin::default()))
+                .init_asset::<Image>()
+                .init_resource::<super::super::command_runtime::PendingScriptCommands>()
+                .init_resource::<super::super::SceneSharedState>()
+                .init_resource::<super::super::PendingCharacterShows>()
+                .init_resource::<super::super::StageState>()
+                .init_resource::<super::super::screen_ui::deferred_image::UploadedImages>()
+                .init_resource::<CompositionGpu>()
+                .add_message::<ScriptResponseMessage>()
+                .add_message::<bevy::window::RequestRedraw>()
+                .add_systems(Update, update);
+
+            // Intentionally no WorldCamera3d and unready destination (pending character restore).
+            app.world_mut()
+                .resource_mut::<super::super::StageState>()
+                .pending_character_restore
+                .push(crate::state::SpriteSnapshot {
+                    id: "alice".into(),
+                    path: "characters/alice.png".into(),
+                    x: 0.0,
+                    y: 0.0,
+                    layer: 2.0,
+                    scale: 1.0,
+                    alpha: 1.0,
+                    rect: None,
+                    focused: false,
+                });
+
+            match trigger {
+                Trigger::FastForward => {
+                    app.insert_resource(super::super::playback::FastForward {
+                        active: true,
+                        ..Default::default()
+                    });
+                }
+                Trigger::HistorySeek => {
+                    let mut history = super::super::DialogueHistoryState::default();
+                    history.seek.forward = Some(crate::state::SeekKind::Scene);
+                    app.insert_resource(history);
+                }
+                Trigger::HostSeek => {
+                    let mut seek = crate::runtime_control::HostSeekTarget::default();
+                    seek.current = Some(crate::runtime_control::HostLineSeek::new(
+                        "scene.hks".into(),
+                        10,
+                    ));
+                    app.insert_resource(seek);
+                }
+            }
+
+            let code = compile_story_bytecode(
+                "skip_bypass.hks",
+                "scene.captureComposition().await()\nscene.revealComposition().time(500ms).await()",
+            )
+            .unwrap();
+            let mut story = StoryRuntime::new(code).unwrap();
+            let Some(StoryRuntimeEvent::TaskEffect { instance, .. }) = story.step().unwrap() else {
+                panic!("expected capture");
+            };
+            let capture_req = ScriptRequestId(31);
+            story.bind_effect_request(capture_req, instance).unwrap();
+            let mut runtime = ScriptRuntimeState::default();
+            runtime.start_story(story);
+            let assets = app.world().resource::<AssetServer>().clone();
+            runtime
+                .composition
+                .start(CompositionCommand::Capture, capture_req, &assets)
+                .unwrap();
+            app.insert_resource(runtime);
+
+            // Capture completes immediately -> HeldBypassed(Some(capture_req)), GPU stays Idle.
+            app.update();
+            assert!(matches!(
+                app.world().resource::<ScriptRuntimeState>().composition,
+                CompositionState::HeldBypassed(Some(id)) if id == capture_req
+            ));
+            assert_eq!(app.world().resource::<CompositionGpu>().status(), CompositionGpuStatus::Idle);
+            let mut responses = app
+                .world_mut()
+                .resource_mut::<Messages<ScriptResponseMessage>>();
+            assert!(responses.drain().any(|m| m.request == capture_req));
+
+            // Consume capture response and step to reveal.
+            let reveal_req = ScriptRequestId(32);
+            {
+                let mut runtime = app.world_mut().resource_mut::<ScriptRuntimeState>();
+                runtime
+                    .consume_response(capture_req, &ScriptResponse::Continue)
+                    .unwrap();
+                let story = runtime.story_mut().unwrap();
+                let Some(StoryRuntimeEvent::TaskEffect { instance, effect: StoryEffect::Composition(cmd), .. }) =
+                    story.step().unwrap()
+                else {
+                    panic!("expected reveal");
+                };
+                story.bind_effect_request(reveal_req, instance).unwrap();
+                runtime.composition.start(cmd, reveal_req, &assets).unwrap();
+                assert!(matches!(
+                    runtime.composition,
+                    CompositionState::Reveal { bypassed: true, mask: None, .. }
+                ));
+            }
+
+            // Reveal completes immediately -> Idle, skipping DestinationReadiness & camera gate.
+            app.update();
+            assert!(!app.world().resource::<ScriptRuntimeState>().composition.active());
+            assert_eq!(app.world().resource::<CompositionGpu>().status(), CompositionGpuStatus::Idle);
+            let mut responses = app
+                .world_mut()
+                .resource_mut::<Messages<ScriptResponseMessage>>();
+            assert!(responses.drain().any(|m| m.request == reveal_req));
+        }
+    }
+
+    #[test]
+    fn mid_transition_skip_bypass_clears_gpu_from_held_and_reveal() {
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, bevy::asset::AssetPlugin::default()))
+            .init_resource::<super::super::command_runtime::PendingScriptCommands>()
+            .init_resource::<super::super::StageState>()
+            .add_message::<ScriptResponseMessage>()
+            .add_message::<bevy::window::RequestRedraw>()
+            .add_systems(Update, update);
+
+        // 1. Mid-transition Ctrl press while Held(owner) with active GPU capture.
+        let mut gpu = CompositionGpu::default();
+        gpu.capture();
+        gpu.mark_captured_for_test();
+        app.insert_resource(gpu);
+        app.insert_resource(super::super::playback::FastForward {
+            active: true,
+            ..Default::default()
+        });
+
+        let code = compile_story_bytecode("mid_held.hks", "scene.revealComposition().time(500ms).await()").unwrap();
+        let mut story = StoryRuntime::new(code).unwrap();
+        let Some(StoryRuntimeEvent::TaskEffect { instance, .. }) = story.step().unwrap() else {
+            panic!("expected reveal");
+        };
+        let reveal_req = ScriptRequestId(42);
+        story.bind_effect_request(reveal_req, instance).unwrap();
+        let mut runtime = ScriptRuntimeState::default();
+        runtime.start_story(story);
+        let held_owner = ScriptRequestId(41);
+        runtime.composition = CompositionState::Held(held_owner);
+        app.insert_resource(runtime);
+
+        app.update();
+        assert_eq!(app.world().resource::<CompositionGpu>().status(), CompositionGpuStatus::Idle);
+        assert!(matches!(
+            app.world().resource::<ScriptRuntimeState>().composition,
+            CompositionState::HeldBypassed(Some(id)) if id == held_owner
+        ));
+        assert!(app.world().resource::<Messages<ScriptResponseMessage>>().is_empty());
+
+        // 2. Mid-transition Ctrl press while Reveal { submitted: true } is in flight on GPU.
+        {
+            let mut gpu = app.world_mut().resource_mut::<CompositionGpu>();
+            gpu.capture();
+            gpu.mark_captured_for_test();
+            gpu.reveal(None, 0.0);
+            assert_eq!(gpu.status(), CompositionGpuStatus::Pending);
+        }
+        {
+            let mut runtime = app.world_mut().resource_mut::<ScriptRuntimeState>();
+            runtime.composition = CompositionState::Reveal {
+                request: reveal_req,
+                mask: None,
+                softness: 0.0,
+                duration: Duration::from_millis(500),
+                easing: Easing::Linear,
+                elapsed: Duration::ZERO,
+                submitted: true,
+                bypassed: false,
+            };
+        }
+        app.update();
+        assert_eq!(app.world().resource::<CompositionGpu>().status(), CompositionGpuStatus::Idle);
+        assert!(!app.world().resource::<ScriptRuntimeState>().composition.active());
+        let mut responses = app
+            .world_mut()
+            .resource_mut::<Messages<ScriptResponseMessage>>();
+        assert!(responses.drain().any(|m| m.request == reveal_req));
+    }
+
+    #[test]
+    fn releasing_ctrl_between_bypassed_capture_and_reveal_still_bypasses_reveal() {
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, bevy::asset::AssetPlugin::default()))
+            .init_resource::<super::super::command_runtime::PendingScriptCommands>()
+            .init_resource::<super::super::StageState>()
+            .init_resource::<CompositionGpu>()
+            .add_message::<ScriptResponseMessage>()
+            .add_message::<bevy::window::RequestRedraw>()
+            .add_systems(Update, update);
+
+        // FastForward is FALSE (user released Ctrl before Reveal!) and there is no camera / GPU capture.
+        app.insert_resource(super::super::playback::FastForward::default());
+        app.world_mut()
+            .resource_mut::<super::super::StageState>()
+            .pending_character_restore
+            .push(crate::state::SpriteSnapshot {
+                id: "alice".into(),
+                path: "characters/alice.png".into(),
+                x: 0.0,
+                y: 0.0,
+                layer: 2.0,
+                scale: 1.0,
+                alpha: 1.0,
+                rect: None,
+                focused: false,
+            });
+
+        let code = compile_story_bytecode("released.hks", "scene.revealComposition().dissolve(\"missing.png\", 0.2).time(500ms).await()").unwrap();
+        let mut story = StoryRuntime::new(code).unwrap();
+        let Some(StoryRuntimeEvent::TaskEffect { instance, .. }) = story.step().unwrap() else {
+            panic!("expected reveal");
+        };
+        let reveal_req = ScriptRequestId(51);
+        story.bind_effect_request(reveal_req, instance).unwrap();
+        let mut runtime = ScriptRuntimeState::default();
+        runtime.start_story(story);
+        runtime.composition = CompositionState::HeldBypassed(None);
+        let assets = app.world().resource::<AssetServer>().clone();
+        runtime
+            .composition
+            .start(
+                CompositionCommand::Reveal {
+                    mask: Some("missing.png".into()),
+                    softness: 0.2,
+                    duration: Duration::from_millis(500),
+                    easing: Easing::Linear,
+                },
+                reveal_req,
+                &assets,
+            )
+            .unwrap();
+        assert!(matches!(
+            runtime.composition,
+            CompositionState::Reveal { bypassed: true, mask: None, .. }
+        ));
+        app.insert_resource(runtime);
+
+        app.update();
+        let runtime = app.world().resource::<ScriptRuntimeState>();
+        assert!(!runtime.is_failed(), "unexpected failure: {:?}", runtime.failure());
+        assert!(!runtime.composition.active());
+        assert_eq!(app.world().resource::<CompositionGpu>().status(), CompositionGpuStatus::Idle);
+        let mut responses = app
+            .world_mut()
+            .resource_mut::<Messages<ScriptResponseMessage>>();
+        assert!(responses.drain().any(|m| m.request == reveal_req));
+    }
+
+    #[test]
+    fn interrupting_bypassed_reveal_sets_recapture_false() {
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, bevy::asset::AssetPlugin::default()));
+        let assets = app.world().resource::<AssetServer>().clone();
+
+        let mut state = CompositionState::HeldBypassed(None);
+        let old_req = ScriptRequestId(61);
+        let new_req = ScriptRequestId(62);
+        assert_eq!(
+            state
+                .start(
+                    CompositionCommand::Reveal {
+                        mask: None,
+                        softness: 0.0,
+                        duration: Duration::from_secs(1),
+                        easing: Easing::Linear,
+                    },
+                    old_req,
+                    &assets,
+                )
+                .unwrap(),
+            None
+        );
+        assert!(matches!(state, CompositionState::Reveal { bypassed: true, .. }));
+        assert_eq!(
+            state.start(CompositionCommand::Capture, new_req, &assets).unwrap(),
+            Some(old_req)
+        );
+        assert!(matches!(
+            state,
+            CompositionState::Capture { request, recapture: false, submitted: false } if request == new_req
+        ));
+
+        // Ticking on an Idle GPU must call gpu.capture() (not gpu.recapture(), which would fail on Idle).
+        let mut gpu = CompositionGpu::default();
+        assert_eq!(
+            state.tick(Some(&mut gpu), &assets, Duration::from_millis(16), false, true, false),
+            Ok(None)
+        );
+        assert_eq!(gpu.status(), CompositionGpuStatus::Pending);
+    }
+
+    #[test]
+    fn click_finish_still_uses_gpu_path_and_respects_destination_readiness() {
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, bevy::asset::AssetPlugin::default()))
+            .init_asset::<Image>()
+            .init_asset::<Mesh>()
+            .init_asset::<super::super::WorldSpriteMaterial>()
+            .init_resource::<super::super::command_runtime::PendingScriptCommands>()
+            .init_resource::<super::super::SceneSharedState>()
+            .init_resource::<super::super::PendingCharacterShows>()
+            .init_resource::<super::super::StageState>()
+            .init_resource::<super::super::screen_ui::deferred_image::UploadedImages>()
+            .add_message::<ScriptResponseMessage>()
+            .add_message::<bevy::window::RequestRedraw>()
+            .add_systems(Update, update);
+
+        app.world_mut().spawn((
+            Camera::default(),
+            crate::render::camera::WorldCamera3d::test_marker(),
+        ));
+        let mut gpu = CompositionGpu::default();
+        gpu.capture();
+        gpu.mark_captured_for_test();
+        app.insert_resource(gpu);
+
+        // Also put HostSeekTarget in paused-at-destination state (paused_barrier = Some, current = None):
+        // must NOT bypass!
+        let mut host_seek = crate::runtime_control::HostSeekTarget::default();
+        host_seek.paused_barrier = Some(crate::runtime_control::PausedLineBarrier {
+            target_script: "click_finish.hks".into(),
+            target_line: 1,
+        });
+        app.insert_resource(host_seek);
+
+        let code = compile_story_bytecode(
+            "click_finish.hks",
+            "scene.revealComposition().time(500ms).await()",
+        )
+        .unwrap();
+        let mut story = StoryRuntime::new(code).unwrap();
+        let Some(StoryRuntimeEvent::TaskEffect { instance, .. }) = story.step().unwrap() else {
+            panic!("expected reveal");
+        };
+        let request = ScriptRequestId(71);
+        story.bind_effect_request(request, instance).unwrap();
+        let mut runtime = ScriptRuntimeState::default();
+        runtime.start_story(story);
+        runtime.composition = CompositionState::Held(ScriptRequestId(70));
+        let assets = app.world().resource::<AssetServer>().clone();
+        runtime
+            .composition
+            .start(
+                CompositionCommand::Reveal {
+                    mask: None,
+                    softness: 0.0,
+                    duration: Duration::from_millis(500),
+                    easing: Easing::Linear,
+                },
+                request,
+                &assets,
+            )
+            .unwrap();
+        // Even with click-finish requested (`finish = true`, `skip_bypass = false`),
+        // direct tick must respect `destination_ready == false` and hold the GPU capture.
+        {
+            let mut gpu_res = app.world_mut().resource_mut::<CompositionGpu>();
+            assert_eq!(
+                runtime
+                    .composition
+                    .tick(Some(&mut gpu_res), &assets, Duration::from_millis(16), true, false, false),
+                Ok(None)
+            );
+            assert_eq!(gpu_res.status(), CompositionGpuStatus::Captured);
+            assert!(matches!(
+                runtime.composition,
+                CompositionState::Reveal { submitted: false, bypassed: false, .. }
+            ));
+        }
+
+        // Now verify `update` with pending character restore + paused_barrier still holds GPU capture.
+        app.world_mut()
+            .resource_mut::<super::super::StageState>()
+            .pending_character_restore
+            .push(crate::state::SpriteSnapshot {
+                id: "alice".into(),
+                path: "characters/alice.png".into(),
+                x: 0.0,
+                y: 0.0,
+                layer: 2.0,
+                scale: 1.0,
+                alpha: 1.0,
+                rect: None,
+                focused: false,
+            });
+        app.insert_resource(runtime);
+        app.update();
+        assert_eq!(app.world().resource::<CompositionGpu>().status(), CompositionGpuStatus::Captured);
+        assert!(!app.world().resource::<CompositionGpu>().destination_ready());
+        assert!(matches!(
+            app.world().resource::<ScriptRuntimeState>().composition,
+            CompositionState::Reveal { submitted: false, bypassed: false, .. }
+        ));
+
+        // Once destination is ready, GPU reveal submits normally.
+        app.world_mut()
+            .resource_mut::<super::super::StageState>()
+            .pending_character_restore
+            .clear();
+        app.update();
+        assert!(app.world().resource::<CompositionGpu>().destination_ready());
+        assert_eq!(app.world().resource::<CompositionGpu>().status(), CompositionGpuStatus::Pending);
+        assert!(matches!(
+            app.world().resource::<ScriptRuntimeState>().composition,
+            CompositionState::Reveal { submitted: true, bypassed: false, .. }
+        ));
+    }
+
+    #[test]
+    fn held_bypassed_cancel_and_save_guard() {
+        let mut runtime = ScriptRuntimeState::default();
+        let owner = ScriptRequestId(81);
+        runtime.composition = CompositionState::HeldBypassed(Some(owner));
+        assert!(runtime.composition.active());
+        assert!(runtime.composition.is_held());
+        assert_eq!(runtime.composition.request(), None);
+        let scene = crate::state::SceneSharedState::default();
+        assert!(crate::script::story::capture_runtime_save(&runtime, &scene).is_err());
+        runtime.composition.cancel(ScriptRequestId(80));
+        assert!(runtime.composition.active());
+        runtime.composition.cancel(owner);
+        assert!(!runtime.composition.active());
     }
 }

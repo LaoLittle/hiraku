@@ -6,6 +6,10 @@ use bevy::prelude::*;
 use bevy::ecs::system::SystemParam;
 use std::time::Duration;
 
+/// Base dialogue dwell duration (in seconds) scaled by `ReadingPreferences::skip_time_scale`
+/// during latched toggle fast-forward, independent of `UserSettings::auto_delay`.
+pub(crate) const SKIP_BASE_DELAY_SECS: f32 = 0.5;
+
 #[derive(Resource, Default)]
 pub struct FastForward {
     pub(crate) active: bool,
@@ -24,6 +28,12 @@ impl FastForward {
     /// is currently active. Hosts only emit `HirakuAction::InterruptFastForward` when true.
     pub fn is_interruptible(&self) -> bool {
         self.interruptible
+    }
+
+    /// Whether fast-forward is actively advancing with zero transition duration
+    /// (e.g. hold-skip, forward-seek, host-seek, or latched skip with `skip_time_scale == 0.0`).
+    pub(crate) fn is_instant(&self) -> bool {
+        self.active && !self.capturing_world && self.duration_scale == 0.0
     }
 
     pub(super) fn stop(&mut self) {
@@ -71,7 +81,7 @@ impl StoryTime<'_> {
         let delta = self.scene_delta();
         let Some(pacing) = self.pacing.as_deref().filter(|p| p.active) else { return delta };
         if delta.is_zero() { return delta; }
-        if pacing.duration_scale == 0.0 { return Duration::from_nanos(i64::MAX as u64); }
+        if pacing.is_instant() { return Duration::from_nanos(i64::MAX as u64); }
         Duration::from_secs_f64((delta.as_secs_f64() / f64::from(pacing.duration_scale)).min(i64::MAX as f64 / 1e9))
     }
     pub(super) fn skips_dialogue_reveal(&self) -> bool {
@@ -247,7 +257,7 @@ pub(crate) fn update_fast_forward(
         && (!dependencies.loading || pacing.text_only);
     pacing.capturing_world = text_only && !pacing.text_only;
     pacing.text_only = text_only;
-    pacing.duration_scale = if seek { 0.0 } else { policy.skip_time_scale };
+    pacing.duration_scale = if seek || dialogue.fast_forward_held { 0.0 } else { policy.skip_time_scale };
     if pacing.active && !input_captured {
         redraw.request();
     } else if !requested || input_captured {
@@ -547,5 +557,142 @@ mod tests {
         app.update();
         assert!(!app.world().resource::<FastForward>().active);
         assert!(!app.world().resource::<FastForward>().is_interruptible());
+    }
+
+    #[test]
+    fn held_fast_forward_sets_zero_duration_scale_while_latched_keeps_skip_time_scale() {
+        let mut app = app();
+        app.init_resource::<crate::UserSettings>();
+        {
+            let mut settings = app.world_mut().resource_mut::<crate::UserSettings>();
+            settings.reading.skip_time_scale = 0.5;
+            settings.reading.text_only_skip = true;
+        }
+        app.world_mut().resource_mut::<SceneSharedState>().0.reading = Some(crate::state::ReadingPage {
+            previously_read: true,
+            ..Default::default()
+        });
+
+        // Latched ToggleFastForward preserves configured `skip_time_scale`.
+        app.world_mut().write_message(HirakuActionInput(HirakuAction::ToggleFastForward));
+        app.update();
+        let pacing = app.world().resource::<FastForward>();
+        assert!(pacing.active);
+        assert!(pacing.is_interruptible());
+        assert_eq!(pacing.duration_scale, 0.5);
+        assert!(!pacing.is_instant());
+
+        // Switching to Held FastForward forces `duration_scale == 0.0`.
+        // Because `text_only_skip` was already active from the previous frame,
+        // `capturing_world` is false and `is_instant()` is immediately true.
+        app.world_mut().write_message(HirakuActionInput(HirakuAction::FastForwardHeld(true)));
+        app.update();
+        let pacing = app.world().resource::<FastForward>();
+        assert!(pacing.active);
+        assert!(!pacing.is_interruptible());
+        assert_eq!(pacing.duration_scale, 0.0);
+        assert!(pacing.is_instant());
+
+        // Releasing hold and starting fresh on a cold `text_only_skip` frame delays
+        // `is_instant()` for the single world-capture frame, then becomes instant.
+        app.world_mut().write_message(HirakuActionInput(HirakuAction::FastForwardHeld(false)));
+        app.update();
+        assert!(!app.world().resource::<FastForward>().active);
+
+        app.world_mut().write_message(HirakuActionInput(HirakuAction::FastForwardHeld(true)));
+        app.update();
+        let pacing = app.world().resource::<FastForward>();
+        assert!(pacing.active);
+        assert!(pacing.capturing_world);
+        assert_eq!(pacing.duration_scale, 0.0);
+        assert!(!pacing.is_instant(), "world capture frame must present entry stage before going instant");
+
+        app.update();
+        let pacing = app.world().resource::<FastForward>();
+        assert!(pacing.active);
+        assert!(!pacing.capturing_world);
+        assert_eq!(pacing.duration_scale, 0.0);
+        assert!(pacing.is_instant());
+    }
+
+    #[test]
+    fn unread_stop_halts_immediately_on_first_unread_page_without_overshooting() {
+        use crate::scene::{
+            PointerClick, ScriptRequestId, ScriptResponseMessage, advance_dialogue_on_input,
+            dialogue::PendingDialogueAdvance,
+        };
+
+        for start in [HirakuAction::ToggleFastForward, HirakuAction::FastForwardHeld(true)] {
+            let mut app = app();
+            app.init_resource::<crate::UserSettings>()
+                .init_resource::<AnimationState>()
+                .init_resource::<VoiceState>()
+                .add_message::<PointerClick>()
+                .add_message::<ScriptResponseMessage>()
+                .add_systems(Update, advance_dialogue_on_input);
+
+            {
+                let mut settings = app.world_mut().resource_mut::<crate::UserSettings>();
+                settings.reading.skip_unread = false;
+                settings.reading.force_skip_unread = false;
+                settings.reading.skip_time_scale = 0.0;
+            }
+
+            // Page 1 (read) -> advances immediately.
+            app.world_mut().resource_mut::<SceneSharedState>().0.reading = Some(crate::state::ReadingPage {
+                previously_read: true,
+                ..Default::default()
+            });
+            app.world_mut().resource_mut::<DialogueState>().waiting = Some(PendingDialogueAdvance {
+                animation_id: None,
+                request: Some(ScriptRequestId(1)),
+            });
+            app.world_mut().write_message(HirakuActionInput(start));
+            app.world_mut().resource_mut::<Time>().advance_by(Duration::from_millis(16));
+            app.update();
+            assert!(
+                app.world().resource::<DialogueState>().waiting.is_none(),
+                "read page 1 should advance under {start:?}"
+            );
+            assert!(app.world().resource::<FastForward>().active);
+
+            // Page 2 (first unread page) arrives -> must stop immediately without advancing!
+            app.world_mut().resource_mut::<SceneSharedState>().0.reading = Some(crate::state::ReadingPage {
+                previously_read: false,
+                ..Default::default()
+            });
+            app.world_mut().resource_mut::<DialogueState>().waiting = Some(PendingDialogueAdvance {
+                animation_id: None,
+                request: Some(ScriptRequestId(2)),
+            });
+            app.world_mut().resource_mut::<Time>().advance_by(Duration::from_millis(16));
+            app.update();
+
+            assert!(!app.world().resource::<FastForward>().active);
+            assert!(!app.world().resource::<SceneSharedState>().0.input_mode.fast_forward);
+            assert!(!app.world().resource::<DialogueState>().fast_forward_enabled);
+            assert!(!app.world().resource::<DialogueState>().fast_forward_held);
+            assert_eq!(
+                app.world()
+                    .resource::<DialogueState>()
+                    .waiting
+                    .as_ref()
+                    .and_then(|w| w.request),
+                Some(ScriptRequestId(2)),
+                "first unread page must never be overshot under {start:?}"
+            );
+
+            // Subsequent frames with large elapsed time still remain halted on the unread line.
+            app.world_mut().resource_mut::<Time>().advance_by(Duration::from_secs(5));
+            app.update();
+            assert_eq!(
+                app.world()
+                    .resource::<DialogueState>()
+                    .waiting
+                    .as_ref()
+                    .and_then(|w| w.request),
+                Some(ScriptRequestId(2))
+            );
+        }
     }
 }

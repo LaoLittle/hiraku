@@ -18,7 +18,7 @@ pub struct ReadingPreferences {
     pub skip_after_choice: bool,
     pub auto_after_choice: bool,
     pub auto_skip_read: bool,
-    /// Fraction of authored duration used during held or latched skip (zero is instant).
+    /// Fraction of authored duration and `SKIP_BASE_DELAY_SECS` used during latched skip (zero is instant; hold-skip is always instant).
     pub skip_time_scale: f32,
     pub text_only_skip: bool,
     pub auto_voice: AutoVoice,

@@ -1,3 +1,4 @@
+pub(crate) use super::playback::SKIP_BASE_DELAY_SECS;
 use crate::scene::{AnimationState, DialogueSnapshot, PendingMovieWaits, PointerButton, SceneChoiceState, SceneSharedState, ScreenUiState, ScriptRequestId, ScriptResponse, ScriptResponseMessage, ScriptRuntimeState, TextEffectSnapshot, UiFonts, UiStyle, UserSettings, VoiceState, complete_missing_animation, ui_text_font};
 use bevy::prelude::*;
 
@@ -970,9 +971,17 @@ pub(crate) fn advance_dialogue_on_input(
             || scene_clock.as_ref().is_some_and(|clock| clock.context().paused) { return; }
         dialogue_state.fast_forward_elapsed += time.delta_secs();
         // Bounded progress: never execute an unbounded dialogue loop per frame.
-        let delay = preferences.auto_delay * preferences.reading.skip_time_scale;
+        let delay = if dialogue_state.fast_forward_held {
+            0.0
+        } else {
+            SKIP_BASE_DELAY_SECS * preferences.reading.skip_time_scale
+        };
         if dialogue_state.fast_forward_elapsed >= delay {
-            dialogue_state.fast_forward_elapsed = 0.0;
+            dialogue_state.fast_forward_elapsed = if delay > 0.0 {
+                (dialogue_state.fast_forward_elapsed - delay).min(delay)
+            } else {
+                0.0
+            };
             reveal_all_dialogue_chars(&mut dialogue_state, &mut dialogue_chars);
             if advance_dialogue(
                 &mut dialogue_state,
@@ -1494,5 +1503,149 @@ mod preference_tests {
                 .next_index,
             2
         );
+    }
+
+    fn fast_forward_pacing_app(auto_delay: f32, skip_time_scale: f32) -> App {
+        use crate::input::{HirakuActionInput, HirakuPointerInput, HirakuScrollInput, HirakuTextFocus, HirakuTextInput};
+        use crate::scene::playback::{FastForward, update_fast_forward};
+
+        let mut app = App::new();
+        app.init_resource::<Time>()
+            .init_resource::<DialogueState>()
+            .init_resource::<FastForward>()
+            .init_resource::<AnimationState>()
+            .init_resource::<SceneChoiceState>()
+            .init_resource::<SceneSharedState>()
+            .init_resource::<ScreenUiState>()
+            .init_resource::<PendingMovieWaits>()
+            .init_resource::<ScriptRuntimeState>()
+            .init_resource::<crate::dependencies::ScriptDependencies>()
+            .init_resource::<HirakuTextFocus>()
+            .init_resource::<VoiceState>()
+            .init_resource::<UserSettings>()
+            .add_message::<HirakuActionInput>()
+            .add_message::<HirakuPointerInput>()
+            .add_message::<HirakuScrollInput>()
+            .add_message::<HirakuTextInput>()
+            .add_message::<PointerClick>()
+            .add_message::<ScriptResponseMessage>()
+            .add_systems(PreUpdate, update_fast_forward)
+            .add_systems(Update, advance_dialogue_on_input);
+
+        {
+            let mut settings = app.world_mut().resource_mut::<UserSettings>();
+            settings.auto_delay = auto_delay;
+            settings.reading.skip_time_scale = skip_time_scale;
+        }
+        app.world_mut().resource_mut::<SceneSharedState>().0.reading = Some(crate::state::ReadingPage {
+            previously_read: true,
+            ..Default::default()
+        });
+        app
+    }
+
+    #[test]
+    fn fast_forward_step_interval_is_decoupled_from_auto_delay_and_carries_remainder() {
+        use crate::input::{HirakuAction, HirakuActionInput};
+        use crate::scene::playback::FastForward;
+        use std::time::Duration;
+
+        // `skip_time_scale = 0.05` -> `delay = SKIP_BASE_DELAY_SECS (0.5) * 0.05 = 25ms`.
+        let skip_time_scale = 0.05;
+        let expected_delay = SKIP_BASE_DELAY_SECS * skip_time_scale;
+        assert!((expected_delay - 0.025).abs() < 1e-6);
+
+        let run_trace = |auto_delay: f32| -> (Vec<bool>, Vec<f32>) {
+            let mut app = fast_forward_pacing_app(auto_delay, skip_time_scale);
+            app.world_mut()
+                .write_message(HirakuActionInput(HirakuAction::ToggleFastForward));
+
+            let mut advanced_per_frame = Vec::new();
+            let mut remainders = Vec::new();
+            for req_id in 1..=4_u64 {
+                if app.world().resource::<DialogueState>().waiting.is_none() {
+                    app.world_mut().resource_mut::<DialogueState>().waiting =
+                        Some(PendingDialogueAdvance {
+                            animation_id: None,
+                            request: Some(ScriptRequestId(req_id)),
+                        });
+                }
+                app.world_mut()
+                    .resource_mut::<Time>()
+                    .advance_by(Duration::from_millis(17));
+                app.update();
+                assert_eq!(app.world().resource::<FastForward>().duration_scale, skip_time_scale);
+                advanced_per_frame.push(app.world().resource::<DialogueState>().waiting.is_none());
+                remainders.push(app.world().resource::<DialogueState>().fast_forward_elapsed);
+            }
+            (advanced_per_frame, remainders)
+        };
+
+        let (fast_auto_steps, fast_auto_rem) = run_trace(0.25);
+        let (slow_auto_steps, slow_auto_rem) = run_trace(4.0);
+
+        // Changing `auto_delay` from 0.25s to 4.0s has zero effect on fast-forward cadence.
+        assert_eq!(fast_auto_steps, slow_auto_steps);
+        assert_eq!(fast_auto_rem, slow_auto_rem);
+
+        // Frame 1 (+17ms = 17ms < 25ms): waits.
+        // Frame 2 (+17ms = 34ms >= 25ms): advances & carries 9ms remainder!
+        // Frame 3 (+17ms + 9ms = 26ms >= 25ms): advances immediately on Frame 3 thanks to carry-over!
+        // Frame 4 (+17ms + 1ms = 18ms < 25ms): waits.
+        assert_eq!(slow_auto_steps, vec![false, true, true, false]);
+        assert!((slow_auto_rem[1] - 0.009).abs() < 1e-5);
+        assert!((slow_auto_rem[2] - 0.001).abs() < 1e-5);
+
+        // A long frame hitch clamps carried remainder to at most `delay` (no burst catch-up).
+        let mut hitch_app = fast_forward_pacing_app(4.0, skip_time_scale);
+        hitch_app
+            .world_mut()
+            .write_message(HirakuActionInput(HirakuAction::ToggleFastForward));
+        hitch_app.world_mut().resource_mut::<DialogueState>().waiting = Some(PendingDialogueAdvance {
+            animation_id: None,
+            request: Some(ScriptRequestId(99)),
+        });
+        hitch_app
+            .world_mut()
+            .resource_mut::<Time>()
+            .advance_by(Duration::from_millis(500));
+        hitch_app.update();
+        assert!(hitch_app.world().resource::<DialogueState>().waiting.is_none());
+        let clamped = hitch_app.world().resource::<DialogueState>().fast_forward_elapsed;
+        assert!((clamped - expected_delay).abs() < 1e-6);
+    }
+
+    #[test]
+    fn held_fast_forward_advances_every_frame_even_when_skip_time_scale_is_slow() {
+        use crate::input::{HirakuAction, HirakuActionInput};
+        use crate::scene::playback::FastForward;
+        use std::time::Duration;
+
+        // With `skip_time_scale = 0.5`, latched skip waits `0.5 * 0.5 = 250ms` per page,
+        // whereas `FastForwardHeld(true)` sets `duration_scale = 0.0` and `delay = 0.0`,
+        // advancing 1 page on every single 16ms frame regardless of `auto_delay = 4.0`.
+        let mut app = fast_forward_pacing_app(4.0, 0.5);
+        app.world_mut()
+            .write_message(HirakuActionInput(HirakuAction::FastForwardHeld(true)));
+
+        for req_id in 1..=5_u64 {
+            app.world_mut().resource_mut::<DialogueState>().waiting = Some(PendingDialogueAdvance {
+                animation_id: None,
+                request: Some(ScriptRequestId(req_id)),
+            });
+            app.world_mut()
+                .resource_mut::<Time>()
+                .advance_by(Duration::from_millis(16));
+            app.update();
+
+            let pacing = app.world().resource::<FastForward>();
+            assert!(pacing.active);
+            assert_eq!(pacing.duration_scale, 0.0);
+            assert!(pacing.is_instant());
+            assert!(
+                app.world().resource::<DialogueState>().waiting.is_none(),
+                "held fast-forward must advance every frame (failed on frame {req_id})"
+            );
+        }
     }
 }
