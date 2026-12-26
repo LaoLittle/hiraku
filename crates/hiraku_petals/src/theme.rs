@@ -205,6 +205,42 @@ impl PetalsPalette {
             text_danger: Color::srgb(0.94, 0.40, 0.40),
         }
     }
+
+    /// Subtle translucent purple fill for Blender-style expression driver pills (`fx`).
+    pub const fn driver_surface(&self) -> Color {
+        if self.is_dark {
+            Color::srgba(0.56, 0.30, 0.92, 0.24)
+        } else {
+            Color::srgba(0.52, 0.24, 0.88, 0.14)
+        }
+    }
+
+    /// Purple accent border for Blender-style expression driver pills (`fx`).
+    pub const fn driver_border(&self) -> Color {
+        if self.is_dark {
+            Color::srgba(0.68, 0.44, 0.98, 0.72)
+        } else {
+            Color::srgba(0.52, 0.24, 0.88, 0.58)
+        }
+    }
+
+    /// Readable purple ink for Blender-style expression driver labels (`fx: expr`).
+    pub const fn driver_text(&self) -> Color {
+        if self.is_dark {
+            Color::srgb(0.84, 0.70, 1.00)
+        } else {
+            Color::srgb(0.42, 0.16, 0.76)
+        }
+    }
+
+    /// Solid purple indicator dot for swatches with at least one driven channel.
+    pub const fn driver_dot(&self) -> Color {
+        if self.is_dark {
+            Color::srgb(0.74, 0.46, 0.98)
+        } else {
+            Color::srgb(0.56, 0.26, 0.90)
+        }
+    }
 }
 
 /// Semantic surface fill token resolved against [`PetalsPalette`].
@@ -222,6 +258,7 @@ pub enum SurfaceToken {
     Chip,
     SelectedChip,
     Pill,
+    Driver,
     Notice,
     Tip,
     Warning,
@@ -249,6 +286,7 @@ impl SurfaceToken {
             Self::Selected | Self::SelectedChip => p.selected,
             Self::Chip => p.chip,
             Self::Pill => p.pill,
+            Self::Driver => p.driver_surface(),
             Self::Notice => p.notice,
             Self::Tip => p.tip,
             Self::Warning => p.warning,
@@ -275,6 +313,7 @@ pub enum BorderToken {
     Selected,
     Chip,
     Pill,
+    Driver,
     Notice,
     Tip,
     Warning,
@@ -288,6 +327,7 @@ impl BorderToken {
     pub fn resolve(self, p: &PetalsPalette) -> Color {
         match self {
             Self::Workbench | Self::Chip | Self::Pill => p.border_workbench,
+            Self::Driver => p.driver_border(),
             Self::Card => p.border_card,
             Self::FieldAssigned => p.border_field_assigned,
             Self::FieldUnassigned => p.border_field_unassigned,
@@ -312,6 +352,7 @@ pub enum TextToken {
     Comment,
     Placeholder,
     Accent,
+    Driver,
     Success,
     Warning,
     Error,
@@ -325,6 +366,7 @@ impl TextToken {
             Self::Comment => p.text_comment,
             Self::Placeholder => p.text_placeholder,
             Self::Accent => p.text_accent,
+            Self::Driver => p.driver_text(),
             Self::Success => p.text_success,
             Self::Warning => p.text_warning,
             Self::Error => p.text_error,
@@ -387,6 +429,14 @@ impl WidgetStyle {
         }
     }
 
+    pub fn driver_pill(active: bool) -> Self {
+        if active {
+            Self::frame(SurfaceToken::Driver, BorderToken::Driver)
+        } else {
+            Self::frame(SurfaceToken::Chip, BorderToken::Chip)
+        }
+    }
+
     pub fn overlay_panel() -> Self {
         Self::frame(SurfaceToken::Overlay, BorderToken::Overlay)
     }
@@ -433,7 +483,11 @@ impl Plugin for PetalsThemePlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<PetalsPalette>().add_systems(
             PostUpdate,
-            sync_widget_styles
+            (
+                sync_widget_styles,
+                crate::controls::form_row::sync_form_row_chrome_styles,
+            )
+                .chain()
                 .in_set(PetalsThemeSystems::ApplyWidgetStyles)
                 .before(UiSystems::Prepare),
         );

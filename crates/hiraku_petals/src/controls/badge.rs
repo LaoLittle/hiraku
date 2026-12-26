@@ -18,6 +18,7 @@ pub enum PillTone {
     #[default]
     Neutral,
     Accent,
+    Driver,
     Success,
     Warning,
     Error,
@@ -29,10 +30,18 @@ impl PillTone {
         match self {
             Self::Neutral => TextToken::Primary,
             Self::Accent => TextToken::Accent,
+            Self::Driver => TextToken::Driver,
             Self::Success => TextToken::Success,
             Self::Warning => TextToken::Warning,
             Self::Error => TextToken::Error,
             Self::Muted => TextToken::Muted,
+        }
+    }
+
+    pub const fn frame_tokens(self) -> (SurfaceToken, BorderToken) {
+        match self {
+            Self::Driver => (SurfaceToken::Driver, BorderToken::Driver),
+            _ => (SurfaceToken::Pill, BorderToken::Pill),
         }
     }
 }
@@ -56,6 +65,7 @@ impl PetalsBadge {
     /// Builds the declarative `Scene` for [`PetalsBadge`].
     pub fn scene(props: PetalsBadgeProps) -> impl Scene {
         let ink = props.tone.text_token();
+        let (surface_tok, border_tok) = props.tone.frame_tokens();
         let font_path = if props.mono {
             fonts::MONO
         } else {
@@ -79,7 +89,7 @@ impl PetalsBadge {
                 border_radius: BorderRadius::all(px(16)),
                 align_items: AlignItems::Center,
             }
-            WidgetStyle::frame(SurfaceToken::Pill, BorderToken::Pill)
+            WidgetStyle::frame(surface_tok, border_tok)
             Children [
                 Node {
                     display: icon_display,
@@ -117,6 +127,7 @@ pub struct PillBadgeSpec {
 /// Spawns a compact pill badge under `parent`.
 pub fn spawn_pill_badge(world: &mut World, parent: Entity, spec: PillBadgeSpec) -> Entity {
     let ink = spec.tone.text_token();
+    let (surface_tok, border_tok) = spec.tone.frame_tokens();
     let root = world
         .spawn((
             ChildOf(parent),
@@ -126,7 +137,7 @@ pub fn spawn_pill_badge(world: &mut World, parent: Entity, spec: PillBadgeSpec) 
                 align_items: AlignItems::Center,
                 ..frame()
             },
-            WidgetStyle::frame(SurfaceToken::Pill, BorderToken::Pill),
+            WidgetStyle::frame(surface_tok, border_tok),
         ))
         .id();
     if let Some(icon) = spec.icon {

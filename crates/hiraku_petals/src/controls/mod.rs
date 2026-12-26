@@ -32,13 +32,16 @@ pub use collapsible_section::{
     spawn_collapsible_section,
 };
 pub use color_panel::{
-    ColorPanelCancelled, ColorPanelChange, ColorPanelPopover, DEFAULT_COLOR_PRESETS_RGB,
-    PetalsColorPanel, PetalsColorPanelParts, PetalsColorPanelProps, PetalsColorPanelState,
-    PetalsColorSwatch, PetalsColorSwatchParts, PetalsColorSwatchProps, PetalsColorSwatchState,
-    PetalsSvColorPlane, SV_COLOR_PLANE_SHADER_EMBEDDED_PATH, SvColorPlaneMaterial,
-    SvColorPlaneValue, color_panel_popover_size, display_to_rgba_channel, format_color_hex,
-    hsva_to_rgba, parse_color_hex, rgba_channel_to_display, rgba_to_hsva, spawn_color_panel,
-    spawn_color_panel_popover, spawn_color_swatch, sync_color_panel, sync_color_swatch,
+    COLOR_CHANNEL_MASK_A, COLOR_CHANNEL_MASK_ALL, COLOR_CHANNEL_MASK_B, COLOR_CHANNEL_MASK_G,
+    COLOR_CHANNEL_MASK_R, COLOR_CHANNEL_MASK_RGB, ColorChannelDriverBadge, ColorPanelCancelled,
+    ColorPanelChange, ColorPanelPopover, ColorSwatchDriverDot, DEFAULT_COLOR_PRESETS_RGB,
+    PetalsColorPanel, PetalsColorPanelLocks, PetalsColorPanelParts, PetalsColorPanelProps,
+    PetalsColorPanelState, PetalsColorSwatch, PetalsColorSwatchParts, PetalsColorSwatchProps,
+    PetalsColorSwatchState, PetalsSvColorPlane, SV_COLOR_PLANE_SHADER_EMBEDDED_PATH,
+    SvColorPlaneMaterial, SvColorPlaneValue, color_panel_popover_size, display_to_rgba_channel,
+    format_color_hex, hsva_to_rgba, parse_color_hex, rgba_channel_to_display, rgba_to_hsva,
+    set_color_swatch_driven_channel, spawn_color_panel, spawn_color_panel_popover,
+    spawn_color_swatch, sync_color_panel, sync_color_swatch, sync_color_swatch_with_driver,
     try_commit_panel_hex,
 };
 pub use context_menu::{
@@ -59,8 +62,12 @@ pub use dropdown::{
     DropdownSpec, spawn_dropdown_overlay,
 };
 pub use form_row::{
-    FormRow, FormRowControlSlot, FormRowLabel, FormRowLayout, FormRowValidationBadge,
-    ValidationState, spawn_form_row, update_validation,
+    FORM_ROW_INACTIVE_OPACITY, FormRow, FormRowConfig, FormRowControlSlot, FormRowDriverToggle,
+    FormRowLabel, FormRowLayout, FormRowOverrideBar, FormRowRevertButton, FormRowState,
+    FormRowValidationBadge, ValidationState, set_driver_toggle_active,
+    set_form_row_inactive_dimmed, set_inactive_dimmed, set_override_indicator,
+    spawn_driver_toggle_pill, spawn_form_row, spawn_form_row_with_config, spawn_revert_button,
+    update_validation,
 };
 pub use notice::{
     InlineNoticeSpec, NoticeSeverity, PetalsNotice, PetalsNoticeProps, spawn_inline_notice,
@@ -76,8 +83,9 @@ pub use scalar_input::{
     PetalsScalarInput, PetalsScalarInputProps, PetalsScalarParts, PetalsScalarText,
     ScalarDragState, ScalarDraftChanged, ScalarEditCancelled, ScalarEditMode, ScalarInputConfig,
     ScalarPrefixAccent, ScalarValueChange, clean_scalar_float, compute_scalar_drag_value,
-    effective_scalar_unit_step, format_scalar_value, is_scalar_input_active, parse_scalar_text,
-    scalar_modifier_multiplier, spawn_scalar_input, sync_scalar_input, validate_scalar_text,
+    compute_scalar_drag_value_with_bounds, effective_scalar_unit_step, format_scalar_value,
+    is_scalar_input_active, parse_scalar_text, scalar_modifier_multiplier, spawn_scalar_input,
+    sync_scalar_input, validate_scalar_text,
 };
 pub use scroll_container::{
     BoundaryPolicy, ScrollAxis, ScrollContainer, ScrollExtent, on_scroll_container_pointer_scroll,

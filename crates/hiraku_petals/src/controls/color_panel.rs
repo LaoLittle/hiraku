@@ -83,8 +83,9 @@ use super::{
     text_field::{FieldSync, seed_text_field},
 };
 use crate::theme::{
-    GAP, PADDING, PetalsPalette, PetalsThemeLocked, PetalsThemeManaged, PetalsThemeSystems, RADIUS,
-    SMALL_SIZE, paint_widget_styles,
+    BorderToken, GAP, PADDING, PetalsPalette, PetalsThemeLocked, PetalsThemeManaged,
+    PetalsThemeSystems, RADIUS, SMALL_SIZE, SurfaceToken, TextToken, WidgetStyle,
+    paint_widget_styles,
 };
 
 /// Embedded shader asset path for [`SvColorPlaneMaterial`].
@@ -117,6 +118,19 @@ const COLOR_PANEL_HEIGHT_RGBA: f32 = 318.0;
 
 const CHECKER_LIGHT: Color = Color::srgb(0.36, 0.38, 0.42);
 const CHECKER_DARK: Color = Color::srgb(0.20, 0.21, 0.24);
+
+/// Bitmask bit for the Red channel (`0b0001`).
+pub const COLOR_CHANNEL_MASK_R: u8 = 0b0001;
+/// Bitmask bit for the Green channel (`0b0010`).
+pub const COLOR_CHANNEL_MASK_G: u8 = 0b0010;
+/// Bitmask bit for the Blue channel (`0b0100`).
+pub const COLOR_CHANNEL_MASK_B: u8 = 0b0100;
+/// Bitmask bit for the Alpha channel (`0b1000`).
+pub const COLOR_CHANNEL_MASK_A: u8 = 0b1000;
+/// Bitmask for all three RGB channels (`0b0111`).
+pub const COLOR_CHANNEL_MASK_RGB: u8 = 0b0111;
+/// Bitmask for all four RGBA channels (`0b1111`).
+pub const COLOR_CHANNEL_MASK_ALL: u8 = 0b1111;
 
 /// Default preset swatches displayed in [`PetalsColorPanel`].
 pub const DEFAULT_COLOR_PRESETS_RGB: &[[f32; 4]] = &[
@@ -303,6 +317,7 @@ pub struct PetalsColorSwatchState {
     pub rgba: [f32; 4],
     pub has_alpha: bool,
     pub show_hex: bool,
+    pub has_driven_channel: bool,
 }
 
 impl Default for PetalsColorSwatchState {
@@ -311,6 +326,7 @@ impl Default for PetalsColorSwatchState {
             rgba: [1.0, 1.0, 1.0, 1.0],
             has_alpha: true,
             show_hex: false,
+            has_driven_channel: false,
         }
     }
 }
@@ -330,6 +346,8 @@ pub struct PetalsColorSwatchProps {
     pub swatch_height: f32,
     /// Whether interaction is disabled.
     pub disabled: bool,
+    /// When `true`, renders a subtle purple corner indicator dot showing at least one channel is driven by an expression.
+    pub has_driven_channel: bool,
 }
 
 impl Default for PetalsColorSwatchProps {
@@ -341,7 +359,16 @@ impl Default for PetalsColorSwatchProps {
             swatch_width: 22.0,
             swatch_height: 22.0,
             disabled: false,
+            has_driven_channel: false,
         }
+    }
+}
+
+impl PetalsColorSwatchProps {
+    /// Configures whether the purple expression-driver corner indicator dot is displayed.
+    pub const fn with_driven_channel(mut self, has_driven_channel: bool) -> Self {
+        self.has_driven_channel = has_driven_channel;
+        self
     }
 }
 
@@ -356,10 +383,15 @@ pub struct PetalsColorSwatch;
 #[derive(Component, Default, Clone, Copy)]
 struct ColorSwatchHexText;
 
+/// Marker placed on the subtle purple corner driver-indicator dot inside [`PetalsColorSwatch`].
+#[derive(Component, Default, Clone, Copy, Debug)]
+pub struct ColorSwatchDriverDot;
+
 #[derive(Component, Clone, Copy, Debug)]
 pub struct PetalsColorSwatchParts {
     pub root: Entity,
     pub feathers_swatch: Entity,
+    pub driver_dot: Entity,
     pub hex_label: Entity,
 }
 
@@ -370,6 +402,8 @@ impl PetalsColorSwatch {
         let color = Color::srgba(props.rgba[0], props.rgba[1], props.rgba[2], props.rgba[3]);
         let opaque_pct: f32 = if props.has_alpha { 40.0 } else { 0.0 };
         let hex_display = visible(props.show_hex);
+        let driver_dot_display = visible(props.has_driven_channel);
+        let driver_dot_color = palette.driver_dot();
         let hex_text = format_color_hex(props.rgba, props.has_alpha && props.rgba[3] < 0.999);
         let outer_pad = if props.show_hex {
             UiRect {
@@ -399,6 +433,7 @@ impl PetalsColorSwatch {
                 rgba: {props.rgba},
                 has_alpha: {props.has_alpha},
                 show_hex: {props.show_hex},
+                has_driven_channel: {props.has_driven_channel},
             }
             Button
             Hovered
@@ -469,6 +504,23 @@ impl PetalsColorSwatch {
                     ColorSwatchValue(color)
                     PetalsThemeLocked
                     Pickable::IGNORE
+                    --
+                    Node {
+                        display: driver_dot_display,
+                        position_type: PositionType::Absolute,
+                        right: px(1.5),
+                        top: px(1.5),
+                        width: px(6.0),
+                        height: px(6.0),
+                        border: UiRect::all(px(1.0)),
+                        border_radius: BorderRadius::MAX,
+                    }
+                    ColorSwatchDriverDot
+                    PetalsThemeLocked
+                    BackgroundColor(driver_dot_color)
+                    BorderColor::all(Color::srgba(0.08, 0.06, 0.12, 0.88))
+                    ZIndex(2)
+                    Pickable::IGNORE
                 ]
                 --
                 Node {
@@ -531,6 +583,7 @@ pub fn spawn_color_swatch(
                 rgba: props.rgba,
                 has_alpha: props.has_alpha,
                 show_hex: props.show_hex,
+                has_driven_channel: props.has_driven_channel,
             },
             Button,
             Hovered::default(),
@@ -568,6 +621,29 @@ pub fn spawn_color_swatch(
     let opaque_pct = if props.has_alpha { 40.0 } else { 0.0 };
     let feathers_swatch = spawn_feathers_color_swatch_child(world, preview_wrap, color, opaque_pct, 3.0);
 
+    let driver_dot = world
+        .spawn((
+            ChildOf(preview_wrap),
+            Node {
+                display: visible(props.has_driven_channel),
+                position_type: PositionType::Absolute,
+                right: px(1.5),
+                top: px(1.5),
+                width: px(6.0),
+                height: px(6.0),
+                border: UiRect::all(px(1.0)),
+                border_radius: BorderRadius::MAX,
+                ..default()
+            },
+            ColorSwatchDriverDot,
+            PetalsThemeLocked,
+            BackgroundColor(palette.driver_dot()),
+            BorderColor::all(Color::srgba(0.08, 0.06, 0.12, 0.88)),
+            ZIndex(2),
+            Pickable::IGNORE,
+        ))
+        .id();
+
     let hex_str = format_color_hex(props.rgba, props.has_alpha && props.rgba[3] < 0.999);
     let hex_label = world
         .spawn((
@@ -588,6 +664,7 @@ pub fn spawn_color_swatch(
     let parts = PetalsColorSwatchParts {
         root,
         feathers_swatch,
+        driver_dot,
         hex_label,
     };
     world.entity_mut(root).insert(parts);
@@ -595,7 +672,8 @@ pub fn spawn_color_swatch(
     parts
 }
 
-/// Updates an existing [`PetalsColorSwatch`] in-place with new RGBA color and display settings.
+/// Updates an existing [`PetalsColorSwatch`] in-place with new RGBA color and display settings
+/// (preserving its current `has_driven_channel` indicator state).
 pub fn sync_color_swatch(
     world: &mut World,
     swatch_root: Entity,
@@ -604,11 +682,40 @@ pub fn sync_color_swatch(
     show_hex: bool,
     disabled: bool,
 ) {
+    let has_driven_channel = world
+        .get::<PetalsColorSwatchState>(swatch_root)
+        .is_some_and(|s| s.has_driven_channel);
+    sync_color_swatch_with_driver(
+        world,
+        swatch_root,
+        rgba,
+        has_alpha,
+        show_hex,
+        has_driven_channel,
+        disabled,
+    );
+}
+
+/// Updates an existing [`PetalsColorSwatch`] in-place, including `has_driven_channel`.
+pub fn sync_color_swatch_with_driver(
+    world: &mut World,
+    swatch_root: Entity,
+    rgba: [f32; 4],
+    has_alpha: bool,
+    show_hex: bool,
+    has_driven_channel: bool,
+    disabled: bool,
+) {
+    let palette = world
+        .get_resource::<PetalsPalette>()
+        .copied()
+        .unwrap_or_default();
     if let Some(mut state) = world.get_mut::<PetalsColorSwatchState>(swatch_root) {
         let next = PetalsColorSwatchState {
             rgba,
             has_alpha,
             show_hex,
+            has_driven_channel,
         };
         if *state != next {
             *state = next;
@@ -618,11 +725,40 @@ pub fn sync_color_swatch(
     let color = Color::srgba(rgba[0], rgba[1], rgba[2], rgba[3]);
     if let Some(parts) = world.get::<PetalsColorSwatchParts>(swatch_root).copied() {
         apply_feathers_swatch_color(world, parts.feathers_swatch, color);
+        if let Some(mut dot_node) = world.get_mut::<Node>(parts.driver_dot) {
+            dot_node.display = visible(has_driven_channel);
+        }
+        if let Some(mut dot_bg) = world.get_mut::<BackgroundColor>(parts.driver_dot) {
+            dot_bg.0 = palette.driver_dot();
+        }
         if let Some(mut node) = world.get_mut::<Node>(parts.hex_label) {
             node.display = visible(show_hex);
         }
         if let Some(mut text) = world.get_mut::<Text>(parts.hex_label) {
             text.0 = format_color_hex(rgba, has_alpha && rgba[3] < 0.999);
+        }
+    }
+}
+
+/// Toggles the subtle purple corner driver-indicator dot on an existing [`PetalsColorSwatch`].
+pub fn set_color_swatch_driven_channel(
+    world: &mut World,
+    swatch_root: Entity,
+    has_driven_channel: bool,
+) {
+    let palette = world
+        .get_resource::<PetalsPalette>()
+        .copied()
+        .unwrap_or_default();
+    if let Some(mut state) = world.get_mut::<PetalsColorSwatchState>(swatch_root) {
+        state.has_driven_channel = has_driven_channel;
+    }
+    if let Some(parts) = world.get::<PetalsColorSwatchParts>(swatch_root).copied() {
+        if let Some(mut dot_node) = world.get_mut::<Node>(parts.driver_dot) {
+            dot_node.display = visible(has_driven_channel);
+        }
+        if let Some(mut dot_bg) = world.get_mut::<BackgroundColor>(parts.driver_dot) {
+            dot_bg.0 = palette.driver_dot();
         }
     }
 }
@@ -1248,12 +1384,28 @@ fn update_sv_plane_visuals(
 /// Emitted on a [`PetalsColorPanel`] root entity during live scrubbing (`committed: false`)
 /// and on atomic commit (`committed: true` on pointer release, hex/scalar commit, preset click,
 /// or `"Before"` revert).
+///
+/// `changed_mask` encodes which RGBA channels (`0b0001` R, `0b0010` G, `0b0100` B, `0b1000` A)
+/// were actually modified and unlocked. Locked driver channels (`locked_channels[i].is_some()`)
+/// NEVER have bit `i` set in `changed_mask`.
 #[derive(EntityEvent, Clone, Copy, Debug, PartialEq)]
 pub struct ColorPanelChange {
     #[event_target]
     pub entity: Entity,
     pub rgba: [f32; 4],
+    pub changed_mask: u8,
     pub committed: bool,
+}
+
+impl Default for ColorPanelChange {
+    fn default() -> Self {
+        Self {
+            entity: Entity::PLACEHOLDER,
+            rgba: [1.0, 1.0, 1.0, 1.0],
+            changed_mask: COLOR_CHANNEL_MASK_ALL,
+            committed: false,
+        }
+    }
 }
 
 /// Emitted on a [`PetalsColorPanel`] root entity when an active SV-plane drag, Hue/Alpha slider
@@ -1267,8 +1419,22 @@ pub struct ColorPanelCancelled {
     pub restored_rgba: [f32; 4],
 }
 
+/// Marker component placed on read-only purple Blender-Driver pill badges (`fx: <expr_label>`)
+/// that replace locked channels inside a [`PetalsColorPanel`].
+#[derive(Component, Clone, Debug, PartialEq, Eq)]
+pub struct ColorChannelDriverBadge {
+    pub channel: usize,
+    pub expression: String,
+}
+
+/// Per-channel expression lock labels attached to a [`PetalsColorPanel`] root entity.
+#[derive(Component, Clone, Debug, Default, PartialEq, Eq)]
+pub struct PetalsColorPanelLocks {
+    pub locked_channels: [Option<String>; 4],
+}
+
 /// Properties for [`PetalsColorPanel`].
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct PetalsColorPanelProps {
     /// Initial RGBA color in normalized `[0.0..=1.0; 4]`.
     pub rgba: [f32; 4],
@@ -1278,6 +1444,10 @@ pub struct PetalsColorPanelProps {
     /// When `true`, R/G/B/(A) [`PetalsScalarInput`] channels edit integers `0..=255`;
     /// when `false`, they edit normalized floats `0.0..=1.0`.
     pub is_byte_range: bool,
+    /// Optional expression driver lock labels per RGBA channel (e.g.
+    /// `[None, None, None, Some("fadeAlpha".into())]`). Locked channels render as read-only
+    /// purple `fx: <expr>` pills and are strictly excluded from [`ColorPanelChange::changed_mask`].
+    pub locked_channels: [Option<String>; 4],
 }
 
 impl Default for PetalsColorPanelProps {
@@ -1286,7 +1456,24 @@ impl Default for PetalsColorPanelProps {
             rgba: [1.0, 1.0, 1.0, 1.0],
             has_alpha: true,
             is_byte_range: true,
+            locked_channels: [None, None, None, None],
         }
+    }
+}
+
+impl PetalsColorPanelProps {
+    /// Configures per-channel driver locks (`[R, G, B, A]`).
+    pub fn with_locked_channels(mut self, locked_channels: [Option<String>; 4]) -> Self {
+        self.locked_channels = locked_channels;
+        self
+    }
+
+    /// Locks a single RGBA channel `idx` (`0..4`) to a read-only driver expression label.
+    pub fn with_locked_channel(mut self, idx: usize, expr_label: impl Into<String>) -> Self {
+        if idx < 4 {
+            self.locked_channels[idx] = Some(expr_label.into());
+        }
+        self
     }
 }
 
@@ -1298,7 +1485,10 @@ pub struct PetalsColorPanelState {
     pub hsva: [f32; 4],
     pub has_alpha: bool,
     pub is_byte_range: bool,
+    /// Bitmask of locked channels (`bit i == 1` when `locked_channels[i].is_some()`).
+    pub locked_mask: u8,
     pub pending_slider_commit: bool,
+    pub(crate) pending_slider_mask: u8,
     /// `true` only when the user actually modified the Hex text input since its last seed/commit (§7.4).
     pub hex_dirty: bool,
     /// Pre-interaction `(rgba, hsva)` baseline captured when starting an SV-plane drag, slider drag,
@@ -1309,7 +1499,7 @@ pub struct PetalsColorPanelState {
 }
 
 impl PetalsColorPanelState {
-    fn new(props: PetalsColorPanelProps) -> Self {
+    fn new(props: &PetalsColorPanelProps) -> Self {
         let mut rgba = [
             props.rgba[0].clamp(0.0, 1.0),
             props.rgba[1].clamp(0.0, 1.0),
@@ -1323,6 +1513,12 @@ impl PetalsColorPanelState {
         if !props.has_alpha {
             rgba[3] = 1.0;
         }
+        let mut locked_mask = 0u8;
+        for (i, lock) in props.locked_channels.iter().enumerate() {
+            if lock.is_some() {
+                locked_mask |= 1 << i;
+            }
+        }
         let hsva = rgba_to_hsva(rgba);
         Self {
             initial_rgba: rgba,
@@ -1330,11 +1526,36 @@ impl PetalsColorPanelState {
             hsva,
             has_alpha: props.has_alpha,
             is_byte_range: props.is_byte_range,
+            locked_mask,
             pending_slider_commit: false,
+            pending_slider_mask: 0,
             hex_dirty: false,
             active_interaction_baseline: None,
             hex_key_handled_this_frame: None,
         }
+    }
+
+    /// Returns `true` when channel `idx` (`0..4`) is locked by an expression driver.
+    #[inline]
+    pub const fn is_channel_locked(&self, idx: usize) -> bool {
+        idx < 4 && (self.locked_mask & (1 << idx)) != 0
+    }
+
+    /// Returns the bitmask of channels enabled on this panel and not locked by a driver.
+    #[inline]
+    pub const fn writable_mask(&self) -> u8 {
+        let enabled = if self.has_alpha {
+            COLOR_CHANNEL_MASK_ALL
+        } else {
+            COLOR_CHANNEL_MASK_RGB
+        };
+        enabled & !self.locked_mask
+    }
+
+    /// Intersects `attempted_mask` with [`Self::writable_mask`] so locked channels are never set.
+    #[inline]
+    pub const fn effective_changed_mask(&self, attempted_mask: u8) -> u8 {
+        attempted_mask & self.writable_mask()
     }
 
     fn capture_baseline_if_needed(&mut self) {
@@ -1343,17 +1564,21 @@ impl PetalsColorPanelState {
         }
     }
 
-    /// Updates `rgba` and synchronizes `hsva` while preserving indeterminate Hue/Saturation
-    /// across gray, white, and black values.
-    fn apply_rgba(&mut self, mut next_rgba: [f32; 4]) {
-        next_rgba[0] = next_rgba[0].clamp(0.0, 1.0);
-        next_rgba[1] = next_rgba[1].clamp(0.0, 1.0);
-        next_rgba[2] = next_rgba[2].clamp(0.0, 1.0);
-        next_rgba[3] = if self.has_alpha {
-            next_rgba[3].clamp(0.0, 1.0)
-        } else {
-            1.0
-        };
+    /// Updates `rgba` on unlocked channels matched by `mask` and synchronizes `hsva` while
+    /// preserving indeterminate Hue/Saturation across gray, white, and black values.
+    fn apply_rgba_masked(&mut self, candidate_rgba: [f32; 4], mask: u8) {
+        let eff = self.effective_changed_mask(mask);
+        let mut next_rgba = self.rgba;
+        for i in 0..3 {
+            if (eff & (1 << i)) != 0 {
+                next_rgba[i] = candidate_rgba[i].clamp(0.0, 1.0);
+            }
+        }
+        if !self.has_alpha {
+            next_rgba[3] = 1.0;
+        } else if (eff & COLOR_CHANNEL_MASK_A) != 0 {
+            next_rgba[3] = candidate_rgba[3].clamp(0.0, 1.0);
+        }
         self.rgba = next_rgba;
 
         let next_hsva = rgba_to_hsva(next_rgba);
@@ -1369,6 +1594,11 @@ impl PetalsColorPanelState {
         }
         self.hsva[2] = next_hsva[2];
         self.hsva[3] = next_rgba[3];
+    }
+
+    /// Updates `rgba` from an external sync value on unlocked channels and synchronizes `hsva`.
+    fn apply_rgba(&mut self, next_rgba: [f32; 4]) {
+        self.apply_rgba_masked(next_rgba, COLOR_CHANNEL_MASK_ALL);
     }
 }
 
@@ -1404,7 +1634,7 @@ pub struct ColorPanelPopover {
 #[reflect(Component, Default, Clone)]
 pub struct PetalsColorPanel;
 
-#[derive(Component, Clone, Copy, Default)]
+#[derive(Component, Clone, Default)]
 struct PendingColorPanelInit(PetalsColorPanelProps);
 
 #[derive(Component, Clone, Copy)]
@@ -1500,7 +1730,10 @@ pub fn spawn_color_panel(
         .get_resource::<PetalsPalette>()
         .copied()
         .unwrap_or_default();
-    let state = PetalsColorPanelState::new(props);
+    let state = PetalsColorPanelState::new(&props);
+    let locks = PetalsColorPanelLocks {
+        locked_channels: props.locked_channels,
+    };
 
     let root = world
         .spawn((
@@ -1515,17 +1748,19 @@ pub fn spawn_color_panel(
             },
             PetalsColorPanel,
             state,
+            locks.clone(),
             PetalsThemeManaged,
         ))
         .id();
 
-    populate_color_panel_children(world, root, state, &palette)
+    populate_color_panel_children(world, root, state, &locks.locked_channels, &palette)
 }
 
 fn populate_color_panel_children(
     world: &mut World,
     root: Entity,
     state: PetalsColorPanelState,
+    locked_channels: &[Option<String>; 4],
     palette: &PetalsPalette,
 ) -> PetalsColorPanelParts {
     // 1. 2D Saturation-Value Plane
@@ -1565,7 +1800,7 @@ fn populate_color_panel_children(
         .observe(on_panel_slider_pointer_release)
         .observe(on_panel_slider_pointer_cancel);
 
-    // 3. Optional Alpha ColorSlider (0.0..1.0)
+    // 3. Optional Alpha ColorSlider (0.0..1.0) — replaced by purple Blender-Driver pill when channel 3 is locked!
     let alpha_row = world
         .spawn((
             ChildOf(root),
@@ -1581,18 +1816,23 @@ fn populate_color_panel_children(
         .id();
     spawn_panel_mini_label(world, alpha_row, "A", palette);
 
-    let alpha_slider = spawn_feathers_color_slider_child(
-        world,
-        alpha_row,
-        ColorChannel::Alpha,
-        state.rgba[3],
-        base_srgba,
-    );
-    world
-        .entity_mut(alpha_slider)
-        .observe(on_panel_alpha_slider_change)
-        .observe(on_panel_slider_pointer_release)
-        .observe(on_panel_slider_pointer_cancel);
+    let alpha_slider = if let Some(ref expr_label) = locked_channels[3] {
+        spawn_driver_channel_pill(world, alpha_row, 3, expr_label, palette)
+    } else {
+        let slider = spawn_feathers_color_slider_child(
+            world,
+            alpha_row,
+            ColorChannel::Alpha,
+            state.rgba[3],
+            base_srgba,
+        );
+        world
+            .entity_mut(slider)
+            .observe(on_panel_alpha_slider_change)
+            .observe(on_panel_slider_pointer_release)
+            .observe(on_panel_slider_pointer_cancel);
+        slider
+    };
 
     // 4. Before vs Current Split Swatch + Synchronized Hex Input Row
     let compare_hex_row = world
@@ -1760,22 +2000,34 @@ fn populate_color_panel_children(
     let labels = ["R", "G", "B", "A"];
     let mut channel_inputs = [Entity::PLACEHOLDER; 4];
     for idx in 0..4 {
-        let scalar_props = build_channel_scalar_props(state.rgba[idx], labels[idx], state.is_byte_range);
-        let scalar_parts = spawn_scalar_input(world, channels_row, scalar_props);
-        if let Some(mut node) = world.get_mut::<Node>(scalar_parts.root) {
-            node.min_width = px(0.0);
-            node.padding = UiRect::axes(px(4.0), px(2.0));
-            if idx == 3 && !state.has_alpha {
+        if let Some(ref expr_label) = locked_channels[idx] {
+            let pill = spawn_driver_channel_pill(world, channels_row, idx, expr_label, palette);
+            if idx == 3
+                && !state.has_alpha
+                && let Some(mut node) = world.get_mut::<Node>(pill)
+            {
                 node.display = Display::None;
             }
+            channel_inputs[idx] = pill;
+        } else {
+            let scalar_props =
+                build_channel_scalar_props(state.rgba[idx], labels[idx], state.is_byte_range);
+            let scalar_parts = spawn_scalar_input(world, channels_row, scalar_props);
+            if let Some(mut node) = world.get_mut::<Node>(scalar_parts.root) {
+                node.min_width = px(0.0);
+                node.padding = UiRect::axes(px(4.0), px(2.0));
+                if idx == 3 && !state.has_alpha {
+                    node.display = Display::None;
+                }
+            }
+            world
+                .entity_mut(scalar_parts.root)
+                .insert(ColorPanelChannelIndex(idx))
+                .observe(on_panel_channel_scalar_change)
+                .observe(on_panel_channel_scalar_draft_changed)
+                .observe(on_panel_channel_scalar_cancelled);
+            channel_inputs[idx] = scalar_parts.root;
         }
-        world
-            .entity_mut(scalar_parts.root)
-            .insert(ColorPanelChannelIndex(idx))
-            .observe(on_panel_channel_scalar_change)
-            .observe(on_panel_channel_scalar_draft_changed)
-            .observe(on_panel_channel_scalar_cancelled);
-        channel_inputs[idx] = scalar_parts.root;
     }
 
     // 6. Preset Color Swatches Row
@@ -1819,6 +2071,59 @@ fn populate_color_panel_children(
     };
     world.entity_mut(root).insert(parts);
     parts
+}
+
+fn spawn_driver_channel_pill(
+    world: &mut World,
+    parent: Entity,
+    channel: usize,
+    expr_label: &str,
+    palette: &PetalsPalette,
+) -> Entity {
+    let mut font = widget_font(world, true, SMALL_SIZE);
+    font.weight = FontWeight::SEMIBOLD;
+    let pill = world
+        .spawn((
+            ChildOf(parent),
+            Node {
+                min_height: px(24.0),
+                min_width: px(0.0),
+                flex_grow: 1.0,
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::Center,
+                justify_content: JustifyContent::Center,
+                padding: UiRect::axes(px(6.0), px(2.0)),
+                border: UiRect::all(px(1.0)),
+                border_radius: BorderRadius::all(px(10.0)),
+                overflow: Overflow::clip(),
+                ..default()
+            },
+            ColorChannelDriverBadge {
+                channel,
+                expression: expr_label.to_string(),
+            },
+            PetalsThemeManaged,
+            WidgetStyle::frame(SurfaceToken::Driver, BorderToken::Driver),
+        ))
+        .id();
+    world.spawn((
+        ChildOf(pill),
+        Node {
+            overflow: Overflow::clip(),
+            ..default()
+        },
+        Text::new(format!("fx: {expr_label}")),
+        TextLayout {
+            linebreak: LineBreak::NoWrap,
+            ..default()
+        },
+        font,
+        WidgetStyle::ink(TextToken::Driver),
+        Pickable::IGNORE,
+    ));
+    paint_widget_styles(world, pill, palette);
+    pill
 }
 
 fn spawn_panel_mini_label(
@@ -1885,25 +2190,16 @@ fn build_channel_scalar_props(
     } else {
         (true, 1.0, 0.01, 3)
     };
-    PetalsScalarInputProps {
-        raw_text: formatted,
-        value: val,
-        allow_float,
-        min: Some(0.0),
-        max: Some(max),
-        step: Some(step),
-        min_decimals: 0,
-        max_decimals: max_dec,
-        prefix: Some(label.to_string()),
+    let mut props = PetalsScalarInputProps::new(formatted, allow_float)
+        .with_range(Some(0.0), Some(max))
+        .with_step(Some(step))
+        .with_decimals(0, max_dec)
+        .with_prefix(label)
         // Keep R/G/B/A prefixes strictly neutral gray per user design decision (#521)!
-        prefix_accent: None,
-        suffix: None,
-        placeholder: String::new(),
-        mono: true,
-        validation: super::form_row::ValidationState::Valid,
-        assigned: true,
-        disabled: false,
-    }
+        .with_prefix_accent(None);
+    props.value = val;
+    props.assigned = true;
+    props
 }
 
 /// Synchronizes a mounted [`PetalsColorPanel`] from an external `[f32; 4]` value without disrupting
@@ -1942,9 +2238,11 @@ fn sync_color_panel_controls_world(
     world
         .entity_mut(parts.hue_slider)
         .insert((SliderValue(state.hsva[0]), SliderBaseColor(srgba)));
-    world
-        .entity_mut(parts.alpha_slider)
-        .insert((SliderValue(state.rgba[3]), SliderBaseColor(srgba)));
+    if !state.is_channel_locked(3) {
+        world
+            .entity_mut(parts.alpha_slider)
+            .insert((SliderValue(state.rgba[3]), SliderBaseColor(srgba)));
+    }
 
     apply_feathers_swatch_color(world, parts.current_swatch, srgba);
 
@@ -1966,10 +2264,13 @@ fn sync_color_panel_controls_world(
         }
     }
 
-    // Sync R / G / B / (A) scalar channels (skip_channel + is_scalar_input_active guard active edits).
+    // Sync R / G / B / (A) scalar channels (skip_channel, locked channels, and is_scalar_input_active guard active edits).
     let labels = ["R", "G", "B", "A"];
     for idx in 0..4 {
-        if skip_channel == Some(idx) || (!state.has_alpha && idx == 3) {
+        if skip_channel == Some(idx)
+            || state.is_channel_locked(idx)
+            || (!state.has_alpha && idx == 3)
+        {
             continue;
         }
         let props = build_channel_scalar_props(state.rgba[idx], labels[idx], state.is_byte_range);
@@ -1994,7 +2295,8 @@ fn on_init_pending_color_panel(
     q_pending: Query<(Entity, &PendingColorPanelInit)>,
     mut commands: Commands,
 ) {
-    for (root, &PendingColorPanelInit(props)) in &q_pending {
+    for (root, PendingColorPanelInit(props)) in &q_pending {
+        let props = props.clone();
         commands.queue(move |world: &mut World| {
             if world.get_entity(root).is_err() {
                 return;
@@ -2004,9 +2306,12 @@ fn on_init_pending_color_panel(
                 .get_resource::<PetalsPalette>()
                 .copied()
                 .unwrap_or_default();
-            let state = PetalsColorPanelState::new(props);
-            world.entity_mut(root).insert(state);
-            populate_color_panel_children(world, root, state, &palette);
+            let state = PetalsColorPanelState::new(&props);
+            let locks = PetalsColorPanelLocks {
+                locked_channels: props.locked_channels,
+            };
+            world.entity_mut(root).insert((state, locks.clone()));
+            populate_color_panel_children(world, root, state, &locks.locked_channels, &palette);
         });
     }
 }
@@ -2082,6 +2387,11 @@ fn on_panel_sv_plane_change(
     let Ok(mut state) = q_panels.get_mut(panel_root) else {
         return;
     };
+    let changed_mask = state.effective_changed_mask(COLOR_CHANNEL_MASK_RGB);
+    if changed_mask == 0 {
+        state.active_interaction_baseline = None;
+        return;
+    }
     if !ev.is_final {
         state.capture_baseline_if_needed();
     } else {
@@ -2089,7 +2399,13 @@ fn on_panel_sv_plane_change(
     }
     state.hsva[1] = ev.value.x.clamp(0.0, 1.0);
     state.hsva[2] = ev.value.y.clamp(0.0, 1.0);
-    let mut next_rgba = hsva_to_rgba(state.hsva);
+    let candidate_rgba = hsva_to_rgba(state.hsva);
+    let mut next_rgba = state.rgba;
+    for i in 0..3 {
+        if (changed_mask & (1 << i)) != 0 {
+            next_rgba[i] = candidate_rgba[i];
+        }
+    }
     next_rgba[3] = if state.has_alpha { state.rgba[3] } else { 1.0 };
     state.rgba = next_rgba;
     state.hsva[3] = next_rgba[3];
@@ -2103,6 +2419,7 @@ fn on_panel_sv_plane_change(
             world.trigger(ColorPanelChange {
                 entity: panel_root,
                 rgba: snapshot.rgba,
+                changed_mask,
                 committed,
             });
         }
@@ -2122,16 +2439,29 @@ fn on_panel_hue_slider_change(
     let Ok(mut state) = q_panels.get_mut(panel_root) else {
         return;
     };
+    let changed_mask = state.effective_changed_mask(COLOR_CHANNEL_MASK_RGB);
+    if changed_mask == 0 {
+        state.pending_slider_commit = false;
+        state.active_interaction_baseline = None;
+        return;
+    }
     if !ev.is_final {
         state.capture_baseline_if_needed();
     } else {
         state.active_interaction_baseline = None;
     }
     state.hsva[0] = ev.value.clamp(0.0, 360.0);
-    let mut next_rgba = hsva_to_rgba(state.hsva);
+    let candidate_rgba = hsva_to_rgba(state.hsva);
+    let mut next_rgba = state.rgba;
+    for i in 0..3 {
+        if (changed_mask & (1 << i)) != 0 {
+            next_rgba[i] = candidate_rgba[i];
+        }
+    }
     next_rgba[3] = if state.has_alpha { state.rgba[3] } else { 1.0 };
     state.rgba = next_rgba;
     state.pending_slider_commit = !ev.is_final;
+    state.pending_slider_mask = changed_mask;
     state.hex_dirty = false;
     let snapshot = *state;
     let committed = ev.is_final;
@@ -2142,6 +2472,7 @@ fn on_panel_hue_slider_change(
             world.trigger(ColorPanelChange {
                 entity: panel_root,
                 rgba: snapshot.rgba,
+                changed_mask,
                 committed,
             });
         }
@@ -2161,7 +2492,10 @@ fn on_panel_alpha_slider_change(
     let Ok(mut state) = q_panels.get_mut(panel_root) else {
         return;
     };
-    if !state.has_alpha {
+    let changed_mask = state.effective_changed_mask(COLOR_CHANNEL_MASK_A);
+    if changed_mask == 0 {
+        state.pending_slider_commit = false;
+        state.active_interaction_baseline = None;
         return;
     }
     if !ev.is_final {
@@ -2173,6 +2507,7 @@ fn on_panel_alpha_slider_change(
     state.rgba[3] = a;
     state.hsva[3] = a;
     state.pending_slider_commit = !ev.is_final;
+    state.pending_slider_mask = changed_mask;
     state.hex_dirty = false;
     let snapshot = *state;
     let committed = ev.is_final;
@@ -2183,6 +2518,7 @@ fn on_panel_alpha_slider_change(
             world.trigger(ColorPanelChange {
                 entity: panel_root,
                 rgba: snapshot.rgba,
+                changed_mask,
                 committed,
             });
         }
@@ -2209,12 +2545,17 @@ fn on_panel_slider_pointer_release(
     if state.pending_slider_commit {
         state.pending_slider_commit = false;
         state.active_interaction_baseline = None;
-        let rgba = state.rgba;
-        commands.trigger(ColorPanelChange {
-            entity: panel_root,
-            rgba,
-            committed: true,
-        });
+        let changed_mask = state.effective_changed_mask(state.pending_slider_mask);
+        state.pending_slider_mask = 0;
+        if changed_mask != 0 {
+            let rgba = state.rgba;
+            commands.trigger(ColorPanelChange {
+                entity: panel_root,
+                rgba,
+                changed_mask,
+                committed: true,
+            });
+        }
     }
 }
 
@@ -2256,6 +2597,10 @@ fn on_panel_channel_scalar_change(
     if idx >= 4 || (idx == 3 && !state.has_alpha) {
         return;
     }
+    let changed_mask = state.effective_changed_mask(1 << idx);
+    if changed_mask == 0 {
+        return;
+    }
 
     if !ev.committed {
         state.capture_baseline_if_needed();
@@ -2264,7 +2609,7 @@ fn on_panel_channel_scalar_change(
     }
     let mut next_rgba = state.rgba;
     next_rgba[idx] = display_to_rgba_channel(ev.value, state.is_byte_range);
-    state.apply_rgba(next_rgba);
+    state.apply_rgba_masked(next_rgba, changed_mask);
     state.hex_dirty = false;
     let snapshot = *state;
     let committed = ev.committed;
@@ -2276,6 +2621,7 @@ fn on_panel_channel_scalar_change(
             world.trigger(ColorPanelChange {
                 entity: panel_root,
                 rgba: snapshot.rgba,
+                changed_mask,
                 committed,
             });
         }
@@ -2305,13 +2651,17 @@ fn on_panel_channel_scalar_draft_changed(
     if idx >= 4 || (idx == 3 && !state.has_alpha) {
         return;
     }
+    let changed_mask = state.effective_changed_mask(1 << idx);
+    if changed_mask == 0 {
+        return;
+    }
     let Some(parsed_display) = parse_scalar_text(&ev.text, !state.is_byte_range) else {
         return;
     };
     state.capture_baseline_if_needed();
     let mut next_rgba = state.rgba;
     next_rgba[idx] = display_to_rgba_channel(parsed_display, state.is_byte_range);
-    state.apply_rgba(next_rgba);
+    state.apply_rgba_masked(next_rgba, changed_mask);
     state.hex_dirty = false;
     let snapshot = *state;
 
@@ -2321,6 +2671,7 @@ fn on_panel_channel_scalar_draft_changed(
             world.trigger(ColorPanelChange {
                 entity: panel_root,
                 rgba: snapshot.rgba,
+                changed_mask,
                 committed: false,
             });
         }
@@ -2364,9 +2715,13 @@ fn on_panel_preset_activate(
     let Ok(mut state) = q_panels.get_mut(panel_root) else {
         return;
     };
+    let changed_mask = state.effective_changed_mask(COLOR_CHANNEL_MASK_ALL);
+    if changed_mask == 0 {
+        return;
+    }
     state.active_interaction_baseline = None;
     state.hex_dirty = false;
-    state.apply_rgba(preset);
+    state.apply_rgba_masked(preset, changed_mask);
     let snapshot = *state;
 
     commands.queue(move |world: &mut World| {
@@ -2375,6 +2730,7 @@ fn on_panel_preset_activate(
             world.trigger(ColorPanelChange {
                 entity: panel_root,
                 rgba: snapshot.rgba,
+                changed_mask,
                 committed: true,
             });
         }
@@ -2398,10 +2754,14 @@ fn on_panel_before_revert(
     let Ok(mut state) = q_panels.get_mut(panel_root) else {
         return;
     };
+    let changed_mask = state.effective_changed_mask(COLOR_CHANNEL_MASK_ALL);
+    if changed_mask == 0 {
+        return;
+    }
     let initial = state.initial_rgba;
     state.active_interaction_baseline = None;
     state.hex_dirty = false;
-    state.apply_rgba(initial);
+    state.apply_rgba_masked(initial, changed_mask);
     let snapshot = *state;
 
     commands.queue(move |world: &mut World| {
@@ -2410,6 +2770,7 @@ fn on_panel_before_revert(
             world.trigger(ColorPanelChange {
                 entity: panel_root,
                 rgba: snapshot.rgba,
+                changed_mask,
                 committed: true,
             });
         }
@@ -2627,10 +2988,13 @@ pub fn try_commit_panel_hex(world: &mut World, panel_root: Entity) -> bool {
         if !state_prev.has_alpha {
             parsed[3] = 1.0;
         }
+        let changed_mask = state_prev.effective_changed_mask(COLOR_CHANNEL_MASK_ALL);
         let mut next_state = state_prev;
         next_state.active_interaction_baseline = None;
         next_state.hex_dirty = false;
-        next_state.apply_rgba(parsed);
+        if changed_mask != 0 {
+            next_state.apply_rgba_masked(parsed, changed_mask);
+        }
         if let Some(mut st) = world.get_mut::<PetalsColorPanelState>(panel_root) {
             *st = next_state;
         }
@@ -2645,12 +3009,14 @@ pub fn try_commit_panel_hex(world: &mut World, panel_root: Entity) -> bool {
             seed_text_field(&mut editable, &mut sync, canonical_hex);
         }
         sync_color_panel_controls_world(world, panel_root, next_state, None);
-        if next_state.rgba != state_prev.rgba
-            || raw.trim() != format_color_hex(state_prev.rgba, state_prev.has_alpha)
+        if changed_mask != 0
+            && (next_state.rgba != state_prev.rgba
+                || raw.trim() != format_color_hex(state_prev.rgba, state_prev.has_alpha))
         {
             world.trigger(ColorPanelChange {
                 entity: panel_root,
                 rgba: next_state.rgba,
+                changed_mask,
                 committed: true,
             });
         }
@@ -2747,7 +3113,7 @@ fn sync_feathers_swatch_fg_fallback(
     }
 }
 
-#[allow(clippy::type_complexity)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn update_color_swatch_styles(
     palette: Res<PetalsPalette>,
     mut q_swatches: Query<
@@ -2780,7 +3146,14 @@ fn update_color_swatch_styles(
     mut removed_disabled: RemovedComponents<InteractionDisabled>,
     q_children: Query<&Children>,
     mut q_feathers_swatch: Query<&mut ColorSwatchValue, With<FeathersColorSwatch>>,
-    mut q_hex_labels: Query<(&mut Node, &mut Text, &mut TextColor), With<ColorSwatchHexText>>,
+    mut q_driver_dots: Query<
+        (&mut Node, &mut BackgroundColor),
+        (With<ColorSwatchDriverDot>, Without<PetalsColorSwatch>),
+    >,
+    mut q_hex_labels: Query<
+        (&mut Node, &mut Text, &mut TextColor),
+        (With<ColorSwatchHexText>, Without<ColorSwatchDriverDot>),
+    >,
     mut commands: Commands,
 ) {
     let palette_changed = palette.is_changed();
@@ -2852,6 +3225,13 @@ fn update_color_swatch_styles(
                         && sv.0 != color
                     {
                         sv.0 = color;
+                    }
+                    if let Ok((mut dot_node, mut dot_bg)) = q_driver_dots.get_mut(g) {
+                        dot_node.display = visible(state.has_driven_channel);
+                        let expected_dot = palette.driver_dot();
+                        if dot_bg.0 != expected_dot {
+                            dot_bg.0 = expected_dot;
+                        }
                     }
                 }
             }

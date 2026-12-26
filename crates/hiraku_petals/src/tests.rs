@@ -889,6 +889,7 @@ fn color_conversion_hex_parsing_channel_sync_and_feathers_plugins_mounting() {
             rgba: [1.0, 0.5, 0.0, 0.5],
             has_alpha: true,
             is_byte_range: true,
+            ..default()
         },
     );
     app.world_mut().entity_mut(popover.color_panel).observe(
@@ -983,6 +984,7 @@ fn color_conversion_hex_parsing_channel_sync_and_feathers_plugins_mounting() {
             rgba: [0.25, 0.5, 1.0, 1.0],
             has_alpha: false,
             is_byte_range: false,
+            ..default()
         },
     );
     app.update();
@@ -1046,6 +1048,7 @@ fn color_conversion_hex_parsing_channel_sync_and_feathers_plugins_mounting() {
             rgba: [0.2, 0.6, 1.0, 1.0],
             has_alpha: false,
             is_byte_range: true,
+            ..default()
         },
     );
     bare.update();
@@ -1332,6 +1335,7 @@ fn color_hex_focus_without_edit_is_noop() {
             rgba: [0.5, 0.5, 0.5, 1.0],
             has_alpha: false,
             is_byte_range: false,
+            ..default()
         },
     );
     app.world_mut().entity_mut(panel.root).observe(
@@ -1427,6 +1431,7 @@ fn color_hex_focus_without_edit_is_noop() {
             rgba: [0.25, 0.5, 1.0, 0.8],
             has_alpha: true,
             is_byte_range: false,
+            ..default()
         },
     );
     app.world_mut().entity_mut(pop.color_panel).observe(
@@ -1547,4 +1552,1082 @@ fn color_hex_focus_without_edit_is_noop() {
         [0.25, 0.5, 1.0, 0.8]
     );
     assert_eq!(app.world().resource::<PanelLog>().cancels.len(), 3);
+}
+
+#[test]
+fn scalar_soft_vs_hard_bounds_no_snap_jump_and_keyboard_clamping() {
+    use crate::{
+        PetalsScalarInputProps, ScalarDraftChanged, ScalarEditCancelled, ScalarInputConfig,
+        ScalarValueChange, ValidationState, compute_scalar_drag_value_with_bounds,
+        spawn_scalar_input,
+    };
+    use bevy::{
+        ecs::system::RunSystemOnce,
+        input_focus::{FocusCause, FocusLost, InputFocus},
+        picking::{
+            events::{PointerDrag, PointerDragEnd, PointerDragStart, PointerPress},
+            pointer::PointerButton,
+        },
+        text::{FontCx, LayoutCx, TextEdit, apply_text_edits},
+    };
+
+    #[derive(Resource, Default)]
+    struct BoundLog {
+        changes: Vec<(f64, String, bool)>,
+        drafts: Vec<(String, ValidationState)>,
+        cancels: Vec<String>,
+    }
+
+    // 1. Pure math checks: normal soft-bound clamping vs no-snap-jump on pre-existing out-of-soft values.
+    // Inside soft=[0, 1], hard=[0, 4]: normal drag clamps at soft_max = 1.0.
+    assert_eq!(
+        compute_scalar_drag_value_with_bounds(
+            0.5,
+            2.0,
+            true,
+            Some(0.0),
+            Some(1.0),
+            Some(0.0),
+            Some(4.0),
+            Some(0.1),
+            false,
+            6,
+        ),
+        1.0
+    );
+    // Starting ALREADY above soft_max (1.5 > 1.0): zero offset stays 1.5, inward drag (-0.1) -> 1.4
+    // with ZERO snap/jump to 1.0, outward drag (+0.3) -> 1.8, and extreme outward drag (+10.0) clamps at hard_max = 4.0!
+    assert_eq!(
+        compute_scalar_drag_value_with_bounds(
+            1.5,
+            0.0,
+            true,
+            Some(0.0),
+            Some(1.0),
+            Some(0.0),
+            Some(4.0),
+            Some(0.1),
+            false,
+            6,
+        ),
+        1.5
+    );
+    assert_eq!(
+        compute_scalar_drag_value_with_bounds(
+            1.5,
+            -0.1,
+            true,
+            Some(0.0),
+            Some(1.0),
+            Some(0.0),
+            Some(4.0),
+            Some(0.1),
+            false,
+            6,
+        ),
+        1.4
+    );
+    assert_eq!(
+        compute_scalar_drag_value_with_bounds(
+            1.5,
+            0.3,
+            true,
+            Some(0.0),
+            Some(1.0),
+            Some(0.0),
+            Some(4.0),
+            Some(0.1),
+            false,
+            6,
+        ),
+        1.8
+    );
+    assert_eq!(
+        compute_scalar_drag_value_with_bounds(
+            1.5,
+            10.0,
+            true,
+            Some(0.0),
+            Some(1.0),
+            Some(0.0),
+            Some(4.0),
+            Some(0.1),
+            false,
+            6,
+        ),
+        4.0
+    );
+    // Inward drag all the way past soft_min (0.0) still clamps at soft_min = 0.0 even if hard_min = -4.0!
+    assert_eq!(
+        compute_scalar_drag_value_with_bounds(
+            1.5,
+            -10.0,
+            true,
+            Some(0.0),
+            Some(1.0),
+            Some(-4.0),
+            Some(4.0),
+            Some(0.1),
+            false,
+            6,
+        ),
+        0.0
+    );
+    // Symmetric pre-existing value below soft_min (-1.5 < -1.0): does not snap to -1.0!
+    assert_eq!(
+        compute_scalar_drag_value_with_bounds(
+            -1.5,
+            0.1,
+            true,
+            Some(-1.0),
+            Some(1.0),
+            Some(-4.0),
+            Some(4.0),
+            Some(0.1),
+            false,
+            6,
+        ),
+        -1.4
+    );
+
+    // 2. Full ECS interaction test: drag scrubbing vs direct keyboard entry with soft=[0, 1], hard=[0, 4].
+    let mut app = test_app();
+    app.init_resource::<BoundLog>()
+        .init_resource::<FontCx>()
+        .init_resource::<LayoutCx>()
+        .init_resource::<bevy::clipboard::Clipboard>();
+    let root = app.world_mut().spawn(Node::default()).id();
+
+    let props = PetalsScalarInputProps::new("1.5", true)
+        .with_soft_range(Some(0.0), Some(1.0))
+        .with_hard_range(Some(0.0), Some(4.0))
+        .with_step(Some(0.1));
+    let parts = spawn_scalar_input(app.world_mut(), root, props);
+
+    app.world_mut().entity_mut(parts.root).observe(
+        |ev: On<ScalarValueChange>, mut log: ResMut<BoundLog>| {
+            log.changes
+                .push((ev.value, ev.formatted.clone(), ev.committed));
+        },
+    );
+    app.world_mut().entity_mut(parts.root).observe(
+        |ev: On<ScalarDraftChanged>, mut log: ResMut<BoundLog>| {
+            log.drafts.push((ev.text.clone(), ev.validation.clone()));
+        },
+    );
+    app.world_mut().entity_mut(parts.root).observe(
+        |ev: On<ScalarEditCancelled>, mut log: ResMut<BoundLog>| {
+            log.cancels.push(ev.restored_text.clone());
+        },
+    );
+    app.update();
+
+    let pointer = Pointer::new(
+        PointerId::Mouse,
+        Location {
+            target: NormalizedRenderTarget::None {
+                width: 400,
+                height: 300,
+            },
+            position: Vec2::new(40.0, 12.0),
+        },
+    );
+    let hit = HitData::new(parts.scrubber, 0.0, None, None);
+
+    // Start drag on pre-existing 1.5 (> soft_max 1.0) and scrub -5px (-2px past 3px threshold -> -0.1):
+    // MUST scrub smoothly to 1.4 without snapping to 1.0!
+    app.world_mut().trigger(PointerPress {
+        entity: parts.scrubber,
+        pointer: pointer.clone(),
+        button: PointerButton::Primary,
+        hit: hit.clone(),
+        count: 1,
+    });
+    app.world_mut().trigger(PointerDragStart {
+        entity: parts.scrubber,
+        pointer: pointer.clone(),
+        button: PointerButton::Primary,
+        hit: hit.clone(),
+    });
+    app.world_mut().trigger(PointerDrag {
+        entity: parts.scrubber,
+        pointer: pointer.clone(),
+        button: PointerButton::Primary,
+        delta: Vec2::new(-5.0, 0.0),
+        distance: Vec2::new(-5.0, 0.0),
+    });
+    app.world_mut().trigger(PointerDragEnd {
+        entity: parts.scrubber,
+        pointer: pointer.clone(),
+        button: PointerButton::Primary,
+        distance: Vec2::new(-5.0, 0.0),
+    });
+    app.update();
+
+    assert_eq!(
+        app.world().resource::<BoundLog>().changes,
+        vec![
+            (1.4, "1.4".to_string(), false),
+            (1.4, "1.4".to_string(), true),
+        ],
+        "starting drag at 1.5 (above soft_max 1.0) must never snap-jump to 1.0"
+    );
+
+    // Reset to 0.5 (inside soft=[0, 1]) via keyboard commit, then verify normal drag clamps at soft_max 1.0!
+    app.world_mut().resource_mut::<BoundLog>().changes.clear();
+    app.world_mut()
+        .resource_mut::<InputFocus>()
+        .set(parts.text_input, FocusCause::Navigated);
+    app.update();
+    app.world_mut()
+        .get_mut::<EditableText>(parts.text_input)
+        .unwrap()
+        .editor_mut()
+        .set_text("0.5");
+    app.world_mut()
+        .resource_mut::<ButtonInput<KeyCode>>()
+        .press(KeyCode::Enter);
+    app.update();
+    app.world_mut()
+        .resource_mut::<ButtonInput<KeyCode>>()
+        .reset_all();
+    assert_eq!(
+        app.world().resource::<BoundLog>().changes.last(),
+        Some(&(0.5, "0.5".to_string(), true))
+    );
+
+    app.world_mut().resource_mut::<BoundLog>().changes.clear();
+    app.world_mut().trigger(PointerPress {
+        entity: parts.scrubber,
+        pointer: pointer.clone(),
+        button: PointerButton::Primary,
+        hit: hit.clone(),
+        count: 1,
+    });
+    app.world_mut().trigger(PointerDragStart {
+        entity: parts.scrubber,
+        pointer: pointer.clone(),
+        button: PointerButton::Primary,
+        hit: hit.clone(),
+    });
+    app.world_mut().trigger(PointerDrag {
+        entity: parts.scrubber,
+        pointer: pointer.clone(),
+        button: PointerButton::Primary,
+        delta: Vec2::new(100.0, 0.0),
+        distance: Vec2::new(100.0, 0.0),
+    });
+    app.world_mut().trigger(PointerDragEnd {
+        entity: parts.scrubber,
+        pointer,
+        button: PointerButton::Primary,
+        distance: Vec2::new(100.0, 0.0),
+    });
+    app.update();
+    assert_eq!(
+        app.world().resource::<BoundLog>().changes.last(),
+        Some(&(1.0, "1".to_string(), true)),
+        "normal drag starting inside [soft_min, soft_max] must stop at soft_max = 1.0"
+    );
+
+    // Direct keyboard entry of "2.75" (> soft_max 1.0, <= hard_max 4.0) validates as Valid and commits!
+    app.world_mut()
+        .resource_mut::<InputFocus>()
+        .set(parts.text_input, FocusCause::Navigated);
+    app.update();
+    {
+        let mut ed = app
+            .world_mut()
+            .get_mut::<EditableText>(parts.text_input)
+            .unwrap();
+        let mut fresh = EditableText::new("");
+        fresh.allow_newlines = false;
+        fresh.visible_lines = Some(1.0);
+        fresh.queue_edit(TextEdit::Insert("2.75".into()));
+        *ed = fresh;
+    }
+    app.world_mut().run_system_once(apply_text_edits).unwrap();
+    app.update();
+    assert_eq!(
+        app.world().resource::<BoundLog>().drafts.last(),
+        Some(&("2.75".to_string(), ValidationState::Valid))
+    );
+    app.world_mut()
+        .resource_mut::<ButtonInput<KeyCode>>()
+        .press(KeyCode::Enter);
+    app.update();
+    app.world_mut()
+        .resource_mut::<ButtonInput<KeyCode>>()
+        .reset_all();
+    assert_eq!(
+        app.world().resource::<BoundLog>().changes.last(),
+        Some(&(2.75, "2.75".to_string(), true))
+    );
+
+    // Direct keyboard entry of "5.5" (> hard_max 4.0) reports Error and reverts to "2.75" on blur!
+    app.world_mut()
+        .resource_mut::<InputFocus>()
+        .set(parts.text_input, FocusCause::Navigated);
+    app.update();
+    {
+        let mut ed = app
+            .world_mut()
+            .get_mut::<EditableText>(parts.text_input)
+            .unwrap();
+        let mut fresh = EditableText::new("");
+        fresh.allow_newlines = false;
+        fresh.visible_lines = Some(1.0);
+        fresh.queue_edit(TextEdit::Insert("5.5".into()));
+        *ed = fresh;
+    }
+    app.world_mut().run_system_once(apply_text_edits).unwrap();
+    app.update();
+    assert!(matches!(
+        app.world().resource::<BoundLog>().drafts.last(),
+        Some((t, ValidationState::Error(_))) if t == "5.5"
+    ));
+    app.world_mut().resource_mut::<InputFocus>().clear();
+    app.world_mut().trigger(FocusLost {
+        entity: parts.text_input,
+    });
+    app.update();
+    assert_eq!(
+        app.world()
+            .get::<EditableText>(parts.text_input)
+            .unwrap()
+            .value()
+            .to_string(),
+        "2.75"
+    );
+    assert_eq!(app.world().resource::<BoundLog>().cancels, vec!["2.75"]);
+
+    // Backward-compatible `.with_range(min, max)` populates both soft and hard bounds identically.
+    let legacy_cfg = PetalsScalarInputProps::new("5", true)
+        .with_range(Some(-2.0), Some(8.0))
+        .to_config();
+    assert_eq!(legacy_cfg.effective_soft_min(), Some(-2.0));
+    assert_eq!(legacy_cfg.effective_soft_max(), Some(8.0));
+    assert_eq!(legacy_cfg.effective_hard_min(), Some(-2.0));
+    assert_eq!(legacy_cfg.effective_hard_max(), Some(8.0));
+
+    let dual_cfg = ScalarInputConfig::default()
+        .with_soft_range(Some(-1920.0), Some(1920.0));
+    assert_eq!(dual_cfg.effective_soft_min(), Some(-1920.0));
+    assert_eq!(dual_cfg.effective_soft_max(), Some(1920.0));
+    assert_eq!(dual_cfg.effective_hard_min(), None);
+    assert_eq!(dual_cfg.effective_hard_max(), None);
+}
+
+#[test]
+fn scalar_integer_mode_and_raw_spelling_preservation() {
+    use crate::{
+        PetalsScalarInputProps, ScalarEditCancelled, ScalarInputConfig, ScalarValueChange,
+        ValidationState, spawn_scalar_input, sync_scalar_input,
+    };
+    use bevy::{
+        input_focus::{FocusCause, FocusLost, InputFocus},
+        picking::{
+            events::{PointerDrag, PointerDragEnd, PointerDragStart, PointerPress},
+            pointer::PointerButton,
+        },
+    };
+
+    #[derive(Resource, Default)]
+    struct RawLog {
+        changes: Vec<(f64, String, bool)>,
+        cancels: Vec<String>,
+    }
+
+    let mut app = test_app();
+    app.init_resource::<RawLog>();
+    let root = app.world_mut().spawn(Node::default()).id();
+
+    // 1. Strict `is_integer: true` mode: never emits decimal fractions even when min_decimals > 0 or Shift fine drag.
+    let int_props = PetalsScalarInputProps::new("10", true)
+        .with_integer(true)
+        .with_decimals(2, 4)
+        .with_step(Some(0.25))
+        .with_soft_range(Some(0.0), Some(100.0))
+        .with_hard_range(Some(-500.0), Some(10_000_000_000_000_000.0));
+    let int_parts = spawn_scalar_input(app.world_mut(), root, int_props);
+    app.world_mut().entity_mut(int_parts.root).observe(
+        |ev: On<ScalarValueChange>, mut log: ResMut<RawLog>| {
+            log.changes
+                .push((ev.value, ev.formatted.clone(), ev.committed));
+        },
+    );
+    app.update();
+
+    let pointer = Pointer::new(
+        PointerId::Mouse,
+        Location {
+            target: NormalizedRenderTarget::None {
+                width: 400,
+                height: 300,
+            },
+            position: Vec2::new(20.0, 12.0),
+        },
+    );
+    let int_hit = HitData::new(int_parts.scrubber, 0.0, None, None);
+
+    // Hold Shift (0.1x fine precision) while dragging integer control -> still produces strict integer strings!
+    app.world_mut()
+        .resource_mut::<ButtonInput<KeyCode>>()
+        .press(KeyCode::ShiftLeft);
+    app.world_mut().trigger(PointerPress {
+        entity: int_parts.scrubber,
+        pointer: pointer.clone(),
+        button: PointerButton::Primary,
+        hit: int_hit.clone(),
+        count: 1,
+    });
+    app.world_mut().trigger(PointerDragStart {
+        entity: int_parts.scrubber,
+        pointer: pointer.clone(),
+        button: PointerButton::Primary,
+        hit: int_hit,
+    });
+    app.world_mut().trigger(PointerDrag {
+        entity: int_parts.scrubber,
+        pointer: pointer.clone(),
+        button: PointerButton::Primary,
+        delta: Vec2::new(43.0, 0.0),
+        distance: Vec2::new(43.0, 0.0),
+    });
+    app.world_mut().trigger(PointerDragEnd {
+        entity: int_parts.scrubber,
+        pointer: pointer.clone(),
+        button: PointerButton::Primary,
+        distance: Vec2::new(43.0, 0.0),
+    });
+    app.update();
+    app.world_mut()
+        .resource_mut::<ButtonInput<KeyCode>>()
+        .reset_all();
+
+    let (_, ref last_fmt, committed) = *app.world().resource::<RawLog>().changes.last().unwrap();
+    assert!(committed);
+    assert!(
+        !last_fmt.contains('.'),
+        "is_integer == true must never emit decimal fractions, got {last_fmt:?}"
+    );
+    assert_eq!(last_fmt, "12");
+
+    // Large 64-bit integer commit preserves exact integer string digits ("9007199254740993").
+    app.world_mut()
+        .resource_mut::<InputFocus>()
+        .set(int_parts.text_input, FocusCause::Navigated);
+    app.update();
+    app.world_mut()
+        .get_mut::<EditableText>(int_parts.text_input)
+        .unwrap()
+        .editor_mut()
+        .set_text("9007199254740993");
+    app.world_mut()
+        .resource_mut::<ButtonInput<KeyCode>>()
+        .press(KeyCode::Enter);
+    app.update();
+    app.world_mut()
+        .resource_mut::<ButtonInput<KeyCode>>()
+        .reset_all();
+    assert_eq!(
+        app.world().resource::<RawLog>().changes.last().unwrap().1,
+        "9007199254740993"
+    );
+
+    // 2. Raw spelling preservation ("300ms", "0.300s", "1.00") until active edit/drag!
+    app.world_mut().resource_mut::<RawLog>().changes.clear();
+    for (num_val, raw_spelling) in [(0.3, "300ms"), (0.3, "0.300s"), (1.0, "1.00")] {
+        let raw_props = PetalsScalarInputProps::from_number(num_val, true)
+            .with_raw_display_text(Some(raw_spelling.to_string()))
+            .with_soft_range(Some(0.0), Some(10.0))
+            .with_step(Some(0.1));
+        let raw_parts = spawn_scalar_input(app.world_mut(), root, raw_props.clone());
+        app.world_mut().entity_mut(raw_parts.root).observe(
+            |ev: On<ScalarValueChange>, mut log: ResMut<RawLog>| {
+                log.changes
+                    .push((ev.value, ev.formatted.clone(), ev.committed));
+            },
+        );
+        app.world_mut().entity_mut(raw_parts.root).observe(
+            |ev: On<ScalarEditCancelled>, mut log: ResMut<RawLog>| {
+                log.cancels.push(ev.restored_text.clone());
+            },
+        );
+        app.update();
+
+        // Initial render and repeated external syncs preserve `raw_spelling` verbatim.
+        assert_eq!(
+            app.world()
+                .get::<EditableText>(raw_parts.text_input)
+                .unwrap()
+                .value()
+                .to_string(),
+            raw_spelling
+        );
+        sync_scalar_input(app.world_mut(), raw_parts.root, &raw_props);
+        assert_eq!(
+            app.world()
+                .get::<EditableText>(raw_parts.text_input)
+                .unwrap()
+                .value()
+                .to_string(),
+            raw_spelling
+        );
+
+        // Focusing and blurring WITHOUT modifying text preserves `raw_spelling` & Valid state with 0 events!
+        app.world_mut()
+            .resource_mut::<InputFocus>()
+            .set(raw_parts.text_input, FocusCause::Navigated);
+        app.update();
+        app.world_mut().resource_mut::<InputFocus>().clear();
+        app.world_mut().trigger(FocusLost {
+            entity: raw_parts.text_input,
+        });
+        app.update();
+
+        assert_eq!(
+            app.world()
+                .get::<EditableText>(raw_parts.text_input)
+                .unwrap()
+                .value()
+                .to_string(),
+            raw_spelling
+        );
+        assert_eq!(
+            app.world()
+                .get::<ScalarInputConfig>(raw_parts.root)
+                .unwrap()
+                .validation,
+            ValidationState::Valid
+        );
+        assert!(app.world().resource::<RawLog>().changes.is_empty());
+        assert!(app.world().resource::<RawLog>().cancels.is_empty());
+    }
+
+    // Starting a drag on `"300ms"` (value = 0.3) and cancelling via Escape restores `"300ms"` verbatim!
+    let dur_props = PetalsScalarInputProps::from_number(0.3, true)
+        .with_raw_display_text(Some("300ms".into()))
+        .with_soft_range(Some(0.0), Some(10.0))
+        .with_step(Some(0.1));
+    let dur_parts = spawn_scalar_input(app.world_mut(), root, dur_props);
+    app.update();
+
+    let dur_hit = HitData::new(dur_parts.scrubber, 0.0, None, None);
+    app.world_mut().trigger(PointerPress {
+        entity: dur_parts.scrubber,
+        pointer: pointer.clone(),
+        button: PointerButton::Primary,
+        hit: dur_hit.clone(),
+        count: 1,
+    });
+    app.world_mut().trigger(PointerDragStart {
+        entity: dur_parts.scrubber,
+        pointer: pointer.clone(),
+        button: PointerButton::Primary,
+        hit: dur_hit,
+    });
+    app.world_mut().trigger(PointerDrag {
+        entity: dur_parts.scrubber,
+        pointer,
+        button: PointerButton::Primary,
+        delta: Vec2::new(7.0, 0.0), // +4px past 3px threshold -> +0.2 -> 0.5
+        distance: Vec2::new(7.0, 0.0),
+    });
+    app.update();
+    assert_eq!(
+        app.world()
+            .get::<EditableText>(dur_parts.text_input)
+            .unwrap()
+            .value()
+            .to_string(),
+        "0.5"
+    );
+
+    // Press Escape while scrubbing -> rolls back to `"300ms"` and ValidationState::Valid!
+    app.world_mut()
+        .resource_mut::<ButtonInput<KeyCode>>()
+        .press(KeyCode::Escape);
+    app.update();
+    app.world_mut()
+        .resource_mut::<ButtonInput<KeyCode>>()
+        .reset_all();
+    assert_eq!(
+        app.world()
+            .get::<EditableText>(dur_parts.text_input)
+            .unwrap()
+            .value()
+            .to_string(),
+        "300ms"
+    );
+    let dur_cfg = app
+        .world()
+        .get::<ScalarInputConfig>(dur_parts.root)
+        .unwrap();
+    assert_eq!(dur_cfg.raw_display_text.as_deref(), Some("300ms"));
+    assert_eq!(dur_cfg.validation, ValidationState::Valid);
+}
+
+#[test]
+fn color_panel_locked_channels_driver_pills_changed_mask_and_swatch_dot() {
+    use crate::{
+        COLOR_CHANNEL_MASK_A, COLOR_CHANNEL_MASK_B, COLOR_CHANNEL_MASK_G, COLOR_CHANNEL_MASK_R,
+        COLOR_CHANNEL_MASK_RGB, ColorChannelDriverBadge, ColorPanelChange, PetalsColorPanelProps,
+        PetalsColorPanelState, PetalsColorSwatchProps, PetalsScalarInput,
+        set_color_swatch_driven_channel, spawn_color_panel, spawn_color_swatch, sync_color_swatch,
+        try_commit_panel_hex,
+    };
+
+    #[derive(Resource, Default)]
+    struct MaskLog(Vec<([f32; 4], u8, bool)>);
+
+    let mut app = test_app();
+    app.init_resource::<MaskLog>();
+    let host = app.world_mut().spawn(Node::default()).id();
+    let palette = *app.world().resource::<PetalsPalette>();
+
+    // 1. PetalsColorSwatch purple corner driver indicator dot.
+    let swatch = spawn_color_swatch(
+        app.world_mut(),
+        host,
+        PetalsColorSwatchProps {
+            rgba: [1.0, 0.5, 0.25, 1.0],
+            has_alpha: true,
+            show_hex: true,
+            has_driven_channel: true,
+            ..default()
+        },
+    );
+    assert_eq!(
+        app.world().get::<Node>(swatch.driver_dot).unwrap().display,
+        Display::Flex
+    );
+    assert_eq!(
+        app.world()
+            .get::<BackgroundColor>(swatch.driver_dot)
+            .unwrap()
+            .0,
+        palette.driver_dot()
+    );
+    // Legacy 6-arg `sync_color_swatch` preserves `has_driven_channel: true`!
+    sync_color_swatch(
+        app.world_mut(),
+        swatch.root,
+        [0.4, 0.6, 0.8, 1.0],
+        true,
+        true,
+        false,
+    );
+    assert_eq!(
+        app.world().get::<Node>(swatch.driver_dot).unwrap().display,
+        Display::Flex
+    );
+    set_color_swatch_driven_channel(app.world_mut(), swatch.root, false);
+    assert_eq!(
+        app.world().get::<Node>(swatch.driver_dot).unwrap().display,
+        Display::None
+    );
+
+    // 2. Locked Alpha (`[None, None, None, Some("fadeAlpha")]`, e.g. `.tint(255, 128, 64, fadeAlpha)`):
+    //    Channel 3 scalar input AND Alpha slider are replaced by read-only purple `fx: fadeAlpha` pills,
+    //    and `changed_mask` NEVER sets bit 3 across HSV, Hue, channel scalar, Hex, Preset, or Before!
+    let alpha_locked = spawn_color_panel(
+        app.world_mut(),
+        host,
+        PetalsColorPanelProps {
+            rgba: [1.0, 128.0 / 255.0, 64.0 / 255.0, 0.75],
+            has_alpha: true,
+            is_byte_range: true,
+            locked_channels: [None, None, None, Some("fadeAlpha".into())],
+        },
+    );
+    app.world_mut().entity_mut(alpha_locked.root).observe(
+        |ev: On<ColorPanelChange>, mut log: ResMut<MaskLog>| {
+            log.0.push((ev.rgba, ev.changed_mask, ev.committed));
+        },
+    );
+    app.update();
+
+    // Unlocked RGB channels are PetalsScalarInputs; channel 3 & alpha_slider are purple driver pills!
+    for &ch_ent in alpha_locked.channel_inputs.iter().take(3) {
+        assert!(app.world().get::<PetalsScalarInput>(ch_ent).is_some());
+    }
+    assert!(
+        app.world()
+            .get::<PetalsScalarInput>(alpha_locked.channel_inputs[3])
+            .is_none()
+    );
+    for pill_ent in [alpha_locked.channel_inputs[3], alpha_locked.alpha_slider] {
+        let badge = app
+            .world()
+            .get::<ColorChannelDriverBadge>(pill_ent)
+            .expect("locked alpha pill badge");
+        assert_eq!(badge.channel, 3);
+        assert_eq!(badge.expression, "fadeAlpha");
+        assert_eq!(
+            app.world().get::<BackgroundColor>(pill_ent).unwrap().0,
+            palette.driver_surface()
+        );
+        let text_child = app.world().get::<Children>(pill_ent).unwrap()[0];
+        assert_eq!(
+            app.world().get::<Text>(text_child).unwrap().0,
+            "fx: fadeAlpha"
+        );
+    }
+
+    // (a) HSV plane drag & commit -> changed_mask == 0b0111 (bit 3 = 0).
+    app.world_mut().trigger(ValueChange {
+        source: alpha_locked.sv_plane,
+        value: Vec2::new(0.8, 0.9),
+        is_final: true,
+    });
+    app.update();
+
+    // (b) Hue slider change -> changed_mask == 0b0111 (bit 3 = 0).
+    app.world_mut().trigger(ValueChange::<f32> {
+        source: alpha_locked.hue_slider,
+        value: 200.0,
+        is_final: true,
+    });
+    app.update();
+
+    // (c) Unlocked R channel scalar edit -> changed_mask == 0b0001.
+    app.world_mut().trigger(crate::ScalarValueChange {
+        entity: alpha_locked.channel_inputs[0],
+        value: 64.0,
+        formatted: "64".to_string(),
+        committed: true,
+    });
+    app.update();
+
+    // (d) Hex edit attempting to set alpha to 0x10 ("#2080FF10") -> changed_mask == 0b0111, alpha stays 0.75!
+    app.world_mut()
+        .get_mut::<EditableText>(alpha_locked.hex_input)
+        .unwrap()
+        .editor_mut()
+        .set_text("#2080FF10");
+    assert!(try_commit_panel_hex(app.world_mut(), alpha_locked.root));
+    app.update();
+
+    // (e) Clicking transparent preset swatch `[0, 0, 0, 0]` (last child of presets_row) -> changed_mask == 0b0111, alpha stays 0.75!
+    let transparent_preset = *app
+        .world()
+        .get::<Children>(alpha_locked.presets_row)
+        .unwrap()
+        .last()
+        .unwrap();
+    app.world_mut().trigger(Activate {
+        entity: transparent_preset,
+    });
+    app.update();
+
+    // (f) Clicking "Before" swatch restore -> changed_mask == 0b0111!
+    app.world_mut().trigger(Activate {
+        entity: alpha_locked.before_button,
+    });
+    app.update();
+
+    let events = &app.world().resource::<MaskLog>().0;
+    assert_eq!(events.len(), 6);
+    for (idx, &(rgba, mask, committed)) in events.iter().enumerate() {
+        assert!(committed, "event {idx} should be committed");
+        assert_eq!(
+            mask & COLOR_CHANNEL_MASK_A,
+            0,
+            "event {idx} must NEVER set locked alpha bit (got mask {mask:#06b})"
+        );
+        assert!(
+            (rgba[3] - 0.75).abs() < 1e-6,
+            "event {idx} must preserve locked alpha preview 0.75, got {}",
+            rgba[3]
+        );
+    }
+    assert_eq!(events[0].1, COLOR_CHANNEL_MASK_RGB);
+    assert_eq!(events[1].1, COLOR_CHANNEL_MASK_RGB);
+    assert_eq!(events[2].1, COLOR_CHANNEL_MASK_R);
+    assert_eq!(events[3].1, COLOR_CHANNEL_MASK_RGB);
+    assert_eq!(events[4].1, COLOR_CHANNEL_MASK_RGB);
+    assert_eq!(events[5].1, COLOR_CHANNEL_MASK_RGB);
+
+    // 3. Partially locked RGB (`.tint(r, 128, b, a)` -> R, B, A locked; ONLY G unlocked!):
+    app.world_mut().resource_mut::<MaskLog>().0.clear();
+    let green_only = spawn_color_panel(
+        app.world_mut(),
+        host,
+        PetalsColorPanelProps {
+            rgba: [0.2, 0.5, 0.8, 0.9],
+            has_alpha: true,
+            is_byte_range: false,
+            locked_channels: [
+                Some("r".into()),
+                None,
+                Some("b".into()),
+                Some("a".into()),
+            ],
+        },
+    );
+    app.world_mut().entity_mut(green_only.root).observe(
+        |ev: On<ColorPanelChange>, mut log: ResMut<MaskLog>| {
+            log.0.push((ev.rgba, ev.changed_mask, ev.committed));
+        },
+    );
+    app.update();
+
+    assert!(
+        app.world()
+            .get::<ColorChannelDriverBadge>(green_only.channel_inputs[0])
+            .is_some()
+    );
+    assert!(
+        app.world()
+            .get::<PetalsScalarInput>(green_only.channel_inputs[1])
+            .is_some()
+    );
+    assert!(
+        app.world()
+            .get::<ColorChannelDriverBadge>(green_only.channel_inputs[2])
+            .is_some()
+    );
+    assert!(
+        app.world()
+            .get::<ColorChannelDriverBadge>(green_only.channel_inputs[3])
+            .is_some()
+    );
+
+    // HSV drag, Hue drag, Hex commit, Preset click, and Before restore all ONLY set COLOR_CHANNEL_MASK_G (`0b0010`)!
+    app.world_mut().trigger(ValueChange {
+        source: green_only.sv_plane,
+        value: Vec2::new(1.0, 1.0),
+        is_final: true,
+    });
+    app.update();
+    app.world_mut().trigger(ValueChange::<f32> {
+        source: green_only.hue_slider,
+        value: 120.0,
+        is_final: true,
+    });
+    app.update();
+    app.world_mut()
+        .get_mut::<EditableText>(green_only.hex_input)
+        .unwrap()
+        .editor_mut()
+        .set_text("#FF10CC40");
+    assert!(try_commit_panel_hex(app.world_mut(), green_only.root));
+    app.update();
+    let first_preset = app.world().get::<Children>(green_only.presets_row).unwrap()[0];
+    app.world_mut().trigger(Activate {
+        entity: first_preset,
+    });
+    app.update();
+    app.world_mut().trigger(Activate {
+        entity: green_only.before_button,
+    });
+    app.update();
+
+    let g_events = &app.world().resource::<MaskLog>().0;
+    assert_eq!(g_events.len(), 5);
+    for (idx, &(rgba, mask, _)) in g_events.iter().enumerate() {
+        assert_eq!(
+            mask, COLOR_CHANNEL_MASK_G,
+            "green-only panel event {idx} must strictly emit mask 0b0010, got {mask:#06b}"
+        );
+        assert_eq!(mask & (COLOR_CHANNEL_MASK_R | COLOR_CHANNEL_MASK_B | COLOR_CHANNEL_MASK_A), 0);
+        assert!((rgba[0] - 0.2).abs() < 1e-6);
+        assert!((rgba[2] - 0.8).abs() < 1e-6);
+        assert!((rgba[3] - 0.9).abs() < 1e-6);
+    }
+    assert!(
+        (app.world()
+            .get::<PetalsColorPanelState>(green_only.root)
+            .unwrap()
+            .rgba[1]
+            - 0.5)
+            .abs()
+            < 1e-6
+    );
+}
+
+#[test]
+fn form_row_override_indicator_inactive_dimmed_and_trailing_buttons() {
+    use crate::{
+        FORM_ROW_INACTIVE_OPACITY, FormRowConfig, FormRowDriverToggle, FormRowRevertButton,
+        FormRowState, PetalsScalarInputProps, ScalarValueChange, set_driver_toggle_active,
+        set_inactive_dimmed, set_override_indicator, spawn_driver_toggle_pill,
+        spawn_form_row_with_config, spawn_revert_button, spawn_scalar_input,
+    };
+    use bevy::{
+        picking::{
+            events::{PointerDrag, PointerDragEnd, PointerDragStart, PointerPress},
+            pointer::PointerButton,
+        },
+        text::FontWeight,
+    };
+
+    #[derive(Resource, Default)]
+    struct RowActions {
+        reverts: usize,
+        fx_toggles: usize,
+        scalar_commits: Vec<f64>,
+    }
+
+    let mut app = test_app();
+    app.init_resource::<RowActions>();
+    let root = app.world_mut().spawn(Node::default()).id();
+
+    let row = spawn_form_row_with_config(
+        app.world_mut(),
+        root,
+        FormRowConfig::new("Easing")
+            .with_description(Some("Transition curve"))
+            .with_trailing(true)
+            .with_override_indicator(true)
+            .with_inactive_dimmed(true),
+    );
+    let trailing = row.trailing.expect("trailing slot");
+    let revert_btn = spawn_revert_button(app.world_mut(), trailing, false);
+    let fx_btn = spawn_driver_toggle_pill(app.world_mut(), trailing, false, false);
+    let scalar = spawn_scalar_input(
+        app.world_mut(),
+        row.control,
+        PetalsScalarInputProps::new("10", false).with_step(Some(1.0)),
+    );
+
+    app.world_mut().entity_mut(revert_btn).observe(
+        |_: On<Activate>, mut log: ResMut<RowActions>| {
+            log.reverts += 1;
+        },
+    );
+    app.world_mut().entity_mut(fx_btn).observe(
+        |_: On<Activate>, mut log: ResMut<RowActions>| {
+            log.fx_toggles += 1;
+        },
+    );
+    app.world_mut().entity_mut(scalar.root).observe(
+        |ev: On<ScalarValueChange>, mut log: ResMut<RowActions>| {
+            if ev.committed {
+                log.scalar_commits.push(ev.value);
+            }
+        },
+    );
+
+    // Verify immediate pre-update AND post-update chrome state!
+    for pass in 0..2 {
+        if pass == 1 {
+            app.update();
+        }
+        assert_eq!(
+            *app.world().get::<FormRowState>(row.root).unwrap(),
+            FormRowState {
+                override_indicator: true,
+                inactive_dimmed: true,
+            }
+        );
+        let bar_node = app.world().get::<Node>(row.override_bar).unwrap();
+        assert_eq!(bar_node.display, Display::Flex);
+        assert_eq!(bar_node.width, px(2.0));
+        assert_eq!(
+            app.world().get::<TextFont>(row.label).unwrap().weight,
+            FontWeight::BOLD
+        );
+        let label_alpha = app.world().get::<TextColor>(row.label).unwrap().0.alpha();
+        assert!(
+            (label_alpha - FORM_ROW_INACTIVE_OPACITY).abs() < 1e-3,
+            "pass {pass}: inactive_dimmed label alpha should be ~0.55, got {label_alpha}"
+        );
+    }
+
+    // Crucial: `inactive_dimmed: true` MUST NOT block pointer or keyboard interaction on child controls!
+    assert!(app.world().get::<InteractionDisabled>(row.root).is_none());
+    assert!(app.world().get::<InteractionDisabled>(scalar.root).is_none());
+    let pointer = Pointer::new(
+        PointerId::Mouse,
+        Location {
+            target: NormalizedRenderTarget::None {
+                width: 400,
+                height: 300,
+            },
+            position: Vec2::new(30.0, 12.0),
+        },
+    );
+    let hit = HitData::new(scalar.scrubber, 0.0, None, None);
+    app.world_mut().trigger(PointerPress {
+        entity: scalar.scrubber,
+        pointer: pointer.clone(),
+        button: PointerButton::Primary,
+        hit: hit.clone(),
+        count: 1,
+    });
+    app.world_mut().trigger(PointerDragStart {
+        entity: scalar.scrubber,
+        pointer: pointer.clone(),
+        button: PointerButton::Primary,
+        hit,
+    });
+    app.world_mut().trigger(PointerDrag {
+        entity: scalar.scrubber,
+        pointer: pointer.clone(),
+        button: PointerButton::Primary,
+        delta: Vec2::new(9.0, 0.0), // +6px past 3px threshold -> +3 -> 13
+        distance: Vec2::new(9.0, 0.0),
+    });
+    app.world_mut().trigger(PointerDragEnd {
+        entity: scalar.scrubber,
+        pointer,
+        button: PointerButton::Primary,
+        distance: Vec2::new(9.0, 0.0),
+    });
+    app.update();
+    assert_eq!(app.world().resource::<RowActions>().scalar_commits, vec![13.0]);
+
+    // Trailing Revert (`↺`) and purple `fx` toggle pill activation & state transitions.
+    assert!(app.world().get::<FormRowRevertButton>(revert_btn).is_some());
+    assert_eq!(
+        *app.world().get::<FormRowDriverToggle>(fx_btn).unwrap(),
+        FormRowDriverToggle { active: false }
+    );
+    let palette = *app.world().resource::<PetalsPalette>();
+    assert_eq!(
+        app.world().get::<BackgroundColor>(fx_btn).unwrap().0,
+        palette.chip
+    );
+
+    set_driver_toggle_active(app.world_mut(), fx_btn, true);
+    assert_eq!(
+        *app.world().get::<FormRowDriverToggle>(fx_btn).unwrap(),
+        FormRowDriverToggle { active: true }
+    );
+    assert_eq!(
+        app.world().get::<BackgroundColor>(fx_btn).unwrap().0,
+        palette.driver_surface()
+    );
+    let fx_text_child = app.world().get::<Children>(fx_btn).unwrap()[0];
+    assert_eq!(app.world().get::<Text>(fx_text_child).unwrap().0, "fx");
+    assert_eq!(
+        app.world().get::<TextColor>(fx_text_child).unwrap().0,
+        palette.driver_text()
+    );
+
+    app.world_mut().trigger(Activate { entity: revert_btn });
+    app.world_mut().trigger(Activate { entity: fx_btn });
+    app.update();
+    assert_eq!(app.world().resource::<RowActions>().reverts, 1);
+    assert_eq!(app.world().resource::<RowActions>().fx_toggles, 1);
+
+    // Dynamic `set_override_indicator(..., false)` and `set_inactive_dimmed(..., false)` restore defaults!
+    set_override_indicator(app.world_mut(), row.root, false);
+    set_inactive_dimmed(app.world_mut(), row.root, false);
+    app.update();
+
+    assert_eq!(
+        app.world().get::<Node>(row.override_bar).unwrap().display,
+        Display::None
+    );
+    assert_eq!(
+        app.world().get::<TextFont>(row.label).unwrap().weight,
+        FontWeight::NORMAL
+    );
+    assert!(
+        (app.world().get::<TextColor>(row.label).unwrap().0.alpha() - 1.0).abs() < 1e-4,
+        "clearing inactive_dimmed must restore full 1.0 label opacity"
+    );
 }

@@ -170,11 +170,17 @@ pub enum ScalarEditMode {
 pub struct ScalarInputConfig {
     pub fallback_value: f64,
     pub allow_float: bool,
+    pub is_integer: bool,
     pub min: Option<f64>,
     pub max: Option<f64>,
+    pub soft_min: Option<f64>,
+    pub soft_max: Option<f64>,
+    pub hard_min: Option<f64>,
+    pub hard_max: Option<f64>,
     pub step: Option<f64>,
     pub min_decimals: u8,
     pub max_decimals: u8,
+    pub raw_display_text: Option<String>,
     pub prefix_accent: Option<Color>,
     pub validation: ValidationState,
     pub assigned: bool,
@@ -185,15 +191,145 @@ impl Default for ScalarInputConfig {
         Self {
             fallback_value: 0.0,
             allow_float: true,
+            is_integer: false,
             min: None,
             max: None,
+            soft_min: None,
+            soft_max: None,
+            hard_min: None,
+            hard_max: None,
             step: None,
             min_decimals: 0,
             max_decimals: DEFAULT_SCALAR_MAX_DECIMALS,
+            raw_display_text: None,
             prefix_accent: None,
             validation: ValidationState::Valid,
             assigned: true,
         }
+    }
+}
+
+impl ScalarInputConfig {
+    /// Returns `true` when this scalar control operates strictly on integers.
+    #[inline]
+    pub const fn effective_is_integer(&self) -> bool {
+        self.is_integer || !self.allow_float
+    }
+
+    /// Returns `true` when floating-point values are permitted.
+    #[inline]
+    pub const fn effective_allow_float(&self) -> bool {
+        !self.effective_is_integer()
+    }
+
+    #[inline]
+    const fn has_explicit_dual_bounds(&self) -> bool {
+        self.soft_min.is_some()
+            || self.soft_max.is_some()
+            || self.hard_min.is_some()
+            || self.hard_max.is_some()
+    }
+
+    /// Effective soft lower bound used during normal drag scrubbing.
+    #[inline]
+    pub const fn effective_soft_min(&self) -> Option<f64> {
+        if self.has_explicit_dual_bounds() {
+            self.soft_min
+        } else {
+            self.min
+        }
+    }
+
+    /// Effective soft upper bound used during normal drag scrubbing.
+    #[inline]
+    pub const fn effective_soft_max(&self) -> Option<f64> {
+        if self.has_explicit_dual_bounds() {
+            self.soft_max
+        } else {
+            self.max
+        }
+    }
+
+    /// Effective hard lower bound used for keyboard entry, validation, and absolute clamping.
+    #[inline]
+    pub const fn effective_hard_min(&self) -> Option<f64> {
+        if let Some(lo) = self.hard_min {
+            Some(lo)
+        } else if self.has_explicit_dual_bounds() {
+            None
+        } else {
+            self.min
+        }
+    }
+
+    /// Effective hard upper bound used for keyboard entry, validation, and absolute clamping.
+    #[inline]
+    pub const fn effective_hard_max(&self) -> Option<f64> {
+        if let Some(hi) = self.hard_max {
+            Some(hi)
+        } else if self.has_explicit_dual_bounds() {
+            None
+        } else {
+            self.max
+        }
+    }
+
+    /// Sets symmetric soft and hard bounds (`[min, max]`).
+    pub const fn with_range(mut self, min: Option<f64>, max: Option<f64>) -> Self {
+        self.min = min;
+        self.max = max;
+        self.soft_min = min;
+        self.soft_max = max;
+        self.hard_min = min;
+        self.hard_max = max;
+        self
+    }
+
+    /// Sets comfortable drag-scrubbing soft bounds (`[soft_min, soft_max]`).
+    pub const fn with_soft_range(mut self, soft_min: Option<f64>, soft_max: Option<f64>) -> Self {
+        self.soft_min = soft_min;
+        self.soft_max = soft_max;
+        self
+    }
+
+    /// Sets hard keyboard/clamping bounds (`[hard_min, hard_max]`).
+    pub const fn with_hard_range(mut self, hard_min: Option<f64>, hard_max: Option<f64>) -> Self {
+        self.hard_min = hard_min;
+        self.hard_max = hard_max;
+        self.min = hard_min;
+        self.max = hard_max;
+        self
+    }
+
+    /// Sets both soft drag bounds and hard clamping/validation bounds.
+    pub const fn with_bounds(
+        mut self,
+        soft_min: Option<f64>,
+        soft_max: Option<f64>,
+        hard_min: Option<f64>,
+        hard_max: Option<f64>,
+    ) -> Self {
+        self.soft_min = soft_min;
+        self.soft_max = soft_max;
+        self.hard_min = hard_min;
+        self.hard_max = hard_max;
+        self.min = hard_min;
+        self.max = hard_max;
+        self
+    }
+
+    /// Configures strict integer mode (`is_integer: true` disables decimal fractions).
+    pub const fn with_integer(mut self, is_integer: bool) -> Self {
+        self.is_integer = is_integer;
+        self.allow_float = !is_integer;
+        self
+    }
+
+    /// Preserves an initial verbatim display string (e.g. `"300ms"`, `"0.300s"`, `"1.00"`)
+    /// until the user actively edits or drags the control.
+    pub fn with_raw_display_text(mut self, raw_display_text: Option<String>) -> Self {
+        self.raw_display_text = raw_display_text;
+        self
     }
 }
 
@@ -203,6 +339,8 @@ pub struct ScalarDragState {
     pub mode: ScalarEditMode,
     pub drag_start_value: f64,
     pub pre_edit_text: String,
+    pub pre_edit_raw_display_text: Option<String>,
+    pub pre_edit_validation: ValidationState,
     pub accumulated_dx: f32,
     pub max_abs_dx: f32,
     pub value_offset: f64,
@@ -245,14 +383,27 @@ pub struct PetalsScalarInput;
 pub struct PetalsScalarInputProps {
     /// Initial raw text shown in the input (preserves exact draft spelling until scrubbed/edited).
     pub raw_text: String,
-    /// Fallback numeric value used if `raw_text` is empty or non-numeric when drag begins.
+    /// Optional explicit verbatim display spelling (e.g. `"300ms"`, `"0.300s"`, `"1.00"`)
+    /// preserved without reformatting until the user actively edits or drags the control.
+    pub raw_display_text: Option<String>,
+    /// Fallback numeric value used if `raw_text` is empty or carries unit suffixes when drag begins.
     pub value: f64,
     /// Whether floating-point values (decimals and scientific notation) are allowed.
     pub allow_float: bool,
-    /// Optional inclusive minimum bound.
+    /// When `true`, forces strict integer stepping, dragging, validation, and formatting without decimals.
+    pub is_integer: bool,
+    /// Optional legacy inclusive minimum bound (used when neither soft nor hard bounds are set).
     pub min: Option<f64>,
-    /// Optional inclusive maximum bound.
+    /// Optional legacy inclusive maximum bound (used when neither soft nor hard bounds are set).
     pub max: Option<f64>,
+    /// Optional comfortable lower bound for horizontal drag scrubbing.
+    pub soft_min: Option<f64>,
+    /// Optional comfortable upper bound for horizontal drag scrubbing.
+    pub soft_max: Option<f64>,
+    /// Optional hard lower bound for direct keyboard entry, validation, and absolute clamping.
+    pub hard_min: Option<f64>,
+    /// Optional hard upper bound for direct keyboard entry, validation, and absolute clamping.
+    pub hard_max: Option<f64>,
     /// Optional step quantum for drag scrubbing and Up/Down arrow stepping.
     pub step: Option<f64>,
     /// Minimum decimal places to retain when formatting float values (`0` -> `"1"`, `1` -> `"1.0"`).
@@ -282,10 +433,16 @@ impl Default for PetalsScalarInputProps {
     fn default() -> Self {
         Self {
             raw_text: "0".to_string(),
+            raw_display_text: None,
             value: 0.0,
             allow_float: true,
+            is_integer: false,
             min: None,
             max: None,
+            soft_min: None,
+            soft_max: None,
+            hard_min: None,
+            hard_max: None,
             step: None,
             min_decimals: 0,
             max_decimals: DEFAULT_SCALAR_MAX_DECIMALS,
@@ -305,12 +462,15 @@ impl PetalsScalarInputProps {
     /// Creates scalar props seeded from a raw draft string.
     pub fn new(raw_text: impl Into<String>, allow_float: bool) -> Self {
         let raw_text = raw_text.into();
-        let value = parse_scalar_text(&raw_text, true).unwrap_or(0.0);
+        let value = parse_scalar_text(&raw_text, true)
+            .or_else(|| parse_leading_scalar_number(&raw_text))
+            .unwrap_or(0.0);
         let assigned = !raw_text.trim().is_empty();
         Self {
             raw_text,
             value,
             allow_float,
+            is_integer: !allow_float,
             assigned,
             ..default()
         }
@@ -323,14 +483,109 @@ impl PetalsScalarInputProps {
             raw_text,
             value,
             allow_float,
+            is_integer: !allow_float,
             ..default()
         }
     }
 
+    /// Creates strict integer scalar props from an `i64` (preserving exact integer digits).
+    pub fn from_integer(value: i64) -> Self {
+        Self {
+            raw_text: value.to_string(),
+            value: value as f64,
+            allow_float: false,
+            is_integer: true,
+            ..default()
+        }
+    }
+
+    /// Sets symmetric soft and hard bounds (`[min, max]`, 100% backward-compatible).
     pub fn with_range(mut self, min: Option<f64>, max: Option<f64>) -> Self {
         self.min = min;
         self.max = max;
+        self.soft_min = min;
+        self.soft_max = max;
+        self.hard_min = min;
+        self.hard_max = max;
         self
+    }
+
+    /// Sets comfortable drag-scrubbing soft bounds (`[soft_min, soft_max]`).
+    pub const fn with_soft_range(mut self, soft_min: Option<f64>, soft_max: Option<f64>) -> Self {
+        self.soft_min = soft_min;
+        self.soft_max = soft_max;
+        self
+    }
+
+    /// Sets hard keyboard entry, validation, and clamping bounds (`[hard_min, hard_max]`).
+    pub const fn with_hard_range(mut self, hard_min: Option<f64>, hard_max: Option<f64>) -> Self {
+        self.hard_min = hard_min;
+        self.hard_max = hard_max;
+        self.min = hard_min;
+        self.max = hard_max;
+        self
+    }
+
+    /// Sets both soft drag bounds and hard keyboard/clamping bounds.
+    pub const fn with_bounds(
+        mut self,
+        soft_min: Option<f64>,
+        soft_max: Option<f64>,
+        hard_min: Option<f64>,
+        hard_max: Option<f64>,
+    ) -> Self {
+        self.soft_min = soft_min;
+        self.soft_max = soft_max;
+        self.hard_min = hard_min;
+        self.hard_max = hard_max;
+        self.min = hard_min;
+        self.max = hard_max;
+        self
+    }
+
+    /// Configures strict integer mode (`is_integer: true` disables decimal fractions).
+    pub const fn with_integer(mut self, is_integer: bool) -> Self {
+        self.is_integer = is_integer;
+        self.allow_float = !is_integer;
+        self
+    }
+
+    /// Sets an optional verbatim raw display string (e.g. `"300ms"`, `"0.300s"`, `"1.00"`)
+    /// preserved without reformatting until the user actively edits or drags the control.
+    pub fn with_raw_display_text(mut self, raw_display_text: Option<String>) -> Self {
+        if let Some(ref s) = raw_display_text {
+            self.assigned = !s.trim().is_empty();
+        }
+        self.raw_display_text = raw_display_text;
+        self
+    }
+
+    pub(crate) fn initial_display_text(&self) -> String {
+        self.raw_display_text
+            .clone()
+            .unwrap_or_else(|| self.raw_text.clone())
+    }
+
+    pub(crate) fn to_config(&self) -> ScalarInputConfig {
+        let is_int = self.is_integer || !self.allow_float;
+        ScalarInputConfig {
+            fallback_value: self.value,
+            allow_float: !is_int,
+            is_integer: is_int,
+            min: self.min,
+            max: self.max,
+            soft_min: self.soft_min,
+            soft_max: self.soft_max,
+            hard_min: self.hard_min,
+            hard_max: self.hard_max,
+            step: self.step,
+            min_decimals: self.min_decimals,
+            max_decimals: self.max_decimals,
+            raw_display_text: self.raw_display_text.clone(),
+            prefix_accent: self.prefix_accent,
+            validation: self.validation.clone(),
+            assigned: self.assigned,
+        }
     }
 
     pub fn with_step(mut self, step: Option<f64>) -> Self {
@@ -461,6 +716,41 @@ pub fn parse_scalar_text(raw: &str, allow_float: bool) -> Option<f64> {
     trimmed.parse::<f64>().ok().filter(|v| v.is_finite())
 }
 
+/// Extracts a leading finite numeric literal from a raw spelling with unit suffix
+/// (such as `"300ms"`, `"0.300s"`, `"50%"`, `"18deg"`), returning `None` if no valid number prefix exists.
+fn parse_leading_scalar_number(raw: &str) -> Option<f64> {
+    let trimmed = raw.trim();
+    let unit_trimmed = trimmed
+        .trim_end_matches(|c: char| c.is_ascii_alphabetic() || matches!(c, '%' | '°' | '×'))
+        .trim();
+    if unit_trimmed.is_empty() || unit_trimmed.len() == trimmed.len() {
+        return None;
+    }
+    unit_trimmed.parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
+fn resolve_drag_start_value(current_raw: &str, cfg: &ScalarInputConfig) -> f64 {
+    let trimmed = current_raw.trim();
+    if trimmed.is_empty() {
+        let mut base = cfg.fallback_value;
+        if let Some(lo) = cfg.effective_soft_min().or_else(|| cfg.effective_hard_min()) {
+            base = base.max(lo);
+        }
+        if let Some(hi) = cfg.effective_soft_max().or_else(|| cfg.effective_hard_max()) {
+            base = base.min(hi);
+        }
+        return base;
+    }
+    if cfg.raw_display_text.as_deref().map(str::trim) == Some(trimmed)
+        && parse_scalar_text(trimmed, true).is_none()
+    {
+        return cfg.fallback_value;
+    }
+    parse_scalar_text(trimmed, true)
+        .or_else(|| parse_leading_scalar_number(trimmed))
+        .unwrap_or(cfg.fallback_value)
+}
+
 /// Validates a raw scalar draft without mutating or reformatting the user's spelling.
 pub fn validate_scalar_text(
     raw: &str,
@@ -579,6 +869,40 @@ pub fn compute_scalar_drag_value(
     fine_precision: bool,
     max_decimals: u8,
 ) -> f64 {
+    compute_scalar_drag_value_with_bounds(
+        start_value,
+        value_offset,
+        allow_float,
+        min,
+        max,
+        min,
+        max,
+        step,
+        fine_precision,
+        max_decimals,
+    )
+}
+
+/// Computes the scrubbed numeric value with separate soft drag bounds (`[soft_min, soft_max]`)
+/// and hard clamping bounds (`[hard_min, hard_max]`).
+///
+/// Normal drag scrubbing clamps within `[soft_min, soft_max]`, **except** when `start_value`
+/// already started outside a soft bound (e.g. `1.5` when `soft = 0.0..=1.0, hard = 0.0..=4.0`),
+/// in which case starting to drag never snap-jumps back to the soft bound while always clamping
+/// unconditionally to `[hard_min, hard_max]`.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_scalar_drag_value_with_bounds(
+    start_value: f64,
+    value_offset: f64,
+    allow_float: bool,
+    soft_min: Option<f64>,
+    soft_max: Option<f64>,
+    hard_min: Option<f64>,
+    hard_max: Option<f64>,
+    step: Option<f64>,
+    fine_precision: bool,
+    max_decimals: u8,
+) -> f64 {
     let quantized_offset = if !allow_float {
         let q = step
             .filter(|s| s.is_finite() && *s >= 1.0)
@@ -600,11 +924,21 @@ pub fn compute_scalar_drag_value(
     if !allow_float {
         next = next.round();
     }
-    if let Some(lo) = min {
-        next = next.max(lo);
+    if let Some(s_lo) = soft_min
+        && start_value >= s_lo
+    {
+        next = next.max(s_lo);
     }
-    if let Some(hi) = max {
-        next = next.min(hi);
+    if let Some(s_hi) = soft_max
+        && start_value <= s_hi
+    {
+        next = next.min(s_hi);
+    }
+    if let Some(h_lo) = hard_min {
+        next = next.max(h_lo);
+    }
+    if let Some(h_hi) = hard_max {
+        next = next.min(h_hi);
     }
     clean_scalar_float(next, allow_float, max_decimals)
 }
@@ -627,7 +961,8 @@ impl PetalsScalarInput {
         let suffix_display = visible(props.suffix.is_some());
         let suffix_str = props.suffix.clone().unwrap_or_default();
 
-        let placeholder_display = visible(props.raw_text.is_empty() && !props.placeholder.is_empty());
+        let raw_seed = props.initial_display_text();
+        let placeholder_display = visible(raw_seed.is_empty() && !props.placeholder.is_empty());
         let placeholder_str = props.placeholder.clone();
 
         let font_path = if props.mono {
@@ -643,19 +978,7 @@ impl PetalsScalarInput {
             props.assigned,
             props.disabled,
         );
-        let config = ScalarInputConfig {
-            fallback_value: props.value,
-            allow_float: props.allow_float,
-            min: props.min,
-            max: props.max,
-            step: props.step,
-            min_decimals: props.min_decimals,
-            max_decimals: props.max_decimals,
-            prefix_accent: props.prefix_accent,
-            validation: props.validation,
-            assigned: props.assigned,
-        };
-        let raw_seed = props.raw_text;
+        let config = props.to_config();
         let is_disabled = props.disabled;
         let init_cursor = if is_disabled {
             SystemCursorIcon::NotAllowed
@@ -863,6 +1186,8 @@ pub fn spawn_scalar_input(
     let mut prefix_font = widget_font(world, false, SMALL_SIZE);
     prefix_font.weight = FontWeight::SEMIBOLD;
     let small_font = widget_font(world, false, SMALL_SIZE);
+    let initial_display = props.initial_display_text();
+    let config = props.to_config();
 
     let root = world
         .spawn((
@@ -887,18 +1212,7 @@ pub fn spawn_scalar_input(
                 ..default()
             },
             PetalsScalarInput,
-            ScalarInputConfig {
-                fallback_value: props.value,
-                allow_float: props.allow_float,
-                min: props.min,
-                max: props.max,
-                step: props.step,
-                min_decimals: props.min_decimals,
-                max_decimals: props.max_decimals,
-                prefix_accent: props.prefix_accent,
-                validation: props.validation,
-                assigned: props.assigned,
-            },
+            config,
             ScalarDragState::default(),
             PetalsThemeManaged,
             FocusWithinIndicator,
@@ -958,7 +1272,7 @@ pub fn spawn_scalar_input(
         Pickable::IGNORE,
     ));
 
-    let mut editable = EditableText::new(&props.raw_text);
+    let mut editable = EditableText::new(&initial_display);
     editable.allow_newlines = false;
     editable.visible_lines = Some(1.0);
 
@@ -1000,7 +1314,7 @@ pub fn spawn_scalar_input(
                 palette.input_text
             }),
             FieldSync {
-                last_committed: props.raw_text.clone(),
+                last_committed: initial_display.clone(),
                 pending_seed: None,
             },
             init_cursor.clone(),
@@ -1040,7 +1354,7 @@ pub fn spawn_scalar_input(
                 position_type: PositionType::Absolute,
                 left: px(2.0),
                 top: px(2.0),
-                display: visible(props.raw_text.is_empty() && !props.placeholder.is_empty()),
+                display: visible(initial_display.is_empty() && !props.placeholder.is_empty()),
                 ..default()
             },
             ScalarPlaceholderLabel,
@@ -1129,15 +1443,22 @@ pub fn sync_scalar_input(
     let active = is_scalar_input_active(world, scalar_root);
 
     if let Some(mut cfg) = world.get_mut::<ScalarInputConfig>(scalar_root) {
+        let is_int = props.is_integer || !props.allow_float;
         cfg.fallback_value = props.value;
-        cfg.allow_float = props.allow_float;
+        cfg.allow_float = !is_int;
+        cfg.is_integer = is_int;
         cfg.min = props.min;
         cfg.max = props.max;
+        cfg.soft_min = props.soft_min;
+        cfg.soft_max = props.soft_max;
+        cfg.hard_min = props.hard_min;
+        cfg.hard_max = props.hard_max;
         cfg.step = props.step;
         cfg.min_decimals = props.min_decimals;
         cfg.max_decimals = props.max_decimals;
         cfg.prefix_accent = props.prefix_accent;
         if !active {
+            cfg.raw_display_text = props.raw_display_text.clone();
             cfg.validation = props.validation.clone();
         }
         cfg.assigned = props.assigned;
@@ -1194,14 +1515,15 @@ pub fn sync_scalar_input(
     }
 
     if !active {
+        let display_seed = props.initial_display_text();
         if let Ok((mut editable, mut sync)) = world
             .entity_mut(parts.text_input)
             .get_components_mut::<(&mut EditableText, &mut FieldSync)>()
         {
-            seed_text_field(&mut editable, &mut sync, props.raw_text.clone());
+            seed_text_field(&mut editable, &mut sync, display_seed.clone());
         }
         if let Some(mut ph_node) = world.get_mut::<Node>(parts.placeholder) {
-            ph_node.display = visible(props.raw_text.is_empty() && !props.placeholder.is_empty());
+            ph_node.display = visible(display_seed.is_empty() && !props.placeholder.is_empty());
         }
     }
 
@@ -1392,6 +1714,7 @@ fn on_scrubber_press(
     press.propagate(false);
     if press.count >= 2 {
         enter_keyboard_edit_mode(
+            cfg,
             &mut drag,
             &mut editable,
             parts,
@@ -1401,13 +1724,13 @@ fn on_scrubber_press(
         return;
     }
     let current_raw = editable.value().to_string();
-    let base_val = parse_scalar_text(&current_raw, true)
-        .or_else(|| cfg.min)
-        .unwrap_or(cfg.fallback_value);
+    let base_val = resolve_drag_start_value(&current_raw, cfg);
 
     drag.mode = ScalarEditMode::PressPending;
     drag.drag_start_value = base_val;
     drag.pre_edit_text = current_raw;
+    drag.pre_edit_raw_display_text = cfg.raw_display_text.clone();
+    drag.pre_edit_validation = cfg.validation.clone();
     drag.accumulated_dx = 0.0;
     drag.max_abs_dx = 0.0;
     drag.value_offset = 0.0;
@@ -1498,29 +1821,42 @@ fn on_scrubber_drag(
         return;
     };
 
+    let allow_float = cfg.effective_allow_float();
+    let soft_min = cfg.effective_soft_min();
+    let soft_max = cfg.effective_soft_max();
+    let hard_min = cfg.effective_hard_min();
+    let hard_max = cfg.effective_hard_max();
     let (shift, coarse) = modifier_flags(keys.as_deref());
     let mult = scalar_modifier_multiplier(shift, coarse);
-    let unit_step = effective_scalar_unit_step(cfg.allow_float, cfg.min, cfg.max, cfg.step);
+    let unit_step = effective_scalar_unit_step(
+        allow_float,
+        soft_min.or(hard_min),
+        soft_max.or(hard_max),
+        cfg.step,
+    );
     let step_per_px = unit_step / PIXELS_PER_UNIT_STEP;
     drag.value_offset += (effective_dx as f64) * step_per_px * mult;
 
-    let scrubbed = compute_scalar_drag_value(
+    let scrubbed = compute_scalar_drag_value_with_bounds(
         drag.drag_start_value,
         drag.value_offset,
-        cfg.allow_float,
-        cfg.min,
-        cfg.max,
+        allow_float,
+        soft_min,
+        soft_max,
+        hard_min,
+        hard_max,
         cfg.step,
         shift && !coarse,
         cfg.max_decimals,
     );
     let formatted = format_scalar_value(
         scrubbed,
-        cfg.allow_float,
+        allow_float,
         cfg.min_decimals,
         cfg.max_decimals,
     );
 
+    cfg.raw_display_text = None;
     cfg.validation = ValidationState::Valid;
     cfg.fallback_value = scrubbed;
     cfg.assigned = true;
@@ -1565,23 +1901,27 @@ fn on_scrubber_drag_end(
     }
     if drag.mode == ScalarEditMode::Scrubbing {
         drag_end.propagate(false);
+        let allow_float = cfg.effective_allow_float();
         let (shift, coarse) = modifier_flags(keys.as_deref());
-        let final_val = compute_scalar_drag_value(
+        let final_val = compute_scalar_drag_value_with_bounds(
             drag.drag_start_value,
             drag.value_offset,
-            cfg.allow_float,
-            cfg.min,
-            cfg.max,
+            allow_float,
+            cfg.effective_soft_min(),
+            cfg.effective_soft_max(),
+            cfg.effective_hard_min(),
+            cfg.effective_hard_max(),
             cfg.step,
             shift && !coarse,
             cfg.max_decimals,
         );
         let formatted = format_scalar_value(
             final_val,
-            cfg.allow_float,
+            allow_float,
             cfg.min_decimals,
             cfg.max_decimals,
         );
+        cfg.raw_display_text = None;
         cfg.validation = ValidationState::Valid;
         cfg.fallback_value = final_val;
         if let Ok((mut editable, mut sync)) = q_texts.get_mut(parts.text_input) {
@@ -1638,23 +1978,27 @@ fn on_scrubber_release(
         ScalarEditMode::Scrubbing => {
             // Finalize scrub if PointerRelease arrived without PointerDragEnd.
             release.propagate(false);
+            let allow_float = cfg.effective_allow_float();
             let (shift, coarse) = modifier_flags(keys.as_deref());
-            let final_val = compute_scalar_drag_value(
+            let final_val = compute_scalar_drag_value_with_bounds(
                 drag.drag_start_value,
                 drag.value_offset,
-                cfg.allow_float,
-                cfg.min,
-                cfg.max,
+                allow_float,
+                cfg.effective_soft_min(),
+                cfg.effective_soft_max(),
+                cfg.effective_hard_min(),
+                cfg.effective_hard_max(),
                 cfg.step,
                 shift && !coarse,
                 cfg.max_decimals,
             );
             let formatted = format_scalar_value(
                 final_val,
-                cfg.allow_float,
+                allow_float,
                 cfg.min_decimals,
                 cfg.max_decimals,
             );
+            cfg.raw_display_text = None;
             cfg.validation = ValidationState::Valid;
             cfg.fallback_value = final_val;
             seed_text_field(&mut editable, &mut sync, formatted.clone());
@@ -1671,6 +2015,7 @@ fn on_scrubber_release(
             release.propagate(false);
             if drag.max_abs_dx < DRAG_THRESHOLD_PX {
                 enter_keyboard_edit_mode(
+                    &cfg,
                     &mut drag,
                     &mut editable,
                     parts,
@@ -1708,7 +2053,8 @@ fn on_scrubber_drag_cancel(
         if let Ok((mut editable, mut sync)) = q_texts.get_mut(parts.text_input) {
             seed_text_field(&mut editable, &mut sync, restored.clone());
         }
-        cfg.validation = validate_scalar_text(&restored, cfg.allow_float, cfg.min, cfg.max);
+        cfg.raw_display_text = drag.pre_edit_raw_display_text.clone();
+        cfg.validation = restore_pre_edit_validation(&restored, &cfg, &drag.pre_edit_validation);
         cfg.fallback_value = drag.drag_start_value;
         drag.mode = ScalarEditMode::Idle;
         commands.trigger(ScalarEditCancelled {
@@ -1720,7 +2066,26 @@ fn on_scrubber_drag_cancel(
     }
 }
 
+fn restore_pre_edit_validation(
+    restored: &str,
+    cfg: &ScalarInputConfig,
+    pre_edit_validation: &ValidationState,
+) -> ValidationState {
+    if cfg.raw_display_text.as_deref() == Some(restored)
+        || parse_leading_scalar_number(restored).is_some()
+    {
+        return pre_edit_validation.clone();
+    }
+    validate_scalar_text(
+        restored.trim(),
+        cfg.effective_allow_float(),
+        cfg.effective_hard_min(),
+        cfg.effective_hard_max(),
+    )
+}
+
 fn enter_keyboard_edit_mode(
+    cfg: &ScalarInputConfig,
     drag: &mut ScalarDragState,
     editable: &mut EditableText,
     parts: &PetalsScalarParts,
@@ -1729,6 +2094,8 @@ fn enter_keyboard_edit_mode(
 ) {
     drag.mode = ScalarEditMode::Editing;
     drag.pre_edit_text = editable.value().to_string();
+    drag.pre_edit_raw_display_text = cfg.raw_display_text.clone();
+    drag.pre_edit_validation = cfg.validation.clone();
     drag.cancel_pending = false;
 
     commands.entity(parts.scrubber).insert(Pickable::IGNORE);
@@ -1772,6 +2139,7 @@ fn on_scalar_focus_gained(
     q_parents: Query<&ChildOf>,
     mut q_roots: Query<(
         &PetalsScalarParts,
+        &ScalarInputConfig,
         &mut ScalarDragState,
         Has<InteractionDisabled>,
     )>,
@@ -1783,7 +2151,7 @@ fn on_scalar_focus_gained(
     let Ok(&ChildOf(root)) = q_parents.get(text_ent) else {
         return;
     };
-    let Ok((parts, mut drag, root_disabled)) = q_roots.get_mut(root) else {
+    let Ok((parts, cfg, mut drag, root_disabled)) = q_roots.get_mut(root) else {
         return;
     };
     let Ok((editable, text_disabled)) = q_texts.get(text_ent) else {
@@ -1798,6 +2166,8 @@ fn on_scalar_focus_gained(
     if drag.mode != ScalarEditMode::Scrubbing && drag.mode != ScalarEditMode::Editing {
         drag.mode = ScalarEditMode::Editing;
         drag.pre_edit_text = editable.value().to_string();
+        drag.pre_edit_raw_display_text = cfg.raw_display_text.clone();
+        drag.pre_edit_validation = cfg.validation.clone();
         drag.cancel_pending = false;
         commands.entity(parts.scrubber).insert(Pickable::IGNORE);
         commands.entity(parts.text_input).insert((
@@ -1964,6 +2334,8 @@ fn on_scalar_focused_key(
                 // Keep `pre_edit_text` synced to the newly committed arrow-stepped value so a
                 // subsequent Escape or blur preserves the committed step.
                 drag.pre_edit_text = editable.value().to_string();
+                drag.pre_edit_raw_display_text = None;
+                drag.pre_edit_validation = ValidationState::Valid;
                 key_ev.propagate(false);
             }
         }
@@ -2010,6 +2382,8 @@ fn sync_scalar_keyboard_and_focus_system(
             // Programmatic focus or Tab navigation without FocusGained observer firing yet.
             drag.mode = ScalarEditMode::Editing;
             drag.pre_edit_text = editable.value().to_string();
+            drag.pre_edit_raw_display_text = cfg.raw_display_text.clone();
+            drag.pre_edit_validation = cfg.validation.clone();
             drag.cancel_pending = false;
             commands.entity(parts.scrubber).insert(Pickable::IGNORE);
             commands.entity(parts.text_input).insert((
@@ -2047,8 +2421,9 @@ fn sync_scalar_keyboard_and_focus_system(
                 }
                 let restored = drag.pre_edit_text.clone();
                 seed_text_field(&mut editable, &mut sync, restored.clone());
+                cfg.raw_display_text = drag.pre_edit_raw_display_text.clone();
                 cfg.validation =
-                    validate_scalar_text(&restored, cfg.allow_float, cfg.min, cfg.max);
+                    restore_pre_edit_validation(&restored, &cfg, &drag.pre_edit_validation);
                 cfg.fallback_value = drag.drag_start_value;
                 drag.mode = ScalarEditMode::Idle;
                 commands.trigger(ScalarEditCancelled {
@@ -2119,6 +2494,8 @@ fn sync_scalar_keyboard_and_focus_system(
                 &mut commands,
             ) {
                 drag.pre_edit_text = editable.value().to_string();
+                drag.pre_edit_raw_display_text = None;
+                drag.pre_edit_validation = ValidationState::Valid;
             }
         } else if k.just_pressed(KeyCode::ArrowDown)
             && !handled_via_focused.contains(&KeyCode::ArrowDown)
@@ -2134,6 +2511,8 @@ fn sync_scalar_keyboard_and_focus_system(
                 &mut commands,
             ) {
                 drag.pre_edit_text = editable.value().to_string();
+                drag.pre_edit_raw_display_text = None;
+                drag.pre_edit_validation = ValidationState::Valid;
             }
         }
     }
@@ -2153,13 +2532,44 @@ fn commit_keyboard_edit_if_valid(
 ) -> bool {
     let raw = editable.value().to_string();
     let trimmed = raw.trim().to_string();
-    let validation = validate_scalar_text(&trimmed, cfg.allow_float, cfg.min, cfg.max);
+
+    // Until the user actively edits the control, preserve `raw_display_text` / unedited spelling
+    // verbatim (e.g. `"300ms"`, `"0.300s"`, `"1.00"`) without premature reformatting or errors.
+    if !explicit_enter && raw == drag.pre_edit_text {
+        exit_keyboard_edit_mode(drag, parts, disabled, commands);
+        return true;
+    }
+    if explicit_enter
+        && raw == drag.pre_edit_text
+        && (cfg.raw_display_text.as_deref() == Some(raw.as_str())
+            || parse_leading_scalar_number(&trimmed).is_some())
+    {
+        exit_keyboard_edit_mode(drag, parts, disabled, commands);
+        return true;
+    }
+
+    let allow_float = cfg.effective_allow_float();
+    let hard_min = cfg.effective_hard_min();
+    let hard_max = cfg.effective_hard_max();
+    let validation = validate_scalar_text(&trimmed, allow_float, hard_min, hard_max);
     cfg.validation = validation.clone();
 
     if validation == ValidationState::Valid
-        && let Some(parsed) = parse_scalar_text(&trimmed, cfg.allow_float)
+        && let Some(mut parsed) = parse_scalar_text(&trimmed, allow_float)
     {
+        if let Some(lo) = hard_min {
+            parsed = parsed.max(lo);
+        }
+        if let Some(hi) = hard_max {
+            parsed = parsed.min(hi);
+        }
+        if !allow_float {
+            parsed = parsed.round();
+        }
         let changed = trimmed != drag.pre_edit_text;
+        if changed {
+            cfg.raw_display_text = None;
+        }
         cfg.fallback_value = parsed;
         cfg.assigned = !trimmed.is_empty();
         if raw != trimmed {
@@ -2168,6 +2578,8 @@ fn commit_keyboard_edit_if_valid(
             sync.last_committed.clone_from(&trimmed);
         }
         drag.pre_edit_text.clone_from(&trimmed);
+        drag.pre_edit_raw_display_text = cfg.raw_display_text.clone();
+        drag.pre_edit_validation = ValidationState::Valid;
         exit_keyboard_edit_mode(drag, parts, disabled, commands);
         if changed || explicit_enter {
             commands.trigger(ScalarValueChange {
@@ -2185,8 +2597,11 @@ fn commit_keyboard_edit_if_valid(
             let restored = drag.pre_edit_text.clone();
             let draft_changed = raw != restored;
             seed_text_field(editable, sync, restored.clone());
-            cfg.validation = validate_scalar_text(&restored, cfg.allow_float, cfg.min, cfg.max);
-            if let Some(prev_num) = parse_scalar_text(&restored, cfg.allow_float) {
+            cfg.raw_display_text = drag.pre_edit_raw_display_text.clone();
+            cfg.validation = restore_pre_edit_validation(&restored, cfg, &drag.pre_edit_validation);
+            if let Some(prev_num) = parse_scalar_text(&restored, allow_float)
+                .or_else(|| parse_leading_scalar_number(&restored))
+            {
                 cfg.fallback_value = prev_num;
             }
             cfg.assigned = !restored.trim().is_empty();
@@ -2217,7 +2632,8 @@ fn cancel_keyboard_edit(
     let restored = drag.pre_edit_text.clone();
     drag.cancel_pending = true;
     seed_text_field(editable, sync, restored.clone());
-    cfg.validation = validate_scalar_text(&restored, cfg.allow_float, cfg.min, cfg.max);
+    cfg.raw_display_text = drag.pre_edit_raw_display_text.clone();
+    cfg.validation = restore_pre_edit_validation(&restored, cfg, &drag.pre_edit_validation);
     cfg.assigned = !restored.trim().is_empty();
     exit_keyboard_edit_mode(drag, parts, disabled, commands);
     if let Some(f) = focus
@@ -2241,23 +2657,42 @@ fn step_scalar_by_arrow(
     commands: &mut Commands,
 ) -> bool {
     let current_raw = editable.value().to_string();
-    let Some(current) = parse_scalar_text(&current_raw, cfg.allow_float) else {
+    let allow_float = cfg.effective_allow_float();
+    let Some(current) = parse_scalar_text(&current_raw, allow_float).or_else(|| {
+        if cfg.raw_display_text.as_deref() == Some(current_raw.as_str()) {
+            Some(cfg.fallback_value)
+        } else {
+            parse_leading_scalar_number(&current_raw)
+        }
+    }) else {
         return false;
     };
+    let hard_min = cfg.effective_hard_min();
+    let hard_max = cfg.effective_hard_max();
+    let soft_min = cfg.effective_soft_min();
+    let soft_max = cfg.effective_soft_max();
     let (shift, coarse) = modifier_flags(keys);
     let mult = scalar_modifier_multiplier(shift, coarse);
-    let step = effective_scalar_unit_step(cfg.allow_float, cfg.min, cfg.max, cfg.step);
-    let next = compute_scalar_drag_value(
+    let step = effective_scalar_unit_step(
+        allow_float,
+        soft_min.or(hard_min),
+        soft_max.or(hard_max),
+        cfg.step,
+    );
+    let next = compute_scalar_drag_value_with_bounds(
         current,
         direction * step * mult,
-        cfg.allow_float,
-        cfg.min,
-        cfg.max,
+        allow_float,
+        hard_min,
+        hard_max,
+        hard_min,
+        hard_max,
         cfg.step,
         shift && !coarse,
         cfg.max_decimals,
     );
-    let formatted = format_scalar_value(next, cfg.allow_float, cfg.min_decimals, cfg.max_decimals);
+    let formatted = format_scalar_value(next, allow_float, cfg.min_decimals, cfg.max_decimals);
+    cfg.raw_display_text = None;
     cfg.validation = ValidationState::Valid;
     cfg.fallback_value = next;
     cfg.assigned = true;
@@ -2311,7 +2746,12 @@ fn on_scalar_text_edited(
     }
     sync.last_committed.clone_from(&current);
 
-    let validation = validate_scalar_text(current.trim(), cfg.allow_float, cfg.min, cfg.max);
+    let validation = validate_scalar_text(
+        current.trim(),
+        cfg.effective_allow_float(),
+        cfg.effective_hard_min(),
+        cfg.effective_hard_max(),
+    );
     cfg.validation = validation.clone();
     cfg.assigned = !current.trim().is_empty();
     commands.trigger(ScalarDraftChanged {
