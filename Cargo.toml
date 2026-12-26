@@ -12,6 +12,7 @@ members = [
     "crates/hiraku_ipc",
     "crates/hiraku_lsp",
     "crates/hiraku_petals",
+    "crates/hiraku_schema",
     "crates/hiraku_script",
     "crates/hiraku_script_derive",
     "crates/hiraku_sprite3d",
@@ -74,6 +75,10 @@ version = "0.4.4"
 
 [workspace.dependencies.hiraku-petals]
 path = "crates/hiraku_petals"
+version = "0.4.4"
+
+[workspace.dependencies.hiraku-schema]
+path = "crates/hiraku_schema"
 version = "0.4.4"
 
 [workspace.dependencies.hiraku-codec]

@@ -1,0 +1,927 @@
+use hiraku_schema::{
+    ArgProjection, AssetKind, CURRENT_SCHEMA_VERSION, CallableKey, CallableRole, CatalogDomain,
+    ColorEncoding, ConditionExpr, ConditionValue, DurationSyntax, EmptyContainerPolicy,
+    EnumSchema, EnumSchemaRef, EnumVariantSchema, ExpressionMode, FluentCardinality,
+    FluentModifierSchema, InvocationSchema, InvocationVariantSchema, LayoutHint, NumericContract,
+    NumericLiteral, NumericPolicy, NumericRange, ParamDecl, ParamId, ParamNames, ParameterOmission,
+    PluginSchemaBundle, PreviewCapability, ProjectedProperty, PropertyLiteral, PropertySchema,
+    PropertySubType, PropertyUnit, QuickPickSpec, RecordSemantics, RelativePathSegment,
+    RelativePropPath, ScalarKind, ScopedCatalogQuery, ScriptDomain, SignatureKey, StageElementKind,
+    StructFieldSchema, StructSchema, StructSchemaRef, TruthValue, UiMeta, UnionMemberSchema,
+    ValueDomain, eval_condition,
+};
+use indexmap::IndexMap;
+
+fn make_param(
+    index: u16,
+    rust_ident: &str,
+    external_label: &str,
+    display_label: &str,
+    type_name: &str,
+    domain: ValueDomain,
+    omission: ParameterOmission,
+) -> ParamDecl {
+    ParamDecl {
+        id: ParamId(index),
+        names: ParamNames::new(rust_ident, external_label, display_label),
+        type_name: type_name.to_owned(),
+        domain,
+        omission,
+        expression_modes: vec![ExpressionMode::Immediate],
+        is_trailing_callable: false,
+    }
+}
+
+#[test]
+fn numeric_policy_validates_step_finiteness_soft_hard_and_runtime_contracts() {
+    // Valid dual-tier policy matching `sound.rs` real 0.0..=1.0 runtime gain contract.
+    let valid_gain = NumericPolicy::with_contract(
+        NumericRange {
+            soft_min: Some(0.0),
+            soft_max: Some(0.8),
+            hard_min: Some(0.0),
+            hard_max: Some(1.0),
+            step: 0.01,
+            precision: Some(2),
+            unit: PropertyUnit::Multiplier,
+        },
+        NumericContract::bounded(0.0, 1.0),
+    );
+    assert!(valid_gain.validate().is_ok());
+
+    // Astra §2.2 counterexample 1: authoring hard_max 4.0 violates sound.rs runtime 0.0..=1.0.
+    let overbroad_gain = NumericPolicy::with_contract(
+        NumericRange {
+            soft_min: Some(0.0),
+            soft_max: Some(1.0),
+            hard_min: Some(0.0),
+            hard_max: Some(4.0),
+            step: 0.01,
+            precision: Some(2),
+            unit: PropertyUnit::Multiplier,
+        },
+        NumericContract::bounded(0.0, 1.0),
+    );
+    assert!(
+        overbroad_gain
+            .validate()
+            .unwrap_err()
+            .message
+            .contains("violates runtime_contract max")
+    );
+
+    // Astra §2.2 counterexample 2: colorGrade contrast hard 0.0..=2.0 violates -1.0..=1.0.
+    let overbroad_contrast = NumericPolicy::with_contract(
+        NumericRange {
+            soft_min: Some(0.0),
+            soft_max: Some(1.0),
+            hard_min: Some(0.0),
+            hard_max: Some(2.0),
+            step: 0.01,
+            precision: Some(2),
+            unit: PropertyUnit::None,
+        },
+        NumericContract::bounded(-1.0, 1.0),
+    );
+    assert!(overbroad_contrast.validate().is_err());
+
+    // Unbounded hard_min (`None`) cannot satisfy a lower-bounded runtime contract (`0.0`).
+    let unbounded_hard = NumericPolicy::with_contract(
+        NumericRange {
+            soft_min: Some(0.0),
+            soft_max: Some(1.0),
+            hard_min: None,
+            hard_max: Some(1.0),
+            step: 0.1,
+            precision: None,
+            unit: PropertyUnit::None,
+        },
+        NumericContract::bounded(0.0, 1.0),
+    );
+    assert!(
+        unbounded_hard
+            .validate()
+            .unwrap_err()
+            .message
+            .contains("unbounded")
+    );
+
+    // Invalid steps (`0`, negative, NaN, Inf).
+    for bad_step in [0.0, -0.0, -0.05, f64::NAN, f64::INFINITY] {
+        let range = NumericRange {
+            soft_min: Some(0.0),
+            soft_max: Some(1.0),
+            hard_min: Some(0.0),
+            hard_max: Some(1.0),
+            step: bad_step,
+            precision: None,
+            unit: PropertyUnit::None,
+        };
+        assert!(range.validate().is_err(), "step {bad_step} must fail");
+    }
+
+    // Non-finite bounds & inverted intervals & soft escaping hard.
+    let base = NumericRange {
+        soft_min: Some(0.0),
+        soft_max: Some(1.0),
+        hard_min: Some(0.0),
+        hard_max: Some(1.0),
+        step: 0.1,
+        precision: None,
+        unit: PropertyUnit::None,
+    };
+    assert!(NumericRange { soft_min: Some(f64::NAN), ..base }.validate().is_err());
+    assert!(NumericRange { hard_max: Some(f64::INFINITY), ..base }.validate().is_err());
+    assert!(NumericRange { soft_min: Some(2.0), soft_max: Some(1.0), ..base }.validate().is_err());
+    assert!(NumericRange { hard_min: Some(2.0), hard_max: Some(1.0), ..base }.validate().is_err());
+    assert!(NumericRange { soft_min: Some(-0.5), ..base }.validate().is_err());
+    assert!(NumericRange { soft_max: Some(1.5), ..base }.validate().is_err());
+    assert!(
+        NumericRange {
+            soft_min: Some(2.0),
+            soft_max: None,
+            hard_min: Some(0.0),
+            hard_max: Some(1.0),
+            ..base
+        }
+        .validate()
+        .is_err()
+    );
+
+    // Integer domains reject fractional steps or non-zero decimal precision (§6.2).
+    let mut int_prop = PropertySchema::new("red", ValueDomain::Int);
+    int_prop.numeric = Some(NumericPolicy::authoring_only(NumericRange {
+        soft_min: Some(0.0),
+        soft_max: Some(255.0),
+        hard_min: Some(0.0),
+        hard_max: Some(255.0),
+        step: 0.5,
+        precision: None,
+        unit: PropertyUnit::None,
+    }));
+    assert!(int_prop.validate().is_err());
+
+    int_prop.numeric = Some(NumericPolicy::authoring_only(NumericRange {
+        soft_min: Some(0.0),
+        soft_max: Some(255.0),
+        hard_min: Some(0.0),
+        hard_max: Some(255.0),
+        step: 1.0,
+        precision: Some(2),
+        unit: PropertyUnit::None,
+    }));
+    assert!(int_prop.validate().is_err());
+
+    int_prop.numeric = Some(NumericPolicy::with_contract(
+        NumericRange {
+            soft_min: Some(0.0),
+            soft_max: Some(255.0),
+            hard_min: Some(0.0),
+            hard_max: Some(255.0),
+            step: 1.0,
+            precision: Some(0),
+            unit: PropertyUnit::None,
+        },
+        NumericContract::bounded(0.0, 255.0),
+    ));
+    assert!(int_prop.validate().is_ok());
+}
+
+#[test]
+fn three_valued_condition_evaluator_handles_driven_unknowns_and_128bit_integers() {
+    let time_path = RelativePropPath::from("../time");
+    assert_eq!(
+        time_path.segments().collect::<Vec<_>>(),
+        vec![RelativePathSegment::Parent, RelativePathSegment::Named("time")]
+    );
+
+    let easing_active = ConditionExpr::Gt(time_path.clone(), NumericLiteral::DurationMs(0.0));
+    let time_is_set = ConditionExpr::IsSet(time_path.clone());
+
+    // 1. Driven `.time(dynamicDuration)` -> value comparison is Unknown, but IsSet is True!
+    let driven_env = |path: &RelativePropPath| {
+        assert_eq!(path, &time_path);
+        ConditionValue::driven()
+    };
+    let active_outcome = eval_condition(&easing_active, &driven_env);
+    assert_eq!(active_outcome, TruthValue::Unknown);
+    assert!(active_outcome.is_visible_by_default());
+    assert_eq!(eval_condition(&time_is_set, &driven_env), TruthValue::True);
+
+    // 2. Unset `.time` with effective default 0ms -> Gt(0) is False, IsSet is False.
+    let unset_zero = |_: &RelativePropPath| {
+        ConditionValue::unset_with_default(PropertyLiteral::duration_ms(0.0))
+    };
+    assert_eq!(eval_condition(&easing_active, &unset_zero), TruthValue::False);
+    assert_eq!(eval_condition(&time_is_set, &unset_zero), TruthValue::False);
+
+    // 3. Kleene K3 short-circuiting: `False && Unknown == False`, `True || Unknown == True`, `!Unknown == Unknown`.
+    let hdr_eq_true = ConditionExpr::Eq("../hdr".into(), PropertyLiteral::bool(true));
+    let mode_variant = ConditionExpr::VariantIs("../blendSpace".into(), "srgb".into());
+    let combined_and = ConditionExpr::And(vec![hdr_eq_true.clone(), easing_active.clone()]);
+    let combined_or = ConditionExpr::Or(vec![mode_variant.clone(), easing_active.clone()]);
+    let negated_unknown = ConditionExpr::Not(Box::new(easing_active.clone()));
+
+    let mixed_env = |path: &RelativePropPath| match path.as_str() {
+        "../hdr" => ConditionValue::Known(PropertyLiteral::bool(false)),
+        "../blendSpace" => ConditionValue::Known(PropertyLiteral::unit_enum("srgb")),
+        "../time" => ConditionValue::driven(),
+        _ => ConditionValue::unset(),
+    };
+    assert_eq!(eval_condition(&combined_and, &mixed_env), TruthValue::False);
+    assert_eq!(eval_condition(&combined_or, &mixed_env), TruthValue::True);
+    assert_eq!(eval_condition(&negated_unknown, &mixed_env), TruthValue::Unknown);
+
+    // 4. Exact integer comparisons above 2^53 where `f64` would collide (`9007199254740993 == 9007199254740992` in f64!).
+    let two_pow_53 = 9_007_199_254_740_992_i64;
+    let two_pow_53_plus_1 = 9_007_199_254_740_993_i64;
+    assert_eq!(two_pow_53 as f64, two_pow_53_plus_1 as f64);
+
+    let gt_large = ConditionExpr::Gt("seed".into(), NumericLiteral::Int(two_pow_53));
+    let eq_large = ConditionExpr::Eq("seed".into(), PropertyLiteral::int(two_pow_53));
+    let ne_large = ConditionExpr::Ne("seed".into(), PropertyLiteral::int(two_pow_53));
+    let large_env =
+        |_: &RelativePropPath| ConditionValue::Known(PropertyLiteral::int(two_pow_53_plus_1));
+    assert_eq!(eval_condition(&gt_large, &large_env), TruthValue::True);
+    assert_eq!(eval_condition(&eq_large, &large_env), TruthValue::False);
+    assert_eq!(eval_condition(&ne_large, &large_env), TruthValue::True);
+
+    // Cross-sign u64::MAX > i64::MAX exact comparison.
+    let gt_i64_max = ConditionExpr::Gt("uid".into(), NumericLiteral::Int(i64::MAX));
+    let u64_env = |_: &RelativePropPath| ConditionValue::Known(PropertyLiteral::uint(u64::MAX));
+    assert_eq!(eval_condition(&gt_i64_max, &u64_env), TruthValue::True);
+}
+
+#[test]
+fn formal_param_id_projections_enforce_coverage_disjointness_and_callable_rules() {
+    // `ActorBuilder::colorGrade(red, green, blue, alpha, brightness = 0.0, contrast = 0.0)`
+    // 6 physical parameters -> 3 logical projected Inspector properties.
+    let params = vec![
+        make_param(0, "red", "red", "Red", "Int", ValueDomain::Int, ParameterOmission::Required),
+        make_param(1, "green", "green", "Green", "Int", ValueDomain::Int, ParameterOmission::Required),
+        make_param(2, "blue", "blue", "Blue", "Int", ValueDomain::Int, ParameterOmission::Required),
+        make_param(3, "alpha", "alpha", "Alpha", "Int", ValueDomain::Int, ParameterOmission::Required),
+        make_param(
+            4,
+            "brightness",
+            "brightness",
+            "Brightness",
+            "Float",
+            ValueDomain::Float,
+            ParameterOmission::DefaultConst(PropertyLiteral::float(0.0)),
+        ),
+        make_param(
+            5,
+            "contrast",
+            "contrast",
+            "Contrast",
+            "Float",
+            ValueDomain::Float,
+            ParameterOmission::DefaultConst(PropertyLiteral::float(0.0)),
+        ),
+    ];
+
+    let mut tint_prop = PropertySchema::new("tint", ValueDomain::Color);
+    tint_prop.subtype = PropertySubType::ColorSrgb {
+        alpha: true,
+        encoding: ColorEncoding::Byte255,
+    };
+
+    let mut variant = InvocationVariantSchema {
+        signature: SignatureKey::from("colorGrade(Int,Int,Int,Int,Float,Float)"),
+        params,
+        projections: vec![
+            ProjectedProperty::new(
+                ArgProjection::composite_slice(
+                    ParamId(0),
+                    [("R", 255.0), ("G", 255.0), ("B", 255.0), ("A", 255.0)],
+                ),
+                tint_prop,
+            ),
+            ProjectedProperty::new(
+                ArgProjection::single(ParamId(4)),
+                PropertySchema::new("brightness", ValueDomain::Float),
+            ),
+        ],
+        return_type: "ActorBuilder".into(),
+        doc: None,
+    };
+
+    // Valid partial projection passes `validate()`, but `validate_complete_coverage()` flags `ParamId(5)`.
+    assert!(variant.validate().is_ok());
+    assert!(!variant.has_complete_param_coverage());
+    assert_eq!(variant.unprojected_value_params(), vec![ParamId(5)]);
+    assert!(variant.validate_complete_coverage().is_err());
+
+    // Adding `ParamId(5)` achieves 100% coverage with 3 logical properties.
+    variant.projections.push(ProjectedProperty::new(
+        ArgProjection::single(ParamId(5)),
+        PropertySchema::new("contrast", ValueDomain::Float),
+    ));
+    assert_eq!(variant.logical_property_count(), 3);
+    assert!(variant.has_complete_param_coverage());
+    assert!(variant.validate_complete_coverage().is_ok());
+
+    // Overlapping projection claiming `ParamId(2)` again must fail validation.
+    let mut overlapping = variant.clone();
+    overlapping.projections.push(ProjectedProperty::new(
+        ArgProjection::single(ParamId(2)),
+        PropertySchema::new("duplicateBlue", ValueDomain::Int),
+    ));
+    assert!(
+        overlapping
+            .validate()
+            .unwrap_err()
+            .message
+            .contains("multiple projections")
+    );
+
+    // Trailing callable body exception (§4.4): allowed as required final parameter after defaulted
+    // parameter, excluded from value-projection coverage, and forbidden as a projection target.
+    let mut body_param = make_param(
+        1,
+        "body",
+        "body",
+        "Body",
+        "() -> Unit",
+        ValueDomain::String,
+        ParameterOmission::Required,
+    );
+    body_param.is_trailing_callable = true;
+
+    let scoped_variant = InvocationVariantSchema {
+        signature: SignatureKey::from("withInput(InputPatch,()->Unit)"),
+        params: vec![
+            make_param(
+                0,
+                "patch",
+                "patch",
+                "Patch",
+                "InputPatch",
+                ValueDomain::Struct("InputPatch".into()),
+                ParameterOmission::DefaultConst(PropertyLiteral::Record(IndexMap::new())),
+            ),
+            body_param.clone(),
+        ],
+        projections: vec![ProjectedProperty::new(
+            ArgProjection::record_expand(ParamId(0), "InputPatch"),
+            PropertySchema::new("patch", ValueDomain::Struct("InputPatch".into())),
+        )],
+        return_type: "Unit".into(),
+        doc: None,
+    };
+    assert!(scoped_variant.validate_complete_coverage().is_ok());
+
+    // Attempting to project the trailing callable body must fail.
+    let mut bad_body_proj = scoped_variant.clone();
+    bad_body_proj.projections.push(ProjectedProperty::new(
+        ArgProjection::single(ParamId(1)),
+        PropertySchema::new("body", ValueDomain::String),
+    ));
+    assert!(bad_body_proj.validate().is_err());
+
+    // Non-callable required parameter after a defaulted parameter must fail (§4.4).
+    let illegal_middle_default = InvocationVariantSchema {
+        signature: SignatureKey::from("bad(Int,Int)"),
+        params: vec![
+            make_param(
+                0,
+                "a",
+                "a",
+                "A",
+                "Int",
+                ValueDomain::Int,
+                ParameterOmission::DefaultConst(PropertyLiteral::int(1)),
+            ),
+            make_param(
+                1,
+                "b",
+                "b",
+                "B",
+                "Int",
+                ValueDomain::Int,
+                ParameterOmission::Required,
+            ),
+        ],
+        projections: Vec::new(),
+        return_type: "Unit".into(),
+        doc: None,
+    };
+    assert!(
+        illegal_middle_default
+            .validate()
+            .unwrap_err()
+            .message
+            .contains("cannot follow an omittable parameter")
+    );
+}
+
+#[test]
+fn large_i64_u64_precision_and_none_vs_null_roundtrip_across_json_hson_and_bhson() {
+    let tricky_integers = [
+        NumericLiteral::Int(9_007_199_254_740_993),  // 2^53 + 1
+        NumericLiteral::Int(-9_007_199_254_740_993), // -(2^53 + 1)
+        NumericLiteral::Int(i64::MIN),
+        NumericLiteral::Int(i64::MAX),
+        NumericLiteral::UInt(u64::MAX),
+    ];
+
+    assert_eq!(tricky_integers[0].as_f64_exact(), None);
+    assert_eq!(
+        tricky_integers[0].as_i64_exact(),
+        Some(9_007_199_254_740_993)
+    );
+    assert_eq!(tricky_integers[4].as_u64_exact(), Some(u64::MAX));
+
+    let vector_lit = PropertyLiteral::Vector(tricky_integers.to_vec());
+
+    // JSON roundtrip
+    let json = serde_json::to_string(&vector_lit).expect("json encode");
+    let from_json: PropertyLiteral = serde_json::from_str(&json).expect("json decode");
+    assert_eq!(from_json, vector_lit);
+
+    // HSON text roundtrip
+    let hson = hiraku_hson::to_string(&vector_lit).expect("hson encode");
+    let from_hson: PropertyLiteral = hiraku_hson::from_str(&hson).expect("hson decode");
+    assert_eq!(from_hson, vector_lit);
+
+    // BHSON binary roundtrip
+    let bhson = hiraku_hson::bhson::to_vec(&vector_lit).expect("bhson encode");
+    let from_bhson: PropertyLiteral =
+        hiraku_hson::bhson::from_slice(&bhson).expect("bhson decode");
+    assert_eq!(from_bhson, vector_lit);
+
+    // Invariant 5 (§11): `None` (absent seed) vs `Some(PropertyLiteral::Null)` (explicit null seed)
+    // must never alias in JSON, HSON, or BHSON.
+    let meta_absent = UiMeta {
+        label: "Clip".into(),
+        suggested_value: None,
+        ..UiMeta::default()
+    };
+    let meta_null = UiMeta {
+        label: "Clip".into(),
+        suggested_value: Some(PropertyLiteral::Null),
+        ..UiMeta::default()
+    };
+    assert_ne!(meta_absent, meta_null);
+
+    for (expected, name) in [(&meta_absent, "absent"), (&meta_null, "explicit_null")] {
+        let j: UiMeta =
+            serde_json::from_str(&serde_json::to_string(expected).unwrap()).expect(name);
+        let h: UiMeta =
+            hiraku_hson::from_str(&hiraku_hson::to_string(expected).unwrap()).expect(name);
+        let b: UiMeta =
+            hiraku_hson::bhson::from_slice(&hiraku_hson::bhson::to_vec(expected).unwrap())
+                .expect(name);
+        assert_eq!(&j, expected, "{name} JSON");
+        assert_eq!(&h, expected, "{name} HSON");
+        assert_eq!(&b, expected, "{name} BHSON");
+    }
+}
+
+#[test]
+fn full_plugin_schema_bundle_validates_and_roundtrips_json_hson_bhson() {
+    let mut bundle = PluginSchemaBundle::new("hiraku.core.preview", "0.4.4");
+    bundle.required_host_capabilities = vec!["story.stage".into(), "ui.reactive".into()];
+
+    // 1. Enums: unit enum (`Easing`) and payload constructor enum (`UiOffset`: `.abs(x, y)` | `.rel(x, y)`).
+    let easing_enum = EnumSchema {
+        id: EnumSchemaRef::from("Easing"),
+        public_name: "Easing".into(),
+        domain: ScriptDomain::Story,
+        module: None,
+        doc: Some("Transition interpolation curve.".into()),
+        variants: vec![
+            EnumVariantSchema::unit("linear", "Linear"),
+            EnumVariantSchema::unit("quadOut", "Quad Out"),
+        ],
+    };
+    let mut abs_x = PropertySchema::new("x", ValueDomain::Float);
+    abs_x.subtype = PropertySubType::Pixel;
+    let mut abs_y = PropertySchema::new("y", ValueDomain::Float);
+    abs_y.subtype = PropertySubType::Pixel;
+    let ui_offset_enum = EnumSchema {
+        id: EnumSchemaRef::from("UiOffset"),
+        public_name: "UiOffset".into(),
+        domain: ScriptDomain::Ui,
+        module: Some("ui".into()),
+        doc: None,
+        variants: vec![EnumVariantSchema {
+            name: "abs".into(),
+            label: "Abs (px)".into(),
+            doc: None,
+            payload: vec![abs_x, abs_y],
+        }],
+    };
+    bundle.enums.insert(easing_enum.id.clone(), easing_enum);
+    bundle
+        .enums
+        .insert(ui_offset_enum.id.clone(), ui_offset_enum);
+
+    // 2. Structs (§5.5 P0): `InputPatch` (`SparseMerge`) vs `InputPermissions` (`ReplaceWithDefaults` + `Preserve`).
+    let permissions_struct = StructSchema {
+        id: StructSchemaRef::from("InputPermissions"),
+        public_name: "InputPermissions".into(),
+        domain: ScriptDomain::Story,
+        module: Some("story".into()),
+        doc: None,
+        semantics: RecordSemantics::ReplaceWithDefaults,
+        empty_container_policy: EmptyContainerPolicy::Preserve,
+        fields: vec![StructFieldSchema {
+            name: "advance".into(),
+            property: PropertySchema::new("advance", ValueDomain::Bool),
+            required: false,
+            default_const: Some(PropertyLiteral::bool(true)),
+        }],
+    };
+
+    let mut perms_prop = PropertySchema::new(
+        "permissions",
+        ValueDomain::Struct(StructSchemaRef::from("InputPermissions")),
+    );
+    perms_prop.empty_container_policy = EmptyContainerPolicy::Preserve;
+
+    let mut enabled_prop = PropertySchema::new("enabled", ValueDomain::Optional(Box::new(
+        PropertySchema::new("enabledInner", ValueDomain::Bool),
+    )));
+    enabled_prop.meta.allow_driver = true;
+    enabled_prop.meta.expression_modes = vec![ExpressionMode::Immediate];
+
+    let input_patch_struct = StructSchema {
+        id: StructSchemaRef::from("InputPatch"),
+        public_name: "InputPatch".into(),
+        domain: ScriptDomain::Story,
+        module: Some("story".into()),
+        doc: None,
+        semantics: RecordSemantics::SparseMerge,
+        empty_container_policy: EmptyContainerPolicy::Preserve,
+        fields: vec![
+            StructFieldSchema {
+                name: "enabled".into(),
+                property: enabled_prop,
+                required: false,
+                default_const: None,
+            },
+            StructFieldSchema {
+                name: "permissions".into(),
+                property: perms_prop,
+                required: false,
+                default_const: None,
+            },
+        ],
+    };
+    bundle
+        .structs
+        .insert(permissions_struct.id.clone(), permissions_struct);
+    bundle
+        .structs
+        .insert(input_patch_struct.id.clone(), input_patch_struct);
+
+    // 3. Invocation with distinct overloads, Union (`Point | ActorSlot`), ScopedCatalog, and FluentModifiers.
+    let mut actor_id_prop = PropertySchema::new("name", ValueDomain::String);
+    actor_id_prop.subtype = PropertySubType::CatalogSymbol(CatalogDomain::CharacterId);
+    actor_id_prop.meta = UiMeta {
+        label: "Character".into(),
+        placeholder: Some("character_id".into()),
+        layout: LayoutHint::StandardRow,
+        preview: PreviewCapability::LiveOverride,
+        ..UiMeta::default()
+    };
+
+    let mut pose_prop = PropertySchema::new("pose", ValueDomain::String);
+    pose_prop.subtype = PropertySubType::ScopedCatalog(ScopedCatalogQuery::CharacterPose {
+        actor_source: RelativePropPath::from("../name"),
+    });
+
+    let pose_modifier = FluentModifierSchema {
+        method_name: "pose".into(),
+        receiver_type: "ActorBuilder".into(),
+        return_type: "ActorBuilder".into(),
+        label: "Poses".into(),
+        group: Some("Character".into()),
+        doc: Some("Appends a character pose.".into()),
+        pinned: true,
+        cardinality: FluentCardinality::OrderedList,
+        order: 10,
+        is_terminal: false,
+        is_statement_commit: false,
+        preview: PreviewCapability::LiveOverride,
+        visible_when: None,
+        enabled_when: None,
+        active_when: None,
+        overloads: vec![InvocationVariantSchema {
+            signature: SignatureKey::from("ActorBuilder::pose(String)"),
+            params: vec![make_param(
+                0,
+                "value",
+                "value",
+                "Pose",
+                "String",
+                ValueDomain::String,
+                ParameterOmission::Required,
+            )],
+            projections: vec![ProjectedProperty::new(
+                ArgProjection::single(ParamId(0)),
+                pose_prop,
+            )],
+            return_type: "ActorBuilder".into(),
+            doc: None,
+        }],
+    };
+
+    let at_union_domain = ValueDomain::Union {
+        members: vec![
+            UnionMemberSchema {
+                member_id: "point2d".into(),
+                label: "Point (x, y)".into(),
+                schema: PropertySchema {
+                    id: "point".into(),
+                    domain: ValueDomain::VecN {
+                        dim: 2,
+                        scalar: ScalarKind::Float,
+                    },
+                    subtype: PropertySubType::Vec2Position,
+                    numeric: None,
+                    empty_container_policy: EmptyContainerPolicy::Preserve,
+                    meta: UiMeta::default(),
+                },
+            },
+            UnionMemberSchema {
+                member_id: "slot".into(),
+                label: "Stage Slot".into(),
+                schema: PropertySchema {
+                    id: "slot".into(),
+                    domain: ValueDomain::String,
+                    subtype: PropertySubType::ScopedCatalog(ScopedCatalogQuery::StageElement {
+                        stage_source: "../stage".into(),
+                        element_kind: StageElementKind::Anchor,
+                    }),
+                    numeric: None,
+                    empty_container_policy: EmptyContainerPolicy::Preserve,
+                    meta: UiMeta::default(),
+                },
+            },
+        ],
+    };
+
+    let mut time_prop = PropertySchema::new("duration", ValueDomain::Float);
+    time_prop.subtype = PropertySubType::DurationSec {
+        literal_syntax: DurationSyntax::HksSuffixed,
+    };
+    // Suggested UI seed `300ms` (distinct from semantic `ParameterOmission::Required` on `.time(d)`!).
+    time_prop.meta.suggested_value = Some(PropertyLiteral::duration_ms(300.0));
+    time_prop.meta.quick_picks = vec![QuickPickSpec {
+        label: "300ms".into(),
+        value: PropertyLiteral::duration_ms(300.0),
+        badge: None,
+    }];
+
+    let at_modifier = FluentModifierSchema {
+        method_name: "at".into(),
+        receiver_type: "ActorBuilder".into(),
+        return_type: "ActorBuilder".into(),
+        label: "Position".into(),
+        group: Some("Transform".into()),
+        doc: None,
+        pinned: true,
+        cardinality: FluentCardinality::Singleton,
+        order: 20,
+        is_terminal: false,
+        is_statement_commit: false,
+        preview: PreviewCapability::LiveOverride,
+        visible_when: None,
+        enabled_when: None,
+        active_when: None,
+        overloads: vec![InvocationVariantSchema {
+            signature: SignatureKey::from("ActorBuilder::at(Point|ActorSlot)"),
+            params: vec![make_param(
+                0,
+                "target",
+                "target",
+                "Position",
+                "Point | ActorSlot",
+                at_union_domain.clone(),
+                ParameterOmission::Required,
+            )],
+            projections: vec![ProjectedProperty::new(
+                ArgProjection::single(ParamId(0)),
+                PropertySchema::new("position", at_union_domain),
+            )],
+            return_type: "ActorBuilder".into(),
+            doc: None,
+        }],
+    };
+
+    let time_modifier = FluentModifierSchema {
+        method_name: "time".into(),
+        receiver_type: "ActorBuilder".into(),
+        return_type: "ActorBuilder".into(),
+        label: "Duration".into(),
+        group: Some("Timing".into()),
+        doc: None,
+        pinned: true,
+        cardinality: FluentCardinality::Singleton,
+        order: 60,
+        is_terminal: false,
+        is_statement_commit: false,
+        preview: PreviewCapability::LocalOnly,
+        visible_when: None,
+        enabled_when: None,
+        active_when: None,
+        overloads: vec![InvocationVariantSchema {
+            signature: SignatureKey::from("ActorBuilder::time(Duration)"),
+            params: vec![make_param(
+                0,
+                "duration",
+                "duration",
+                "Duration",
+                "Duration",
+                ValueDomain::Float,
+                ParameterOmission::Required,
+            )],
+            projections: vec![ProjectedProperty::new(
+                ArgProjection::single(ParamId(0)),
+                time_prop,
+            )],
+            return_type: "ActorBuilder".into(),
+            doc: None,
+        }],
+    };
+
+    let easing_modifier = FluentModifierSchema {
+        method_name: "easing".into(),
+        receiver_type: "ActorBuilder".into(),
+        return_type: "ActorBuilder".into(),
+        label: "Easing".into(),
+        group: Some("Timing".into()),
+        doc: None,
+        pinned: false,
+        cardinality: FluentCardinality::Singleton,
+        order: 62,
+        is_terminal: false,
+        is_statement_commit: false,
+        preview: PreviewCapability::LocalOnly,
+        visible_when: None,
+        enabled_when: None,
+        active_when: Some(ConditionExpr::Gt(
+            "../time".into(),
+            NumericLiteral::DurationMs(0.0),
+        )),
+        overloads: vec![InvocationVariantSchema {
+            signature: SignatureKey::from("ActorBuilder::easing(Easing)"),
+            params: vec![make_param(
+                0,
+                "easing",
+                "easing",
+                "Easing",
+                "Easing",
+                ValueDomain::Enum("Easing".into()),
+                ParameterOmission::Required,
+            )],
+            projections: vec![ProjectedProperty::new(
+                ArgProjection::single(ParamId(0)),
+                {
+                    let mut p = PropertySchema::new("easing", ValueDomain::Enum("Easing".into()));
+                    p.subtype = PropertySubType::Easing;
+                    p
+                },
+            )],
+            return_type: "ActorBuilder".into(),
+            doc: None,
+        }],
+    };
+
+    let char_invocation = InvocationSchema {
+        callable: CallableKey::global(ScriptDomain::Story, "char"),
+        display_name: "Character".into(),
+        category: Some("Character".into()),
+        icon: Some("user".into()),
+        doc: Some("Targets a character actor on stage.".into()),
+        role: CallableRole::Ordinary,
+        is_awaitable: true,
+        is_statement_commit: true,
+        preview: PreviewCapability::LiveOverride,
+        overloads: vec![InvocationVariantSchema {
+            signature: SignatureKey::from("char(String)"),
+            params: vec![make_param(
+                0,
+                "name",
+                "name",
+                "Character",
+                "String",
+                ValueDomain::String,
+                ParameterOmission::Required,
+            )],
+            projections: vec![ProjectedProperty::new(
+                ArgProjection::single(ParamId(0)),
+                actor_id_prop,
+            )],
+            return_type: "Actor".into(),
+            doc: None,
+        }],
+        fluent_modifiers: vec![pose_modifier, at_modifier, time_modifier, easing_modifier],
+    };
+
+    // Also include a Data/asset property with `AssetPath`, `ColorLinear`, `List`, and `Map`.
+    let mut bg_prop = PropertySchema::new("texture", ValueDomain::String);
+    bg_prop.subtype = PropertySubType::AssetPath(AssetKind::Texture);
+    let mut hdr_light = PropertySchema::new("lightColor", ValueDomain::Color);
+    hdr_light.subtype = PropertySubType::ColorLinear {
+        alpha: false,
+        hdr: true,
+        encoding: ColorEncoding::Float01,
+    };
+    let voice_volumes = PropertySchema::new(
+        "characterVoiceVolumes",
+        ValueDomain::Map {
+            key_subtype: PropertySubType::CatalogSymbol(CatalogDomain::CharacterId),
+            value: Box::new({
+                let mut v = PropertySchema::new("volume", ValueDomain::Float);
+                v.subtype = PropertySubType::Factor;
+                v
+            }),
+        },
+    );
+    let tag_list = PropertySchema::new(
+        "tags",
+        ValueDomain::List {
+            item: Box::new(PropertySchema::new("tag", ValueDomain::String)),
+            min_len: Some(0),
+            max_len: Some(32),
+        },
+    );
+    let settings_struct = StructSchema {
+        id: StructSchemaRef::from("DataSettings"),
+        public_name: "DataSettings".into(),
+        domain: ScriptDomain::Data,
+        module: None,
+        doc: None,
+        semantics: RecordSemantics::Complete,
+        empty_container_policy: EmptyContainerPolicy::PruneIfEquivalentToAbsent,
+        fields: vec![
+            StructFieldSchema {
+                name: "defaultBg".into(),
+                property: bg_prop,
+                required: false,
+                default_const: None,
+            },
+            StructFieldSchema {
+                name: "keyLight".into(),
+                property: hdr_light,
+                required: true,
+                default_const: Some(PropertyLiteral::Vector(vec![
+                    NumericLiteral::Float(1.0),
+                    NumericLiteral::Float(0.95),
+                    NumericLiteral::Float(0.9),
+                ])),
+            },
+            StructFieldSchema {
+                name: "characterVoiceVolumes".into(),
+                property: voice_volumes,
+                required: false,
+                default_const: None,
+            },
+            StructFieldSchema {
+                name: "tags".into(),
+                property: tag_list,
+                required: false,
+                default_const: None,
+            },
+        ],
+    };
+    bundle
+        .structs
+        .insert(settings_struct.id.clone(), settings_struct);
+    bundle.invocations.push(char_invocation);
+
+    assert_eq!(bundle.schema_version, CURRENT_SCHEMA_VERSION);
+    bundle
+        .validate_self_contained()
+        .expect("complete bundle must validate as self-contained");
+
+    // JSON roundtrip
+    let json_text = serde_json::to_string_pretty(&bundle).expect("bundle to JSON");
+    let json_back: PluginSchemaBundle =
+        serde_json::from_str(&json_text).expect("bundle from JSON");
+    assert_eq!(json_back, bundle);
+
+    // HSON roundtrip + spanned parse check on emitted HSON
+    let hson_text = bundle.to_hson_string().expect("bundle to HSON");
+    let spanned_bundle =
+        hiraku_hson::parse_spanned(&hson_text).expect("emitted HSON must parse_spanned");
+    assert!(spanned_bundle.as_map().unwrap().contains_key("invocations"));
+    let hson_back = PluginSchemaBundle::from_hson_str(&hson_text).expect("bundle from HSON");
+    assert_eq!(hson_back, bundle);
+
+    // BHSON roundtrip
+    let bhson_bytes = bundle.to_bhson_vec().expect("bundle to BHSON");
+    let bhson_back =
+        PluginSchemaBundle::from_bhson_slice(&bhson_bytes).expect("bundle from BHSON");
+    assert_eq!(bhson_back, bundle);
+
+    // External host reference check: `validate()` allows host enum refs, `validate_self_contained()` flags missing refs.
+    let mut external_ref_bundle = bundle.clone();
+    external_ref_bundle.enums.shift_remove(&EnumSchemaRef::from("Easing"));
+    assert!(external_ref_bundle.validate().is_ok());
+    assert!(external_ref_bundle.validate_self_contained().is_err());
+}

@@ -10,8 +10,11 @@ pub mod limits;
 pub mod span;
 
 pub use hson::{
-    HsonError, HsonMap, HsonValue, from_slice, from_str, from_value, parse, to_string, to_value,
-    to_vec,
+    HsonCommentKind, HsonCommentSpan, HsonError, HsonKeyStyle, HsonMap, HsonPathSegment,
+    HsonSeqStyle, HsonSpanIndex, HsonStringStyle, HsonValue, SpannedHsonDocument,
+    SpannedHsonElement, SpannedHsonEntry, SpannedHsonKind, SpannedHsonMap, SpannedHsonSeq,
+    SpannedHsonSymbol, SpannedHsonValue, from_slice, from_str, from_value, parse, parse_spanned,
+    to_string, to_value, to_vec,
 };
 pub use indexmap::IndexMap;
 pub use span::Span;

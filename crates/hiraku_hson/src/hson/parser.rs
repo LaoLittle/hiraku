@@ -1,6 +1,15 @@
 //! Dedicated bounded recursive-descent lexer adapter and literal parser for HSON.
 
-use super::{HsonError, HsonIssue, HsonMap, HsonValue};
+use indexmap::IndexMap;
+
+use super::{
+    HsonError, HsonIssue, HsonValue,
+    spanned::{
+        HsonCommentKind, HsonCommentSpan, HsonKeyStyle, HsonSeqStyle, HsonStringStyle,
+        SpannedHsonDocument, SpannedHsonElement, SpannedHsonEntry, SpannedHsonKind,
+        SpannedHsonMap, SpannedHsonSeq, SpannedHsonSymbol, SpannedHsonValue,
+    },
+};
 use crate::{
     lex::{self, Base, LiteralKind, TokenKind as RawToken},
     limits::{MAX_SOURCE_BYTES, MAX_SYNTAX_DEPTH, MAX_SYNTAX_NODES},
@@ -17,7 +26,7 @@ struct HsonToken<'a> {
 enum HsonTokenKind<'a> {
     Ident(&'a str),
     Number { raw: &'a str, is_float: bool },
-    String(String),
+    String { value: String, style: HsonStringStyle },
     Newline,
     Dot,
     Comma,
@@ -36,12 +45,20 @@ enum HsonTokenKind<'a> {
 }
 
 pub(super) fn parse_str(source: &str) -> Result<HsonValue, HsonError> {
-    if let Err(budget_issue) = admit_source(source) {
+    parse_internal(source, false).map(SpannedHsonDocument::into_value)
+}
+
+pub(super) fn parse_spanned_str(source: &str) -> Result<SpannedHsonDocument, HsonError> {
+    parse_internal(source, true)
+}
+
+fn parse_internal(source: &str, collect_comments: bool) -> Result<SpannedHsonDocument, HsonError> {
+    if let Err(budget_issue) = admit_source(source, collect_comments) {
         return Err(HsonError {
             issues: vec![budget_issue],
         });
     }
-    let (tokens, issues) = tokenize_hson(source);
+    let (tokens, comments, issues) = tokenize_hson(source, collect_comments);
     HsonParser {
         source,
         tokens,
@@ -51,10 +68,10 @@ pub(super) fn parse_str(source: &str) -> Result<HsonValue, HsonError> {
         nodes: 0,
         budget_exceeded: None,
     }
-    .parse_document()
+    .parse_document(comments)
 }
 
-fn admit_source(source: &str) -> Result<(), HsonIssue> {
+fn admit_source(source: &str, count_comments: bool) -> Result<(), HsonIssue> {
     if source.len() > MAX_SOURCE_BYTES {
         return Err(HsonIssue::parse(
             "source byte budget exceeded",
@@ -66,17 +83,32 @@ fn admit_source(source: &str) -> Result<(), HsonIssue> {
     }
     let mut offset = 0usize;
     let mut work = 0usize;
+    let mut comment_count = 0usize;
     for token in lex::tokenize_with_template_expressions(source, false) {
         if matches!(
             token.kind,
-            RawToken::Whitespace
-                | RawToken::LineComment { .. }
+            RawToken::LineComment { .. }
                 | RawToken::BlockComment {
                     terminated: true,
                     ..
                 }
-                | RawToken::NewLine
         ) {
+            if count_comments {
+                comment_count += 1;
+                if comment_count > MAX_SYNTAX_NODES {
+                    return Err(HsonIssue::parse(
+                        "syntax work budget exceeded",
+                        Span {
+                            start: offset,
+                            end: offset + token.len as usize,
+                        },
+                    ));
+                }
+            }
+            offset += token.len as usize;
+            continue;
+        }
+        if matches!(token.kind, RawToken::Whitespace | RawToken::NewLine) {
             offset += token.len as usize;
             continue;
         }
@@ -103,8 +135,12 @@ fn strip_underscores(raw: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
-fn tokenize_hson(source: &str) -> (Vec<HsonToken<'_>>, Vec<HsonIssue>) {
+fn tokenize_hson(
+    source: &str,
+    collect_comments: bool,
+) -> (Vec<HsonToken<'_>>, Vec<HsonCommentSpan>, Vec<HsonIssue>) {
     let mut tokens: Vec<HsonToken<'_>> = Vec::new();
+    let mut comments: Vec<HsonCommentSpan> = Vec::new();
     let mut issues = Vec::new();
     let mut offset = 0usize;
 
@@ -118,11 +154,35 @@ fn tokenize_hson(source: &str) -> (Vec<HsonToken<'_>>, Vec<HsonIssue>) {
         let lexeme = &source[start..offset];
 
         let kind = match raw.kind {
-            RawToken::Whitespace
-            | RawToken::LineComment { .. }
-            | RawToken::BlockComment {
+            RawToken::Whitespace => continue,
+            RawToken::LineComment { .. } => {
+                if collect_comments {
+                    let trimmed_end = if lexeme.ends_with('\r') {
+                        offset - 1
+                    } else {
+                        offset
+                    };
+                    comments.push(HsonCommentSpan {
+                        kind: HsonCommentKind::Line,
+                        span: Span {
+                            start,
+                            end: trimmed_end,
+                        },
+                    });
+                }
+                continue;
+            }
+            RawToken::BlockComment {
                 terminated: true, ..
-            } => continue,
+            } => {
+                if collect_comments {
+                    comments.push(HsonCommentSpan {
+                        kind: HsonCommentKind::Block,
+                        span,
+                    });
+                }
+                continue;
+            }
             RawToken::BlockComment {
                 terminated: false, ..
             } => {
@@ -225,7 +285,10 @@ fn tokenize_hson(source: &str) -> (Vec<HsonToken<'_>>, Vec<HsonIssue>) {
                     HsonTokenKind::Error
                 } else {
                     match lex::decode_raw_string(source, span) {
-                        Ok(value) => HsonTokenKind::String(value),
+                        Ok(value) => HsonTokenKind::String {
+                            value,
+                            style: HsonStringStyle::RawMultiline,
+                        },
                         Err((err_span, message)) => {
                             issues.push(HsonIssue::parse(message, err_span));
                             HsonTokenKind::Error
@@ -258,6 +321,11 @@ fn tokenize_hson(source: &str) -> (Vec<HsonToken<'_>>, Vec<HsonIssue>) {
                     HsonTokenKind::Error
                 } else {
                     let single_quotes = lexeme.starts_with('\'');
+                    let style = if single_quotes {
+                        HsonStringStyle::SingleQuoted
+                    } else {
+                        HsonStringStyle::DoubleQuoted
+                    };
                     match lexeme.chars().next().and_then(|delimiter| {
                         lexeme
                             .strip_prefix(delimiter)
@@ -267,7 +335,10 @@ fn tokenize_hson(source: &str) -> (Vec<HsonToken<'_>>, Vec<HsonIssue>) {
                             let mut unescaped = String::with_capacity(inner.len());
                             match lex::unescape_string_segment(inner, &mut unescaped, single_quotes)
                             {
-                                Ok(()) => HsonTokenKind::String(unescaped),
+                                Ok(()) => HsonTokenKind::String {
+                                    value: unescaped,
+                                    style,
+                                },
                                 Err(message) => {
                                     issues.push(HsonIssue::parse(message, span));
                                     HsonTokenKind::Error
@@ -318,7 +389,7 @@ fn tokenize_hson(source: &str) -> (Vec<HsonToken<'_>>, Vec<HsonIssue>) {
             end: offset,
         },
     });
-    (tokens, issues)
+    (tokens, comments, issues)
 }
 
 fn is_hks_keyword(ident: &str) -> bool {
@@ -364,16 +435,20 @@ struct HsonParser<'a> {
 }
 
 impl<'a> HsonParser<'a> {
-    fn parse_document(mut self) -> Result<HsonValue, HsonError> {
+    fn parse_document(
+        mut self,
+        comments: Vec<HsonCommentSpan>,
+    ) -> Result<SpannedHsonDocument, HsonError> {
+        let source_span = Span {
+            start: 0,
+            end: self.source.len(),
+        };
         self.skip_newlines();
         if self.at_eof() {
             if self.issues.is_empty() {
                 return Err(HsonError::at(
                     "an HSON document must contain exactly one value",
-                    Span {
-                        start: 0,
-                        end: self.source.len(),
-                    },
+                    source_span,
                 )
                 .with_help("remove statements and keep one literal, list, tuple, or map value"));
             }
@@ -382,7 +457,7 @@ impl<'a> HsonParser<'a> {
             });
         }
 
-        let (value, _) = self.parse_value();
+        let root = self.parse_value();
         if let Some(issue) = self.budget_exceeded.take() {
             return Err(HsonError {
                 issues: vec![issue],
@@ -415,10 +490,7 @@ impl<'a> HsonParser<'a> {
                     if !reported_extra_root && self.issues.len() == issues_before {
                         reported_extra_root = true;
                         let span = if issues_before == 0 {
-                            Span {
-                                start: 0,
-                                end: self.source.len(),
-                            }
+                            source_span
                         } else {
                             extra_span
                         };
@@ -442,7 +514,11 @@ impl<'a> HsonParser<'a> {
         }
 
         if self.issues.is_empty() {
-            Ok(value)
+            Ok(SpannedHsonDocument {
+                root,
+                source_span,
+                comments,
+            })
         } else {
             Err(HsonError {
                 issues: self.issues,
@@ -450,44 +526,44 @@ impl<'a> HsonParser<'a> {
         }
     }
 
-    fn parse_value(&mut self) -> (HsonValue, Span) {
+    fn parse_value(&mut self) -> SpannedHsonValue {
         self.skip_newlines();
         let start_span = self.current().span;
         if !self.enter_depth(start_span) || !self.charge_node(start_span) {
-            return (HsonValue::Null, start_span);
+            return SpannedHsonValue::null(start_span);
         }
 
-        let (mut value, mut span) = self.parse_primary_value();
+        let mut value = self.parse_primary_value();
 
         // Reject trailing operators, member access, or calls on any parsed primary value.
         if self.budget_exceeded.is_none() && self.has_trailing_expression_continuation() {
-            let end_span = self.recover_to_item_boundary(span);
-            span = Span::join(&span, &end_span);
+            let end_span = self.recover_to_item_boundary(value.span);
+            let span = Span::join(&value.span, &end_span);
             self.push_value(
                 "operators, member access, and calls are not allowed in HSON",
                 span,
                 None,
             );
-            value = HsonValue::Null;
+            value = SpannedHsonValue::null(span);
         }
 
         self.leave_depth();
-        (value, span)
+        value
     }
 
-    fn parse_primary_value(&mut self) -> (HsonValue, Span) {
+    fn parse_primary_value(&mut self) -> SpannedHsonValue {
         let current = self.current().clone();
         match current.kind {
             HsonTokenKind::Error => {
                 let tok = self.advance();
-                (HsonValue::Null, tok.span)
+                SpannedHsonValue::null(tok.span)
             }
-            HsonTokenKind::String(_) => {
+            HsonTokenKind::String { .. } => {
                 let tok = self.advance();
-                let HsonTokenKind::String(text) = tok.kind else {
+                let HsonTokenKind::String { value, style } = tok.kind else {
                     unreachable!()
                 };
-                (HsonValue::String(text), tok.span)
+                SpannedHsonValue::new(SpannedHsonKind::String { value, style }, tok.span)
             }
             HsonTokenKind::Number { raw, is_float } => {
                 let tok = self.advance();
@@ -503,15 +579,15 @@ impl<'a> HsonParser<'a> {
                     }
                     HsonTokenKind::Error => {
                         let err_tok = self.advance();
-                        (HsonValue::Null, Span::join(&minus.span, &err_tok.span))
+                        SpannedHsonValue::null(Span::join(&minus.span, &err_tok.span))
                     }
                     _ if self.is_item_boundary() => {
                         self.push_parse("expected number after `-`", minus.span);
-                        (HsonValue::Null, minus.span)
+                        SpannedHsonValue::null(minus.span)
                     }
                     _ => {
-                        let (_, operand_span) = self.parse_value();
-                        let full_span = Span::join(&minus.span, &operand_span);
+                        let operand = self.parse_value();
+                        let full_span = Span::join(&minus.span, &operand.span);
                         if self.budget_exceeded.is_none() {
                             self.push_value(
                                 "unary minus is only valid for numbers",
@@ -519,14 +595,14 @@ impl<'a> HsonParser<'a> {
                                 None,
                             );
                         }
-                        (HsonValue::Null, full_span)
+                        SpannedHsonValue::null(full_span)
                     }
                 }
             }
             HsonTokenKind::Dot => {
                 let dot = self.advance();
                 match self.current().kind {
-                    HsonTokenKind::LBrace => self.parse_map(dot.span.start),
+                    HsonTokenKind::LBrace => self.parse_map(dot.span),
                     HsonTokenKind::Ident(variant) => {
                         let ident_tok = self.advance();
                         let full_span = Span::join(&dot.span, &ident_tok.span);
@@ -537,28 +613,37 @@ impl<'a> HsonParser<'a> {
                                 bad_span,
                                 None,
                             );
-                            (HsonValue::Null, bad_span)
+                            SpannedHsonValue::null(bad_span)
                         } else {
-                            (HsonValue::String(variant.to_owned()), full_span)
+                            SpannedHsonValue::new(
+                                SpannedHsonKind::Symbol(Box::new(SpannedHsonSymbol {
+                                    qualifier: None,
+                                    qualifier_span: None,
+                                    dot_span: dot.span,
+                                    variant: variant.to_owned(),
+                                    variant_span: ident_tok.span,
+                                })),
+                                full_span,
+                            )
                         }
                     }
                     HsonTokenKind::Error => {
                         let err_tok = self.advance();
-                        (HsonValue::Null, Span::join(&dot.span, &err_tok.span))
+                        SpannedHsonValue::null(Span::join(&dot.span, &err_tok.span))
                     }
                     _ => {
                         self.push_parse("expected symbol name or `{` after `.`", dot.span);
-                        (HsonValue::Null, dot.span)
+                        SpannedHsonValue::null(dot.span)
                     }
                 }
             }
             HsonTokenKind::LBracket => {
                 let open = self.advance();
-                self.parse_list(open.span.start)
+                self.parse_list(open.span)
             }
             HsonTokenKind::LParen => {
                 let open = self.advance();
-                self.parse_tuple(open.span.start)
+                self.parse_tuple(open.span)
             }
             HsonTokenKind::LBrace => {
                 let open = self.advance();
@@ -570,7 +655,7 @@ impl<'a> HsonParser<'a> {
                     full_span,
                     Some("prefix the opening brace with a dot: `.{ ... }`"),
                 );
-                (HsonValue::Null, full_span)
+                SpannedHsonValue::null(full_span)
             }
             HsonTokenKind::Ident(name) => {
                 if name == "null" {
@@ -582,9 +667,9 @@ impl<'a> HsonParser<'a> {
                             bad_span,
                             None,
                         );
-                        (HsonValue::Null, bad_span)
+                        SpannedHsonValue::null(bad_span)
                     } else {
-                        (HsonValue::Null, tok.span)
+                        SpannedHsonValue::null(tok.span)
                     }
                 } else if name == "true" || name == "false" {
                     let tok = self.advance();
@@ -596,9 +681,9 @@ impl<'a> HsonParser<'a> {
                             bad_span,
                             None,
                         );
-                        (HsonValue::Null, bad_span)
+                        SpannedHsonValue::null(bad_span)
                     } else {
-                        (HsonValue::Bool(flag), tok.span)
+                        SpannedHsonValue::new(SpannedHsonKind::Bool(flag), tok.span)
                     }
                 } else if is_hks_keyword(name) {
                     let tok = self.advance();
@@ -611,13 +696,13 @@ impl<'a> HsonParser<'a> {
                             "remove statements and keep one literal, list, tuple, or map value",
                         ),
                     );
-                    (HsonValue::Null, full_span)
+                    SpannedHsonValue::null(full_span)
                 } else {
                     let ident_tok = self.advance();
                     if matches!(self.current().kind, HsonTokenKind::Dot) {
                         match self.peek().kind {
                             HsonTokenKind::Ident(variant) => {
-                                self.advance(); // Dot
+                                let dot_tok = self.advance(); // Dot
                                 let variant_tok = self.advance();
                                 let qualified_span =
                                     Span::join(&ident_tok.span, &variant_tok.span);
@@ -628,9 +713,18 @@ impl<'a> HsonParser<'a> {
                                         bad_span,
                                         None,
                                     );
-                                    (HsonValue::Null, bad_span)
+                                    SpannedHsonValue::null(bad_span)
                                 } else {
-                                    (HsonValue::String(variant.to_owned()), qualified_span)
+                                    SpannedHsonValue::new(
+                                        SpannedHsonKind::Symbol(Box::new(SpannedHsonSymbol {
+                                            qualifier: Some(name.to_owned()),
+                                            qualifier_span: Some(ident_tok.span),
+                                            dot_span: dot_tok.span,
+                                            variant: variant.to_owned(),
+                                            variant_span: variant_tok.span,
+                                        })),
+                                        qualified_span,
+                                    )
                                 }
                             }
                             HsonTokenKind::LBrace => {
@@ -646,19 +740,19 @@ impl<'a> HsonParser<'a> {
                                     bad_span,
                                     None,
                                 );
-                                (HsonValue::Null, bad_span)
+                                SpannedHsonValue::null(bad_span)
                             }
                             _ => {
                                 let dot = self.advance();
                                 let bad_span = Span::join(&ident_tok.span, &dot.span);
                                 self.push_parse("expected enum variant name after `.`", dot.span);
-                                (HsonValue::Null, bad_span)
+                                SpannedHsonValue::null(bad_span)
                             }
                         }
                     } else if let Some(bad_end) = self.consume_invalid_postfix() {
                         let bad_span = Span::join(&ident_tok.span, &bad_end);
                         self.push_value("function calls are not allowed in HSON", bad_span, None);
-                        (HsonValue::Null, bad_span)
+                        SpannedHsonValue::null(bad_span)
                     } else {
                         self.push_value(
                             format!("bare identifier `{name}` is not allowed in HSON"),
@@ -667,7 +761,7 @@ impl<'a> HsonParser<'a> {
                                 "quote strings with `\"...\"` or prefix enum variants with `.`",
                             ),
                         );
-                        (HsonValue::Null, ident_tok.span)
+                        SpannedHsonValue::null(ident_tok.span)
                     }
                 }
             }
@@ -679,7 +773,7 @@ impl<'a> HsonParser<'a> {
                     format!("unexpected token `{}`", self.slice(tok.span)),
                     tok.span,
                 );
-                (HsonValue::Null, full_span)
+                SpannedHsonValue::null(full_span)
             }
             HsonTokenKind::Comma
             | HsonTokenKind::RBrace
@@ -688,7 +782,7 @@ impl<'a> HsonParser<'a> {
             | HsonTokenKind::Eof
             | HsonTokenKind::Newline => {
                 self.push_parse("expected HSON value", current.span);
-                (HsonValue::Null, current.span)
+                SpannedHsonValue::null(current.span)
             }
         }
     }
@@ -699,12 +793,14 @@ impl<'a> HsonParser<'a> {
         raw: &str,
         is_float: bool,
         mut span: Span,
-    ) -> (HsonValue, Span) {
+    ) -> SpannedHsonValue {
+        let mut has_percent = false;
         if matches!(self.current().kind, HsonTokenKind::Percent)
             && self.current().span.start == span.end
         {
             let pct = self.advance();
             span.end = pct.span.end;
+            has_percent = true;
         }
 
         let mut buf = String::new();
@@ -725,38 +821,59 @@ impl<'a> HsonParser<'a> {
 
         if !is_float {
             if let Ok(value) = cleaned.parse::<i64>() {
-                return (HsonValue::Integer(value), span);
+                return SpannedHsonValue::new(
+                    SpannedHsonKind::Integer { value, has_percent },
+                    span,
+                );
             }
             if !negated
                 && let Ok(value) = cleaned.parse::<u64>()
             {
-                return (HsonValue::Unsigned(value), span);
+                return SpannedHsonValue::new(
+                    SpannedHsonKind::Unsigned { value, has_percent },
+                    span,
+                );
             }
         }
 
         match cleaned.parse::<f64>() {
-            Ok(value) if value.is_finite() => (HsonValue::Float(value), span),
+            Ok(value) if value.is_finite() => {
+                SpannedHsonValue::new(SpannedHsonKind::Float { value, has_percent }, span)
+            }
             _ => {
                 self.push_value("HSON numbers must be finite", span, None);
-                (HsonValue::Null, span)
+                SpannedHsonValue::null(span)
             }
         }
     }
 
-    fn parse_tuple(&mut self, start: usize) -> (HsonValue, Span) {
+    fn parse_tuple(&mut self, open_span: Span) -> SpannedHsonValue {
         self.skip_newlines();
         if matches!(self.current().kind, HsonTokenKind::RParen) {
             let close = self.advance();
-            return (
-                HsonValue::Array(Vec::new()),
-                Span {
-                    start,
-                    end: close.span.end,
-                },
+            let close_span = close.span;
+            let span = Span {
+                start: open_span.start,
+                end: close_span.end,
+            };
+            let inner_span = Span {
+                start: open_span.end,
+                end: close_span.start,
+            };
+            return SpannedHsonValue::new(
+                SpannedHsonKind::Tuple(Box::new(SpannedHsonSeq {
+                    style: HsonSeqStyle::Tuple,
+                    span,
+                    open_span,
+                    close_span,
+                    inner_span,
+                    elements: Vec::new(),
+                })),
+                span,
             );
         }
 
-        let mut values = Vec::new();
+        let mut elements = Vec::new();
         let mut has_comma = false;
         while !matches!(self.current().kind, HsonTokenKind::RParen)
             && !self.at_eof()
@@ -768,41 +885,72 @@ impl<'a> HsonParser<'a> {
             ) {
                 break;
             }
-            let (value, _) = self.parse_value();
-            values.push(value);
+            let value = self.parse_value();
+            let value_span = value.span;
             self.skip_newlines();
             if matches!(self.current().kind, HsonTokenKind::Comma) {
                 has_comma = true;
-                self.advance();
+                let comma = self.advance();
+                let element_span = Span::join(&value_span, &comma.span);
+                elements.push(SpannedHsonElement {
+                    value,
+                    value_span,
+                    trailing_comma_span: Some(comma.span),
+                    element_span,
+                });
                 self.skip_newlines();
                 if matches!(self.current().kind, HsonTokenKind::RParen) {
                     break;
                 }
                 continue;
             }
+            elements.push(SpannedHsonElement {
+                value,
+                value_span,
+                trailing_comma_span: None,
+                element_span: value_span,
+            });
             break;
         }
 
-        let end = if matches!(self.current().kind, HsonTokenKind::RParen) {
-            self.advance().span.end
+        let close_span = if matches!(self.current().kind, HsonTokenKind::RParen) {
+            self.advance().span
         } else {
-            self.push_parse("expected `)` after tuple", self.current().span);
-            self.current().span.end
+            let err_span = self.current().span;
+            self.push_parse("expected `)` after tuple", err_span);
+            err_span
         };
-        let span = Span { start, end };
-        if values.len() == 1 && !has_comma && self.budget_exceeded.is_none() {
+        let span = Span {
+            start: open_span.start,
+            end: close_span.end,
+        };
+        if elements.len() == 1 && !has_comma && self.budget_exceeded.is_none() {
             self.push_value(
                 "parenthesized expressions are not allowed in HSON; use `(value,)` for a single-element tuple",
                 span,
                 Some("add a trailing comma `(value,)` for a 1-element tuple or remove the parentheses"),
             );
-            return (HsonValue::Null, span);
+            return SpannedHsonValue::null(span);
         }
-        (HsonValue::Array(values), span)
+        let inner_span = Span {
+            start: open_span.end,
+            end: close_span.start.max(open_span.end),
+        };
+        SpannedHsonValue::new(
+            SpannedHsonKind::Tuple(Box::new(SpannedHsonSeq {
+                style: HsonSeqStyle::Tuple,
+                span,
+                open_span,
+                close_span,
+                inner_span,
+                elements,
+            })),
+            span,
+        )
     }
 
-    fn parse_list(&mut self, start: usize) -> (HsonValue, Span) {
-        let mut values = Vec::new();
+    fn parse_list(&mut self, open_span: Span) -> SpannedHsonValue {
+        let mut elements = Vec::new();
         self.skip_newlines();
         while !matches!(self.current().kind, HsonTokenKind::RBracket)
             && !self.at_eof()
@@ -814,35 +962,76 @@ impl<'a> HsonParser<'a> {
             ) {
                 break;
             }
-            let (value, _) = self.parse_value();
-            values.push(value);
+            let value = self.parse_value();
+            let value_span = value.span;
             self.skip_newlines();
-            if matches!(self.current().kind, HsonTokenKind::Comma) {
-                self.advance();
+            let trailing_comma_span = if matches!(self.current().kind, HsonTokenKind::Comma) {
+                let comma = self.advance();
                 self.skip_newlines();
-            } else if !matches!(self.current().kind, HsonTokenKind::RBracket) && !self.at_eof() {
-                if matches!(
-                    self.current().kind,
-                    HsonTokenKind::RBrace | HsonTokenKind::RParen
-                ) {
-                    break;
+                Some(comma.span)
+            } else {
+                if !matches!(self.current().kind, HsonTokenKind::RBracket) && !self.at_eof() {
+                    if matches!(
+                        self.current().kind,
+                        HsonTokenKind::RBrace | HsonTokenKind::RParen
+                    ) {
+                        elements.push(SpannedHsonElement {
+                            value,
+                            value_span,
+                            trailing_comma_span: None,
+                            element_span: value_span,
+                        });
+                        break;
+                    }
+                    self.push_parse("expected `,` or `]` after list element", self.current().span);
                 }
-                self.push_parse("expected `,` or `]` after list element", self.current().span);
-            }
+                None
+            };
+            let element_span = match trailing_comma_span {
+                Some(comma_span) => Span::join(&value_span, &comma_span),
+                None => value_span,
+            };
+            elements.push(SpannedHsonElement {
+                value,
+                value_span,
+                trailing_comma_span,
+                element_span,
+            });
         }
 
-        let end = if matches!(self.current().kind, HsonTokenKind::RBracket) {
-            self.advance().span.end
+        let close_span = if matches!(self.current().kind, HsonTokenKind::RBracket) {
+            self.advance().span
         } else {
-            self.push_parse("expected `]` after list", self.current().span);
-            self.current().span.end
+            let err_span = self.current().span;
+            self.push_parse("expected `]` after list", err_span);
+            err_span
         };
-        (HsonValue::Array(values), Span { start, end })
+        let span = Span {
+            start: open_span.start,
+            end: close_span.end,
+        };
+        let inner_span = Span {
+            start: open_span.end,
+            end: close_span.start.max(open_span.end),
+        };
+        SpannedHsonValue::new(
+            SpannedHsonKind::List(Box::new(SpannedHsonSeq {
+                style: HsonSeqStyle::List,
+                span,
+                open_span,
+                close_span,
+                inner_span,
+                elements,
+            })),
+            span,
+        )
     }
 
-    fn parse_map(&mut self, start: usize) -> (HsonValue, Span) {
-        let _open = self.advance(); // LBrace
-        let mut map = HsonMap::new();
+    fn parse_map(&mut self, dot_span: Span) -> SpannedHsonValue {
+        let open_brace = self.advance(); // LBrace
+        let open_brace_span = open_brace.span;
+        let open_span = Span::join(&dot_span, &open_brace_span);
+        let mut entries: IndexMap<String, SpannedHsonEntry> = IndexMap::new();
         self.skip_newlines();
         while !matches!(self.current().kind, HsonTokenKind::RBrace)
             && !self.at_eof()
@@ -858,17 +1047,17 @@ impl<'a> HsonParser<'a> {
                 break;
             }
             let key_tok = self.current().clone();
-            let key_name = match &key_tok.kind {
+            let key_info = match &key_tok.kind {
                 HsonTokenKind::Ident(name) => {
                     let owned = (*name).to_owned();
                     self.advance();
-                    Some(owned)
+                    Some((owned, HsonKeyStyle::Ident))
                 }
-                HsonTokenKind::String(_) => {
-                    let HsonTokenKind::String(owned) = self.advance().kind else {
+                HsonTokenKind::String { .. } => {
+                    let HsonTokenKind::String { value, style } = self.advance().kind else {
                         unreachable!()
                     };
-                    Some(owned)
+                    Some((value, HsonKeyStyle::from(style)))
                 }
                 HsonTokenKind::Error => {
                     self.advance();
@@ -882,12 +1071,20 @@ impl<'a> HsonParser<'a> {
             };
 
             self.skip_newlines();
+            let mut pending_entry: Option<(
+                String,
+                HsonKeyStyle,
+                Span,
+                Span,
+                SpannedHsonValue,
+            )> = None;
             if matches!(self.current().kind, HsonTokenKind::Colon) {
-                self.advance();
-                let (val, val_span) = self.parse_value();
-                if let Some(name) = key_name {
+                let colon_tok = self.advance();
+                let val = self.parse_value();
+                let val_span = val.span;
+                if let Some((name, key_style)) = key_info {
                     let field_span = Span::join(&key_tok.span, &val_span);
-                    if map.contains_key(&name) {
+                    if entries.contains_key(&name) {
                         self.push_value(
                             format!("duplicate map key `{name}`"),
                             field_span,
@@ -896,7 +1093,8 @@ impl<'a> HsonParser<'a> {
                             ),
                         );
                     } else {
-                        map.insert(name, val);
+                        pending_entry =
+                            Some((name, key_style, key_tok.span, colon_tok.span, val));
                     }
                 }
             } else {
@@ -905,30 +1103,81 @@ impl<'a> HsonParser<'a> {
             }
 
             let saw_newline = self.skip_newlines();
-            if matches!(self.current().kind, HsonTokenKind::Comma) {
-                self.advance();
+            let mut broke_early = false;
+            let trailing_comma_span = if matches!(self.current().kind, HsonTokenKind::Comma) {
+                let comma = self.advance();
                 self.skip_newlines();
-            } else if !saw_newline
-                && !matches!(self.current().kind, HsonTokenKind::RBrace)
-                && !self.at_eof()
-            {
-                if matches!(
-                    self.current().kind,
-                    HsonTokenKind::RBracket | HsonTokenKind::RParen
-                ) {
-                    break;
+                Some(comma.span)
+            } else {
+                if !saw_newline
+                    && !matches!(self.current().kind, HsonTokenKind::RBrace)
+                    && !self.at_eof()
+                {
+                    if matches!(
+                        self.current().kind,
+                        HsonTokenKind::RBracket | HsonTokenKind::RParen
+                    ) {
+                        broke_early = true;
+                    } else {
+                        self.push_parse("expected `,` or `}` after map field", self.current().span);
+                    }
                 }
-                self.push_parse("expected `,` or `}` after map field", self.current().span);
+                None
+            };
+
+            if let Some((name, key_style, key_span, colon_span, value)) = pending_entry {
+                let value_span = value.span;
+                let entry_span = match trailing_comma_span {
+                    Some(comma_span) => Span::join(&key_span, &comma_span),
+                    None => Span::join(&key_span, &value_span),
+                };
+                entries.insert(
+                    name.clone(),
+                    SpannedHsonEntry {
+                        key: name,
+                        key_style,
+                        key_span,
+                        colon_span,
+                        value,
+                        value_span,
+                        trailing_comma_span,
+                        entry_span,
+                    },
+                );
+            }
+
+            if broke_early {
+                break;
             }
         }
 
-        let end = if matches!(self.current().kind, HsonTokenKind::RBrace) {
-            self.advance().span.end
+        let close_brace_span = if matches!(self.current().kind, HsonTokenKind::RBrace) {
+            self.advance().span
         } else {
-            self.push_parse("expected `}` after map", self.current().span);
-            self.current().span.end
+            let err_span = self.current().span;
+            self.push_parse("expected `}` after map", err_span);
+            err_span
         };
-        (HsonValue::Map(map), Span { start, end })
+        let span = Span {
+            start: dot_span.start,
+            end: close_brace_span.end,
+        };
+        let inner_span = Span {
+            start: open_brace_span.end,
+            end: close_brace_span.start.max(open_brace_span.end),
+        };
+        SpannedHsonValue::new(
+            SpannedHsonKind::Map(Box::new(SpannedHsonMap {
+                span,
+                dot_span,
+                open_brace_span,
+                open_span,
+                close_brace_span,
+                inner_span,
+                entries,
+            })),
+            span,
+        )
     }
 
     fn consume_invalid_postfix(&mut self) -> Option<Span> {

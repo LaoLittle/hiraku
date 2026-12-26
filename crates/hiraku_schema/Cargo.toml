@@ -1,0 +1,17 @@
+[package]
+name = "hiraku-schema"
+description = "Pure-data declarative property, invocation, and authoring schemas for Hiraku"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+hiraku-hson.workspace = true
+indexmap = { version = "2.15.0", features = ["serde"] }
+serde.workspace = true
+
+[dev-dependencies]
+hiraku-schema.workspace = true
+serde_json = "1"

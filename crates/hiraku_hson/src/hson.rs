@@ -23,6 +23,13 @@ use crate::span::Span;
 mod deserialization_budget;
 mod parser;
 mod serialization;
+pub mod spanned;
+
+pub use spanned::{
+    HsonCommentKind, HsonCommentSpan, HsonKeyStyle, HsonPathSegment, HsonSeqStyle, HsonSpanIndex,
+    HsonStringStyle, SpannedHsonDocument, SpannedHsonElement, SpannedHsonEntry, SpannedHsonKind,
+    SpannedHsonMap, SpannedHsonSeq, SpannedHsonSymbol, SpannedHsonValue,
+};
 
 pub type HsonMap = indexmap::IndexMap<String, HsonValue>;
 
@@ -319,6 +326,13 @@ impl ser::Error for HsonError {
 
 pub fn parse(source: &str) -> Result<HsonValue, HsonError> {
     parser::parse_str(source)
+}
+
+/// Parse an HSON document into an authoritative [`SpannedHsonDocument`] (aliased as
+/// [`HsonSpanIndex`]), preserving exact byte [`Span`]s for map entries, colons, trailing commas,
+/// container inner insertion ranges, tuple vs list delimiters, enum symbols, and comments.
+pub fn parse_spanned(source: &str) -> Result<SpannedHsonDocument, HsonError> {
+    parser::parse_spanned_str(source)
 }
 
 pub fn from_str<T: DeserializeOwned>(source: &str) -> Result<T, HsonError> {
@@ -707,7 +721,14 @@ impl<'de> de::Deserializer<'de> for MapKeyDeserializer<'_> {
             .map_err(|error: std::num::ParseIntError| HsonError::new(error.to_string()))
             .and_then(|n| v.visit_i64(n))
     }
-    serde::forward_to_deserialize_any! {bool i8 i16 i32 u8 u16 f32 f64 char bytes byte_buf option unit unit_struct newtype_struct seq tuple tuple_struct map struct enum ignored_any}
+    fn deserialize_newtype_struct<V: Visitor<'de>>(
+        self,
+        _name: &'static str,
+        v: V,
+    ) -> Result<V::Value, Self::Error> {
+        v.visit_newtype_struct(self)
+    }
+    serde::forward_to_deserialize_any! {bool i8 i16 i32 u8 u16 f32 f64 char bytes byte_buf option unit unit_struct seq tuple tuple_struct map struct enum ignored_any}
 }
 
 struct HsonEnumAccess<'a> {
