@@ -38,13 +38,15 @@ use super::persistence::{
 };
 use super::pickers::infer_actor_character_id;
 use super::schema::{
-    build_command_inspector_schema, format_rgba_channel, parse_audio_stop_action_id,
-    parse_dialogue_mode_id, rgba_channel_spec,
+    RGBA_CHANNEL_MASK_RGBA, RgbaChannelSpec, build_command_inspector_schema, format_rgba_channel,
+    parse_audio_stop_action_id, parse_dialogue_mode_id, rgba_channel_spec_with_context,
+    rgba_writable_channel_mask,
 };
 use super::state::{
     AddSceneTitleBtn, DropdownTarget, InspectorField, InspectorFormRoot, InspectorSourcePreview,
     InspectorState, RemoveSceneTitleBtn,
 };
+use super::universal_bridge::{try_apply_input_patch_via_session, validate_against_schema_bounds};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ApplyOutcome {
@@ -216,9 +218,7 @@ fn replace_current_statement_hks(project: &mut EditorProject, replacement: Strin
     else {
         return false;
     };
-    let plan = EditPlan {
-        patches: vec![SourcePatch::replace(span, replacement)],
-    };
+    let plan = EditPlan::new(vec![SourcePatch::replace(span, replacement)]);
     project.apply_edit_plan_and_save(&plan)
 }
 
@@ -1461,6 +1461,16 @@ fn apply_semantic_invocation_edit(
                     "false" => Some(false),
                     _ => None,
                 };
+                if let Some(changed) =
+                    try_apply_input_patch_via_session(false, *field, next_opt, state, project)
+                {
+                    return if changed {
+                        refresh_drafts_after_patch(state, project);
+                        ApplyOutcome::AppliedInPlace
+                    } else {
+                        ApplyOutcome::NoOp
+                    };
+                }
                 if let StoryCommand::Input(val) = cmd {
                     let mut patch = match &*val {
                         ValueExpr::InputPatch(p) => p.clone(),
@@ -1845,7 +1855,39 @@ fn update_duration_string(slot: &mut String, edit: &PropertyEdit) -> Result<bool
     }
 }
 
+fn apply_rgba_edit_with_mask(
+    spec: RgbaChannelSpec,
+    args: &mut Vec<String>,
+    rgba: [f32; 4],
+    requested_mask: u8,
+) -> bool {
+    let writable_mask = rgba_writable_channel_mask(spec, args);
+    let effective_mask = requested_mask & writable_mask;
+    if effective_mask == 0 {
+        return false;
+    }
+    let count = if spec.has_alpha { 4 } else { 3 };
+    let mut changed = false;
+    for i in 0..count {
+        if (effective_mask & (1u8 << i)) == 0 {
+            continue;
+        }
+        let slot_idx = spec.start_arg + i;
+        while args.len() <= slot_idx {
+            args.push(format_rgba_channel(1.0, spec.is_byte_range));
+        }
+        let next = format_rgba_channel(rgba[i], spec.is_byte_range);
+        if args[slot_idx] != next {
+            args[slot_idx] = next;
+            changed = true;
+        }
+    }
+    changed
+}
+
 fn apply_fluent_slot_edit(
+    project: Option<&EditorProject>,
+    receiver_type: Option<&str>,
     callee_or_method: &str,
     args: &mut Vec<String>,
     arg_index: usize,
@@ -1853,11 +1895,16 @@ fn apply_fluent_slot_edit(
     edit: &PropertyEdit,
     state: &mut InspectorState,
 ) -> Result<bool, ApplyOutcome> {
-    if let Some(spec) = rgba_channel_spec(callee_or_method, args)
+    if let Some(spec) =
+        rgba_channel_spec_with_context(project, receiver_type, callee_or_method, args)
         && arg_index == spec.start_arg
     {
         match edit {
             PropertyEdit::RgbaChannel { index, text } => {
+                let writable_mask = rgba_writable_channel_mask(spec, args);
+                if *index >= 4 || (writable_mask & (1u8 << *index)) == 0 {
+                    return Ok(false);
+                }
                 let v = validate_number_raw(
                     text,
                     !spec.is_byte_range,
@@ -1881,36 +1928,37 @@ fn apply_fluent_slot_edit(
             PropertyEdit::QuickPick(hex) => {
                 if let Some(rgba) = parse_hex_preset(hex) {
                     state.invalid_drafts.remove(key);
-                    let count = if spec.has_alpha { 4 } else { 3 };
-                    while args.len() < spec.start_arg + count {
-                        args.push(format_rgba_channel(1.0, spec.is_byte_range));
-                    }
-                    let mut changed = false;
-                    for i in 0..count {
-                        let next = format_rgba_channel(rgba[i], spec.is_byte_range);
-                        if args[spec.start_arg + i] != next {
-                            args[spec.start_arg + i] = next;
-                            changed = true;
-                        }
-                    }
-                    return Ok(changed);
+                    return Ok(apply_rgba_edit_with_mask(
+                        spec,
+                        args,
+                        rgba,
+                        RGBA_CHANNEL_MASK_RGBA,
+                    ));
+                }
+            }
+            PropertyEdit::Text(raw) if raw.trim_start().starts_with('#') => {
+                if let Some(rgba) = parse_hex_preset(raw) {
+                    state.invalid_drafts.remove(key);
+                    return Ok(apply_rgba_edit_with_mask(
+                        spec,
+                        args,
+                        rgba,
+                        RGBA_CHANNEL_MASK_RGBA,
+                    ));
                 }
             }
             PropertyEdit::RgbaPreset(rgba) => {
                 state.invalid_drafts.remove(key);
-                let count = if spec.has_alpha { 4 } else { 3 };
-                while args.len() < spec.start_arg + count {
-                    args.push(format_rgba_channel(1.0, spec.is_byte_range));
-                }
-                let mut changed = false;
-                for i in 0..count {
-                    let next = format_rgba_channel(rgba[i], spec.is_byte_range);
-                    if args[spec.start_arg + i] != next {
-                        args[spec.start_arg + i] = next;
-                        changed = true;
-                    }
-                }
-                return Ok(changed);
+                return Ok(apply_rgba_edit_with_mask(
+                    spec,
+                    args,
+                    *rgba,
+                    RGBA_CHANNEL_MASK_RGBA,
+                ));
+            }
+            PropertyEdit::RgbaMasked { rgba, changed_mask } => {
+                state.invalid_drafts.remove(key);
+                return Ok(apply_rgba_edit_with_mask(spec, args, *rgba, *changed_mask));
             }
             _ => {}
         }
@@ -1986,24 +2034,18 @@ fn apply_fluent_slot_edit(
                 }
             }
             let trimmed = raw.trim();
-            let fluent_bounds = if (callee_or_method == "volume" && arg_index == 0)
-                || (callee_or_method == "audio.volume" && arg_index == 1)
-            {
-                Some((0.0, 2.0))
-            } else if callee_or_method == "opacity" && arg_index == 0 {
-                Some((0.0, 1.0))
-            } else {
-                None
-            };
-            if let Some((min_b, max_b)) = fluent_bounds
-                && !trimmed.is_empty()
+            if !trimmed.is_empty()
                 && looks_like_numeric_literal_draft(trimmed)
+                && let Some(v) = validate_against_schema_bounds(
+                    project,
+                    receiver_type,
+                    callee_or_method,
+                    arg_index,
+                    trimmed,
+                )
             {
-                let v = validate_number_raw(trimmed, true, Some(min_b), Some(max_b));
-                if v != ValidationState::Valid {
-                    state.invalid_drafts.insert(key.clone(), (raw.clone(), v));
-                    return Err(ApplyOutcome::ValidationOnly);
-                }
+                state.invalid_drafts.insert(key.clone(), (raw.clone(), v));
+                return Err(ApplyOutcome::ValidationOnly);
             }
             if let Err(v) = validate_hks_expr_draft(raw) {
                 state.invalid_drafts.insert(key.clone(), (raw.clone(), v));
@@ -2224,7 +2266,20 @@ fn apply_tier1_draft_edit(
         (
             CommandFields::Character { slot, .. },
             InspectorField::CharacterPosition,
-            PropertyEdit::Text(v) | PropertyEdit::QuickPick(v),
+            PropertyEdit::QuickPick(v),
+        ) => {
+            if !super::schema::is_static_compact_position_draft(slot) {
+                return ApplyOutcome::NoOp;
+            }
+            if *slot != *v {
+                *slot = v.clone();
+                changed = true;
+            }
+        }
+        (
+            CommandFields::Character { slot, .. },
+            InspectorField::CharacterPosition,
+            PropertyEdit::Text(v),
         ) => {
             if *slot != *v {
                 *slot = v.clone();
@@ -2566,21 +2621,6 @@ fn apply_tier1_draft_edit(
         }
         (CommandFields::ScopedBlock(scoped), _, _) => match (scoped, &key, &edit) {
             (
-                ScopedCommand::ClickSkip { enabled },
-                InspectorField::ScopedClickSkipMode,
-                PropertyEdit::Select(id),
-            ) => {
-                let next = match id.as_str() {
-                    "true" => Some(true),
-                    "false" => Some(false),
-                    _ => None,
-                };
-                if *enabled != next {
-                    *enabled = next;
-                    changed = true;
-                }
-            }
-            (
                 ScopedCommand::WithInput { patch },
                 InspectorField::ScopedInputPatchPreset,
                 PropertyEdit::QuickPick(expr),
@@ -2602,6 +2642,16 @@ fn apply_tier1_draft_edit(
                     "false" => Some(false),
                     _ => None,
                 };
+                if let Some(applied) =
+                    try_apply_input_patch_via_session(true, *field, val, state, project)
+                {
+                    return if applied {
+                        refresh_drafts_after_patch(state, project);
+                        ApplyOutcome::AppliedInPlace
+                    } else {
+                        ApplyOutcome::NoOp
+                    };
+                }
                 apply_input_patch_field(patch, *field, val);
                 changed = true;
             }
@@ -2815,7 +2865,16 @@ fn apply_fluent_draft_edit(
             _,
         ) => {
             let callee_copy = root_callee.clone();
-            let c = apply_fluent_slot_edit(&callee_copy, root_args, *idx, key, edit, state)?;
+            let c = apply_fluent_slot_edit(
+                Some(project),
+                None,
+                &callee_copy,
+                root_args,
+                *idx,
+                key,
+                edit,
+                state,
+            )?;
             Ok((c, false))
         }
         (
@@ -2837,9 +2896,29 @@ fn apply_fluent_draft_edit(
                 modifiers.remove(*mod_index);
                 return Ok((true, true));
             }
+            let mut cur_builder = builder_type.as_str();
+            let schema = story_fluent_schema();
+            for prev_mod in modifiers.iter().take(*mod_index) {
+                if let Some(ms) = schema
+                    .builder(cur_builder)
+                    .and_then(|b| b.methods.iter().find(|entry| entry.name == prev_mod.method))
+                {
+                    cur_builder = ms.return_type.as_str();
+                }
+            }
+            let receiver_for_mod = cur_builder.to_owned();
             let entry = &mut modifiers[*mod_index];
             let method_copy = entry.method.clone();
-            let c = apply_fluent_slot_edit(&method_copy, &mut entry.args, *arg_index, key, edit, state)?;
+            let c = apply_fluent_slot_edit(
+                Some(project),
+                Some(&receiver_for_mod),
+                &method_copy,
+                &mut entry.args,
+                *arg_index,
+                key,
+                edit,
+                state,
+            )?;
             Ok((c, false))
         }
         (InspectorField::FluentExclusiveGroup(group_key), PropertyEdit::Select(selected)) => {
@@ -3304,7 +3383,6 @@ mod scalar_and_color_tests {
     use crate::ui::inspector::{InspectorBody, InspectorPlugin, InspectorScrollArea};
     use crate::ui::widgets::{
         ColorPanelChange, ColorPanelPopover, EditorWidgetsPlugin, OverlayStack, PetalsColorSwatch,
-        PropertyBinding,
     };
     use bevy::clipboard::Clipboard;
     use bevy::text::{FontCx, LayoutCx};
@@ -3354,10 +3432,9 @@ mod scalar_and_color_tests {
 
         let swatch = app
             .world_mut()
-            .query_filtered::<(Entity, &PropertyBinding<InspectorField>), With<PetalsColorSwatch>>()
+            .query_filtered::<Entity, With<PetalsColorSwatch>>()
             .single(app.world())
-            .expect("Inspector RgbaColorField swatch mounted")
-            .0;
+            .expect("Inspector ColorDrawer swatch mounted");
 
         app.world_mut().trigger(Activate { entity: swatch });
         app.world_mut().flush();
@@ -3379,6 +3456,7 @@ mod scalar_and_color_tests {
                 entity: popover.color_panel,
                 rgba: preview_rgba,
                 committed: false,
+                ..Default::default()
             });
             app.update();
         }
@@ -3386,6 +3464,7 @@ mod scalar_and_color_tests {
             entity: popover.color_panel,
             rgba: [1.0, 128.0 / 255.0, 0.0, 191.0 / 255.0],
             committed: true,
+            ..Default::default()
         });
         app.update();
 
@@ -3470,6 +3549,8 @@ mod scalar_and_color_tests {
             let mut args = vec!["1.0".into(), "1.0".into(), "1.0".into(), "1.0".into()];
             let mut st = InspectorState::default();
             let changed = apply_fluent_slot_edit(
+                None,
+                None,
                 method,
                 &mut args,
                 0,
@@ -3527,10 +3608,9 @@ mod scalar_and_color_tests {
 
         let swatch = app
             .world_mut()
-            .query_filtered::<(Entity, &PropertyBinding<InspectorField>), With<PetalsColorSwatch>>()
+            .query_filtered::<Entity, With<PetalsColorSwatch>>()
             .single(app.world())
-            .expect("swatch mounted")
-            .0;
+            .expect("swatch mounted");
         app.world_mut().trigger(Activate { entity: swatch });
         app.world_mut().flush();
         let popover = *app
@@ -3546,6 +3626,7 @@ mod scalar_and_color_tests {
                 entity: popover.color_panel,
                 rgba: [step as f32 / 10.0, 0.2, 0.4, 1.0],
                 committed: false,
+                ..Default::default()
             });
             app.update();
         }
@@ -3573,6 +3654,7 @@ mod scalar_and_color_tests {
                 entity: popover.color_panel,
                 rgba: [1.0, g, 0.0, 1.0],
                 committed: false,
+                ..Default::default()
             });
             app.update();
             let stack = &app.world().resource::<EditorProject>().documents["startup.hks"].undo_stack;
@@ -3587,6 +3669,7 @@ mod scalar_and_color_tests {
             entity: popover.color_panel,
             rgba: [1.0, 150.0 / 255.0, 0.0, 1.0],
             committed: true,
+            ..Default::default()
         });
         app.update();
 

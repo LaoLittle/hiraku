@@ -1,8 +1,415 @@
+use std::ops::Range;
+
+use hiraku_script::ast::{Expr, ExprKind, Stmt};
+
+use super::semantic::{EditPlan, ProtectedSpan, SourcePatch};
 use super::source_patch::{
     escape_hks_string, extract_balanced_brace_slice, find_matching_brace,
     find_top_level_open_brace, patch_root_call_first_string_arg,
 };
-use super::types::{AsyncExecMode, AudioStopAction, CommandFields, CommandItem, DialogueMode};
+use super::types::{
+    AsyncExecMode, AudioStopAction, CommandFields, CommandItem, DialogueMode, FluentModifierCall,
+};
+use super::values::callee_name;
+
+fn try_patch_fluent_call_args_in_place(
+    old_slice: &str,
+    root_callee: &str,
+    receiver_is_var: bool,
+    root_args: &[String],
+    modifiers: &[FluentModifierCall],
+    handle_name: &str,
+) -> Option<String> {
+    let probe = format!("{old_slice}\n");
+    let program = hiraku_script::parse_program(&probe).ok()?;
+    if program.statements.len() != 1 {
+        return None;
+    }
+    let root_expr: &Expr = match &program.statements[0] {
+        Stmt::Expr(expr) if handle_name.trim().is_empty() => expr,
+        Stmt::Let {
+            name,
+            mutable: false,
+            type_annotation: None,
+            value,
+            ..
+        } if name == handle_name.trim() && !handle_name.trim().is_empty() => value,
+        _ => return None,
+    };
+
+    let mut rev_mod_spans: Vec<(String, Vec<Range<usize>>)> = Vec::new();
+    let mut cur = root_expr;
+    for _ in 0..modifiers.len() {
+        let ExprKind::Call {
+            callee,
+            arguments,
+            trailing_block: None,
+            ..
+        } = &cur.kind
+        else {
+            return None;
+        };
+        let ExprKind::Member { object, name } = &callee.kind else {
+            return None;
+        };
+        let arg_spans: Vec<Range<usize>> = arguments
+            .iter()
+            .map(|a| a.value.span.start..a.value.span.end)
+            .collect();
+        rev_mod_spans.push((name.clone(), arg_spans));
+        cur = object;
+    }
+    rev_mod_spans.reverse();
+
+    let root_arg_spans: Vec<Range<usize>> = if receiver_is_var {
+        let ExprKind::Ident(ident) = &cur.kind else {
+            return None;
+        };
+        if ident != root_callee.trim() || !root_args.is_empty() {
+            return None;
+        }
+        Vec::new()
+    } else {
+        let ExprKind::Call {
+            callee,
+            arguments,
+            trailing_block: None,
+            ..
+        } = &cur.kind
+        else {
+            return None;
+        };
+        if callee_name(callee) != root_callee.trim() || arguments.len() != root_args.len() {
+            return None;
+        }
+        arguments
+            .iter()
+            .map(|a| a.value.span.start..a.value.span.end)
+            .collect()
+    };
+
+    let mut plan = EditPlan::default();
+    for (span, new_val) in root_arg_spans.into_iter().zip(root_args.iter()) {
+        let old_val = old_slice.get(span.clone())?;
+        if old_val == new_val.as_str() {
+            plan.protected_spans.push(ProtectedSpan {
+                range: span,
+                expected_text: old_val.to_string(),
+            });
+        } else {
+            plan.push(SourcePatch::replace(span, new_val.clone()));
+        }
+    }
+
+    for (mod_call, (ast_method, arg_spans)) in modifiers.iter().zip(rev_mod_spans.into_iter()) {
+        if ast_method != mod_call.method.trim() || arg_spans.len() != mod_call.args.len() {
+            return None;
+        }
+        for (span, new_val) in arg_spans.into_iter().zip(mod_call.args.iter()) {
+            let old_val = old_slice.get(span.clone())?;
+            if old_val == new_val.as_str() {
+                plan.protected_spans.push(ProtectedSpan {
+                    range: span,
+                    expected_text: old_val.to_string(),
+                });
+            } else {
+                plan.push(SourcePatch::replace(span, new_val.clone()));
+            }
+        }
+    }
+
+    if plan.is_empty() {
+        Some(old_slice.to_string())
+    } else {
+        plan.apply_validated(old_slice).ok()
+    }
+}
+
+/// Surgically patches an existing compact `char("...")` statement in place on its parsed AST/CST
+/// chain so existing modifier ordering (e.g. `char("Hero").hide().time(200ms)`) and untouched
+/// links survive byte-for-byte without reordering or dropping siblings (Astra P0-A).
+fn try_patch_compact_character_in_place(
+    old_slice: &str,
+    old_fields: &CommandFields,
+    name: &str,
+    pose: &str,
+    slot: &str,
+    visibility: &str,
+    duration: &str,
+    awaited: bool,
+) -> Option<String> {
+    let probe = format!("{old_slice}\n");
+    let tree = hiraku_script::cst::SyntaxTree::parse(probe.as_str());
+    if !tree.errors.is_empty() {
+        return None;
+    }
+    let program = tree.ast.as_ref()?;
+    if program.statements.len() != 1 {
+        return None;
+    }
+    let Stmt::Expr(top_expr) = &program.statements[0] else {
+        return None;
+    };
+
+    struct LinkInfo {
+        method: String,
+        link_range: Range<usize>,
+        arg_range: Option<Range<usize>>,
+    }
+
+    let mut rev_links: Vec<LinkInfo> = Vec::new();
+    let mut cur = top_expr;
+    let (root_call_end, root_arg_range) = loop {
+        let ExprKind::Call {
+            callee,
+            arguments,
+            trailing_block: None,
+            ..
+        } = &cur.kind
+        else {
+            return None;
+        };
+        match &callee.kind {
+            ExprKind::Member { object, name: m_name } => {
+                let dot_tok = tree.tokens.iter().find(|t| {
+                    t.kind == hiraku_script::lex::TokenKind::Dot
+                        && t.span.start >= object.span.end
+                        && t.span.end <= callee.span.end
+                })?;
+                if arguments.len() > 1 {
+                    return None;
+                }
+                rev_links.push(LinkInfo {
+                    method: m_name.clone(),
+                    link_range: dot_tok.span.start..cur.span.end,
+                    arg_range: arguments.first().map(|a| a.value.span.range()),
+                });
+                cur = object.as_ref();
+            }
+            ExprKind::Ident(fn_name) if fn_name == "char" && arguments.len() == 1 => {
+                break (cur.span.end, arguments[0].value.span.range());
+            }
+            _ => return None,
+        }
+    };
+    rev_links.reverse();
+
+    // Refuse in-place compact rewrite if any modifier appears more than once or is unrecognized.
+    for (idx, l) in rev_links.iter().enumerate() {
+        if !matches!(
+            l.method.as_str(),
+            "pose" | "at" | "show" | "hide" | "time" | "await"
+        ) {
+            return None;
+        }
+        if rev_links[idx + 1..].iter().any(|o| o.method == l.method) {
+            return None;
+        }
+        if matches!(l.method.as_str(), "show" | "hide")
+            && rev_links[idx + 1..]
+                .iter()
+                .any(|o| matches!(o.method.as_str(), "show" | "hide"))
+        {
+            return None;
+        }
+    }
+
+    let (name_changed, pose_changed, slot_changed, dur_changed) = match old_fields {
+        CommandFields::Character {
+            name: old_name,
+            pose: old_pose,
+            slot: old_slot,
+            duration: old_dur,
+            ..
+        } => (
+            name != old_name,
+            pose != old_pose,
+            slot != old_slot,
+            duration != old_dur,
+        ),
+        _ => (true, true, true, true),
+    };
+
+    let mut plan = EditPlan::default();
+    if name_changed {
+        let new_name_lit = format!("\"{}\"", escape_hks_string(name.trim()));
+        if old_slice.get(root_arg_range.clone())? != new_name_lit {
+            plan.push(SourcePatch::replace(root_arg_range, new_name_lit));
+        }
+    } else if let Some(orig) = old_slice.get(root_arg_range.clone()) {
+        plan.protected_spans.push(ProtectedSpan {
+            range: root_arg_range,
+            expected_text: orig.to_string(),
+        });
+    }
+
+    // Never `.trim()` `pose` — leading/trailing spaces in `.pose(" smile ")` are runtime-significant!
+    let desired_pose = (!pose.is_empty()).then(|| format!("\"{}\"", escape_hks_string(pose)));
+    let desired_slot = (!slot.trim().is_empty()).then(|| slot.trim().to_string());
+    let desired_vis = match visibility.trim() {
+        "show" => Some("show"),
+        "hide" => Some("hide"),
+        _ => None,
+    };
+    let desired_dur = (!duration.trim().is_empty()).then(|| duration.trim().to_string());
+
+    let mut saw_pose = false;
+    let mut saw_at = false;
+    let mut saw_vis = false;
+    let mut saw_time = false;
+    let mut saw_await = false;
+    let mut await_dot_start: Option<usize> = None;
+
+    for link in &rev_links {
+        match link.method.as_str() {
+            "pose" => {
+                saw_pose = true;
+                if !pose_changed {
+                    if let Some(orig) = old_slice.get(link.link_range.clone()) {
+                        plan.protected_spans.push(ProtectedSpan {
+                            range: link.link_range.clone(),
+                            expected_text: orig.to_string(),
+                        });
+                    }
+                    continue;
+                }
+                match (&desired_pose, &link.arg_range) {
+                    (Some(val), Some(ar)) => {
+                        if old_slice.get(ar.clone())? != val {
+                            plan.push(SourcePatch::replace(ar.clone(), val.clone()));
+                        }
+                    }
+                    (None, _) => plan.push(SourcePatch::replace(link.link_range.clone(), "")),
+                    _ => return None,
+                }
+            }
+            "at" => {
+                saw_at = true;
+                if !slot_changed {
+                    if let Some(orig) = old_slice.get(link.link_range.clone()) {
+                        plan.protected_spans.push(ProtectedSpan {
+                            range: link.link_range.clone(),
+                            expected_text: orig.to_string(),
+                        });
+                    }
+                    continue;
+                }
+                match (&desired_slot, &link.arg_range) {
+                    (Some(val), Some(ar)) => {
+                        if old_slice.get(ar.clone())? != val {
+                            plan.push(SourcePatch::replace(ar.clone(), val.clone()));
+                        }
+                    }
+                    (None, _) => plan.push(SourcePatch::replace(link.link_range.clone(), "")),
+                    _ => return None,
+                }
+            }
+            "show" | "hide" => {
+                saw_vis = true;
+                match desired_vis {
+                    Some(v) if v == link.method => {}
+                    Some(v) => {
+                        plan.push(SourcePatch::replace(
+                            link.link_range.clone(),
+                            format!(".{v}()"),
+                        ));
+                    }
+                    None => plan.push(SourcePatch::replace(link.link_range.clone(), "")),
+                }
+            }
+            "time" => {
+                saw_time = true;
+                if !dur_changed {
+                    if let Some(orig) = old_slice.get(link.link_range.clone()) {
+                        plan.protected_spans.push(ProtectedSpan {
+                            range: link.link_range.clone(),
+                            expected_text: orig.to_string(),
+                        });
+                    }
+                    continue;
+                }
+                match (&desired_dur, &link.arg_range) {
+                    (Some(val), Some(ar)) => {
+                        if old_slice.get(ar.clone())? != val {
+                            plan.push(SourcePatch::replace(ar.clone(), val.clone()));
+                        }
+                    }
+                    (None, _) => plan.push(SourcePatch::replace(link.link_range.clone(), "")),
+                    _ => return None,
+                }
+            }
+            "await" => {
+                saw_await = true;
+                await_dot_start = Some(link.link_range.start);
+                if !awaited {
+                    plan.push(SourcePatch::replace(link.link_range.clone(), ""));
+                }
+            }
+            _ => return None,
+        }
+    }
+
+    // Insert newly added modifiers while preserving existing link order:
+    // `.pose(...)` inserts right after `char("...")`; `.at(...)`, `.show()`/`.hide()`, `.time(...)`
+    // insert right before `.await()` (or at the end of the chain); `.await()` appends at the end.
+    if !saw_pose
+        && let Some(val) = desired_pose
+    {
+        plan.push(SourcePatch::insert(root_call_end, format!(".pose({val})")));
+    }
+
+    let mut before_await_suffix = String::new();
+    if !saw_at
+        && let Some(val) = desired_slot
+    {
+        before_await_suffix.push_str(&format!(".at({val})"));
+    }
+    if !saw_vis
+        && let Some(v) = desired_vis
+    {
+        before_await_suffix.push_str(&format!(".{v}()"));
+    }
+    if !saw_time
+        && let Some(val) = desired_dur
+    {
+        before_await_suffix.push_str(&format!(".time({val})"));
+    }
+
+    let chain_end = rev_links
+        .last()
+        .map(|l| l.link_range.end)
+        .unwrap_or(root_call_end);
+
+    if let Some(aw_pos) = await_dot_start {
+        if !before_await_suffix.is_empty() {
+            if awaited {
+                plan.push(SourcePatch::insert(aw_pos, before_await_suffix));
+            } else {
+                // `aw_pos..chain_end` is already being deleted; replace it with `before_await_suffix`!
+                if let Some(p) = plan
+                    .patches
+                    .iter_mut()
+                    .find(|p| p.range.start == aw_pos && p.replacement.is_empty())
+                {
+                    p.replacement = before_await_suffix;
+                }
+            }
+        }
+    } else {
+        if !saw_await && awaited {
+            before_await_suffix.push_str(".await()");
+        }
+        if !before_await_suffix.is_empty() {
+            plan.push(SourcePatch::insert(chain_end, before_await_suffix));
+        }
+    }
+
+    if plan.is_empty() {
+        Some(old_slice.to_string())
+    } else {
+        plan.apply_validated(old_slice).ok()
+    }
+}
 
 /// Renders the updated `.hks` statement text for `item` with `fields`, without splicing it
 /// into the full document buffer.
@@ -126,25 +533,38 @@ pub fn render_command_replacement(
             duration,
             awaited,
         } => {
-            let mut s = format!("char(\"{}\")", escape_hks_string(name.trim()));
-            if !pose.trim().is_empty() {
-                s.push_str(&format!(".pose(\"{}\")", escape_hks_string(pose.trim())));
+            if let Some(patched) = try_patch_compact_character_in_place(
+                &source[item.span.clone()],
+                &item.fields,
+                name,
+                pose,
+                slot,
+                visibility,
+                duration,
+                *awaited,
+            ) {
+                patched
+            } else {
+                let mut s = format!("char(\"{}\")", escape_hks_string(name.trim()));
+                if !pose.is_empty() {
+                    s.push_str(&format!(".pose(\"{}\")", escape_hks_string(pose)));
+                }
+                if !slot.trim().is_empty() {
+                    s.push_str(&format!(".at({})", slot.trim()));
+                }
+                match visibility.trim() {
+                    "show" => s.push_str(".show()"),
+                    "hide" => s.push_str(".hide()"),
+                    _ => {}
+                }
+                if !duration.trim().is_empty() {
+                    s.push_str(&format!(".time({})", duration.trim()));
+                }
+                if *awaited {
+                    s.push_str(".await()");
+                }
+                s
             }
-            if !slot.trim().is_empty() {
-                s.push_str(&format!(".at({})", slot.trim()));
-            }
-            match visibility.trim() {
-                "show" => s.push_str(".show()"),
-                "hide" => s.push_str(".hide()"),
-                _ => {}
-            }
-            if !duration.trim().is_empty() {
-                s.push_str(&format!(".time({})", duration.trim()));
-            }
-            if *awaited {
-                s.push_str(".await()");
-            }
-            s
         }
         CommandFields::Audio {
             kind,
@@ -337,18 +757,29 @@ pub fn render_command_replacement(
             handle_name,
             ..
         } => {
-            let mut s = if *receiver_is_var {
-                root_callee.trim().to_string()
+            if let Some(patched) = try_patch_fluent_call_args_in_place(
+                &source[item.span.clone()],
+                root_callee,
+                *receiver_is_var,
+                root_args,
+                modifiers,
+                handle_name,
+            ) {
+                patched
             } else {
-                format!("{}({})", root_callee.trim(), root_args.join(", "))
-            };
-            for m in modifiers {
-                s.push_str(&format!(".{}({})", m.method.trim(), m.args.join(", ")));
-            }
-            if !handle_name.trim().is_empty() {
-                format!("let {} = {s}", handle_name.trim())
-            } else {
-                s
+                let mut s = if *receiver_is_var {
+                    root_callee.trim().to_string()
+                } else {
+                    format!("{}({})", root_callee.trim(), root_args.join(", "))
+                };
+                for m in modifiers {
+                    s.push_str(&format!(".{}({})", m.method.trim(), m.args.join(", ")));
+                }
+                if !handle_name.trim().is_empty() {
+                    format!("let {} = {s}", handle_name.trim())
+                } else {
+                    s
+                }
             }
         }
         CommandFields::AsyncBlock {

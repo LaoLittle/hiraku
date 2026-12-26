@@ -24,9 +24,7 @@ use super::state::{
 use crate::icons::{self, Icon};
 use crate::layout::Tooltip;
 use crate::model::EditorProject;
-use crate::model::character_doc::{
-    ActorKind, CharacterPartDoc, PartBlendMode, PartMaskKind,
-};
+use crate::model::character_doc::{ActorKind, CharacterPartDoc, PartBlendMode, PartMaskKind};
 use crate::theme::colors;
 use crate::ui::character_preview::{CharLayersScrollArea, CharacterPreviewState};
 use crate::ui::widgets::{
@@ -35,10 +33,12 @@ use crate::ui::widgets::{
 };
 use bevy::ecs::system::SystemParam;
 use bevy::feathers::constants::fonts;
+use bevy::input_focus::InputFocus;
 use bevy::picking::cursor::EntityCursor;
 use bevy::prelude::*;
 use bevy::text::{EditableText, FontSourceTemplate, TextEdit};
 use bevy::window::{RequestRedraw, SystemCursorIcon};
+use hiraku_petals::{ColorPanelPopover, ScalarDragState, ScalarEditMode};
 
 // ---------------------------------------------------------------------------
 // Systems
@@ -46,59 +46,76 @@ use bevy::window::{RequestRedraw, SystemCursorIcon};
 
 pub(super) fn sync_character_composer_doc(
     project: Res<EditorProject>,
-    preview: Res<CharacterPreviewState>,
+    mut preview: ResMut<CharacterPreviewState>,
     mut composer: ResMut<CharacterComposerState>,
 ) {
-    if composer.last_project_rev != project.revision {
-        composer.last_project_rev = project.revision;
-        composer.ui_dirty = true;
-    }
     if preview.selected_character != composer.loaded_char_id {
-        if let Some(ref cid) = preview.selected_character {
-            composer.load_for_character(&project, cid);
+        if let Some(cid) = preview.selected_character.clone() {
+            composer.load_for_character(&project, &cid);
         } else {
             composer.loaded_char_id = None;
             composer.loaded_char_rel = None;
+            composer.loaded_hson_generation = None;
             composer.doc = None;
             composer.editing_part_id = None;
             composer.selected_expr = None;
             composer.expr_rename_input.clear();
             composer.pending_seed_expr_rename = true;
             composer.ui_dirty = true;
+            composer.controls_dirty = true;
+        }
+        composer.last_project_rev = project.revision;
+        return;
+    }
+
+    if composer.last_project_rev != project.revision {
+        composer.last_project_rev = project.revision;
+        // Re-parse working copy when modified externally (e.g. Cmd+Z Undo, Redo, or ScriptEditor).
+        if !composer.scrub_in_progress {
+            let _ = composer.sync_from_project_working_copy(&project, Some(&mut preview));
+            composer.ui_dirty = true;
+            composer.controls_dirty = true;
         }
     }
 }
 
 pub(super) fn seed_composer_inputs(
+    focus: Option<Res<InputFocus>>,
     mut composer: ResMut<CharacterComposerState>,
-    mut q_inputs: Query<(&ComposerInput, &mut EditableText)>,
+    mut q_inputs: Query<(Entity, &ComposerInput, &mut EditableText)>,
 ) {
     let any_pending = composer.pending_seed_new_char
+        || composer.pending_seed_char_name
         || composer.pending_seed_slot
         || composer.pending_seed_part
         || composer.pending_seed_expr
         || composer.pending_seed_expr_rename
-        || composer.pending_seed_fade
         || composer.pending_seed_motion
         || composer.pending_seed_transition
         || composer.pending_seed_video_pose
         || composer.pending_seed_gltf_model
-        || composer.pending_seed_gltf_cam
-        || composer.pending_seed_gltf_shading
         || composer.pending_seed_gltf_pose;
     if !any_pending {
         return;
     }
 
+    let focused_ent = focus.as_deref().and_then(InputFocus::get);
     let seed = |ed: &mut EditableText, val: &str| {
         ed.queue_edit(TextEdit::SelectAll);
         ed.queue_edit(TextEdit::Insert(val.to_string().into()));
     };
 
-    for (input, mut ed) in &mut q_inputs {
+    for (ent, input, mut ed) in &mut q_inputs {
+        // Never stomp an actively focused text input while the author is typing!
+        if focused_ent == Some(ent) {
+            continue;
+        }
         match input.0 {
             ComposerInputKind::NewCharName if composer.pending_seed_new_char => {
                 seed(&mut ed, &composer.new_char_name);
+            }
+            ComposerInputKind::CharName if composer.pending_seed_char_name => {
+                seed(&mut ed, &composer.char_name_input);
             }
             ComposerInputKind::SlotName if composer.pending_seed_slot => {
                 seed(&mut ed, &composer.new_slot_name);
@@ -109,59 +126,17 @@ pub(super) fn seed_composer_inputs(
             ComposerInputKind::PartTexture if composer.pending_seed_part => {
                 seed(&mut ed, &composer.part_texture);
             }
-            ComposerInputKind::PartOffsetX if composer.pending_seed_part => {
-                seed(&mut ed, &composer.part_offset_x);
-            }
-            ComposerInputKind::PartOffsetY if composer.pending_seed_part => {
-                seed(&mut ed, &composer.part_offset_y);
-            }
-            ComposerInputKind::PartLayer if composer.pending_seed_part => {
-                seed(&mut ed, &composer.part_layer);
-            }
-            ComposerInputKind::PartColorR if composer.pending_seed_part => {
-                seed(&mut ed, &composer.part_color_r);
-            }
-            ComposerInputKind::PartColorG if composer.pending_seed_part => {
-                seed(&mut ed, &composer.part_color_g);
-            }
-            ComposerInputKind::PartColorB if composer.pending_seed_part => {
-                seed(&mut ed, &composer.part_color_b);
-            }
-            ComposerInputKind::PartColorA if composer.pending_seed_part => {
-                seed(&mut ed, &composer.part_color_a);
-            }
-            ComposerInputKind::PartRectX if composer.pending_seed_part => {
-                seed(&mut ed, &composer.part_rect_x);
-            }
-            ComposerInputKind::PartRectY if composer.pending_seed_part => {
-                seed(&mut ed, &composer.part_rect_y);
-            }
-            ComposerInputKind::PartRectW if composer.pending_seed_part => {
-                seed(&mut ed, &composer.part_rect_w);
-            }
-            ComposerInputKind::PartRectH if composer.pending_seed_part => {
-                seed(&mut ed, &composer.part_rect_h);
-            }
-            ComposerInputKind::PartMaskRef if composer.pending_seed_part => {
-                seed(&mut ed, &composer.part_mask_ref);
-            }
             ComposerInputKind::ExprName if composer.pending_seed_expr => {
                 seed(&mut ed, &composer.new_expr_name);
             }
             ComposerInputKind::ExprRename if composer.pending_seed_expr_rename => {
                 seed(&mut ed, &composer.expr_rename_input);
             }
-            ComposerInputKind::DefaultFadeMs if composer.pending_seed_fade => {
-                seed(&mut ed, &composer.default_fade_input);
-            }
             ComposerInputKind::MotionId if composer.pending_seed_motion => {
                 seed(&mut ed, &composer.motion_id);
             }
             ComposerInputKind::MotionClip if composer.pending_seed_motion => {
                 seed(&mut ed, &composer.motion_clip);
-            }
-            ComposerInputKind::MotionSpeed if composer.pending_seed_motion => {
-                seed(&mut ed, &composer.motion_speed);
             }
             ComposerInputKind::TransFrom if composer.pending_seed_transition => {
                 seed(&mut ed, &composer.trans_from);
@@ -171,12 +146,6 @@ pub(super) fn seed_composer_inputs(
             }
             ComposerInputKind::TransClip if composer.pending_seed_transition => {
                 seed(&mut ed, &composer.trans_clip);
-            }
-            ComposerInputKind::TransEntryFade if composer.pending_seed_transition => {
-                seed(&mut ed, &composer.trans_entry_fade);
-            }
-            ComposerInputKind::TransExitFade if composer.pending_seed_transition => {
-                seed(&mut ed, &composer.trans_exit_fade);
             }
             ComposerInputKind::VideoPoseName if composer.pending_seed_video_pose => {
                 seed(&mut ed, &composer.video_pose_name);
@@ -190,42 +159,6 @@ pub(super) fn seed_composer_inputs(
             ComposerInputKind::GltfModelPath if composer.pending_seed_gltf_model => {
                 seed(&mut ed, &composer.gltf_model_input);
             }
-            ComposerInputKind::GltfCamDist if composer.pending_seed_gltf_cam => {
-                seed(&mut ed, &composer.gltf_cam_dist);
-            }
-            ComposerInputKind::GltfCamFov if composer.pending_seed_gltf_cam => {
-                seed(&mut ed, &composer.gltf_cam_fov);
-            }
-            ComposerInputKind::GltfCamLookX if composer.pending_seed_gltf_cam => {
-                seed(&mut ed, &composer.gltf_cam_look_x);
-            }
-            ComposerInputKind::GltfCamLookY if composer.pending_seed_gltf_cam => {
-                seed(&mut ed, &composer.gltf_cam_look_y);
-            }
-            ComposerInputKind::GltfCamLookZ if composer.pending_seed_gltf_cam => {
-                seed(&mut ed, &composer.gltf_cam_look_z);
-            }
-            ComposerInputKind::GltfCamOffX if composer.pending_seed_gltf_cam => {
-                seed(&mut ed, &composer.gltf_cam_off_x);
-            }
-            ComposerInputKind::GltfCamOffY if composer.pending_seed_gltf_cam => {
-                seed(&mut ed, &composer.gltf_cam_off_y);
-            }
-            ComposerInputKind::GltfCamResW if composer.pending_seed_gltf_cam => {
-                seed(&mut ed, &composer.gltf_cam_res_w);
-            }
-            ComposerInputKind::GltfCamResH if composer.pending_seed_gltf_cam => {
-                seed(&mut ed, &composer.gltf_cam_res_h);
-            }
-            ComposerInputKind::GltfCamLight if composer.pending_seed_gltf_cam => {
-                seed(&mut ed, &composer.gltf_cam_light);
-            }
-            ComposerInputKind::GltfToonOutline if composer.pending_seed_gltf_shading => {
-                seed(&mut ed, &composer.gltf_toon_outline);
-            }
-            ComposerInputKind::GltfToonSoftness if composer.pending_seed_gltf_shading => {
-                seed(&mut ed, &composer.gltf_toon_softness);
-            }
             ComposerInputKind::GltfPoseName if composer.pending_seed_gltf_pose => {
                 seed(&mut ed, &composer.gltf_new_pose_name);
             }
@@ -234,17 +167,15 @@ pub(super) fn seed_composer_inputs(
     }
 
     composer.pending_seed_new_char = false;
+    composer.pending_seed_char_name = false;
     composer.pending_seed_slot = false;
     composer.pending_seed_part = false;
     composer.pending_seed_expr = false;
     composer.pending_seed_expr_rename = false;
-    composer.pending_seed_fade = false;
     composer.pending_seed_motion = false;
     composer.pending_seed_transition = false;
     composer.pending_seed_video_pose = false;
     composer.pending_seed_gltf_model = false;
-    composer.pending_seed_gltf_cam = false;
-    composer.pending_seed_gltf_shading = false;
     composer.pending_seed_gltf_pose = false;
 }
 
@@ -274,22 +205,59 @@ pub(super) struct ComposerUiQueries<'w, 's> {
     >,
     labels: Query<'w, 's, (&'static ComposerDynamicLabel, &'static mut Text)>,
     containers: Query<'w, 's, (Entity, &'static ComposerDynamicContainer)>,
+    parents: Query<'w, 's, &'static ChildOf>,
+    scalars: Query<'w, 's, (Entity, &'static ScalarDragState)>,
+    popovers: Query<'w, 's, &'static ColorPanelPopover>,
+}
+
+impl<'w, 's> ComposerUiQueries<'w, 's> {
+    fn container_has_active_child(&self, container: Entity, focused: Option<Entity>) -> bool {
+        let is_inside = |mut cur: Entity| -> bool {
+            loop {
+                if cur == container {
+                    return true;
+                }
+                match self.parents.get(cur) {
+                    Ok(p) => cur = p.parent(),
+                    Err(_) => return false,
+                }
+            }
+        };
+        if let Some(f) = focused
+            && is_inside(f)
+        {
+            return true;
+        }
+        for (ent, drag) in &self.scalars {
+            if drag.mode != ScalarEditMode::Idle && is_inside(ent) {
+                return true;
+            }
+        }
+        for pop in &self.popovers {
+            if is_inside(pop.overlay.anchor) {
+                return true;
+            }
+        }
+        false
+    }
 }
 
 pub(super) fn rebuild_character_composer_ui(
     project: Res<EditorProject>,
+    focus: Option<Res<InputFocus>>,
     mut composer: ResMut<CharacterComposerState>,
     mut ui: ComposerUiQueries,
     mut redraw: MessageWriter<RequestRedraw>,
     mut commands: Commands,
 ) {
-    if !composer.ui_dirty {
+    if !composer.ui_dirty && !(composer.list_rebuild_deferred && !composer.scrub_in_progress) {
         return;
     }
     composer.ui_dirty = false;
     redraw.write(RequestRedraw);
 
     let in_composer = composer.right_mode == CharRightMode::Composer;
+    let has_doc = composer.doc.is_some();
     let active_kind = composer
         .doc
         .as_ref()
@@ -326,6 +294,7 @@ pub(super) fn rebuild_character_composer_ui(
         let show = match section {
             ComposerConditionalSection::NewBar => composer.new_char_open,
             ComposerConditionalSection::ComposerRoot => in_composer,
+            ComposerConditionalSection::CharIdentityBar => has_doc,
             ComposerConditionalSection::Tab1Btn => active_kind != ActorKind::Video,
             ComposerConditionalSection::PartsPane => {
                 active_kind == ActorKind::Layered2d
@@ -391,8 +360,16 @@ pub(super) fn rebuild_character_composer_ui(
         });
     }
 
+    let is_dirty = composer.is_working_copy_dirty(&project);
     for (&kind, mut lbl) in &mut ui.labels {
         lbl.0 = match kind {
+            ComposerDynamicLabel::CharDirtyBadge => {
+                if is_dirty {
+                    "● Unsaved".to_string()
+                } else {
+                    "Saved".to_string()
+                }
+            }
             ComposerDynamicLabel::PartSource => composer.part_source_mode.label().to_string(),
             ComposerDynamicLabel::PartBlend => format!("Blend: {}", composer.part_blend.label()),
             ComposerDynamicLabel::PartRectToggle => {
@@ -455,6 +432,19 @@ pub(super) fn rebuild_character_composer_ui(
     if !in_composer {
         return;
     }
+
+    // Never tear down dynamic list containers mid-scrub or while any descendant inside a dynamic
+    // container holds keyboard focus, an active `PetalsScalarInput` drag/edit, or an open popover!
+    let focused_ent = focus.as_deref().and_then(InputFocus::get);
+    let any_active_in_containers = ui
+        .containers
+        .iter()
+        .any(|(ent, _)| ui.container_has_active_child(ent, focused_ent));
+    if composer.scrub_in_progress || any_active_in_containers {
+        composer.list_rebuild_deferred = true;
+        return;
+    }
+    composer.list_rebuild_deferred = false;
 
     let container_of = |target: ComposerDynamicContainer| -> Option<Entity> {
         ui.containers
@@ -524,7 +514,7 @@ pub(super) fn rebuild_character_composer_ui(
         }
     }
 
-    // 2. Quick texture picker chips (top-K borrowed matches via AssetCatalogIndex, zero full clone)
+    // 2. Quick texture picker chips
     if composer.part_source_mode == PartSourceMode::Texture
         && let Some(tex_ent) = container_of(ComposerDynamicContainer::PartTexQuickList)
     {
@@ -548,7 +538,7 @@ pub(super) fn rebuild_character_composer_ui(
         }
     }
 
-    // 3. Part slot selector pills (None + declared slots) in a shared FormRow
+    // 3. Part slot selector pills
     if let Some(slot_pick_ent) = container_of(ComposerDynamicContainer::PartSlotList) {
         let selected_slot = if composer.part_slot.trim().is_empty() {
             SLOT_NONE_ID.to_string()
@@ -578,7 +568,8 @@ pub(super) fn rebuild_character_composer_ui(
                     false,
                     &ValidationState::Valid,
                 );
-                let group = spawn_segmented_chips(world, row.control, &selected_slot, &slot_options);
+                let group =
+                    spawn_segmented_chips(world, row.control, &selected_slot, &slot_options);
                 world.entity_mut(group).observe(on_pick_part_slot_selected);
             }
         });
@@ -688,6 +679,9 @@ pub(super) fn rebuild_character_composer_ui(
             if part.rect.is_some() {
                 badges.push("RECT".to_string());
             }
+            if (part.scale - 1.0).abs() > 1e-4 {
+                badges.push(format!("{:.2}x", part.scale));
+            }
             if let Some(m) = part.mask {
                 let k = match m.kind {
                     PartMaskKind::Write => "W",
@@ -696,7 +690,10 @@ pub(super) fn rebuild_character_composer_ui(
                 badges.push(format!("M:{k}#{}", m.reference));
             }
             if part.color != [255, 255, 255, 255] {
-                badges.push(format!("a={}", part.color[3]));
+                badges.push(format!(
+                    "#{:02X}{:02X}{:02X}{:02X}",
+                    part.color[0], part.color[1], part.color[2], part.color[3]
+                ));
             }
             let badge_str = if badges.is_empty() {
                 String::new()
@@ -797,7 +794,7 @@ pub(super) fn rebuild_character_composer_ui(
         }
     }
 
-    // 5. Expressions list chips (filtered + capped at 48, selected expression prioritized)
+    // 5. Expressions list chips
     if let Some(exprs_ent) = container_of(ComposerDynamicContainer::ExprsList) {
         let needle = composer.exprs_search.trim().to_ascii_lowercase();
         let matching: Vec<&String> = doc
@@ -876,7 +873,7 @@ pub(super) fn rebuild_character_composer_ui(
         }
     }
 
-    // 6. Selected expression detail editor (Basis + Default + Slot Clear + Parts + Sub-Expressions)
+    // 6. Selected expression detail editor
     if let Some(detail_ent) = container_of(ComposerDynamicContainer::ExprDetailBody)
         && let Some(sel_name) = composer.selected_expr.as_deref()
         && let Some(expr) = doc.expressions.get(sel_name)
@@ -963,7 +960,6 @@ pub(super) fn rebuild_character_composer_ui(
             .id();
         commands.entity(detail_ent).add_child(header);
 
-        // Clear Slot row
         let clear_label = commands
             .spawn_scene(bsn! {
                 Text("CLEAR SLOT (OPTIONAL)")
@@ -1042,7 +1038,6 @@ pub(super) fn rebuild_character_composer_ui(
         }
         commands.entity(detail_ent).add_child(clear_wrap);
 
-        // Parts checklist with slot filter pills + search + 48 chip cap (checked prioritized first)
         let parts_hdr = commands
             .spawn_scene(bsn! {
                 Text({format!("PARTS IN EXPRESSION ({} active)", expr.parts.len())})
@@ -1122,7 +1117,6 @@ pub(super) fn rebuild_character_composer_ui(
                 Some((pid, part, checked))
             })
             .collect();
-        // Keep parts in strictly stable alphabetical order so toggling checkboxes never reorders buttons.
         filtered_parts.sort_by(|a, b| a.0.cmp(b.0));
 
         let total_part_chips = filtered_parts.len();
@@ -1213,7 +1207,6 @@ pub(super) fn rebuild_character_composer_ui(
             commands.entity(detail_ent).add_child(hint);
         }
 
-        // Nested sub-expressions checklist (filtered + 48 chip cap, checked prioritized first)
         if doc.expressions.len() > 1 {
             let nested_hdr = commands
                 .spawn_scene(bsn! {
@@ -1240,7 +1233,6 @@ pub(super) fn rebuild_character_composer_ui(
                     (other, checked)
                 })
                 .collect();
-            // Keep sub-expressions in strictly stable order so toggling never reorders chips.
             filtered_nested.sort_by(|a, b| a.0.cmp(b.0));
 
             let total_nested = filtered_nested.len();
@@ -1332,8 +1324,10 @@ pub(super) fn rebuild_character_composer_ui(
         }
     }
 
+    let doc_kind = doc.kind;
+
     // 7. 3D glTF Model Quick-Picks & Morph/Node Poses UI
-    if doc.kind == ActorKind::Gltf {
+    if doc_kind == ActorKind::Gltf {
         rebuild_gltf_composer_ui(
             &mut commands,
             &project,
@@ -1346,7 +1340,7 @@ pub(super) fn rebuild_character_composer_ui(
     }
 
     // 8. Video Poses UI
-    if doc.kind == ActorKind::Video {
+    if doc_kind == ActorKind::Video {
         rebuild_video_poses_composer_ui(
             &mut commands,
             &project,
@@ -1357,7 +1351,7 @@ pub(super) fn rebuild_character_composer_ui(
         );
     }
 
-    // 9. Motions & Transitions UI (shared across Layered2d, Video, and 3D glTF)
+    // 9. Motions & Transitions UI
     rebuild_motions_composer_ui(
         &mut commands,
         &project,
@@ -1370,4 +1364,8 @@ pub(super) fn rebuild_character_composer_ui(
         container_of(ComposerDynamicContainer::TransClipQuickList),
         container_of(ComposerDynamicContainer::TransitionsList),
     );
+
+    if doc_kind == ActorKind::Gltf {
+        composer.controls_dirty = true;
+    }
 }

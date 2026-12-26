@@ -29,63 +29,151 @@ pub(super) struct RgbaChannelSpec {
     pub(super) is_byte_range: bool,
 }
 
+pub(super) const RGBA_CHANNEL_MASK_R: u8 = 0b0001;
+pub(super) const RGBA_CHANNEL_MASK_G: u8 = 0b0010;
+pub(super) const RGBA_CHANNEL_MASK_B: u8 = 0b0100;
+pub(super) const RGBA_CHANNEL_MASK_A: u8 = 0b1000;
+pub(super) const RGBA_CHANNEL_MASK_RGB: u8 =
+    RGBA_CHANNEL_MASK_R | RGBA_CHANNEL_MASK_G | RGBA_CHANNEL_MASK_B;
+pub(super) const RGBA_CHANNEL_MASK_RGBA: u8 = RGBA_CHANNEL_MASK_RGB | RGBA_CHANNEL_MASK_A;
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum RgbaChannelKind {
+    /// Editable numeric literal (`Int` or unitless finite `Float`, optionally unary-negated)
+    /// parsed via `hiraku_script`'s HKS expression parser.
+    Literal {
+        value: f64,
+        is_float_syntax: bool,
+    },
+    /// Runtime HKS expression (`fadeAlpha`, `calculateAlpha()`, `a * 0.5`, `theme.alpha`, etc.)
+    /// that must remain strictly write-protected across color wheel, hex, and QuickPick edits.
+    Expression(String),
+    /// Empty / omitted trailing channel slot.
+    Missing,
+    /// Unparseable fragment (write-protected from preset clobbering).
+    Invalid(String),
+}
+
+/// Classifies a single RGBA channel argument using `hiraku_script`'s HKS expression parser
+/// rather than naive `f32::from_str` (which would misclassify identifiers like `inf` or `NaN`
+/// as literals and provides no AST distinction between literals and runtime expressions).
+pub(super) fn classify_rgba_channel_arg(raw: &str) -> RgbaChannelKind {
+    use hiraku_script::ast::{ExprKind, NumberUnit, Stmt};
+
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return RgbaChannelKind::Missing;
+    }
+    let probe = format!("__hiraku_rgba_probe({trimmed})\n");
+    let Ok(program) = hiraku_script::parse_program(&probe) else {
+        return RgbaChannelKind::Invalid(trimmed.to_string());
+    };
+    if program.statements.len() != 1 {
+        return RgbaChannelKind::Invalid(trimmed.to_string());
+    }
+    let Stmt::Expr(call_expr) = &program.statements[0] else {
+        return RgbaChannelKind::Invalid(trimmed.to_string());
+    };
+    let ExprKind::Call {
+        arguments,
+        trailing_block: None,
+        ..
+    } = &call_expr.kind
+    else {
+        return RgbaChannelKind::Invalid(trimmed.to_string());
+    };
+    if arguments.len() != 1 {
+        return RgbaChannelKind::Invalid(trimmed.to_string());
+    }
+
+    match &arguments[0].value.kind {
+        ExprKind::Integer(n) => RgbaChannelKind::Literal {
+            value: *n as f64,
+            is_float_syntax: false,
+        },
+        ExprKind::Number {
+            value,
+            unit: NumberUnit::Scalar,
+        } if value.is_finite() => RgbaChannelKind::Literal {
+            value: *value,
+            is_float_syntax: true,
+        },
+        ExprKind::UnaryMinus(inner) => match &inner.kind {
+            ExprKind::Integer(n) => RgbaChannelKind::Literal {
+                value: -(*n as f64),
+                is_float_syntax: false,
+            },
+            ExprKind::Number {
+                value,
+                unit: NumberUnit::Scalar,
+            } if value.is_finite() => RgbaChannelKind::Literal {
+                value: -(*value),
+                is_float_syntax: true,
+            },
+            _ => RgbaChannelKind::Expression(trimmed.to_string()),
+        },
+        _ => RgbaChannelKind::Expression(trimmed.to_string()),
+    }
+}
+
+/// Computes the writable channel bitmask (`0b0001` R, `0b0010` G, `0b0100` B, `0b1000` A)
+/// for `spec` against `args`. Any channel driven by a runtime HKS expression (`fadeAlpha`,
+/// `calculateAlpha()`, `a * 0.5`, etc.) has its bit cleared (`0`) and is write-protected.
+pub(super) fn rgba_writable_channel_mask(spec: RgbaChannelSpec, args: &[String]) -> u8 {
+    let count = if spec.has_alpha { 4 } else { 3 };
+    let mut mask = 0u8;
+    for i in 0..count {
+        let raw = args
+            .get(spec.start_arg + i)
+            .map(String::as_str)
+            .unwrap_or("");
+        if matches!(
+            classify_rgba_channel_arg(raw),
+            RgbaChannelKind::Literal { .. } | RgbaChannelKind::Missing
+        ) {
+            mask |= 1u8 << i;
+        }
+    }
+    mask
+}
+
+/// Resolves a schema-driven RGBA/RGB composite projection (`ArgProjection::Composite` +
+/// `ValueDomain::Color`) from `universal_schema_bundle` and harvested project schemas — zero
+/// hardcoded method-name string matching (Astra §4.6, §7.3).
+#[cfg(test)]
 pub(super) fn rgba_channel_spec(
     callee_or_method: &str,
     args: &[String],
 ) -> Option<RgbaChannelSpec> {
-    match callee_or_method {
-        "tint" if args.len() >= 3 => Some(RgbaChannelSpec {
-            start_arg: 0,
-            has_alpha: args.len() >= 4,
-            is_byte_range: true,
-        }),
-        "colorGrade" if args.len() >= 4 => Some(RgbaChannelSpec {
-            start_arg: 0,
-            has_alpha: true,
-            is_byte_range: true,
-        }),
-        "color" if args.len() == 3 || args.len() == 4 => {
-            let has_float_syntax = args
-                .iter()
-                .take(args.len().min(4))
-                .any(|a| a.trim().contains('.'));
-            Some(RgbaChannelSpec {
-                start_arg: 0,
-                has_alpha: args.len() == 4,
-                is_byte_range: !has_float_syntax,
-            })
-        }
-        "surface" | "hoveredSurface" | "overlay" | "borderColor"
-            if args.len() == 3 || args.len() == 4 =>
-        {
-            Some(RgbaChannelSpec {
-                start_arg: 0,
-                has_alpha: args.len() == 4,
-                is_byte_range: false,
-            })
-        }
-        "scene.tintPicture" if args.len() >= 4 => Some(RgbaChannelSpec {
-            start_arg: 1,
-            has_alpha: args.len() >= 5,
-            is_byte_range: true,
-        }),
-        "setLightColor" if args.len() >= 4 => Some(RgbaChannelSpec {
-            start_arg: 1,
-            has_alpha: false,
-            is_byte_range: false,
-        }),
-        _ => None,
-    }
+    super::universal_bridge::schema_color_composite_spec(None, None, callee_or_method, args)
 }
 
-pub(super) fn parse_rgba_preview(spec: RgbaChannelSpec, args: &[String]) -> ([f32; 4], String) {
+pub(super) fn rgba_channel_spec_with_context(
+    project: Option<&EditorProject>,
+    receiver_type: Option<&str>,
+    callee_or_method: &str,
+    args: &[String],
+) -> Option<RgbaChannelSpec> {
+    super::universal_bridge::schema_color_composite_spec(
+        project,
+        receiver_type,
+        callee_or_method,
+        args,
+    )
+}
+
+pub(super) fn parse_rgba_preview_with_mask(
+    spec: RgbaChannelSpec,
+    args: &[String],
+) -> ([f32; 4], String, u8) {
     let parse_ch = |idx: usize, default_val: f32| -> f32 {
-        let Some(raw) = args.get(idx).map(|s| s.trim()) else {
+        let Some(raw) = args.get(idx).map(String::as_str) else {
             return default_val;
         };
-        let Ok(v) = raw.parse::<f32>() else {
+        let RgbaChannelKind::Literal { value, .. } = classify_rgba_channel_arg(raw) else {
             return default_val;
         };
+        let v = value as f32;
         if spec.is_byte_range {
             (v / 255.0).clamp(0.0, 1.0)
         } else {
@@ -109,7 +197,14 @@ pub(super) fn parse_rgba_preview(spec: RgbaChannelSpec, args: &[String]) -> ([f3
     } else {
         format!("#{rb:02X}{gb:02X}{bb:02X}")
     };
-    ([r, g, b, a], hex)
+    let mask = rgba_writable_channel_mask(spec, args);
+    ([r, g, b, a], hex, mask)
+}
+
+#[cfg(test)]
+pub(super) fn parse_rgba_preview(spec: RgbaChannelSpec, args: &[String]) -> ([f32; 4], String) {
+    let (rgba, hex, _mask) = parse_rgba_preview_with_mask(spec, args);
+    (rgba, hex)
 }
 
 pub(super) fn format_rgba_channel(val: f32, is_byte_range: bool) -> String {
@@ -617,14 +712,16 @@ pub(super) fn build_command_inspector_schema(
                     autocomplete: None,
                 },
             );
-            pos_row.quick_picks = [".left", ".center", ".right"]
-                .into_iter()
-                .map(|p| QuickPickItem {
-                    label: p.into(),
-                    value: p.into(),
-                    badge: None,
-                })
-                .collect();
+            if is_static_compact_position_draft(slot) {
+                pos_row.quick_picks = [".left", ".center", ".right"]
+                    .into_iter()
+                    .map(|p| QuickPickItem {
+                        label: p.into(),
+                        value: p.into(),
+                        badge: None,
+                    })
+                    .collect();
+            }
 
             let mut rows = vec![
                 name_row,
@@ -1242,4 +1339,44 @@ pub(super) fn build_command_inspector_schema(
     let mut form = PropertyForm { sections };
     apply_invalid_draft_overrides(&mut form, &state.invalid_drafts);
     (header, form)
+}
+
+pub(super) fn is_static_compact_position_draft(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || matches!(trimmed, ".left" | ".center" | ".right") {
+        return true;
+    }
+    let probe = format!("let __pos = {trimmed}\n");
+    let Ok(program) = hiraku_script::parse_program(&probe) else {
+        return false;
+    };
+    let Some(hiraku_script::ast::Stmt::Let { value, .. }) = program.statements.first() else {
+        return false;
+    };
+    match &value.kind {
+        hiraku_script::ast::ExprKind::Symbol(s) => matches!(s.as_str(), "left" | "center" | "right"),
+        hiraku_script::ast::ExprKind::Call {
+            callee,
+            arguments,
+            trailing_block: None,
+            ..
+        } if matches!(&callee.kind, hiraku_script::ast::ExprKind::Symbol(s) if matches!(s.as_str(), "rel" | "abs"))
+            && arguments.len() == 2 =>
+        {
+            arguments.iter().all(|a| {
+                a.label.is_none()
+                    && match &a.value.kind {
+                        hiraku_script::ast::ExprKind::Integer(_)
+                        | hiraku_script::ast::ExprKind::Number { .. } => true,
+                        hiraku_script::ast::ExprKind::UnaryMinus(inner) => matches!(
+                            inner.kind,
+                            hiraku_script::ast::ExprKind::Integer(_)
+                                | hiraku_script::ast::ExprKind::Number { .. }
+                        ),
+                        _ => false,
+                    }
+            })
+        }
+        _ => false,
+    }
 }

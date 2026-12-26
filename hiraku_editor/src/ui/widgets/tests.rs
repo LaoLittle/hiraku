@@ -856,6 +856,7 @@ fn rgba_color_field_swatch_opens_color_panel_popover_and_escape_dismisses_overla
             has_alpha: true,
             is_byte_range: true,
             preview: rgba,
+            channel_mask: 0b1111,
         },
         state: default(),
         quick_picks: vec![],
@@ -905,6 +906,7 @@ fn rgba_color_field_swatch_opens_color_panel_popover_and_escape_dismisses_overla
         entity: popover.color_panel,
         rgba: next_rgba,
         committed: false,
+        ..Default::default()
     });
     app.world_mut().flush();
     // Reconcile PropertyForm while ColorPanelPopover is open: swatch anchor stays mounted.
@@ -920,6 +922,7 @@ fn rgba_color_field_swatch_opens_color_panel_popover_and_escape_dismisses_overla
         entity: popover.color_panel,
         rgba: next_rgba,
         committed: true,
+        ..Default::default()
     });
     app.world_mut().flush();
 

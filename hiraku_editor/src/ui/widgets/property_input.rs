@@ -135,7 +135,7 @@ fn color_swatch_activate<K: PropertyKey>(
         return;
     };
     let binding = binding.clone();
-    let spec = *spec;
+    let spec = spec.clone();
     let rgba = state.rgba;
     commands.queue(move |world: &mut World| {
         if world.get_entity(swatch).is_err() {
@@ -164,7 +164,7 @@ fn color_swatch_activate<K: PropertyKey>(
             .unwrap_or(rgba);
         let latest_spec = world
             .get::<ColorPreviewSpec>(swatch)
-            .copied()
+            .cloned()
             .unwrap_or(spec);
         let latest_binding = world
             .get::<PropertyBinding<K>>(swatch)
@@ -177,6 +177,7 @@ fn color_swatch_activate<K: PropertyKey>(
                 rgba: latest_rgba,
                 has_alpha: latest_spec.has_alpha,
                 is_byte_range: latest_spec.is_byte_range,
+                locked_channels: latest_spec.locked_channels.clone(),
             },
         );
         world
@@ -199,11 +200,19 @@ fn color_panel_change<K: PropertyKey>(
         return;
     };
     let active_binding = swatches.get(link.swatch).unwrap_or(&link.binding);
+    let edit = if ev.changed_mask == 0b1111 {
+        PropertyEdit::RgbaPreset(ev.rgba)
+    } else {
+        PropertyEdit::RgbaMasked {
+            rgba: ev.rgba,
+            changed_mask: ev.changed_mask,
+        }
+    };
     emit(
         &mut commands,
         active_binding,
         link.swatch,
-        PropertyEdit::RgbaPreset(ev.rgba),
+        edit,
         ev.committed,
     );
 }
@@ -588,6 +597,7 @@ pub(super) fn reconcile_inputs<K: PropertyKey>(
                             swatch_width: 22.0,
                             swatch_height: 20.0,
                             disabled,
+                            has_driven_channel: spec.has_driven_channel,
                         },
                     );
                     world
@@ -595,6 +605,8 @@ pub(super) fn reconcile_inputs<K: PropertyKey>(
                         .observe(color_swatch_activate::<K>);
                     swatch_parts.root
                 };
+                let spec_rgba = spec.rgba;
+                let spec_has_alpha = spec.has_alpha;
                 world.entity_mut(e).insert(spec);
                 // Keep any open ColorPanelPopover anchored to this swatch synced when external
                 // edits (Quick Pick presets, inline channel edits, or Undo/Redo) change the color.
@@ -608,11 +620,11 @@ pub(super) fn reconcile_inputs<K: PropertyKey>(
                     let differs_beyond_byte_step = world
                         .get::<PetalsColorPanelState>(panel_root)
                         .is_some_and(|st| {
-                            (0..if spec.has_alpha { 4 } else { 3 })
-                                .any(|i| (st.rgba[i] - spec.rgba[i]).abs() > 0.008)
+                            (0..if spec_has_alpha { 4 } else { 3 })
+                                .any(|i| (st.rgba[i] - spec_rgba[i]).abs() > 0.008)
                         });
                     if differs_beyond_byte_step {
-                        sync_color_panel(world, panel_root, spec.rgba);
+                        sync_color_panel(world, panel_root, spec_rgba);
                     }
                 }
                 e

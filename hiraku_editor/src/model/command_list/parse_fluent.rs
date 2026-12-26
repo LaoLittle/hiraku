@@ -13,9 +13,29 @@ use super::types::{
     story_fluent_schema,
 };
 use super::values::{AudioValues, audio_values};
-use super::values::{callee_name, expr_as_string, parse_audio_stop_target};
+use super::values::{
+    callee_name, expr_as_string, has_repeated_chain_modifier, is_static_actor_position_expr,
+    is_static_numeric_or_duration_expr, parse_audio_stop_target,
+};
 use hiraku_engine::authoring::FluentApiSchema;
 use hiraku_script::ast::{Expr, ExprKind};
+
+fn has_comment_in_span(source: &str, span: &std::ops::Range<usize>) -> bool {
+    let Some(slice) = source.get(span.clone()) else {
+        return false;
+    };
+    if !slice.contains("//") && !slice.contains("/*") {
+        return false;
+    }
+    let tree = hiraku_script::cst::SyntaxTree::parse(slice);
+    tree.tokens.iter().any(|tok| {
+        matches!(
+            tok.kind,
+            hiraku_script::lex::TokenKind::LineComment { .. }
+                | hiraku_script::lex::TokenKind::BlockComment { .. }
+        )
+    })
+}
 
 pub(super) fn collect_fluent_chain(
     ctx: ExprContext<'_>,
@@ -53,7 +73,12 @@ pub(super) fn collect_fluent_chain(
                         ("transition", 1) | ("time", 1) | ("frame", 1..=5) | ("await", 0)
                     )
                 });
-                let has_advanced_chain = asset_opt.is_none() || !extra_chain.is_empty();
+                let has_advanced_chain = asset_opt.is_none()
+                    || !extra_chain.is_empty()
+                    || has_repeated_chain_modifier(chain)
+                    || has_comment_in_span(source, &span);
+                let has_advanced_chain =
+                    has_advanced_chain || has_comment_in_span(source, &span);
                 if has_advanced_chain
                     && let Some((kind, fluent_summary, fields)) =
                         try_parse_fluent_call(source, expr, handle_env)
@@ -126,16 +151,42 @@ pub(super) fn collect_fluent_chain(
                 } else {
                     String::new()
                 };
-                let pose_is_literal = chain
+                let pose_is_nonempty_literal = chain
                     .iter()
                     .skip(1)
                     .filter(|(m, _)| m == "pose")
-                    .all(|(_, args)| args.len() == 1 && expr_as_string(&args[0].value).is_some());
+                    .all(|(_, args)| {
+                        args.len() == 1
+                            && args[0].label.is_none()
+                            && expr_as_string(&args[0].value).is_some_and(|s| !s.is_empty())
+                    });
+                let at_is_static = chain
+                    .iter()
+                    .skip(1)
+                    .filter(|(m, _)| m == "at")
+                    .all(|(_, args)| {
+                        args.len() == 1
+                            && args[0].label.is_none()
+                            && is_static_actor_position_expr(&args[0].value)
+                    });
+                let time_is_static = chain
+                    .iter()
+                    .skip(1)
+                    .filter(|(m, _)| m == "time")
+                    .all(|(_, args)| {
+                        args.len() == 1
+                            && args[0].label.is_none()
+                            && is_static_numeric_or_duration_expr(&args[0].value)
+                    });
                 let pose_count = chain.iter().skip(1).filter(|(m, _)| m == "pose").count();
                 let has_advanced_chain = name_opt.is_none()
                     || (has_show && has_hide)
-                    || !pose_is_literal
+                    || !pose_is_nonempty_literal
+                    || !at_is_static
+                    || !time_is_static
                     || pose_count > 1
+                    || has_repeated_chain_modifier(chain)
+                    || has_comment_in_span(source, &span)
                     || chain.iter().skip(1).any(|(m, args)| {
                         !matches!(
                             (m.as_str(), args.len()),
@@ -147,6 +198,8 @@ pub(super) fn collect_fluent_chain(
                                 | ("await", 0)
                         )
                     });
+                let has_advanced_chain =
+                    has_advanced_chain || has_comment_in_span(source, &span);
                 if has_advanced_chain
                     && let Some((kind, fluent_summary, fields)) =
                         try_parse_fluent_call(source, expr, handle_env)
@@ -209,6 +262,8 @@ pub(super) fn collect_fluent_chain(
                     looped,
                     has_advanced_chain,
                 } = audio_values(source, root_name, root_args, chain);
+                let has_advanced_chain =
+                    has_advanced_chain || has_comment_in_span(source, &span);
                 if has_advanced_chain
                     && let Some((kind, fluent_summary, fields)) =
                         try_parse_fluent_call(source, expr, handle_env)
@@ -273,9 +328,13 @@ pub(super) fn collect_fluent_chain(
                 let duration = find_chain_arg_text(source, chain, "time");
                 let awaited = has_zero_arg_chain(chain, "await");
                 let has_advanced_chain = target.is_none()
+                    || has_repeated_chain_modifier(chain)
+                    || has_comment_in_span(source, &span)
                     || chain.iter().skip(1).any(|(m, args)| {
                         !matches!((m.as_str(), args.len()), ("time", 1) | ("await", 0))
                     });
+                let has_advanced_chain =
+                    has_advanced_chain || has_comment_in_span(source, &span);
                 if has_advanced_chain
                     && let Some((kind, fluent_summary, fields)) =
                         try_parse_fluent_call(source, expr, handle_env)

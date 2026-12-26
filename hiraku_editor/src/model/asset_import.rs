@@ -447,6 +447,10 @@ pub struct FolderImportOptions {
     pub import_psd_as_character: bool,
     /// Whether root `icon.*` and `localization.csv` files are included in unfiltered folder imports.
     pub include_icon_and_localization: bool,
+    /// Whether importing a root `icon.*` directly patches `settings.hson` on disk (`true` for
+    /// headless CLI / standalone folder imports; `false` for live editor imports that commit `icon`
+    /// through the in-memory `settings.hson` working copy and Undo stack).
+    pub patch_settings_on_disk: bool,
 }
 
 impl Default for FolderImportOptions {
@@ -456,6 +460,7 @@ impl Default for FolderImportOptions {
             default_audio_category: None,
             import_psd_as_character: false,
             include_icon_and_localization: true,
+            patch_settings_on_disk: true,
         }
     }
 }
@@ -469,6 +474,8 @@ pub struct BatchImportReport {
     pub written_files: Vec<String>,
     pub warnings: Vec<String>,
     pub errors: Vec<String>,
+    /// Project-relative icon filename copied during this batch, if any.
+    pub imported_icon: Option<String>,
 }
 
 impl BatchImportReport {
@@ -1531,9 +1538,13 @@ pub fn import_localization_csv(
     })
 }
 
-/// Imports a project icon image into `<target_assets_root>/<file_name>` and updates `icon` in
-/// `<target_assets_root>/settings.hson`.
-pub fn import_project_icon(
+/// Validates and copies a project icon image into `<target_assets_root>/<file_name>` **without**
+/// reading or modifying `<target_assets_root>/settings.hson` on disk.
+///
+/// Live editor sessions call this on the background import worker and then commit the `icon` field
+/// exclusively through `EditorProject`'s in-memory `settings.hson` working copy (`PropertySession`
+/// / `HsonSourceBackend`) so disk `settings.hson` is never touched before explicit Save.
+pub fn copy_project_icon_file(
     target_assets_root: &Path,
     source_path: &Path,
 ) -> Result<ImportReport, String> {
@@ -1548,27 +1559,37 @@ pub fn import_project_icon(
     let dest_icon = target_assets_root.join(file_name);
     copy_file_checked(source_path, &dest_icon)?;
 
-    let mut written_files = vec![rel_to_root(target_assets_root, &dest_icon)?];
-    let mut warnings = Vec::new();
-
-    let settings_path = target_assets_root.join("settings.hson");
-    let escaped = escape_hson_str(file_name);
-    if settings_path.is_file() {
-        let existing = fs::read_to_string(&settings_path)
-            .map_err(|e| format!("Failed reading settings.hson: {e}"))?;
-        let patched = patch_settings_top_level_string(&existing, "icon", &escaped);
-        write_text_checked(&settings_path, &patched)?;
-        written_files.push("settings.hson".to_string());
-    } else {
-        warnings.push("`settings.hson` not found; icon copied without updating settings.".into());
-    }
-
     Ok(ImportReport {
         kind: AssetImportKind::Icon,
         asset_ids: vec![file_name.to_string()],
-        written_files,
-        warnings,
+        written_files: vec![rel_to_root(target_assets_root, &dest_icon)?],
+        warnings: Vec::new(),
     })
+}
+
+/// Imports a project icon image into `<target_assets_root>/<file_name>` and losslessly updates
+/// `icon` in `<target_assets_root>/settings.hson` on disk (used by headless CLI `--import`).
+pub fn import_project_icon(
+    target_assets_root: &Path,
+    source_path: &Path,
+) -> Result<ImportReport, String> {
+    let mut report = copy_project_icon_file(target_assets_root, source_path)?;
+    let file_name = report.asset_ids[0].clone();
+
+    let settings_path = target_assets_root.join("settings.hson");
+    if settings_path.is_file() {
+        let existing = fs::read_to_string(&settings_path)
+            .map_err(|e| format!("Failed reading settings.hson: {e}"))?;
+        let patched = patch_settings_top_level_string(&existing, "icon", &file_name);
+        write_text_checked(&settings_path, &patched)?;
+        report.written_files.push("settings.hson".to_string());
+    } else {
+        report
+            .warnings
+            .push("`settings.hson` not found; icon copied without updating settings.".into());
+    }
+
+    Ok(report)
 }
 
 /// Creates a multi-region atlas `.texture.hson` descriptor under `texturesDir`.
@@ -2021,11 +2042,22 @@ where
                 import_psd(target_assets_root, &item.path, as_char)
             }
             AssetImportKind::Localization => import_localization_csv(target_assets_root, &item.path),
-            AssetImportKind::Icon => import_project_icon(target_assets_root, &item.path),
+            AssetImportKind::Icon => {
+                if options.patch_settings_on_disk {
+                    import_project_icon(target_assets_root, &item.path)
+                } else {
+                    copy_project_icon_file(target_assets_root, &item.path)
+                }
+            }
         };
 
         match result {
             Ok(rep) => {
+                if rep.kind == AssetImportKind::Icon
+                    && let Some(first_id) = rep.asset_ids.first()
+                {
+                    report.imported_icon = Some(first_id.clone());
+                }
                 report.imported_files += 1;
                 *report
                     .counts_by_kind
@@ -2818,63 +2850,204 @@ fn collect_descriptor_referenced_media(desc_path: &Path, out: &mut HashSet<PathB
     }
 }
 
-/// Replaces or inserts a top-level string field (e.g. `icon: "icon.png"`) in `settings.hson`
-/// while preserving surrounding formatting and nested blocks.
-fn patch_settings_top_level_string(source: &str, key: &str, escaped_value: &str) -> String {
-    let mut depth: i32 = 0;
-    let mut lines: Vec<String> = source.lines().map(ToString::to_string).collect();
-    let mut replaced = false;
-
-    for line in &mut lines {
-        let trimmed_owned = line.trim_start().to_string();
-        if depth == 1 && !replaced {
-            let prefix = format!("{key}:");
-            if trimmed_owned.starts_with(&prefix) {
-                let indent_len = line.len() - trimmed_owned.len();
-                let indent = line[..indent_len].to_string();
-                *line = format!("{indent}{key}: \"{escaped_value}\",");
-                replaced = true;
-            }
+/// Losslessly replaces or inserts a top-level string field (e.g. `icon: "icon.png"`) in
+/// `settings.hson` via `hiraku_hson::parse_spanned`, preserving same-line sibling keys
+/// (`icon: "old.png", name: "Keep", // 重要`), standalone/inline comments, CRLF line endings,
+/// tuple syntax, symbols, and trailing commas byte-for-byte.
+fn patch_settings_top_level_string(source: &str, key: &str, raw_value: &str) -> String {
+    fn format_hson_string_lit(
+        value: &str,
+        preferred_style: Option<hson::HsonStringStyle>,
+    ) -> String {
+        if preferred_style == Some(hson::HsonStringStyle::SingleQuoted)
+            && !value.contains(['\'', '\\', '\n', '\r', '\t'])
+        {
+            return format!("'{value}'");
         }
-        let mut in_str = false;
-        let mut esc = false;
-        for ch in trimmed_owned.chars() {
-            if in_str {
-                if esc {
-                    esc = false;
-                } else if ch == '\\' {
-                    esc = true;
-                } else if ch == '"' {
-                    in_str = false;
+        format!("\"{}\"", escape_hson_str(value))
+    }
+
+    fn format_hson_ident_or_quoted_key(key: &str) -> String {
+        let is_ident = {
+            let mut chars = key.chars();
+            chars
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+                && !matches!(key, "true" | "false" | "null")
+        };
+        if is_ident {
+            key.to_string()
+        } else {
+            format!("\"{}\"", escape_hson_str(key))
+        }
+    }
+
+    fn line_indent_at(source: &str, offset: usize) -> String {
+        let clamped = offset.min(source.len());
+        let line_start = source[..clamped].rfind('\n').map_or(0, |pos| pos + 1);
+        source[line_start..clamped]
+            .chars()
+            .take_while(|c| *c == ' ' || *c == '\t')
+            .collect()
+    }
+
+    fn end_of_line_before_nl(source: &str, from: usize, limit: usize) -> usize {
+        let bytes = source.as_bytes();
+        let mut pos = from.min(bytes.len());
+        let lim = limit.min(bytes.len());
+        while pos < lim && !matches!(bytes[pos], b'\r' | b'\n') {
+            pos += 1;
+        }
+        pos
+    }
+
+    let nl = if source.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+
+    if let Ok(spanned) = hson::parse_spanned(source)
+        && let Some(root_map) = spanned.as_map()
+    {
+        if let Some(entry) = root_map.get(key) {
+            let existing_style = match &entry.value.kind {
+                hson::SpannedHsonKind::String { style, .. } => Some(*style),
+                _ => None,
+            };
+            let lit = format_hson_string_lit(raw_value, existing_style);
+            let candidate = format!(
+                "{}{}{}",
+                &source[..entry.value_span.start],
+                lit,
+                &source[entry.value_span.end..],
+            );
+            if hson::parse_spanned(&candidate).is_ok() {
+                return candidate;
+            }
+        } else {
+            let formatted_key = format_hson_ident_or_quoted_key(key);
+            let lit = format_hson_string_lit(raw_value, None);
+            let is_multiline =
+                source[root_map.open_brace_span.end..root_map.close_brace_span.start]
+                    .contains('\n');
+
+            let candidate = if root_map.entries.is_empty() {
+                let has_inner_comments = spanned.comments.iter().any(|c| {
+                    c.span.start >= root_map.inner_span.start
+                        && c.span.end <= root_map.inner_span.end
+                });
+                let parent_indent = line_indent_at(source, root_map.span.start);
+                let entry_indent = format!("{parent_indent}    ");
+                if has_inner_comments {
+                    if is_multiline {
+                        let before_close =
+                            &source[root_map.open_brace_span.end..root_map.close_brace_span.start];
+                        if before_close.trim_end_matches([' ', '\t']).ends_with('\n') {
+                            let close_indent_start = root_map.close_brace_span.start
+                                - line_indent_at(source, root_map.close_brace_span.start).len();
+                            format!(
+                                "{}{entry_indent}{formatted_key}: {lit},{nl}{}",
+                                &source[..close_indent_start],
+                                &source[close_indent_start..],
+                            )
+                        } else {
+                            format!(
+                                "{}{nl}{entry_indent}{formatted_key}: {lit},{nl}{parent_indent}{}",
+                                &source[..root_map.close_brace_span.start],
+                                &source[root_map.close_brace_span.start..],
+                            )
+                        }
+                    } else {
+                        format!(
+                            "{} {formatted_key}: {lit} {}",
+                            &source[..root_map.close_brace_span.start],
+                            &source[root_map.close_brace_span.start..],
+                        )
+                    }
+                } else if is_multiline {
+                    format!(
+                        "{}{nl}{entry_indent}{formatted_key}: {lit},{nl}{parent_indent}{}",
+                        &source[..root_map.inner_span.start],
+                        &source[root_map.inner_span.end..],
+                    )
+                } else {
+                    format!(
+                        "{} {formatted_key}: {lit} {}",
+                        &source[..root_map.inner_span.start],
+                        &source[root_map.inner_span.end..],
+                    )
                 }
-                continue;
-            }
-            match ch {
-                '"' => in_str = true,
-                '{' => depth += 1,
-                '}' => depth -= 1,
-                _ => {}
+            } else if let Some((_, last_entry)) = root_map.entries.last() {
+                let any_trailing_comma = root_map
+                    .entries
+                    .values()
+                    .any(|e| e.trailing_comma_span.is_some());
+                if is_multiline {
+                    let entry_indent = root_map
+                        .entries
+                        .first()
+                        .map(|(_, first)| line_indent_at(source, first.entry_span.start))
+                        .filter(|ind| !ind.is_empty())
+                        .unwrap_or_else(|| {
+                            format!("{}    ", line_indent_at(source, root_map.span.start))
+                        });
+                    let trailing = if any_trailing_comma { "," } else { "" };
+                    let line_end = end_of_line_before_nl(
+                        source,
+                        last_entry.entry_span.end,
+                        root_map.close_brace_span.start,
+                    );
+                    if last_entry.trailing_comma_span.is_none() {
+                        // Insert `,` directly after `last_entry.value_span.end` (before any
+                        // same-line trailing `//` comment!) and the new line after `line_end`.
+                        format!(
+                            "{},{}{nl}{entry_indent}{formatted_key}: {lit}{trailing}{}",
+                            &source[..last_entry.value_span.end],
+                            &source[last_entry.value_span.end..line_end],
+                            &source[line_end..],
+                        )
+                    } else {
+                        format!(
+                            "{}{nl}{entry_indent}{formatted_key}: {lit}{trailing}{}",
+                            &source[..line_end],
+                            &source[line_end..],
+                        )
+                    }
+                } else if last_entry.trailing_comma_span.is_some() {
+                    format!(
+                        "{} {formatted_key}: {lit},{}",
+                        &source[..last_entry.entry_span.end],
+                        &source[last_entry.entry_span.end..],
+                    )
+                } else {
+                    format!(
+                        "{}, {formatted_key}: {lit}{}",
+                        &source[..last_entry.value_span.end],
+                        &source[last_entry.value_span.end..],
+                    )
+                }
+            } else {
+                source.to_string()
+            };
+
+            if hson::parse_spanned(&candidate).is_ok() {
+                return candidate;
             }
         }
     }
 
-    if replaced {
-        let mut out = lines.join("\n");
-        if source.ends_with('\n') || !out.ends_with('\n') {
-            out.push('\n');
-        }
-        return out;
-    }
-
-    // Insert right before the closing `}` of the root map.
+    let formatted_key = format_hson_ident_or_quoted_key(key);
+    let lit = format_hson_string_lit(raw_value, None);
     if let Some(pos) = source.rfind('}') {
         let before = source[..pos].trim_end();
         let needs_comma = !before.ends_with('{') && !before.ends_with(',');
         let comma = if needs_comma { "," } else { "" };
         let after = &source[pos..];
-        format!("{before}{comma}\n    {key}: \"{escaped_value}\",\n{after}")
+        format!("{before}{comma}{nl}    {formatted_key}: {lit},{nl}{after}")
     } else {
-        format!(".{{\n    {key}: \"{escaped_value}\",\n}}\n")
+        format!(".{{{nl}    {formatted_key}: {lit},{nl}}}{nl}")
     }
 }
 
@@ -3584,6 +3757,59 @@ mod tests {
         );
         let clips = list_project_video_clips(&assets);
         assert_eq!(clips, vec!["movies/actors/hero/idle_loop.webm".to_string()]);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn copy_project_icon_file_leaves_disk_settings_untouched_and_cli_icon_patch_is_lossless() {
+        let tmp = unique_temp_dir("lossless_icon_patch");
+        let ws = scaffold_new_project(&tmp, "IconLosslessProj", (1920, 1080)).unwrap();
+        let assets = ws.join("project");
+        let settings_path = assets.join("settings.hson");
+
+        let handcrafted = ".{\r\n    icon: \"old.png\", name: \"Keep\", // 重要\r\n}\r\n";
+        fs::write(&settings_path, handcrafted).unwrap();
+
+        let src_icon = tmp.join("new_icon.png");
+        fs::write(&src_icon, TINY_PNG).unwrap();
+
+        // 1. Live worker helper `copy_project_icon_file` copies ONLY the image file and NEVER
+        //    reads or mutates `settings.hson` on disk!
+        let copy_rep =
+            copy_project_icon_file(&assets, &src_icon).expect("copy_project_icon_file");
+        assert_eq!(copy_rep.kind, AssetImportKind::Icon);
+        assert_eq!(copy_rep.asset_ids, vec!["new_icon.png"]);
+        assert_eq!(copy_rep.written_files, vec!["new_icon.png"]);
+        assert!(assets.join("new_icon.png").is_file());
+        assert_eq!(
+            fs::read_to_string(&settings_path).unwrap(),
+            handcrafted,
+            "copy_project_icon_file must never touch settings.hson on disk"
+        );
+
+        // 2. Headless CLI `import_project_icon` patches `settings.hson` losslessly via
+        //    `hiraku_hson::parse_spanned`, preserving same-line `name: "Keep"`, `// 重要`, and CRLF!
+        let cli_src_icon = tmp.join("cli_icon.png");
+        fs::write(&cli_src_icon, TINY_PNG).unwrap();
+        let cli_rep = import_project_icon(&assets, &cli_src_icon).expect("import_project_icon");
+        assert_eq!(cli_rep.asset_ids, vec!["cli_icon.png"]);
+        assert_eq!(
+            fs::read_to_string(&settings_path).unwrap(),
+            ".{\r\n    icon: \"cli_icon.png\", name: \"Keep\", // 重要\r\n}\r\n",
+            "CLI icon import must preserve same-line sibling fields, Chinese comments, and CRLF"
+        );
+
+        // 3. Absent `icon` insertion into a CRLF document without trailing comma before inline comment.
+        let absent_icon = ".{\r\n    name: \"Keep\" // 重要\r\n}\r\n";
+        let inserted = patch_settings_top_level_string(absent_icon, "icon", "added.png");
+        assert_eq!(
+            inserted,
+            ".{\r\n    name: \"Keep\", // 重要\r\n    icon: \"added.png\"\r\n}\r\n"
+        );
+        let parsed = hson::from_str::<HsonMap>(&inserted).expect("valid HSON after insertion");
+        assert_eq!(map_str(&parsed, "name").as_deref(), Some("Keep"));
+        assert_eq!(map_str(&parsed, "icon").as_deref(), Some("added.png"));
 
         let _ = fs::remove_dir_all(&tmp);
     }

@@ -1,14 +1,17 @@
 use super::components::{
-    CharComposerScrollArea, CharComposerScrollContent, ComposerConditionalSection,
-    ComposerDynamicContainer, ComposerDynamicLabel, ComposerInput, ComposerInputKind,
-    ComposerTabVisual,
+    CharComposerScrollArea, CharComposerScrollContent, ComposerColorRole, ComposerColorSlot,
+    ComposerConditionalSection, ComposerDynamicContainer, ComposerDynamicLabel, ComposerInput,
+    ComposerInputKind, ComposerOverrideBar, ComposerOverrideRole, ComposerRevertButton,
+    ComposerScalarRole, ComposerScalarSlot, ComposerTabVisual,
 };
+use super::controls::on_composer_revert_press;
 use super::expressions::{on_add_expr_clicked, on_duplicate_expr_clicked, on_rename_expr_clicked};
 use super::gltf_video::{gltf_model_pane_scene, gltf_poses_pane_scene, video_poses_pane_scene};
 use super::motions::motions_pane_scene;
 use super::observers::{
-    on_actor_mode_press, on_composer_input_changed, on_composer_tab_press, on_create_char_clicked,
-    on_new_char_kind_press, on_right_mode_press, on_toggle_new_char_clicked,
+    on_actor_mode_press, on_apply_char_name_clicked, on_composer_input_changed,
+    on_composer_tab_press, on_create_char_clicked, on_new_char_kind_press, on_right_mode_press,
+    on_save_char_file_clicked, on_toggle_new_char_clicked,
 };
 use super::parts::{
     on_add_slot_clicked, on_bulk_add_matching_textures_clicked, on_bulk_clear_slots_clicked,
@@ -25,17 +28,17 @@ use crate::theme::colors;
 use crate::ui::widgets::WidgetStyle;
 use bevy::feathers::constants::{fonts, size};
 use bevy::feathers::font_styles::InheritableFont;
-use hiraku_petals::{
-    PetalsButton, PetalsButtonVariant, PetalsTextInput, PetalsTextInputContainer, PetalsToolButton,
-    petals_caption,
-};
 use bevy::picking::cursor::EntityCursor;
 use bevy::prelude::*;
 use bevy::text::FontSourceTemplate;
 use bevy::window::SystemCursorIcon;
+use hiraku_petals::{
+    PetalsButton, PetalsButtonVariant, PetalsTextInput, PetalsTextInputContainer, PetalsToolButton,
+    petals_caption,
+};
 
 // ---------------------------------------------------------------------------
-// Compact Input Helper
+// Compact Input & Persistent Petals Slot Helpers
 // ---------------------------------------------------------------------------
 
 pub(super) fn compact_input_scene(kind: ComposerInputKind, width: Option<f32>) -> impl Scene {
@@ -64,6 +67,85 @@ pub(super) fn compact_input_scene(kind: ComposerInputKind, width: Option<f32>) -
                 font_size: size::COMPACT_FONT,
             }
             on(on_composer_input_changed)
+        ]
+    }
+}
+
+/// Persistent host slot for a focus-safe [`hiraku_petals::PetalsScalarInput`].
+pub(super) fn scalar_slot_scene(role: ComposerScalarRole, width: Option<f32>) -> impl Scene {
+    let (w, grow, basis, shrink) = match width {
+        Some(px_w) => (px(px_w), 0.0_f32, Val::Auto, 0.0_f32),
+        None => (Val::Auto, 1.0_f32, px(0), 1.0_f32),
+    };
+    bsn! {
+        Node {
+            width: w,
+            flex_grow: grow,
+            flex_basis: basis,
+            flex_shrink: shrink,
+            min_width: px(0),
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::Center,
+        }
+        ComposerScalarSlot(role)
+    }
+}
+
+/// Persistent host slot for a [`hiraku_petals::PetalsColorSwatch`] + anchored [`hiraku_petals::ColorPanelPopover`].
+pub(super) fn color_slot_scene(role: ComposerColorRole) -> impl Scene {
+    bsn! {
+        Node {
+            flex_shrink: 0.0,
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::Center,
+        }
+        ComposerColorSlot(role)
+    }
+}
+
+/// Unity-style 2px left Override accent bar lit whenever `role` is explicitly overridden in `.char.hson`.
+pub(super) fn override_bar_scene(role: ComposerOverrideRole) -> impl Scene {
+    bsn! {
+        Node {
+            width: px(2.0),
+            height: px(18.0),
+            flex_shrink: 0.0,
+            border_radius: BorderRadius::all(px(1.0)),
+        }
+        ComposerOverrideBar(role)
+        BackgroundColor({Color::NONE})
+    }
+}
+
+/// `↺` Revert button removing an explicit override via `PropertySession::revert_to_default`.
+pub(super) fn revert_btn_scene(role: ComposerOverrideRole, tip: &'static str) -> impl Scene {
+    bsn! {
+        Node {
+            display: Display::None,
+            height: px(20.0),
+            padding: UiRect::horizontal(px(5.0)),
+            align_items: AlignItems::Center,
+            justify_content: JustifyContent::Center,
+            border: UiRect::all(px(1.0)),
+            border_radius: BorderRadius::all(px(4.0)),
+            flex_shrink: 0.0,
+        }
+        ComposerRevertButton(role)
+        BackgroundColor({colors::PANEL_BG})
+        BorderColor::all(colors::PANEL_BORDER)
+        EntityCursor::System(SystemCursorIcon::Pointer)
+        Tooltip(tip)
+        on(on_composer_revert_press)
+        Children [
+            Text("↺")
+            TextFont {
+                font: FontSourceTemplate::Handle(fonts::BOLD),
+                font_size: FontSize::Px(10.5),
+            }
+            TextColor({colors::TEXT_PRIMARY})
+            Pickable::IGNORE
         ]
     }
 }
@@ -124,7 +206,6 @@ pub fn char_new_bar_scene() -> impl Scene {
             }
             TextColor({colors::TEXT_MUTED})
             --
-            // Mode pills for new character creation
             Node {
                 width: percent(100),
                 display: Display::Flex,
@@ -287,26 +368,63 @@ pub fn char_composer_panel_scene() -> impl Scene {
         }
         ComposerConditionalSection::ComposerRoot
         Children [
-            // Actor Mode selector bar: Layered 2D | Video | 3D glTF
+            // Character Identity, Working-Copy Save & Base Transform bar
             Node {
                 width: percent(100),
                 flex_shrink: 0.0,
-                display: Display::Flex,
+                display: Display::None,
                 flex_direction: FlexDirection::Column,
                 padding: UiRect::axes(px(8), px(6)),
-                row_gap: px(4),
+                row_gap: px(5),
                 border: UiRect::bottom(px(1)),
             }
+            ComposerConditionalSection::CharIdentityBar
             BackgroundColor({colors::PANEL_HEADER_BG})
             BorderColor::all(colors::PANEL_BORDER)
             Children [
-                Text("ACTOR MODE")
-                TextFont {
-                    font: FontSourceTemplate::Handle(fonts::BOLD),
-                    font_size: FontSize::Px(9.5),
+                // Character ID + Dirty badge + Explicit Save button
+                Node {
+                    width: percent(100),
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::Center,
+                    justify_content: JustifyContent::SpaceBetween,
+                    column_gap: px(4),
                 }
-                TextColor({colors::TEXT_MUTED})
+                Children [
+                    @{mini_label("ID")}
+                    --
+                    @{compact_input_scene(ComposerInputKind::CharName, None)}
+                    --
+                    @PetalsToolButton {
+                        @caption: bsn! { @petals_caption("Rename") },
+                        @variant: PetalsButtonVariant::Normal,
+                    }
+                    Tooltip("Commit Character ID rename into working copy (1 Undo step)")
+                    on(on_apply_char_name_clicked)
+                    --
+                    Text("Saved")
+                    ComposerDynamicLabel::CharDirtyBadge
+                    TextFont {
+                        font: FontSourceTemplate::Handle(fonts::MONO),
+                        font_size: FontSize::Px(9.5),
+                    }
+                    TextColor({colors::TEXT_MUTED})
+                    --
+                    @PetalsToolButton {
+                        @caption: bsn_list! {
+                            @{icons::button_icon(Icon::Save, 11.0)}
+                            --
+                            Node { margin: UiRect::left(px(3)) }
+                            @petals_caption("Save")
+                        },
+                        @variant: PetalsButtonVariant::Primary,
+                    }
+                    Tooltip("Flush lossless .char.hson working copy to disk")
+                    on(on_save_char_file_clicked)
+                ]
                 --
+                // Actor Mode pills: Layered 2D | Video | 3D glTF
                 Node {
                     width: percent(100),
                     display: Display::Flex,
@@ -319,6 +437,32 @@ pub fn char_composer_panel_scene() -> impl Scene {
                     @{actor_mode_pill_scene(ActorKind::Video, "Video")}
                     --
                     @{actor_mode_pill_scene(ActorKind::Gltf, "3D glTF")}
+                ]
+                --
+                // Character Base Scale & Offset (PetalsScalarInput + 2px Override bar + Revert)
+                Node {
+                    width: percent(100),
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::Center,
+                    column_gap: px(4),
+                }
+                Children [
+                    @{override_bar_scene(ComposerOverrideRole::CharScale)}
+                    --
+                    @{mini_label("Scale")}
+                    --
+                    @{scalar_slot_scene(ComposerScalarRole::CharScale, Some(68.0))}
+                    --
+                    @{revert_btn_scene(ComposerOverrideRole::CharScale, "Revert character scale override")}
+                    --
+                    @{override_bar_scene(ComposerOverrideRole::CharOffset)}
+                    --
+                    @{scalar_slot_scene(ComposerScalarRole::CharOffsetAxis(0), None)}
+                    --
+                    @{scalar_slot_scene(ComposerScalarRole::CharOffsetAxis(1), None)}
+                    --
+                    @{revert_btn_scene(ComposerOverrideRole::CharOffset, "Revert character offset override")}
                 ]
             ]
             --
@@ -551,7 +695,7 @@ pub fn char_composer_panel_scene() -> impl Scene {
                                         @caption: bsn! { @petals_caption("Rename") },
                                         @variant: PetalsButtonVariant::Normal,
                                     }
-                                    Tooltip("Rename selected part to current Part ID and update expressions")
+                                    Tooltip("Rename selected part in-place and update expressions")
                                     on(on_rename_part_clicked)
                                     --
                                     @PetalsToolButton {
@@ -669,7 +813,7 @@ pub fn char_composer_panel_scene() -> impl Scene {
                             }
                             ComposerDynamicContainer::PartSlotList
                             --
-                            // Offset X / Y / Layer Z
+                            // Offset X / Y (px) & Layer Z via PetalsScalarInput
                             Node {
                                 width: percent(100),
                                 display: Display::Flex,
@@ -678,20 +822,44 @@ pub fn char_composer_panel_scene() -> impl Scene {
                                 column_gap: px(4),
                             }
                             Children [
-                                @{mini_label("X")}
+                                @{mini_label("Offset")}
                                 --
-                                @{compact_input_scene(ComposerInputKind::PartOffsetX, None)}
+                                @{scalar_slot_scene(ComposerScalarRole::PartOffsetAxis(0), None)}
                                 --
-                                @{mini_label("Y")}
+                                @{scalar_slot_scene(ComposerScalarRole::PartOffsetAxis(1), None)}
                                 --
-                                @{compact_input_scene(ComposerInputKind::PartOffsetY, None)}
-                                --
-                                @{mini_label("Z")}
-                                --
-                                @{compact_input_scene(ComposerInputKind::PartLayer, Some(44.0))}
+                                @{scalar_slot_scene(ComposerScalarRole::PartLayer, Some(58.0))}
                             ]
                             --
-                            // Color RGBA (0..255)
+                            // Part Scale (soft 0.1..=3.0, hard 0.0..=16.0) & Pivot X / Y (px)
+                            Node {
+                                width: percent(100),
+                                display: Display::Flex,
+                                flex_direction: FlexDirection::Row,
+                                align_items: AlignItems::Center,
+                                column_gap: px(4),
+                            }
+                            Children [
+                                @{override_bar_scene(ComposerOverrideRole::PartScale)}
+                                --
+                                @{mini_label("Scale")}
+                                --
+                                @{scalar_slot_scene(ComposerScalarRole::PartScale, Some(64.0))}
+                                --
+                                @{revert_btn_scene(ComposerOverrideRole::PartScale, "Revert part scale override")}
+                                --
+                                @{override_bar_scene(ComposerOverrideRole::PartPivot)}
+                                --
+                                @{mini_label("Pivot")}
+                                --
+                                @{scalar_slot_scene(ComposerScalarRole::PartPivotAxis(0), None)}
+                                --
+                                @{scalar_slot_scene(ComposerScalarRole::PartPivotAxis(1), None)}
+                                --
+                                @{revert_btn_scene(ComposerOverrideRole::PartPivot, "Revert part pivot override")}
+                            ]
+                            --
+                            // Tint Color & Opacity: PetalsColorSwatch + ColorPanelPopover + inline R/G/B/A PetalsScalarInputs
                             Node {
                                 width: percent(100),
                                 display: Display::Flex,
@@ -700,18 +868,24 @@ pub fn char_composer_panel_scene() -> impl Scene {
                                 column_gap: px(3),
                             }
                             Children [
-                                @{mini_label("RGBA")}
+                                @{override_bar_scene(ComposerOverrideRole::PartColor)}
                                 --
-                                @{compact_input_scene(ComposerInputKind::PartColorR, None)}
+                                @{mini_label("Tint")}
                                 --
-                                @{compact_input_scene(ComposerInputKind::PartColorG, None)}
+                                @{color_slot_scene(ComposerColorRole::PartTintColor)}
                                 --
-                                @{compact_input_scene(ComposerInputKind::PartColorB, None)}
+                                @{scalar_slot_scene(ComposerScalarRole::PartColorChannel(0), None)}
                                 --
-                                @{compact_input_scene(ComposerInputKind::PartColorA, None)}
+                                @{scalar_slot_scene(ComposerScalarRole::PartColorChannel(1), None)}
+                                --
+                                @{scalar_slot_scene(ComposerScalarRole::PartColorChannel(2), None)}
+                                --
+                                @{scalar_slot_scene(ComposerScalarRole::PartColorChannel(3), None)}
+                                --
+                                @{revert_btn_scene(ComposerOverrideRole::PartColor, "Revert part tint color to [255, 255, 255, 255]")}
                             ]
                             --
-                            // Rect toggle + x, y, w, h
+                            // Rect toggle + X, Y, W, H PetalsScalarInputs
                             Node {
                                 width: percent(100),
                                 display: Display::Flex,
@@ -755,17 +929,17 @@ pub fn char_composer_panel_scene() -> impl Scene {
                                 }
                                 ComposerConditionalSection::PartRectRow
                                 Children [
-                                    @{compact_input_scene(ComposerInputKind::PartRectX, None)}
+                                    @{scalar_slot_scene(ComposerScalarRole::PartRectChannel(0), None)}
                                     --
-                                    @{compact_input_scene(ComposerInputKind::PartRectY, None)}
+                                    @{scalar_slot_scene(ComposerScalarRole::PartRectChannel(1), None)}
                                     --
-                                    @{compact_input_scene(ComposerInputKind::PartRectW, None)}
+                                    @{scalar_slot_scene(ComposerScalarRole::PartRectChannel(2), None)}
                                     --
-                                    @{compact_input_scene(ComposerInputKind::PartRectH, None)}
+                                    @{scalar_slot_scene(ComposerScalarRole::PartRectChannel(3), None)}
                                 ]
                             ]
                             --
-                            // Mask editor (Off / Write / Read + ref, visible, coverage)
+                            // Mask editor (Off / Write / Read + PetalsScalarInput ref, visible, coverage)
                             Node {
                                 width: percent(100),
                                 display: Display::Flex,
@@ -819,7 +993,7 @@ pub fn char_composer_panel_scene() -> impl Scene {
                                     Children [
                                         @{mini_label("ref")}
                                         --
-                                        @{compact_input_scene(ComposerInputKind::PartMaskRef, Some(36.0))}
+                                        @{scalar_slot_scene(ComposerScalarRole::PartMaskRef, Some(48.0))}
                                         --
                                         Node {
                                             height: px(22),
@@ -906,7 +1080,7 @@ pub fn char_composer_panel_scene() -> impl Scene {
                                 ]
                                 --
                                 @PetalsButton {
-                                    @caption: bsn! { @petals_caption("Save Part") },
+                                    @caption: bsn! { @petals_caption("Apply Part") },
                                     @variant: PetalsButtonVariant::Primary,
                                 }
                                 on(on_upsert_part_clicked)
@@ -966,7 +1140,6 @@ pub fn char_composer_panel_scene() -> impl Scene {
                     }
                     ComposerConditionalSection::ExprsPane
                     Children [
-                        // Add expression row
                         Node {
                             width: percent(100),
                             display: Display::Flex,
@@ -984,7 +1157,6 @@ pub fn char_composer_panel_scene() -> impl Scene {
                             on(on_add_expr_clicked)
                         ]
                         --
-                        // Bulk authoring buttons: Bulk Clear Slots | Save Stack as Expression
                         Node {
                             width: percent(100),
                             display: Display::Flex,
@@ -1020,7 +1192,6 @@ pub fn char_composer_panel_scene() -> impl Scene {
                             on(on_save_stack_as_expr_composer_clicked)
                         ]
                         --
-                        // Search expressions input
                         Node {
                             width: percent(100),
                             display: Display::Flex,
@@ -1044,7 +1215,6 @@ pub fn char_composer_panel_scene() -> impl Scene {
                         }
                         ComposerDynamicContainer::ExprsList
                         --
-                        // Selected expression static rename/dup + members search bar
                         Node {
                             width: percent(100),
                             display: Display::None,

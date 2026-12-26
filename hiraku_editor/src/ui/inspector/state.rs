@@ -27,6 +27,9 @@ pub(super) struct InspectorHeaderRoot;
 pub(super) struct InspectorFormRoot;
 
 #[derive(Component, Default, Clone, Copy)]
+pub(super) struct InspectorUniversalRoot;
+
+#[derive(Component, Default, Clone, Copy)]
 pub(super) struct InspectorExtrasRoot;
 
 #[derive(Component, Default, Clone, Copy)]
@@ -219,7 +222,7 @@ pub enum InspectorField {
     CompletionAwait,
 
     // Scoped Containers
-    ScopedClickSkipMode,
+    ScopedClickSkipInfo,
     ScopedUiRole,
     ScopedUiScreen,
     ScopedUiScreenPicker,
@@ -282,11 +285,26 @@ pub(super) struct InspectorState {
     pub(super) condition_draft_revision: u64,
     pub(super) last_condition_draft_revision: u64,
     pub(super) last_popout_draft_revision: u64,
+    pub(super) property_session: crate::model::universal_inspector::PropertySession,
+    pub(super) synced_catalog_version: u64,
+    pub(super) synced_session_script: Option<String>,
+    pub(super) synced_catalog_assets_rev: u64,
+    pub(super) active_overload_signatures: std::collections::HashMap<
+        crate::model::universal_inspector::PropertyAddress,
+        hiraku_schema::SignatureKey,
+    >,
+    pub(super) last_doc_source_generation: Option<u64>,
+    pub(super) token_anchors: std::collections::HashMap<
+        crate::model::universal_inspector::InteractionToken,
+        (String, crate::model::universal_inspector::EditAnchor),
+    >,
 }
 
 impl InspectorState {
     pub(super) fn reset_command_transient_state(&mut self) {
         self.form_generation = self.form_generation.wrapping_add(1);
+        self.property_session.bump_form_generation();
+        self.token_anchors.clear();
         self.invalid_drafts.clear();
         self.value_mode_override = None;
         self.arg_mode_overrides.clear();

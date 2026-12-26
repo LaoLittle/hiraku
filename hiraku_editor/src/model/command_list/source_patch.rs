@@ -45,18 +45,31 @@ pub(super) fn full_lines_range(source: &str, span: &Range<usize>) -> Range<usize
 }
 
 pub fn escape_hks_string(s: &str) -> String {
-    s.replace('\\', "\\\\")
-        .replace('"', "\\\"")
-        .replace('\n', "\\n")
-        .replace('\r', "\\r")
-        .replace('\t', "\\t")
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\0' => out.push_str("\\0"),
+            '$' if chars.peek() == Some(&'{') => out.push_str("\\$"),
+            c if c.is_control() => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\u{{{:x}}}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out
 }
 
-/// Quote literal data such as catalog IDs. HKS interpolates `${...}` even
-/// after unescaping a string, so separate the two characters in that case.
+/// Quote literal data such as catalog IDs into a double-quoted HKS string literal,
+/// escaping `${` as `\${` so template interpolation can never be injected.
 pub(crate) fn quote_hks_string(value: &str) -> String {
-    let escaped = escape_hks_string(value).replace("${", "$\" + \"{");
-    format!("\"{escaped}\"")
+    format!("\"{}\"", escape_hks_string(value))
 }
 
 pub(super) fn slice(source: &str, range: Range<usize>) -> String {

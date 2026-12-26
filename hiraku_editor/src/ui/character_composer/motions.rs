@@ -1,27 +1,30 @@
 use super::components::{
     ComposerConditionalSection, ComposerDynamicContainer, ComposerDynamicLabel, ComposerInputKind,
-    DeleteMotionAction, DeleteTransitionAction, PickMotionClipAction, PickTransClipAction,
-    PickTransFromAction, PickTransToAction, SelectMotionForEditAction, ToggleDefaultMotionAction,
+    ComposerOverrideRole, ComposerScalarRole, DeleteMotionAction, DeleteTransitionAction,
+    PickMotionClipAction, PickTransClipAction, PickTransFromAction, PickTransToAction,
+    SelectMotionForEditAction, ToggleDefaultMotionAction,
 };
-use super::scene::{compact_input_scene, mini_label};
+use super::scene::{
+    compact_input_scene, mini_label, override_bar_scene, revert_btn_scene, scalar_slot_scene,
+};
 use super::state::{CharacterComposerState, ComposerDialogAction};
 use crate::icons::{self, Icon};
 use crate::layout::Tooltip;
 use crate::model::EditorProject;
 use crate::model::asset_import::list_project_video_clips;
-use crate::model::character_doc::{ActorKind, CharacterDocument, CharacterTransitionDoc};
+use crate::model::character_doc::{ActorKind, CharacterDocument};
 use crate::theme::colors;
 use crate::ui::character_preview::CharacterPreviewState;
 use crate::ui::file_dialog::{
     FileDialogFilter, FileDialogMode, FileDialogPurpose, OpenFileDialogRequest,
 };
 use bevy::feathers::constants::fonts;
-use hiraku_petals::{PetalsButton, PetalsButtonVariant, PetalsToolButton, petals_caption};
 use bevy::picking::cursor::EntityCursor;
 use bevy::prelude::*;
 use bevy::text::FontSourceTemplate;
 use bevy::ui_widgets::Activate;
 use bevy::window::{RequestRedraw, SystemCursorIcon};
+use hiraku_petals::{PetalsButton, PetalsButtonVariant, PetalsToolButton, petals_caption};
 
 pub(super) fn motions_pane_scene() -> impl Scene {
     bsn! {
@@ -33,7 +36,7 @@ pub(super) fn motions_pane_scene() -> impl Scene {
         }
         ComposerConditionalSection::MotionsPane
         Children [
-            // Default Fade settings row
+            // Default Fade settings row (PetalsScalarInput + 2px Override bar + Revert)
             Node {
                 width: percent(100),
                 display: Display::Flex,
@@ -42,15 +45,13 @@ pub(super) fn motions_pane_scene() -> impl Scene {
                 column_gap: px(6),
             }
             Children [
-                @{mini_label("Default Fade (ms)")}
+                @{override_bar_scene(ComposerOverrideRole::DefaultFadeMs)}
                 --
-                @{compact_input_scene(ComposerInputKind::DefaultFadeMs, Some(64.0))}
+                @{mini_label("Default Fade")}
                 --
-                @PetalsButton {
-                    @caption: bsn! { @petals_caption("Apply") },
-                    @variant: PetalsButtonVariant::Normal,
-                }
-                on(on_apply_default_fade_clicked)
+                @{scalar_slot_scene(ComposerScalarRole::DefaultFadeMs, Some(92.0))}
+                --
+                @{revert_btn_scene(ComposerOverrideRole::DefaultFadeMs, "Revert default fade override (180ms default)")}
             ]
             --
             // Add / Edit Motion card
@@ -158,7 +159,7 @@ pub(super) fn motions_pane_scene() -> impl Scene {
                     --
                     @{mini_label("Spd")}
                     --
-                    @{compact_input_scene(ComposerInputKind::MotionSpeed, Some(42.0))}
+                    @{scalar_slot_scene(ComposerScalarRole::MotionSpeed, Some(64.0))}
                     --
                     Node {
                         height: px(22),
@@ -185,7 +186,7 @@ pub(super) fn motions_pane_scene() -> impl Scene {
                     ]
                     --
                     @PetalsButton {
-                        @caption: bsn! { @petals_caption("Save") },
+                        @caption: bsn! { @petals_caption("Apply") },
                         @variant: PetalsButtonVariant::Primary,
                     }
                     on(on_save_motion_clicked)
@@ -313,13 +314,13 @@ pub(super) fn motions_pane_scene() -> impl Scene {
                     column_gap: px(4),
                 }
                 Children [
-                    @{mini_label("In ms")}
+                    @{mini_label("In")}
                     --
-                    @{compact_input_scene(ComposerInputKind::TransEntryFade, Some(48.0))}
+                    @{scalar_slot_scene(ComposerScalarRole::TransEntryFadeMs, Some(72.0))}
                     --
-                    @{mini_label("Out ms")}
+                    @{mini_label("Out")}
                     --
-                    @{compact_input_scene(ComposerInputKind::TransExitFade, Some(48.0))}
+                    @{scalar_slot_scene(ComposerScalarRole::TransExitFadeMs, Some(72.0))}
                     --
                     @PetalsButton {
                         @caption: bsn! { @petals_caption("+ Rule") },
@@ -338,34 +339,6 @@ pub(super) fn motions_pane_scene() -> impl Scene {
             }
             ComposerDynamicContainer::TransitionsList
         ]
-    }
-}
-
-fn on_apply_default_fade_clicked(
-    _: On<Activate>,
-    mut project: ResMut<EditorProject>,
-    mut preview: ResMut<CharacterPreviewState>,
-    mut composer: ResMut<CharacterComposerState>,
-) {
-    let raw = composer.default_fade_input.trim();
-    let parsed = if raw.is_empty() {
-        None
-    } else if let Ok(ms) = raw.parse::<u32>() {
-        Some(ms)
-    } else {
-        project.log_warn("Enter a non-negative integer in milliseconds for Default Fade");
-        return;
-    };
-    if let Some(doc) = composer.doc.as_mut() {
-        doc.default_fade_ms = parsed;
-        composer.save_and_refresh(
-            &mut project,
-            &mut preview,
-            match parsed {
-                Some(ms) => format!("Set default_fade_ms = {ms}ms"),
-                None => "Cleared default_fade_ms".to_string(),
-            },
-        );
     }
 }
 
@@ -469,38 +442,8 @@ fn on_save_motion_clicked(
     mut preview: ResMut<CharacterPreviewState>,
     mut composer: ResMut<CharacterComposerState>,
 ) {
-    let id = composer.motion_id.trim().to_string();
-    let clip = composer.motion_clip.trim().to_string();
-    if id.is_empty() {
-        project.log_warn("Enter a motion ID before saving");
-        return;
-    }
-    let resolved_clip = if clip.is_empty() { id.clone() } else { clip };
-    let speed = composer
-        .motion_speed
-        .trim()
-        .parse::<f32>()
-        .unwrap_or(1.0)
-        .clamp(0.05, 10.0);
-    let looped = composer.motion_looped;
-    let layout = composer.motion_layout.clone();
-
-    if let Some(doc) = composer.doc.as_mut() {
-        let mut motion = doc.motions.get(&id).cloned().unwrap_or_default();
-        motion.clip = resolved_clip;
-        motion.looped = looped;
-        motion.speed = speed;
-        motion.layout = layout;
-        doc.upsert_motion(id.clone(), motion);
-        if doc.default_motion.is_none() && doc.motions.len() == 1 {
-            doc.default_motion = Some(id.clone());
-        }
-        composer.editing_motion_id = Some(id.clone());
-        composer.save_and_refresh(
-            &mut project,
-            &mut preview,
-            format!("Saved motion `{id}`"),
-        );
+    if let Err(err) = composer.commit_upsert_motion_from_form(&mut project, Some(&mut preview)) {
+        project.log_warn(err);
     }
 }
 
@@ -515,11 +458,14 @@ fn on_select_motion_for_edit_press(
         return;
     }
     if let Ok(act) = q.get(press.event_target())
-        && let Some(doc) = composer.doc.as_ref()
-        && let Some(motion) = doc.motions.get(&act.0).cloned()
+        && let Some(motion) = composer
+            .doc
+            .as_ref()
+            .and_then(|d| d.motions.get(&act.0).cloned())
     {
         composer.load_motion_into_form(&act.0, &motion);
         composer.ui_dirty = true;
+        composer.controls_dirty = true;
         if preview.selected_motion.as_deref() == Some(act.0.as_str()) && !motion.looped {
             preview.request_replay();
         } else {
@@ -544,16 +490,10 @@ fn on_toggle_default_motion_press(
     }
     if let Ok(act) = q.get(press.event_target()) {
         let id = act.0.clone();
-        if composer
-            .doc
-            .as_mut()
-            .is_some_and(|d| d.toggle_default_motion(&id))
+        if let Err(err) =
+            composer.commit_toggle_default_motion(&mut project, Some(&mut preview), &id)
         {
-            composer.save_and_refresh(
-                &mut project,
-                &mut preview,
-                format!("Updated default_motion for `{id}`"),
-            );
+            project.log_warn(err.to_string());
         }
         press.propagate(false);
     }
@@ -571,18 +511,11 @@ fn on_delete_motion_press(
     }
     if let Ok(act) = q.get(press.event_target()) {
         let id = act.0.clone();
-        if composer.doc.as_mut().is_some_and(|d| d.remove_motion(&id)) {
-            if composer.editing_motion_id.as_deref() == Some(id.as_str()) {
-                composer.reset_motion_form();
-            }
-            if preview.selected_motion.as_deref() == Some(id.as_str()) {
-                preview.selected_motion = None;
-            }
-            composer.save_and_refresh(
-                &mut project,
-                &mut preview,
-                format!("Removed motion `{id}`"),
-            );
+        if preview.selected_motion.as_deref() == Some(id.as_str()) {
+            preview.selected_motion = None;
+        }
+        if let Err(err) = composer.commit_delete_motion(&mut project, Some(&mut preview), &id) {
+            project.log_warn(err);
         }
         press.propagate(false);
     }
@@ -648,32 +581,8 @@ fn on_add_transition_clicked(
     mut preview: ResMut<CharacterPreviewState>,
     mut composer: ResMut<CharacterComposerState>,
 ) {
-    let from = composer.trans_from.trim().to_string();
-    let to = composer.trans_to.trim().to_string();
-    let clip = composer.trans_clip.trim().to_string();
-    if from.is_empty() || to.is_empty() || clip.is_empty() {
-        project.log_warn("Fill From, To, and Clip before adding a transition rule");
-        return;
-    }
-    let entry_fade_ms = composer.trans_entry_fade.trim().parse::<u32>().ok();
-    let exit_fade_ms = composer.trans_exit_fade.trim().parse::<u32>().ok();
-    let rule = CharacterTransitionDoc {
-        from: from.clone(),
-        to: to.clone(),
-        clip,
-        entry_fade_ms,
-        exit_fade_ms,
-    };
-    if composer.doc.as_mut().is_some_and(|d| d.add_transition(rule)) {
-        composer.trans_clip.clear();
-        composer.trans_entry_fade.clear();
-        composer.trans_exit_fade.clear();
-        composer.pending_seed_transition = true;
-        composer.save_and_refresh(
-            &mut project,
-            &mut preview,
-            format!("Added transition `{from}` -> `{to}`"),
-        );
+    if let Err(err) = composer.commit_add_transition_from_form(&mut project, Some(&mut preview)) {
+        project.log_warn(err);
     }
 }
 
@@ -688,17 +597,10 @@ fn on_delete_transition_press(
         return;
     }
     if let Ok(act) = q.get(press.event_target()) {
-        let idx = act.0;
-        if composer
-            .doc
-            .as_mut()
-            .is_some_and(|d| d.remove_transition(idx))
+        if let Err(err) =
+            composer.commit_delete_transition(&mut project, Some(&mut preview), act.0)
         {
-            composer.save_and_refresh(
-                &mut project,
-                &mut preview,
-                format!("Removed transition rule #{idx}"),
-            );
+            project.log_warn(err.to_string());
         }
         press.propagate(false);
     }
@@ -717,7 +619,6 @@ pub(super) fn rebuild_motions_composer_ui(
     trans_clip_ent: Option<Entity>,
     transitions_list_ent: Option<Entity>,
 ) {
-    // Suggested clip chips depend on ActorKind
     let clip_suggestions: Vec<String> = match doc.kind {
         ActorKind::Layered2d => vec!["breathe".to_string(), "bob".to_string()],
         ActorKind::Video => list_project_video_clips(&project.root)
@@ -864,7 +765,6 @@ pub(super) fn rebuild_motions_composer_ui(
         }
     }
 
-    // Transition From / To / Clip quick-picks
     let mut state_options = vec!["*".to_string()];
     for m_id in doc.motions.keys() {
         state_options.push(m_id.clone());

@@ -19,6 +19,7 @@ pub mod script_editor;
 pub mod start_screen;
 pub mod toolbar;
 pub mod ui_editor;
+pub mod universal_inspector;
 pub mod viewport;
 pub mod viewport_gizmo;
 pub mod widgets;

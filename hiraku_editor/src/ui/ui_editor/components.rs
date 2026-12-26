@@ -136,31 +136,6 @@ pub(super) struct RemoveUiModifierBtn(pub(super) usize);
 #[derive(Component, Clone, Copy, Default)]
 pub(super) struct UiModifierValueInput(pub(super) usize);
 
-#[derive(Component, Clone, Copy, Default)]
-pub(super) struct UiModifierScalarInput(pub(super) usize);
-
-#[derive(Component, Clone, Copy, Default)]
-pub(super) struct UiModifierColorChannelInput {
-    pub(super) modifier_index: usize,
-    pub(super) channel_index: usize,
-    pub(super) has_alpha: bool,
-}
-
-#[derive(Component, Clone, Copy, Default)]
-pub(super) struct UiModifierColorSwatch {
-    pub(super) modifier_index: usize,
-    pub(super) has_alpha: bool,
-}
-
-#[derive(Component, Clone, Copy, Default)]
-pub(super) struct UiToggleModifierRawModeBtn(pub(super) usize);
-
-#[derive(Component, Clone, Copy, Default)]
-pub(super) struct UiInspectorScalarField(pub(super) UiFieldKind);
-
-#[derive(Component, Clone, Copy, Default)]
-pub(super) struct UiInspectorColorSwatch;
-
 #[derive(Component, Clone, Default)]
 pub(super) struct QuickModifierPresetChip {
     pub(super) modifier_index: usize,
@@ -209,17 +184,7 @@ pub(super) struct UiDraftInput(pub(super) UiDraftField);
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum UiFieldKind {
     #[default]
-    PosX,
-    PosY,
-    Width,
-    Height,
     Content,
-    FontSize,
-    ColorRgba,
-    Visible,
-    Enabled,
-    ButtonImage,
-    HoveredButtonImage,
     OnClick,
     OnClickSaveSlot,
     OnClickSaveTitle,

@@ -4,61 +4,31 @@ use crate::ui::widgets::ScrollContainer;
 use bevy::prelude::*;
 
 // ---------------------------------------------------------------------------
-// Marker Components
+// Marker Components & Control Roles
 // ---------------------------------------------------------------------------
 
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ComposerInputKind {
     #[default]
     NewCharName,
+    CharName,
     SlotName,
     PartId,
     PartTexture,
-    PartOffsetX,
-    PartOffsetY,
-    PartLayer,
-    PartColorR,
-    PartColorG,
-    PartColorB,
-    PartColorA,
-    PartRectX,
-    PartRectY,
-    PartRectW,
-    PartRectH,
-    PartMaskRef,
     PartsSearch,
     ExprName,
     ExprRename,
     ExprsSearch,
     ExprMembersSearch,
-    // Multi-mode Motions & Transitions inputs
-    DefaultFadeMs,
     MotionId,
     MotionClip,
-    MotionSpeed,
     TransFrom,
     TransTo,
     TransClip,
-    TransEntryFade,
-    TransExitFade,
-    // Video Poses inputs
     VideoPoseName,
     VideoPoseClip,
     VideoPoseMotion,
-    // 3D glTF inputs
     GltfModelPath,
-    GltfCamDist,
-    GltfCamFov,
-    GltfCamLookX,
-    GltfCamLookY,
-    GltfCamLookZ,
-    GltfCamOffX,
-    GltfCamOffY,
-    GltfCamResW,
-    GltfCamResH,
-    GltfCamLight,
-    GltfToonOutline,
-    GltfToonSoftness,
     GltfPoseName,
     GltfMorphSearch,
 }
@@ -66,9 +36,81 @@ pub(super) enum ComposerInputKind {
 #[derive(Component, Default, Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct ComposerInput(pub(super) ComposerInputKind);
 
+/// Logical role of each focus-safe [`hiraku_petals::PetalsScalarInput`] in the Character Composer.
+#[derive(Component, Default, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum ComposerScalarRole {
+    #[default]
+    CharScale,
+    CharOffsetAxis(u8),
+    PartOffsetAxis(u8),
+    PartLayer,
+    PartScale,
+    PartPivotAxis(u8),
+    PartColorChannel(u8),
+    PartRectChannel(u8),
+    PartMaskRef,
+    DefaultFadeMs,
+    MotionSpeed,
+    TransEntryFadeMs,
+    TransExitFadeMs,
+    GltfCamDist,
+    GltfCamFov,
+    GltfCamLight,
+    GltfCamLookAxis(u8),
+    GltfCamOffAxis(u8),
+    GltfCamResAxis(u8),
+    GltfToonOutline,
+    GltfToonSoftness,
+    GltfMorphWeight {
+        pose: String,
+        morph: String,
+    },
+}
+
+/// Persistent host slot in the static Composer scene into which a [`hiraku_petals::PetalsScalarInput`]
+/// is mounted once and reconciled in-place via `sync_scalar_input` (never `despawn_children()`!).
+#[derive(Component, Default, Clone, Debug, PartialEq, Eq)]
+pub(super) struct ComposerScalarSlot(pub(super) ComposerScalarRole);
+
+/// Logical role of each [`hiraku_petals::PetalsColorSwatch`] + anchored [`hiraku_petals::ColorPanelPopover`].
+#[derive(Component, Default, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ComposerColorRole {
+    /// Layered 2D part RGBA tint & opacity (`Byte255` `0..=255`, `has_alpha: true`).
+    #[default]
+    PartTintColor,
+    /// 3D glTF Toon `shadeColor` (`Float01` `0.0..=1.0`, `has_alpha: false`).
+    GltfToonShadeColor,
+    /// 3D glTF Toon `outlineColor` (`Float01` `0.0..=1.0`, `has_alpha: false`).
+    GltfToonOutlineColor,
+}
+
+/// Persistent host slot in the static Composer scene into which a [`hiraku_petals::PetalsColorSwatch`]
+/// is mounted once and reconciled in-place via `sync_color_swatch_with_driver`.
+#[derive(Component, Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ComposerColorSlot(pub(super) ComposerColorRole);
+
+/// Unity-style 2px Override indicator strip paired with a `↺` Revert button for `.char.hson` overrides.
+#[derive(Component, Default, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ComposerOverrideRole {
+    #[default]
+    CharScale,
+    CharOffset,
+    PartColor,
+    PartScale,
+    PartPivot,
+    DefaultFadeMs,
+}
+
+#[derive(Component, Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ComposerOverrideBar(pub(super) ComposerOverrideRole);
+
+#[derive(Component, Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ComposerRevertButton(pub(super) ComposerOverrideRole);
+
 #[derive(Component, Default, Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ComposerDynamicLabel {
     #[default]
+    CharDirtyBadge,
     PartSource,
     PartBlend,
     PartRectToggle,
@@ -87,6 +129,7 @@ pub(super) enum ComposerConditionalSection {
     #[default]
     NewBar,
     ComposerRoot,
+    CharIdentityBar,
     Tab1Btn,
     PartsPane,
     ExprsPane,

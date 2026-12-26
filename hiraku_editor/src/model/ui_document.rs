@@ -10,11 +10,21 @@
 //! HKS source while preserving surrounding helpers, imports, shaders, comments, and reactive
 //! bindings.
 
+use std::hash::{BuildHasher, Hash, Hasher};
 use std::ops::Range;
+use std::sync::LazyLock;
 
+use hiraku_schema::{
+    ArgProjection, AssetKind, CallableKey, CallableRole, ColorEncoding, ExpressionMode,
+    FluentModifierSchema, InvocationSchema, InvocationVariantSchema, NumericLiteral, NumericPolicy,
+    NumericRange, ParamDecl, ParamId, ParamNames, ParameterOmission, PluginSchemaBundle,
+    PreviewCapability, ProjectedProperty, PropertyLiteral, PropertySchema, PropertySubType,
+    ScriptDomain, SignatureKey, UiMeta, ValueDomain,
+};
 use hiraku_script::{
     Span,
     ast::{Block, Expr, ExprKind, Stmt, TypeExpr, TypeExprKind},
+    cst::SyntaxTree,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -154,7 +164,7 @@ impl UiScreenTemplate {
 }
 
 // ---------------------------------------------------------------------------
-// Generalized Modifier Catalog & Model
+// `SchemaDomain::Ui` (`ScriptDomain::Ui`) Schema-Driven Modifier & Widget Catalog
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -193,690 +203,844 @@ impl UiModifierCategory {
             Self::Screen => "Screen",
         }
     }
+
+    const fn sort_rank(self) -> u8 {
+        match self {
+            Self::Layout => 0,
+            Self::Style => 1,
+            Self::Typography => 2,
+            Self::State => 3,
+            Self::Events => 4,
+            Self::Animation => 5,
+            Self::Screen => 6,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
 pub struct UiModifierSpec {
     pub method: &'static str,
+    pub label: &'static str,
+    pub group: &'static str,
     pub category: UiModifierCategory,
+    pub role: CallableRole,
     pub is_block: bool,
     pub is_zero_arg: bool,
+    pub pinned: bool,
+    pub order: i32,
+    pub color_encoding: Option<ColorEncoding>,
+    pub numeric_range: Option<NumericRange>,
     pub default_syntax: &'static str,
     pub description: &'static str,
 }
 
-pub const UI_MODIFIER_CATALOG: &[UiModifierSpec] = &[
-    // Layout
-    UiModifierSpec {
-        method: "at",
-        category: UiModifierCategory::Layout,
-        is_block: false,
-        is_zero_arg: false,
-        default_syntax: "(.abs(0, 0))",
-        description: "Position relative to parent (.abs or .rel)",
-    },
-    UiModifierSpec {
-        method: "size",
-        category: UiModifierCategory::Layout,
-        is_block: false,
-        is_zero_arg: false,
-        default_syntax: "(.abs(320, 80))",
-        description: "Width and height (.abs or .rel)",
-    },
-    UiModifierSpec {
-        method: "width",
-        category: UiModifierCategory::Layout,
-        is_block: false,
-        is_zero_arg: false,
-        default_syntax: "(320)",
-        description: "Override logical width in pixels",
-    },
-    UiModifierSpec {
-        method: "padding",
-        category: UiModifierCategory::Layout,
-        is_block: false,
-        is_zero_arg: false,
-        default_syntax: "(16)",
-        description: "Inner container padding in pixels",
-    },
-    UiModifierSpec {
-        method: "gap",
-        category: UiModifierCategory::Layout,
-        is_block: false,
-        is_zero_arg: false,
-        default_syntax: "(12)",
-        description: "Spacing between children in column/row/choiceOptions",
-    },
-    UiModifierSpec {
-        method: "centered",
-        category: UiModifierCategory::Layout,
-        is_block: false,
-        is_zero_arg: true,
-        default_syntax: "()",
-        description: "Center children inside row, column, or choiceOptions",
-    },
-    UiModifierSpec {
-        method: "clip",
-        category: UiModifierCategory::Layout,
-        is_block: false,
-        is_zero_arg: true,
-        default_syntax: "()",
-        description: "Clip child content to widget bounds",
-    },
-    UiModifierSpec {
-        method: "stretch",
-        category: UiModifierCategory::Layout,
-        is_block: false,
-        is_zero_arg: true,
-        default_syntax: "()",
-        description: "Stretch image to fill bounds",
-    },
-    UiModifierSpec {
-        method: "flipX",
-        category: UiModifierCategory::Layout,
-        is_block: false,
-        is_zero_arg: true,
-        default_syntax: "()",
-        description: "Mirror image horizontally",
-    },
-    UiModifierSpec {
-        method: "rotation",
-        category: UiModifierCategory::Layout,
-        is_block: false,
-        is_zero_arg: false,
-        default_syntax: "(0.0)",
-        description: "Rotate widget in degrees",
-    },
-    UiModifierSpec {
-        method: "vertical",
-        category: UiModifierCategory::Layout,
-        is_block: false,
-        is_zero_arg: true,
-        default_syntax: "()",
-        description: "Orient slider vertically",
-    },
-    UiModifierSpec {
-        method: "range",
-        category: UiModifierCategory::Layout,
-        is_block: false,
-        is_zero_arg: false,
-        default_syntax: "(0.0, 1.0)",
-        description: "Progress bar min and max bounds",
-    },
-    UiModifierSpec {
-        method: "scrollSpeed",
-        category: UiModifierCategory::Layout,
-        is_block: false,
-        is_zero_arg: false,
-        default_syntax: "(48.0)",
-        description: "Scroll wheel speed multiplier",
-    },
-    UiModifierSpec {
-        method: "defaultScrollAnchor",
-        category: UiModifierCategory::Layout,
-        is_block: false,
-        is_zero_arg: false,
-        default_syntax: "(.bottom)",
-        description: "Initial scroll anchor (.top or .bottom)",
-    },
-    // Style
-    UiModifierSpec {
-        method: "surface",
-        category: UiModifierCategory::Style,
-        is_block: false,
-        is_zero_arg: false,
-        default_syntax: "(0.12, 0.14, 0.20, 0.90)",
-        description: "Fill background surface color RGBA",
-    },
-    UiModifierSpec {
-        method: "hoveredSurface",
-        category: UiModifierCategory::Style,
-        is_block: false,
-        is_zero_arg: false,
-        default_syntax: "(0.20, 0.24, 0.34, 0.95)",
-        description: "Button hover surface color RGBA",
-    },
-    UiModifierSpec {
-        method: "overlay",
-        category: UiModifierCategory::Style,
-        is_block: false,
-        is_zero_arg: false,
-        default_syntax: "(0.0, 0.0, 0.0, 0.60)",
-        description: "Overlay tint color RGBA",
-    },
-    UiModifierSpec {
-        method: "tint",
-        category: UiModifierCategory::Style,
-        is_block: false,
-        is_zero_arg: false,
-        default_syntax: "(1.0, 1.0, 1.0, 1.0)",
-        description: "Image tint color RGBA",
-    },
-    UiModifierSpec {
-        method: "skin",
-        category: UiModifierCategory::Style,
-        is_block: false,
-        is_zero_arg: false,
-        default_syntax: "(\"ui/track\", \"ui/fill\", \"ui/thumb\")",
-        description: "Slider skin textures (track, fill, thumb)",
-    },
-    UiModifierSpec {
-        method: "background",
-        category: UiModifierCategory::Style,
-        is_block: false,
-        is_zero_arg: false,
-        default_syntax: "(\"bg/placeholder\")",
-        description: "Screen background texture ID",
-    },
-    UiModifierSpec {
-        method: "buttonImage",
-        category: UiModifierCategory::Style,
-        is_block: false,
-        is_zero_arg: false,
-        default_syntax: "(\"ui/button\")",
-        description: "Default button image texture ID",
-    },
-    UiModifierSpec {
-        method: "hoveredButtonImage",
-        category: UiModifierCategory::Style,
-        is_block: false,
-        is_zero_arg: false,
-        default_syntax: "(\"ui/button_hover\")",
-        description: "Hovered button image texture ID",
-    },
-    UiModifierSpec {
-        method: "hoverMask",
-        category: UiModifierCategory::Style,
-        is_block: false,
-        is_zero_arg: false,
-        default_syntax: "([.rect(0, 0, 100, 100)])",
-        description: "Hit-test rectangle list (.rect(x, y, w, h))",
-    },
-    UiModifierSpec {
-        method: "hoverBrightness",
-        category: UiModifierCategory::Style,
-        is_block: false,
-        is_zero_arg: false,
-        default_syntax: "(1.15)",
-        description: "Brightness multiplier when hovered",
-    },
-    UiModifierSpec {
-        method: "hoverScale",
-        category: UiModifierCategory::Style,
-        is_block: false,
-        is_zero_arg: false,
-        default_syntax: "(1.04)",
-        description: "Scale factor when hovered",
-    },
-    UiModifierSpec {
-        method: "hoverOffset",
-        category: UiModifierCategory::Style,
-        is_block: false,
-        is_zero_arg: false,
-        default_syntax: "(0.0, -4.0)",
-        description: "Pixel offset applied on hover",
-    },
-    UiModifierSpec {
-        method: "pressScale",
-        category: UiModifierCategory::Style,
-        is_block: false,
-        is_zero_arg: false,
-        default_syntax: "(0.96)",
-        description: "Scale factor when pressed",
-    },
-    UiModifierSpec {
-        method: "underlineImage",
-        category: UiModifierCategory::Style,
-        is_block: false,
-        is_zero_arg: false,
-        default_syntax: "(\"ui/underline\", 4.0, 2.0)",
-        description: "Underline texture, height, and vertical offset",
-    },
-    UiModifierSpec {
-        method: "blend",
-        category: UiModifierCategory::Style,
-        is_block: false,
-        is_zero_arg: false,
-        default_syntax: "(\"alpha\")",
-        description: "Color blend mode (alpha, multiply, additive)",
-    },
-    UiModifierSpec {
-        method: "alphaBlend",
-        category: UiModifierCategory::Style,
-        is_block: false,
-        is_zero_arg: false,
-        default_syntax: "(\"inherit\")",
-        description: "Alpha channel blend mode (inherit, over, replace, preserve, additive)",
-    },
-    UiModifierSpec {
-        method: "shader",
-        category: UiModifierCategory::Style,
-        is_block: false,
-        is_zero_arg: false,
-        default_syntax: "(\"shaders/effect.wgsl\", [], [])",
-        description: "Custom shader effect (path, auxiliary textures, keyframes)",
-    },
-    UiModifierSpec {
-        method: "panel",
-        category: UiModifierCategory::Style,
-        is_block: false,
-        is_zero_arg: false,
-        default_syntax: "(false)",
-        description: "Toggle default screen panel chrome",
-    },
-    // Typography
-    UiModifierSpec {
-        method: "fontSize",
-        category: UiModifierCategory::Typography,
-        is_block: false,
-        is_zero_arg: false,
-        default_syntax: "(32)",
-        description: "Text font size in logical pixels",
-    },
-    UiModifierSpec {
-        method: "fontFamily",
-        category: UiModifierCategory::Typography,
-        is_block: false,
-        is_zero_arg: false,
-        default_syntax: "(\"default\")",
-        description: "Font family name",
-    },
-    UiModifierSpec {
-        method: "lineHeight",
-        category: UiModifierCategory::Typography,
-        is_block: false,
-        is_zero_arg: false,
-        default_syntax: "(44)",
-        description: "Absolute baseline spacing in logical pixels",
-    },
-    UiModifierSpec {
-        method: "textAlign",
-        category: UiModifierCategory::Typography,
-        is_block: false,
-        is_zero_arg: false,
-        default_syntax: "(0.5)",
-        description: "Horizontal text alignment (0.0 left, 0.5 center, 1.0 right)",
-    },
-    UiModifierSpec {
-        method: "color",
-        category: UiModifierCategory::Typography,
-        is_block: false,
-        is_zero_arg: false,
-        default_syntax: "(1.0, 1.0, 1.0, 1.0)",
-        description: "Text color RGBA",
-    },
-    UiModifierSpec {
-        method: "textShadow",
-        category: UiModifierCategory::Typography,
-        is_block: false,
-        is_zero_arg: false,
-        default_syntax: "(true)",
-        description: "Enable or disable text drop shadow",
-    },
-    UiModifierSpec {
-        method: "fitText",
-        category: UiModifierCategory::Typography,
-        is_block: false,
-        is_zero_arg: true,
-        default_syntax: "()",
-        description: "Shrink text to fit inside container bounds",
-    },
-    UiModifierSpec {
-        method: "reveal",
-        category: UiModifierCategory::Typography,
-        is_block: false,
-        is_zero_arg: false,
-        default_syntax: "(dialogue.revealedCharacters)",
-        description: "Incremental character reveal count",
-    },
-    UiModifierSpec {
-        method: "placeholder",
-        category: UiModifierCategory::Typography,
-        is_block: false,
-        is_zero_arg: false,
-        default_syntax: "(\"Enter text...\")",
-        description: "Placeholder text for textInput or fallback image",
-    },
-    // State
-    UiModifierSpec {
-        method: "visible",
-        category: UiModifierCategory::State,
-        is_block: false,
-        is_zero_arg: false,
-        default_syntax: "(true)",
-        description: "Conditional visibility expression",
-    },
-    UiModifierSpec {
-        method: "enabled",
-        category: UiModifierCategory::State,
-        is_block: false,
-        is_zero_arg: false,
-        default_syntax: "(true)",
-        description: "Interactive enabled state expression",
-    },
-    UiModifierSpec {
-        method: "hovered",
-        category: UiModifierCategory::State,
-        is_block: true,
-        is_zero_arg: false,
-        default_syntax: "{ text(\"Hovered\").fontSize(32).color(1, 1, 1, 1) }",
-        description: "Replacement visual content when button is hovered",
-    },
-    UiModifierSpec {
-        method: "pressed",
-        category: UiModifierCategory::State,
-        is_block: true,
-        is_zero_arg: false,
-        default_syntax: "{ text(\"Pressed\").fontSize(32).color(0.85, 0.9, 1, 1) }",
-        description: "Replacement visual content when button is pressed",
-    },
-    UiModifierSpec {
-        method: "checked",
-        category: UiModifierCategory::State,
-        is_block: true,
-        is_zero_arg: false,
-        default_syntax: "{ image(\"ui/toggle_on\") }",
-        description: "Replacement image content when toggle is checked",
-    },
-    UiModifierSpec {
-        method: "hoveredWhenDisabled",
-        category: UiModifierCategory::State,
-        is_block: false,
-        is_zero_arg: false,
-        default_syntax: "(true)",
-        description: "Keep hover visual feedback while disabled",
-    },
-    // Events
-    UiModifierSpec {
-        method: "onClick",
-        category: UiModifierCategory::Events,
-        is_block: true,
-        is_zero_arg: false,
-        default_syntax: "{ () }",
-        description: "Handler invoked when button is clicked",
-    },
-    UiModifierSpec {
-        method: "onHoverChange",
-        category: UiModifierCategory::Events,
-        is_block: true,
-        is_zero_arg: false,
-        default_syntax: "{ hovered: Bool -> () }",
-        description: "Handler invoked when hover state changes",
-    },
-    UiModifierSpec {
-        method: "onPressedChange",
-        category: UiModifierCategory::Events,
-        is_block: true,
-        is_zero_arg: false,
-        default_syntax: "{ pressed: Bool -> () }",
-        description: "Handler invoked when button pressed state changes",
-    },
-    UiModifierSpec {
-        method: "onChange",
-        category: UiModifierCategory::Events,
-        is_block: true,
-        is_zero_arg: false,
-        default_syntax: "{ value: Float -> () }",
-        description: "Handler invoked when slider/toggle/checkbox/textInput value changes",
-    },
-    UiModifierSpec {
-        method: "onCommit",
-        category: UiModifierCategory::Events,
-        is_block: true,
-        is_zero_arg: false,
-        default_syntax: "{ value: Float -> () }",
-        description: "Handler invoked when slider or textInput commits",
-    },
-    UiModifierSpec {
-        method: "onBack",
-        category: UiModifierCategory::Events,
-        is_block: true,
-        is_zero_arg: false,
-        default_syntax: "{ () }",
-        description: "Screen back/cancel handler (Escape / right-click / B)",
-    },
-    UiModifierSpec {
-        method: "onShortcut",
-        category: UiModifierCategory::Events,
-        is_block: true,
-        is_zero_arg: false,
-        default_syntax: "(\"Escape\") { () }",
-        description: "Bind keyboard, mouse, wheel, or gamepad shortcut on screen",
-    },
-    UiModifierSpec {
-        method: "onAdvance",
-        category: UiModifierCategory::Events,
-        is_block: true,
-        is_zero_arg: false,
-        default_syntax: "{ () }",
-        description: "Screen advance handler",
-    },
-    UiModifierSpec {
-        method: "onUpdate",
-        category: UiModifierCategory::Events,
-        is_block: true,
-        is_zero_arg: false,
-        default_syntax: "{ dt: Duration -> () }",
-        description: "Per-frame update callback on screen",
-    },
-    UiModifierSpec {
-        method: "after",
-        category: UiModifierCategory::Events,
-        is_block: true,
-        is_zero_arg: false,
-        default_syntax: "{ () }",
-        description: "One-shot delayed screen timer (pair with .time(1s))",
-    },
-    UiModifierSpec {
-        method: "onTwoFingerTap",
-        category: UiModifierCategory::Events,
-        is_block: true,
-        is_zero_arg: false,
-        default_syntax: "{ () }",
-        description: "Touch two-finger tap gesture handler",
-    },
-    UiModifierSpec {
-        method: "onThreeFingerPress",
-        category: UiModifierCategory::Events,
-        is_block: true,
-        is_zero_arg: false,
-        default_syntax: "{ () }",
-        description: "Touch three-finger press gesture handler",
-    },
-    UiModifierSpec {
-        method: "onSwipeUp",
-        category: UiModifierCategory::Events,
-        is_block: true,
-        is_zero_arg: false,
-        default_syntax: "{ () }",
-        description: "Touch swipe-up gesture handler",
-    },
-    UiModifierSpec {
-        method: "onSwipeDown",
-        category: UiModifierCategory::Events,
-        is_block: true,
-        is_zero_arg: false,
-        default_syntax: "{ () }",
-        description: "Touch swipe-down gesture handler",
-    },
-    UiModifierSpec {
-        method: "onSwipeLeft",
-        category: UiModifierCategory::Events,
-        is_block: true,
-        is_zero_arg: false,
-        default_syntax: "{ () }",
-        description: "Touch swipe-left gesture handler",
-    },
-    UiModifierSpec {
-        method: "onSwipeRight",
-        category: UiModifierCategory::Events,
-        is_block: true,
-        is_zero_arg: false,
-        default_syntax: "{ () }",
-        description: "Touch swipe-right gesture handler",
-    },
-    // Animation
-    UiModifierSpec {
-        method: "time",
-        category: UiModifierCategory::Animation,
-        is_block: false,
-        is_zero_arg: false,
-        default_syntax: "(300ms)",
-        description: "Duration for transition, timer, or animation",
-    },
-    UiModifierSpec {
-        method: "easing",
-        category: UiModifierCategory::Animation,
-        is_block: false,
-        is_zero_arg: false,
-        default_syntax: "(.easeOut)",
-        description: "Easing curve (.linear, .easeIn, .easeOut, .smoothStep)",
-    },
-    UiModifierSpec {
-        method: "transition",
-        category: UiModifierCategory::Animation,
-        is_block: false,
-        is_zero_arg: false,
-        default_syntax: "(.fade)",
-        description: "Screen entry/exit transition",
-    },
-    UiModifierSpec {
-        method: "contentTransition",
-        category: UiModifierCategory::Animation,
-        is_block: false,
-        is_zero_arg: false,
-        default_syntax: "(.fade)",
-        description: "Content cross-fade transition",
-    },
-    UiModifierSpec {
-        method: "keyframes",
-        category: UiModifierCategory::Animation,
-        is_block: false,
-        is_zero_arg: false,
-        default_syntax: "([])",
-        description: "Sprite/keyframe animation frames",
-    },
-    UiModifierSpec {
-        method: "repeatKeyframes",
-        category: UiModifierCategory::Animation,
-        is_block: false,
-        is_zero_arg: true,
-        default_syntax: "()",
-        description: "Loop keyframe playback",
-    },
-    UiModifierSpec {
-        method: "repeatForever",
-        category: UiModifierCategory::Animation,
-        is_block: false,
-        is_zero_arg: true,
-        default_syntax: "()",
-        description: "Loop UI animation indefinitely",
-    },
-    UiModifierSpec {
-        method: "phaseAnimator",
-        category: UiModifierCategory::Animation,
-        is_block: false,
-        is_zero_arg: false,
-        default_syntax: "([.scale(1.0), .scale(1.05)])",
-        description: "Multi-phase animation sequence",
-    },
-    UiModifierSpec {
-        method: "spin",
-        category: UiModifierCategory::Animation,
-        is_block: false,
-        is_zero_arg: true,
-        default_syntax: "()",
-        description: "Continuous spin animation",
-    },
-    UiModifierSpec {
-        method: "pulse",
-        category: UiModifierCategory::Animation,
-        is_block: false,
-        is_zero_arg: true,
-        default_syntax: "()",
-        description: "Opacity/scale pulse animation",
-    },
-    UiModifierSpec {
-        method: "bob",
-        category: UiModifierCategory::Animation,
-        is_block: false,
-        is_zero_arg: true,
-        default_syntax: "()",
-        description: "Vertical bobbing animation",
-    },
-    UiModifierSpec {
-        method: "track",
-        category: UiModifierCategory::Animation,
-        is_block: false,
-        is_zero_arg: false,
-        default_syntax: "(\"ui/anim.hson\", \"main\")",
-        description: "Bind animation to named track (asset path, track name)",
-    },
-    // Screen
-    UiModifierSpec {
-        method: "pauseScene",
-        category: UiModifierCategory::Screen,
-        is_block: false,
-        is_zero_arg: false,
-        default_syntax: "(true)",
-        description: "Pause underlying story scene while screen is open",
-    },
-    UiModifierSpec {
-        method: "pauseTimers",
-        category: UiModifierCategory::Screen,
-        is_block: false,
-        is_zero_arg: false,
-        default_syntax: "(true)",
-        description: "Pause story timers while screen is open",
-    },
-    UiModifierSpec {
-        method: "allowOverlay",
-        category: UiModifierCategory::Screen,
-        is_block: false,
-        is_zero_arg: false,
-        default_syntax: "(\"ui/hud.hks\")",
-        description: "Allow mounted overlay screens above this screen",
-    },
-    UiModifierSpec {
-        method: "overlayOrder",
-        category: UiModifierCategory::Screen,
-        is_block: false,
-        is_zero_arg: false,
-        default_syntax: "(10)",
-        description: "Z-order priority for mounted overlay screens",
-    },
-    UiModifierSpec {
-        method: "dismissible",
-        category: UiModifierCategory::Screen,
-        is_block: false,
-        is_zero_arg: true,
-        default_syntax: "()",
-        description: "Allow dismissing screen on outside/back input",
-    },
-    UiModifierSpec {
-        method: "horizontalFocus",
-        category: UiModifierCategory::Screen,
-        is_block: false,
-        is_zero_arg: true,
-        default_syntax: "()",
-        description: "Prefer horizontal keyboard/gamepad focus traversal",
-    },
-    UiModifierSpec {
-        method: "confirmOnFaces",
-        category: UiModifierCategory::Screen,
-        is_block: false,
-        is_zero_arg: true,
-        default_syntax: "()",
-        description: "Confirm on gamepad face buttons",
-    },
-];
+static UI_RAW_SCHEMA_BUNDLE: LazyLock<PluginSchemaBundle> =
+    LazyLock::new(|| hiraku_engine::authoring::universal_schema_bundle(ScriptDomain::Ui));
+
+fn leak_ui_catalog_str(s: String) -> &'static str {
+    if s.is_empty() {
+        ""
+    } else {
+        Box::leak(s.into_boxed_str())
+    }
+}
+
+/// Returns the raw built-in [`PluginSchemaBundle`] directly from
+/// `hiraku_engine::authoring::universal_schema_bundle(ScriptDomain::Ui)`.
+pub fn ui_raw_universal_schema_bundle() -> &'static PluginSchemaBundle {
+    &UI_RAW_SCHEMA_BUNDLE
+}
+
+/// Returns the authoritative `ScriptDomain::Ui` [`PluginSchemaBundle`] used by the UI Editor,
+/// sourced 100% directly from `hiraku_engine::authoring::universal_schema_bundle(ScriptDomain::Ui)`
+/// with zero editor-side numeric or seed divergence.
+pub fn ui_universal_schema_bundle() -> &'static PluginSchemaBundle {
+    &UI_RAW_SCHEMA_BUNDLE
+}
+
+/// Resolves the exact built-in `ScriptDomain::Ui` constructor [`InvocationSchema`] for `callee`
+/// without alias fallback.
+pub fn ui_exact_widget_invocation_schema(callee: &str) -> Option<&'static InvocationSchema> {
+    let key = CallableKey::global(ScriptDomain::Ui, callee);
+    ui_universal_schema_bundle()
+        .invocation(&key)
+        .filter(|inv| inv.overloads.iter().any(|ov| ov.return_type == "UiNode"))
+}
+
+/// Resolves the `ScriptDomain::Ui` widget constructor [`InvocationSchema`] for `callee`
+/// (supporting project helper aliases `"scroll"` -> `"scrollable"` and `"art"` -> `"image"`).
+pub fn ui_widget_invocation_schema(callee: &str) -> Option<&'static InvocationSchema> {
+    if let Some(exact) = ui_exact_widget_invocation_schema(callee) {
+        return Some(exact);
+    }
+    let alias = match callee {
+        "scroll" => "scrollable",
+        "art" => "image",
+        _ => return None,
+    };
+    ui_exact_widget_invocation_schema(alias)
+}
+
+/// Returns `true` when `callee` is declared with [`CallableRole::ContentBuilder`] in
+/// `universal_schema_bundle(ScriptDomain::Ui)` (`screen`, `canvas`, `column`, `row`,
+/// `scrollable`, `button`, `toggle`, `choiceOptions`).
+pub fn ui_widget_is_content_builder(callee: &str) -> bool {
+    ui_widget_invocation_schema(callee)
+        .is_some_and(|inv| inv.role == CallableRole::ContentBuilder)
+}
+
+/// Resolves the `UiNode` receiver method [`InvocationSchema`] for `method` from
+/// `universal_schema_bundle(ScriptDomain::Ui)`.
+pub fn ui_modifier_invocation_schema(method: &str) -> Option<&'static InvocationSchema> {
+    let key = CallableKey::method(ScriptDomain::Ui, "UiNode", method);
+    ui_universal_schema_bundle().invocation(&key)
+}
+
+/// Resolves the [`FluentModifierSchema`] for `method` (preferring `widget_callee`'s constructor
+/// schema when supplied, else searching across all `UiNode` constructors in `ScriptDomain::Ui`).
+pub fn ui_fluent_modifier_schema(
+    widget_callee: Option<&str>,
+    method: &str,
+) -> Option<&'static FluentModifierSchema> {
+    if let Some(callee) = widget_callee
+        && let Some(inv) = ui_widget_invocation_schema(callee)
+        && let Some(fm) = inv.fluent_modifier(method)
+    {
+        return Some(fm);
+    }
+    ui_universal_schema_bundle()
+        .invocations
+        .iter()
+        .filter(|inv| {
+            inv.callable.domain == ScriptDomain::Ui
+                && inv.callable.receiver_type.is_none()
+                && inv.overloads.iter().any(|ov| ov.return_type == "UiNode")
+        })
+        .find_map(|inv| inv.fluent_modifier(method))
+}
+
+/// Returns `true` when `method` is applicable to `widget_callee` according to
+/// `universal_schema_bundle(ScriptDomain::Ui)`'s reachable `fluent_modifiers`.
+pub fn ui_modifier_applies_to_widget(widget_callee: &str, method: &str) -> bool {
+    ui_widget_invocation_schema(widget_callee)
+        .map(|inv| inv.fluent_modifier(method).is_some())
+        .unwrap_or_else(|| ui_modifier_invocation_schema(method).is_some())
+}
+
+/// Returns `Some(ColorEncoding)` (specifically `ColorEncoding::Float01` for `0.0..=1.0` sRGB UI
+/// modifiers `.surface`, `.hoveredSurface`, `.color`, `.overlay`, `.tint`) directly from
+/// `universal_schema_bundle(ScriptDomain::Ui)`, replacing hardcoded `is_ui_color_modifier_method`.
+pub fn ui_modifier_color_encoding(method: &str) -> Option<ColorEncoding> {
+    let inv = ui_modifier_invocation_schema(method)?;
+    inv.overloads
+        .iter()
+        .flat_map(|ov| &ov.projections)
+        .find_map(|proj| match &proj.property.subtype {
+            PropertySubType::ColorSrgb { encoding, .. }
+            | PropertySubType::ColorLinear { encoding, .. } => Some(*encoding),
+            _ if proj.property.domain == ValueDomain::Color => Some(ColorEncoding::Float01),
+            _ => None,
+        })
+}
+
+/// Returns the authoritative [`NumericPolicy`] (soft/hard [`NumericRange`] + optional
+/// [`NumericContract`]) for `method` directly from `universal_schema_bundle(ScriptDomain::Ui)`,
+/// replacing hardcoded `ui_modifier_number_constraints_for_method`.
+pub fn ui_modifier_numeric_policy(method: &str) -> Option<NumericPolicy> {
+    let inv = ui_modifier_invocation_schema(method)?;
+    inv.overloads
+        .iter()
+        .flat_map(|ov| &ov.projections)
+        .find_map(|proj| proj.property.numeric)
+}
+
+fn ui_param_is_callable(param: &ParamDecl) -> bool {
+    param.is_trailing_callable || param.type_name.contains("-> Unit")
+}
+
+/// Returns `true` when a `FluentModifierSchema` requires a trailing callback or content-builder
+/// block (`{ ... }`), e.g. `.onClick`, `.hovered`, `.pressed`, `.checked`, `.onChange`, `.onCommit`,
+/// `.onBack`, `.onShortcut`.
+pub fn ui_modifier_requires_trailing_block(method: &str) -> bool {
+    let Some(inv) = ui_modifier_invocation_schema(method) else {
+        return false;
+    };
+    matches!(
+        inv.role,
+        CallableRole::ContentBuilder | CallableRole::EventHandler | CallableRole::TrailingBody
+    ) || inv
+        .overloads
+        .iter()
+        .any(|ov| ov.params.iter().any(ui_param_is_callable))
+}
+
+/// Encodes a plain string as a double-quoted HKS string literal (`"..."`), escaping backslashes,
+/// quotes, control characters, and `${` (`\${`) so literal strings can never inject executable
+/// HKS string interpolation expressions.
+pub fn encode_hks_ui_string_literal(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 4);
+    out.push('"');
+    let bytes = raw.as_bytes();
+    let mut idx = 0usize;
+    while idx < bytes.len() {
+        if bytes[idx] == b'$' && bytes.get(idx + 1) == Some(&b'{') {
+            out.push_str("\\${");
+            idx += 2;
+            continue;
+        }
+        let ch = raw[idx..].chars().next().unwrap();
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\0' => out.push_str("\\0"),
+            other => out.push(other),
+        }
+        idx += ch.len_utf8();
+    }
+    out.push('"');
+    out
+}
+
+/// Computes a declaration-and-authoring-metadata fingerprint for a UI `.hks` document that covers
+/// every top-level function/struct/enum/type/global declaration's preceding `///` doc comments,
+/// `@:...` attributes, parameter `@:...` attributes, parameter `= const` default expressions,
+/// return types, and `global struct` field attributes/defaults — while completely ignoring
+/// function `{ ... }` body statement edits so widget/modifier scrubs never bump `form_generation`.
+pub fn hash_ui_document_schema_surface(source: &str, outline: &UiModuleOutline) -> u64 {
+    let mut hasher = foldhash::fast::FixedState::with_seed(0).build_hasher();
+    let tree = SyntaxTree::parse(source);
+    if let Some(program) = tree.ast.as_ref()
+        && tree.errors.is_empty()
+    {
+        let mut prev_end = program.module.as_ref().map_or(0usize, |m| {
+            "module".hash(&mut hasher);
+            m.name.hash(&mut hasher);
+            m.span.end
+        });
+        for stmt in &program.statements {
+            match stmt {
+                Stmt::Function { body, span, .. } => {
+                    let header_end = body.span.start.min(source.len());
+                    let start = prev_end.min(header_end);
+                    "fn_hdr".hash(&mut hasher);
+                    source[start..header_end].trim().hash(&mut hasher);
+                    prev_end = span.end.min(source.len());
+                }
+                Stmt::Struct { span, .. }
+                | Stmt::Enum { span, .. }
+                | Stmt::TypeAlias { span, .. }
+                | Stmt::Protocol { span, .. }
+                | Stmt::Global { span, .. } => {
+                    let end = span.end.min(source.len());
+                    let start = prev_end.min(end);
+                    "decl".hash(&mut hasher);
+                    source[start..end].trim().hash(&mut hasher);
+                    prev_end = end;
+                }
+                Stmt::Property {
+                    getter,
+                    setter,
+                    span,
+                    ..
+                } => {
+                    let header_end = getter.span.start.min(source.len());
+                    let start = prev_end.min(header_end);
+                    "prop".hash(&mut hasher);
+                    source[start..header_end].trim().hash(&mut hasher);
+                    setter.is_some().hash(&mut hasher);
+                    prev_end = span.end.min(source.len());
+                }
+                Stmt::Extend { methods, span, .. } => {
+                    let first_method_start = methods
+                        .first()
+                        .map_or(span.end, |m| stmt_full_span_start(m))
+                        .min(source.len());
+                    let start = prev_end.min(first_method_start);
+                    "extend".hash(&mut hasher);
+                    source[start..first_method_start].trim().hash(&mut hasher);
+                    let mut m_prev = first_method_start;
+                    for m in methods {
+                        if let Stmt::Function {
+                            body, span: mspan, ..
+                        } = m
+                        {
+                            let h_end = body.span.start.min(source.len());
+                            let m_start = m_prev.min(h_end);
+                            source[m_start..h_end].trim().hash(&mut hasher);
+                            m_prev = mspan.end.min(source.len());
+                        }
+                    }
+                    prev_end = span.end.min(source.len());
+                }
+                other => {
+                    prev_end = stmt_full_span_end(other).min(source.len());
+                }
+            }
+        }
+        return hasher.finish();
+    }
+
+    // Fallback when `source` has an in-progress syntax error while typing.
+    "fallback_outline".hash(&mut hasher);
+    for entry in &outline.entries {
+        entry.name.hash(&mut hasher);
+        for p in &entry.params {
+            p.name.hash(&mut hasher);
+            p.ty_raw.hash(&mut hasher);
+        }
+        entry.close_return_type.hash(&mut hasher);
+    }
+    for helper in &outline.helpers {
+        helper.exported.hash(&mut hasher);
+        helper.name.hash(&mut hasher);
+        for p in &helper.params {
+            p.name.hash(&mut hasher);
+            p.ty_raw.hash(&mut hasher);
+        }
+        helper.return_type_raw.hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+fn stmt_full_span_start(stmt: &Stmt) -> usize {
+    match stmt {
+        Stmt::Function {
+            attributes, span, ..
+        }
+        | Stmt::Struct {
+            attributes, span, ..
+        }
+        | Stmt::Enum {
+            attributes, span, ..
+        } => attributes.first().map_or(span.start, |a| a.span.start),
+        Stmt::Return { span, .. }
+        | Stmt::Property { span, .. }
+        | Stmt::Extend { span, .. }
+        | Stmt::Protocol { span, .. }
+        | Stmt::TypeAlias { span, .. }
+        | Stmt::Let { span, .. }
+        | Stmt::LetDestructure { span, .. }
+        | Stmt::Global { span, .. }
+        | Stmt::Assign { span, .. }
+        | Stmt::While { span, .. }
+        | Stmt::Break { span }
+        | Stmt::Continue { span } => span.start,
+        Stmt::Expr(e) => e.span.start,
+    }
+}
+
+fn stmt_full_span_end(stmt: &Stmt) -> usize {
+    match stmt {
+        Stmt::Return { span, .. }
+        | Stmt::Property { span, .. }
+        | Stmt::Extend { span, .. }
+        | Stmt::Protocol { span, .. }
+        | Stmt::Enum { span, .. }
+        | Stmt::Struct { span, .. }
+        | Stmt::TypeAlias { span, .. }
+        | Stmt::Function { span, .. }
+        | Stmt::Let { span, .. }
+        | Stmt::LetDestructure { span, .. }
+        | Stmt::Global { span, .. }
+        | Stmt::Assign { span, .. }
+        | Stmt::While { span, .. }
+        | Stmt::Break { span }
+        | Stmt::Continue { span } => span.end,
+        Stmt::Expr(e) => e.span.end,
+    }
+}
+
+/// Harvests a dynamic [`PluginSchemaBundle`] for the active UI `.hks` document, combining
+/// `harvest_script_module_schemas(ScriptDomain::Ui, source)` with `InvocationSchema`s for any
+/// local private `fn <helper>(...) -> UiNode` declarations in `outline.helpers` (including their
+/// `@:...` attributes, `///` doc comments, and `= const` parameter defaults) so local helpers
+/// (such as `fn art(tex: String) -> UiNode`) are also inspectable via `PropertySession`.
+pub fn harvest_ui_document_schema_bundle(
+    source: &str,
+    outline: &UiModuleOutline,
+) -> PluginSchemaBundle {
+    let mut bundle =
+        hiraku_engine::authoring::harvest_script_module_schemas(ScriptDomain::Ui, source);
+    let universal_mods: Vec<FluentModifierSchema> = ui_exact_widget_invocation_schema("image")
+        .map(|inv| inv.fluent_modifiers.clone())
+        .unwrap_or_default();
+
+    // Also harvest private top-level `fn <helper>(...)` declarations through the engine's
+    // `harvest_script_module_schemas` by promoting their headers to `global fn` stubs so `@:range`,
+    // `@:asset`, `@:tooltip`, `///` docs, and `= const` defaults are preserved identically!
+    let tree = SyntaxTree::parse(source);
+    if let Some(program) = tree.ast.as_ref() {
+        let mut private_stubs = String::new();
+        let mut prev_end = program.module.as_ref().map_or(0usize, |m| m.span.end);
+        for stmt in &program.statements {
+            if let Stmt::Function {
+                exported: false,
+                name,
+                body,
+                ..
+            } = stmt
+            {
+                let key = CallableKey::global(ScriptDomain::Ui, name.clone());
+                if ui_exact_widget_invocation_schema(name).is_none()
+                    && bundle.invocation(&key).is_none()
+                {
+                    let h_end = body.span.start.min(source.len());
+                    let h_start = prev_end.min(h_end);
+                    let raw_header = &source[h_start..h_end];
+                    if let Some(fn_pos) = find_standalone_fn_keyword(raw_header) {
+                        private_stubs.push_str(&raw_header[..fn_pos]);
+                        private_stubs.push_str("global ");
+                        private_stubs.push_str(&raw_header[fn_pos..]);
+                        private_stubs.push_str(" {}\n");
+                    }
+                }
+            }
+            prev_end = stmt_full_span_end(stmt).min(source.len());
+        }
+        if !private_stubs.is_empty() {
+            let private_bundle = hiraku_engine::authoring::harvest_script_module_schemas(
+                ScriptDomain::Ui,
+                &private_stubs,
+            );
+            for inv in private_bundle.invocations {
+                if ui_exact_widget_invocation_schema(&inv.callable.public_name).is_none()
+                    && bundle.invocation(&inv.callable).is_none()
+                {
+                    bundle.invocations.push(inv);
+                }
+            }
+        }
+    }
+
+    for helper in &outline.helpers {
+        if helper
+            .return_type_raw
+            .as_deref()
+            .is_none_or(|rt| rt.trim() != "UiNode")
+        {
+            continue;
+        }
+        let key = CallableKey::global(ScriptDomain::Ui, helper.name.clone());
+        if ui_exact_widget_invocation_schema(&helper.name).is_some()
+            || bundle.invocation(&key).is_some()
+        {
+            continue;
+        }
+        let mut params = Vec::with_capacity(helper.params.len());
+        let mut projections = Vec::with_capacity(helper.params.len());
+        for (idx, p) in helper.params.iter().enumerate() {
+            let ty_str = p.ty_raw.as_deref().unwrap_or("Any").trim();
+            let (dom, sub) = match ty_str {
+                "Bool" => (ValueDomain::Bool, PropertySubType::None),
+                "Int" => (ValueDomain::Int, PropertySubType::None),
+                "Float" => (ValueDomain::Float, PropertySubType::None),
+                "String" if p.name.contains("tex") || p.name.contains("img") || p.name.contains("path") => {
+                    (ValueDomain::String, PropertySubType::AssetPath(AssetKind::Texture))
+                }
+                _ => (ValueDomain::String, PropertySubType::None),
+            };
+            let pid = ParamId(idx as u16);
+            let mut prop = PropertySchema::new(p.name.clone(), dom.clone());
+            prop.subtype = sub;
+            prop.meta = UiMeta {
+                label: p.name.clone(),
+                order: (idx as i32) * 2 + 10,
+                allow_driver: true,
+                expression_modes: vec![ExpressionMode::Immediate],
+                preview: PreviewCapability::LocalOnly,
+                ..UiMeta::default()
+            };
+            params.push(ParamDecl {
+                id: pid,
+                names: ParamNames::new(p.name.clone(), p.name.clone(), p.name.clone()),
+                type_name: ty_str.to_owned(),
+                domain: dom,
+                omission: ParameterOmission::Required,
+                expression_modes: vec![ExpressionMode::Immediate],
+                is_trailing_callable: false,
+            });
+            projections.push(ProjectedProperty::new(ArgProjection::single(pid), prop));
+        }
+        let sig_params = params
+            .iter()
+            .map(|p| p.type_name.as_str())
+            .collect::<Vec<_>>()
+            .join(",");
+        bundle.invocations.push(InvocationSchema {
+            callable: key,
+            display_name: helper.name.clone(),
+            category: Some("Helpers".into()),
+            icon: None,
+            doc: None,
+            role: CallableRole::Ordinary,
+            is_awaitable: false,
+            is_statement_commit: false,
+            preview: PreviewCapability::LocalOnly,
+            overloads: vec![InvocationVariantSchema {
+                signature: SignatureKey::new(format!("{}({sig_params})->UiNode", helper.name)),
+                params,
+                projections,
+                return_type: "UiNode".into(),
+                doc: None,
+            }],
+            fluent_modifiers: universal_mods.clone(),
+        });
+    }
+
+    for inv in &mut bundle.invocations {
+        if inv.callable.receiver_type.is_none()
+            && inv.overloads.iter().any(|ov| ov.return_type == "UiNode")
+            && inv.fluent_modifiers.is_empty()
+        {
+            inv.fluent_modifiers = universal_mods.clone();
+        }
+    }
+    bundle
+}
+
+fn find_standalone_fn_keyword(header: &str) -> Option<usize> {
+    let bytes = header.as_bytes();
+    let mut i = 0usize;
+    while i + 2 <= bytes.len() {
+        if &bytes[i..i + 2] == b"fn" {
+            let prev_ok = i == 0 || !is_ident_byte(bytes[i - 1]);
+            let next_ok = i + 2 < bytes.len() && bytes[i + 2].is_ascii_whitespace();
+            if prev_ok && next_ok {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn classify_schema_modifier_category(
+    bundle: &PluginSchemaBundle,
+    inv: &InvocationSchema,
+    fluent: Option<&FluentModifierSchema>,
+) -> UiModifierCategory {
+    let method = inv.callable.public_name.as_str();
+    let group = fluent
+        .and_then(|f| f.group.as_deref())
+        .or(inv.category.as_deref())
+        .unwrap_or("Properties");
+
+    if inv.role == CallableRole::EventHandler
+        || inv.overloads.iter().any(|ov| {
+            ov.params
+                .iter()
+                .any(|p| ui_param_is_callable(p) && inv.role != CallableRole::ContentBuilder)
+        })
+    {
+        return UiModifierCategory::Events;
+    }
+    if inv.role == CallableRole::ContentBuilder || group == "Content" {
+        return UiModifierCategory::State;
+    }
+    match group {
+        "Layout" => return UiModifierCategory::Layout,
+        "Appearance" => return UiModifierCategory::Style,
+        "Typography" => return UiModifierCategory::Typography,
+        "Interaction" => return UiModifierCategory::Style,
+        _ => {}
+    }
+
+    // Check if every parameter is animation/timing related (`Duration`, `Easing`, `UiTransition`,
+    // `UiKeyframe`, `AnimationPhase`) or zero-arg animation presets.
+    let is_anim_param = inv.overloads.iter().any(|ov| {
+        ov.params.iter().any(|p| {
+            p.type_name.contains("Duration")
+                || p.type_name.contains("Easing")
+                || p.type_name.contains("Transition")
+                || p.type_name.contains("Keyframe")
+                || p.type_name.contains("AnimationPhase")
+        })
+    }) || matches!(
+        method,
+        "repeatKeyframes" | "repeatForever" | "spin" | "pulse" | "bob" | "track"
+    );
+    if is_anim_param {
+        return UiModifierCategory::Animation;
+    }
+
+    // Check constructor applicability in `bundle`: if applicable ONLY to `screen` / `canvas`,
+    // classify as `UiModifierCategory::Screen` (except `panel`, which toggles panel chrome style).
+    let applicable_constructors: Vec<&str> = bundle
+        .invocations
+        .iter()
+        .filter(|c| {
+            c.callable.domain == ScriptDomain::Ui
+                && c.callable.receiver_type.is_none()
+                && c.fluent_modifier(method).is_some()
+        })
+        .map(|c| c.callable.public_name.as_str())
+        .collect();
+    if !applicable_constructors.is_empty()
+        && applicable_constructors
+            .iter()
+            .all(|&c| matches!(c, "screen" | "canvas"))
+        && method != "panel"
+    {
+        return UiModifierCategory::Screen;
+    }
+
+    if matches!(method, "visible" | "enabled" | "hoveredWhenDisabled") {
+        return UiModifierCategory::State;
+    }
+    if matches!(
+        method,
+        "clip" | "stretch" | "flipX" | "rotation" | "vertical" | "range" | "scrollSpeed" | "defaultScrollAnchor"
+    ) {
+        return UiModifierCategory::Layout;
+    }
+    if matches!(
+        method,
+        "textShadow" | "fitText" | "reveal" | "placeholder"
+    ) {
+        return UiModifierCategory::Typography;
+    }
+    UiModifierCategory::Style
+}
+
+fn synthesize_default_modifier_syntax(
+    bundle: &PluginSchemaBundle,
+    inv: &InvocationSchema,
+) -> String {
+    let Some(ov) = inv.overloads.first() else {
+        return "()".into();
+    };
+    if ov.params.is_empty() {
+        return "()".into();
+    }
+
+    let mut paren_args: Vec<String> = Vec::new();
+    let mut trailing_block: Option<String> = None;
+
+    // Check composite color projection first so 4-channel Float01 seeds emit cleanly.
+    if ov.projections.len() == 1
+        && let ArgProjection::Composite { channels } = &ov.projections[0].projection
+        && !ov.params.iter().any(|p| p.is_trailing_callable)
+    {
+        let parts: Vec<String> = channels
+            .iter()
+            .map(|ch| format!("{:.2}", ch.suggested_seed))
+            .collect();
+        return format!("({})", parts.join(", "));
+    }
+
+    for (idx, param) in ov.params.iter().enumerate() {
+        if ui_param_is_callable(param) {
+            let block = if inv.role == CallableRole::ContentBuilder {
+                match inv.callable.public_name.as_str() {
+                    "checked" => "{ image(\"ui/toggle_on\") }".to_string(),
+                    "hovered" => "{ text(\"Hovered\").fontSize(32).color(1, 1, 1, 1) }".to_string(),
+                    "pressed" => {
+                        "{ text(\"Pressed\").fontSize(32).color(0.85, 0.9, 1, 1) }".to_string()
+                    }
+                    _ => "{ spacer() }".to_string(),
+                }
+            } else if param.type_name.contains("(Bool)") {
+                "{ active: Bool -> () }".to_string()
+            } else if param.type_name.contains("(Duration)") {
+                "{ dt: Duration -> () }".to_string()
+            } else if param.type_name.contains("(Float)") {
+                "{ value: Float -> () }".to_string()
+            } else {
+                "{ () }".to_string()
+            };
+            trailing_block = Some(block);
+            continue;
+        }
+
+        if param.omission.is_omittable() {
+            continue;
+        }
+
+        let pid = ParamId(idx as u16);
+        let seed_lit = ov
+            .projections
+            .iter()
+            .find(|p| p.projection.covers_param(pid))
+            .and_then(|p| p.property.meta.suggested_value.as_ref());
+
+        let arg_src = if let Some(lit) = seed_lit {
+            format_seed_property_literal(lit)
+        } else {
+            format_fallback_param_seed(bundle, param)
+        };
+        paren_args.push(arg_src);
+    }
+
+    match (paren_args.is_empty(), trailing_block) {
+        (true, Some(block)) => block,
+        (false, Some(block)) => format!("({}) {block}", paren_args.join(", ")),
+        (true, None) => "()".into(),
+        (false, None) => format!("({})", paren_args.join(", ")),
+    }
+}
+
+fn format_seed_property_literal(lit: &PropertyLiteral) -> String {
+    match lit {
+        PropertyLiteral::Bool(b) => b.to_string(),
+        PropertyLiteral::Number(NumericLiteral::Int(i)) => i.to_string(),
+        PropertyLiteral::Number(NumericLiteral::UInt(u)) => u.to_string(),
+        PropertyLiteral::Number(NumericLiteral::Float(f)) => {
+            if (f - f.round()).abs() < 1e-6 {
+                format!("{:.1}", f)
+            } else {
+                let s = format!("{f:.3}");
+                s.trim_end_matches('0').trim_end_matches('.').to_string()
+            }
+        }
+        PropertyLiteral::Number(NumericLiteral::DurationMs(ms)) => {
+            format!("{}ms", ms.round() as i64)
+        }
+        PropertyLiteral::String(s) => encode_hks_ui_string_literal(s),
+        PropertyLiteral::Enum {
+            variant, payload, ..
+        } => {
+            let clean = variant.trim_start_matches('.');
+            if payload.is_empty() {
+                format!(".{clean}")
+            } else {
+                let args: Vec<String> = payload
+                    .iter()
+                    .map(|p| match p {
+                        PropertyLiteral::Number(n) => {
+                            let v = n.to_lossy_f64();
+                            if (v - v.round()).abs() < 1e-6 {
+                                format!("{}", v.round() as i64)
+                            } else {
+                                format!("{v}")
+                            }
+                        }
+                        other => format_seed_property_literal(other),
+                    })
+                    .collect();
+                format!(".{clean}({})", args.join(", "))
+            }
+        }
+        PropertyLiteral::Null => "null".into(),
+        PropertyLiteral::List(items) => {
+            let inner: Vec<String> = items.iter().map(format_seed_property_literal).collect();
+            format!("[{}]", inner.join(", "))
+        }
+        PropertyLiteral::Vector(nums) => {
+            let inner: Vec<String> = nums
+                .iter()
+                .map(|n| format!("{}", n.to_lossy_f64()))
+                .collect();
+            format!("({})", inner.join(", "))
+        }
+        PropertyLiteral::Record(_) => ".{}".into(),
+    }
+}
+
+fn format_fallback_param_seed(bundle: &PluginSchemaBundle, param: &ParamDecl) -> String {
+    if param.type_name.contains("Duration") {
+        return "300ms".into();
+    }
+    match &param.domain {
+        ValueDomain::Bool => "true".into(),
+        ValueDomain::Int => "0".into(),
+        ValueDomain::Float => "0.0".into(),
+        ValueDomain::String => "\"\"".into(),
+        ValueDomain::List { .. } => "[]".into(),
+        ValueDomain::Optional(inner) => match &inner.domain {
+            ValueDomain::String => "\"ui/placeholder\"".into(),
+            _ => "null".into(),
+        },
+        ValueDomain::Enum(eref) => {
+            if let Some(es) = bundle.enum_schema(eref)
+                && let Some(first) = es.variants.first()
+            {
+                if first.payload.is_empty() {
+                    return format!(".{}", first.name);
+                }
+                let zeros = vec!["0"; first.payload.len()].join(", ");
+                return format!(".{}({zeros})", first.name);
+            }
+            ".default".into()
+        }
+        _ => "0.0".into(),
+    }
+}
+
+static UI_MODIFIER_CATALOG_CACHE: LazyLock<Vec<UiModifierSpec>> = LazyLock::new(|| {
+    let bundle = ui_universal_schema_bundle();
+    let mut specs = Vec::new();
+
+    for inv in &bundle.invocations {
+        if inv.callable.domain != ScriptDomain::Ui
+            || inv.callable.receiver_type.as_deref() != Some("UiNode")
+        {
+            continue;
+        }
+        let method_name = inv.callable.public_name.as_str();
+        let fluent = ui_fluent_modifier_schema(None, method_name);
+        let label_str = fluent
+            .map(|f| f.label.clone())
+            .unwrap_or_else(|| inv.display_name.clone());
+        let group_str = fluent
+            .and_then(|f| f.group.clone())
+            .or_else(|| inv.category.clone())
+            .unwrap_or_else(|| "Properties".into());
+        let category = classify_schema_modifier_category(bundle, inv, fluent);
+        let is_block = ui_modifier_requires_trailing_block(method_name);
+        let is_zero_arg = inv
+            .overloads
+            .first()
+            .is_some_and(|ov| ov.params.is_empty());
+        let pinned = fluent.is_some_and(|f| f.pinned);
+        let order = fluent.map_or(500, |f| f.order);
+        let color_encoding = ui_modifier_color_encoding(method_name);
+        let numeric_range = ui_modifier_numeric_policy(method_name).map(|p| p.authoring);
+        let default_syntax = synthesize_default_modifier_syntax(bundle, inv);
+        let doc_str = fluent
+            .and_then(|f| f.doc.clone())
+            .or_else(|| inv.doc.clone())
+            .unwrap_or_else(|| format!("{label_str} (.{method_name})"));
+
+        specs.push(UiModifierSpec {
+            method: leak_ui_catalog_str(method_name.to_owned()),
+            label: leak_ui_catalog_str(label_str),
+            group: leak_ui_catalog_str(group_str),
+            category,
+            role: inv.role,
+            is_block,
+            is_zero_arg,
+            pinned,
+            order,
+            color_encoding,
+            numeric_range,
+            default_syntax: leak_ui_catalog_str(default_syntax),
+            description: leak_ui_catalog_str(doc_str),
+        });
+    }
+
+    specs.sort_by(|a, b| {
+        a.category
+            .sort_rank()
+            .cmp(&b.category.sort_rank())
+            .then_with(|| a.order.cmp(&b.order))
+            .then_with(|| a.method.cmp(b.method))
+    });
+    specs
+});
 
 pub fn ui_modifier_catalog() -> &'static [UiModifierSpec] {
-    UI_MODIFIER_CATALOG
+    UI_MODIFIER_CATALOG_CACHE.as_slice()
 }
 
 pub fn ui_modifier_spec(method: &str) -> Option<&'static UiModifierSpec> {
-    UI_MODIFIER_CATALOG.iter().find(|s| s.method == method)
+    UI_MODIFIER_CATALOG_CACHE.iter().find(|s| s.method == method)
 }
 
 pub fn ui_modifier_category(method: &str) -> UiModifierCategory {
@@ -966,6 +1130,14 @@ pub struct UiWidgetNode {
     pub label: String,
     /// Full span of this widget statement/expression in the source file.
     pub expr_span: Range<usize>,
+    /// Exact byte span of the `callee(...) { ... }.modifiers(...)` invocation chain for
+    /// `HksSourceBackend` (`TargetId::HksInvocation`), distinct from enclosing passthrough wrappers.
+    pub invocation_span: Range<usize>,
+    /// Number of parenthesized head arguments on the root constructor call (e.g. `0` for
+    /// `button { ... }` vs `1` for `button(index) { ... }`).
+    pub head_arg_count: usize,
+    /// Number of statements inside the widget's trailing content block, if present.
+    pub body_stmt_count: usize,
     /// Trailing `{ ... }` block span if this widget is a container.
     pub block_span: Option<Range<usize>>,
     /// Primary content argument (asset ID for `image`/`art`, text expression for `text`,
@@ -1478,7 +1650,10 @@ impl<'a> ParseCtx<'a> {
             kind,
             callee_name: callee_name.to_string(),
             label,
-            expr_span,
+            expr_span: expr_span.clone(),
+            invocation_span: expr_span,
+            head_arg_count: usize::from(content_raw.is_some()),
+            body_stmt_count: 0,
             block_span,
             content_raw,
             content_literal: None,
@@ -1960,6 +2135,10 @@ impl<'a> ParseCtx<'a> {
 
         let has_position = position.is_some();
         let has_size = size.is_some();
+        let head_arg_count = chain.root_args.len();
+        let body_stmt_count = chain
+            .trailing_block
+            .map_or(0, |b| b.statements.len());
         let label = build_widget_label(kind, content_literal.as_deref(), content_raw.as_deref());
         let id = self.nodes.len();
         self.nodes.push(UiWidgetNode {
@@ -1970,6 +2149,9 @@ impl<'a> ParseCtx<'a> {
             callee_name: chain.callee_name,
             label,
             expr_span: chain.outer_span.range(),
+            invocation_span: chain.invocation_span.range(),
+            head_arg_count,
+            body_stmt_count,
             block_span: chain.trailing_block.map(|b| b.span.range()),
             content_raw,
             content_literal,
@@ -2198,6 +2380,7 @@ struct WidgetModifier<'a> {
 struct WidgetChain<'a> {
     callee_name: String,
     outer_span: Span,
+    invocation_span: Span,
     root_args: &'a [hiraku_script::ast::Argument],
     trailing_block: Option<&'a Block>,
     modifiers: Vec<WidgetModifier<'a>>,
@@ -2234,6 +2417,7 @@ fn unwrap_widget_chain<'a>(expr: &'a Expr) -> Option<WidgetChain<'a>> {
                     return Some(WidgetChain {
                         callee_name: name.clone(),
                         outer_span,
+                        invocation_span: outer_span,
                         root_args: arguments.as_slice(),
                         trailing_block: trailing_block.as_ref(),
                         modifiers,
@@ -2251,26 +2435,7 @@ fn is_passthrough_wrapper(name: &str) -> bool {
 }
 
 fn is_recognized_widget(name: &str) -> bool {
-    matches!(
-        name,
-        "canvas"
-            | "screen"
-            | "column"
-            | "row"
-            | "image"
-            | "art"
-            | "text"
-            | "button"
-            | "choiceOptions"
-            | "slider"
-            | "toggle"
-            | "checkbox"
-            | "textInput"
-            | "scroll"
-            | "scrollable"
-            | "progress"
-            | "spacer"
-    )
+    ui_widget_invocation_schema(name).is_some()
 }
 
 fn extract_string_literal(expr: &Expr) -> Option<String> {

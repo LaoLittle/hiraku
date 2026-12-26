@@ -17,10 +17,7 @@ use crate::model::command_list::semantic::{
 };
 use crate::model::ui_document::{
     UiCallbackAction, parse_ui_callback_action_with_index, parse_ui_document_entry,
-    render_ui_callback_action, update_widget_button_image, update_widget_color,
-    update_widget_content, update_widget_enabled, update_widget_font_size,
-    update_widget_hovered_button_image, update_widget_on_click, update_widget_rect,
-    update_widget_visible,
+    render_ui_callback_action, update_widget_content, update_widget_on_click,
 };
 use crate::theme::colors;
 use crate::ui::widgets::{
@@ -1064,47 +1061,10 @@ pub(super) fn on_ui_field_changed(
     };
 
     let val = val_owned.trim();
-    let parent_rect = state.model.coord_reference_rect(sel_id, project.canvas_size);
-    let r = node.resolved_rect;
     let cur_on_click = node.on_click_raw.as_deref().unwrap_or("");
 
     let updated = match field.0 {
-        UiFieldKind::PosX => {
-            let Ok(x) = val.parse::<f32>() else { return };
-            update_widget_rect(&source, &node, parent_rect, x, r[1], r[2], r[3])
-        }
-        UiFieldKind::PosY => {
-            let Ok(y) = val.parse::<f32>() else { return };
-            update_widget_rect(&source, &node, parent_rect, r[0], y, r[2], r[3])
-        }
-        UiFieldKind::Width => {
-            let Ok(w) = val.parse::<f32>() else { return };
-            update_widget_rect(&source, &node, parent_rect, r[0], r[1], w, r[3])
-        }
-        UiFieldKind::Height => {
-            let Ok(h) = val.parse::<f32>() else { return };
-            update_widget_rect(&source, &node, parent_rect, r[0], r[1], r[2], h)
-        }
         UiFieldKind::Content => update_widget_content(&source, &node, val),
-        UiFieldKind::FontSize => {
-            let Ok(fs) = val.parse::<f32>() else { return };
-            update_widget_font_size(&source, &node, fs)
-        }
-        UiFieldKind::ColorRgba => {
-            let parts: Vec<f32> = val
-                .split(',')
-                .filter_map(|p| p.trim().parse::<f32>().ok())
-                .collect();
-            if parts.len() < 3 {
-                return;
-            }
-            let a = parts.get(3).copied().unwrap_or(1.0);
-            update_widget_color(&source, &node, parts[0], parts[1], parts[2], a)
-        }
-        UiFieldKind::Visible => update_widget_visible(&source, &node, val),
-        UiFieldKind::Enabled => update_widget_enabled(&source, &node, val),
-        UiFieldKind::ButtonImage => update_widget_button_image(&source, &node, val),
-        UiFieldKind::HoveredButtonImage => update_widget_hovered_button_image(&source, &node, val),
         UiFieldKind::OnClick => update_widget_on_click(&source, &node, val),
         UiFieldKind::OnClickSaveSlot => {
             let index = state.effective_index(&project);
@@ -1401,24 +1361,7 @@ pub(super) fn spawn_button_action_section(
     state: &UiEditorState,
     node: &crate::model::ui_document::UiWidgetNode,
 ) {
-    let bi_val = node
-        .button_image
-        .as_ref()
-        .map_or(String::new(), |p| p.raw.clone());
-    let hi_val = node
-        .hovered_button_image
-        .as_ref()
-        .map_or(String::new(), |p| p.raw.clone());
     let oc_val = node.on_click_raw.clone().unwrap_or_default();
-    let bi_row =
-        spawn_single_field_row(commands, "Button Image", UiFieldKind::ButtonImage, bi_val);
-    let hi_row = spawn_single_field_row(
-        commands,
-        "Hovered Image",
-        UiFieldKind::HoveredButtonImage,
-        hi_val,
-    );
-    commands.entity(insp_ent).add_children(&[bi_row, hi_row]);
 
     let active_ui_path = state.active_doc.as_deref().unwrap_or("ui/screen.hks");
     let index = state.effective_index(project);

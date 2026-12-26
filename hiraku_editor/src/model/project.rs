@@ -1,7 +1,7 @@
 //! In-memory project state: loaded `.hks` documents, undo/redo stacks,
 //! asset catalog index, diagnostics, and Story Flow Graph synchronization.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -12,10 +12,10 @@ use hiraku_script::ScriptSource;
 use super::async_tasks::{TaskBindingAnalysis, analyze_task_bindings};
 use super::authoring::AuthoringIndex;
 use super::command_list::{
-    CommandFields, CommandItem, NewCommandPreset, SemanticContext, apply_command_edit,
-    delete_command, insert_command_after, insert_command_into_block, insert_else_into_if,
-    insert_option_into_choice, move_top_level_command, parse_command_list,
-    reorder_command_in_siblings,
+    CommandFields, CommandItem, EditPlan, EditPlanError, EditPostcondition, EditSyntaxMode,
+    NewCommandPreset, SemanticContext, apply_command_edit, delete_command, insert_command_after,
+    insert_command_into_block, insert_else_into_if, insert_option_into_choice,
+    move_top_level_command, parse_command_list, reorder_command_in_siblings,
 };
 use super::graph::{
     CachedScriptAnalysis, StoryGraph, build_folder_subgraph_cached, build_story_graph_cached,
@@ -39,20 +39,120 @@ pub enum GraphScope {
 /// Maximum Undo history snapshots retained per in-memory `.hks` or `.hson` document.
 pub const MAX_DOCUMENT_UNDO_ENTRIES: usize = 80;
 
-/// Identifies which in-memory project document (`.hks` script or `.hson` overlay) was
-/// modified by an Undo or Redo operation on [`EditorProject`].
+/// Identifies which in-memory project document(s) (`.hks` script, `.hson` overlay, or atomic
+/// multi-document batch) were modified by an Undo or Redo operation on [`EditorProject`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum UndoTargetDoc {
     Hks(String),
     Hson(String),
+    Batch(Vec<UndoTargetDoc>),
 }
 
 impl UndoTargetDoc {
     pub fn path(&self) -> &str {
         match self {
             Self::Hks(p) | Self::Hson(p) => p.as_str(),
+            Self::Batch(items) => items.first().map_or("", Self::path),
         }
     }
+
+    pub fn leaf_targets(&self) -> Vec<&UndoTargetDoc> {
+        let mut out = Vec::new();
+        self.collect_leaves(&mut out);
+        out
+    }
+
+    fn collect_leaves<'a>(&'a self, out: &mut Vec<&'a UndoTargetDoc>) {
+        match self {
+            Self::Hks(_) | Self::Hson(_) => out.push(self),
+            Self::Batch(items) => {
+                for item in items {
+                    item.collect_leaves(out);
+                }
+            }
+        }
+    }
+}
+
+/// One validated per-document edit entry inside an atomic [`EditBatch`].
+pub struct BatchDocumentEdit<'a> {
+    pub doc_path: String,
+    pub plan: EditPlan,
+    pub postcondition: Option<Box<dyn Fn(&str, &str) -> Result<(), String> + 'a>>,
+}
+
+impl<'a> BatchDocumentEdit<'a> {
+    pub fn new(doc_path: impl Into<String>, plan: EditPlan) -> Self {
+        Self {
+            doc_path: doc_path.into(),
+            plan,
+            postcondition: None,
+        }
+    }
+
+    pub fn with_postcondition(
+        mut self,
+        check: impl Fn(&str, &str) -> Result<(), String> + 'a,
+    ) -> Self {
+        self.postcondition = Some(Box::new(check));
+        self
+    }
+}
+
+/// Atomic multi-selection / cross-document edit batch (`Prepare All -> Validate All -> Apply All -> Push One History Group`).
+#[derive(Default)]
+pub struct EditBatch<'a> {
+    pub label: Option<String>,
+    pub edits: Vec<BatchDocumentEdit<'a>>,
+}
+
+impl<'a> EditBatch<'a> {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_label(mut self, label: impl Into<String>) -> Self {
+        self.label = Some(label.into());
+        self
+    }
+
+    pub fn push(&mut self, edit: BatchDocumentEdit<'a>) -> &mut Self {
+        self.edits.push(edit);
+        self
+    }
+
+    pub fn add(mut self, doc_path: impl Into<String>, plan: EditPlan) -> Self {
+        self.edits.push(BatchDocumentEdit::new(doc_path, plan));
+        self
+    }
+
+    pub fn add_with_postcondition(
+        mut self,
+        doc_path: impl Into<String>,
+        plan: EditPlan,
+        check: impl Fn(&str, &str) -> Result<(), String> + 'a,
+    ) -> Self {
+        self.edits
+            .push(BatchDocumentEdit::new(doc_path, plan).with_postcondition(check));
+        self
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EditBatchError {
+    DocumentNotFound(String),
+    InvalidPath {
+        doc_path: String,
+        reason: String,
+    },
+    PlanFailed {
+        doc_path: String,
+        error: EditPlanError,
+    },
+    DomainValidationFailed {
+        doc_path: String,
+        reason: String,
+    },
 }
 
 /// Monotonic per-process counter assigning every loaded [`EditorProject`] a unique session ID so
@@ -90,7 +190,26 @@ fn canonical_dir_within_root(root: &Path, dir: &Path) -> Result<PathBuf, String>
 /// (`create_new`, never following or truncating a pre-existing path), flushed with `sync_all`,
 /// and finally renamed over the destination inside the same verified directory.
 #[cfg(not(target_arch = "wasm32"))]
+fn normalize_char_collision_slug(raw: &str) -> String {
+    raw.trim()
+        .chars()
+        .filter(|c| c.is_alphanumeric() || *c == '_')
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn write_file_atomic(root: &Path, full: &Path, contents: &str) -> Result<(), String> {
+    write_file_atomic_with_mode(root, full, contents, false)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn write_file_atomic_with_mode(
+    root: &Path,
+    full: &Path,
+    contents: &str,
+    create_only: bool,
+) -> Result<(), String> {
     use std::io::Write;
     use std::sync::atomic::{AtomicU64, Ordering};
     static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -116,6 +235,17 @@ fn write_file_atomic(root: &Path, full: &Path, contents: &str) -> Result<(), Str
     fs::create_dir_all(parent)
         .map_err(|e| format!("Failed creating {}: {e}", parent.display()))?;
     let canon_parent = canonical_dir_within_root(root, parent)?;
+
+    if create_only {
+        if file_name.to_ascii_lowercase().ends_with(".char.hson") {
+            super::character_doc::check_create_only_character_disk_collision(
+                root,
+                &canon_parent,
+                &file_name,
+                contents,
+            )?;
+        }
+    }
 
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -161,6 +291,100 @@ fn write_file_atomic(root: &Path, full: &Path, contents: &str) -> Result<(), Str
         }
     }
     let dest = canon_parent.join(&file_name);
+    if create_only {
+        if file_name.to_ascii_lowercase().ends_with(".char.hson") {
+            if let Err(err) = super::character_doc::check_create_only_character_disk_collision(
+                root,
+                &canon_parent,
+                &file_name,
+                contents,
+            ) {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(err);
+            }
+        } else {
+            let char_stem_slug = file_name
+                .strip_suffix(".char.hson")
+                .map(normalize_char_collision_slug)
+                .filter(|s| !s.is_empty());
+            if let Ok(entries) = fs::read_dir(&canon_parent) {
+                for entry in entries.flatten() {
+                    let existing_os = entry.file_name();
+                    let Some(existing_name) = existing_os.to_str() else {
+                        continue;
+                    };
+                    if existing_name.starts_with(".hiraku_tmp_")
+                        || existing_name.starts_with(".hiraku_char_tmp_")
+                    {
+                        continue;
+                    }
+                    let exact_or_case_match = existing_name.eq_ignore_ascii_case(&file_name);
+                    let slug_match = char_stem_slug.as_ref().is_some_and(|want_slug| {
+                        existing_name
+                            .strip_suffix(".char.hson")
+                            .map(normalize_char_collision_slug)
+                            .is_some_and(|got_slug| &got_slug == want_slug)
+                    });
+                    if exact_or_case_match || slug_match {
+                        let _ = fs::remove_file(&tmp_path);
+                        return Err(format!(
+                            "Refusing to overwrite externally created file {}",
+                            entry.path().display()
+                        ));
+                    }
+                }
+            }
+        }
+
+        match fs::hard_link(&tmp_path, &dest) {
+            Ok(()) => {
+                let _ = fs::remove_file(&tmp_path);
+                return Ok(());
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(format!(
+                    "Refusing to overwrite externally created file {}",
+                    dest.display()
+                ));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Unsupported => {
+                let mut created_dest = false;
+                let fallback_res = (|| -> std::io::Result<()> {
+                    let mut f = fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&dest)?;
+                    created_dest = true;
+                    f.write_all(contents.as_bytes())?;
+                    f.sync_all()
+                })();
+                let _ = fs::remove_file(&tmp_path);
+                if let Err(e) = fallback_res {
+                    if created_dest {
+                        let _ = fs::remove_file(&dest);
+                    }
+                    return Err(if e.kind() == std::io::ErrorKind::AlreadyExists {
+                        format!(
+                            "Refusing to overwrite externally created file {}",
+                            dest.display()
+                        )
+                    } else {
+                        format!("Failed creating {}: {e}", full.display())
+                    });
+                }
+                return Ok(());
+            }
+            Err(link_err) => {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(format!(
+                    "Failed atomically creating {}: {link_err}",
+                    full.display()
+                ));
+            }
+        }
+    }
+
     if let Err(rename_err) = fs::rename(&tmp_path, &dest) {
         let _ = fs::remove_file(&tmp_path);
         return Err(format!(
@@ -194,6 +418,7 @@ pub struct EditTransaction {
     pub original_source: String,
     pub original_dirty: bool,
     pub is_hson: bool,
+    pub expected_generation: u64,
 }
 
 /// In-memory `.hson` document overlay (`.stage.hson`, `.char.hson`, etc.) with Undo/Redo stacks.
@@ -206,6 +431,9 @@ pub struct HsonDocument {
     pub source: String,
     pub disk_source: String,
     pub dirty: bool,
+    /// When `true`, this working document was scaffolded while absent on disk and MUST NOT
+    /// overwrite an externally created destination file on its first Save (`P0-D`).
+    pub create_only_until_saved: bool,
     pub source_generation: u64,
     pub undo_stack: Vec<String>,
     pub redo_stack: Vec<String>,
@@ -219,10 +447,16 @@ impl HsonDocument {
             source,
             disk_source,
             dirty,
+            create_only_until_saved: false,
             source_generation: 1,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
         }
+    }
+
+    #[inline]
+    pub fn recompute_dirty(&mut self) {
+        self.dirty = self.create_only_until_saved || self.source != self.disk_source;
     }
 
     pub fn apply_new_source_with_undo(&mut self, next: String, record_undo: bool) -> bool {
@@ -235,7 +469,7 @@ impl HsonDocument {
         }
         self.source = next;
         self.source_generation = self.source_generation.wrapping_add(1);
-        self.dirty = self.source != self.disk_source;
+        self.recompute_dirty();
         true
     }
 
@@ -246,7 +480,7 @@ impl HsonDocument {
         self.redo_stack.push(self.source.clone());
         self.source = prev;
         self.source_generation = self.source_generation.wrapping_add(1);
-        self.dirty = self.source != self.disk_source;
+        self.recompute_dirty();
         true
     }
 
@@ -257,7 +491,7 @@ impl HsonDocument {
         push_bounded_undo(&mut self.undo_stack, self.source.clone());
         self.source = next;
         self.source_generation = self.source_generation.wrapping_add(1);
-        self.dirty = self.source != self.disk_source;
+        self.recompute_dirty();
         true
     }
 }
@@ -791,8 +1025,35 @@ pub struct ChoiceParamRequirement {
     pub type_name: String,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum DiagnosticSeverity {
+    #[default]
+    Error,
+    Warning,
+    Info,
+}
+
+impl DiagnosticSeverity {
+    pub fn from_script_severity(severity: hiraku_script::Severity) -> Self {
+        match severity {
+            hiraku_script::Severity::Error => Self::Error,
+            hiraku_script::Severity::Warning => Self::Warning,
+            hiraku_script::Severity::Advice => Self::Info,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Error => "error",
+            Self::Warning => "warning",
+            Self::Info => "info",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EditorDiagnostic {
+    pub severity: DiagnosticSeverity,
     pub path: String,
     pub line: Option<usize>,
     pub column: Option<usize>,
@@ -800,6 +1061,63 @@ pub struct EditorDiagnostic {
 }
 
 impl EditorDiagnostic {
+    pub fn error(
+        path: impl Into<String>,
+        line: Option<usize>,
+        column: Option<usize>,
+        message: impl Into<String>,
+    ) -> Self {
+        Self {
+            severity: DiagnosticSeverity::Error,
+            path: path.into(),
+            line,
+            column,
+            message: message.into(),
+        }
+    }
+
+    pub fn warning(
+        path: impl Into<String>,
+        line: Option<usize>,
+        column: Option<usize>,
+        message: impl Into<String>,
+    ) -> Self {
+        Self {
+            severity: DiagnosticSeverity::Warning,
+            path: path.into(),
+            line,
+            column,
+            message: message.into(),
+        }
+    }
+
+    pub fn info(
+        path: impl Into<String>,
+        line: Option<usize>,
+        column: Option<usize>,
+        message: impl Into<String>,
+    ) -> Self {
+        Self {
+            severity: DiagnosticSeverity::Info,
+            path: path.into(),
+            line,
+            column,
+            message: message.into(),
+        }
+    }
+
+    pub fn is_error(&self) -> bool {
+        self.severity == DiagnosticSeverity::Error
+    }
+
+    pub fn is_warning(&self) -> bool {
+        self.severity == DiagnosticSeverity::Warning
+    }
+
+    pub fn is_info(&self) -> bool {
+        self.severity == DiagnosticSeverity::Info
+    }
+
     pub fn display_location(&self) -> String {
         match (self.line, self.column) {
             (Some(line), Some(col)) => format!("{}:{line}:{col}", self.path),
@@ -807,6 +1125,17 @@ impl EditorDiagnostic {
             _ => self.path.clone(),
         }
     }
+}
+
+/// Headless `--check [--deny-warnings]` evaluation report separating errors, warnings, and info.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProjectCheckReport {
+    pub error_count: usize,
+    pub warning_count: usize,
+    pub info_count: usize,
+    pub deny_warnings: bool,
+    pub passed: bool,
+    pub formatted_lines: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -866,6 +1195,8 @@ pub struct EditorProject {
     /// Bumped whenever an icon import updates `settings_icon`, so open settings UI stays in sync.
     pub settings_icon_revision: u64,
     pub canvas_size: (u32, u32),
+    pub blend_space: hiraku_engine::BlendSpace,
+    pub rendering_settings: hiraku_engine::RenderingSettings,
     pub startup_script: String,
     pub documents: BTreeMap<String, ScriptDocument>,
     /// In-memory `.hson` documents (`.stage.hson`, `.char.hson`, etc.) edited via Gizmo or tools,
@@ -949,6 +1280,16 @@ impl EditorProject {
 
         let session = load_workspace_session(&structure.workspace_session_path()).unwrap_or_default();
         let settings_summary = read_runtime_settings_summary(&root.join("settings.hson"));
+        let parsed_settings =
+            super::settings_doc::ProjectSettingsDocument::load(&root.join("settings.hson")).ok();
+        let blend_space = parsed_settings
+            .as_ref()
+            .map(|d| d.blend_space)
+            .unwrap_or_default();
+        let rendering_settings = parsed_settings
+            .as_ref()
+            .map(|d| d.rendering)
+            .unwrap_or_default();
         let name = settings_summary
             .name
             .or_else(|| {
@@ -961,8 +1302,10 @@ impl EditorProject {
             .unwrap_or_else(|| "Untitled Project".to_string());
         let settings_icon = settings_summary.icon;
         let canvas_size = settings_summary.canvas_size.unwrap_or((1920, 1080));
-        let startup_script = settings_summary
-            .startup
+        let startup_script = parsed_settings
+            .as_ref()
+            .and_then(|d| d.effective_startup().map(str::to_string))
+            .or(settings_summary.startup)
             .unwrap_or_else(|| "startup.hks".into());
 
         let psd_sync = super::psd::sync_project_psd_caches(&root, &structure.temp_dir);
@@ -1088,12 +1431,7 @@ impl EditorProject {
             .engine_catalog
             .warnings
             .iter()
-            .map(|msg| EditorDiagnostic {
-                path: "settings.hson".to_string(),
-                line: None,
-                column: None,
-                message: msg.clone(),
-            })
+            .map(|msg| EditorDiagnostic::warning("settings.hson", None, None, msg.clone()))
             .collect();
 
         Self {
@@ -1109,6 +1447,8 @@ impl EditorProject {
             settings_icon,
             settings_icon_revision: 0,
             canvas_size,
+            blend_space,
+            rendering_settings,
             startup_script,
             documents,
             hson_documents: BTreeMap::new(),
@@ -1263,6 +1603,8 @@ impl EditorProject {
             settings_icon: None,
             settings_icon_revision: 0,
             canvas_size: (1920, 1080),
+            blend_space: hiraku_engine::BlendSpace::default(),
+            rendering_settings: hiraku_engine::RenderingSettings::default(),
             startup_script,
             documents,
             hson_documents: BTreeMap::new(),
@@ -1399,11 +1741,56 @@ impl EditorProject {
     }
 
     pub fn error_count(&self) -> usize {
-        self.diagnostics.len()
+        self.diagnostics
+            .iter()
+            .chain(self.warnings.iter())
+            .filter(|d| d.severity == DiagnosticSeverity::Error)
+            .count()
     }
 
     pub fn warning_count(&self) -> usize {
-        self.warnings.len()
+        self.diagnostics
+            .iter()
+            .chain(self.warnings.iter())
+            .filter(|d| d.severity == DiagnosticSeverity::Warning)
+            .count()
+    }
+
+    pub fn info_count(&self) -> usize {
+        self.diagnostics
+            .iter()
+            .chain(self.warnings.iter())
+            .filter(|d| d.severity == DiagnosticSeverity::Info)
+            .count()
+    }
+
+    /// Evaluates headless `--check [--deny-warnings]` exit status and formatted diagnostic lines.
+    ///
+    /// Default `--check` (`deny_warnings == false`) passes when `error_count == 0`, while printing
+    /// both errors and warnings clearly. `--check --deny-warnings` (`deny_warnings == true`) fails
+    /// when `error_count > 0 || warning_count > 0`.
+    pub fn evaluate_check(&self, deny_warnings: bool) -> ProjectCheckReport {
+        let error_count = self.error_count();
+        let warning_count = self.warning_count();
+        let info_count = self.info_count();
+        let mut formatted_lines = Vec::new();
+        for d in self.diagnostics.iter().chain(self.warnings.iter()) {
+            formatted_lines.push(format!(
+                "{}: {}: {}",
+                d.severity.label(),
+                d.display_location(),
+                d.message
+            ));
+        }
+        let passed = error_count == 0 && (!deny_warnings || warning_count == 0);
+        ProjectCheckReport {
+            error_count,
+            warning_count,
+            info_count,
+            deny_warnings,
+            passed,
+            formatted_lines,
+        }
     }
 
     pub fn toggle_problems_drawer(&mut self) {
@@ -1763,6 +2150,105 @@ impl EditorProject {
         }
     }
 
+    /// Refreshes derived in-memory [`EditorProject`] state (`settings.hson` canvas/blendSpace/rendering/startup,
+    /// `*.char.hson` / `*.texture.hson` catalog overlays) directly from the working-copy HSON overlay
+    /// **without** writing anything to disk before explicit Save.
+    fn refresh_hson_working_copy_derived_state(&mut self, rel: &str, refresh_full_catalog: bool) {
+        self.sync_hson_psd_overlay_entry(rel);
+
+        if rel == "settings.hson" {
+            if let Ok(text) = self.read_hson_text("settings.hson") {
+                let default_name = || {
+                    self.workspace_root
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string)
+                        .unwrap_or_else(|| "Untitled Project".to_string())
+                };
+                if let Ok(doc) = super::settings_doc::ProjectSettingsDocument::parse(&text) {
+                    self.name = doc
+                        .name
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .unwrap_or_else(default_name);
+                    if self.settings_icon != doc.icon {
+                        self.settings_icon = doc.icon.clone();
+                        self.settings_icon_revision = self.settings_icon_revision.wrapping_add(1);
+                    }
+                    let [w, h] = doc.canvas_size.unwrap_or([1920, 1080]);
+                    self.canvas_size = (w, h);
+                    self.blend_space = doc.blend_space;
+                    self.rendering_settings = doc.rendering;
+                    let next_startup = doc
+                        .effective_startup()
+                        .map(str::to_string)
+                        .unwrap_or_else(|| "startup.hks".to_string());
+                    if self.startup_script != next_startup {
+                        self.startup_script = next_startup;
+                        self.rebuild_graph();
+                    }
+                } else if let Ok(map) =
+                    hiraku_script::hson::from_str::<hiraku_script::hson::HsonMap>(&text)
+                {
+                    if let Some(hiraku_script::hson::HsonValue::String(s)) = map.get("name")
+                        && !s.trim().is_empty()
+                    {
+                        self.name = s.trim().to_string();
+                    }
+                    if let Some(hiraku_script::hson::HsonValue::Array(arr)) = map.get("canvasSize")
+                        && arr.len() == 2
+                        && let (Some(w), Some(h)) = (
+                            arr[0].as_i64().and_then(|n| u32::try_from(n).ok()),
+                            arr[1].as_i64().and_then(|n| u32::try_from(n).ok()),
+                        )
+                    {
+                        self.canvas_size = (w, h);
+                    }
+                    if let Some(val) = map.get("blendSpace").cloned()
+                        && let Ok(bs) =
+                            hiraku_script::hson::from_value::<hiraku_engine::BlendSpace>(val)
+                    {
+                        self.blend_space = bs;
+                    }
+                    if let Some(val) = map.get("rendering").cloned()
+                        && let Ok(rend) =
+                            hiraku_script::hson::from_value::<hiraku_engine::RenderingSettings>(val)
+                    {
+                        self.rendering_settings = rend;
+                    }
+                }
+            }
+            if refresh_full_catalog {
+                self.assets
+                    .refresh_engine_catalog_with_overlay(&self.root, &self.psd_overlay);
+                self.assets_revision = self.assets_revision.wrapping_add(1);
+            }
+        } else if rel.ends_with(".char.hson") {
+            if refresh_full_catalog {
+                if !self.assets.characters.iter().any(|p| p == rel) {
+                    self.assets.characters.push(rel.to_string());
+                    self.assets.characters.sort();
+                }
+                self.assets
+                    .refresh_engine_catalog_with_overlay(&self.root, &self.psd_overlay);
+                self.assets_revision = self.assets_revision.wrapping_add(1);
+            } else {
+                self.refresh_single_character(rel);
+            }
+        } else if rel.ends_with(".texture.hson") && refresh_full_catalog {
+            if !self.assets.textures.iter().any(|p| p == rel) {
+                self.assets.textures.push(rel.to_string());
+                self.assets.textures.sort();
+            }
+            self.assets
+                .refresh_engine_catalog_with_overlay(&self.root, &self.psd_overlay);
+            self.assets_revision = self.assets_revision.wrapping_add(1);
+        }
+    }
+
     /// Reads the latest in-memory or on-disk `.hson` text for `rel_path`, checking
     /// `self.hson_documents` first, then `self.psd_overlay`, then `self.root` on disk.
     pub fn read_hson_text(&self, rel_path: &str) -> Result<String, String> {
@@ -1797,9 +2283,31 @@ impl EditorProject {
         Ok(rel)
     }
 
+    /// Registers a brand-new scaffolded `.hson` working copy with explicit create-only ownership
+    /// (`disk_source: ""`, `dirty: true`, `create_only_until_saved: true`) **without** consulting
+    /// the filesystem or adopting any late-arriving external file as baseline (`P0-03`, `P1-01`).
+    pub fn create_new_hson_working_copy(
+        &mut self,
+        rel_path: &str,
+        initial_source: &str,
+    ) -> Result<(), String> {
+        let rel = self.validate_project_rel_path(rel_path)?;
+        if self.hson_documents.contains_key(&rel) {
+            return Err(format!("HSON working copy `{rel}` already exists"));
+        }
+        let mut hdoc = HsonDocument::new(rel.clone(), initial_source.to_string(), String::new());
+        hdoc.dirty = true;
+        hdoc.create_only_until_saved = true;
+        self.hson_documents.insert(rel.clone(), hdoc);
+        self.refresh_hson_working_copy_derived_state(&rel, true);
+        self.mark_draft_dirty();
+        self.bump();
+        Ok(())
+    }
+
     /// Synchronizes an externally edited working copy (such as an open dirty `.hson` tab in
     /// `ScriptEditorState`) into `self.hson_documents` WITHOUT pushing an Undo step, while
-    /// preserving the true on-disk `disk_source` baseline for dirty tracking and Save.
+    /// preserving the true on-disk `disk_source` baseline and `create_only_until_saved` ownership.
     pub fn sync_hson_working_copy(
         &mut self,
         rel_path: &str,
@@ -1810,15 +2318,17 @@ impl EditorProject {
             if hdoc.source != current_source {
                 hdoc.source = current_source.to_string();
                 hdoc.source_generation = hdoc.source_generation.wrapping_add(1);
-                hdoc.dirty = hdoc.source != hdoc.disk_source;
+                hdoc.recompute_dirty();
             }
         } else {
+            let exists_on_disk = !self.root.as_os_str().is_empty() && self.root.join(&rel).is_file();
             let disk = self.read_hson_disk_baseline(&rel).unwrap_or_default();
             let mut hdoc = HsonDocument::new(rel.clone(), current_source.to_string(), disk);
-            hdoc.dirty = hdoc.source != hdoc.disk_source || !self.root.join(&rel).is_file();
+            hdoc.create_only_until_saved = !self.root.as_os_str().is_empty() && !exists_on_disk;
+            hdoc.dirty = hdoc.create_only_until_saved || hdoc.source != hdoc.disk_source;
             self.hson_documents.insert(rel.clone(), hdoc);
         }
-        self.sync_hson_psd_overlay_entry(&rel);
+        self.refresh_hson_working_copy_derived_state(&rel, true);
         Ok(())
     }
 
@@ -1849,7 +2359,12 @@ impl EditorProject {
         if !changed {
             return Ok(false);
         }
-        self.sync_hson_psd_overlay_entry(&rel);
+        if in_tx
+            && let Some(generation) = self.hson_documents.get(&rel).map(|d| d.source_generation)
+        {
+            self.advance_active_transaction_generation(&rel, generation);
+        }
+        self.refresh_hson_working_copy_derived_state(&rel, !in_tx);
         if !in_tx {
             self.last_inline_edit_target = None;
             self.record_recent_undo_target(UndoTargetDoc::Hson(rel.clone()));
@@ -1909,6 +2424,11 @@ impl EditorProject {
         if !changed {
             return false;
         }
+        if in_tx
+            && let Some(generation) = self.documents.get(script_path).map(|d| d.source_generation)
+        {
+            self.advance_active_transaction_generation(script_path, generation);
+        }
         if !in_tx {
             self.last_inline_edit_target = None;
             self.record_recent_undo_target(UndoTargetDoc::Hks(script_path.to_string()));
@@ -1947,7 +2467,7 @@ impl EditorProject {
             .get_mut(&rel)
             .is_some_and(HsonDocument::undo);
         if changed {
-            self.sync_hson_psd_overlay_entry(&rel);
+            self.refresh_hson_working_copy_derived_state(&rel, true);
             self.mark_draft_dirty();
             self.log_info(format!("Undo in {rel}"));
             self.bump();
@@ -1965,7 +2485,7 @@ impl EditorProject {
             .get_mut(&rel)
             .is_some_and(HsonDocument::redo);
         if changed {
-            self.sync_hson_psd_overlay_entry(&rel);
+            self.refresh_hson_working_copy_derived_state(&rel, true);
             self.mark_draft_dirty();
             self.log_info(format!("Redo in {rel}"));
             self.bump();
@@ -1986,7 +2506,8 @@ impl EditorProject {
             }
             hdoc.disk_source = saved_source.to_string();
             hdoc.dirty = false;
-            self.sync_hson_psd_overlay_entry(&rel);
+            hdoc.create_only_until_saved = false;
+            self.refresh_hson_working_copy_derived_state(&rel, true);
         }
     }
 
@@ -2029,14 +2550,50 @@ impl EditorProject {
         self.commit_edit_transaction(&doc_path, &tx_id)
     }
 
-    /// Begins (or continues if already active with the exact same key) an atomic edit/scrub
-    /// transaction scoped by `(self.workspace_root, doc_path, transaction_id)`.
+    fn current_doc_generation(&self, doc_path: &str, is_hson: bool) -> Option<u64> {
+        if is_hson {
+            self.hson_documents.get(doc_path).map(|d| d.source_generation)
+        } else {
+            self.documents.get(doc_path).map(|d| d.source_generation)
+        }
+    }
+
+    fn advance_active_transaction_generation(&mut self, doc_path: &str, next_generation: u64) {
+        if let Some(tx) = self.active_edit_transaction.as_mut()
+            && tx.key.workspace_root == self.workspace_root
+            && tx.key.doc_path == doc_path
+        {
+            tx.expected_generation = next_generation;
+        }
+    }
+
+    fn active_transaction_is_stale(&self, doc_path: &str, transaction_id: &str) -> bool {
+        let Some(tx) = self.active_edit_transaction.as_ref() else {
+            return false;
+        };
+        if tx.key.workspace_root != self.workspace_root
+            || tx.key.doc_path != doc_path
+            || tx.key.transaction_id != transaction_id
+        {
+            return false;
+        }
+        self.current_doc_generation(doc_path, tx.is_hson) != Some(tx.expected_generation)
+    }
+
+    /// Begins (or continues if already active with the exact same key and current generation) an atomic
+    /// edit/scrub transaction scoped by `(self.workspace_root, doc_path, transaction_id)`.
     ///
     /// Snapshots `original_source` **without** pushing onto `undo_stack` yet, guaranteeing zero
     /// history eviction during multi-frame drags even when `undo_stack.len() == 80`.
     pub fn begin_edit_transaction(&mut self, doc_path: &str, transaction_id: &str) -> bool {
-        if self.is_edit_transaction_active(doc_path, transaction_id) {
-            return true;
+        let normalized_doc = if doc_path.ends_with(".hson") {
+            self.validate_project_rel_path(doc_path)
+                .unwrap_or_else(|_| doc_path.to_string())
+        } else {
+            doc_path.to_string()
+        };
+        if self.is_edit_transaction_active(&normalized_doc, transaction_id) {
+            return !self.active_transaction_is_stale(&normalized_doc, transaction_id);
         }
         self.commit_any_active_edit_transaction();
 
@@ -2056,6 +2613,7 @@ impl EditorProject {
                 original_source: hdoc.source.clone(),
                 original_dirty: hdoc.dirty,
                 is_hson: true,
+                expected_generation: hdoc.source_generation,
             });
             return true;
         }
@@ -2065,6 +2623,7 @@ impl EditorProject {
         };
         let original_source = doc.source.clone();
         let original_dirty = doc.dirty;
+        let expected_generation = doc.source_generation;
         self.last_inline_edit_target = None;
         self.active_edit_transaction = Some(EditTransaction {
             key: EditTransactionKey {
@@ -2075,18 +2634,30 @@ impl EditorProject {
             original_source,
             original_dirty,
             is_hson: false,
+            expected_generation,
         });
         true
     }
 
     /// Updates live `doc.source`, dirty state, and project revisions inside an active transaction
-    /// **without** touching `undo_stack` or `redo_stack`.
+    /// **without** touching `undo_stack` or `redo_stack`. Rejects stale previews without clobbering
+    /// external edits if `doc.source_generation` diverged outside the transaction.
     pub fn preview_transaction_source(
         &mut self,
         doc_path: &str,
         transaction_id: &str,
         next_source: String,
     ) -> bool {
+        let normalized_doc = if doc_path.ends_with(".hson") {
+            self.validate_project_rel_path(doc_path)
+                .unwrap_or_else(|_| doc_path.to_string())
+        } else {
+            doc_path.to_string()
+        };
+        if self.active_transaction_is_stale(&normalized_doc, transaction_id) {
+            self.active_edit_transaction = None;
+            return false;
+        }
         if !self.begin_edit_transaction(doc_path, transaction_id) {
             return false;
         }
@@ -2094,24 +2665,33 @@ impl EditorProject {
             let Ok(rel) = self.validate_project_rel_path(doc_path) else {
                 return false;
             };
-            let changed = self
-                .hson_documents
-                .get_mut(&rel)
-                .is_some_and(|hdoc| hdoc.apply_new_source_with_undo(next_source, false));
+            let mut next_gen = None;
+            let changed = self.hson_documents.get_mut(&rel).is_some_and(|hdoc| {
+                let c = hdoc.apply_new_source_with_undo(next_source, false);
+                if c {
+                    next_gen = Some(hdoc.source_generation);
+                }
+                c
+            });
+            if let Some(generation) = next_gen {
+                self.advance_active_transaction_generation(&rel, generation);
+            }
             if changed {
-                self.sync_hson_psd_overlay_entry(&rel);
+                self.refresh_hson_working_copy_derived_state(&rel, false);
                 self.mark_draft_dirty();
                 self.bump();
             }
             return changed;
         }
 
+        let mut next_gen = None;
         let changed = if let Some(doc) = self.documents.get_mut(doc_path) {
             if doc.source == next_source {
                 false
             } else {
                 doc.source = next_source;
                 doc.source_generation = doc.source_generation.wrapping_add(1);
+                next_gen = Some(doc.source_generation);
                 doc.dirty = doc.source != doc.disk_source;
                 doc.ui_export_fns = detect_ui_export_fns(&doc.source);
                 doc.is_ui_script = !doc.ui_export_fns.is_empty();
@@ -2128,6 +2708,9 @@ impl EditorProject {
         } else {
             false
         };
+        if let Some(generation) = next_gen {
+            self.advance_active_transaction_generation(doc_path, generation);
+        }
         if changed {
             self.refresh_script_cache(doc_path);
             self.mark_draft_dirty();
@@ -2138,7 +2721,8 @@ impl EditorProject {
 
     /// Commits an active edit transaction, pushing `original_source` onto `undo_stack` **once**
     /// (enforcing [`MAX_DOCUMENT_UNDO_ENTRIES`] once at commit time) and clearing `redo_stack`
-    /// only when `doc.source != original_source`.
+    /// only when `doc.source != original_source`, while refreshing HSON working-copy derived state
+    /// without writing prematurely to disk.
     pub fn commit_edit_transaction(&mut self, doc_path: &str, transaction_id: &str) -> bool {
         let normalized_doc = if doc_path.ends_with(".hson") {
             self.validate_project_rel_path(doc_path)
@@ -2147,6 +2731,10 @@ impl EditorProject {
             doc_path.to_string()
         };
         if !self.is_edit_transaction_active(&normalized_doc, transaction_id) {
+            return false;
+        }
+        if self.active_transaction_is_stale(&normalized_doc, transaction_id) {
+            self.active_edit_transaction = None;
             return false;
         }
         let Some(tx) = self.active_edit_transaction.take() else {
@@ -2159,14 +2747,17 @@ impl EditorProject {
             if hdoc.source != tx.original_source {
                 push_bounded_undo(&mut hdoc.undo_stack, tx.original_source);
                 hdoc.redo_stack.clear();
-                hdoc.dirty = hdoc.source != hdoc.disk_source;
-                self.sync_hson_psd_overlay_entry(&tx.key.doc_path);
+                hdoc.recompute_dirty();
+                let doc_rel = tx.key.doc_path;
+                self.refresh_hson_working_copy_derived_state(&doc_rel, true);
                 self.last_inline_edit_target = None;
-                self.record_recent_undo_target(UndoTargetDoc::Hson(tx.key.doc_path));
+                self.record_recent_undo_target(UndoTargetDoc::Hson(doc_rel));
+                self.mark_draft_dirty();
+                self.bump();
                 return true;
             }
             hdoc.dirty = tx.original_dirty;
-            self.sync_hson_psd_overlay_entry(&tx.key.doc_path);
+            self.refresh_hson_working_copy_derived_state(&tx.key.doc_path, true);
             return false;
         }
 
@@ -2186,7 +2777,8 @@ impl EditorProject {
     }
 
     /// Cancels an active edit transaction, restoring `original_source` and `original_dirty` cleanly
-    /// with zero Undo or Redo stack pollution.
+    /// with zero Undo or Redo stack pollution (unless an external edit modified `source_generation`
+    /// mid-scrub, in which case the stale transaction is dropped without clobbering the external edit).
     pub fn cancel_edit_transaction(&mut self, doc_path: &str, transaction_id: &str) -> bool {
         let normalized_doc = if doc_path.ends_with(".hson") {
             self.validate_project_rel_path(doc_path)
@@ -2195,6 +2787,10 @@ impl EditorProject {
             doc_path.to_string()
         };
         if !self.is_edit_transaction_active(&normalized_doc, transaction_id) {
+            return false;
+        }
+        if self.active_transaction_is_stale(&normalized_doc, transaction_id) {
+            self.active_edit_transaction = None;
             return false;
         }
         let Some(tx) = self.active_edit_transaction.take() else {
@@ -2210,7 +2806,7 @@ impl EditorProject {
                 }
                 hdoc.dirty = tx.original_dirty;
             }
-            self.sync_hson_psd_overlay_entry(&tx.key.doc_path);
+            self.refresh_hson_working_copy_derived_state(&tx.key.doc_path, true);
             if reverted {
                 self.mark_draft_dirty();
                 self.bump();
@@ -2468,6 +3064,10 @@ impl EditorProject {
                     Ok(false) => return false,
                     Ok(true) => {
                         let now_dirty = doc.dirty;
+                        let next_gen = doc.source_generation;
+                        if in_tx {
+                            self.advance_active_transaction_generation(&path, next_gen);
+                        }
                         if !coalesce_undo {
                             self.record_recent_undo_target(UndoTargetDoc::Hks(path.clone()));
                         }
@@ -2506,8 +3106,12 @@ impl EditorProject {
                 return false;
             }
             doc.apply_new_source_with_undo(next_source, !in_tx);
+            let next_gen = doc.source_generation;
             let max_idx = doc.commands.len().saturating_sub(1);
             self.selected_command = (!doc.commands.is_empty()).then_some(cmd_idx.min(max_idx));
+            if in_tx {
+                self.advance_active_transaction_generation(&path, next_gen);
+            }
         }
         if !in_tx {
             self.last_inline_edit_target = None;
@@ -2541,21 +3145,291 @@ impl EditorProject {
         true
     }
 
-    /// Applies a minimal [`super::command_list::EditPlan`] (`SourcePatch` byte ranges) to the
-    /// active `.hks` document, preserving surrounding trivia, annotations, and undo coalescing.
-    pub fn apply_edit_plan_and_save(&mut self, plan: &super::command_list::EditPlan) -> bool {
-        if plan.is_empty() {
-            return false;
+    /// Applies a validated [`EditPlan`] to `doc_path` (`.hks` or `.hson`) after verifying
+    /// `expected_generation`, non-overlapping UTF-8 spans, protected spans, target syntax parse,
+    /// and caller-supplied `postconditions`.
+    pub fn apply_validated_edit_plan<P: EditPostcondition>(
+        &mut self,
+        doc_path: &str,
+        plan: &EditPlan,
+        postconditions: P,
+    ) -> Result<bool, EditPlanError> {
+        if doc_path.ends_with(".hson") {
+            let rel = self
+                .ensure_hson_document_loaded(doc_path)
+                .map_err(EditPlanError::Invalid)?;
+            let mut effective_plan = plan.clone();
+            if effective_plan.syntax_mode == EditSyntaxMode::Hks {
+                effective_plan.syntax_mode = EditSyntaxMode::Hson;
+            }
+            let (base_source, actual_gen) = {
+                let hdoc = self
+                    .hson_documents
+                    .get(&rel)
+                    .ok_or_else(|| EditPlanError::Invalid(format!("missing `{rel}`")))?;
+                (hdoc.source.clone(), hdoc.source_generation)
+            };
+            let next_source = effective_plan.apply_with_postconditions(
+                &base_source,
+                actual_gen,
+                postconditions,
+            )?;
+            if next_source == base_source {
+                return Ok(false);
+            }
+            Self::validate_hson_domain(&rel, &next_source)
+                .map_err(EditPlanError::PostconditionFailed)?;
+            return self
+                .apply_hson_edit(&rel, None, next_source)
+                .map_err(EditPlanError::Invalid);
         }
+
+        let (base_source, actual_gen) = {
+            let doc = self
+                .documents
+                .get(doc_path)
+                .ok_or_else(|| EditPlanError::Invalid(format!("missing `{doc_path}`")))?;
+            (doc.source.clone(), doc.source_generation)
+        };
+        let next_source =
+            plan.apply_with_postconditions(&base_source, actual_gen, postconditions)?;
+        if next_source == base_source {
+            return Ok(false);
+        }
+        Ok(self.apply_hks_source_edit(doc_path, next_source))
+    }
+
+    fn validate_hson_domain(rel: &str, patched_source: &str) -> Result<(), String> {
+        if rel == "settings.hson" {
+            let doc = super::settings_doc::ProjectSettingsDocument::parse(patched_source)?;
+            doc.validate().map_err(|errs| errs.join("; "))?;
+        } else if rel.ends_with(".char.hson") {
+            let _ = super::character_doc::CharacterDocument::parse(patched_source)?;
+        }
+        Ok(())
+    }
+
+    /// Executes an atomic [`EditBatch`] across one or multiple `.hks` / `.hson` documents:
+    /// `Prepare All -> Validate All -> Apply All -> Push One Atomic History Group`.
+    ///
+    /// If any document fails path validation, `source_generation` check, span/protected-span check,
+    /// syntax re-parse, domain validation, or caller postconditions, **zero** documents are mutated
+    /// and **zero** Undo entries are pushed. When committed across multiple documents, a single
+    /// `Cmd+Z` (`undo_active`) reverts the entire batch atomically.
+    pub fn apply_atomic_edit_batch(
+        &mut self,
+        batch: EditBatch<'_>,
+    ) -> Result<Vec<UndoTargetDoc>, EditBatchError> {
+        if batch.edits.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        struct PreparedDocEdit<'a> {
+            doc_path: String,
+            is_hson: bool,
+            base_source: String,
+            actual_generation: u64,
+            plan: EditPlan,
+            postconditions: Vec<Box<dyn Fn(&str, &str) -> Result<(), String> + 'a>>,
+        }
+
+        // 1. Prepare All (pure / non-mutating).
+        let mut prepared: Vec<PreparedDocEdit<'_>> = Vec::new();
+        for item in batch.edits {
+            let is_hson = item.doc_path.ends_with(".hson");
+            let canonical_path = if is_hson {
+                self.validate_project_rel_path(&item.doc_path)
+                    .map_err(|reason| EditBatchError::InvalidPath {
+                        doc_path: item.doc_path.clone(),
+                        reason,
+                    })?
+            } else {
+                item.doc_path.clone()
+            };
+
+            let (base_source, actual_generation) = if is_hson {
+                if let Some(hdoc) = self.hson_documents.get(&canonical_path) {
+                    (hdoc.source.clone(), hdoc.source_generation)
+                } else {
+                    let src = self
+                        .read_hson_text(&canonical_path)
+                        .map_err(|_| EditBatchError::DocumentNotFound(canonical_path.clone()))?;
+                    (src, 1)
+                }
+            } else {
+                let doc = self
+                    .documents
+                    .get(&canonical_path)
+                    .ok_or_else(|| EditBatchError::DocumentNotFound(canonical_path.clone()))?;
+                (doc.source.clone(), doc.source_generation)
+            };
+
+            let mut item_plan = item.plan;
+            if is_hson && item_plan.syntax_mode == EditSyntaxMode::Hks {
+                item_plan.syntax_mode = EditSyntaxMode::Hson;
+            }
+
+            if let Some(existing) = prepared
+                .iter_mut()
+                .find(|p| p.is_hson == is_hson && p.doc_path == canonical_path)
+            {
+                if let (Some(exp_a), Some(exp_b)) =
+                    (existing.plan.expected_generation, item_plan.expected_generation)
+                    && exp_a != exp_b
+                {
+                    return Err(EditBatchError::PlanFailed {
+                        doc_path: canonical_path,
+                        error: EditPlanError::StaleGeneration {
+                            expected: exp_b,
+                            actual: actual_generation,
+                        },
+                    });
+                }
+                existing.plan.extend(item_plan);
+                if let Some(cb) = item.postcondition {
+                    existing.postconditions.push(cb);
+                }
+            } else {
+                let mut postconditions = Vec::new();
+                if let Some(cb) = item.postcondition {
+                    postconditions.push(cb);
+                }
+                prepared.push(PreparedDocEdit {
+                    doc_path: canonical_path,
+                    is_hson,
+                    base_source,
+                    actual_generation,
+                    plan: item_plan,
+                    postconditions,
+                });
+            }
+        }
+
+        // 2. Validate All (pure / non-mutating: any failure rolls back cleanly before touching state).
+        let mut validated: Vec<(String, bool, String)> = Vec::with_capacity(prepared.len());
+        for entry in &prepared {
+            let next_source = entry
+                .plan
+                .apply_with_postconditions(
+                    &entry.base_source,
+                    entry.actual_generation,
+                    |orig: &str, patched: &str| {
+                        for cb in &entry.postconditions {
+                            cb(orig, patched)?;
+                        }
+                        Ok(())
+                    },
+                )
+                .map_err(|error| EditBatchError::PlanFailed {
+                    doc_path: entry.doc_path.clone(),
+                    error,
+                })?;
+            if entry.is_hson {
+                Self::validate_hson_domain(&entry.doc_path, &next_source).map_err(|reason| {
+                    EditBatchError::DomainValidationFailed {
+                        doc_path: entry.doc_path.clone(),
+                        reason,
+                    }
+                })?;
+            }
+            if next_source != entry.base_source {
+                validated.push((entry.doc_path.clone(), entry.is_hson, next_source));
+            }
+        }
+
+        if validated.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        // 3. Apply All.
+        self.commit_any_active_edit_transaction();
+        self.last_inline_edit_target = None;
+        let mut applied_targets = Vec::with_capacity(validated.len());
+        let mut any_hks = false;
+
+        for (doc_path, is_hson, next_source) in validated {
+            if is_hson {
+                let rel = self
+                    .ensure_hson_document_loaded(&doc_path)
+                    .map_err(|reason| EditBatchError::InvalidPath {
+                        doc_path: doc_path.clone(),
+                        reason,
+                    })?;
+                if let Some(hdoc) = self.hson_documents.get_mut(&rel)
+                    && hdoc.apply_new_source_with_undo(next_source, true)
+                {
+                    self.refresh_hson_working_copy_derived_state(&rel, true);
+                    applied_targets.push(UndoTargetDoc::Hson(rel));
+                }
+            } else if let Some(doc) = self.documents.get_mut(&doc_path) {
+                doc.apply_new_source_with_undo(next_source, true);
+                if self.active_tab.as_deref() == Some(doc_path.as_str())
+                    && let Some(sel) = self.selected_command
+                    && sel >= doc.commands.len()
+                {
+                    self.selected_command =
+                        (!doc.commands.is_empty()).then_some(doc.commands.len() - 1);
+                }
+                self.refresh_script_cache(&doc_path);
+                applied_targets.push(UndoTargetDoc::Hks(doc_path));
+                any_hks = true;
+            }
+        }
+
+        // 4. Push One Atomic History Group.
+        if !applied_targets.is_empty() {
+            let group_target = if applied_targets.len() == 1 {
+                applied_targets[0].clone()
+            } else {
+                UndoTargetDoc::Batch(applied_targets.clone())
+            };
+            self.record_recent_undo_target(group_target);
+            if any_hks {
+                self.rebuild_graph();
+            }
+            self.mark_draft_dirty();
+            if let Some(lbl) = batch.label.as_deref() {
+                self.log_info(format!(
+                    "Applied batch `{lbl}` across {} document(s)",
+                    applied_targets.len()
+                ));
+            }
+            self.bump();
+        }
+
+        Ok(applied_targets)
+    }
+
+    /// Applies a minimal [`super::command_list::EditPlan`] (`SourcePatch` byte ranges) to the
+    /// active `.hks` document, preserving surrounding trivia, annotations, and undo coalescing,
+    /// and rejecting stale `expected_generation` or failed syntax/protected-span checks.
+    pub fn apply_edit_plan_and_save(&mut self, plan: &super::command_list::EditPlan) -> bool {
         let Some(path) = self.active_tab.clone() else {
             return false;
         };
-        let cmd_idx = self.selected_command;
+        self.apply_edit_plan_to_document(&path, plan)
+    }
+
+    /// Applies a version-checked [`super::command_list::EditPlan`] directly to `doc_path`
+    /// regardless of which tab is currently active (`P1-F`).
+    pub fn apply_edit_plan_to_document(
+        &mut self,
+        doc_path: &str,
+        plan: &super::command_list::EditPlan,
+    ) -> bool {
+        if plan.is_empty() {
+            return false;
+        }
+        let path = doc_path.to_owned();
+        let is_active_doc = self.active_tab.as_deref() == Some(doc_path);
+        let cmd_idx = is_active_doc.then_some(self.selected_command).flatten();
         let next_source = {
             let Some(doc) = self.documents.get(&path) else {
                 return false;
             };
-            let Ok(applied) = plan.apply(&doc.source) else {
+            let Ok(applied) =
+                plan.apply_with_postconditions(&doc.source, doc.source_generation, ())
+            else {
                 return false;
             };
             if applied == doc.source {
@@ -2595,6 +3469,10 @@ impl EditorProject {
                             return false;
                         }
                         let now_dirty = doc.dirty;
+                        let next_gen = doc.source_generation;
+                        if in_tx {
+                            self.advance_active_transaction_generation(&path, next_gen);
+                        }
                         if !coalesce_undo {
                             self.record_recent_undo_target(UndoTargetDoc::Hks(path.clone()));
                         }
@@ -2613,9 +3491,13 @@ impl EditorProject {
         }
         if let Some(doc) = self.documents.get_mut(&path) {
             doc.apply_new_source_with_undo(next_source, !in_tx);
+            let next_gen = doc.source_generation;
             if let Some(idx) = cmd_idx {
                 let max_idx = doc.commands.len().saturating_sub(1);
                 self.selected_command = (!doc.commands.is_empty()).then_some(idx.min(max_idx));
+            }
+            if in_tx {
+                self.advance_active_transaction_generation(&path, next_gen);
             }
         }
         if !in_tx {
@@ -3310,8 +4192,12 @@ impl EditorProject {
             doc.redo_stack.clear();
         }
         doc.source_generation = doc.source_generation.wrapping_add(1);
+        let next_gen = doc.source_generation;
         doc.dirty = doc.source != doc.disk_source;
         doc.parsed = false;
+        if in_tx {
+            self.advance_active_transaction_generation(path, next_gen);
+        }
         if !in_tx {
             self.record_hks_undo_target(path);
         }
@@ -3614,8 +4500,8 @@ impl EditorProject {
         deleted
     }
 
-    pub fn can_undo_active(&self) -> bool {
-        self.recent_undo_targets.iter().rev().any(|target| match target {
+    fn can_undo_target(&self, target: &UndoTargetDoc) -> bool {
+        match target {
             UndoTargetDoc::Hks(p) => self
                 .documents
                 .get(p)
@@ -3624,20 +4510,38 @@ impl EditorProject {
                 .hson_documents
                 .get(p)
                 .is_some_and(|d| !d.undo_stack.is_empty()),
-        }) || self.active_doc().is_some_and(|d| !d.undo_stack.is_empty())
+            UndoTargetDoc::Batch(items) => items.iter().any(|item| self.can_undo_target(item)),
+        }
+    }
+
+    fn can_redo_target(&self, target: &UndoTargetDoc) -> bool {
+        match target {
+            UndoTargetDoc::Hks(p) => self
+                .documents
+                .get(p)
+                .is_some_and(|d| !d.redo_stack.is_empty()),
+            UndoTargetDoc::Hson(p) => self
+                .hson_documents
+                .get(p)
+                .is_some_and(|d| !d.redo_stack.is_empty()),
+            UndoTargetDoc::Batch(items) => items.iter().any(|item| self.can_redo_target(item)),
+        }
+    }
+
+    pub fn can_undo_active(&self) -> bool {
+        self.recent_undo_targets
+            .iter()
+            .rev()
+            .any(|target| self.can_undo_target(target))
+            || self.active_doc().is_some_and(|d| !d.undo_stack.is_empty())
     }
 
     pub fn can_redo_active(&self) -> bool {
-        self.recent_redo_targets.iter().rev().any(|target| match target {
-            UndoTargetDoc::Hks(p) => self
-                .documents
-                .get(p)
-                .is_some_and(|d| !d.redo_stack.is_empty()),
-            UndoTargetDoc::Hson(p) => self
-                .hson_documents
-                .get(p)
-                .is_some_and(|d| !d.redo_stack.is_empty()),
-        }) || self.active_doc().is_some_and(|d| !d.redo_stack.is_empty())
+        self.recent_redo_targets
+            .iter()
+            .rev()
+            .any(|target| self.can_redo_target(target))
+            || self.active_doc().is_some_and(|d| !d.redo_stack.is_empty())
     }
 
     fn undo_hks_doc(&mut self, path: &str) -> bool {
@@ -3688,20 +4592,57 @@ impl EditorProject {
         changed
     }
 
-    /// Undoes the most recent edit across all tracked `.hks` (active or inactive) and `.hson`
-    /// documents, returning the exact [`UndoTargetDoc`] that was reverted so `ScriptEditorState`
-    /// syncs only that single document without overwriting unrelated open buffers.
+    fn undo_single_target(&mut self, target: &UndoTargetDoc) -> Option<UndoTargetDoc> {
+        match target {
+            UndoTargetDoc::Hson(rel) => self.undo_hson(rel).then(|| target.clone()),
+            UndoTargetDoc::Hks(path) => self.undo_hks_doc(path).then(|| target.clone()),
+            UndoTargetDoc::Batch(items) => {
+                let mut undone_rev = Vec::new();
+                for item in items.iter().rev() {
+                    if let Some(sub) = self.undo_single_target(item) {
+                        undone_rev.push(sub);
+                    }
+                }
+                if undone_rev.is_empty() {
+                    None
+                } else {
+                    undone_rev.reverse();
+                    Some(UndoTargetDoc::Batch(undone_rev))
+                }
+            }
+        }
+    }
+
+    fn redo_single_target(&mut self, target: &UndoTargetDoc) -> Option<UndoTargetDoc> {
+        match target {
+            UndoTargetDoc::Hson(rel) => self.redo_hson(rel).then(|| target.clone()),
+            UndoTargetDoc::Hks(path) => self.redo_hks_doc(path).then(|| target.clone()),
+            UndoTargetDoc::Batch(items) => {
+                let mut redone = Vec::new();
+                for item in items {
+                    if let Some(sub) = self.redo_single_target(item) {
+                        redone.push(sub);
+                    }
+                }
+                if redone.is_empty() {
+                    None
+                } else {
+                    Some(UndoTargetDoc::Batch(redone))
+                }
+            }
+        }
+    }
+
+    /// Undoes the most recent edit across all tracked `.hks` (active or inactive), `.hson`,
+    /// and multi-document [`UndoTargetDoc::Batch`] entries, returning the exact [`UndoTargetDoc`]
+    /// reverted so `ScriptEditorState` syncs only affected buffers.
     pub fn undo_active_with_target(&mut self) -> Option<UndoTargetDoc> {
         self.commit_any_active_edit_transaction();
         self.last_inline_edit_target = None;
         while let Some(target) = self.recent_undo_targets.pop() {
-            let applied = match &target {
-                UndoTargetDoc::Hson(rel) => self.undo_hson(rel),
-                UndoTargetDoc::Hks(path) => self.undo_hks_doc(path),
-            };
-            if applied {
-                self.recent_redo_targets.push(target.clone());
-                return Some(target);
+            if let Some(applied_target) = self.undo_single_target(&target) {
+                self.recent_redo_targets.push(applied_target.clone());
+                return Some(applied_target);
             }
         }
         let path = self.active_tab.clone()?;
@@ -3713,19 +4654,15 @@ impl EditorProject {
         None
     }
 
-    /// Redoes the most recently undone edit across all tracked `.hks` (active or inactive) and
-    /// `.hson` documents, returning the exact [`UndoTargetDoc`] that was restored.
+    /// Redoes the most recently undone edit across all tracked `.hks`, `.hson`, and
+    /// multi-document [`UndoTargetDoc::Batch`] entries, returning the exact [`UndoTargetDoc`] restored.
     pub fn redo_active_with_target(&mut self) -> Option<UndoTargetDoc> {
         self.commit_any_active_edit_transaction();
         self.last_inline_edit_target = None;
         while let Some(target) = self.recent_redo_targets.pop() {
-            let applied = match &target {
-                UndoTargetDoc::Hson(rel) => self.redo_hson(rel),
-                UndoTargetDoc::Hks(path) => self.redo_hks_doc(path),
-            };
-            if applied {
-                self.recent_undo_targets.push(target.clone());
-                return Some(target);
+            if let Some(applied_target) = self.redo_single_target(&target) {
+                self.recent_undo_targets.push(applied_target.clone());
+                return Some(applied_target);
             }
         }
         let path = self.active_tab.clone()?;
@@ -3763,6 +4700,7 @@ impl EditorProject {
                     self.psd_overlay.insert_text(&hdoc.path, hdoc.source.clone());
                     hdoc.disk_source = hdoc.source.clone();
                     hdoc.dirty = false;
+                    hdoc.create_only_until_saved = false;
                     saved += 1;
                 }
             }
@@ -3820,11 +4758,17 @@ impl EditorProject {
             let safe_rel = self.validate_project_rel_path(&rel)?;
             let full = self.root.join(&safe_rel);
             if let Some(hdoc) = self.hson_documents.get(&rel) {
-                write_file_atomic(&self.root, &full, &hdoc.source)?;
+                write_file_atomic_with_mode(
+                    &self.root,
+                    &full,
+                    &hdoc.source,
+                    hdoc.create_only_until_saved,
+                )?;
             }
             if let Some(hdoc) = self.hson_documents.get_mut(&rel) {
                 hdoc.disk_source = hdoc.source.clone();
                 hdoc.dirty = false;
+                hdoc.create_only_until_saved = false;
                 saved += 1;
             }
             self.sync_hson_psd_overlay_entry(&rel);
@@ -4000,7 +4944,10 @@ impl EditorProject {
             return;
         }
         let full = self.root.join(&rel);
-        let source_opt = fs::read_to_string(&full).ok();
+        let source_opt = self
+            .read_hson_text(&rel)
+            .ok()
+            .or_else(|| fs::read_to_string(&full).ok());
         if let Some(source) = source_opt {
             if !self.assets.characters.iter().any(|p| p == &rel) {
                 self.assets.characters.push(rel.clone());
@@ -4043,8 +4990,20 @@ impl EditorProject {
 
     pub fn run_diagnostics(&mut self) {
         // Refresh the engine-resolved asset catalog so newly copied/edited descriptors are recognized.
-        self.assets
-            .refresh_engine_catalog_with_overlay(&self.root, &self.psd_overlay);
+        let has_in_memory_seeded_assets = !self.root.exists()
+            && (!self.assets.engine_catalog.textures.is_empty()
+                || !self.assets.engine_catalog.characters.is_empty()
+                || !self.assets.engine_catalog.music.is_empty()
+                || !self.assets.engine_catalog.sfx.is_empty()
+                || !self.assets.engine_catalog.voices.is_empty()
+                || !self.assets.engine_catalog.movies.is_empty());
+        if has_in_memory_seeded_assets {
+            self.assets.rebuild_lookup_indices();
+        } else {
+            self.assets
+                .refresh_engine_catalog_with_overlay(&self.root, &self.psd_overlay);
+        }
+        self.sync_authoring_index();
 
         let all_sources: Vec<ScriptSource> = self
             .documents
@@ -4055,12 +5014,77 @@ impl EditorProject {
                 source: d.source.clone(),
             })
             .collect();
+        let mut story_sources = Vec::new();
+        let mut ui_sources = Vec::new();
+        for d in self.documents.values() {
+            if !d.path.ends_with(".hks") {
+                continue;
+            }
+            let src = ScriptSource {
+                path: d.path.clone(),
+                namespace: None,
+                source: d.source.clone(),
+            };
+            if d.is_ui_script {
+                ui_sources.push(src);
+            } else {
+                story_sources.push(src);
+            }
+        }
 
-        let mut diags = hiraku_engine::authoring::check_story_sources(all_sources.clone());
+        let mut warning_collector = hiraku_script::CompileWarningCollector::default();
+        let mut diags = hiraku_engine::authoring::check_story_sources_with_hir_pass(
+            all_sources.clone(),
+            &mut warning_collector,
+        );
+        for (mod_path, mod_warnings) in warning_collector.modules {
+            for w in mod_warnings {
+                let diag = w.diagnostic(hiraku_script::SourceId::new(&mod_path));
+                if !diags.contains(&diag) {
+                    diags.push(diag);
+                }
+            }
+        }
         diags.extend(hiraku_engine::authoring::check_ui_sources(all_sources));
+
+        // Level-1 Authoring Contract Diagnostics (Astra §2.3 & §2.5):
+        // - `runtime_contract` violations emit `DiagnosticSeverity::Error`;
+        // - authoring `hard` range exceedances emit `DiagnosticSeverity::Warning` (so existing valid
+        //   projects pass `hiraku-editor --check` with 0 errors!).
+        let extra_story_bundles = self.build_authoring_lint_extra_bundles(
+            hiraku_engine::authoring::SchemaDomain::Story,
+            false,
+        );
+        if !story_sources.is_empty() {
+            for d in hiraku_engine::authoring::check_authoring_literals_with_bundles(
+                hiraku_engine::authoring::SchemaDomain::Story,
+                &story_sources,
+                &extra_story_bundles,
+            ) {
+                if !diags.contains(&d) {
+                    diags.push(d);
+                }
+            }
+        }
+        if !ui_sources.is_empty() {
+            let extra_ui_bundles = self.build_authoring_lint_extra_bundles(
+                hiraku_engine::authoring::SchemaDomain::Ui,
+                true,
+            );
+            for d in hiraku_engine::authoring::check_authoring_literals_with_bundles(
+                hiraku_engine::authoring::SchemaDomain::Ui,
+                &ui_sources,
+                &extra_ui_bundles,
+            ) {
+                if !diags.contains(&d) {
+                    diags.push(d);
+                }
+            }
+        }
         self.diagnostics = diags
             .into_iter()
             .map(|d| {
+                let severity = DiagnosticSeverity::from_script_severity(d.severity);
                 let first = d.labels.first();
                 let path = first
                     .map(|l| l.source.as_str().to_string())
@@ -4073,6 +5097,7 @@ impl EditorProject {
                     })
                     .map_or((None, None), |(l, c)| (Some(l), Some(c)));
                 EditorDiagnostic {
+                    severity,
                     path,
                     line,
                     column,
@@ -4136,12 +5161,12 @@ impl EditorProject {
                         if has_engine_textures && !asset.trim().is_empty() =>
                     {
                         if !self.assets.has_texture_id(asset.trim()) {
-                            static_diags.push(EditorDiagnostic {
-                                path: path.clone(),
-                                line: Some(item.line),
-                                column: None,
-                                message: format!("texture `{}` is not defined", asset.trim()),
-                            });
+                            static_diags.push(EditorDiagnostic::error(
+                                path.clone(),
+                                Some(item.line),
+                                None,
+                                format!("texture `{}` is not defined", asset.trim()),
+                            ));
                         }
                     }
                     CommandFields::Character { name, pose, .. }
@@ -4149,12 +5174,12 @@ impl EditorProject {
                     {
                         let char_id = name.trim();
                         if !self.assets.has_character_id(char_id) {
-                            static_diags.push(EditorDiagnostic {
-                                path: path.clone(),
-                                line: Some(item.line),
-                                column: None,
-                                message: format!("character `{char_id}` is not defined"),
-                            });
+                            static_diags.push(EditorDiagnostic::error(
+                                path.clone(),
+                                Some(item.line),
+                                None,
+                                format!("character `{char_id}` is not defined"),
+                            ));
                         } else if !pose.trim().is_empty() {
                             validate_character_pose_diag(
                                 &self.assets,
@@ -4171,27 +5196,27 @@ impl EditorProject {
                         if has_engine_audio && !track.trim().is_empty() =>
                     {
                         if !self.assets.has_audio_id(kind.trim(), track.trim()) {
-                            static_diags.push(EditorDiagnostic {
-                                path: path.clone(),
-                                line: Some(item.line),
-                                column: None,
-                                message: format!("{} `{}` is not defined", kind.trim(), track.trim()),
-                            });
+                            static_diags.push(EditorDiagnostic::error(
+                                path.clone(),
+                                Some(item.line),
+                                None,
+                                format!("{} `{}` is not defined", kind.trim(), track.trim()),
+                            ));
                         }
                     }
                     CommandFields::ChoiceOption { label, params, .. } => {
                         if let Some(req) = &choice_param_req
                             && params.trim().is_empty()
                         {
-                            static_diags.push(EditorDiagnostic {
-                                path: path.clone(),
-                                line: Some(item.line),
-                                column: None,
-                                message: format!(
+                            static_diags.push(EditorDiagnostic::error(
+                                path.clone(),
+                                Some(item.line),
+                                None,
+                                format!(
                                     "choice option \"{label}\" is missing `.params(...)` required by `{}` (`{}: {}`)",
                                     req.ui_path, req.name, req.type_name
                                 ),
-                            });
+                            ));
                         }
                     }
                     CommandFields::Navigate { target, .. }
@@ -4201,15 +5226,15 @@ impl EditorProject {
                         if !self.documents.contains_key(&resolved)
                             && !self.documents.keys().any(|k| script_paths_match(k, &resolved))
                         {
-                            static_diags.push(EditorDiagnostic {
-                                path: path.clone(),
-                                line: Some(item.line),
-                                column: None,
-                                message: format!(
+                            static_diags.push(EditorDiagnostic::error(
+                                path.clone(),
+                                Some(item.line),
+                                None,
+                                format!(
                                     "navigation target `{}` (resolved `{resolved}`) does not exist",
                                     target.trim()
                                 ),
-                            });
+                            ));
                         }
                     }
                     CommandFields::FluentCall {
@@ -4240,20 +5265,20 @@ impl EditorProject {
                             }
                             match hint {
                                 AssetHint::Texture if has_engine_textures && !self.assets.has_texture_id(&id) => {
-                                    static_diags.push(EditorDiagnostic {
-                                        path: path.clone(),
-                                        line: Some(item.line),
-                                        column: None,
-                                        message: format!("texture `{id}` is not defined"),
-                                    });
+                                    static_diags.push(EditorDiagnostic::error(
+                                        path.clone(),
+                                        Some(item.line),
+                                        None,
+                                        format!("texture `{id}` is not defined"),
+                                    ));
                                 }
                                 AssetHint::Character if has_engine_characters && !self.assets.has_character_id(&id) => {
-                                    static_diags.push(EditorDiagnostic {
-                                        path: path.clone(),
-                                        line: Some(item.line),
-                                        column: None,
-                                        message: format!("character `{id}` is not defined"),
-                                    });
+                                    static_diags.push(EditorDiagnostic::error(
+                                        path.clone(),
+                                        Some(item.line),
+                                        None,
+                                        format!("character `{id}` is not defined"),
+                                    ));
                                 }
                                 AssetHint::CharacterPose if has_engine_characters => {
                                     if let Some(char_id) = resolved_actor_id.as_deref()
@@ -4285,40 +5310,40 @@ impl EditorProject {
                                             && !entry.motions.is_empty()
                                             && !entry.motions.iter().any(|m| m == &id)
                                         {
-                                            static_diags.push(EditorDiagnostic {
-                                                path: path.clone(),
-                                                line: Some(item.line),
-                                                column: None,
-                                                message: format!(
+                                            static_diags.push(EditorDiagnostic::error(
+                                                path.clone(),
+                                                Some(item.line),
+                                                None,
+                                                format!(
                                                     "character `{char_id}` has no motion named `{id}`"
                                                 ),
-                                            });
+                                            ));
                                         }
                                     }
                                 }
                                 AssetHint::Music if has_engine_audio && !self.assets.has_audio_id("bgm", &id) => {
-                                    static_diags.push(EditorDiagnostic {
-                                        path: path.clone(),
-                                        line: Some(item.line),
-                                        column: None,
-                                        message: format!("bgm `{id}` is not defined"),
-                                    });
+                                    static_diags.push(EditorDiagnostic::error(
+                                        path.clone(),
+                                        Some(item.line),
+                                        None,
+                                        format!("bgm `{id}` is not defined"),
+                                    ));
                                 }
                                 AssetHint::Sfx if has_engine_audio && !self.assets.has_audio_id("sfx", &id) => {
-                                    static_diags.push(EditorDiagnostic {
-                                        path: path.clone(),
-                                        line: Some(item.line),
-                                        column: None,
-                                        message: format!("sfx `{id}` is not defined"),
-                                    });
+                                    static_diags.push(EditorDiagnostic::error(
+                                        path.clone(),
+                                        Some(item.line),
+                                        None,
+                                        format!("sfx `{id}` is not defined"),
+                                    ));
                                 }
                                 AssetHint::Voice if has_engine_audio && !self.assets.has_audio_id("voice", &id) => {
-                                    static_diags.push(EditorDiagnostic {
-                                        path: path.clone(),
-                                        line: Some(item.line),
-                                        column: None,
-                                        message: format!("voice `{id}` is not defined"),
-                                    });
+                                    static_diags.push(EditorDiagnostic::error(
+                                        path.clone(),
+                                        Some(item.line),
+                                        None,
+                                        format!("voice `{id}` is not defined"),
+                                    ));
                                 }
                                 _ => {}
                             }
@@ -4326,9 +5351,19 @@ impl EditorProject {
                         if !*receiver_is_var
                             && let Some(ctor) = schema.constructor(root_callee)
                         {
-                            for (p, arg) in ctor.params.iter().zip(root_args.iter()) {
-                                if let FluentParamKind::String { asset_hint } = p.kind {
-                                    check_param(asset_hint, arg);
+                            let skip_non_visual_char_ctor = root_callee == "char"
+                                && !modifiers.is_empty()
+                                && modifiers.iter().all(|m| {
+                                    matches!(
+                                        m.method.as_str(),
+                                        "alias" | "clone" | "voice" | "colon"
+                                    )
+                                });
+                            if !skip_non_visual_char_ctor {
+                                for (p, arg) in ctor.params.iter().zip(root_args.iter()) {
+                                    if let FluentParamKind::String { asset_hint } = p.kind {
+                                        check_param(asset_hint, arg);
+                                    }
                                 }
                             }
                         }
@@ -4372,6 +5407,19 @@ impl EditorProject {
                 }
             }
         }
+
+        // Schema-driven `@:asset` (`PropertySubType::AssetPath` + `ScopedCatalog` + `bind_call_shape`)
+        // static asset reference scanning across built-in and user-authored `global fn` / `fn` /
+        // `extend` / `global struct` declarations (Astra §2.5).
+        self.scan_schema_asset_diagnostics(
+            has_engine_textures,
+            has_engine_characters,
+            has_engine_audio,
+            preview_catalog.as_ref(),
+            &global_actor_bindings,
+            &mut static_diags,
+        );
+        dedup_static_diagnostics(&mut static_diags);
         self.diagnostics.extend(static_diags);
 
         let snapshot: BTreeMap<String, String> = self
@@ -4386,20 +5434,15 @@ impl EditorProject {
             .engine_catalog
             .warnings
             .iter()
-            .map(|msg| EditorDiagnostic {
-                path: "settings.hson".to_string(),
-                line: None,
-                column: None,
-                message: msg.clone(),
-            })
+            .map(|msg| EditorDiagnostic::warning("settings.hson", None, None, msg.clone()))
             .collect();
         for w in &unreachable_warnings {
-            self.warnings.push(EditorDiagnostic {
-                path: w.path.clone(),
-                line: Some(w.line),
-                column: None,
-                message: w.message.clone(),
-            });
+            self.warnings.push(EditorDiagnostic::warning(
+                w.path.clone(),
+                Some(w.line),
+                None,
+                w.message.clone(),
+            ));
             self.push_log(
                 LogLevel::Warn,
                 format!("{}:{} — {}", w.path, w.line, w.message),
@@ -4408,29 +5451,163 @@ impl EditorProject {
             );
         }
 
-        if self.diagnostics.is_empty() {
-            if unreachable_warnings.is_empty() {
+        let err_count = self.error_count();
+        let warn_count = self.warning_count();
+        let items: Vec<(DiagnosticSeverity, String, Option<usize>, String)> = self
+            .diagnostics
+            .iter()
+            .map(|d| {
+                (
+                    d.severity,
+                    d.path.clone(),
+                    d.line,
+                    format!("{} — {}", d.display_location(), d.message),
+                )
+            })
+            .collect();
+        for (sev, path, line, msg) in items {
+            let level = match sev {
+                DiagnosticSeverity::Error => LogLevel::Error,
+                DiagnosticSeverity::Warning => LogLevel::Warn,
+                DiagnosticSeverity::Info => LogLevel::Info,
+            };
+            self.push_log(level, msg, Some(path), line);
+        }
+        if err_count == 0 {
+            if warn_count == 0 {
                 self.log_info("Check passed: 0 issues");
             } else {
                 self.log_warn(format!(
-                    "Check passed: 0 errors, {} unreachable warning(s)",
-                    unreachable_warnings.len()
+                    "Check passed: 0 errors, {warn_count} warning(s)"
                 ));
             }
         } else {
-            let count = self.diagnostics.len();
-            self.log_error(format!("Check found {count} issue(s)"));
-            let items: Vec<(String, Option<usize>, String)> = self
-                .diagnostics
-                .iter()
-                .map(|d| (d.path.clone(), d.line, format!("{} — {}", d.display_location(), d.message)))
-                .collect();
-            for (path, line, msg) in items {
-                self.push_log(LogLevel::Error, msg, Some(path), line);
-            }
+            self.log_error(format!(
+                "Check found {err_count} error(s), {warn_count} warning(s)"
+            ));
         }
         self.log_revision = self.log_revision.wrapping_add(1);
         self.bump();
+    }
+
+    fn build_authoring_lint_extra_bundles(
+        &self,
+        target_domain: hiraku_engine::authoring::SchemaDomain,
+        include_cross_domain_project_bundles: bool,
+    ) -> Vec<hiraku_schema::PluginSchemaBundle> {
+        let mut out = self
+            .authoring_index
+            .resolved_catalog
+            .plugin_bundles()
+            .to_vec();
+        let mut local_and_qualified =
+            hiraku_schema::PluginSchemaBundle::new("hiraku.project.lint_extra", env!("CARGO_PKG_VERSION"));
+
+        for fn_sig in &self.authoring_index.functions.declarations {
+            if !fn_sig.exported {
+                let mut bare = fn_sig.schema.clone();
+                bare.callable =
+                    hiraku_schema::CallableKey::global(target_domain, fn_sig.name.clone());
+                local_and_qualified.invocations.push(bare);
+                let mut mod_scoped = fn_sig.schema.clone();
+                mod_scoped.callable = hiraku_schema::CallableKey::namespaced(
+                    target_domain,
+                    fn_sig.module_path.clone(),
+                    fn_sig.name.clone(),
+                );
+                local_and_qualified.invocations.push(mod_scoped);
+            } else {
+                let mut full_mod = fn_sig.schema.clone();
+                full_mod.callable = hiraku_schema::CallableKey::namespaced(
+                    target_domain,
+                    fn_sig.module_path.clone(),
+                    fn_sig.name.clone(),
+                );
+                local_and_qualified.invocations.push(full_mod);
+            }
+        }
+
+        if include_cross_domain_project_bundles {
+            for bundle in self.authoring_index.resolved_catalog.project_bundles() {
+                for (id, st) in &bundle.structs {
+                    let mut adapted = st.clone();
+                    adapted.domain = target_domain;
+                    local_and_qualified.structs.insert(id.clone(), adapted);
+                }
+                for (id, en) in &bundle.enums {
+                    let mut adapted = en.clone();
+                    adapted.domain = target_domain;
+                    local_and_qualified.enums.insert(id.clone(), adapted);
+                }
+                for inv in &bundle.invocations {
+                    let mut adapted = inv.clone();
+                    adapted.callable.domain = target_domain;
+                    local_and_qualified.invocations.push(adapted);
+                }
+            }
+        }
+
+        if !local_and_qualified.invocations.is_empty()
+            || !local_and_qualified.structs.is_empty()
+            || !local_and_qualified.enums.is_empty()
+        {
+            out.push(local_and_qualified);
+        }
+        out
+    }
+
+    fn scan_schema_asset_diagnostics(
+        &self,
+        has_engine_textures: bool,
+        has_engine_characters: bool,
+        has_engine_audio: bool,
+        preview_catalog: Option<&hiraku_engine::authoring::AuthoringPreviewCatalog>,
+        global_actor_bindings: &BTreeMap<String, String>,
+        static_diags: &mut Vec<EditorDiagnostic>,
+    ) {
+        let has_engine_movies = !self.assets.engine_catalog.movies.is_empty()
+            || self.assets.engine_catalog.warnings.is_empty();
+
+        for (path, doc) in &self.documents {
+            if !path.ends_with(".hks")
+                || (!doc.source.contains('"') && !doc.source.contains('\''))
+            {
+                continue;
+            }
+            let Ok(program) = hiraku_script::parse_program(&doc.source) else {
+                continue;
+            };
+
+            let domain = if doc.is_ui_script {
+                hiraku_engine::authoring::ScriptDomain::Ui
+            } else {
+                hiraku_engine::authoring::ScriptDomain::Story
+            };
+
+            let mut root_locals: HashMap<String, (String, Option<String>)> = HashMap::new();
+            for (var_name, char_id) in global_actor_bindings {
+                root_locals.insert(var_name.clone(), ("Actor".to_owned(), Some(char_id.clone())));
+            }
+
+            let mut walker = SchemaAssetWalker {
+                project: self,
+                path,
+                source: &doc.source,
+                domain,
+                is_ui_script: doc.is_ui_script,
+                has_engine_textures,
+                has_engine_characters,
+                has_engine_audio,
+                has_engine_movies,
+                preview_catalog,
+                global_actor_bindings,
+                scopes: vec![root_locals],
+                diags: static_diags,
+            };
+            for stmt in &program.statements {
+                walker.visit_stmt(stmt, None);
+            }
+        }
     }
 
     pub fn apply_runtime_diagnostics(
@@ -4440,26 +5617,28 @@ impl EditorProject {
     ) {
         self.diagnostics = diags
             .iter()
-            .map(|d| EditorDiagnostic {
-                path: if d.path.is_empty() {
-                    self.startup_script.clone()
-                } else {
-                    d.path.clone()
-                },
-                line: d.line,
-                column: d.column,
-                message: d.message.clone(),
+            .map(|d| {
+                EditorDiagnostic::error(
+                    if d.path.is_empty() {
+                        self.startup_script.clone()
+                    } else {
+                        d.path.clone()
+                    },
+                    d.line,
+                    d.column,
+                    d.message.clone(),
+                )
             })
             .collect();
         if self.diagnostics.is_empty()
             && let Some(err) = last_error
         {
-            self.diagnostics.push(EditorDiagnostic {
-                path: self.startup_script.clone(),
-                line: None,
-                column: None,
-                message: err.to_string(),
-            });
+            self.diagnostics.push(EditorDiagnostic::error(
+                self.startup_script.clone(),
+                None,
+                None,
+                err.to_string(),
+            ));
         }
         if !self.diagnostics.is_empty() {
             let count = self.diagnostics.len();
@@ -5736,6 +6915,765 @@ fn collect_project_assets_only(root: &Path, dir: &Path, assets: &mut AssetCatalo
     }
 }
 
+fn dedup_static_diagnostics(diags: &mut Vec<EditorDiagnostic>) {
+    let mut out: Vec<EditorDiagnostic> = Vec::with_capacity(diags.len());
+    for diag in diags.drain(..) {
+        if let Some(existing) = out.iter_mut().find(|d| {
+            d.severity == diag.severity
+                && d.path == diag.path
+                && d.line == diag.line
+                && d.message == diag.message
+        }) {
+            if existing.column.is_none() && diag.column.is_some() {
+                existing.column = diag.column;
+            }
+        } else {
+            out.push(diag);
+        }
+    }
+    *diags = out;
+}
+
+struct SchemaAssetWalker<'a> {
+    project: &'a EditorProject,
+    path: &'a str,
+    source: &'a str,
+    domain: hiraku_engine::authoring::ScriptDomain,
+    is_ui_script: bool,
+    has_engine_textures: bool,
+    has_engine_characters: bool,
+    has_engine_audio: bool,
+    has_engine_movies: bool,
+    preview_catalog: Option<&'a hiraku_engine::authoring::AuthoringPreviewCatalog>,
+    global_actor_bindings: &'a BTreeMap<String, String>,
+    scopes: Vec<HashMap<String, (String, Option<String>)>>,
+    diags: &'a mut Vec<EditorDiagnostic>,
+}
+
+impl<'a> SchemaAssetWalker<'a> {
+    fn is_module_path_expr(expr: &hiraku_script::ast::Expr) -> bool {
+        use hiraku_script::ast::ExprKind;
+        match &expr.kind {
+            ExprKind::ModuleRef { .. } => true,
+            ExprKind::Member { object, .. } => Self::is_module_path_expr(object),
+            _ => false,
+        }
+    }
+    fn emit_missing_character_if_undefined(&mut self, char_id: &str, byte_offset: usize) {
+        let trimmed = char_id.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if self.has_engine_characters && !self.project.assets.has_character_id(trimmed) {
+            let (line, col) = byte_offset_to_line_col(self.source, byte_offset);
+            self.diags.push(EditorDiagnostic::error(
+                self.path.to_owned(),
+                Some(line),
+                Some(col),
+                format!("character `{trimmed}` is not defined"),
+            ));
+        }
+    }
+
+    fn push_scope(&mut self) {
+        self.scopes.push(HashMap::new());
+    }
+
+    fn pop_scope(&mut self) {
+        if self.scopes.len() > 1 {
+            self.scopes.pop();
+        }
+    }
+
+    fn bind_var(&mut self, name: String, ty: String, actor_id: Option<String>) {
+        if let Some(scope) = self.scopes.last_mut() {
+            scope.insert(name, (ty, actor_id));
+        }
+    }
+
+    fn lookup_var(&self, name: &str) -> Option<&(String, Option<String>)> {
+        for scope in self.scopes.iter().rev() {
+            if let Some(found) = scope.get(name) {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    fn extract_type_name(ty: &hiraku_script::ast::TypeExpr) -> Option<String> {
+        use hiraku_script::ast::TypeExprKind;
+        match &ty.kind {
+            TypeExprKind::Named(name) => Some(name.clone()),
+            TypeExprKind::Applied { name, .. } => Some(name.clone()),
+            _ => None,
+        }
+    }
+
+    fn visit_block(&mut self, block: &hiraku_script::ast::Block) {
+        self.push_scope();
+        for stmt in &block.statements {
+            self.visit_stmt(stmt, None);
+        }
+        self.pop_scope();
+    }
+
+    fn visit_stmt(&mut self, stmt: &hiraku_script::ast::Stmt, extend_receiver: Option<&str>) {
+        use hiraku_script::ast::Stmt;
+        match stmt {
+            Stmt::Function {
+                parameters, body, ..
+            } => {
+                self.push_scope();
+                for param in parameters {
+                    if param.name == "self" {
+                        if let Some(rx) = extend_receiver {
+                            self.bind_var("self".into(), rx.to_owned(), None);
+                        }
+                    } else if let Some(ty) = param.ty.as_ref().and_then(Self::extract_type_name) {
+                        self.bind_var(param.name.clone(), ty, None);
+                    }
+                }
+                for inner in &body.statements {
+                    self.visit_stmt(inner, extend_receiver);
+                }
+                self.pop_scope();
+            }
+            Stmt::Extend {
+                target, methods, ..
+            } => {
+                let rx_name = Self::extract_type_name(target);
+                for m in methods {
+                    self.visit_stmt(m, rx_name.as_deref());
+                }
+            }
+            Stmt::Property { getter, setter, .. } => {
+                self.visit_block(getter);
+                if let Some((_, set_blk)) = setter {
+                    self.visit_block(set_blk);
+                }
+            }
+            Stmt::Let {
+                name,
+                type_annotation,
+                value,
+                ..
+            }
+            | Stmt::Global {
+                name,
+                type_annotation,
+                value: Some(value),
+                ..
+            } => {
+                if let Some(ann_ty) = type_annotation.as_ref().and_then(Self::extract_type_name)
+                    && let Some(st) = self
+                        .project
+                        .authoring_index
+                        .resolved_catalog
+                        .resolve_struct(&hiraku_schema::StructSchemaRef::from(ann_ty.as_str()))
+                {
+                    self.validate_struct_expr(value, st, None);
+                }
+                let (inferred_ty, actor_id) = self.visit_expr(value);
+                if let Some(ty_name) = type_annotation
+                    .as_ref()
+                    .and_then(Self::extract_type_name)
+                    .or(inferred_ty)
+                {
+                    self.bind_var(name.clone(), ty_name, actor_id);
+                }
+            }
+            Stmt::LetDestructure { names, value, .. } => {
+                let _ = self.visit_expr(value);
+                for (var_name, _) in names {
+                    if let Some(char_id) = self.global_actor_bindings.get(var_name) {
+                        self.bind_var(
+                            var_name.clone(),
+                            "Actor".to_owned(),
+                            Some(char_id.clone()),
+                        );
+                    }
+                }
+            }
+            Stmt::Return {
+                value: Some(value), ..
+            } => {
+                let _ = self.visit_expr(value);
+            }
+            Stmt::Expr(value) => {
+                // Standalone `char("...")` expression statements require a visual character asset,
+                // whereas `let` / `global let` bindings construct reusable dialogue/stage `Actor`
+                // handles that may represent dialogue-only speakers (`dialogue.hks:13-18`).
+                if !self.is_ui_script
+                    && let hiraku_script::ast::ExprKind::Call {
+                        callee,
+                        arguments,
+                        trailing_block: None,
+                        ..
+                    } = &value.kind
+                    && crate::model::command_list::semantic::call_path(callee).as_deref()
+                        == Some("char")
+                    && let Some(first_arg) = arguments.first()
+                    && let Some(static_id) = extract_plain_string_literal(&first_arg.value)
+                {
+                    self.emit_missing_character_if_undefined(static_id, first_arg.value.span.start);
+                }
+                let _ = self.visit_expr(value);
+            }
+            Stmt::Assign { target, value, .. } => {
+                let _ = self.visit_expr(target);
+                let _ = self.visit_expr(value);
+            }
+            Stmt::While {
+                condition, body, ..
+            } => {
+                let _ = self.visit_expr(condition);
+                self.visit_block(body);
+            }
+            _ => {}
+        }
+    }
+
+    fn visit_expr(&mut self, expr: &hiraku_script::ast::Expr) -> (Option<String>, Option<String>) {
+        use hiraku_script::ast::ExprKind;
+        match &expr.kind {
+            ExprKind::Ident(name) => match self.lookup_var(name) {
+                Some((ty, actor_id)) => (Some(ty.clone()), actor_id.clone()),
+                None => (None, None),
+            },
+            ExprKind::TypedStructLiteral { type_name, fields } => {
+                let short = type_name.rsplit('.').next().unwrap_or(type_name);
+                if let Some(st) = self
+                    .project
+                    .authoring_index
+                    .resolved_catalog
+                    .resolve_struct(&hiraku_schema::StructSchemaRef::from(short))
+                {
+                    self.validate_struct_fields(fields, st, None);
+                } else {
+                    for f in fields {
+                        let _ = self.visit_expr(&f.value);
+                    }
+                }
+                (Some(short.to_owned()), None)
+            }
+            ExprKind::StructLiteral(fields) => {
+                for f in fields {
+                    let _ = self.visit_expr(&f.value);
+                }
+                (None, None)
+            }
+            ExprKind::Call {
+                callee,
+                arguments,
+                trailing_block,
+                ..
+            } => self.visit_call(callee, arguments, trailing_block.as_ref()),
+            ExprKind::Member { object, name } | ExprKind::SafeMember { object, name } => {
+                let _ = self.visit_expr(object);
+                if Self::is_module_path_expr(object)
+                    && let Some(char_id) = self.global_actor_bindings.get(name)
+                {
+                    return (Some("Actor".to_owned()), Some(char_id.clone()));
+                }
+                (None, None)
+            }
+            ExprKind::If {
+                condition,
+                then_block,
+                else_block,
+            } => {
+                let _ = self.visit_expr(condition);
+                self.visit_block(then_block);
+                if let Some(eb) = else_block {
+                    self.visit_block(eb);
+                }
+                (None, None)
+            }
+            ExprKind::When { value, arms } => {
+                let _ = self.visit_expr(value);
+                for arm in arms {
+                    self.visit_block(&arm.body);
+                }
+                (None, None)
+            }
+            ExprKind::Lambda { parameters, body } => {
+                self.push_scope();
+                for p in parameters {
+                    if let Some(ty) = p.ty.as_ref().and_then(Self::extract_type_name) {
+                        self.bind_var(p.name.clone(), ty, None);
+                    }
+                }
+                for stmt in &body.statements {
+                    self.visit_stmt(stmt, None);
+                }
+                self.pop_scope();
+                (None, None)
+            }
+            ExprKind::Block(block) => {
+                self.visit_block(block);
+                (None, None)
+            }
+            ExprKind::String {
+                env,
+                interpolations,
+                ..
+            } => {
+                for interp in interpolations {
+                    let _ = self.visit_expr(interp);
+                }
+                for r in env {
+                    let _ = self.visit_expr(&r.value);
+                }
+                (Some("String".into()), None)
+            }
+            ExprKind::UnaryMinus(inner) | ExprKind::Not(inner) | ExprKind::NonNull(inner) => {
+                self.visit_expr(inner)
+            }
+            ExprKind::Cast { value, ty, .. } => {
+                let _ = self.visit_expr(value);
+                (Self::extract_type_name(ty), None)
+            }
+            ExprKind::Elvis { value, fallback } => {
+                let left = self.visit_expr(value);
+                let right = self.visit_expr(fallback);
+                (left.0.or(right.0), left.1.or(right.1))
+            }
+            ExprKind::Binary { left, right, .. } => {
+                let _ = self.visit_expr(left);
+                let _ = self.visit_expr(right);
+                (None, None)
+            }
+            ExprKind::Tuple(items) | ExprKind::List(items) => {
+                for item in items {
+                    let _ = self.visit_expr(item);
+                }
+                (None, None)
+            }
+            _ => (None, None),
+        }
+    }
+
+    fn resolve_user_or_plugin_method(
+        &self,
+        receiver_type: &str,
+        method_name: &str,
+    ) -> Option<&'a hiraku_schema::InvocationSchema> {
+        let catalog = &self.project.authoring_index.resolved_catalog;
+        for dom in [
+            hiraku_schema::ScriptDomain::Ui,
+            hiraku_schema::ScriptDomain::Story,
+        ] {
+            let key = hiraku_schema::CallableKey::method(dom, receiver_type, method_name);
+            for bundle in catalog.project_bundles().iter().chain(catalog.plugin_bundles()) {
+                if let Some(inv) = bundle.invocation(&key) {
+                    return Some(inv);
+                }
+            }
+        }
+        None
+    }
+
+    fn resolve_call_invocation(
+        &mut self,
+        callee: &hiraku_script::ast::Expr,
+    ) -> (Option<&'a hiraku_schema::InvocationSchema>, Option<String>) {
+        use hiraku_script::ast::ExprKind;
+
+        // 1. Check receiver method calls (`char("akari").pose(...)`, `hero.pose(...)`, or `@common.char.hero.pose(...)`).
+        if let ExprKind::Member { object, name } | ExprKind::SafeMember { object, name } =
+            &callee.kind
+        {
+            let is_receiver_expr = match &object.kind {
+                ExprKind::Call { .. } => true,
+                ExprKind::Ident(var_name) => self.lookup_var(var_name).is_some(),
+                ExprKind::Member {
+                    object: inner_obj,
+                    name: field_name,
+                } => {
+                    Self::is_module_path_expr(inner_obj)
+                        && self.global_actor_bindings.contains_key(field_name)
+                }
+                _ => false,
+            };
+            if is_receiver_expr {
+                let (rx_ty, actor_id) = self.visit_expr(object);
+                if let Some(rx) = rx_ty {
+                    let method_inv = if self.is_ui_script {
+                        self.resolve_user_or_plugin_method(&rx, name)
+                    } else {
+                        self.project
+                            .authoring_index
+                            .resolved_catalog
+                            .resolve_method_invocation(self.domain, &rx, name)
+                    };
+                    return (method_inv, actor_id);
+                }
+                return (None, actor_id);
+            }
+        }
+
+        // 2. Top-level, module-qualified, or namespace-qualified call.
+        if let Some(callee_str) = crate::model::command_list::semantic::call_path(callee) {
+            if self.is_ui_script {
+                if let Some(fn_sig) = self
+                    .project
+                    .authoring_index
+                    .functions
+                    .resolve_project_call(self.path, &callee_str)
+                    .or_else(|| {
+                        self.project
+                            .authoring_index
+                            .functions
+                            .resolve_global_export(&callee_str)
+                    })
+                {
+                    return (Some(&fn_sig.schema), None);
+                }
+                let key = crate::model::authoring::call_site_callable_key(
+                    hiraku_schema::ScriptDomain::Ui,
+                    &callee_str,
+                );
+                for bundle in self.project.authoring_index.resolved_catalog.plugin_bundles() {
+                    if let Some(inv) = bundle.invocation(&key) {
+                        return (Some(inv), None);
+                    }
+                }
+                return (None, None);
+            }
+
+            let inv = self
+                .project
+                .authoring_index
+                .resolved_catalog
+                .resolve_invocation_ref(
+                    self.domain,
+                    self.path,
+                    &callee_str,
+                    Some(&self.project.authoring_index),
+                );
+            return (inv, None);
+        }
+
+        let _ = self.visit_expr(callee);
+        (None, None)
+    }
+
+    fn visit_call(
+        &mut self,
+        callee: &hiraku_script::ast::Expr,
+        arguments: &[hiraku_script::ast::Argument],
+        trailing_block: Option<&hiraku_script::ast::Block>,
+    ) -> (Option<String>, Option<String>) {
+        let (inv_opt, mut actor_id) = self.resolve_call_invocation(callee);
+        let mut return_type = None;
+
+        if let Some(inv) = &inv_opt
+            && let Some((paren_args, variant, bound)) =
+                crate::model::authoring::bind_invocation_call(inv, arguments, trailing_block)
+        {
+            return_type = Some(variant.return_type.clone());
+
+            // Capture character ID when `char("akari")` is called.
+            // Constructing an `Actor` handle (`char("...")`, `.alias(...)`, `.clone(...)`) does NOT
+            // require a `*.char.hson` visual descriptor on its own because `Actor` handles also
+            // represent dialogue-only speakers (`rabbit: "Hello"`). Visual character existence is
+            // enforced on standalone `Stmt::Expr(char("..."))`, on any visual/stage `Actor` method
+            // (`Actor` methods other than `alias`, `clone`, `voice`, `colon`), on `Stage::place`,
+            // and on every non-`char` `@:asset(.character)` parameter!
+            let is_builtin_char_ctor = inv.callable.receiver_type.is_none()
+                && inv.callable.module.is_none()
+                && inv.callable.public_name == "char";
+            if is_builtin_char_ctor
+                && let Some(hiraku_script::BoundSlot::Explicit {
+                    source_arg_index, ..
+                }) = bound.slots.first()
+                && let Some(arg) = paren_args.get(*source_arg_index)
+                && let Some(static_id) = extract_plain_string_literal(&arg.value)
+            {
+                actor_id = Some(static_id.to_owned());
+            }
+
+            if inv.callable.receiver_type.as_deref() == Some("Actor")
+                && !matches!(
+                    inv.callable.public_name.as_str(),
+                    "alias" | "clone" | "voice" | "colon"
+                )
+                && let Some(ref cid) = actor_id
+            {
+                self.emit_missing_character_if_undefined(cid, callee.span.start);
+            }
+
+            if inv.callable.receiver_type.as_deref() == Some("Stage")
+                && inv.callable.public_name == "place"
+                && let Some(hiraku_script::BoundSlot::Explicit {
+                    source_arg_index, ..
+                }) = bound.slots.first()
+                && let Some(arg) = paren_args.get(*source_arg_index)
+            {
+                let (_, placed_actor_id) = self.visit_expr(&arg.value);
+                if let Some(cid) = placed_actor_id {
+                    self.emit_missing_character_if_undefined(&cid, arg.value.span.start);
+                }
+            }
+
+            if !is_builtin_char_ctor {
+                for projected in &variant.projections {
+                    match &projected.projection {
+                        hiraku_schema::ArgProjection::Single { param } => {
+                            if let Some(hiraku_script::BoundSlot::Explicit {
+                                source_arg_index, ..
+                            }) = bound.slots.get(param.index())
+                                && let Some(arg) = paren_args.get(*source_arg_index)
+                            {
+                                self.validate_property_expr(
+                                    &projected.property,
+                                    &arg.value,
+                                    actor_id.as_deref(),
+                                );
+                            }
+                        }
+                        hiraku_schema::ArgProjection::RecordExpand { param, schema } => {
+                            if let Some(hiraku_script::BoundSlot::Explicit {
+                                source_arg_index, ..
+                            }) = bound.slots.get(param.index())
+                                && let Some(arg) = paren_args.get(*source_arg_index)
+                                && let Some(st) = self
+                                    .project
+                                    .authoring_index
+                                    .resolved_catalog
+                                    .resolve_struct(schema)
+                            {
+                                self.validate_struct_expr(&arg.value, st, actor_id.as_deref());
+                            }
+                        }
+                        hiraku_schema::ArgProjection::Composite { .. } => {}
+                    }
+                }
+            }
+        }
+
+        for arg in arguments {
+            let _ = self.visit_expr(&arg.value);
+        }
+        if let Some(blk) = trailing_block {
+            self.visit_block(blk);
+        }
+
+        (return_type, actor_id)
+    }
+
+    fn validate_struct_expr(
+        &mut self,
+        expr: &hiraku_script::ast::Expr,
+        schema: &hiraku_schema::StructSchema,
+        actor_id: Option<&str>,
+    ) {
+        use hiraku_script::ast::ExprKind;
+        if let ExprKind::StructLiteral(fields) | ExprKind::TypedStructLiteral { fields, .. } =
+            &expr.kind
+        {
+            self.validate_struct_fields(fields, schema, actor_id);
+        }
+    }
+
+    fn validate_struct_fields(
+        &mut self,
+        fields: &[hiraku_script::ast::MapField],
+        schema: &hiraku_schema::StructSchema,
+        actor_id: Option<&str>,
+    ) {
+        for field in fields {
+            if let Some(field_schema) = schema.field(&field.name) {
+                self.validate_property_expr(&field_schema.property, &field.value, actor_id);
+            }
+        }
+    }
+
+    fn validate_property_expr(
+        &mut self,
+        property: &hiraku_schema::PropertySchema,
+        expr: &hiraku_script::ast::Expr,
+        actor_id: Option<&str>,
+    ) {
+        use hiraku_schema::{
+            AssetKind, CatalogDomain, PropertySubType, ScopedCatalogQuery, ValueDomain,
+        };
+
+        if let ValueDomain::Struct(struct_ref) = &property.domain {
+            if let Some(st) = self
+                .project
+                .authoring_index
+                .resolved_catalog
+                .resolve_struct(struct_ref)
+            {
+                self.validate_struct_expr(expr, st, actor_id);
+            }
+            return;
+        }
+        if let ValueDomain::Optional(inner) = &property.domain {
+            if matches!(expr.kind, hiraku_script::ast::ExprKind::Null) {
+                return;
+            }
+            if !matches!(inner.subtype, PropertySubType::None) {
+                self.validate_property_expr(inner, expr, actor_id);
+                return;
+            }
+        }
+        if let ValueDomain::List { item, .. } = &property.domain
+            && let hiraku_script::ast::ExprKind::List(items) = &expr.kind
+        {
+            for elem in items {
+                self.validate_property_expr(item, elem, actor_id);
+            }
+            return;
+        }
+
+        let Some(raw_id) = extract_plain_string_literal(expr) else {
+            return;
+        };
+        let id = raw_id.trim();
+        if id.is_empty() {
+            return;
+        }
+        let (line, col) = byte_offset_to_line_col(self.source, expr.span.start);
+
+        match &property.subtype {
+            PropertySubType::AssetPath(AssetKind::Texture) => {
+                if self.has_engine_textures && !self.project.assets.has_texture_id(id) {
+                    self.diags.push(EditorDiagnostic::error(
+                        self.path.to_owned(),
+                        Some(line),
+                        Some(col),
+                        format!("texture `{id}` is not defined"),
+                    ));
+                }
+            }
+            PropertySubType::AssetPath(AssetKind::Character)
+            | PropertySubType::CatalogSymbol(CatalogDomain::CharacterId) => {
+                if self.has_engine_characters && !self.project.assets.has_character_id(id) {
+                    self.diags.push(EditorDiagnostic::error(
+                        self.path.to_owned(),
+                        Some(line),
+                        Some(col),
+                        format!("character `{id}` is not defined"),
+                    ));
+                }
+            }
+            PropertySubType::AssetPath(AssetKind::Music) => {
+                if self.has_engine_audio && !self.project.assets.has_audio_id("bgm", id) {
+                    self.diags.push(EditorDiagnostic::error(
+                        self.path.to_owned(),
+                        Some(line),
+                        Some(col),
+                        format!("bgm `{id}` is not defined"),
+                    ));
+                }
+            }
+            PropertySubType::AssetPath(AssetKind::Sfx) => {
+                if self.has_engine_audio && !self.project.assets.has_audio_id("sfx", id) {
+                    self.diags.push(EditorDiagnostic::error(
+                        self.path.to_owned(),
+                        Some(line),
+                        Some(col),
+                        format!("sfx `{id}` is not defined"),
+                    ));
+                }
+            }
+            PropertySubType::AssetPath(AssetKind::Voice) => {
+                if self.has_engine_audio && !self.project.assets.has_audio_id("voice", id) {
+                    self.diags.push(EditorDiagnostic::error(
+                        self.path.to_owned(),
+                        Some(line),
+                        Some(col),
+                        format!("voice `{id}` is not defined"),
+                    ));
+                }
+            }
+            PropertySubType::AssetPath(AssetKind::Movie) => {
+                if self.has_engine_movies && !self.project.assets.has_movie_id(id) {
+                    self.diags.push(EditorDiagnostic::error(
+                        self.path.to_owned(),
+                        Some(line),
+                        Some(col),
+                        format!("movie `{id}` is not defined"),
+                    ));
+                }
+            }
+            PropertySubType::AssetPath(AssetKind::Script) => {
+                let resolved = resolve_relative_script(self.path, id);
+                if !self.project.documents.contains_key(&resolved)
+                    && !self
+                        .project
+                        .documents
+                        .keys()
+                        .any(|k| script_paths_match(k, &resolved))
+                {
+                    self.diags.push(EditorDiagnostic::error(
+                        self.path.to_owned(),
+                        Some(line),
+                        Some(col),
+                        format!("script `{id}` (resolved `{resolved}`) does not exist"),
+                    ));
+                }
+            }
+            PropertySubType::ScopedCatalog(ScopedCatalogQuery::CharacterPose { .. }) => {
+                if self.has_engine_characters
+                    && let Some(cid) = actor_id
+                    && self.project.assets.has_character_id(cid)
+                {
+                    validate_character_pose_diag(
+                        &self.project.assets,
+                        self.preview_catalog,
+                        self.path,
+                        line,
+                        cid,
+                        id,
+                        self.diags,
+                    );
+                }
+            }
+            PropertySubType::ScopedCatalog(ScopedCatalogQuery::CharacterMotion { .. }) => {
+                if self.has_engine_characters
+                    && let Some(cid) = actor_id
+                    && let Some(entry) = self
+                        .project
+                        .assets
+                        .engine_catalog
+                        .characters
+                        .iter()
+                        .find(|c| c.id.eq_ignore_ascii_case(cid))
+                {
+                    let is_builtin_2d_preset = entry.kind == "layered2d"
+                        && matches!(id, "breathe" | "bob" | "sway" | "idle");
+                    if !is_builtin_2d_preset
+                        && !entry.motions.is_empty()
+                        && !entry.motions.iter().any(|m| m == id)
+                    {
+                        self.diags.push(EditorDiagnostic::error(
+                            self.path.to_owned(),
+                            Some(line),
+                            Some(col),
+                            format!("character `{cid}` has no motion named `{id}`"),
+                        ));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn extract_plain_string_literal(expr: &hiraku_script::ast::Expr) -> Option<&str> {
+    match &expr.kind {
+        hiraku_script::ast::ExprKind::String {
+            value,
+            interpolations,
+            ..
+        } if interpolations.is_empty() => Some(value.as_str()),
+        _ => None,
+    }
+}
+
 fn validate_character_pose_diag(
     assets: &AssetCatalogIndex,
     preview_catalog: Option<&hiraku_engine::authoring::AuthoringPreviewCatalog>,
@@ -5747,12 +7685,12 @@ fn validate_character_pose_diag(
 ) {
     if let Some(catalog) = preview_catalog {
         if let Err(err) = catalog.compose_character(char_id, &[pose_name.to_string()]) {
-            out.push(EditorDiagnostic {
-                path: path.to_string(),
-                line: Some(line),
-                column: None,
-                message: err,
-            });
+            out.push(EditorDiagnostic::error(
+                path.to_string(),
+                Some(line),
+                None,
+                err,
+            ));
         }
         return;
     }
@@ -5763,12 +7701,12 @@ fn validate_character_pose_diag(
         .find(|c| c.id == char_id)
         && !ch.poses.iter().any(|p| p == pose_name)
     {
-        out.push(EditorDiagnostic {
-            path: path.to_string(),
-            line: Some(line),
-            column: None,
-            message: format!("character `{char_id}` has no pose named `{pose_name}`"),
-        });
+        out.push(EditorDiagnostic::error(
+            path.to_string(),
+            Some(line),
+            None,
+            format!("character `{char_id}` has no pose named `{pose_name}`"),
+        ));
     }
 }
 
@@ -7406,5 +9344,692 @@ mod tests {
         assert!(!outside.join("deep").exists());
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn diagnostic_severity_preserves_warnings_vs_errors_and_check_evaluates_deny_warnings() {
+        let demo = TempDemoCopy::new();
+        let mut project = EditorProject::load_directory(&demo.0);
+
+        // 1. Inject a genuine HKS syntax warning (`Int??`) + an HIR `@:mustUse` compile warning +
+        //    an unreachable statement warning, with ZERO compile errors or missing assets.
+        let entry_src = project.documents["scripts/entry.hks"].source.clone();
+        let warn_src = format!(
+            "@:mustUse\nstruct GuardToken {{ id: Int }}\nlet repeated_opt: Int?? = null\nGuardToken.{{ id: 1 }}\n{entry_src}\nstory.goto(@route_a.day1)\n\"Hero\": \"Unreachable line\"\n"
+        );
+        project
+            .documents
+            .get_mut("scripts/entry.hks")
+            .unwrap()
+            .apply_new_source(warn_src);
+        project.rebuild_graph();
+        project.run_diagnostics();
+
+        assert_eq!(
+            project.error_count(),
+            0,
+            "script warnings must never be flattened into DiagnosticSeverity::Error: {:?}",
+            project.diagnostics
+        );
+        assert!(
+            project.warning_count() >= 2,
+            "expected script + unreachable warnings, got diagnostics={:?}, warnings={:?}",
+            project.diagnostics,
+            project.warnings
+        );
+        assert!(
+            project
+                .diagnostics
+                .iter()
+                .all(|d| d.severity == DiagnosticSeverity::Warning),
+            "script diagnostics should preserve Warning severity: {:?}",
+            project.diagnostics
+        );
+        assert!(
+            project
+                .diagnostics
+                .iter()
+                .any(|d| d.message.contains("repeated `?`")),
+            "expected HKS SyntaxWarning in project.diagnostics: {:?}",
+            project.diagnostics
+        );
+        assert!(
+            project
+                .diagnostics
+                .iter()
+                .any(|d| d.message.contains("@:mustUse")),
+            "expected HIR CompileWarning in project.diagnostics: {:?}",
+            project.diagnostics
+        );
+
+        // Default `--check` (`deny_warnings = false`): prints warnings and exits 0 (`passed == true`).
+        let default_check = project.evaluate_check(false);
+        assert!(default_check.passed);
+        assert_eq!(default_check.error_count, 0);
+        assert!(default_check.warning_count >= 2);
+        assert!(
+            default_check
+                .formatted_lines
+                .iter()
+                .any(|l| l.starts_with("warning:"))
+        );
+
+        // `--check --deny-warnings` (`deny_warnings = true`): fails (`passed == false`) when `warning_count > 0`!
+        let strict_check = project.evaluate_check(true);
+        assert!(!strict_check.passed);
+        assert_eq!(strict_check.error_count, 0);
+        assert_eq!(strict_check.warning_count, default_check.warning_count);
+
+        // 2. Missing static asset reference -> `DiagnosticSeverity::Error`, failing BOTH `--check` and `--check --deny-warnings`.
+        project
+            .documents
+            .get_mut("scripts/entry.hks")
+            .unwrap()
+            .apply_new_source("bg(\"bg/definitely_missing_texture\")\n".to_string());
+        project.rebuild_graph();
+        project.run_diagnostics();
+        assert!(project.error_count() >= 1);
+        assert!(
+            project.diagnostics.iter().any(|d| {
+                d.severity == DiagnosticSeverity::Error
+                    && d.message.contains("definitely_missing_texture")
+            })
+        );
+        assert!(!project.evaluate_check(false).passed);
+        assert!(!project.evaluate_check(true).passed);
+
+        // 3. Script compile error -> `DiagnosticSeverity::Error`, failing BOTH `--check` and `--check --deny-warnings`.
+        project
+            .documents
+            .get_mut("scripts/entry.hks")
+            .unwrap()
+            .apply_new_source("let bad_num: Int = \"not_an_int\"\n".to_string());
+        project.rebuild_graph();
+        project.run_diagnostics();
+        assert!(project.error_count() >= 1);
+        assert!(
+            project
+                .diagnostics
+                .iter()
+                .any(|d| d.severity == DiagnosticSeverity::Error)
+        );
+        assert!(!project.evaluate_check(false).passed);
+        assert!(!project.evaluate_check(true).passed);
+    }
+
+    #[test]
+    fn edit_plan_and_scrub_transaction_reject_stale_source_generation_without_clobbering_external_edits() {
+        use crate::model::SourcePatch;
+
+        let mut project = EditorProject::load_embedded_demo();
+        let path = "startup.hks".to_string();
+        let initial_src = "\"Hero\": \"Line 0\"\n".to_string();
+        project
+            .documents
+            .insert(path.clone(), ScriptDocument::from_source(path.clone(), initial_src, false));
+        project.open_tabs = vec![path.clone()];
+        project.active_tab = Some(path.clone());
+        project.selected_command = Some(0);
+
+        let base_gen = project.documents[&path].source_generation;
+        let pos = project.documents[&path].source.find("Line 0").unwrap();
+        let stale_plan = EditPlan::new(vec![SourcePatch::replace(pos..pos + 6, "Scrubbed")])
+            .with_expected_generation(base_gen);
+
+        // Start a scrub transaction and apply 1 preview step.
+        let tx_id = "scrub:stale_guard";
+        assert!(project.begin_edit_transaction(&path, tx_id));
+        assert!(project.preview_transaction_source(
+            &path,
+            tx_id,
+            "\"Hero\": \"Preview 1\"\n".to_string(),
+        ));
+
+        // Simulate an external edit modifying the document mid-scrub (bumping `source_generation` outside the transaction).
+        let external_src = "\"Hero\": \"External user edit!\"\n".to_string();
+        project
+            .documents
+            .get_mut(&path)
+            .unwrap()
+            .apply_new_source(external_src.clone());
+        let external_gen = project.documents[&path].source_generation;
+        assert_ne!(external_gen, base_gen);
+
+        // 1. Stale `EditPlan` built against `base_gen` is rejected with `StaleGeneration` without clobbering `external_src`!
+        let err = project
+            .apply_validated_edit_plan(&path, &stale_plan, ())
+            .unwrap_err();
+        assert_eq!(
+            err,
+            EditPlanError::StaleGeneration {
+                expected: base_gen,
+                actual: external_gen,
+            }
+        );
+        assert!(!project.apply_edit_plan_and_save(&stale_plan));
+        assert_eq!(project.documents[&path].source, external_src);
+
+        // 2. Late scrub preview & cancel on the stale transaction MUST NOT clobber `external_src` either!
+        assert!(!project.preview_transaction_source(
+            &path,
+            tx_id,
+            "\"Hero\": \"Late stale scrub\"\n".to_string(),
+        ));
+        assert_eq!(project.documents[&path].source, external_src);
+        assert!(!project.cancel_edit_transaction(&path, tx_id));
+        assert_eq!(project.documents[&path].source, external_src);
+    }
+
+    #[test]
+    fn edit_batch_rolls_back_all_on_failure_and_undoes_cross_document_edits_in_one_step() {
+        use crate::model::SourcePatch;
+
+        let demo = TempDemoCopy::new();
+        let mut project = EditorProject::load_directory(&demo.0);
+
+        let a_path = "startup.hks";
+        let b_path = "scripts/entry.hks";
+        let a_orig = "\"Hero\": \"Alpha 0\"\n\"Hero\": \"Alpha 1\"\n".to_string();
+        let b_orig = "\"Hero\": \"Beta 0\"\n".to_string();
+        project.documents.insert(
+            a_path.to_string(),
+            ScriptDocument::from_source(a_path.to_string(), a_orig.clone(), false),
+        );
+        project.documents.insert(
+            b_path.to_string(),
+            ScriptDocument::from_source(b_path.to_string(), b_orig.clone(), false),
+        );
+
+        let settings_disk = fs::read_to_string(project.root.join("settings.hson")).unwrap();
+        let a_gen = project.documents[a_path].source_generation;
+        let b_gen = project.documents[b_path].source_generation;
+
+        // 1. All-or-nothing rollback when document 3 (`settings.hson`) fails domain validation
+        //    (`canvasSize: (0, 1080)` violates positive canvas dimensions) or a postcondition fails!
+        let a_pos0 = a_orig.find("Alpha 0").unwrap();
+        let b_pos0 = b_orig.find("Beta 0").unwrap();
+        let canvas_pos = settings_disk
+            .find("(1920, 1080)")
+            .or_else(|| settings_disk.find("(1280, 720)"))
+            .expect("canvasSize tuple in settings.hson");
+        let canvas_len = settings_disk[canvas_pos..].find(')').unwrap() + 1;
+
+        let failing_batch = EditBatch::new()
+            .with_label("Invalid Cross-Doc Batch")
+            .add(
+                a_path,
+                EditPlan::new(vec![SourcePatch::replace(a_pos0..a_pos0 + 7, "Alpha X")])
+                    .with_expected_generation(a_gen),
+            )
+            .add(
+                b_path,
+                EditPlan::new(vec![SourcePatch::replace(b_pos0..b_pos0 + 6, "Beta X")])
+                    .with_expected_generation(b_gen),
+            )
+            .add(
+                "settings.hson",
+                EditPlan::new(vec![SourcePatch::replace(
+                    canvas_pos..canvas_pos + canvas_len,
+                    "(0, 1080)",
+                )])
+                .for_hson(),
+            );
+
+        let batch_err = project.apply_atomic_edit_batch(failing_batch).unwrap_err();
+        assert!(matches!(
+            batch_err,
+            EditBatchError::DomainValidationFailed { ref doc_path, .. } if doc_path == "settings.hson"
+        ));
+        // Zero mutation across ALL documents, generations, dirty flags, undo stacks, and disk!
+        assert_eq!(project.documents[a_path].source, a_orig);
+        assert_eq!(project.documents[b_path].source, b_orig);
+        assert_eq!(project.documents[a_path].source_generation, a_gen);
+        assert_eq!(project.documents[b_path].source_generation, b_gen);
+        assert!(project.documents[a_path].undo_stack.is_empty());
+        assert!(project.documents[b_path].undo_stack.is_empty());
+        assert!(!project.has_dirty_documents());
+
+        // 2. Valid multi-selection + cross-document batch (`startup.hks` x2 edits + `scripts/entry.hks` + `settings.hson`):
+        //    commits atomically, updates derived `project.canvas_size` in memory without writing to disk,
+        //    and reverts ALL THREE documents in ONE single `Cmd+Z` (`undo_active`) step!
+        let a_pos1 = a_orig.find("Alpha 1").unwrap();
+        let valid_batch = EditBatch::new()
+            .with_label("Multi-Select Cross-Doc Edit")
+            .add(
+                a_path,
+                EditPlan::new(vec![SourcePatch::replace(
+                    a_pos0..a_pos0 + 7,
+                    "Alpha Updated 0",
+                )])
+                .with_expected_generation(a_gen),
+            )
+            .add_with_postcondition(
+                a_path,
+                EditPlan::new(vec![SourcePatch::replace(
+                    a_pos1..a_pos1 + 7,
+                    "Alpha Updated 1",
+                )])
+                .with_expected_generation(a_gen),
+                |_orig, patched| {
+                    if patched.contains("Alpha Updated 0") && patched.contains("Alpha Updated 1") {
+                        Ok(())
+                    } else {
+                        Err("expected both multi-selected edits in startup.hks".into())
+                    }
+                },
+            )
+            .add(
+                b_path,
+                EditPlan::new(vec![SourcePatch::replace(
+                    b_pos0..b_pos0 + 6,
+                    "Beta Updated",
+                )])
+                .with_expected_generation(b_gen),
+            )
+            .add(
+                "settings.hson",
+                EditPlan::new(vec![SourcePatch::replace(
+                    canvas_pos..canvas_pos + canvas_len,
+                    "(2560, 1440)",
+                )])
+                .for_hson(),
+            );
+
+        let targets = project
+            .apply_atomic_edit_batch(valid_batch)
+            .expect("atomic batch should succeed");
+        assert_eq!(targets.len(), 3);
+        assert_eq!(
+            project.documents[a_path].source,
+            "\"Hero\": \"Alpha Updated 0\"\n\"Hero\": \"Alpha Updated 1\"\n"
+        );
+        assert_eq!(project.documents[a_path].undo_stack.len(), 1);
+        assert_eq!(
+            project.documents[b_path].source,
+            "\"Hero\": \"Beta Updated\"\n"
+        );
+        assert_eq!(project.canvas_size, (2560, 1440));
+        // Disk `settings.hson` MUST remain untouched until explicit `save_all_dirty`!
+        assert_eq!(
+            fs::read_to_string(project.root.join("settings.hson")).unwrap(),
+            settings_disk
+        );
+
+        // ONE `Cmd+Z` (`undo_active_with_target`) reverts `startup.hks`, `scripts/entry.hks`, AND `settings.hson` + `canvas_size`!
+        let undone = project.undo_active_with_target().expect("batch undo");
+        assert!(matches!(undone, UndoTargetDoc::Batch(ref items) if items.len() == 3));
+        assert_eq!(project.documents[a_path].source, a_orig);
+        assert_eq!(project.documents[b_path].source, b_orig);
+        assert_eq!(project.read_hson_text("settings.hson").unwrap(), settings_disk);
+        assert_ne!(project.canvas_size, (2560, 1440));
+        assert!(!project.has_dirty_documents());
+
+        // ONE `Cmd+Shift+Z` (`redo_active_with_target`) restores all 3 documents and derived `canvas_size`!
+        let redone = project.redo_active_with_target().expect("batch redo");
+        assert!(matches!(redone, UndoTargetDoc::Batch(ref items) if items.len() == 3));
+        assert_eq!(
+            project.documents[a_path].source,
+            "\"Hero\": \"Alpha Updated 0\"\n\"Hero\": \"Alpha Updated 1\"\n"
+        );
+        assert_eq!(
+            project.documents[b_path].source,
+            "\"Hero\": \"Beta Updated\"\n"
+        );
+        assert_eq!(project.canvas_size, (2560, 1440));
+    }
+
+    #[test]
+    fn hson_transactions_refresh_derived_settings_and_character_catalog_without_premature_disk_write_and_preserve_80_undo() {
+        let tmp = std::env::temp_dir().join(format!(
+            "hiraku_hson_tx_overlay_test_{}_{}",
+            std::process::id(),
+            alloc_project_session_id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let ws =
+            super::super::workspace::scaffold_new_project(&tmp, "OverlayTxGame", (1920, 1080))
+                .expect("scaffold");
+        let assets_dir = ws.join("project");
+
+        // Create an on-disk character `characters/Akari.char.hson` with pose `"Default"`.
+        let tex_dir = assets_dir.join("textures/characters");
+        fs::create_dir_all(&tex_dir).unwrap();
+        fs::write(tex_dir.join("Akari.png"), b"").unwrap();
+        fs::write(
+            tex_dir.join("akari.texture.hson"),
+            ".{\n    image: \"Akari.png\",\n    regions: .{\n        \"akari/base\": (0, 0, 1, 1),\n        \"akari/smile\": (0, 0, 1, 1),\n    },\n}\n",
+        )
+        .unwrap();
+        let char_rel = "characters/Akari.char.hson";
+        let char_full = assets_dir.join(char_rel);
+        let char_disk = ".{\n    name: \"akari\",\n    slots: [\"body\"],\n    parts: .{\n        \"base\": .{ texture: \"akari/base\", slot: \"body\", offset: (0, 0), layer: 1 },\n        \"smile\": .{ texture: \"akari/smile\", slot: \"body\", offset: (0, 0), layer: 1 },\n    },\n    expressions: .{\n        \"Default\": .{ parts: [\"base\"] },\n    },\n    basis: [\"Default\"],\n}\n";
+        fs::write(&char_full, char_disk).unwrap();
+
+        let settings_full = assets_dir.join("settings.hson");
+        let settings_disk = fs::read_to_string(&settings_full).unwrap();
+
+        let mut project = EditorProject::load_directory(&ws);
+        assert_eq!(project.canvas_size, (1920, 1080));
+        assert_eq!(project.blend_space, hiraku_engine::BlendSpace::Linear);
+        assert!(project.assets.has_character_id("akari"));
+
+        // 1. Seed 80 Undo entries on `settings.hson`, scrub 25 preview steps (`canvasSize` + `blendSpace: .srgb`),
+        //    and cancel -> derived `canvas_size` & `blend_space` revert to `(1920, 1080)` / `Linear`,
+        //    disk file is untouched, and ZERO of the 80 Undo entries are evicted!
+        let _ = project.ensure_hson_document_loaded("settings.hson").unwrap();
+        {
+            let hdoc = project.hson_documents.get_mut("settings.hson").unwrap();
+            for i in 0..MAX_DOCUMENT_UNDO_ENTRIES {
+                hdoc.undo_stack
+                    .push(format!(".{{ name: \"History {i}\", canvasSize: (1920, 1080) }}\n"));
+            }
+            assert_eq!(hdoc.undo_stack.len(), 80);
+        }
+
+        let tx_cancel = "settings:scrub_cancel";
+        assert!(project.begin_edit_transaction("settings.hson", tx_cancel));
+        for step in 1..=25u32 {
+            let w = 1280 + step * 16;
+            let preview_hson = format!(
+                ".{{\n    name: \"OverlayTxGame\",\n    startup: \"startup.hks\",\n    canvasSize: ({w}, 720),\n    blendSpace: .srgb,\n}}\n"
+            );
+            assert!(project.preview_transaction_source("settings.hson", tx_cancel, preview_hson));
+            assert_eq!(project.canvas_size, (w, 720));
+            assert_eq!(project.blend_space, hiraku_engine::BlendSpace::Srgb);
+            assert_eq!(
+                project.hson_document("settings.hson").unwrap().undo_stack.len(),
+                80
+            );
+            assert_eq!(
+                project.hson_document("settings.hson").unwrap().undo_stack[0],
+                ".{ name: \"History 0\", canvasSize: (1920, 1080) }\n"
+            );
+        }
+        assert!(project.cancel_edit_transaction("settings.hson", tx_cancel));
+        assert_eq!(project.canvas_size, (1920, 1080));
+        assert_eq!(project.blend_space, hiraku_engine::BlendSpace::Linear);
+        assert!(!project.hson_document("settings.hson").unwrap().dirty);
+        assert_eq!(
+            project.hson_document("settings.hson").unwrap().undo_stack.len(),
+            80
+        );
+        assert_eq!(
+            project.hson_document("settings.hson").unwrap().undo_stack[0],
+            ".{ name: \"History 0\", canvasSize: (1920, 1080) }\n"
+        );
+        assert_eq!(fs::read_to_string(&settings_full).unwrap(), settings_disk);
+
+        // 2. Commit a `settings.hson` transaction + a `characters/Akari.char.hson` transaction adding pose `"Happy"`:
+        //    derived `canvas_size`, `blend_space`, and character catalog poses update immediately in memory,
+        //    `undo_hson` / `redo_hson` toggle derived state cleanly, and disk stays untouched until `save_all_dirty()`!
+        let settings_committed = ".{\n    name: \"OverlayTxGame\",\n    startup: \"startup.hks\",\n    canvasSize: (2560, 1440),\n    blendSpace: .srgb,\n}\n";
+        let tx_commit = "settings:scrub_commit";
+        assert!(project.begin_edit_transaction("settings.hson", tx_commit));
+        assert!(project.preview_transaction_source(
+            "settings.hson",
+            tx_commit,
+            settings_committed.to_string(),
+        ));
+        assert!(project.commit_edit_transaction("settings.hson", tx_commit));
+        assert_eq!(project.canvas_size, (2560, 1440));
+        assert_eq!(project.blend_space, hiraku_engine::BlendSpace::Srgb);
+        assert_eq!(fs::read_to_string(&settings_full).unwrap(), settings_disk);
+
+        let char_with_happy = char_disk.replace(
+            "\"Default\": .{ parts: [\"base\"] },",
+            "\"Default\": .{ parts: [\"base\"] },\n        \"Happy\": .{ parts: [\"smile\"] },",
+        );
+        let char_tx = "char:add_pose";
+        assert!(project.begin_edit_transaction(char_rel, char_tx));
+        assert!(project.preview_transaction_source(char_rel, char_tx, char_with_happy.clone()));
+        assert!(project.commit_edit_transaction(char_rel, char_tx));
+
+        let has_happy_pose = |p: &EditorProject| {
+            p.assets
+                .engine_catalog
+                .characters
+                .iter()
+                .find(|c| c.id == "akari")
+                .is_some_and(|c| c.poses.iter().any(|pose| pose == "Happy"))
+        };
+        assert!(has_happy_pose(&project));
+        assert_eq!(fs::read_to_string(&char_full).unwrap(), char_disk);
+
+        // `undo_hson` reverts derived character poses and settings without touching disk!
+        assert!(project.undo_hson(char_rel));
+        assert!(!has_happy_pose(&project));
+        assert!(project.undo_hson("settings.hson"));
+        assert_eq!(project.canvas_size, (1920, 1080));
+        assert_eq!(project.blend_space, hiraku_engine::BlendSpace::Linear);
+
+        // `redo_hson` restores derived state, and explicit `save_all_dirty()` finally flushes to disk!
+        assert!(project.redo_hson("settings.hson"));
+        assert!(project.redo_hson(char_rel));
+        assert_eq!(project.canvas_size, (2560, 1440));
+        assert_eq!(project.blend_space, hiraku_engine::BlendSpace::Srgb);
+        assert!(has_happy_pose(&project));
+        assert_eq!(fs::read_to_string(&settings_full).unwrap(), settings_disk);
+        assert_eq!(fs::read_to_string(&char_full).unwrap(), char_disk);
+
+        let saved = project.save_all_dirty().expect("save_all_dirty");
+        assert!(saved >= 2);
+        assert_eq!(fs::read_to_string(&settings_full).unwrap(), settings_committed);
+        assert_eq!(fs::read_to_string(&char_full).unwrap(), char_with_happy);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn level1_authoring_contract_diagnostics_emit_error_vs_warning_and_check_user_asset_schemas() {
+        let mut project = EditorProject::load_embedded_demo();
+        project.assets.engine_catalog.sfx.push(
+            hiraku_engine::authoring::ProjectAssetEntry {
+                id: "sfx/click".into(),
+                source_path: "audio/sfx/click.wav".into(),
+            },
+        );
+        project.assets.rebuild_lookup_indices();
+        let valid_sfx = "sfx/click".to_string();
+
+        project.documents.insert(
+            "fx_lib.hks".to_string(),
+            ScriptDocument::from_source(
+                "fx_lib.hks".to_string(),
+                r#"
+/// Custom bloom flash with authoring hard range `0.0..=2.0` and soft range `0.0..=1.0`.
+global fn flashBloom(
+    @:range(0.0, 2.0, soft: (0.0, 1.0), step: 0.05) intensity: Float = 0.5,
+) {
+}
+
+/// Custom SFX helper using `@:asset(.sfx)` after an optional gain param.
+global fn playStinger(
+    gain: Float = 1.0,
+    @:asset(.sfx) cue: String = "sfx/click",
+) {
+}
+"#
+                .to_string(),
+                false,
+            ),
+        );
+
+        // Case 1: Authoring `hard` range exceedance (`flashBloom(3.5)` > `2.0`) + dynamic
+        // expression (`flashBloom(dynFactor * 5.0)`) + valid `@:asset(.sfx)` named call:
+        // - `flashBloom(3.5)` MUST emit `DiagnosticSeverity::Warning` (NOT `Error`!) so `--check`
+        //   without `--deny-warnings` passes with 0 errors (`evaluate_check(false).passed`);
+        // - `flashBloom(dynFactor * 5.0)` MUST stay completely silent (zero false positives).
+        project.documents.insert(
+            "lint_check.hks".to_string(),
+            ScriptDocument::from_source(
+                "lint_check.hks".to_string(),
+                format!(
+                    "let dynFactor = 1.2\n@fx_lib.flashBloom(3.5)\n@fx_lib.flashBloom(dynFactor * 5.0)\n@fx_lib.playStinger(cue: \"{valid_sfx}\")\n"
+                ),
+                false,
+            ),
+        );
+        project.run_diagnostics();
+
+        let lint_diags: Vec<_> = project
+            .diagnostics
+            .iter()
+            .filter(|d| d.path == "lint_check.hks")
+            .collect();
+        assert_eq!(
+            lint_diags.len(),
+            1,
+            "expected exactly 1 warning on `flashBloom(3.5)` and 0 on dynamic or valid SFX call, got: {lint_diags:?}"
+        );
+        assert_eq!(lint_diags[0].severity, DiagnosticSeverity::Warning);
+        assert_eq!(lint_diags[0].line, Some(2));
+        assert!(
+            project.evaluate_check(false).passed,
+            "expected 0 errors across project, got: {:?}",
+            project.diagnostics
+        );
+        assert!(!project.evaluate_check(true).passed);
+
+        // Case 2: Engine `runtime_contract` violation (`bg(...).tint(300, 0, 0, 255)` > 255) AND
+        // missing asset in out-of-order named call `@fx_lib.playStinger(cue: "sfx/missing_999", gain: 0.5)`:
+        // BOTH must emit `DiagnosticSeverity::Error`!
+        let valid_bg = project
+            .assets
+            .default_background_id()
+            .unwrap_or_else(|| "bg/default".to_string());
+        project.documents.insert(
+            "lint_check.hks".to_string(),
+            ScriptDocument::from_source(
+                "lint_check.hks".to_string(),
+                format!(
+                    "bg(\"{valid_bg}\").tint(300, 0, 0, 255)\n@fx_lib.playStinger(cue: \"sfx/missing_999\")\n"
+                ),
+                false,
+            ),
+        );
+        project.run_diagnostics();
+
+        let errors: Vec<_> = project
+            .diagnostics
+            .iter()
+            .filter(|d| d.path == "lint_check.hks" && d.severity == DiagnosticSeverity::Error)
+            .collect();
+        assert!(
+            errors.iter().any(|d| d.line == Some(1)),
+            "expected runtime_contract Error on `.tint(300, ...)` at line 1, got: {errors:?}"
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|d| d.line == Some(2) && d.message.contains("sfx/missing_999")),
+            "expected schema-driven `@:asset(.sfx)` missing-asset Error on named `cue:` at line 2, got: {errors:?}"
+        );
+        assert!(!project.evaluate_check(false).passed);
+    }
+
+    #[test]
+    fn dialogue_only_actor_handles_pass_diagnostics_while_staged_actors_and_custom_character_assets_require_definition() {
+        let mut project = EditorProject::load_embedded_demo();
+
+        // 1. Dialogue-only speaker `Actor` handles (`let` / `global let` + `.alias(...)` / `.clone(...)`
+        //    + `speaker: "Hello"` dialogue) MUST emit 0 errors even without a `*.char.hson` file!
+        project.documents.insert(
+            "common/char.hks".to_string(),
+            ScriptDocument::from_source(
+                "common/char.hks".to_string(),
+                r#"
+global let femaleVoice: Actor = char("女性的声音")
+global let rabbit = char("rabbit")
+global let rabbitFront = char("rabbit").alias("rabbit-front")
+global let rabbitClone = rabbit.clone("rabbit-2")
+"#
+                .to_string(),
+                false,
+            ),
+        );
+        project.documents.insert(
+            "dialogue_scene.hks".to_string(),
+            ScriptDocument::from_source(
+                "dialogue_scene.hks".to_string(),
+                r#"
+let .{ femaleVoice, rabbit, rabbitFront } = @common.char
+let localSpeaker = char("路人甲")
+femaleVoice: "……听得见吗？"
+rabbit: "Hello!"
+rabbitFront: "Over here!"
+localSpeaker: "Passing by!"
+"#
+                .to_string(),
+                false,
+            ),
+        );
+        project.run_diagnostics();
+        let speaker_diags: Vec<_> = project
+            .diagnostics
+            .iter()
+            .filter(|d| d.path == "common/char.hks" || d.path == "dialogue_scene.hks")
+            .collect();
+        assert!(
+            speaker_diags.is_empty(),
+            "dialogue-only `Actor` handles (`char(...)`, `.alias(...)`, `.clone(...)`, `actor: \"...\"`) must emit 0 diagnostics, got: {speaker_diags:?}"
+        );
+        assert!(project.evaluate_check(false).passed);
+
+        // 2. Standalone `char("missing_bare")`, staged `char("missing_inline").show()`, staged
+        //    dialogue-only handle `rabbit.show()` / `rabbitFront.at(.center)`, AND explicit user
+        //    `@:asset(.character)` functions MUST emit `character '...' is not defined` Errors!
+        project.documents.insert(
+            "bio_helpers.hks".to_string(),
+            ScriptDocument::from_source(
+                "bio_helpers.hks".to_string(),
+                "global fn openCharacterBio(@:asset(.character) charId: String) {}\n".to_string(),
+                false,
+            ),
+        );
+        project.documents.insert(
+            "dialogue_scene.hks".to_string(),
+            ScriptDocument::from_source(
+                "dialogue_scene.hks".to_string(),
+                r#"
+let .{ rabbit, rabbitFront } = @common.char
+char("missing_bare")
+char("missing_inline").show()
+rabbit.show()
+rabbitFront.at(.center)
+@bio_helpers.openCharacterBio("missing_bio_char")
+"#
+                .to_string(),
+                false,
+            ),
+        );
+        project.run_diagnostics();
+
+        let staged_errors: Vec<_> = project
+            .diagnostics
+            .iter()
+            .filter(|d| d.path == "dialogue_scene.hks" && d.severity == DiagnosticSeverity::Error)
+            .collect();
+        for expected_missing in [
+            "character `missing_bare` is not defined",
+            "character `missing_inline` is not defined",
+            "character `rabbit` is not defined",
+            "character `missing_bio_char` is not defined",
+        ] {
+            assert!(
+                staged_errors
+                    .iter()
+                    .any(|d| d.message.contains(expected_missing)),
+                "expected `{expected_missing}` in {staged_errors:?}"
+            );
+        }
+        let rabbit_err_count = staged_errors
+            .iter()
+            .filter(|d| d.message.contains("character `rabbit` is not defined"))
+            .count();
+        assert_eq!(
+            rabbit_err_count, 2,
+            "both `rabbit.show()` and `rabbitFront.at(.center)` must report undefined `rabbit`, got: {staged_errors:?}"
+        );
     }
 }

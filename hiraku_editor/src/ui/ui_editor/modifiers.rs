@@ -1,272 +1,1634 @@
-use super::actions::ON_CHANGE_PRESETS;
-use super::components::{
-    AddUiModifierChip, QuickModifierPresetChip, RemoveUiModifierBtn, UiModifierColorChannelInput,
-    UiModifierColorSwatch, UiModifierScalarInput, UiModifierValueInput, UiToggleModifierRawModeBtn,
-};
-use super::inspector::{init_seeded_input, spawn_section_title};
-use super::state::{UiEditorState, apply_ui_source_edit, quick_hash};
-use crate::layout::Tooltip;
-use crate::model::EditorProject;
-use crate::model::ui_document::{
-    UiModifierCategory, parse_ui_document_entry, remove_widget_modifier_at, ui_modifier_catalog,
-    ui_modifier_spec, upsert_widget_modifier, upsert_widget_modifier_at,
-};
-use crate::theme::colors;
-use crate::ui::widgets::{
-    ColorPanelCancelled, ColorPanelChange, ColorPanelPopover, FieldSync, NumberConstraints,
-    OverlayDismissReason, OverlayDismissed, PetalsColorPanelProps, PetalsColorSwatchProps,
-    PetalsScalarInputProps, ScalarDraftChanged, ScalarEditCancelled, ScalarValueChange,
-    SegmentOption, SegmentSelected, dismiss_overlay, parse_scalar_text, should_emit_text_edit,
-    spawn_color_panel_popover, spawn_color_swatch, spawn_scalar_input, spawn_segmented_chips,
-    sync_color_swatch, sync_scalar_input, validate_number_raw,
-};
+//! Schema-driven UI Widget & Modifier Universal Inspector integration (`SchemaDomain::Ui`).
+//!
+//! Connects UI Editor widget & fluent modifier inspection directly to:
+//! - `crate::model::ui_document::ui_universal_schema_bundle()` (`universal_schema_bundle(ScriptDomain::Ui)`),
+//! - `crate::model::universal_inspector::{PropertySession, HksSourceBackend}`, and
+//! - `crate::ui::universal_inspector::{StatementFrame, InvocationInspector, PropertyRowShell, PropertyDrawerRegistry}`
+//! (Astra Architecture Review §6.1, §7.3, §8, §9.2, §12 Phase 5).
+
+use std::collections::HashMap;
+
 use bevy::feathers::constants::fonts;
 use bevy::input_focus::InputFocus;
 use bevy::picking::cursor::EntityCursor;
 use bevy::prelude::*;
 use bevy::text::{EditableText, FontSourceTemplate, TextEditChange};
-use bevy::ui_widgets::Activate;
+use bevy::ui::InteractionDisabled;
 use bevy::window::SystemCursorIcon;
-use hiraku_petals::{PetalsTextInput, PetalsTextInputContainer};
-use std::collections::HashSet;
+use hiraku_petals::{
+    PetalsColorSwatchState, PetalsTextInput, PetalsTextInputContainer, sync_color_swatch_with_driver,
+};
+use hiraku_schema::{
+    ArgProjection, CallableKey, ColorEncoding, ExpressionMode, FluentCardinality, InvocationSchema,
+    InvocationVariantSchema, NumericPolicy, NumericRange, ParameterOmission, PluginSchemaBundle,
+    PropertyLiteral, PropertySchema, ScriptDomain, SignatureKey, ValueDomain,
+};
+use hiraku_script::{
+    CallParamSpec, CallShapeSignature, ConstValue, Expr, ExprKind, ParameterOmission as CallOmission,
+    Span, Stmt, bind_call_shape,
+    cst::{SyntaxToken, SyntaxTree},
+    lex::TokenKind,
+    split_call_arguments,
+};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum UiScrubKey {
-    Modifier(usize),
-    InspectorField(super::components::UiFieldKind),
+use super::actions::ON_CHANGE_PRESETS;
+use super::components::{
+    AddUiModifierChip, QuickModifierPresetChip, RemoveUiModifierBtn, UiModifierValueInput,
+};
+use super::inspector::spawn_section_title;
+use super::state::{UiEditorState, apply_ui_source_edit, quick_hash};
+use crate::layout::Tooltip;
+use crate::model::EditorProject;
+use crate::model::command_list::{EditPlan, SourcePatch};
+use crate::model::ui_document::{
+    UiModuleOutline, UiWidgetKind, UiWidgetNode, encode_hks_ui_string_literal,
+    harvest_ui_document_schema_bundle, hash_ui_document_schema_surface, parse_ui_document_entry,
+    remove_widget_modifier_at, ui_modifier_applies_to_widget, ui_modifier_catalog,
+    ui_modifier_color_encoding, ui_modifier_numeric_policy, ui_modifier_requires_trailing_block,
+    ui_modifier_spec, ui_universal_schema_bundle, ui_widget_invocation_schema,
+    upsert_widget_modifier, upsert_widget_modifier_at,
+};
+use crate::model::universal_inspector::{
+    ChannelEdit, ChannelMask, EditAnchor, InteractionToken, LeafWrite, PathSegment, Presence,
+    PropertyAddress, PropertyPath, PropertySession, ReadValue, TargetId,
+};
+use crate::theme::colors;
+use crate::ui::universal_inspector::{
+    ExecutionContractSpec, SchemaCatalog, StatementFrameSpec, UniversalAddModifierRequested,
+    UniversalCatalogResolver, UniversalFormState, UniversalJumpToSourceRequested,
+    UniversalOverloadSelected, UniversalPropertyAction, UniversalPropertyEdited,
+    UniversalStatementAction, UniversalStatementActionRequested, build_invocation_inspector_spec,
+    default_literal_for_schema, is_universal_row_active, mount_or_reconcile_invocation_inspector,
+    mount_or_reconcile_statement_frame,
+};
+use crate::ui::widgets::{FieldSync, QuickPickActivated, should_emit_text_edit};
+
+/// Returns the `ScriptDomain::Ui` [`ColorEncoding`] (specifically `ColorEncoding::Float01` for
+/// `.surface`, `.hoveredSurface`, `.color`, `.overlay`, `.tint`) directly from
+/// `universal_schema_bundle(ScriptDomain::Ui)`, with zero hardcoded method-name tables.
+pub fn ui_color_encoding_for_modifier(method: &str) -> Option<ColorEncoding> {
+    ui_modifier_color_encoding(method)
 }
 
-/// Shared state for UI Editor per-modifier `fx` raw expression mode toggles.
-#[derive(Resource, Default)]
-pub(super) struct UiModifierEditState {
-    /// `(doc_path, widget_id, modifier_index)` explicitly switched to raw HKS expression editing.
-    pub(super) raw_mode_overrides: HashSet<(String, usize, usize)>,
+/// Returns the authoritative [`NumericPolicy`] (soft/hard [`NumericRange`] + optional
+/// `NumericContract`) for `method` directly from `universal_schema_bundle(ScriptDomain::Ui)`.
+pub fn ui_numeric_policy_for_modifier(method: &str) -> Option<NumericPolicy> {
+    ui_modifier_numeric_policy(method)
 }
 
-fn ui_scrub_transaction_id(widget_id: usize, key: &UiScrubKey) -> String {
-    match key {
-        UiScrubKey::Modifier(idx) => format!("ui_mod:{widget_id}:{idx}"),
-        UiScrubKey::InspectorField(kind) => format!("ui_field:{widget_id}:{kind:?}"),
+/// Returns the authoring soft/hard [`NumericRange`] for `method` from `SchemaDomain::Ui`.
+pub fn ui_numeric_range_for_modifier(method: &str) -> Option<NumericRange> {
+    ui_numeric_policy_for_modifier(method).map(|p| p.authoring)
+}
+
+#[derive(Clone, Debug)]
+struct PromotedEnumScrub {
+    parent_address: PropertyAddress,
+    parent_schema: PropertySchema,
+    variant: String,
+    payload: Vec<PropertyLiteral>,
+}
+
+/// Persistent Layer-2 [`PropertySession`] state backing the UI Editor Inspector.
+#[derive(Resource)]
+pub(crate) struct UiEditorInspectorSession {
+    pub(crate) session: PropertySession,
+    /// Explicit overload choices keyed by `(doc_path, anchor_start)` ->
+    /// `((head_arg_count, has_trailing_block), SignatureKey)`, validated against the current
+    /// parsed AST call shape so Undo/external source edits never display a stale signature.
+    pub(crate) selected_overloads: HashMap<(String, usize), ((usize, bool), SignatureKey)>,
+    /// Immutable `EditAnchor` captured at the exact moment each `InteractionToken` was minted.
+    pub(crate) token_anchors: HashMap<InteractionToken, EditAnchor>,
+    /// Effective `PropertyAddress` of any in-flight live scrub so `CancelScrub` validates both
+    /// `InteractionToken` and target address ownership.
+    pub(crate) active_scrub_address: Option<PropertyAddress>,
+    synced_doc_key: Option<(String, u64)>,
+    synced_catalog_key: Option<(usize, u64)>,
+    promoted_enum_scrub: Option<PromotedEnumScrub>,
+}
+
+impl Default for UiEditorInspectorSession {
+    fn default() -> Self {
+        Self {
+            session: PropertySession::new()
+                .with_schema_bundles(vec![ui_universal_schema_bundle().clone()]),
+            selected_overloads: HashMap::new(),
+            token_anchors: HashMap::new(),
+            active_scrub_address: None,
+            synced_doc_key: None,
+            synced_catalog_key: None,
+            promoted_enum_scrub: None,
+        }
     }
 }
 
-#[derive(Component, Clone, Copy)]
-struct ActiveUiModifierColorPopover {
-    swatch: Entity,
-    modifier_index: usize,
-    has_alpha: bool,
+impl UiEditorInspectorSession {
+    /// Refreshes the active UI `.hks` document's harvested helper/function/struct schemas whenever
+    /// top-level declarations, `///` doc comments, `@:...` authoring attributes, or `= const`
+    /// defaults change — while ignoring function body statement edits so `session.form_generation()`
+    /// stays completely stable across widget property & modifier scrubs!
+    pub(crate) fn sync_document_schemas(
+        &mut self,
+        doc_path: &str,
+        source: &str,
+        outline: &UiModuleOutline,
+    ) {
+        let sig_hash = hash_ui_document_schema_surface(source, outline);
+        let key = (doc_path.to_owned(), sig_hash);
+        if self.synced_doc_key.as_ref() == Some(&key) {
+            return;
+        }
+
+        let mut base = ui_universal_schema_bundle().clone();
+        // Alias `"scroll"` -> `"scrollable"` so legacy `scroll { ... }` widgets resolve directly
+        // in `HksSourceBackend` without special cases.
+        let scroll_key = CallableKey::global(ScriptDomain::Ui, "scroll");
+        if base.invocation(&scroll_key).is_none()
+            && let Some(scrollable) = base
+                .invocation(&CallableKey::global(ScriptDomain::Ui, "scrollable"))
+                .cloned()
+        {
+            let mut alias = scrollable;
+            alias.callable = scroll_key;
+            base.invocations.push(alias);
+        }
+
+        let doc_bundle = harvest_ui_document_schema_bundle(source, outline);
+        self.session.set_schema_bundles(vec![base, doc_bundle]);
+        self.token_anchors.clear();
+        self.synced_doc_key = Some(key);
+    }
+
+    pub(crate) fn sync_catalog_resolver(&mut self, world: &mut World, project: &EditorProject) {
+        let asset_sig = project.assets.engine_catalog.textures.len()
+            ^ (project.assets.fonts.len() << 16)
+            ^ (project.assets.engine_catalog.sfx.len() << 24);
+        let key = (asset_sig, project.authoring_index.index_generation);
+        if self.synced_catalog_key == Some(key) {
+            return;
+        }
+        let resolver = UniversalCatalogResolver::from_editor_project(project);
+        world.insert_resource(resolver);
+        self.synced_catalog_key = Some(key);
+    }
 }
 
-/// Returns `true` when `method` is a UI RGB/RGBA color modifier.
-pub(crate) fn is_ui_color_modifier_method(method: &str) -> bool {
+#[derive(Component, Clone)]
+struct MountedUiUniversalInspectorHosts {
+    block_wrapper_host: Entity,
+    direct_invocation_host: Entity,
+    mounted_target_key: Option<(String, Option<String>, usize, String)>,
+}
+
+/// Incrementally mounts or reconciles the `StatementFrame` (`BlockWrapper` for `ContentBuilder`
+/// containers like `button(idx) { text(lbl) }.size(...)`, `canvas`, `column`, `row`, `toggle`,
+/// `scrollable`, `choiceOptions`) or direct `InvocationInspector` (for leaf widgets `image`,
+/// `text`, `slider`, `checkbox`, `progress`, `textInput`, `spacer`, `term`) onto `universal_slot`
+/// without tearing down active focus, IME composition, drag scrubs, or open popovers!
+pub(super) fn mount_or_reconcile_ui_widget_universal_inspector(
+    world: &mut World,
+    universal_slot: Entity,
+    doc_path: &str,
+    active_entry: Option<&str>,
+    node: &UiWidgetNode,
+) {
+    world.init_resource::<UiEditorInspectorSession>();
+    world.init_resource::<crate::ui::universal_inspector::PropertyDrawerRegistry>();
+    world.init_resource::<UniversalCatalogResolver>();
+
+    let hosts = if let Some(existing) = world
+        .get::<MountedUiUniversalInspectorHosts>(universal_slot)
+        .cloned()
+        && world.get_entity(existing.block_wrapper_host).is_ok()
+        && world.get_entity(existing.direct_invocation_host).is_ok()
+    {
+        existing
+    } else {
+        clear_entity_children(world, universal_slot);
+        let block_wrapper_host = world
+            .spawn((
+                ChildOf(universal_slot),
+                Node {
+                    width: percent(100.0),
+                    display: Display::None,
+                    flex_direction: FlexDirection::Column,
+                    row_gap: px(6.0),
+                    ..default()
+                },
+            ))
+            .observe(on_ui_universal_property_edited)
+            .observe(on_ui_universal_add_modifier_requested)
+            .observe(on_ui_universal_overload_selected)
+            .observe(on_ui_universal_jump_to_source)
+            .observe(on_ui_universal_statement_action)
+            .id();
+
+        let direct_invocation_host = world
+            .spawn((
+                ChildOf(universal_slot),
+                Node {
+                    width: percent(100.0),
+                    display: Display::None,
+                    flex_direction: FlexDirection::Column,
+                    row_gap: px(6.0),
+                    ..default()
+                },
+            ))
+            .observe(on_ui_universal_property_edited)
+            .observe(on_ui_universal_add_modifier_requested)
+            .observe(on_ui_universal_overload_selected)
+            .observe(on_ui_universal_jump_to_source)
+            .id();
+
+        let created = MountedUiUniversalInspectorHosts {
+            block_wrapper_host,
+            direct_invocation_host,
+            mounted_target_key: None,
+        };
+        world.entity_mut(universal_slot).insert(created.clone());
+        created
+    };
+
+    let next_target_key = (
+        doc_path.to_owned(),
+        active_entry.map(str::to_owned),
+        node.id,
+        node.callee_name.clone(),
+    );
+    let switched_widget = hosts.mounted_target_key.as_ref() != Some(&next_target_key);
+
+    // Sync document schemas & catalog resolver, then build the `InvocationInspectorSpec` from
+    // `PropertySession` without cloning `EditorProject`.
+    let built = world.resource_scope(|world, project: Mut<EditorProject>| {
+        let outline = world
+            .get_resource::<UiEditorState>()
+            .map(|s| s.model.outline.clone())
+            .unwrap_or_default();
+        let (doc_source, doc_generation) = project
+            .documents
+            .get(doc_path)
+            .map(|d| (d.source.as_str(), d.source_generation))
+            .unwrap_or(("", 0));
+
+        world.resource_scope(
+            |world, mut insp_session: Mut<UiEditorInspectorSession>| {
+                if switched_widget {
+                    insp_session.promoted_enum_scrub = None;
+                    insp_session.active_scrub_address = None;
+                }
+                insp_session.sync_document_schemas(doc_path, doc_source, &outline);
+                insp_session.sync_catalog_resolver(world, &project);
+
+                let callable = CallableKey::global(ScriptDomain::Ui, node.callee_name.clone());
+                let resolved_inv = insp_session
+                    .session
+                    .resolve_invocation_schema(&callable)
+                    .cloned()
+                    .or_else(|| {
+                        let mut fallback =
+                            ui_widget_invocation_schema(&node.callee_name)?.clone();
+                        fallback.callable = callable.clone();
+                        Some(fallback)
+                    })?;
+
+                // Exclude trailing-block event/content-builder modifiers from `InvocationInspector`
+                // (handled by `button_action_slot` and `block_modifiers_slot`).
+                let mut inv_for_inspector = resolved_inv;
+                inv_for_inspector
+                    .fluent_modifiers
+                    .retain(|fm| !ui_modifier_requires_trailing_block(&fm.method_name));
+
+                let anchor_start = node.invocation_span.start;
+                let current_shape = (node.head_arg_count, node.block_span.is_some());
+                let cached_valid_sig = insp_session
+                    .selected_overloads
+                    .get(&(doc_path.to_owned(), anchor_start))
+                    .and_then(|(cached_shape, cached_sig)| {
+                        if *cached_shape == current_shape
+                            && let Some(ov) = inv_for_inspector.overload(cached_sig)
+                            && root_call_binds_to_overload(
+                                doc_source,
+                                anchor_start,
+                                &node.callee_name,
+                                ov,
+                            )
+                        {
+                            Some(cached_sig.clone())
+                        } else {
+                            None
+                        }
+                    });
+                if cached_valid_sig.is_none() {
+                    insp_session
+                        .selected_overloads
+                        .remove(&(doc_path.to_owned(), anchor_start));
+                }
+                let active_sig = cached_valid_sig
+                    .or_else(|| detect_active_overload_signature(&inv_for_inspector, node));
+
+                let anchor_span = Span::new(
+                    node.invocation_span.start,
+                    node.invocation_span
+                        .end
+                        .saturating_sub(node.invocation_span.start) as u32,
+                );
+
+                let target = TargetId::hks_invocation(callable, anchor_start..anchor_start);
+                let base_address = PropertyAddress::new(doc_path, target, PropertyPath::root());
+
+                let inv_spec = build_invocation_inspector_spec(
+                    &project,
+                    &mut insp_session.session,
+                    base_address,
+                    &inv_for_inspector,
+                    active_sig.as_ref(),
+                    ExecutionContractSpec::default(),
+                );
+                let immutable_anchor = EditAnchor::new(
+                    doc_generation,
+                    inv_spec.active_signature.clone(),
+                    anchor_span,
+                );
+                if insp_session.token_anchors.len() > 256 {
+                    let cur_form_gen = insp_session.session.form_generation();
+                    insp_session
+                        .token_anchors
+                        .retain(|tok, _| tok.form_generation == cur_form_gen);
+                }
+                insp_session
+                    .token_anchors
+                    .insert(inv_spec.token, immutable_anchor);
+
+                let is_block_wrapper = StatementFrameSpec::invocation_is_block_wrapper(
+                    &inv_for_inspector,
+                    active_sig.as_ref(),
+                );
+                Some((inv_spec, is_block_wrapper))
+            },
+        )
+    });
+
+    let Some((inv_spec, is_block_wrapper)) = built else {
+        return;
+    };
+
+    if switched_widget {
+        if !is_universal_row_active(world, hosts.block_wrapper_host) {
+            reset_nested_universal_forms(world, hosts.block_wrapper_host);
+        }
+        if !is_universal_row_active(world, hosts.direct_invocation_host) {
+            reset_nested_universal_forms(world, hosts.direct_invocation_host);
+        }
+    }
+
+    if is_block_wrapper {
+        if let Some(mut n) = world.get_mut::<Node>(hosts.block_wrapper_host) {
+            n.display = Display::Flex;
+        }
+        if let Some(mut n) = world.get_mut::<Node>(hosts.direct_invocation_host) {
+            n.display = Display::None;
+        }
+        let frame_spec = StatementFrameSpec::block_wrapper(inv_spec, node.body_stmt_count);
+        mount_or_reconcile_statement_frame(world, hosts.block_wrapper_host, frame_spec);
+    } else {
+        if let Some(mut n) = world.get_mut::<Node>(hosts.direct_invocation_host) {
+            n.display = Display::Flex;
+        }
+        if let Some(mut n) = world.get_mut::<Node>(hosts.block_wrapper_host) {
+            n.display = Display::None;
+        }
+        mount_or_reconcile_invocation_inspector(world, hosts.direct_invocation_host, inv_spec);
+    }
+
+    if let Some(mut h) = world.get_mut::<MountedUiUniversalInspectorHosts>(universal_slot) {
+        h.mounted_target_key = Some(next_target_key);
+    }
+}
+
+fn detect_active_overload_signature(
+    inv: &InvocationSchema,
+    node: &UiWidgetNode,
+) -> Option<SignatureKey> {
+    if inv.overloads.len() <= 1 {
+        return inv.overloads.first().map(|ov| ov.signature.clone());
+    }
+    inv.overloads
+        .iter()
+        .find(|ov| {
+            ov.params.iter().filter(|p| !p.is_trailing_callable).count() == node.head_arg_count
+        })
+        .or_else(|| inv.overloads.first())
+        .map(|ov| ov.signature.clone())
+}
+
+fn reset_nested_universal_forms(world: &mut World, root: Entity) {
+    let mut stack = vec![root];
+    let mut form_entities = Vec::new();
+    while let Some(ent) = stack.pop() {
+        if let Some(children) = world.get::<Children>(ent) {
+            stack.extend(children.iter());
+        }
+        if world.get::<UniversalFormState>(ent).is_some() {
+            form_entities.push(ent);
+        }
+    }
+    for form_ent in form_entities {
+        world.entity_mut(form_ent).remove::<UniversalFormState>();
+        clear_entity_children(world, form_ent);
+    }
+}
+
+pub(super) fn clear_entity_children(world: &mut World, parent: Entity) {
+    let children = world
+        .get::<Children>(parent)
+        .map(|c| c.to_vec())
+        .unwrap_or_default();
+    for ch in children {
+        if world.get_entity(ch).is_ok() {
+            world.despawn(ch);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Universal Inspector Event Observers (`PropertySession` + `HksSourceBackend`)
+// ---------------------------------------------------------------------------
+
+fn is_hks_static_literal_expr(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Null
+        | ExprKind::Bool(_)
+        | ExprKind::Integer(_)
+        | ExprKind::Duration(_)
+        | ExprKind::Number { .. }
+        | ExprKind::Symbol(_) => true,
+        ExprKind::String {
+            env,
+            interpolations,
+            ..
+        } => env.is_empty() && interpolations.is_empty(),
+        ExprKind::UnaryMinus(inner) => matches!(
+            inner.kind,
+            ExprKind::Integer(_) | ExprKind::Duration(_) | ExprKind::Number { .. }
+        ),
+        ExprKind::Tuple(items) | ExprKind::List(items) => {
+            items.iter().all(is_hks_static_literal_expr)
+        }
+        ExprKind::StructLiteral(fields) | ExprKind::TypedStructLiteral { fields, .. } => {
+            fields.iter().all(|f| is_hks_static_literal_expr(&f.value))
+        }
+        ExprKind::Call {
+            callee,
+            arguments,
+            trailing_block: None,
+            ..
+        } if matches!(callee.kind, ExprKind::Symbol(_)) => {
+            arguments.iter().all(|a| is_hks_static_literal_expr(&a.value))
+        }
+        _ => false,
+    }
+}
+
+fn is_hks_static_literal_snippet(snippet: &str) -> bool {
+    let trimmed = snippet.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let probe = format!("__probe({trimmed})\n");
+    let Ok(prog) = hiraku_script::parse_program(&probe) else {
+        return false;
+    };
+    let [Stmt::Expr(call_expr)] = prog.statements.as_slice() else {
+        return false;
+    };
+    let ExprKind::Call {
+        arguments,
+        trailing_block: None,
+        ..
+    } = &call_expr.kind
+    else {
+        return false;
+    };
+    arguments.len() == 1 && is_hks_static_literal_expr(&arguments[0].value)
+}
+
+fn normalize_ui_driver_write(schema: &PropertySchema, write: &LeafWrite) -> LeafWrite {
+    let LeafWrite::SetDriverExpr {
+        channel,
+        expr_source,
+        mode,
+    } = write
+    else {
+        return write.clone();
+    };
+    let trimmed = expr_source.trim();
+    if matches!(
+        *mode,
+        ExpressionMode::Immediate | ExpressionMode::ReactiveBinding
+    ) && trimmed.starts_with('{')
+        && trimmed.ends_with('}')
+        && trimmed.len() >= 2
+    {
+        let inner = trimmed[1..trimmed.len() - 1].trim();
+        if !inner.is_empty() && !is_hks_static_literal_snippet(inner) {
+            return LeafWrite::SetDriverExpr {
+                channel: *channel,
+                expr_source: inner.to_owned(),
+                mode: *mode,
+            };
+        }
+    }
+    if channel.is_none()
+        && *mode == ExpressionMode::Immediate
+        && is_hks_static_literal_snippet(trimmed)
+        && schema
+            .meta
+            .expression_modes
+            .contains(&ExpressionMode::ReactiveGetter)
+    {
+        return LeafWrite::SetDriverExpr {
+            channel: None,
+            expr_source: trimmed.to_owned(),
+            mode: ExpressionMode::ReactiveGetter,
+        };
+    }
+    write.clone()
+}
+
+fn is_zero_arg_flag_modifier_off(address: &PropertyAddress, write: &LeafWrite) -> bool {
     matches!(
-        method,
-        "color" | "surface" | "hoveredSurface" | "overlay" | "tint" | "borderColor"
+        (address.path.segments(), write),
+        (
+            [PathSegment::Modifier(method)],
+            LeafWrite::SetLiteral(PropertyLiteral::Bool(false))
+        ) if ui_modifier_spec(method).is_some_and(|s| s.is_zero_arg)
     )
 }
 
-/// Parses a literal 3-channel RGB or 4-channel RGBA UI modifier argument list (`0.0..=1.0` floats)
-/// into `([r, g, b, a], has_alpha)`. Returns `None` if any argument is a non-literal HKS expression.
-pub(crate) fn parse_ui_color_literal_args(args_raw: &str) -> Option<([f32; 4], bool)> {
-    let trimmed = args_raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let parts: Vec<&str> = trimmed.split(',').collect();
-    if parts.len() != 3 && parts.len() != 4 {
-        return None;
-    }
-    let mut vals = [1.0_f32; 4];
-    for (idx, part) in parts.iter().enumerate() {
-        let num = parse_scalar_text(part.trim(), true)?;
-        vals[idx] = (num as f32).clamp(0.0, 1.0);
-    }
-    Some((vals, parts.len() == 4))
-}
-
-/// Formats a single UI color float channel (`0.0..=1.0`) cleanly without trailing float noise.
-pub(crate) fn format_ui_color_channel(val: f32) -> String {
-    let clamped = val.clamp(0.0, 1.0);
-    let s = format!("{clamped:.3}");
-    let trimmed = s.trim_end_matches('0');
-    if trimmed.ends_with('.') {
-        format!("{trimmed}0")
-    } else {
-        trimmed.to_string()
-    }
-}
-
-/// Formats normalized `[r, g, b, a]` into UI `.hks` modifier arguments (`"r, g, b"` or `"r, g, b, a"`).
-pub(crate) fn format_ui_color_args(rgba: [f32; 4], has_alpha: bool) -> String {
-    let count = if has_alpha { 4 } else { 3 };
-    (0..count)
-        .map(|i| format_ui_color_channel(rgba[i]))
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
-/// Returns the authoritative numeric bounds and step quantum for a scalar UI modifier `method`.
-///
-/// Shared between [`ui_scalar_modifier_constraints`] (control mounting) and
-/// [`apply_ui_scalar_modifier_text`] (draft & scrub write-back) so out-of-bounds drafts such as
-/// `opacity(2)` can NEVER enter `.hks` source (§7.2).
-pub(crate) fn ui_modifier_number_constraints_for_method(method: &str) -> NumberConstraints {
-    let allow_float = method != "overlayOrder";
-    let (min, max, step) = match method {
-        "fontSize" | "lineHeight" => (Some(1.0), None, Some(1.0)),
-        "width" | "height" | "padding" | "gap" | "borderRadius" | "borderWidth"
-        | "scrollSpeed" => (Some(0.0), None, Some(1.0)),
-        "opacity" => (Some(0.0), Some(1.0), Some(0.01)),
-        "textAlign" => (Some(0.0), Some(1.0), Some(0.05)),
-        "hoverBrightness" => (Some(0.0), None, Some(0.05)),
-        "hoverScale" | "pressScale" => (Some(0.0), None, Some(0.01)),
-        "rotation" | "overlayOrder" => (None, None, Some(1.0)),
-        _ => (None, None, Some(1.0)),
-    };
-    NumberConstraints {
-        allow_float,
-        min,
-        max,
-        step,
-    }
-}
-
-/// Returns scalar drag/edit constraints when a UI modifier has a single numeric literal argument.
-/// Non-literal HKS expressions (e.g. `dialogue.revealedCharacters`, `theme.size`, `.easeOut`, `300ms`)
-/// return `None` so they remain editable as raw text without data loss.
-pub(crate) fn ui_scalar_modifier_constraints(
-    method: &str,
-    args_raw: &str,
-    has_block: bool,
-) -> Option<NumberConstraints> {
-    if has_block || is_ui_color_modifier_method(method) {
-        return None;
-    }
-    if ui_modifier_spec(method).is_some_and(|s| s.is_zero_arg || s.is_block) {
-        return None;
-    }
-    let trimmed = args_raw.trim();
-    if trimmed.is_empty() || trimmed.contains(',') {
-        return None;
-    }
-    let constraints = ui_modifier_number_constraints_for_method(method);
-    parse_scalar_text(trimmed, constraints.allow_float)?;
-    Some(constraints)
-}
-
-/// Applies a live or committed UI `.hks` edit through [`EditorProject`]'s atomic Edit Transaction
-/// API (§7.3) while keeping mounted inspector controls alive mid-drag / mid-popover.
-pub(super) fn apply_coalesced_ui_edit(
-    project: &mut EditorProject,
-    state: &mut UiEditorState,
-    _scrub_state: &mut UiModifierEditState,
-    widget_id: usize,
-    key: UiScrubKey,
-    updated: String,
+fn resolve_promoted_payload_enum_write(
+    project: &EditorProject,
+    insp_session: &mut UiEditorInspectorSession,
+    address: &PropertyAddress,
+    write: &LeafWrite,
     committed: bool,
-    keep_inspector_mounted: bool,
-) -> bool {
-    let Some(path) = state.active_doc.clone() else {
-        return false;
+) -> Option<(PropertyAddress, PropertySchema, LeafWrite)> {
+    let LeafWrite::SetLiteral(lit) = write else {
+        return None;
     };
-    if hiraku_script::parse_program(&updated).is_err() {
-        return false;
-    }
-    let Some(pre_source) = project.documents.get(&path).map(|d| d.source.clone()) else {
-        return false;
+    let [
+        PathSegment::Modifier(method),
+        PathSegment::VariantPayload { variant, prop },
+    ] = address.path.segments()
+    else {
+        return None;
     };
 
-    let tx_id = ui_scrub_transaction_id(widget_id, &key);
-    let tx_active = project.is_edit_transaction_active(&path, &tx_id);
+    let parent_addr = address.with_path(PropertyPath::modifier(method.clone()));
 
-    if updated == pre_source {
-        if committed {
-            if tx_active {
-                project.commit_edit_transaction(&path, &tx_id);
-            }
-            if !keep_inspector_mounted {
-                state.diag_dirty = true;
-            }
+    if let Some(active) = &mut insp_session.promoted_enum_scrub
+        && active.parent_address == parent_addr
+        && active.variant == *variant
+    {
+        if let ValueDomain::Enum(eref) = &active.parent_schema.domain
+            && let Some(es) = insp_session.session.resolve_enum_schema(eref)
+            && let Some(vs) = es.variant(variant)
+            && let Some(slot_idx) = vs.payload.iter().position(|p| p.id == *prop)
+            && slot_idx < active.payload.len()
+        {
+            active.payload[slot_idx] = lit.clone();
         }
-        return false;
+        let out = (
+            active.parent_address.clone(),
+            active.parent_schema.clone(),
+            LeafWrite::SelectVariant {
+                variant: active.variant.clone(),
+                payload: active.payload.clone(),
+            },
+        );
+        if committed {
+            insp_session.promoted_enum_scrub = None;
+        }
+        return Some(out);
     }
 
-    state.model = parse_ui_document_entry(
-        &updated,
-        project.canvas_size,
-        state.active_entry.as_deref(),
-    );
-    state.last_doc_source_hash = quick_hash(&updated);
+    // Check if the parent `PayloadEnum` modifier is currently omitted (`Presence::Absent`).
+    let TargetId::HksInvocation { callable, .. } = &address.target else {
+        return None;
+    };
+    let fm = insp_session
+        .session
+        .resolve_invocation_schema(callable)
+        .and_then(|inv| inv.fluent_modifier(method))?;
+    let parent_schema = fm.overloads.first()?.projections.first()?.property.clone();
+    let ValueDomain::Enum(eref) = &parent_schema.domain else {
+        return None;
+    };
+
+    let snap = insp_session.session.read(project, &parent_addr, &parent_schema);
+    if snap.presence != Presence::Absent {
+        return None;
+    }
+
+    let es = insp_session.session.resolve_enum_schema(eref)?.clone();
+    let vs = es.variant(variant)?;
+    let schemas = SchemaCatalog::from_session(&insp_session.session);
+    let mut payload: Vec<PropertyLiteral> = vs
+        .payload
+        .iter()
+        .map(|p| {
+            p.meta
+                .suggested_value
+                .clone()
+                .unwrap_or_else(|| default_literal_for_schema(p, &schemas))
+        })
+        .collect();
+    let slot_idx = vs.payload.iter().position(|p| p.id == *prop)?;
+    payload[slot_idx] = lit.clone();
 
     if !committed {
-        project.begin_edit_transaction(&path, &tx_id);
-        project.preview_transaction_source(&path, &tx_id, updated);
-    } else if tx_active {
-        project.preview_transaction_source(&path, &tx_id, updated);
-        project.commit_edit_transaction(&path, &tx_id);
-    } else {
-        project.commit_any_active_edit_transaction();
-        project.update_raw_source(&path, updated);
+        insp_session.promoted_enum_scrub = Some(PromotedEnumScrub {
+            parent_address: parent_addr.clone(),
+            parent_schema: parent_schema.clone(),
+            variant: variant.clone(),
+            payload: payload.clone(),
+        });
     }
 
-    project.sync_authoring_index();
-    state.authoring_index.sync_project(project);
-    state.last_project_revision = project.revision;
-    state.canvas_dirty = true;
-    if committed && !keep_inspector_mounted {
-        state.diag_dirty = true;
-    }
-    true
+    Some((
+        parent_addr,
+        parent_schema,
+        LeafWrite::SelectVariant {
+            variant: variant.clone(),
+            payload,
+        },
+    ))
 }
 
-/// Cancels an active UI Editor scrub/popover transaction via [`EditorProject::cancel_edit_transaction`],
-/// restoring the pre-interaction `.hks` source with zero Undo pollution (§7.3 & §7.5).
-pub(super) fn cancel_coalesced_ui_edit(
+fn sync_ui_editor_after_session_mutation(
     project: &mut EditorProject,
     state: &mut UiEditorState,
-    widget_id: usize,
-    key: UiScrubKey,
-    keep_inspector_mounted: bool,
-) -> bool {
-    let Some(path) = state.active_doc.clone() else {
-        return false;
-    };
-    let tx_id = ui_scrub_transaction_id(widget_id, &key);
-    if !project.is_edit_transaction_active(&path, &tx_id) {
-        return false;
-    }
-    let reverted = project.cancel_edit_transaction(&path, &tx_id);
-    if let Some(restored_src) = project.documents.get(&path).map(|d| d.source.clone()) {
+    doc_path: &str,
+    finalized: bool,
+) {
+    if let Some(current_src) = project.documents.get(doc_path).map(|d| d.source.clone()) {
         state.model = parse_ui_document_entry(
-            &restored_src,
+            &current_src,
             project.canvas_size,
             state.active_entry.as_deref(),
         );
-        state.last_doc_source_hash = quick_hash(&restored_src);
+        state.last_doc_source_hash = quick_hash(&current_src);
+        state.last_active_doc = state.active_doc.clone();
+        state.last_active_entry = state.active_entry.clone();
     }
-    project.sync_authoring_index();
-    state.authoring_index.sync_project(project);
+    if finalized {
+        project.sync_authoring_index();
+        state.authoring_index.sync_project(project);
+        state.left_dirty = true;
+        state.diag_dirty = true;
+        state.inspector_dirty = true;
+    }
     state.last_project_revision = project.revision;
     state.canvas_dirty = true;
-    if !keep_inspector_mounted {
-        state.diag_dirty = true;
-    }
-    reverted
 }
 
-pub(super) fn on_modifier_category_selected(
-    ev: On<SegmentSelected>,
+fn on_ui_universal_property_edited(
+    ev: On<UniversalPropertyEdited>,
+    mut project: ResMut<EditorProject>,
     mut state: ResMut<UiEditorState>,
+    mut insp_session: ResMut<UiEditorInspectorSession>,
+    mut commands: Commands,
 ) {
-    if let Some(&cat) = UiModifierCategory::all()
-        .iter()
-        .find(|c| c.label() == ev.selected_id)
-        && state.modifier_category != cat
+    let doc_path = ev.address.document.as_str().to_owned();
+
+    match &ev.action {
+        UniversalPropertyAction::Write(write) => {
+            if is_zero_arg_flag_modifier_off(&ev.address, write) {
+                insp_session.promoted_enum_scrub = None;
+                if insp_session
+                    .session
+                    .revert_to_default(
+                        &mut project,
+                        &ev.address,
+                        &ev.schema,
+                        ev.anchor.as_ref(),
+                        Some(ev.token),
+                    )
+                    .is_ok()
+                {
+                    sync_ui_editor_after_session_mutation(&mut project, &mut state, &doc_path, true);
+                }
+                return;
+            }
+
+            let (eff_addr, eff_schema, eff_write, eff_anchor) =
+                if let Some((p_addr, p_schema, p_write)) = resolve_promoted_payload_enum_write(
+                    &project,
+                    &mut insp_session,
+                    &ev.address,
+                    write,
+                    ev.committed,
+                ) {
+                    (p_addr, p_schema, p_write, None)
+                } else {
+                    (
+                        ev.address.clone(),
+                        ev.schema.clone(),
+                        normalize_ui_driver_write(&ev.schema, write),
+                        ev.anchor.clone(),
+                    )
+                };
+
+            let res = if ev.committed {
+                insp_session.session.commit(
+                    &mut project,
+                    &eff_addr,
+                    &eff_schema,
+                    eff_write.clone(),
+                    eff_anchor.as_ref(),
+                    Some(ev.token),
+                )
+            } else {
+                insp_session.session.scrub_preview(
+                    &mut project,
+                    &eff_addr,
+                    &eff_schema,
+                    eff_write.clone(),
+                    eff_anchor.as_ref(),
+                    Some(ev.token),
+                )
+            };
+
+            if res.is_ok() {
+                if ev.committed {
+                    insp_session.active_scrub_address = None;
+                } else {
+                    insp_session.active_scrub_address = Some(ev.address.clone());
+                }
+                sync_ui_editor_after_session_mutation(
+                    &mut project,
+                    &mut state,
+                    &doc_path,
+                    ev.committed,
+                );
+
+                // Keep mounted color swatch live-previewing during open ColorPanelPopover drags
+                // without tearing down the open popover.
+                if !ev.committed
+                    && let LeafWrite::SetChannels(_) = &eff_write
+                {
+                    let snap = insp_session.session.read(&project, &eff_addr, &eff_schema);
+                    let source_ctrl = ev.source_control;
+                    let has_driven = snap.value.has_driven_channel();
+                    if let crate::model::universal_inspector::ReadValue::Composite { channels } =
+                        &snap.value
+                    {
+                        let has_alpha = channels.len() >= 4;
+                        let mut rgba = [1.0_f32; 4];
+                        for (idx, ch) in channels.iter().take(4).enumerate() {
+                            if let Some(v) = ch.to_lossy_f64() {
+                                rgba[idx] = (v as f32).clamp(0.0, 1.0);
+                            }
+                        }
+                        commands.queue(move |world: &mut World| {
+                            if world.get::<PetalsColorSwatchState>(source_ctrl).is_some() {
+                                sync_color_swatch_with_driver(
+                                    world,
+                                    source_ctrl,
+                                    rgba,
+                                    has_alpha,
+                                    false,
+                                    has_driven,
+                                    false,
+                                );
+                            }
+                        });
+                    }
+                }
+            }
+        }
+        UniversalPropertyAction::RevertToDefault => {
+            insp_session.promoted_enum_scrub = None;
+            insp_session.active_scrub_address = None;
+            if insp_session
+                .session
+                .revert_to_default(
+                    &mut project,
+                    &ev.address,
+                    &ev.schema,
+                    ev.anchor.as_ref(),
+                    Some(ev.token),
+                )
+                .is_ok()
+            {
+                sync_ui_editor_after_session_mutation(&mut project, &mut state, &doc_path, true);
+            }
+        }
+        UniversalPropertyAction::CancelScrub => {
+            if insp_session.session.validate_interaction_token(&ev.token).is_err() {
+                return;
+            }
+            if let Some(active_addr) = &insp_session.active_scrub_address
+                && *active_addr != ev.address
+            {
+                return;
+            }
+            insp_session.promoted_enum_scrub = None;
+            insp_session.active_scrub_address = None;
+            if insp_session.session.cancel_scrub(&mut project) {
+                sync_ui_editor_after_session_mutation(&mut project, &mut state, &doc_path, true);
+            }
+        }
+    }
+}
+
+fn on_ui_universal_add_modifier_requested(
+    ev: On<UniversalAddModifierRequested>,
+    mut project: ResMut<EditorProject>,
+    mut state: ResMut<UiEditorState>,
+    mut insp_session: ResMut<UiEditorInspectorSession>,
+) {
+    let TargetId::HksInvocation { callable, .. } = &ev.target_address.target else {
+        return;
+    };
+    let Some(inv) = insp_session
+        .session
+        .resolve_invocation_schema(callable)
+        .cloned()
+    else {
+        return;
+    };
+    let Some(fm) = inv.fluent_modifier(&ev.method_name) else {
+        return;
+    };
+    let Some(ov) = fm.overloads.first() else {
+        return;
+    };
+
+    let mod_addr = ev
+        .target_address
+        .with_path(PropertyPath::modifier(ev.method_name.clone()));
+    let (prop_schema, write) = if ov.params.is_empty() {
+        (
+            PropertySchema::new(ev.method_name.clone(), ValueDomain::Bool),
+            LeafWrite::SetLiteral(PropertyLiteral::Bool(true)),
+        )
+    } else if let Some(proj) = ov.projections.first() {
+        match &proj.projection {
+            ArgProjection::Composite { channels } => {
+                let mut rgba = [1.0_f32; 4];
+                for (i, ch) in channels.iter().take(4).enumerate() {
+                    rgba[i] = (ch.suggested_seed as f32).clamp(0.0, 1.0);
+                }
+                let mask = ChannelMask::first_n(channels.len()).bits();
+                let encoding = ui_color_encoding_for_modifier(&ev.method_name)
+                    .unwrap_or(ColorEncoding::Float01);
+                (
+                    proj.property.clone(),
+                    LeafWrite::SetChannels(ChannelEdit::from_rgba_f32(rgba, mask, encoding)),
+                )
+            }
+            ArgProjection::Single { .. } => {
+                if ev.method_name == "size"
+                    && let Some(sel) = state.selected_widget
+                    && let Some(node) = state.model.node(sel)
+                {
+                    let w = f64::from(node.resolved_rect[2].round().max(8.0));
+                    let h = f64::from(node.resolved_rect[3].round().max(8.0));
+                    (
+                        proj.property.clone(),
+                        LeafWrite::SelectVariant {
+                            variant: "abs".into(),
+                            payload: vec![PropertyLiteral::float(w), PropertyLiteral::float(h)],
+                        },
+                    )
+                } else if let Some(PropertyLiteral::Enum {
+                    variant, payload, ..
+                }) = proj.property.meta.suggested_value.clone()
+                    && !payload.is_empty()
+                {
+                    (
+                        proj.property.clone(),
+                        LeafWrite::SelectVariant { variant, payload },
+                    )
+                } else {
+                    let schemas = SchemaCatalog::from_session(&insp_session.session);
+                    let mut seed = proj
+                        .property
+                        .meta
+                        .suggested_value
+                        .clone()
+                        .unwrap_or_else(|| default_literal_for_schema(&proj.property, &schemas));
+                    if matches!(&seed, PropertyLiteral::String(s) if s.is_empty())
+                        && let Some(default_tex) = project.assets.default_background_id()
+                        && matches!(
+                            proj.property.subtype,
+                            hiraku_schema::PropertySubType::AssetPath(
+                                hiraku_schema::AssetKind::Texture
+                            )
+                        )
+                    {
+                        seed = PropertyLiteral::string(default_tex);
+                    }
+                    (proj.property.clone(), LeafWrite::SetLiteral(seed))
+                }
+            }
+            ArgProjection::RecordExpand { .. } => return,
+        }
+    } else {
+        return;
+    };
+
+    let final_write = if fm.cardinality == FluentCardinality::Sequential {
+        LeafWrite::AppendSequentialModifier(Box::new(write))
+    } else {
+        write
+    };
+
+    if insp_session
+        .session
+        .validate_interaction_token(&ev.token)
+        .is_err()
     {
-        state.modifier_category = cat;
+        return;
+    }
+    let Some(origin_anchor) = insp_session.token_anchors.get(&ev.token).cloned() else {
+        return;
+    };
+    let doc_path = ev.target_address.document.as_str().to_owned();
+    let Some(cur_gen) = project.documents.get(&doc_path).map(|d| d.source_generation) else {
+        return;
+    };
+    if origin_anchor.source_generation != cur_gen {
+        return;
+    }
+
+    if insp_session
+        .session
+        .commit(
+            &mut project,
+            &mod_addr,
+            &prop_schema,
+            final_write,
+            Some(&origin_anchor),
+            Some(ev.token),
+        )
+        .is_ok()
+    {
+        insp_session.token_anchors.remove(&ev.token);
+        insp_session.session.bump_form_generation();
+        sync_ui_editor_after_session_mutation(&mut project, &mut state, &doc_path, true);
+    }
+}
+
+fn on_ui_universal_overload_selected(
+    ev: On<UniversalOverloadSelected>,
+    mut project: ResMut<EditorProject>,
+    mut state: ResMut<UiEditorState>,
+    mut insp_session: ResMut<UiEditorInspectorSession>,
+) {
+    if insp_session
+        .session
+        .validate_interaction_token(&ev.token)
+        .is_err()
+    {
+        return;
+    }
+    let Some(origin_anchor) = insp_session.token_anchors.get(&ev.token).cloned() else {
+        return;
+    };
+
+    let doc_path = ev.target_address.document.as_str().to_owned();
+    let TargetId::HksInvocation {
+        callable,
+        expr_range,
+    } = &ev.target_address.target
+    else {
+        return;
+    };
+    let anchor_start = expr_range.0;
+    let Some((source, generation)) = project
+        .documents
+        .get(&doc_path)
+        .map(|d| (d.source.clone(), d.source_generation))
+    else {
+        return;
+    };
+    if origin_anchor.source_generation != generation {
+        return;
+    }
+
+    let Some(inv) = insp_session
+        .session
+        .resolve_invocation_schema(callable)
+        .cloned()
+    else {
+        return;
+    };
+    let Some(target_ov) = inv.overload(&ev.signature).cloned() else {
+        return;
+    };
+    let target_head_count = target_ov
+        .params
+        .iter()
+        .filter(|p| !p.is_trailing_callable)
+        .count();
+
+    if let Some((next_src, has_trailing_block)) = apply_validated_ui_overload_switch(
+        &source,
+        generation,
+        anchor_start,
+        &callable.public_name,
+        &target_ov,
+    ) {
+        if project.apply_hks_source_edit(&doc_path, next_src) {
+            insp_session.token_anchors.clear();
+            insp_session.session.bump_form_generation();
+            insp_session.selected_overloads.insert(
+                (doc_path.clone(), anchor_start),
+                ((target_head_count, has_trailing_block), ev.signature.clone()),
+            );
+            sync_ui_editor_after_session_mutation(&mut project, &mut state, &doc_path, true);
+        }
+        return;
+    }
+
+    if let Some(has_trailing_block) =
+        root_call_overload_trailing_shape(&source, anchor_start, &callable.public_name, &target_ov)
+    {
+        insp_session.token_anchors.clear();
+        insp_session.session.bump_form_generation();
+        insp_session.selected_overloads.insert(
+            (doc_path, anchor_start),
+            ((target_head_count, has_trailing_block), ev.signature.clone()),
+        );
         state.inspector_dirty = true;
     }
 }
+
+fn build_overload_call_shape_signature(variant: &InvocationVariantSchema) -> CallShapeSignature {
+    let params = variant
+        .params
+        .iter()
+        .map(|param| {
+            let omission = match &param.omission {
+                ParameterOmission::Required => CallOmission::Required,
+                ParameterOmission::DefaultConst(_) => CallOmission::DefaultConst(ConstValue::Null),
+                ParameterOmission::ImplicitNone => CallOmission::ImplicitNone,
+                ParameterOmission::NativeOmission => CallOmission::NativeOmission,
+            };
+            let accepts_callable = param.is_trailing_callable
+                || param.type_name.contains("->")
+                || param.type_name.contains("Function")
+                || param.type_name == "Any";
+            CallParamSpec {
+                label: Some(param.names.external_label.clone()),
+                omission,
+                accepts_trailing_callable: accepts_callable,
+            }
+        })
+        .collect();
+    CallShapeSignature {
+        params,
+        is_variadic: false,
+        variadic_accepts_callable: false,
+        allow_labels: true,
+    }
+}
+
+fn find_call_head_parens(
+    tokens: &[SyntaxToken],
+    region_start: usize,
+    region_end: usize,
+) -> Option<(Span, Span)> {
+    let mut depth = 0usize;
+    let mut open_span: Option<Span> = None;
+    for tok in tokens {
+        if tok.span.start < region_start || tok.span.end > region_end {
+            continue;
+        }
+        match tok.kind {
+            TokenKind::OpenParen => {
+                if depth == 0 {
+                    open_span = Some(tok.span);
+                }
+                depth += 1;
+            }
+            TokenKind::CloseParen => {
+                if depth == 1 {
+                    return Some((open_span?, tok.span));
+                }
+                depth = depth.saturating_sub(1);
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn has_comment_token_in_range(tokens: &[SyntaxToken], start: usize, end: usize) -> bool {
+    tokens.iter().any(|t| {
+        matches!(
+            t.kind,
+            TokenKind::LineComment { .. } | TokenKind::BlockComment { .. }
+        ) && t.span.start >= start
+            && t.span.end <= end
+    })
+}
+
+fn root_call_binds_to_overload(
+    source: &str,
+    anchor_start: usize,
+    callee_name: &str,
+    target_ov: &InvocationVariantSchema,
+) -> bool {
+    root_call_overload_trailing_shape(source, anchor_start, callee_name, target_ov).is_some()
+}
+
+fn root_call_overload_trailing_shape(
+    source: &str,
+    anchor_start: usize,
+    callee_name: &str,
+    target_ov: &InvocationVariantSchema,
+) -> Option<bool> {
+    let tree = SyntaxTree::parse(source);
+    if !tree.errors.is_empty() {
+        return None;
+    }
+    let program = tree.ast.as_ref()?;
+    let root_call = find_root_widget_call_at(program, anchor_start, callee_name)?;
+    let ExprKind::Call {
+        arguments,
+        trailing_block,
+        ..
+    } = &root_call.kind
+    else {
+        return None;
+    };
+    let sig = build_overload_call_shape_signature(target_ov);
+    let (paren_args, trailing_syntax) = split_call_arguments(arguments, trailing_block.as_ref());
+    bind_call_shape(&sig, paren_args, trailing_syntax)
+        .ok()
+        .map(|_| trailing_block.is_some())
+}
+
+fn apply_validated_ui_overload_switch(
+    source: &str,
+    generation: u64,
+    anchor_start: usize,
+    callee_name: &str,
+    target_ov: &InvocationVariantSchema,
+) -> Option<(String, bool)> {
+    let tree = SyntaxTree::parse(source);
+    let program = tree.ast.as_ref()?;
+    let root_call = find_root_widget_call_at(program, anchor_start, callee_name)?;
+    let ExprKind::Call {
+        callee,
+        arguments,
+        trailing_block,
+        ..
+    } = &root_call.kind
+    else {
+        return None;
+    };
+
+    let paren_region_end = trailing_block
+        .as_ref()
+        .map(|b| b.span.start)
+        .unwrap_or(root_call.span.end);
+    let head_parens = find_call_head_parens(&tree.tokens, callee.span.end, paren_region_end);
+    let target_head_param_count = target_ov
+        .params
+        .iter()
+        .filter(|p| !p.is_trailing_callable)
+        .count();
+
+    let patches = if target_head_param_count == 1 && arguments.is_empty() {
+        let seed_src = target_ov
+            .projections
+            .first()
+            .and_then(|p| p.property.meta.suggested_value.as_ref())
+            .map(|lit| match lit {
+                PropertyLiteral::Bool(b) => b.to_string(),
+                PropertyLiteral::Number(n) => format!("{}", n.to_lossy_f64()),
+                PropertyLiteral::String(s) => encode_hks_ui_string_literal(s),
+                _ => "0".to_owned(),
+            })
+            .unwrap_or_else(|| "0".to_owned());
+
+        if let Some((lparen, rparen)) = head_parens {
+            if has_comment_token_in_range(&tree.tokens, lparen.end, rparen.start) {
+                let needs_space = source[lparen.end..rparen.start]
+                    .chars()
+                    .last()
+                    .is_some_and(|c| !c.is_whitespace());
+                let insertion = if needs_space {
+                    format!(" {seed_src}")
+                } else {
+                    seed_src
+                };
+                vec![SourcePatch::insert(rparen.start, insertion)]
+            } else {
+                vec![SourcePatch::replace(lparen.end..rparen.start, seed_src)]
+            }
+        } else {
+            vec![SourcePatch::insert(callee.span.end, format!("({seed_src})"))]
+        }
+    } else if target_head_param_count == 0 && arguments.len() == 1 {
+        let (lparen, rparen) = head_parens?;
+        let arg_span = arguments[0].span;
+        if has_comment_token_in_range(&tree.tokens, lparen.end, rparen.start) {
+            let trailing_comma = tree
+                .tokens
+                .iter()
+                .find(|tok| {
+                    tok.kind == TokenKind::Comma
+                        && tok.span.start >= arg_span.end
+                        && tok.span.end <= rparen.start
+                })
+                .map(|tok| tok.span);
+
+            let mut del_start = arg_span.start;
+            let mut del_end = arg_span.end;
+            let mut extra_patch = None;
+
+            if let Some(comma_span) = trailing_comma {
+                if !has_comment_token_in_range(&tree.tokens, arg_span.end, comma_span.start) {
+                    del_end = comma_span.end;
+                } else {
+                    let mut c_end = comma_span.end;
+                    if c_end < rparen.start && source.as_bytes().get(c_end) == Some(&b' ') {
+                        c_end += 1;
+                    }
+                    extra_patch = Some(SourcePatch::replace(
+                        comma_span.start..c_end,
+                        String::new(),
+                    ));
+                }
+            }
+
+            if del_start > lparen.end && source.as_bytes().get(del_start - 1) == Some(&b' ') {
+                del_start -= 1;
+            } else if del_end < rparen.start && source.as_bytes().get(del_end) == Some(&b' ') {
+                del_end += 1;
+            }
+
+            let mut ps = vec![SourcePatch::replace(del_start..del_end, String::new())];
+            if let Some(ep) = extra_patch {
+                ps.push(ep);
+            }
+            ps
+        } else {
+            let needs_space_before_block = trailing_block.as_ref().is_some_and(|tb| {
+                callee.span.end == lparen.start && rparen.end == tb.span.start
+            });
+            let replacement = if needs_space_before_block {
+                " ".to_owned()
+            } else {
+                String::new()
+            };
+            vec![SourcePatch::replace(lparen.start..rparen.end, replacement)]
+        }
+    } else {
+        return None;
+    };
+
+    let plan = EditPlan::new(patches).with_expected_generation(generation);
+    let next_src = plan.apply_validated(source).ok()?;
+    let has_tb =
+        root_call_overload_trailing_shape(&next_src, anchor_start, callee_name, target_ov)?;
+    Some((next_src, has_tb))
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct UiQuickTextureTargetInfo {
+    pub(super) doc_path: String,
+    pub(super) widget_id: usize,
+    pub(super) address: PropertyAddress,
+    pub(super) schema: PropertySchema,
+    pub(super) anchor: EditAnchor,
+    pub(super) doc_generation: u64,
+    pub(super) form_generation: u64,
+    pub(super) current_literal: Option<String>,
+    pub(super) is_driven: bool,
+    pub(super) driven_expression: Option<String>,
+}
+
+/// Immutable session-backed binding attached to a mounted Quick Texture chip group (`P0-02`).
+#[derive(Component, Clone, Debug)]
+pub(crate) struct UiQuickTextureBinding {
+    pub(crate) doc_path: String,
+    pub(crate) widget_id: usize,
+    pub(crate) address: PropertyAddress,
+    pub(crate) schema: PropertySchema,
+    pub(crate) token: InteractionToken,
+    pub(crate) is_driven: bool,
+}
+
+pub(super) fn inspect_ui_quick_texture_target(
+    world: &mut World,
+    doc_path: &str,
+    node: &UiWidgetNode,
+) -> Option<UiQuickTextureTargetInfo> {
+    world.init_resource::<UiEditorInspectorSession>();
+    world.resource_scope(|world, project: Mut<EditorProject>| {
+        let outline = world
+            .get_resource::<UiEditorState>()
+            .map(|s| s.model.outline.clone())
+            .unwrap_or_default();
+        let (doc_source, doc_generation) = project
+            .documents
+            .get(doc_path)
+            .map(|d| (d.source.as_str(), d.source_generation))
+            .unwrap_or(("", 0));
+
+        world.resource_scope(|_world, mut insp_session: Mut<UiEditorInspectorSession>| {
+            insp_session.sync_document_schemas(doc_path, doc_source, &outline);
+
+            let callable = CallableKey::global(ScriptDomain::Ui, node.callee_name.clone());
+            let resolved_inv = insp_session
+                .session
+                .resolve_invocation_schema(&callable)
+                .cloned()
+                .or_else(|| {
+                    let mut fallback = ui_widget_invocation_schema(&node.callee_name)?.clone();
+                    fallback.callable = callable.clone();
+                    Some(fallback)
+                })?;
+
+            let anchor_start = node.invocation_span.start;
+            let anchor_span = Span::new(
+                anchor_start,
+                node.invocation_span.end.saturating_sub(anchor_start) as u32,
+            );
+            let active_sig = detect_active_overload_signature(&resolved_inv, node)
+                .or_else(|| resolved_inv.overloads.first().map(|ov| ov.signature.clone()))?;
+
+            let target = TargetId::hks_invocation(callable, anchor_start..anchor_start);
+            let base_address = PropertyAddress::new(doc_path, target, PropertyPath::root());
+
+            let (address, schema, ast_driven_fallback) = match node.kind {
+                UiWidgetKind::Button => {
+                    let fm = resolved_inv.fluent_modifier("buttonImage")?;
+                    let proj = fm.overloads.first()?.projections.first()?;
+                    let ast_non_lit = node
+                        .button_image
+                        .as_ref()
+                        .and_then(|p| (p.literal.is_none() && !p.raw.trim().is_empty()).then(|| p.raw.trim().to_owned()));
+                    (
+                        base_address.with_path(PropertyPath::modifier("buttonImage")),
+                        proj.property.clone(),
+                        ast_non_lit,
+                    )
+                }
+                _ => {
+                    let ov = resolved_inv
+                        .overload(&active_sig)
+                        .or_else(|| resolved_inv.overloads.first())?;
+                    let proj = ov.projections.first()?;
+                    let ast_non_lit = node.content_raw.as_deref().and_then(|raw| {
+                        (node.content_literal.is_none() && !raw.trim().is_empty())
+                            .then(|| raw.trim().to_owned())
+                    });
+                    (
+                        base_address.with_path(PropertyPath::root_prop(&proj.property.id)),
+                        proj.property.clone(),
+                        ast_non_lit,
+                    )
+                }
+            };
+
+            let snap = insp_session.session.read(&project, &address, &schema);
+            let (current_literal, is_driven, driven_expression) = match &snap.value {
+                ReadValue::Driven { expr_source, .. } => (None, true, Some(expr_source.clone())),
+                ReadValue::Literal {
+                    value: PropertyLiteral::String(s),
+                    ..
+                } => (Some(s.clone()), false, None),
+                _ => {
+                    if let Some(expr) = ast_driven_fallback {
+                        (None, true, Some(expr))
+                    } else if snap.presence != Presence::Absent && !snap.capabilities.can_write {
+                        (None, true, Some("<expression>".to_owned()))
+                    } else {
+                        (None, false, None)
+                    }
+                }
+            };
+
+            Some(UiQuickTextureTargetInfo {
+                doc_path: doc_path.to_owned(),
+                widget_id: node.id,
+                address,
+                schema,
+                anchor: EditAnchor::new(doc_generation, active_sig, anchor_span),
+                doc_generation,
+                form_generation: insp_session.session.form_generation(),
+                current_literal,
+                is_driven,
+                driven_expression,
+            })
+        })
+    })
+}
+
+pub(super) fn mint_ui_quick_texture_binding(
+    world: &mut World,
+    target: &UiQuickTextureTargetInfo,
+) -> UiQuickTextureBinding {
+    let mut insp_session = world.resource_mut::<UiEditorInspectorSession>();
+    let token = insp_session.session.mint_interaction_token();
+    if insp_session.token_anchors.len() > 256 {
+        let cur_form_gen = insp_session.session.form_generation();
+        insp_session
+            .token_anchors
+            .retain(|tok, _| tok.form_generation == cur_form_gen);
+    }
+    insp_session
+        .token_anchors
+        .insert(token, target.anchor.clone());
+    UiQuickTextureBinding {
+        doc_path: target.doc_path.clone(),
+        widget_id: target.widget_id,
+        address: target.address.clone(),
+        schema: target.schema.clone(),
+        token,
+        is_driven: target.is_driven,
+    }
+}
+
+pub(super) fn on_quick_texture_activated(
+    ev: On<QuickPickActivated>,
+    q_bindings: Query<&UiQuickTextureBinding>,
+    q_disabled: Query<(), With<InteractionDisabled>>,
+    mut project: ResMut<EditorProject>,
+    mut state: ResMut<UiEditorState>,
+    mut insp_session: ResMut<UiEditorInspectorSession>,
+) {
+    let Ok(binding) = q_bindings.get(ev.entity) else {
+        return;
+    };
+    if binding.is_driven || q_disabled.contains(ev.entity) {
+        return;
+    }
+    if state.active_doc.as_deref() != Some(binding.doc_path.as_str())
+        || state.selected_widget != Some(binding.widget_id)
+    {
+        return;
+    }
+    if insp_session
+        .session
+        .validate_interaction_token(&binding.token)
+        .is_err()
+    {
+        return;
+    }
+    let Some(origin_anchor) = insp_session.token_anchors.get(&binding.token).cloned() else {
+        return;
+    };
+
+    let snap = insp_session
+        .session
+        .read(&project, &binding.address, &binding.schema);
+    if matches!(snap.value, ReadValue::Driven { .. })
+        || (snap.presence != Presence::Absent && !snap.capabilities.can_write)
+    {
+        return;
+    }
+
+    if let Ok(report) = insp_session.session.commit(
+        &mut project,
+        &binding.address,
+        &binding.schema,
+        LeafWrite::SetLiteral(PropertyLiteral::String(ev.value.clone())),
+        Some(&origin_anchor),
+        Some(binding.token),
+    ) && report.changed
+    {
+        insp_session.promoted_enum_scrub = None;
+        insp_session.active_scrub_address = None;
+        insp_session.session.bump_form_generation();
+        insp_session.token_anchors.clear();
+        sync_ui_editor_after_session_mutation(&mut project, &mut state, &binding.doc_path, true);
+    }
+}
+
+fn find_root_widget_call_at<'a>(
+    program: &'a hiraku_script::Program,
+    anchor_start: usize,
+    expected_callee: &str,
+) -> Option<&'a Expr> {
+    let mut found: Option<&'a Expr> = None;
+    fn visit_stmt<'a>(
+        stmt: &'a Stmt,
+        anchor_start: usize,
+        expected_callee: &str,
+        found: &mut Option<&'a Expr>,
+    ) {
+        if found.is_some() {
+            return;
+        }
+        stmt.visit_expressions(|e| visit_expr(e, anchor_start, expected_callee, found));
+        stmt.visit_blocks(|b, _| {
+            for s in &b.statements {
+                visit_stmt(s, anchor_start, expected_callee, found);
+            }
+        });
+    }
+    fn visit_expr<'a>(
+        expr: &'a Expr,
+        anchor_start: usize,
+        expected_callee: &str,
+        found: &mut Option<&'a Expr>,
+    ) {
+        if found.is_some() {
+            return;
+        }
+        if expr.span.start == anchor_start
+            && let ExprKind::Call { callee, .. } = &expr.kind
+            && matches!(&callee.kind, ExprKind::Ident(name) if name == expected_callee)
+        {
+            *found = Some(expr);
+            return;
+        }
+        expr.visit_operands(|child| visit_expr(child, anchor_start, expected_callee, found));
+        match &expr.kind {
+            ExprKind::Call {
+                trailing_block: Some(block),
+                ..
+            }
+            | ExprKind::Lambda { body: block, .. }
+            | ExprKind::Block(block) => {
+                for s in &block.statements {
+                    visit_stmt(s, anchor_start, expected_callee, found);
+                }
+            }
+            ExprKind::If {
+                then_block,
+                else_block,
+                ..
+            } => {
+                for s in &then_block.statements {
+                    visit_stmt(s, anchor_start, expected_callee, found);
+                }
+                if let Some(eb) = else_block {
+                    for s in &eb.statements {
+                        visit_stmt(s, anchor_start, expected_callee, found);
+                    }
+                }
+            }
+            ExprKind::When { arms, .. } => {
+                for arm in arms {
+                    for s in &arm.body.statements {
+                        visit_stmt(s, anchor_start, expected_callee, found);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    for s in &program.statements {
+        visit_stmt(s, anchor_start, expected_callee, &mut found);
+    }
+    found
+}
+
+fn on_ui_universal_jump_to_source(
+    _: On<UniversalJumpToSourceRequested>,
+    mut state: ResMut<UiEditorState>,
+) {
+    if !state.code_mode {
+        state.code_mode = true;
+        state.pending_code_seed = true;
+        state.canvas_dirty = true;
+    }
+}
+
+fn on_ui_universal_statement_action(
+    ev: On<UniversalStatementActionRequested>,
+    mut state: ResMut<UiEditorState>,
+) {
+    if ev.action == UniversalStatementAction::JumpToBody {
+        if let Some(sel) = state.selected_widget
+            && let Some(first_child) = state
+                .model
+                .node(sel)
+                .and_then(|n| n.children.first().copied())
+        {
+            state.selected_widget = Some(first_child);
+            state.left_dirty = true;
+            state.canvas_dirty = true;
+            state.inspector_dirty = true;
+        } else if !state.code_mode {
+            state.code_mode = true;
+            state.pending_code_seed = true;
+            state.canvas_dirty = true;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Focus-Safe Trailing-Block Callback & State Content Modifiers Section
+// ---------------------------------------------------------------------------
 
 pub(super) fn on_add_modifier_chip_press(
     mut press: On<PointerPress>,
@@ -295,7 +1657,7 @@ pub(super) fn on_add_modifier_chip_press(
     };
     let default_val = ui_modifier_spec(&chip.0)
         .map(|s| s.default_syntax)
-        .unwrap_or("()");
+        .unwrap_or("{ () }");
     let updated = upsert_widget_modifier(&source, &node, &chip.0, default_val);
     if updated != source {
         apply_ui_source_edit(&mut project, &mut state, updated);
@@ -307,7 +1669,6 @@ pub(super) fn on_remove_modifier_press(
     q_btns: Query<&RemoveUiModifierBtn>,
     mut project: ResMut<EditorProject>,
     mut state: ResMut<UiEditorState>,
-    mut edit_state: Option<ResMut<UiModifierEditState>>,
 ) {
     if press.button != PointerButton::Primary {
         return;
@@ -322,9 +1683,6 @@ pub(super) fn on_remove_modifier_press(
     let Some(sel_id) = state.selected_widget else {
         return;
     };
-    if let Some(ref mut es) = edit_state {
-        es.raw_mode_overrides.remove(&(path.clone(), sel_id, btn.0));
-    }
     let Some(modifier) = state
         .model
         .node(sel_id)
@@ -340,32 +1698,6 @@ pub(super) fn on_remove_modifier_press(
     if updated != source {
         apply_ui_source_edit(&mut project, &mut state, updated);
     }
-}
-
-pub(super) fn on_toggle_modifier_raw_mode_press(
-    mut press: On<PointerPress>,
-    q_btns: Query<&UiToggleModifierRawModeBtn>,
-    mut state: ResMut<UiEditorState>,
-    mut edit_state: ResMut<UiModifierEditState>,
-) {
-    if press.button != PointerButton::Primary {
-        return;
-    }
-    let Ok(btn) = q_btns.get(press.event_target()) else {
-        return;
-    };
-    press.propagate(false);
-    let Some(path) = state.active_doc.clone() else {
-        return;
-    };
-    let Some(sel_id) = state.selected_widget else {
-        return;
-    };
-    let key = (path, sel_id, btn.0);
-    if !edit_state.raw_mode_overrides.remove(&key) {
-        edit_state.raw_mode_overrides.insert(key);
-    }
-    state.inspector_dirty = true;
 }
 
 pub(super) fn on_quick_modifier_preset_press(
@@ -446,519 +1778,52 @@ pub(super) fn on_ui_modifier_value_changed(
         project.update_raw_source(&path, updated);
         project.sync_authoring_index();
         state.authoring_index.sync_project(&project);
+        state.last_project_revision = project.revision;
         state.canvas_dirty = true;
         state.diag_dirty = true;
     }
 }
 
-fn apply_ui_scalar_modifier_text(
-    mod_idx: usize,
-    raw_val: &str,
-    committed: bool,
-    project: &mut EditorProject,
-    state: &mut UiEditorState,
-    edit_state: &mut UiModifierEditState,
-) {
-    let Some(path) = state.active_doc.clone() else {
-        return;
-    };
-    let Some(sel_id) = state.selected_widget else {
-        return;
-    };
-    let Some(modifier) = state
-        .model
-        .node(sel_id)
-        .and_then(|n| n.modifiers.get(mod_idx))
-        .cloned()
-    else {
-        return;
-    };
-    let constraints = ui_modifier_number_constraints_for_method(&modifier.method);
-    if validate_number_raw(
-        raw_val.trim(),
-        constraints.allow_float,
-        constraints.min,
-        constraints.max,
-    ) != crate::ui::widgets::ValidationState::Valid
-    {
-        return;
-    }
-    let Some(source) = project.documents.get(&path).map(|d| d.source.clone()) else {
-        return;
-    };
-    let updated = upsert_widget_modifier_at(&source, &modifier, raw_val.trim());
-    apply_coalesced_ui_edit(
-        project,
-        state,
-        edit_state,
-        sel_id,
-        UiScrubKey::Modifier(mod_idx),
-        updated,
-        committed,
-        false,
-    );
-}
-
-fn on_ui_modifier_scalar_value_change(
-    ev: On<ScalarValueChange>,
-    q_inputs: Query<&UiModifierScalarInput>,
-    mut project: ResMut<EditorProject>,
-    mut state: ResMut<UiEditorState>,
-    mut edit_state: ResMut<UiModifierEditState>,
-) {
-    if let Ok(input) = q_inputs.get(ev.entity) {
-        apply_ui_scalar_modifier_text(
-            input.0,
-            &ev.formatted,
-            ev.committed,
-            &mut project,
-            &mut state,
-            &mut edit_state,
-        );
-    }
-}
-
-fn on_ui_modifier_scalar_draft_changed(
-    ev: On<ScalarDraftChanged>,
-    q_inputs: Query<&UiModifierScalarInput>,
-    mut project: ResMut<EditorProject>,
-    mut state: ResMut<UiEditorState>,
-    mut edit_state: ResMut<UiModifierEditState>,
-) {
-    if ev.validation != crate::ui::widgets::ValidationState::Valid {
-        return;
-    }
-    if let Ok(input) = q_inputs.get(ev.entity) {
-        apply_ui_scalar_modifier_text(
-            input.0,
-            &ev.text,
-            false,
-            &mut project,
-            &mut state,
-            &mut edit_state,
-        );
-    }
-}
-
-fn on_ui_modifier_scalar_cancelled(
-    ev: On<ScalarEditCancelled>,
-    q_inputs: Query<&UiModifierScalarInput>,
-    mut project: ResMut<EditorProject>,
-    mut state: ResMut<UiEditorState>,
-) {
-    if let Ok(input) = q_inputs.get(ev.entity)
-        && let Some(sel_id) = state.selected_widget
-    {
-        cancel_coalesced_ui_edit(
-            &mut project,
-            &mut state,
-            sel_id,
-            UiScrubKey::Modifier(input.0),
-            false,
-        );
-    }
-}
-
-fn apply_ui_color_channel_modifier_text(
-    spec: UiModifierColorChannelInput,
-    raw_val: &str,
-    committed: bool,
-    project: &mut EditorProject,
-    state: &mut UiEditorState,
-    edit_state: &mut UiModifierEditState,
+pub(super) fn spawn_trailing_block_modifiers_section(
     commands: &mut Commands,
+    slot_ent: Entity,
+    node: &UiWidgetNode,
 ) {
-    if validate_number_raw(raw_val.trim(), true, Some(0.0), Some(1.0))
-        != crate::ui::widgets::ValidationState::Valid
-    {
-        return;
-    }
-    let Ok(parsed_ch) = raw_val.trim().parse::<f32>() else {
-        return;
-    };
-    let Some(path) = state.active_doc.clone() else {
-        return;
-    };
-    let Some(sel_id) = state.selected_widget else {
-        return;
-    };
-    let Some(modifier) = state
-        .model
-        .node(sel_id)
-        .and_then(|n| n.modifiers.get(spec.modifier_index))
-        .cloned()
-    else {
-        return;
-    };
-    let (mut rgba, has_alpha) =
-        parse_ui_color_literal_args(&modifier.args_raw).unwrap_or(([1.0; 4], spec.has_alpha));
-    if spec.channel_index < 4 {
-        rgba[spec.channel_index] = parsed_ch.clamp(0.0, 1.0);
-    }
-    let Some(source) = project.documents.get(&path).map(|d| d.source.clone()) else {
-        return;
-    };
-    let formatted_args = format_ui_color_args(rgba, has_alpha);
-    let updated = upsert_widget_modifier_at(&source, &modifier, &formatted_args);
-    apply_coalesced_ui_edit(
-        project,
-        state,
-        edit_state,
-        sel_id,
-        UiScrubKey::Modifier(spec.modifier_index),
-        updated,
-        committed,
-        !committed,
-    );
-
-    let mod_idx = spec.modifier_index;
-    commands.queue(move |world: &mut World| {
-        let swatches: Vec<Entity> = world
-            .query::<(Entity, &UiModifierColorSwatch)>()
-            .iter(world)
-            .filter(|(_, s)| s.modifier_index == mod_idx)
-            .map(|(e, _)| e)
-            .collect();
-        for sw in swatches {
-            sync_color_swatch(world, sw, rgba, has_alpha, false, false);
-        }
-    });
-}
-
-fn on_ui_modifier_color_channel_value_change(
-    ev: On<ScalarValueChange>,
-    q_inputs: Query<&UiModifierColorChannelInput>,
-    mut project: ResMut<EditorProject>,
-    mut state: ResMut<UiEditorState>,
-    mut edit_state: ResMut<UiModifierEditState>,
-    mut commands: Commands,
-) {
-    if let Ok(&spec) = q_inputs.get(ev.entity) {
-        apply_ui_color_channel_modifier_text(
-            spec,
-            &ev.formatted,
-            ev.committed,
-            &mut project,
-            &mut state,
-            &mut edit_state,
-            &mut commands,
-        );
-    }
-}
-
-fn on_ui_modifier_color_channel_draft_changed(
-    ev: On<ScalarDraftChanged>,
-    q_inputs: Query<&UiModifierColorChannelInput>,
-    mut project: ResMut<EditorProject>,
-    mut state: ResMut<UiEditorState>,
-    mut edit_state: ResMut<UiModifierEditState>,
-    mut commands: Commands,
-) {
-    if ev.validation != crate::ui::widgets::ValidationState::Valid {
-        return;
-    }
-    if let Ok(&spec) = q_inputs.get(ev.entity) {
-        apply_ui_color_channel_modifier_text(
-            spec,
-            &ev.text,
-            false,
-            &mut project,
-            &mut state,
-            &mut edit_state,
-            &mut commands,
-        );
-    }
-}
-
-fn on_ui_modifier_color_channel_cancelled(
-    ev: On<ScalarEditCancelled>,
-    q_inputs: Query<&UiModifierColorChannelInput>,
-    mut project: ResMut<EditorProject>,
-    mut state: ResMut<UiEditorState>,
-    mut commands: Commands,
-) {
-    let Ok(&spec) = q_inputs.get(ev.entity) else {
-        return;
-    };
-    let Some(sel_id) = state.selected_widget else {
-        return;
-    };
-    cancel_coalesced_ui_edit(
-        &mut project,
-        &mut state,
-        sel_id,
-        UiScrubKey::Modifier(spec.modifier_index),
-        false,
-    );
-    let restored_rgba = state
-        .model
-        .node(sel_id)
-        .and_then(|n| n.modifiers.get(spec.modifier_index))
-        .and_then(|m| parse_ui_color_literal_args(&m.args_raw))
-        .map(|(rgba, _)| rgba)
-        .unwrap_or([1.0; 4]);
-    let mod_idx = spec.modifier_index;
-    let has_alpha = spec.has_alpha;
-    commands.queue(move |world: &mut World| {
-        let swatches: Vec<Entity> = world
-            .query::<(Entity, &UiModifierColorSwatch)>()
-            .iter(world)
-            .filter(|(_, s)| s.modifier_index == mod_idx)
-            .map(|(e, _)| e)
-            .collect();
-        for sw in swatches {
-            sync_color_swatch(world, sw, restored_rgba, has_alpha, false, false);
-        }
-    });
-}
-
-fn on_ui_modifier_color_swatch_activate(
-    ev: On<Activate>,
-    q_swatches: Query<&UiModifierColorSwatch>,
-    mut commands: Commands,
-) {
-    let swatch = ev.entity;
-    let Ok(&sw_meta) = q_swatches.get(swatch) else {
-        return;
-    };
-    commands.queue(move |world: &mut World| {
-        if world.get_entity(swatch).is_err() {
-            return;
-        }
-        let existing_popovers: Vec<(Entity, Entity)> = world
-            .query::<(Entity, &ColorPanelPopover)>()
-            .iter(world)
-            .map(|(overlay_root, pop)| (overlay_root, pop.overlay.anchor))
-            .collect();
-        let mut closed_same = false;
-        for (overlay_root, anchor) in existing_popovers {
-            dismiss_overlay(world, overlay_root, OverlayDismissReason::Programmatic);
-            if anchor == swatch {
-                closed_same = true;
-            }
-        }
-        if closed_same {
-            return;
-        }
-        let rgba = world
-            .get::<crate::ui::widgets::PetalsColorSwatchState>(swatch)
-            .map(|s| s.rgba)
-            .unwrap_or([1.0, 1.0, 1.0, 1.0]);
-        let popover = spawn_color_panel_popover(
-            world,
-            swatch,
-            PetalsColorPanelProps {
-                rgba,
-                has_alpha: sw_meta.has_alpha,
-                is_byte_range: false,
-            },
-        );
-        world
-            .entity_mut(popover.color_panel)
-            .insert(ActiveUiModifierColorPopover {
-                swatch,
-                modifier_index: sw_meta.modifier_index,
-                has_alpha: sw_meta.has_alpha,
-            })
-            .observe(on_ui_modifier_color_panel_change)
-            .observe(on_ui_modifier_color_panel_cancelled);
-        world
-            .entity_mut(popover.overlay.root)
-            .observe(|_: On<OverlayDismissed>, mut st: ResMut<UiEditorState>| {
-                st.diag_dirty = true;
-            });
-    });
-}
-
-fn on_ui_modifier_color_panel_change(
-    ev: On<ColorPanelChange>,
-    q_popovers: Query<&ActiveUiModifierColorPopover>,
-    mut project: ResMut<EditorProject>,
-    mut state: ResMut<UiEditorState>,
-    mut edit_state: ResMut<UiModifierEditState>,
-    mut commands: Commands,
-) {
-    let Ok(&link) = q_popovers.get(ev.entity) else {
-        return;
-    };
-    let Some(path) = state.active_doc.clone() else {
-        return;
-    };
-    let Some(sel_id) = state.selected_widget else {
-        return;
-    };
-    let Some(modifier) = state
-        .model
-        .node(sel_id)
-        .and_then(|n| n.modifiers.get(link.modifier_index))
-        .cloned()
-    else {
-        return;
-    };
-    let Some(source) = project.documents.get(&path).map(|d| d.source.clone()) else {
-        return;
-    };
-    let formatted_args = format_ui_color_args(ev.rgba, link.has_alpha);
-    let updated = upsert_widget_modifier_at(&source, &modifier, &formatted_args);
-    apply_coalesced_ui_edit(
-        &mut project,
-        &mut state,
-        &mut edit_state,
-        sel_id,
-        UiScrubKey::Modifier(link.modifier_index),
-        updated,
-        ev.committed,
-        true,
-    );
-
-    let swatch = link.swatch;
-    let mod_idx = link.modifier_index;
-    let has_alpha = link.has_alpha;
-    let rgba = ev.rgba;
-    commands.queue(move |world: &mut World| {
-        if world.get_entity(swatch).is_ok() {
-            sync_color_swatch(world, swatch, rgba, has_alpha, false, false);
-        }
-        let channels: Vec<(Entity, usize)> = world
-            .query::<(Entity, &UiModifierColorChannelInput)>()
-            .iter(world)
-            .filter(|(_, c)| c.modifier_index == mod_idx)
-            .map(|(e, c)| (e, c.channel_index))
-            .collect();
-        for (ch_ent, ch_idx) in channels {
-            if ch_idx < 4 {
-                let formatted = format_ui_color_channel(rgba[ch_idx]);
-                let props = PetalsScalarInputProps::new(formatted, true)
-                    .with_range(Some(0.0), Some(1.0))
-                    .with_step(Some(0.01))
-                    .with_prefix(["R", "G", "B", "A"][ch_idx]);
-                sync_scalar_input(world, ch_ent, &props);
-            }
-        }
-    });
-}
-
-fn on_ui_modifier_color_panel_cancelled(
-    ev: On<ColorPanelCancelled>,
-    q_popovers: Query<&ActiveUiModifierColorPopover>,
-    mut project: ResMut<EditorProject>,
-    mut state: ResMut<UiEditorState>,
-    mut commands: Commands,
-) {
-    let Ok(&link) = q_popovers.get(ev.entity) else {
-        return;
-    };
-    if let Some(sel_id) = state.selected_widget {
-        cancel_coalesced_ui_edit(
-            &mut project,
-            &mut state,
-            sel_id,
-            UiScrubKey::Modifier(link.modifier_index),
-            true,
-        );
-    }
-    let swatch = link.swatch;
-    let mod_idx = link.modifier_index;
-    let has_alpha = link.has_alpha;
-    let rgba = ev.restored_rgba;
-    commands.queue(move |world: &mut World| {
-        if world.get_entity(swatch).is_ok() {
-            sync_color_swatch(world, swatch, rgba, has_alpha, false, false);
-        }
-        let channels: Vec<(Entity, usize)> = world
-            .query::<(Entity, &UiModifierColorChannelInput)>()
-            .iter(world)
-            .filter(|(_, c)| c.modifier_index == mod_idx)
-            .map(|(e, c)| (e, c.channel_index))
-            .collect();
-        for (ch_ent, ch_idx) in channels {
-            if ch_idx < 4 {
-                let formatted = format_ui_color_channel(rgba[ch_idx]);
-                let props = PetalsScalarInputProps::new(formatted, true)
-                    .with_range(Some(0.0), Some(1.0))
-                    .with_step(Some(0.01))
-                    .with_prefix(["R", "G", "B", "A"][ch_idx]);
-                sync_scalar_input(world, ch_ent, &props);
-            }
-        }
-    });
-}
-
-pub(super) fn spawn_modifiers_section(
-    commands: &mut Commands,
-    insp_ent: Entity,
-    state: &UiEditorState,
-    node: &crate::model::ui_document::UiWidgetNode,
-) {
-    commands.queue(|world: &mut World| {
-        world.init_resource::<UiModifierEditState>();
-    });
-
-    // 1. Applied Modifiers list (excluding `at`/`size` which are in TRANSFORM)
-    let visible_mods: Vec<(usize, &crate::model::ui_document::UiModifier)> = node
+    let skip_onclick = node.kind == UiWidgetKind::Button || node.on_click_raw.is_some();
+    let block_mods: Vec<(usize, &crate::model::ui_document::UiModifier)> = node
         .modifiers
         .iter()
         .enumerate()
-        .filter(|(_, m)| !matches!(m.method.as_str(), "at" | "size"))
+        .filter(|(_, m)| {
+            (m.block_raw.is_some() || ui_modifier_requires_trailing_block(&m.method))
+                && !(skip_onclick && m.method == "onClick")
+        })
         .collect();
 
-    let applied_hdr = spawn_section_title(
+    let applicable_specs: Vec<_> = ui_modifier_catalog()
+        .iter()
+        .filter(|s| {
+            s.is_block
+                && !(skip_onclick && s.method == "onClick")
+                && ui_modifier_applies_to_widget(&node.callee_name, s.method)
+        })
+        .collect();
+
+    if block_mods.is_empty() && applicable_specs.is_empty() {
+        return;
+    }
+
+    let hdr = spawn_section_title(
         commands,
-        &format!("MODIFIERS ({})", visible_mods.len()),
+        &format!("CALLBACKS & STATE BLOCKS ({})", block_mods.len()),
     );
-    commands.entity(insp_ent).add_child(applied_hdr);
+    commands.entity(slot_ent).add_child(hdr);
 
-    let active_path = state.active_doc.clone().unwrap_or_default();
-    let widget_id = node.id;
-
-    for (mod_idx, m) in visible_mods {
+    for (mod_idx, m) in block_mods {
+        let spec = ui_modifier_spec(&m.method);
         let method_lbl = format!(".{}", m.method);
-        let cat_lbl = m.category.label();
+        let cat_lbl = spec.map_or(m.category.label(), |s| s.group);
         let edit_seed = m.edit_value();
-        let color_lit = if m.block_raw.is_none() && is_ui_color_modifier_method(&m.method) {
-            parse_ui_color_literal_args(&m.args_raw)
-        } else {
-            None
-        };
-        let scalar_constraints =
-            ui_scalar_modifier_constraints(&m.method, &m.args_raw, m.block_raw.is_some());
-        let supports_structured = color_lit.is_some() || scalar_constraints.is_some();
-
-        let right_actions = commands
-            .spawn_scene(bsn! {
-                Node {
-                    display: Display::Flex,
-                    flex_direction: FlexDirection::Row,
-                    align_items: AlignItems::Center,
-                    column_gap: px(4),
-                }
-            })
-            .id();
-
-        if supports_structured {
-            let fx_chip = commands
-                .spawn_scene(bsn! {
-                    Node {
-                        padding: UiRect::axes(px(4), px(1)),
-                        border: UiRect::all(px(1)),
-                        border_radius: BorderRadius::all(px(3)),
-                    }
-                    BackgroundColor({colors::GRAPH_PORT_BG})
-                    BorderColor::all(colors::PANEL_BORDER)
-                    UiToggleModifierRawModeBtn(mod_idx)
-                    Tooltip("Toggle structured control / raw HKS expression")
-                    EntityCursor::System(SystemCursorIcon::Pointer)
-                    on(on_toggle_modifier_raw_mode_press)
-                    Children [
-                        Text("fx")
-                        TextFont { font: FontSourceTemplate::Handle(fonts::MONO), font_size: FontSize::Px(8.5) }
-                        TextColor({colors::TEXT_MUTED})
-                        Pickable::IGNORE
-                    ]
-                })
-                .id();
-            commands.entity(right_actions).add_child(fx_chip);
-        }
 
         let rm_btn = commands
             .spawn_scene(bsn! {
@@ -967,18 +1832,17 @@ pub(super) fn spawn_modifiers_section(
                     border_radius: BorderRadius::all(px(2)),
                 }
                 RemoveUiModifierBtn(mod_idx)
-                Tooltip("Remove Modifier")
+                Tooltip("Remove Block Modifier")
                 EntityCursor::System(SystemCursorIcon::Pointer)
                 on(on_remove_modifier_press)
                 Children [
-                    Text("×")
+                    Text("↺")
                     TextFont { font: FontSourceTemplate::Handle(fonts::BOLD), font_size: FontSize::Px(10.5) }
-                    TextColor({colors::ERROR_RED})
+                    TextColor({colors::TEXT_MUTED})
                     Pickable::IGNORE
                 ]
             })
             .id();
-        commands.entity(right_actions).add_child(rm_btn);
 
         let header_row = commands
             .spawn_scene(bsn! {
@@ -1001,13 +1865,13 @@ pub(super) fn spawn_modifiers_section(
                         TextFont { font: FontSourceTemplate::Handle(fonts::MONO), font_size: FontSize::Px(10.5) }
                         TextColor({colors::CALL_CYAN})
                         --
-                        Text({cat_lbl})
+                        Text({cat_lbl.to_string()})
                         TextFont { font: FontSourceTemplate::Handle(fonts::REGULAR), font_size: FontSize::Px(9.0) }
                         TextColor({colors::TEXT_MUTED})
                     ]
                 ]
             })
-            .add_child(right_actions)
+            .add_child(rm_btn)
             .id();
 
         let control_host = commands
@@ -1016,89 +1880,14 @@ pub(super) fn spawn_modifiers_section(
                 display: Display::Flex,
                 flex_direction: FlexDirection::Row,
                 align_items: AlignItems::Center,
-                column_gap: px(4),
                 ..default()
             })
             .id();
-
-        let doc_key = active_path.clone();
-        let raw_args_clone = m.args_raw.clone();
         commands.queue(move |world: &mut World| {
             if world.get_entity(control_host).is_err() {
                 return;
             }
-            world.init_resource::<UiModifierEditState>();
-            let force_raw = world
-                .resource::<UiModifierEditState>()
-                .raw_mode_overrides
-                .contains(&(doc_key, widget_id, mod_idx));
-
-            if !force_raw
-                && let Some((rgba, has_alpha)) = color_lit
-            {
-                let swatch = spawn_color_swatch(
-                    world,
-                    control_host,
-                    PetalsColorSwatchProps {
-                        rgba,
-                        has_alpha,
-                        show_hex: false,
-                        swatch_width: 20.0,
-                        swatch_height: 19.0,
-                        disabled: false,
-                    },
-                );
-                world
-                    .entity_mut(swatch.root)
-                    .insert(UiModifierColorSwatch {
-                        modifier_index: mod_idx,
-                        has_alpha,
-                    })
-                    .observe(on_ui_modifier_color_swatch_activate);
-
-                let raw_parts: Vec<&str> = raw_args_clone.split(',').map(str::trim).collect();
-                let ch_count = if has_alpha { 4 } else { 3 };
-                for ch_idx in 0..ch_count {
-                    let ch_text = raw_parts
-                        .get(ch_idx)
-                        .copied()
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string)
-                        .unwrap_or_else(|| format_ui_color_channel(rgba[ch_idx]));
-                    let props = PetalsScalarInputProps::new(ch_text, true)
-                        .with_range(Some(0.0), Some(1.0))
-                        .with_step(Some(0.01))
-                        .with_prefix(["R", "G", "B", "A"][ch_idx]);
-                    let scalar = spawn_scalar_input(world, control_host, props);
-                    if let Some(mut node) = world.get_mut::<Node>(scalar.root) {
-                        node.min_width = px(0.0);
-                        node.padding = UiRect::axes(px(4.0), px(2.0));
-                    }
-                    world
-                        .entity_mut(scalar.root)
-                        .insert(UiModifierColorChannelInput {
-                            modifier_index: mod_idx,
-                            channel_index: ch_idx,
-                            has_alpha,
-                        })
-                        .observe(on_ui_modifier_color_channel_value_change)
-                        .observe(on_ui_modifier_color_channel_draft_changed)
-                        .observe(on_ui_modifier_color_channel_cancelled);
-                }
-            } else if !force_raw
-                && let Some(constraints) = scalar_constraints
-            {
-                let props = PetalsScalarInputProps::new(raw_args_clone.trim(), constraints.allow_float)
-                    .with_range(constraints.min, constraints.max)
-                    .with_step(constraints.step);
-                let scalar = spawn_scalar_input(world, control_host, props);
-                world
-                    .entity_mut(scalar.root)
-                    .insert(UiModifierScalarInput(mod_idx))
-                    .observe(on_ui_modifier_scalar_value_change)
-                    .observe(on_ui_modifier_scalar_draft_changed)
-                    .observe(on_ui_modifier_scalar_cancelled);
-            } else if world.contains_resource::<AssetServer>()
+            if world.contains_resource::<AssetServer>()
                 && world.contains_resource::<Assets<bevy::scene::ScenePatch>>()
             {
                 let mod_input_box = world
@@ -1115,7 +1904,7 @@ pub(super) fn spawn_modifiers_section(
                             on(on_ui_modifier_value_changed)
                         ]
                     })
-                    .expect("spawn modifier text input")
+                    .expect("spawn block modifier text input")
                     .id();
                 world.entity_mut(mod_input_box).insert(ChildOf(control_host));
                 if let Some(children) = world.get::<Children>(mod_input_box).map(|c| c.to_vec()) {
@@ -1154,16 +1943,15 @@ pub(super) fn spawn_modifiers_section(
                     flex_direction: FlexDirection::Column,
                     row_gap: px(4),
                     padding: UiRect::all(px(5)),
-                    border: UiRect::all(px(1)),
+                    border: UiRect:: left(px(2)),
                     border_radius: BorderRadius::all(px(4)),
                 }
                 BackgroundColor({colors::GRAPH_BG})
-                BorderColor::all(colors::PANEL_BORDER)
+                BorderColor::all(colors::ROW_SELECTED_BORDER)
             })
             .add_children(&[header_row, control_host])
             .id();
 
-        // Structured quick presets for common event & state modifiers
         let presets: &[(&str, &str)] = match m.method.as_str() {
             "onBack" => &[
                 ("close()", "{ close() }"),
@@ -1228,430 +2016,51 @@ pub(super) fn spawn_modifiers_section(
             commands.entity(mod_card).add_child(p_row);
         }
 
-        commands.entity(insp_ent).add_child(mod_card);
+        commands.entity(slot_ent).add_child(mod_card);
     }
 
-    // 2. Categorized `+ ADD MODIFIER` picker via shared `SegmentedChips`
-    let add_hdr = spawn_section_title(commands, "+ ADD MODIFIER");
-    commands.entity(insp_ent).add_child(add_hdr);
-
-    let cat_host = commands
-        .spawn(Node {
-            width: percent(100),
-            display: Display::Flex,
-            ..default()
-        })
-        .id();
-    commands.entity(insp_ent).add_child(cat_host);
-    let selected_cat = state.modifier_category.label().to_string();
-    let cat_options: Vec<SegmentOption> = UiModifierCategory::all()
-        .iter()
-        .map(|cat| SegmentOption {
-            id: cat.label().into(),
-            label: cat.label().into(),
-            ..default()
-        })
-        .collect();
-    commands.queue(move |world: &mut World| {
-        if world.get_entity(cat_host).is_ok() {
-            let group = spawn_segmented_chips(world, cat_host, &selected_cat, &cat_options);
-            world.entity_mut(group).observe(on_modifier_category_selected);
-        }
-    });
-
-    let specs_wrap = commands
-        .spawn_scene(bsn! {
-            Node {
-                width: percent(100),
-                display: Display::Flex,
-                flex_direction: FlexDirection::Row,
-                flex_wrap: FlexWrap::Wrap,
-                column_gap: px(4),
-                row_gap: px(4),
-            }
-        })
-        .id();
-    for spec in ui_modifier_catalog()
-        .iter()
-        .filter(|s| s.category == state.modifier_category && !matches!(s.method, "at" | "size"))
-    {
-        let present = node.modifiers.iter().any(|m| m.method == spec.method);
-        let lbl = format!("+ .{}", spec.method);
-        let chip = commands
+    if !applicable_specs.is_empty() {
+        let chips_wrap = commands
             .spawn_scene(bsn! {
                 Node {
-                    padding: UiRect::axes(px(5), px(2)),
-                    border: UiRect::all(px(1)),
-                    border_radius: BorderRadius::all(px(3)),
+                    width: percent(100),
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    flex_wrap: FlexWrap::Wrap,
+                    column_gap: px(4),
+                    row_gap: px(4),
                 }
-                BackgroundColor({if present { colors::ROW_SELECTED_BG } else { colors::TOOLBAR_BG }})
-                BorderColor::all(if present { colors::ROW_SELECTED_BORDER } else { colors::PANEL_BORDER })
-                AddUiModifierChip({spec.method.to_string()})
-                Tooltip({spec.description})
-                EntityCursor::System(SystemCursorIcon::Pointer)
-                on(on_add_modifier_chip_press)
-                Children [
-                    Text({lbl})
-                    TextFont { font: FontSourceTemplate::Handle(fonts::MONO), font_size: FontSize::Px(9.5) }
-                    TextColor({if present { colors::TEXT_PRIMARY } else { colors::CALL_CYAN }})
-                    Pickable::IGNORE
-                ]
             })
             .id();
-        commands.entity(specs_wrap).add_child(chip);
-    }
-    commands.entity(insp_ent).add_child(specs_wrap);
-    let _ = init_seeded_input;
-}
-
-#[cfg(all(test, not(target_arch = "wasm32")))]
-mod scalar_and_color_modifier_tests {
-    use super::*;
-    use crate::model::project::ScriptDocument;
-    use crate::model::ui_document::parse_ui_document;
-    use crate::ui::widgets::{EditorWidgetsPlugin, OverlayStack, ScalarInputConfig};
-
-    #[test]
-    fn ui_editor_scalar_and_color_modifiers_round_trip_and_preserve_non_literal_expressions() {
-        let initial_ui_hks = r#"global fn view(close: Fn() -> Unit) -> UiNode {
-    canvas {
-        column {
-            text("Title").fontSize(32).color(1.0, 0.8, 0.4, 1.0).reveal(dialogue.revealedCharacters)
-        }.padding(16).gap(12).surface(0.12, 0.14, 0.2, 0.9).opacity(0.85).color(themeR, 1.0, 1.0, 1.0)
-    }
-}
-"#;
-
-        // 1. Pure classifier checks: literal scalars/colors upgrade; arbitrary expressions stay raw text.
-        assert!(ui_scalar_modifier_constraints("fontSize", "32", false).is_some());
-        assert!(ui_scalar_modifier_constraints("padding", "16", false).is_some());
-        assert!(ui_scalar_modifier_constraints("opacity", "0.85", false).is_some());
-        assert!(ui_scalar_modifier_constraints("borderRadius", "8", false).is_some());
-        assert!(ui_scalar_modifier_constraints("borderWidth", "2", false).is_some());
-        assert!(
-            ui_scalar_modifier_constraints("reveal", "dialogue.revealedCharacters", false)
-                .is_none(),
-            "non-literal HKS expression must remain a raw text input"
-        );
-        assert_eq!(
-            parse_ui_color_literal_args("0.12, 0.14, 0.2, 0.9"),
-            Some(([0.12, 0.14, 0.2, 0.9], true))
-        );
-        assert_eq!(
-            parse_ui_color_literal_args("0.25, 0.5, 1.0"),
-            Some(([0.25, 0.5, 1.0, 1.0], false))
-        );
-        assert!(
-            parse_ui_color_literal_args("themeR, 1.0, 1.0, 1.0").is_none(),
-            "color modifier with variable expression must remain editable as raw text"
-        );
-
-        // 2. Full ECS round-trip: mount `spawn_modifiers_section` on the `column` widget.
-        let mut app = App::new();
-        app.add_plugins((
-            TaskPoolPlugin::default(),
-            bevy::asset::AssetPlugin::default(),
-            bevy::scene::ScenePlugin,
-            EditorWidgetsPlugin,
-        ))
-        .init_asset::<Font>()
-        .init_resource::<ButtonInput<KeyCode>>();
-
-        let mut project = EditorProject::load_embedded_demo();
-        project.documents.insert(
-            "ui/test_card.hks".into(),
-            ScriptDocument::from_source("ui/test_card.hks".into(), initial_ui_hks.into(), false),
-        );
-
-        let mut ui_state = UiEditorState::default();
-        ui_state.active_doc = Some("ui/test_card.hks".into());
-        ui_state.model = parse_ui_document(initial_ui_hks, (1920, 1080));
-        let col_node = ui_state
-            .model
-            .nodes
-            .iter()
-            .find(|n| n.callee_name == "column")
-            .expect("column widget")
-            .clone();
-        ui_state.selected_widget = Some(col_node.id);
-
-        app.insert_resource(project);
-        app.insert_resource(ui_state);
-
-        let insp_root = app.world_mut().spawn(Node::default()).id();
-        {
-            let st_snapshot = app
-                .world()
-                .resource::<UiEditorState>()
-                .model
-                .node(col_node.id)
-                .unwrap()
-                .clone();
-            let mut commands = app.world_mut().commands();
-            let st = UiEditorState {
-                active_doc: Some("ui/test_card.hks".into()),
-                selected_widget: Some(col_node.id),
-                ..default()
-            };
-            spawn_modifiers_section(&mut commands, insp_root, &st, &st_snapshot);
+        for spec in applicable_specs {
+            let present = node.modifiers.iter().any(|m| m.method == spec.method);
+            let lbl = format!("+ .{}", spec.method);
+            let chip = commands
+                .spawn_scene(bsn! {
+                    Node {
+                        padding: UiRect::axes(px(5), px(2)),
+                        border: UiRect::all(px(1)),
+                        border_radius: BorderRadius::all(px(3)),
+                    }
+                    BackgroundColor({if present { colors::ROW_SELECTED_BG } else { colors::TOOLBAR_BG }})
+                    BorderColor::all(if present { colors::ROW_SELECTED_BORDER } else { colors::PANEL_BORDER })
+                    AddUiModifierChip({spec.method.to_string()})
+                    Tooltip({spec.description})
+                    EntityCursor::System(SystemCursorIcon::Pointer)
+                    on(on_add_modifier_chip_press)
+                    Children [
+                        Text({lbl})
+                        TextFont { font: FontSourceTemplate::Handle(fonts::MONO), font_size: FontSize::Px(9.5) }
+                        TextColor({if present { colors::TEXT_PRIMARY } else { colors::CALL_CYAN }})
+                        Pickable::IGNORE
+                    ]
+                })
+                .id();
+            commands.entity(chips_wrap).add_child(chip);
         }
-        app.update();
-
-        // `.padding(16)`, `.gap(12)`, `.opacity(0.85)` mounted as `UiModifierScalarInput` with neutral accents.
-        let scalar_mods: Vec<(Entity, usize, Option<Color>)> = app
-            .world_mut()
-            .query::<(Entity, &UiModifierScalarInput, &ScalarInputConfig)>()
-            .iter(app.world())
-            .map(|(e, m, cfg)| (e, m.0, cfg.prefix_accent))
-            .collect();
-        assert_eq!(scalar_mods.len(), 3);
-        assert!(scalar_mods.iter().all(|(_, _, acc)| acc.is_none()));
-
-        // `.surface(0.12, 0.14, 0.2, 0.9)` mounted a `UiModifierColorSwatch` + 4 neutral R/G/B/A scalar channels.
-        let swatch = app
-            .world_mut()
-            .query::<(Entity, &UiModifierColorSwatch)>()
-            .single(app.world())
-            .expect("surface color swatch")
-            .0;
-        let ch_count = app
-            .world_mut()
-            .query::<&UiModifierColorChannelInput>()
-            .iter(app.world())
-            .count();
-        assert_eq!(ch_count, 4);
-
-        // Non-literal `.color(themeR, 1.0, 1.0, 1.0)` stayed a raw text `UiModifierValueInput` with zero data loss!
-        let raw_inputs: Vec<String> = app
-            .world_mut()
-            .query::<(&UiModifierValueInput, &EditableText)>()
-            .iter(app.world())
-            .map(|(_, ed)| ed.value().to_string())
-            .collect();
-        assert_eq!(raw_inputs, vec!["themeR, 1.0, 1.0, 1.0"]);
-
-        // 3. Scrub `.padding(16)` scalar modifier across live frames -> commits 1 single Undo step!
-        let padding_idx = col_node
-            .modifiers
-            .iter()
-            .position(|m| m.method == "padding")
-            .unwrap();
-        let padding_scalar = scalar_mods
-            .iter()
-            .find(|(_, idx, _)| *idx == padding_idx)
-            .unwrap()
-            .0;
-        for (val, committed) in [(20.0, false), (24.0, false), (24.0, true)] {
-            app.world_mut().trigger(ScalarValueChange {
-                entity: padding_scalar,
-                value: val,
-                formatted: format!("{}", val as i32),
-                committed,
-            });
-            app.world_mut().flush();
-        }
-        assert!(
-            app.world().resource::<EditorProject>().documents["ui/test_card.hks"]
-                .source
-                .contains(".padding(24)")
-        );
-        assert_eq!(
-            app.world().resource::<EditorProject>().documents["ui/test_card.hks"]
-                .undo_stack
-                .len(),
-            1,
-            "multi-frame scalar modifier scrub must coalesce into 1 undo step"
-        );
-
-        // 4. Click `.surface(...)` swatch -> open ColorPanelPopover -> scrub + commit -> Escape dismiss!
-        app.world_mut().trigger(Activate { entity: swatch });
-        app.world_mut().flush();
-        assert_eq!(app.world().resource::<OverlayStack>().entries.len(), 1);
-        let popover = *app
-            .world_mut()
-            .query::<&ColorPanelPopover>()
-            .single(app.world())
-            .expect("UI modifier ColorPanelPopover");
-
-        app.world_mut().trigger(ColorPanelChange {
-            entity: popover.color_panel,
-            rgba: [0.2, 0.35, 0.65, 0.92],
-            committed: false,
-        });
-        app.world_mut().flush();
-        app.world_mut().trigger(ColorPanelChange {
-            entity: popover.color_panel,
-            rgba: [0.2, 0.4, 0.8, 0.95],
-            committed: true,
-        });
-        app.world_mut().flush();
-
-        let updated_src = app.world().resource::<EditorProject>().documents["ui/test_card.hks"]
-            .source
-            .clone();
-        assert!(
-            updated_src.contains(".surface(0.2, 0.4, 0.8, 0.95)"),
-            "expected updated .surface modifier in:\n{updated_src}"
-        );
-        assert!(
-            updated_src.contains(".color(themeR, 1.0, 1.0, 1.0)"),
-            "non-literal sibling modifier expression must be preserved verbatim"
-        );
-        assert!(hiraku_script::parse_program(&updated_src).is_ok());
-        assert_eq!(
-            app.world().resource::<EditorProject>().documents["ui/test_card.hks"]
-                .undo_stack
-                .len(),
-            2,
-            "padding scrub + color popover scrub should produce exactly 2 undo steps total"
-        );
-
-        // Escape dismisses the ColorPanelPopover via OverlayStack.
-        {
-            let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
-            keys.reset_all();
-            keys.press(KeyCode::Escape);
-        }
-        app.update();
-        assert!(app.world().resource::<OverlayStack>().entries.is_empty());
-    }
-
-    #[test]
-    fn ui_editor_rejects_out_of_bounds_opacity_drafts_and_preserves_80_undo_entries_on_scrub() {
-        use crate::model::project::MAX_DOCUMENT_UNDO_ENTRIES;
-        use crate::ui::widgets::ValidationState;
-
-        let initial_ui_hks = r#"global fn view(close: Fn() -> Unit) -> UiNode {
-    canvas {
-        column {
-            text("Title")
-        }.padding(16).opacity(0.85).surface(0.1, 0.2, 0.3, 1.0)
+        commands.entity(slot_ent).add_child(chips_wrap);
     }
 }
-"#;
 
-        let mut app = App::new();
-        app.add_plugins((
-            TaskPoolPlugin::default(),
-            bevy::asset::AssetPlugin::default(),
-            bevy::scene::ScenePlugin,
-            EditorWidgetsPlugin,
-        ))
-        .init_asset::<Font>()
-        .init_resource::<ButtonInput<KeyCode>>();
-
-        let mut project = EditorProject::load_embedded_demo();
-        let mut doc =
-            ScriptDocument::from_source("ui/test_bounds.hks".into(), initial_ui_hks.into(), false);
-        for i in 0..MAX_DOCUMENT_UNDO_ENTRIES {
-            doc.undo_stack.push(format!("// undo_entry_{i}\n{initial_ui_hks}"));
-        }
-        project.documents.insert("ui/test_bounds.hks".into(), doc);
-
-        let mut ui_state = UiEditorState::default();
-        ui_state.active_doc = Some("ui/test_bounds.hks".into());
-        ui_state.model = parse_ui_document(initial_ui_hks, (1920, 1080));
-        let col_node = ui_state
-            .model
-            .nodes
-            .iter()
-            .find(|n| n.callee_name == "column")
-            .unwrap()
-            .clone();
-        ui_state.selected_widget = Some(col_node.id);
-
-        app.insert_resource(project);
-        app.insert_resource(ui_state);
-
-        let insp_root = app.world_mut().spawn(Node::default()).id();
-        {
-            let mut commands = app.world_mut().commands();
-            let st = UiEditorState {
-                active_doc: Some("ui/test_bounds.hks".into()),
-                selected_widget: Some(col_node.id),
-                ..default()
-            };
-            spawn_modifiers_section(&mut commands, insp_root, &st, &col_node);
-        }
-        app.update();
-
-        let opacity_idx = col_node
-            .modifiers
-            .iter()
-            .position(|m| m.method == "opacity")
-            .unwrap();
-        let opacity_scalar = app
-            .world_mut()
-            .query::<(Entity, &UiModifierScalarInput)>()
-            .iter(app.world())
-            .find(|(_, m)| m.0 == opacity_idx)
-            .unwrap()
-            .0;
-
-        // 1. §7.2: Out-of-bounds `opacity` draft ("2" > max 1.0, or "-0.5" < min 0.0) MUST NEVER
-        //    enter `.hks` source!
-        for bad in ["2", "1.5", "-0.5"] {
-            app.world_mut().trigger(ScalarDraftChanged {
-                entity: opacity_scalar,
-                text: bad.to_string(),
-                validation: ValidationState::Error("Out of range".into()),
-            });
-            app.world_mut().flush();
-            app.world_mut()
-                .resource_scope(|world, mut proj: Mut<EditorProject>| {
-                    world.resource_scope(|_world, mut st: Mut<UiEditorState>| {
-                        apply_ui_scalar_modifier_text(
-                            opacity_idx,
-                            bad,
-                            false,
-                            &mut proj,
-                            &mut st,
-                            &mut UiModifierEditState::default(),
-                        );
-                    });
-                });
-        }
-        assert!(
-            app.world().resource::<EditorProject>().documents["ui/test_bounds.hks"]
-                .source
-                .contains(".opacity(0.85)"),
-            "out-of-bounds opacity drafts must never overwrite .opacity(0.85) in .hks source"
-        );
-        assert!(
-            !app.world().resource::<EditorProject>().documents["ui/test_bounds.hks"]
-                .source
-                .contains(".opacity(2)")
-        );
-
-        // 2. §7.3: 30-step scrub on `.opacity(...)` at 80 undo capacity preserves 79 old + 1 pre-scrub base!
-        for step in 1..=30 {
-            let v = (step as f64) * 0.02;
-            let formatted = format!("{v:.2}");
-            app.world_mut().trigger(ScalarValueChange {
-                entity: opacity_scalar,
-                value: v,
-                formatted,
-                committed: false,
-            });
-            app.world_mut().flush();
-            let stack =
-                &app.world().resource::<EditorProject>().documents["ui/test_bounds.hks"].undo_stack;
-            assert_eq!(stack.len(), 80);
-            assert!(stack[0].starts_with("// undo_entry_0\n"));
-        }
-        app.world_mut().trigger(ScalarValueChange {
-            entity: opacity_scalar,
-            value: 0.6,
-            formatted: "0.6".to_string(),
-            committed: true,
-        });
-        app.world_mut().flush();
-
-        let doc = &app.world().resource::<EditorProject>().documents["ui/test_bounds.hks"];
-        assert!(doc.source.contains(".opacity(0.6)"));
-        assert_eq!(doc.undo_stack.len(), 80);
-        assert!(doc.undo_stack[0].starts_with("// undo_entry_1\n"));
-        assert!(doc.undo_stack[78].starts_with("// undo_entry_79\n"));
-        assert_eq!(doc.undo_stack[79], initial_ui_hks);
-    }
-}
+#[allow(dead_code)]
+fn _keep_schema_bundle_type(_: &PluginSchemaBundle) {}

@@ -305,7 +305,20 @@ pub(super) fn spawn_project_overview(
     commands.entity(parent).add_child(settings_card);
 
     // Diagnostics section
-    let diag_title = format!("Diagnostics ({})", project.diagnostics.len());
+    let err_count = project.error_count();
+    let warn_count = project.warning_count();
+    let diag_title = if warn_count > 0 && err_count == 0 {
+        format!("Diagnostics (0 errors, {warn_count} warnings)")
+    } else {
+        format!("Diagnostics ({})", project.diagnostics.len())
+    };
+    let hdr_color = if err_count > 0 {
+        colors::ERROR_RED
+    } else if warn_count > 0 {
+        colors::PAUSE_AMBER
+    } else {
+        colors::PLAY_GREEN
+    };
     let diag_hdr = commands
         .spawn_scene(bsn! {
             Text({diag_title})
@@ -313,7 +326,7 @@ pub(super) fn spawn_project_overview(
                 font: FontSourceTemplate::Handle(fonts::BOLD),
                 font_size: FontSize::Px(12.0),
             }
-            TextColor({if project.diagnostics.is_empty() { colors::PLAY_GREEN } else { colors::ERROR_RED }})
+            TextColor({hdr_color})
         })
         .id();
     commands.entity(parent).add_child(diag_hdr);
@@ -321,6 +334,23 @@ pub(super) fn spawn_project_overview(
     for diag in project.diagnostics.iter().take(12) {
         let msg = format!("{}: {}", diag.display_location(), diag.message);
         let diag_path = diag.path.clone();
+        let (glyph, accent, bg) = match diag.severity {
+            crate::model::DiagnosticSeverity::Error => (
+                Icon::CircleAlert,
+                colors::ERROR_RED,
+                Color::srgba(0.45, 0.14, 0.14, 0.35),
+            ),
+            crate::model::DiagnosticSeverity::Warning => (
+                Icon::TriangleAlert,
+                colors::PAUSE_AMBER,
+                Color::srgba(0.45, 0.34, 0.08, 0.28),
+            ),
+            crate::model::DiagnosticSeverity::Info => (
+                Icon::Info,
+                colors::TEXT_MUTED,
+                colors::GRAPH_PORT_BG.with_alpha(0.45),
+            ),
+        };
         let row = commands
             .spawn_scene(bsn! {
                 Node {
@@ -332,19 +362,19 @@ pub(super) fn spawn_project_overview(
                     padding: UiRect::all(px(6)),
                     border_radius: BorderRadius::all(px(4)),
                 }
-                BackgroundColor({Color::srgba(0.45, 0.14, 0.14, 0.35)})
+                BackgroundColor({bg})
                 OpenProjectScriptRow { path: {diag_path} }
                 EntityCursor::System(SystemCursorIcon::Pointer)
                 on(on_project_script_press)
                 Children [
-                    @{icons::icon(Icon::CircleAlert, 12.5, colors::ERROR_RED)}
+                    @{icons::icon(glyph, 12.5, accent)}
                     --
                     Text({msg})
                     TextFont {
                         font: FontSourceTemplate::Handle(fonts::MONO),
                         font_size: FontSize::Px(11.0),
                     }
-                    TextColor({colors::ERROR_RED})
+                    TextColor({accent})
                 ]
             })
             .id();

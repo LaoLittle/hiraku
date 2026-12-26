@@ -1,31 +1,30 @@
 use super::components::{
-    ApplyGltfCamPresetAction, ComposerConditionalSection, ComposerDynamicContainer,
-    ComposerDynamicLabel, ComposerInputKind, ComposerTabVisual, DeleteGltfPoseAction,
-    DeleteVideoPoseAction, PickGltfModelAction, PickVideoPoseClipAction, SelectGltfPoseAction,
-    SetGltfMorphWeightAction, ToggleExprBasisAction, ToggleExprDefaultAction,
-    ToggleGltfNodeVisibilityAction,
+    ApplyGltfCamPresetAction, ComposerColorRole, ComposerConditionalSection,
+    ComposerDynamicContainer, ComposerDynamicLabel, ComposerInputKind, ComposerScalarRole,
+    ComposerScalarSlot, ComposerTabVisual, DeleteGltfPoseAction, DeleteVideoPoseAction,
+    PickGltfModelAction, PickVideoPoseClipAction, SelectGltfPoseAction, SetGltfMorphWeightAction,
+    ToggleExprBasisAction, ToggleExprDefaultAction, ToggleGltfNodeVisibilityAction,
 };
 use super::expressions::{on_toggle_expr_basis_press, on_toggle_expr_default_press};
-use super::scene::{compact_input_scene, mini_label};
+use super::scene::{color_slot_scene, compact_input_scene, mini_label, scalar_slot_scene};
 use super::state::{CharacterComposerState, ComposerDialogAction, MAX_VISIBLE_COMPOSER_CHIPS};
 use crate::icons::{self, Icon};
 use crate::layout::Tooltip;
 use crate::model::EditorProject;
 use crate::model::asset_import::{list_project_gltf_models, list_project_video_clips};
-use crate::model::character_doc::{CharacterDocument, CharacterGltfPoseDoc, CharacterVideoPoseDoc};
+use crate::model::character_doc::CharacterDocument;
 use crate::theme::colors;
 use crate::ui::character_preview::CharacterPreviewState;
 use crate::ui::file_dialog::{
     FileDialogFilter, FileDialogMode, FileDialogPurpose, OpenFileDialogRequest,
 };
 use bevy::feathers::constants::fonts;
-use hiraku_petals::{PetalsButton, PetalsButtonVariant, PetalsToolButton, petals_caption};
 use bevy::picking::cursor::EntityCursor;
 use bevy::prelude::*;
 use bevy::text::FontSourceTemplate;
 use bevy::ui_widgets::Activate;
 use bevy::window::{RequestRedraw, SystemCursorIcon};
-use hiraku_engine::toon::GltfShadingConfig;
+use hiraku_petals::{PetalsButton, PetalsButtonVariant, PetalsToolButton, petals_caption};
 
 pub(super) fn gltf_model_pane_scene() -> impl Scene {
     bsn! {
@@ -126,7 +125,7 @@ pub(super) fn gltf_model_pane_scene() -> impl Scene {
                 ]
             ]
             --
-            // 3D Camera Framing card
+            // 3D Camera Framing card (Live 60Hz PetalsScalarInput controls)
             Node {
                 width: percent(100),
                 display: Display::Flex,
@@ -146,7 +145,6 @@ pub(super) fn gltf_model_pane_scene() -> impl Scene {
                 }
                 TextColor({colors::TEXT_MUTED})
                 --
-                // Framing presets
                 Node {
                     width: percent(100),
                     display: Display::Flex,
@@ -171,15 +169,15 @@ pub(super) fn gltf_model_pane_scene() -> impl Scene {
                 Children [
                     @{mini_label("Dist")}
                     --
-                    @{compact_input_scene(ComposerInputKind::GltfCamDist, None)}
+                    @{scalar_slot_scene(ComposerScalarRole::GltfCamDist, None)}
                     --
                     @{mini_label("FOV")}
                     --
-                    @{compact_input_scene(ComposerInputKind::GltfCamFov, None)}
+                    @{scalar_slot_scene(ComposerScalarRole::GltfCamFov, None)}
                     --
                     @{mini_label("Light")}
                     --
-                    @{compact_input_scene(ComposerInputKind::GltfCamLight, Some(44.0))}
+                    @{scalar_slot_scene(ComposerScalarRole::GltfCamLight, Some(58.0))}
                 ]
                 --
                 Node {
@@ -192,11 +190,11 @@ pub(super) fn gltf_model_pane_scene() -> impl Scene {
                 Children [
                     @{mini_label("Look")}
                     --
-                    @{compact_input_scene(ComposerInputKind::GltfCamLookX, None)}
+                    @{scalar_slot_scene(ComposerScalarRole::GltfCamLookAxis(0), None)}
                     --
-                    @{compact_input_scene(ComposerInputKind::GltfCamLookY, None)}
+                    @{scalar_slot_scene(ComposerScalarRole::GltfCamLookAxis(1), None)}
                     --
-                    @{compact_input_scene(ComposerInputKind::GltfCamLookZ, None)}
+                    @{scalar_slot_scene(ComposerScalarRole::GltfCamLookAxis(2), None)}
                 ]
                 --
                 Node {
@@ -209,33 +207,19 @@ pub(super) fn gltf_model_pane_scene() -> impl Scene {
                 Children [
                     @{mini_label("Off")}
                     --
-                    @{compact_input_scene(ComposerInputKind::GltfCamOffX, None)}
+                    @{scalar_slot_scene(ComposerScalarRole::GltfCamOffAxis(0), None)}
                     --
-                    @{compact_input_scene(ComposerInputKind::GltfCamOffY, None)}
+                    @{scalar_slot_scene(ComposerScalarRole::GltfCamOffAxis(1), None)}
                     --
                     @{mini_label("Res")}
                     --
-                    @{compact_input_scene(ComposerInputKind::GltfCamResW, Some(48.0))}
+                    @{scalar_slot_scene(ComposerScalarRole::GltfCamResAxis(0), Some(66.0))}
                     --
-                    @{compact_input_scene(ComposerInputKind::GltfCamResH, Some(48.0))}
-                ]
-                --
-                Node {
-                    width: percent(100),
-                    display: Display::Flex,
-                    flex_direction: FlexDirection::Row,
-                    justify_content: JustifyContent::FlexEnd,
-                }
-                Children [
-                    @PetalsButton {
-                        @caption: bsn! { @petals_caption("Apply Camera") },
-                        @variant: PetalsButtonVariant::Primary,
-                    }
-                    on(on_apply_gltf_camera_clicked)
+                    @{scalar_slot_scene(ComposerScalarRole::GltfCamResAxis(1), Some(66.0))}
                 ]
             ]
             --
-            // 3D Shading card (PBR / Toon toggle + compact Toon controls)
+            // 3D Shading card (PBR / Toon toggle + PetalsScalarInput & PetalsColorSwatch Toon controls)
             Node {
                 width: percent(100),
                 display: Display::Flex,
@@ -271,24 +255,28 @@ pub(super) fn gltf_model_pane_scene() -> impl Scene {
                     width: percent(100),
                     display: Display::None,
                     flex_direction: FlexDirection::Row,
+                    flex_wrap: FlexWrap::Wrap,
                     align_items: AlignItems::Center,
-                    column_gap: px(4),
+                    column_gap: px(5),
+                    row_gap: px(4),
                 }
                 ComposerConditionalSection::GltfToonParamsRow
                 Children [
                     @{mini_label("Outline")}
                     --
-                    @{compact_input_scene(ComposerInputKind::GltfToonOutline, Some(46.0))}
+                    @{scalar_slot_scene(ComposerScalarRole::GltfToonOutline, Some(68.0))}
                     --
                     @{mini_label("Soft")}
                     --
-                    @{compact_input_scene(ComposerInputKind::GltfToonSoftness, Some(46.0))}
+                    @{scalar_slot_scene(ComposerScalarRole::GltfToonSoftness, Some(64.0))}
                     --
-                    @PetalsButton {
-                        @caption: bsn! { @petals_caption("Apply") },
-                        @variant: PetalsButtonVariant::Primary,
-                    }
-                    on(on_apply_gltf_shading_clicked)
+                    @{mini_label("Shade")}
+                    --
+                    @{color_slot_scene(ComposerColorRole::GltfToonShadeColor)}
+                    --
+                    @{mini_label("Line")}
+                    --
+                    @{color_slot_scene(ComposerColorRole::GltfToonOutlineColor)}
                 ]
             ]
         ]
@@ -511,7 +499,7 @@ pub(super) fn video_poses_pane_scene() -> impl Scene {
 }
 
 // ---------------------------------------------------------------------------
-// Multi-Mode Actor Observers (3D glTF, Video Poses, Motions & Transitions)
+// Multi-Mode Actor Observers (3D glTF & Video Poses via Lossless Session Ops)
 // ---------------------------------------------------------------------------
 
 fn on_import_gltf_model_clicked(
@@ -539,14 +527,10 @@ fn on_apply_gltf_model_clicked(
     mut composer: ResMut<CharacterComposerState>,
 ) {
     let model = composer.gltf_model_input.trim().to_string();
-    if let Some(doc) = composer.doc.as_mut() {
-        doc.gltf.model = model.clone();
+    if let Err(err) = composer.commit_gltf_model_path(&mut project, Some(&mut preview), &model) {
+        project.log_warn(err.to_string());
+    } else {
         composer.inspect_active_gltf_model(&project, true);
-        composer.save_and_refresh(
-            &mut project,
-            &mut preview,
-            format!("Updated 3D model path to `{model}`"),
-        );
     }
 }
 
@@ -564,14 +548,11 @@ fn on_pick_gltf_model_press(
         let model = act.0.clone();
         composer.gltf_model_input = model.clone();
         composer.pending_seed_gltf_model = true;
-        if let Some(doc) = composer.doc.as_mut() {
-            doc.gltf.model = model.clone();
+        if let Err(err) = composer.commit_gltf_model_path(&mut project, Some(&mut preview), &model)
+        {
+            project.log_warn(err.to_string());
+        } else {
             composer.inspect_active_gltf_model(&project, true);
-            composer.save_and_refresh(
-                &mut project,
-                &mut preview,
-                format!("Selected 3D glTF model `{model}`"),
-            );
         }
         press.propagate(false);
     }
@@ -600,81 +581,16 @@ fn on_apply_gltf_cam_preset_press(
     }
     if let Ok(preset) = q.get(press.event_target()) {
         let preset = *preset;
-        if let Some(doc) = composer.doc.as_mut() {
-            doc.gltf.camera.distance = preset.distance;
-            doc.gltf.camera.fov_deg = preset.fov_deg;
-            doc.gltf.camera.look_at[1] = preset.look_y;
-            composer.gltf_cam_dist = format!("{}", preset.distance);
-            composer.gltf_cam_fov = format!("{}", preset.fov_deg);
-            composer.gltf_cam_look_y = format!("{}", preset.look_y);
-            composer.pending_seed_gltf_cam = true;
-            composer.save_and_refresh(
-                &mut project,
-                &mut preview,
-                format!(
-                    "Applied 3D camera framing (dist={}, fov={})",
-                    preset.distance, preset.fov_deg
-                ),
-            );
+        if let Err(err) = composer.commit_gltf_camera_preset(
+            &mut project,
+            Some(&mut preview),
+            preset.distance,
+            preset.fov_deg,
+            preset.look_y,
+        ) {
+            project.log_warn(err);
         }
         press.propagate(false);
-    }
-}
-
-fn on_apply_gltf_camera_clicked(
-    _: On<Activate>,
-    mut project: ResMut<EditorProject>,
-    mut preview: ResMut<CharacterPreviewState>,
-    mut composer: ResMut<CharacterComposerState>,
-) {
-    let dist = composer
-        .gltf_cam_dist
-        .trim()
-        .parse::<f32>()
-        .unwrap_or(2.2)
-        .clamp(0.1, 100.0);
-    let fov = composer
-        .gltf_cam_fov
-        .trim()
-        .parse::<f32>()
-        .unwrap_or(35.0)
-        .clamp(5.0, 120.0);
-    let lx = composer.gltf_cam_look_x.trim().parse::<f32>().unwrap_or(0.0);
-    let ly = composer.gltf_cam_look_y.trim().parse::<f32>().unwrap_or(1.0);
-    let lz = composer.gltf_cam_look_z.trim().parse::<f32>().unwrap_or(0.0);
-    let ox = composer.gltf_cam_off_x.trim().parse::<f32>().unwrap_or(0.0);
-    let oy = composer.gltf_cam_off_y.trim().parse::<f32>().unwrap_or(0.0);
-    let rw = composer
-        .gltf_cam_res_w
-        .trim()
-        .parse::<u32>()
-        .unwrap_or(1024)
-        .clamp(64, 4096);
-    let rh = composer
-        .gltf_cam_res_h
-        .trim()
-        .parse::<u32>()
-        .unwrap_or(1024)
-        .clamp(64, 4096);
-    let light = composer
-        .gltf_cam_light
-        .trim()
-        .parse::<f32>()
-        .unwrap_or(1.0)
-        .clamp(0.0, 20.0);
-
-    if let Some(doc) = composer.doc.as_mut() {
-        doc.gltf.camera.distance = dist;
-        doc.gltf.camera.fov_deg = fov;
-        doc.gltf.camera.look_at = [lx, ly, lz];
-        doc.gltf.camera.offset = [ox, oy];
-        doc.gltf.camera.resolution = [rw, rh];
-        doc.gltf.camera.light_intensity = light;
-        composer.save_and_refresh(
-            &mut project,
-            &mut preview,
-            format!("Updated 3D camera ({rw}×{rh}, dist={dist}, fov={fov}°)"),
-        );
     }
 }
 
@@ -692,82 +608,12 @@ fn on_select_gltf_shading_mode_press(
     let Ok(ComposerTabVisual::GltfShadingMode(want_toon)) = q_tabs.get(press.event_target()) else {
         return;
     };
-    let want_toon = *want_toon;
-    let changed = {
-        let c = &mut *composer;
-        if let Some(doc) = c.doc.as_mut() {
-            if doc.gltf.shading.is_toon() == want_toon {
-                false
-            } else {
-                if let GltfShadingConfig::Toon(existing) = &doc.gltf.shading {
-                    c.gltf_last_toon_config = existing.clone();
-                }
-                if want_toon {
-                    let cfg = c.gltf_last_toon_config.clone();
-                    c.gltf_toon_outline = format!("{}", cfg.outline_width);
-                    c.gltf_toon_softness = format!("{}", cfg.softness);
-                    c.pending_seed_gltf_shading = true;
-                    doc.gltf.shading = GltfShadingConfig::Toon(cfg);
-                } else {
-                    doc.gltf.shading = GltfShadingConfig::Pbr;
-                }
-                true
-            }
-        } else {
-            false
-        }
-    };
-    if changed {
-        let mode_label = if want_toon { "Toon / Cel" } else { "PBR" };
-        composer.save_and_refresh(
-            &mut project,
-            &mut preview,
-            format!("Switched 3D shading to {mode_label}"),
-        );
+    if let Err(err) = composer.commit_gltf_shading_mode(&mut project, Some(&mut preview), *want_toon)
+    {
+        project.log_warn(err);
     }
     press.propagate(false);
     redraw.write(RequestRedraw);
-}
-
-fn on_apply_gltf_shading_clicked(
-    _: On<Activate>,
-    mut project: ResMut<EditorProject>,
-    mut preview: ResMut<CharacterPreviewState>,
-    mut composer: ResMut<CharacterComposerState>,
-) {
-    let outline = composer
-        .gltf_toon_outline
-        .trim()
-        .parse::<f32>()
-        .unwrap_or(composer.gltf_last_toon_config.outline_width)
-        .clamp(0.0, 10.0);
-    let softness = composer
-        .gltf_toon_softness
-        .trim()
-        .parse::<f32>()
-        .unwrap_or(composer.gltf_last_toon_config.softness)
-        .clamp(0.001, 1.0);
-    composer.gltf_last_toon_config.outline_width = outline;
-    composer.gltf_last_toon_config.softness = softness;
-
-    let mut cfg = composer
-        .doc
-        .as_ref()
-        .and_then(|d| d.gltf.shading.toon_config())
-        .cloned()
-        .unwrap_or_else(|| composer.gltf_last_toon_config.clone());
-    cfg.outline_width = outline;
-    cfg.softness = softness;
-    composer.gltf_last_toon_config = cfg.clone();
-
-    if let Some(doc) = composer.doc.as_mut() {
-        doc.gltf.shading = GltfShadingConfig::Toon(cfg);
-        composer.save_and_refresh(
-            &mut project,
-            &mut preview,
-            format!("Updated Toon shading (outline={outline:.2}, softness={softness:.3})"),
-        );
-    }
 }
 
 fn on_add_gltf_pose_clicked(
@@ -780,19 +626,17 @@ fn on_add_gltf_pose_clicked(
     if name.is_empty() {
         return;
     }
-    if let Some(doc) = composer.doc.as_mut() {
-        if !doc.gltf.poses.contains_key(&name) {
-            doc.upsert_gltf_pose(name.clone(), CharacterGltfPoseDoc::default());
+    match composer.commit_add_gltf_pose(&mut project, Some(&mut preview), &name) {
+        Ok(_) => {
+            composer.gltf_selected_pose = Some(name.clone());
+            composer.gltf_new_pose_name.clear();
+            composer.pending_seed_gltf_pose = true;
+            preview.selected_poses = vec![name];
+            preview.mark_render_dirty();
         }
-        composer.gltf_selected_pose = Some(name.clone());
-        composer.gltf_new_pose_name.clear();
-        composer.pending_seed_gltf_pose = true;
-        preview.selected_poses = vec![name.clone()];
-        composer.save_and_refresh(
-            &mut project,
-            &mut preview,
-            format!("Created 3D glTF pose `{name}`"),
-        );
+        Err(err) => {
+            project.log_warn(err);
+        }
     }
 }
 
@@ -809,6 +653,7 @@ fn on_select_gltf_pose_press(
     if let Ok(act) = q.get(press.event_target()) {
         composer.gltf_selected_pose = Some(act.0.clone());
         composer.ui_dirty = true;
+        composer.controls_dirty = true;
         preview.selected_poses = vec![act.0.clone()];
         preview.mark_render_dirty();
         press.propagate(false);
@@ -828,19 +673,14 @@ fn on_delete_gltf_pose_press(
     }
     if let Ok(act) = q.get(press.event_target()) {
         let name = act.0.clone();
-        if composer.doc.as_mut().is_some_and(|d| d.remove_gltf_pose(&name)) {
-            if composer.gltf_selected_pose.as_deref() == Some(name.as_str()) {
-                composer.gltf_selected_pose = composer
-                    .doc
-                    .as_ref()
-                    .and_then(|d| d.gltf.poses.keys().next().cloned());
-            }
-            preview.selected_poses.retain(|p| p != &name);
-            composer.save_and_refresh(
-                &mut project,
-                &mut preview,
-                format!("Removed 3D glTF pose `{name}`"),
-            );
+        preview.selected_poses.retain(|p| p != &name);
+        if let Ok(true) = composer.commit_delete_gltf_pose(&mut project, Some(&mut preview), &name)
+            && composer.gltf_selected_pose.as_deref() == Some(name.as_str())
+        {
+            composer.gltf_selected_pose = composer
+                .doc
+                .as_ref()
+                .and_then(|d| d.gltf.poses.keys().next().cloned());
         }
         press.propagate(false);
     }
@@ -859,19 +699,16 @@ fn on_set_gltf_morph_weight_press(
     if let Ok(act) = q.get(press.event_target()) {
         let pose = act.pose.clone();
         let morph = act.morph.clone();
-        let weight = act.weight;
-        if composer
-            .doc
-            .as_mut()
-            .is_some_and(|d| d.set_gltf_pose_morph(&pose, &morph, weight))
-        {
-            preview.selected_poses = vec![pose.clone()];
-            composer.save_and_refresh(
-                &mut project,
-                &mut preview,
-                format!("Set morph `{morph}` = {weight:.2} on pose `{pose}`"),
-            );
-        }
+        let weight = f64::from(act.weight);
+        preview.selected_poses = vec![pose.clone()];
+        let _ = composer.edit_gltf_morph_weight(
+            &mut project,
+            Some(&mut preview),
+            &pose,
+            &morph,
+            weight,
+            true,
+        );
         press.propagate(false);
     }
 }
@@ -890,17 +727,15 @@ fn on_toggle_gltf_node_visibility_press(
         let pose = act.pose.clone();
         let node = act.node.clone();
         let hide = act.hide;
-        if composer
-            .doc
-            .as_mut()
-            .is_some_and(|d| d.toggle_gltf_pose_node(&pose, &node, hide))
-        {
-            preview.selected_poses = vec![pose.clone()];
-            composer.save_and_refresh(
-                &mut project,
-                &mut preview,
-                format!("Updated node visibility for `{node}` on pose `{pose}`"),
-            );
+        preview.selected_poses = vec![pose.clone()];
+        if let Err(err) = composer.commit_toggle_gltf_node_visibility(
+            &mut project,
+            Some(&mut preview),
+            &pose,
+            &node,
+            hide,
+        ) {
+            project.log_warn(err);
         }
         press.propagate(false);
     }
@@ -938,37 +773,9 @@ fn on_save_video_pose_clicked(
     mut preview: ResMut<CharacterPreviewState>,
     mut composer: ResMut<CharacterComposerState>,
 ) {
-    let name = composer.video_pose_name.trim().to_string();
-    if name.is_empty() {
-        project.log_warn("Enter a pose name before saving a Video pose");
-        return;
-    }
-    let clip = {
-        let s = composer.video_pose_clip.trim();
-        (!s.is_empty()).then(|| s.to_string())
-    };
-    let motion = {
-        let s = composer.video_pose_motion.trim();
-        (!s.is_empty()).then(|| s.to_string())
-    };
-    if let Some(doc) = composer.doc.as_mut() {
-        doc.upsert_video_pose(
-            name.clone(),
-            CharacterVideoPoseDoc {
-                slot: None,
-                clip,
-                motion,
-            },
-        );
-        composer.video_pose_name.clear();
-        composer.video_pose_clip.clear();
-        composer.video_pose_motion.clear();
-        composer.pending_seed_video_pose = true;
-        composer.save_and_refresh(
-            &mut project,
-            &mut preview,
-            format!("Saved video pose `{name}`"),
-        );
+    if let Err(err) = composer.commit_upsert_video_pose_from_form(&mut project, Some(&mut preview))
+    {
+        project.log_warn(err);
     }
 }
 
@@ -984,13 +791,10 @@ fn on_delete_video_pose_press(
     }
     if let Ok(act) = q.get(press.event_target()) {
         let name = act.0.clone();
-        if composer.doc.as_mut().is_some_and(|d| d.remove_video_pose(&name)) {
-            preview.selected_poses.retain(|p| p != &name);
-            composer.save_and_refresh(
-                &mut project,
-                &mut preview,
-                format!("Removed video pose `{name}`"),
-            );
+        preview.selected_poses.retain(|p| p != &name);
+        if let Err(err) = composer.commit_delete_video_pose(&mut project, Some(&mut preview), &name)
+        {
+            project.log_warn(err);
         }
         press.propagate(false);
     }
@@ -1170,7 +974,6 @@ pub(super) fn rebuild_gltf_composer_ui(
             .id();
         commands.entity(detail_ent).add_child(header);
 
-        // Morph Targets list (active morphs pinned first, then discovered model morphs)
         let mut morph_names: Vec<String> = pose.morphs.keys().cloned().collect();
         if let Some(ref sum) = composer.gltf_summary {
             for name in &sum.morph_target_names {
@@ -1210,13 +1013,7 @@ pub(super) fn rebuild_gltf_composer_ui(
                 .id();
             commands.entity(detail_ent).add_child(note);
         } else {
-            let weights: &[(f32, &str)] = &[
-                (0.0, "0"),
-                (0.25, ".25"),
-                (0.5, ".5"),
-                (0.75, ".75"),
-                (1.0, "1"),
-            ];
+            let weights: &[(f32, &str)] = &[(0.0, "0"), (0.5, ".5"), (1.0, "1")];
             for morph in filtered_morphs.iter().take(MAX_VISIBLE_COMPOSER_CHIPS) {
                 let current_w = pose.morphs.get(morph).copied().unwrap_or(0.0);
                 let active_row = current_w > 0.001;
@@ -1254,7 +1051,7 @@ pub(super) fn rebuild_gltf_composer_ui(
                             overflow: Overflow::clip(),
                         }
                         Children [
-                            Text({format!("{morph} ({current_w:.2})")})
+                            Text({morph.clone()})
                             TextFont {
                                 font: FontSourceTemplate::Handle(fonts::MONO),
                                 font_size: FontSize::Px(9.5),
@@ -1266,6 +1063,23 @@ pub(super) fn rebuild_gltf_composer_ui(
                     .id();
                 commands.entity(row).add_child(name_ent);
 
+                let scalar_slot = commands
+                    .spawn((
+                        Node {
+                            width: px(58.0),
+                            flex_shrink: 0.0,
+                            display: Display::Flex,
+                            align_items: AlignItems::Center,
+                            ..default()
+                        },
+                        ComposerScalarSlot(ComposerScalarRole::GltfMorphWeight {
+                            pose: sel_pose_name.to_string(),
+                            morph: morph.clone(),
+                        }),
+                    ))
+                    .id();
+                commands.entity(row).add_child(scalar_slot);
+
                 let btns = commands
                     .spawn(Node {
                         display: Display::Flex,
@@ -1276,7 +1090,7 @@ pub(super) fn rebuild_gltf_composer_ui(
                     })
                     .id();
                 for &(w, lbl) in weights {
-                    let is_sel = (current_w - w).abs() < 0.06;
+                    let is_sel = (current_w - w).abs() < 0.04;
                     let btn = commands
                         .spawn_scene(bsn! {
                             Node {
@@ -1325,7 +1139,6 @@ pub(super) fn rebuild_gltf_composer_ui(
             }
         }
 
-        // Mesh Node visibility toggles
         let mut node_names: Vec<String> = Vec::new();
         for n in pose.hide_nodes.iter().chain(pose.show_nodes.iter()) {
             if !node_names.iter().any(|x| x == n) {

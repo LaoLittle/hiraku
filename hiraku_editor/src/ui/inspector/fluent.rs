@@ -28,7 +28,7 @@ use crate::ui::widgets::{
 use super::operations::{spawn_split_deferred_button, spawn_task_jump_button};
 use super::panel::truncate_multiline;
 use super::pickers::{default_expr_for_kind, infer_actor_character_id, on_dropdown_trigger_press};
-use super::schema::{parse_rgba_preview, rgba_channel_spec};
+use super::schema::{parse_rgba_preview_with_mask, rgba_channel_spec_with_context};
 use super::state::{
     ActivateFluentPropertyBtn, DropdownTarget, DropdownTrigger, InspectorField,
     InspectorHeaderMeta, InspectorSourcePreview, InspectorState, OrderedListItemInput,
@@ -355,6 +355,8 @@ fn picker_kind_for_fluent_param(param: &FluentParamSchema, root_callee: &str, ar
 }
 
 fn build_fluent_param_rows(
+    project: Option<&EditorProject>,
+    receiver_type: Option<&str>,
     rows: &mut Vec<PropertyRow<InspectorField>>,
     callee_or_method: &str,
     params: &[FluentParamSchema],
@@ -363,7 +365,7 @@ fn build_fluent_param_rows(
     picker_for: impl Fn(usize) -> InspectorField,
     label_prefix: Option<&str>,
 ) {
-    let rgba_spec = rgba_channel_spec(callee_or_method, args);
+    let rgba_spec = rgba_channel_spec_with_context(project, receiver_type, callee_or_method, args);
     let single = params.len() <= 1 && args.len() <= 1;
     let count = params.len().max(args.len());
     let mut idx = 0usize;
@@ -371,7 +373,7 @@ fn build_fluent_param_rows(
         if let Some(spec) = rgba_spec
             && idx == spec.start_arg
         {
-            let (preview, hex) = parse_rgba_preview(spec, args);
+            let (preview, hex, channel_mask) = parse_rgba_preview_with_mask(spec, args);
             let ch_count = if spec.has_alpha { 4 } else { 3 };
             let channels = [
                 args.get(spec.start_arg).cloned().unwrap_or_else(|| "255".into()),
@@ -391,6 +393,7 @@ fn build_fluent_param_rows(
                     has_alpha: spec.has_alpha,
                     is_byte_range: spec.is_byte_range,
                     preview,
+                    channel_mask,
                 },
             );
             color_row.quick_picks = [
@@ -674,6 +677,8 @@ pub(super) fn build_fluent_call_sections(
             .map(|c| c.params.as_slice())
             .unwrap_or(&[]);
         build_fluent_param_rows(
+            Some(project),
+            None,
             &mut root_rows,
             root_callee,
             ctor_params,
@@ -773,6 +778,8 @@ pub(super) fn build_fluent_call_sections(
                 mod_rows.push(flag_row);
             } else {
                 build_fluent_param_rows(
+                    Some(project),
+                    Some(cur_builder),
                     &mut mod_rows,
                     &m.method,
                     &ms.params,
@@ -790,6 +797,8 @@ pub(super) fn build_fluent_call_sections(
             }
         } else {
             build_fluent_param_rows(
+                Some(project),
+                Some(cur_builder),
                 &mut mod_rows,
                 &m.method,
                 &[],
@@ -1050,7 +1059,27 @@ pub(super) fn spawn_fluent_extras(
     modifiers: &[FluentModifierCall],
     handle_name: &str,
     project: &EditorProject,
+    universal_mounted: bool,
 ) {
+    if universal_mounted {
+        if crate::model::can_split_deferred(item) {
+            spawn_split_deferred_button(commands, parent);
+        } else if !handle_name.trim().is_empty()
+            && let Some(doc) = project.active_doc()
+            && let Some(info) = doc.task_analysis.info_for_cmd(item.id)
+            && let Some(&consumer_cmd) = info.consumer_cmd_indices.first()
+        {
+            let consumer_line = info.consumer_lines.first().copied().unwrap_or(0);
+            spawn_task_jump_button(
+                commands,
+                parent,
+                consumer_cmd,
+                Icon::CornerDownRight,
+                format!("Jump to Await ({} · L{consumer_line})", info.tag),
+            );
+        }
+        return;
+    }
     let schema = story_fluent_schema();
     if let Some(root_builder) = schema.builder(builder_type) {
         // 1. OrderedList cards (such as stacked `.pose(...)` layers)

@@ -303,8 +303,27 @@ fn literal_from(source: &str, expr: &Expr) -> Option<LiteralValue> {
         ExprKind::Duration(_) => LiteralValue::Duration(text()),
         ExprKind::Null => LiteralValue::Null,
         ExprKind::Symbol(s) => LiteralValue::EnumSymbol(s.clone()),
-        ExprKind::String { value, .. } if !text().contains("${") => {
-            LiteralValue::String(value.clone())
+        ExprKind::String {
+            value,
+            interpolations,
+            ..
+        } => {
+            if interpolations.is_empty() {
+                LiteralValue::String(value.clone())
+            } else if interpolations.iter().all(|piece| {
+                matches!(
+                    &piece.kind,
+                    ExprKind::String {
+                        value: piece_val,
+                        env,
+                        interpolations: inner_interps,
+                    } if piece_val == "$" && env.is_empty() && inner_interps.is_empty()
+                )
+            }) {
+                LiteralValue::String(value.replace("${\"$\"}", "$"))
+            } else {
+                return None;
+            }
         }
         ExprKind::UnaryMinus(inner) => match &inner.kind {
             ExprKind::Integer(_) => LiteralValue::Int(text()),

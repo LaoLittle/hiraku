@@ -604,3 +604,153 @@ global fn view() -> UiNode {
     assert_eq!(idx.save_slots["continue"].occurrences.len(), 5);
     assert_eq!(idx.save_slots["quick_1"].occurrences.len(), 3);
 }
+
+#[test]
+fn engine_catalog_trailing_body_role_and_harvested_user_schemas_unify_cleanly() {
+    use hiraku_engine::authoring::AssetHint;
+    use hiraku_schema::{
+        ArgProjection, AssetKind, CallableRole, ColorEncoding, ParameterOmission, PropertySubType,
+    };
+
+    let catalog = engine_catalog();
+
+    // 1. Trailing-body dispatch is 100% driven by `CallableRole::TrailingBody` on `InvocationSchema`
+    //    (Astra §9.2 — zero hardcoded `"story.withClickSkip" | "story.withInput" | "ui.withRole"` match).
+    for (dom, callee, expected_trailing) in [
+        (Story, "story.withClickSkip", true),
+        (Story, "story.withInput", true),
+        (Story, "ui.withRole", true),
+        (Story, "story.input", false),
+        (Story, "profile.write", false),
+        (Story, "ui.open", false),
+    ] {
+        assert_eq!(
+            op(dom, callee).execution.requires_trailing_block,
+            expected_trailing,
+            "unexpected trailing-body flag for {dom:?} `{callee}`"
+        );
+        let inv = catalog
+            .invocation_schema(dom, callee)
+            .unwrap_or_else(|| panic!("missing InvocationSchema for {callee}"));
+        let has_role = inv.role == CallableRole::TrailingBody
+            || inv
+                .overloads
+                .iter()
+                .any(|ov| ov.params.iter().any(|p| p.is_trailing_callable));
+        assert_eq!(has_role, expected_trailing);
+    }
+
+    // 2. Authoritative parameter names, asset hints, and defaults flow from `universal_schema_bundle`
+    //    without any hardcoded `(callee, index)` table in `signatures.rs`.
+    assert_eq!(op(Story, "bg").signature.params[0].name, "texture");
+    assert_eq!(
+        op(Story, "bg").signature.params[0].asset_hint,
+        AssetHint::Texture
+    );
+    assert_eq!(op(Story, "char").signature.params[0].name, "name");
+    assert_eq!(
+        op(Story, "char").signature.params[0].asset_hint,
+        AssetHint::Character
+    );
+    assert_eq!(op(Story, "sfx").signature.params[0].name, "path");
+    assert_eq!(
+        op(Story, "sfx").signature.params[0].asset_hint,
+        AssetHint::Sfx
+    );
+    assert_eq!(
+        op(Ui, "storage.saveTitled").signature.params[0].kind,
+        ParamValueKind::SaveSlot
+    );
+
+    // 3. `DocumentFacts` binds out-of-order named arguments via `bind_call_shape`!
+    let mut idx = AuthoringIndex::default();
+    add(
+        &mut idx,
+        "ui/save_menu.hks",
+        r#"
+global fn view() -> UiNode {
+    button().onClick {
+        storage.saveTitled(title: "Chapter 1", slot: "named_slot_7")
+    }
+}
+"#,
+    );
+    assert!(
+        idx.save_slots.contains_key("named_slot_7"),
+        "named `slot:` argument must bind to param 0 via `bind_call_shape`"
+    );
+    assert!(
+        !idx.save_slots.contains_key("Chapter 1"),
+        "`title:` argument at position 0 must not misbind to `slot`"
+    );
+
+    // 4. `harvest_script_module_schemas` flows user `global fn` / `global struct` `@:range`, `@:asset`,
+    //    `@:colorSlice`, `@:role(.trailingBody)`, `///` docs, and `= const` defaults directly into
+    //    `VersionedResolvedCatalog` (`idx.resolved_catalog`) and bumps catalog version monotonically!
+    let v0 = idx.resolved_catalog.version();
+    add(
+        &mut idx,
+        "fx/stingers.hks",
+        r#"
+/// Flashes an elemental aura and plays an SFX stinger.
+@:colorSlice(id: "color", label: "Color", start: 2, channels: 4, space: .srgb, encoding: .byte255, alpha: true)
+global fn triggerAura(
+    @:asset(.sfx) cue: String,
+    @:range(0.0, 2.0, soft: (0.0, 1.0), step: 0.05) intensity: Float = 0.5,
+    r: Int = 255,
+    g: Int = 180,
+    b: Int = 90,
+    a: Int = 255,
+) {
+}
+
+/// Scoped aura wrapper with trailing body.
+@:role(.trailingBody)
+global fn withCinemaScope(letterbox: Bool = true, body: () -> Unit) {
+    body()
+}
+"#,
+    );
+    let v1 = idx.resolved_catalog.version();
+    assert!(v1 > v0, "expected VersionedResolvedCatalog version bump");
+
+    let resolved_aura = idx
+        .resolved_catalog
+        .resolve_invocation(Story, "startup.hks", "@fx.stingers.triggerAura", Some(&idx))
+        .expect("resolve harvested @fx.stingers.triggerAura");
+    assert_eq!(
+        resolved_aura.doc.as_deref(),
+        Some("Flashes an elemental aura and plays an SFX stinger.")
+    );
+    let ov = &resolved_aura.overloads[0];
+    assert_eq!(ov.projections.len(), 3, "cue + intensity + composite color");
+    assert_eq!(
+        ov.projections[0].property.subtype,
+        PropertySubType::AssetPath(AssetKind::Sfx)
+    );
+    let intensity_num = ov.projections[1].property.numeric.expect("numeric policy");
+    assert_eq!(intensity_num.authoring.soft_min, Some(0.0));
+    assert_eq!(intensity_num.authoring.soft_max, Some(1.0));
+    assert_eq!(intensity_num.authoring.hard_max, Some(2.0));
+    assert_eq!(
+        ov.params[1].omission,
+        ParameterOmission::DefaultConst(hiraku_schema::PropertyLiteral::float(0.5))
+    );
+    assert!(matches!(
+        ov.projections[2].projection,
+        ArgProjection::Composite { ref channels } if channels.len() == 4
+    ));
+    assert_eq!(
+        ov.projections[2].property.subtype,
+        PropertySubType::ColorSrgb {
+            alpha: true,
+            encoding: ColorEncoding::Byte255,
+        }
+    );
+
+    let resolved_scope = idx
+        .resolved_catalog
+        .resolve_invocation(Story, "startup.hks", "@fx.stingers.withCinemaScope", Some(&idx))
+        .expect("resolve harvested @fx.stingers.withCinemaScope");
+    assert_eq!(resolved_scope.role, CallableRole::TrailingBody);
+}

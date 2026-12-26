@@ -18,6 +18,7 @@ fn print_usage(bin: &str) {
                --canvas <W>x<H>       Canvas size for --new-project (default: 1920x1080)\n\
                --import-asset <FILE>  Import an asset into the target project via asset_import (repeatable, headless)\n\
                --check                Validate project asset catalog and story scripts (headless)\n\
+               --deny-warnings        Treat warnings as errors during --check (exits non-zero on any warning)\n\
                --headless             Render editor UI offscreen to a GPU texture without opening a native OS window\n\
                --automation-socket <P> Start local JSONL RPC server on Unix socket <P> for GUI automation & screenshots\n\
                --engine-ipc <ADDR>    Run in headless Engine Runner mode connected to Host IPC endpoint\n\
@@ -36,6 +37,7 @@ struct CliArgs {
     canvas_size: (u32, u32),
     import_assets: Vec<PathBuf>,
     run_check: bool,
+    deny_warnings: bool,
     headless_render: bool,
     automation_socket: Option<PathBuf>,
     engine_ipc: Option<String>,
@@ -65,6 +67,7 @@ fn parse_cli_args() -> Result<CliArgs, (i32, String)> {
     let mut canvas_size: (u32, u32) = (1920, 1080);
     let mut import_assets: Vec<PathBuf> = Vec::new();
     let mut run_check = false;
+    let mut deny_warnings = false;
     let mut headless_render = false;
     let mut automation_socket: Option<PathBuf> = None;
     let mut engine_ipc: Option<String> = None;
@@ -126,6 +129,8 @@ fn parse_cli_args() -> Result<CliArgs, (i32, String)> {
             import_assets.push(PathBuf::from(val));
         } else if s == "--check" {
             run_check = true;
+        } else if s == "--deny-warnings" {
+            deny_warnings = true;
         } else if s == "--headless" {
             headless_render = true;
         } else if s == "--automation-socket" {
@@ -198,6 +203,7 @@ fn parse_cli_args() -> Result<CliArgs, (i32, String)> {
             canvas_size,
             import_assets,
             run_check,
+            deny_warnings,
             headless_render,
             automation_socket,
             engine_ipc,
@@ -205,6 +211,10 @@ fn parse_cli_args() -> Result<CliArgs, (i32, String)> {
             storage_dir: resolved_storage_dir,
             start_paused,
         });
+    }
+
+    if deny_warnings && !run_check && import_assets.is_empty() {
+        return Err((2, "error: `--deny-warnings` requires `--check`".into()));
     }
 
     let headless = new_project.is_some() || !import_assets.is_empty() || run_check;
@@ -233,6 +243,7 @@ fn parse_cli_args() -> Result<CliArgs, (i32, String)> {
             canvas_size,
             import_assets,
             run_check,
+            deny_warnings,
             headless_render,
             automation_socket,
             engine_ipc,
@@ -250,6 +261,7 @@ fn parse_cli_args() -> Result<CliArgs, (i32, String)> {
         canvas_size,
         import_assets,
         run_check,
+        deny_warnings,
         headless_render,
         automation_socket,
         engine_ipc,
@@ -309,28 +321,34 @@ fn run_headless(cli: &CliArgs) -> Result<(), String> {
     if cli.run_check || !cli.import_assets.is_empty() {
         let mut project = hiraku_editor::model::EditorProject::load_directory(&target_ws);
         project.run_diagnostics();
+        let report = project.evaluate_check(cli.deny_warnings);
         let cat = &project.assets.engine_catalog;
         println!(
-            "Catalog: {} characters, {} textures, {} music, {} sfx, {} fonts ({} catalog warnings, {} editor diagnostics)",
+            "Catalog: {} characters, {} textures, {} music, {} sfx, {} fonts ({} errors, {} warnings)",
             cat.characters.len(),
             cat.textures.len(),
             cat.music.len(),
             cat.sfx.len(),
             project.assets.fonts.len(),
-            cat.warnings.len(),
-            project.diagnostics.len(),
+            report.error_count,
+            report.warning_count,
         );
-        if !cat.warnings.is_empty() {
-            return Err(format!("Asset catalog warnings: {}", cat.warnings.join("; ")));
+        for line in &report.formatted_lines {
+            eprintln!("{line}");
         }
-        if !project.diagnostics.is_empty() {
-            let lines = project
-                .diagnostics
+        if report.error_count > 0 {
+            let err_lines: Vec<&str> = report
+                .formatted_lines
                 .iter()
-                .map(|d| format!("  {}: {}", d.display_location(), d.message))
-                .collect::<Vec<_>>()
-                .join("\n");
-            return Err(format!("Editor diagnostics failed:\n{lines}"));
+                .map(String::as_str)
+                .filter(|l| l.starts_with("error:"))
+                .collect();
+            return Err(format!(
+                "Editor check failed ({} error(s), {} warning(s)):\n  {}",
+                report.error_count,
+                report.warning_count,
+                err_lines.join("\n  ")
+            ));
         }
         hiraku_engine::validate_configured_story_project(
             structure.assets_dir(),
@@ -338,6 +356,12 @@ fn run_headless(cli: &CliArgs) -> Result<(), String> {
             &project.startup_script,
         )
         .map_err(|e| format!("Engine validation failed: {e}"))?;
+        if !report.passed {
+            return Err(format!(
+                "Editor check failed (`--deny-warnings`): {} warning(s) treated as errors",
+                report.warning_count
+            ));
+        }
         println!("Engine validation: OK");
     }
 

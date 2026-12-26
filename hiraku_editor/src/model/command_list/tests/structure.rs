@@ -372,7 +372,7 @@ if flag { log(x) }
         assert_eq!(items[0].kind, CommandKind::ControlFlow);
         assert_eq!(
             items[0].fields,
-            CommandFields::ScopedBlock(ScopedCommand::ClickSkip { enabled: None })
+            CommandFields::ScopedBlock(ScopedCommand::ClickSkip)
         );
         assert_eq!(items[1].indent, 1);
         assert_eq!(items[1].kind, CommandKind::Wait);

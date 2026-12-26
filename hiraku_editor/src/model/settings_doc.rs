@@ -282,6 +282,7 @@ pub struct ProjectSettingsDocument {
     pub soundeffects_dir: Option<String>,
     pub voice_dir: Option<String>,
     pub movies_dir: Option<String>,
+    pub effects_dir: Option<String>,
     pub res_root: Option<String>,
     /// `fonts: .{ path: "..." }`
     pub fonts_path: Option<String>,
@@ -330,6 +331,7 @@ impl ProjectSettingsDocument {
         let soundeffects_dir = take_opt_string(&mut data, "soundeffectsDir")?;
         let voice_dir = take_opt_string(&mut data, "voiceDir")?;
         let movies_dir = take_opt_string(&mut data, "moviesDir")?;
+        let effects_dir = take_opt_string(&mut data, "effectsDir")?;
         let res_root = take_opt_string(&mut data, "resRoot")?;
 
         let fonts_path = match data.shift_remove("fonts") {
@@ -392,6 +394,7 @@ impl ProjectSettingsDocument {
             soundeffects_dir,
             voice_dir,
             movies_dir,
+            effects_dir,
             res_root,
             fonts_path,
             keyboard_focus,
@@ -444,7 +447,19 @@ impl ProjectSettingsDocument {
         }
     }
 
-    /// Serializes this document to clean, deterministic, engine-valid HSON.
+    /// Parses and validates a `settings.hson` document from HSON text in one step.
+    pub fn parse_and_validate(source: &str) -> Result<Self, String> {
+        let doc = Self::parse(source)?;
+        doc.validate().map_err(|errs| errs.join("; "))?;
+        Ok(doc)
+    }
+
+    /// Serializes this document to clean, deterministic, engine-valid HSON for brand-new project
+    /// scaffolding or standalone tests.
+    ///
+    /// **Important**: Never overwrite an existing user `settings.hson` file via `to_hson()`; live
+    /// Project Settings edits must patch the working copy losslessly through `PropertySession` and
+    /// `HsonSourceBackend` so comments, CRLF, tuple syntax, and unknown fields survive verbatim.
     pub fn to_hson(&self) -> String {
         let mut out = String::new();
         out.push_str(".{\n");
@@ -483,6 +498,7 @@ impl ProjectSettingsDocument {
         );
         push_opt_str(&mut out, 1, "voiceDir", self.voice_dir.as_deref());
         push_opt_str(&mut out, 1, "moviesDir", self.movies_dir.as_deref());
+        push_opt_str(&mut out, 1, "effectsDir", self.effects_dir.as_deref());
 
         if let Some(fp) = self.fonts_path.as_deref().filter(|s| !s.is_empty()) {
             out.push_str(&format!("    fonts: .{{ path: {} }},\n", quote_str(fp)));
@@ -602,7 +618,10 @@ impl ProjectSettingsDocument {
         out
     }
 
-    /// Validates and writes this document to disk.
+    /// Validates and writes a brand-new `settings.hson` document to disk.
+    ///
+    /// Do not call this to persist edits on an existing project `settings.hson`; flush the
+    /// lossless `EditorProject` working copy via `EditorProject::save_all_dirty()` instead.
     pub fn save(&self, path: &Path) -> Result<(), String> {
         if let Err(errs) = self.validate() {
             return Err(errs.join("; "));

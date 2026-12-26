@@ -12,6 +12,7 @@ pub mod project;
 pub mod psd;
 pub mod settings_doc;
 pub mod ui_document;
+pub mod universal_inspector;
 pub mod workspace;
 
 #[cfg(test)]
@@ -45,12 +46,13 @@ pub use command_list::{
     ArgRef, AssignmentCommand, AssignmentSpans, AsyncExecMode, AudioActionCommand, AudioStopAction,
     AudioVolumeTarget, BoundInvocation, CallArg, CallShape, CatalogOperation, ClassifiedCall,
     CommandFields, CommandItem, CommandKind, CompletionMode, DialogueMode, DynamicCall,
-    EditOutcome, EditPlan, EditPlanError, FluentCommand, FluentModifier, FluentModifierCall,
-    FluentRoot, HandleTypes, InputPatchModel, InputPermissionsModel, InvocationSpans, LiteralValue,
-    NewCommandPreset, Operation, PrinterCommand, ProfileCommand, ProfileFallback, ProfileRead,
-    ProfileReadSpans, ProjectFnCall, ResultBinding, SaveSlotCommand, SaveSlotQueryKind,
-    SceneActionCommand, ScopedCommand, ScriptHandleBinding, SemanticContext, SemanticStatement,
-    SourcePatch, StoryCommand, SuspendPolicy, SystemCommand, TypeSelection, UiCommand, ValueExpr,
+    EditOutcome, EditPlan, EditPlanError, EditPostcondition, EditSyntaxMode, FluentCommand,
+    FluentModifier, FluentModifierCall, FluentRoot, HandleTypes, InputPatchModel,
+    InputPermissionsModel, InvocationSpans, LiteralValue, NewCommandPreset, Operation,
+    PrinterCommand, ProfileCommand, ProfileFallback, ProfileRead, ProfileReadSpans, ProjectFnCall,
+    ProtectedSpan, ResultBinding, SaveSlotCommand, SaveSlotQueryKind, SceneActionCommand,
+    ScopedCommand, ScriptHandleBinding, SemanticContext, SemanticStatement, SourcePatch,
+    StoryCommand, SuspendPolicy, SystemCommand, TypeSelection, UiCommand, ValueExpr,
     VariableCommand, VariableSpans, analyze_source, analyze_statement, apply_command_edit,
     call_path, call_type_args_range, classify_call, collect_script_handles, command_subtree_end,
     default_fluent_method_args_with, delete_command, expand_compact_fluent_view,
@@ -80,8 +82,9 @@ pub use graph::{
     extract_script_block_spans, innermost_block_span,
 };
 pub use project::{
-    AssetCatalogIndex, BottomDrawerTab, ChoiceParamRequirement, EditorDiagnostic, EditorProject,
-    GraphScope, LogEntry, LogLevel, ScriptDocument,
+    AssetCatalogIndex, BatchDocumentEdit, BottomDrawerTab, ChoiceParamRequirement,
+    DiagnosticSeverity, EditBatch, EditBatchError, EditorDiagnostic, EditorProject, GraphScope,
+    LogEntry, LogLevel, ProjectCheckReport, ScriptDocument, UndoTargetDoc,
 };
 pub use workspace::{
     AsyncDraftWorker, DraftSnapshot, HubConfig, HubProjectEntry, HubProjectSummary,

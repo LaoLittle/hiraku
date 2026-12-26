@@ -1074,10 +1074,10 @@ fn sync_log_window_ui(
             }
 
             for diag in &project.diagnostics {
-                spawn_problem_row(&mut commands, body_entity, diag, true);
+                spawn_problem_row(&mut commands, body_entity, diag);
             }
             for warn in &project.warnings {
-                spawn_problem_row(&mut commands, body_entity, warn, false);
+                spawn_problem_row(&mut commands, body_entity, warn);
             }
         }
         BottomDrawerTab::Logs => {
@@ -1226,22 +1226,26 @@ fn spawn_problem_row(
     commands: &mut Commands,
     parent: Entity,
     diag: &crate::model::EditorDiagnostic,
-    is_error: bool,
 ) {
-    let (glyph, accent, row_bg, border_color) = if is_error {
-        (
+    let (glyph, accent, row_bg, border_color) = match diag.severity {
+        crate::model::DiagnosticSeverity::Error => (
             Icon::CircleAlert,
             colors::ERROR_RED,
             Color::srgba(0.46, 0.12, 0.12, 0.30),
             colors::ERROR_RED.with_alpha(0.42),
-        )
-    } else {
-        (
+        ),
+        crate::model::DiagnosticSeverity::Warning => (
             Icon::TriangleAlert,
             colors::PAUSE_AMBER,
             Color::srgba(0.45, 0.34, 0.08, 0.24),
             colors::PAUSE_AMBER.with_alpha(0.38),
-        )
+        ),
+        crate::model::DiagnosticSeverity::Info => (
+            Icon::Info,
+            colors::TEXT_MUTED,
+            colors::GRAPH_PORT_BG.with_alpha(0.55),
+            colors::PANEL_BORDER.with_alpha(0.6),
+        ),
     };
     let loc = diag.display_location();
     let msg = diag.message.clone();

@@ -95,26 +95,57 @@ pub(super) fn apply_input_patch_field(
     value: Option<bool>,
 ) {
     match field {
-        InputPatchField::Enabled => patch.enabled = value,
-        InputPatchField::FastForward => patch.fast_forward = value,
-        InputPatchField::Auto => patch.auto = value,
+        InputPatchField::Enabled => {
+            patch.driven_fields.remove("enabled");
+            patch.enabled = value;
+        }
+        InputPatchField::FastForward => {
+            patch.driven_fields.remove("fastForward");
+            patch.fast_forward = value;
+        }
+        InputPatchField::Auto => {
+            patch.driven_fields.remove("auto");
+            patch.auto = value;
+        }
         _ => {
+            patch.driven_fields.remove("permissions");
             let perms = patch
                 .permissions
                 .get_or_insert_with(InputPermissionsModel::default);
             match field {
-                InputPatchField::PermAdvance => perms.advance = value,
-                InputPatchField::PermPause => perms.pause = value,
-                InputPatchField::PermFastForward => perms.fast_forward = value,
-                InputPatchField::PermSkipMovie => perms.skip_movie = value,
-                InputPatchField::PermAuto => perms.auto = value,
-                InputPatchField::PermVisibility => perms.visibility = value,
-                InputPatchField::PermHistory => perms.history = value,
-                InputPatchField::PermRollback => perms.rollback = value,
+                InputPatchField::PermAdvance => {
+                    perms.driven_fields.remove("advance");
+                    perms.advance = value;
+                }
+                InputPatchField::PermPause => {
+                    perms.driven_fields.remove("pause");
+                    perms.pause = value;
+                }
+                InputPatchField::PermFastForward => {
+                    perms.driven_fields.remove("fastForward");
+                    perms.fast_forward = value;
+                }
+                InputPatchField::PermSkipMovie => {
+                    perms.driven_fields.remove("skipMovie");
+                    perms.skip_movie = value;
+                }
+                InputPatchField::PermAuto => {
+                    perms.driven_fields.remove("auto");
+                    perms.auto = value;
+                }
+                InputPatchField::PermVisibility => {
+                    perms.driven_fields.remove("visibility");
+                    perms.visibility = value;
+                }
+                InputPatchField::PermHistory => {
+                    perms.driven_fields.remove("history");
+                    perms.history = value;
+                }
+                InputPatchField::PermRollback => {
+                    perms.driven_fields.remove("rollback");
+                    perms.rollback = value;
+                }
                 _ => {}
-            }
-            if perms.is_empty() {
-                patch.permissions = None;
             }
         }
     }
@@ -302,20 +333,38 @@ fn build_input_patch_rows(
     let mut rows = vec![preset_row];
 
     let perms = patch.permissions.clone().unwrap_or_default();
-    let specs: &[(&str, InputPatchField, Option<bool>)] = &[
-        ("Input Enabled", InputPatchField::Enabled, patch.enabled),
-        ("Fast-Forward", InputPatchField::FastForward, patch.fast_forward),
-        ("Auto Mode", InputPatchField::Auto, patch.auto),
-        ("Allow Advance", InputPatchField::PermAdvance, perms.advance),
-        ("Allow Pause", InputPatchField::PermPause, perms.pause),
-        ("Allow Skip", InputPatchField::PermFastForward, perms.fast_forward),
-        ("Allow Skip Movie", InputPatchField::PermSkipMovie, perms.skip_movie),
-        ("Allow Auto", InputPatchField::PermAuto, perms.auto),
-        ("Allow Hide UI", InputPatchField::PermVisibility, perms.visibility),
-        ("Allow History", InputPatchField::PermHistory, perms.history),
-        ("Allow Rollback", InputPatchField::PermRollback, perms.rollback),
+    let specs: &[(&str, &str, bool, InputPatchField, Option<bool>)] = &[
+        ("Input Enabled", "enabled", false, InputPatchField::Enabled, patch.enabled),
+        ("Fast-Forward", "fastForward", false, InputPatchField::FastForward, patch.fast_forward),
+        ("Auto Mode", "auto", false, InputPatchField::Auto, patch.auto),
+        ("Allow Advance", "advance", true, InputPatchField::PermAdvance, perms.advance),
+        ("Allow Pause", "pause", true, InputPatchField::PermPause, perms.pause),
+        ("Allow Skip", "fastForward", true, InputPatchField::PermFastForward, perms.fast_forward),
+        ("Allow Skip Movie", "skipMovie", true, InputPatchField::PermSkipMovie, perms.skip_movie),
+        ("Allow Auto", "auto", true, InputPatchField::PermAuto, perms.auto),
+        ("Allow Hide UI", "visibility", true, InputPatchField::PermVisibility, perms.visibility),
+        ("Allow History", "history", true, InputPatchField::PermHistory, perms.history),
+        ("Allow Rollback", "rollback", true, InputPatchField::PermRollback, perms.rollback),
     ];
-    for &(lbl, field, cur) in specs {
+    for &(lbl, key_name, is_perm, field, cur) in specs {
+        let driven_expr = if is_perm {
+            perms.driven_fields.get(key_name)
+        } else {
+            patch.driven_fields.get(key_name)
+        };
+        if let Some(expr) = driven_expr {
+            let mut driven_row = row(
+                toggle_ctor(field),
+                lbl,
+                PropertyControl::ReadOnly {
+                    text: format!("fx({expr})"),
+                    mono: true,
+                },
+            );
+            driven_row.state.read_only = true;
+            rows.push(driven_row);
+            continue;
+        }
         let sel = match cur {
             None => "unset",
             Some(true) => "true",
@@ -1224,7 +1273,7 @@ pub(super) fn build_scoped_block_sections(
     project: &EditorProject,
 ) -> (InspectorHeaderMeta, Vec<PropertySection<InspectorField>>) {
     match scoped {
-        ScopedCommand::ClickSkip { enabled } => {
+        ScopedCommand::ClickSkip => {
             let header = InspectorHeaderMeta {
                 title: "Click-Skip Scope".into(),
                 subtitle: None,
@@ -1232,28 +1281,15 @@ pub(super) fn build_scoped_block_sections(
                 icon: Icon::MousePointerClick,
                 accent: command_accent(CommandKind::ControlFlow),
             };
-            let sel = match enabled {
-                None => "default",
-                Some(true) => "true",
-                Some(false) => "false",
-            };
             let mut r = row(
-                InspectorField::ScopedClickSkipMode,
-                "Click Skip",
-                PropertyControl::SegmentedEnum {
-                    selected: sel.into(),
-                    options: vec![
-                        seg("default", "Enabled (Default)"),
-                        seg("true", "Explicit True"),
-                        seg("false", "Disabled (False)"),
-                    ],
+                InspectorField::ScopedClickSkipInfo,
+                "Behavior",
+                PropertyControl::ReadOnly {
+                    text: "Players can click to fast-forward animations inside this block.".into(),
+                    mono: false,
                 },
             );
-            r.notice = Some(InlineNoticeSpec {
-                severity: NoticeSeverity::Info,
-                title: None,
-                message: "Players can click to fast-forward animations inside this block.".into(),
-            });
+            r.state.read_only = true;
             (
                 header,
                 vec![PropertySection {

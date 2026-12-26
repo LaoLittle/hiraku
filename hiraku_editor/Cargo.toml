@@ -28,6 +28,7 @@ hiraku-engine.workspace = true
 hiraku-hdp.workspace = true
 hiraku-lsp = { workspace = true, default-features = false }
 hiraku-petals.workspace = true
+hiraku-schema.workspace = true
 hiraku-script.workspace = true
 hiraku-text.workspace = true
 hiraku-ui.workspace = true

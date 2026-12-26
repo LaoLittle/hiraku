@@ -3,14 +3,23 @@ use super::types::{
     TypeRef,
 };
 use crate::icons::Icon;
-use hiraku_engine::authoring::{AssetHint, FluentParamKind, FluentParamSchema};
-use hiraku_script::{BuiltinId, BuiltinManifest, ScriptType, ast::TypeExpr};
+use hiraku_engine::authoring::AssetHint;
+use hiraku_schema::{
+    ArgProjection, AssetKind, CallableRole, CatalogDomain, EnumSchemaRef, InvocationSchema,
+    InvocationVariantSchema, ParamDecl, ParameterOmission as SchemaOmission, PluginSchemaBundle,
+    PropertySchema, PropertySubType, ScopedCatalogQuery, ValueDomain,
+};
+use hiraku_script::{
+    Argument, Block, BoundCall, BoundSlot, BuiltinId, BuiltinManifest, CallParamSpec,
+    CallShapeSignature, ConstValue, ExprKind, ParameterOmission as CallOmission, ScriptType,
+    ast::TypeExpr, bind_call_shape, split_call_arguments,
+};
 
 pub(super) fn source_type(source: &str, ty: &TypeExpr) -> TypeRef {
     TypeRef(ty.span.str_slice(source).trim().to_owned())
 }
 
-fn native_type(ty: &ScriptType, manifest: &BuiltinManifest) -> String {
+pub(super) fn native_type(ty: &ScriptType, manifest: &BuiltinManifest) -> String {
     use ScriptType as T;
     let show = |t: &ScriptType| native_type(t, manifest);
     let list = |items: &[ScriptType], sep| items.iter().map(show).collect::<Vec<_>>().join(sep);
@@ -62,7 +71,7 @@ fn native_type(ty: &ScriptType, manifest: &BuiltinManifest) -> String {
     }
 }
 
-fn humanize(name: &str) -> String {
+pub(super) fn humanize(name: &str) -> String {
     let mut out = String::new();
     let mut lower = false;
     for c in name.chars() {
@@ -86,7 +95,10 @@ fn humanize(name: &str) -> String {
     out
 }
 
-pub(super) fn presentation(callee: &str) -> PresentationMeta {
+pub(super) fn presentation_from_schema(
+    callee: &str,
+    schema: Option<&InvocationSchema>,
+) -> PresentationMeta {
     use OperationCategory as C;
     let (category, icon, subtitle, accent_rgb) = match callee.split('.').next().unwrap_or_default()
     {
@@ -215,8 +227,15 @@ pub(super) fn presentation(callee: &str) -> PresentationMeta {
         "log" => "Write Log",
         "exit" => "Exit Application",
         _ => {
-            fallback = humanize(callee);
-            &fallback
+            if let Some(s) = schema
+                && !s.display_name.trim().is_empty()
+                && !s.display_name.contains('.')
+            {
+                s.display_name.as_str()
+            } else {
+                fallback = humanize(callee);
+                &fallback
+            }
         }
     }
     .to_owned();
@@ -229,13 +248,124 @@ pub(super) fn presentation(callee: &str) -> PresentationMeta {
     }
 }
 
-pub(super) fn param(callee: &str, index: usize, raw: &str, ty: TypeRef) -> ParamSpec {
-    let nullable = ty.as_str().ends_with('?');
-    let kind = match (callee, index) {
-        ("profile.read" | "profile.write", 0) => ParamValueKind::ProfileKey,
-        ("storage.copy" | "storage.move", 0..=1) => ParamValueKind::SaveSlot,
-        (s, 0) if s.starts_with("storage.") => ParamValueKind::SaveSlot,
-        _ => match ty.as_str().trim_end_matches('?') {
+pub fn subtype_to_asset_hint(subtype: &PropertySubType) -> AssetHint {
+    match subtype {
+        PropertySubType::AssetPath(kind) => match kind {
+            AssetKind::Texture => AssetHint::Texture,
+            AssetKind::Character => AssetHint::Character,
+            AssetKind::Music => AssetHint::Music,
+            AssetKind::Sfx => AssetHint::Sfx,
+            AssetKind::Voice => AssetHint::Voice,
+            AssetKind::Script => AssetHint::Script,
+            AssetKind::Stage => AssetHint::Stage,
+            AssetKind::Movie => AssetHint::Movie,
+            AssetKind::Shader => AssetHint::Effect,
+            AssetKind::Font | AssetKind::Model3d => AssetHint::None,
+        },
+        PropertySubType::ScopedCatalog(ScopedCatalogQuery::CharacterPose { .. }) => {
+            AssetHint::CharacterPose
+        }
+        PropertySubType::ScopedCatalog(ScopedCatalogQuery::CharacterMotion { .. }) => {
+            AssetHint::CharacterMotion
+        }
+        PropertySubType::CatalogSymbol(
+            CatalogDomain::PostProcessEffect | CatalogDomain::ShaderEffect,
+        ) => AssetHint::Effect,
+        PropertySubType::CatalogSymbol(CatalogDomain::CharacterId) => AssetHint::Character,
+        PropertySubType::CatalogSymbol(CatalogDomain::StageId) => AssetHint::Stage,
+        _ => AssetHint::None,
+    }
+}
+
+fn effective_property_subtype(prop: Option<&PropertySchema>) -> PropertySubType {
+    let Some(p) = prop else {
+        return PropertySubType::None;
+    };
+    if !matches!(p.subtype, PropertySubType::None) {
+        return p.subtype.clone();
+    }
+    if let ValueDomain::Optional(inner) = &p.domain {
+        return inner.subtype.clone();
+    }
+    PropertySubType::None
+}
+
+fn derive_param_value_kind(
+    callee: &str,
+    index: usize,
+    domain: &ValueDomain,
+    subtype: &PropertySubType,
+    ty: &TypeRef,
+    bundle: Option<&PluginSchemaBundle>,
+) -> ParamValueKind {
+    if matches!(
+        subtype,
+        PropertySubType::CatalogSymbol(CatalogDomain::ProfileKey)
+    ) || matches!((callee, index), ("profile.read" | "profile.write", 0))
+    {
+        return ParamValueKind::ProfileKey;
+    }
+    if matches!((callee, index), ("storage.copy" | "storage.move", 0..=1))
+        || (callee.starts_with("storage.") && index == 0)
+    {
+        return ParamValueKind::SaveSlot;
+    }
+
+    let raw_ty = ty.as_str().trim().trim_end_matches('?').trim();
+    if raw_ty == "Duration" || matches!(subtype, PropertySubType::DurationSec { .. }) {
+        return ParamValueKind::Duration;
+    }
+
+    match domain {
+        ValueDomain::Bool => ParamValueKind::Bool,
+        ValueDomain::Int => ParamValueKind::Int,
+        ValueDomain::Float => ParamValueKind::Float,
+        ValueDomain::Enum(er) => ParamValueKind::Enum(vec![er.0.clone()]),
+        ValueDomain::Union { members } => {
+            let mut enum_names = Vec::new();
+            let mut all_enums = !members.is_empty();
+            for m in members {
+                if let ValueDomain::Enum(er) = &m.schema.domain {
+                    if !enum_names.contains(&er.0) {
+                        enum_names.push(er.0.clone());
+                    }
+                } else {
+                    all_enums = false;
+                }
+            }
+            if all_enums && !enum_names.is_empty() {
+                ParamValueKind::Enum(enum_names)
+            } else {
+                ParamValueKind::Custom
+            }
+        }
+        ValueDomain::Optional(inner) => {
+            derive_param_value_kind(callee, index, &inner.domain, &inner.subtype, ty, bundle)
+        }
+        ValueDomain::Struct(sr) if raw_ty == "Actor" && sr.as_str() == "Actor" => {
+            ParamValueKind::Handle(sr.0.clone())
+        }
+        ValueDomain::String => match raw_ty {
+            "String" | "TextTemplate" | "Module" => ParamValueKind::String,
+            "Any" => ParamValueKind::Any,
+            other
+                if bundle.is_some_and(|b| b.enums.contains_key(&EnumSchemaRef::from(other))) =>
+            {
+                ParamValueKind::Enum(vec![other.to_owned()])
+            }
+            other
+                if !other.is_empty()
+                    && !other.contains("->")
+                    && !other.contains('<')
+                    && !other.contains('|')
+                    && !other.starts_with('{')
+                    && other.len() > 1 =>
+            {
+                ParamValueKind::Handle(other.to_owned())
+            }
+            _ => ParamValueKind::Custom,
+        },
+        _ => match raw_ty {
             "Bool" => ParamValueKind::Bool,
             "Int" | "UInt" => ParamValueKind::Int,
             "Float" => ParamValueKind::Float,
@@ -244,44 +374,135 @@ pub(super) fn param(callee: &str, index: usize, raw: &str, ty: TypeRef) -> Param
             "Any" => ParamValueKind::Any,
             _ => ParamValueKind::Custom,
         },
-    };
-    let name = if !raw.is_empty() {
-        raw.to_owned()
-    } else {
-        let fallback;
-        match (callee, index) {
-            ("storage.copy" | "storage.move", 0) => "source",
-            ("storage.copy" | "storage.move", 1) => "destination",
-            ("storage.saveTitled", 1) => "title",
-            ("storage.setComment", 1) => "comment",
-            (s, 0) if s.starts_with("storage.") => "slot",
-            ("randomInt", 0) => "minimum",
-            ("randomInt", 1) => "maximum",
-            ("ui.open", 0) => "target",
-            ("ui.open", 1) => "props",
-            ("ui.withRole", 0) => "role",
-            ("ui.withRole", 1) => "component",
-            ("story.withInput", 0) => "patch",
-            ("log", 0) => "message",
-            _ => {
-                fallback = format!("argument{}", index + 1);
-                &fallback
-            }
-        }
-        .to_owned()
-    };
-    ParamSpec {
-        label: humanize(&name),
-        name,
-        ty,
-        kind,
-        optional: false,
-        nullable,
-        asset_hint: AssetHint::None,
     }
 }
 
-pub(super) fn native_signature(
+/// Builds a [`SignatureSpec`] and `requires_trailing_block` flag directly from an authoritative
+/// [`InvocationSchema`] (retiring hardcoded callee/param-name tables; Astra §6.4–6.5, §9.2).
+pub(super) fn signature_from_overloads(
+    callee: &str,
+    role: CallableRole,
+    overloads: &[InvocationVariantSchema],
+    type_parameters: Vec<String>,
+    variadic: Option<TypeRef>,
+    return_type_override: Option<TypeRef>,
+    bundle: Option<&PluginSchemaBundle>,
+) -> (SignatureSpec, bool) {
+    // Receiver-scoped DSL closures (`ChoiceScope.() -> ()` on `choice`, `UiContainer.() -> ()` on
+    // `screen`, etc.) keep their explicit callable parameter type so `hiraku_lsp` preserves the
+    // implicit block receiver (`option(...)` inside `choice { ... }`), whereas zero-receiver
+    // statement body wrappers (`story.withInput`, `story.withClickSkip`, `ui.withRole`, user
+    // `@:role(.trailingBody)`) strip their trailing `() -> ()` block parameter.
+    let has_receiver_closure = overloads.iter().any(|ov| {
+        ov.params
+            .iter()
+            .any(|p| p.is_trailing_callable && p.type_name.contains(".("))
+    });
+    let requires_trailing_block = role == CallableRole::TrailingBody && !has_receiver_closure;
+    let visible_param_count = |ov: &InvocationVariantSchema| -> usize {
+        ov.params
+            .iter()
+            .filter(|p| !(requires_trailing_block && p.is_trailing_callable))
+            .count()
+    };
+
+    let min_required = overloads
+        .iter()
+        .map(|ov| {
+            let filtered: Vec<&ParamDecl> = ov
+                .params
+                .iter()
+                .filter(|p| !(requires_trailing_block && p.is_trailing_callable))
+                .collect();
+            filtered
+                .iter()
+                .rposition(|p| p.omission.is_required())
+                .map_or(0, |idx| idx + 1)
+        })
+        .min()
+        .unwrap_or(0);
+    let max_params = overloads.iter().map(visible_param_count).max().unwrap_or(0);
+
+    let mut params = Vec::with_capacity(max_params);
+    for idx in 0..max_params {
+        let Some((owner_ov, pdecl)) = overloads.iter().find_map(|ov| {
+            ov.params
+                .iter()
+                .filter(|p| !(requires_trailing_block && p.is_trailing_callable))
+                .nth(idx)
+                .map(|p| (ov, p))
+        }) else {
+            continue;
+        };
+
+        let single_prop = owner_ov
+            .projections
+            .iter()
+            .find_map(|proj| match &proj.projection {
+                ArgProjection::Single { param } if *param == pdecl.id => Some(&proj.property),
+                _ => None,
+            });
+        let subtype = effective_property_subtype(single_prop);
+        let asset_hint = subtype_to_asset_hint(&subtype);
+
+        let name = if !pdecl.names.external_label.trim().is_empty() {
+            pdecl.names.external_label.clone()
+        } else {
+            format!("arg{}", idx + 1)
+        };
+        let label = if !pdecl.names.display_label.trim().is_empty() {
+            pdecl.names.display_label.clone()
+        } else {
+            humanize(&name)
+        };
+        let ty = TypeRef(pdecl.type_name.clone());
+        let optional = pdecl.omission.is_omittable() || idx >= min_required;
+        let nullable = matches!(pdecl.domain, ValueDomain::Optional(_))
+            || pdecl.type_name.ends_with('?')
+            || overloads.iter().any(|ov| {
+                ov.params
+                    .iter()
+                    .filter(|p| !(requires_trailing_block && p.is_trailing_callable))
+                    .nth(idx)
+                    .is_some_and(|p| {
+                        matches!(p.domain, ValueDomain::Optional(_)) || p.type_name.ends_with('?')
+                    })
+            });
+        let kind = derive_param_value_kind(callee, idx, &pdecl.domain, &subtype, &ty, bundle);
+
+        params.push(ParamSpec {
+            name,
+            label,
+            kind,
+            ty,
+            asset_hint,
+            optional,
+            nullable,
+        });
+    }
+
+    let return_type = return_type_override.unwrap_or_else(|| {
+        overloads
+            .first()
+            .map(|ov| TypeRef(ov.return_type.clone()))
+            .unwrap_or_else(|| TypeRef("Unit".into()))
+    });
+
+    (
+        SignatureSpec {
+            id: SignatureId(0),
+            type_parameters,
+            params,
+            variadic,
+            return_type,
+        },
+        requires_trailing_block,
+    )
+}
+
+/// Minimal native fallback ONLY for non-invocation static members in `BuiltinManifest`
+/// (contains zero hardcoded callee/param-name string tables).
+pub(super) fn fallback_manifest_signature(
     manifest: &BuiltinManifest,
     id: BuiltinId,
     callee: &str,
@@ -290,6 +511,7 @@ pub(super) fn native_signature(
     if sig.receiver.is_some() {
         return None;
     }
+    let meta = manifest.authoring_metadata(id);
     let variants = || std::iter::once(sig).chain(manifest.overloads(id).unwrap_or_default());
     let required = variants()
         .map(|s| {
@@ -300,21 +522,44 @@ pub(super) fn native_signature(
         })
         .min()?;
     let count = variants().map(|s| s.parameters.len()).max()?;
-    let mut params = Vec::new();
+    let mut params = Vec::with_capacity(count);
     for i in 0..count {
         let ty = variants().find_map(|s| s.parameters.get(i))?;
-        let mut p = param(callee, i, "", TypeRef(native_type(ty, manifest)));
-        p.optional = i >= required;
-        p.nullable =
-            variants().any(|s| matches!(s.parameters.get(i), Some(ScriptType::Optional(_))));
-        params.push(p);
+        let ty_ref = TypeRef(native_type(ty, manifest));
+        let pmeta = meta.and_then(|m| m.parameters.get(i));
+        let name = pmeta
+            .map(|pm| pm.names.external_label.clone())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| format!("arg{}", i + 1));
+        let label = pmeta
+            .map(|pm| pm.names.display_label.clone())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| humanize(&name));
+        let kind = derive_param_value_kind(
+            callee,
+            i,
+            &ValueDomain::String,
+            &PropertySubType::None,
+            &ty_ref,
+            None,
+        );
+        params.push(ParamSpec {
+            name,
+            label,
+            kind,
+            ty: ty_ref,
+            asset_hint: AssetHint::None,
+            optional: i >= required,
+            nullable: variants()
+                .any(|s| matches!(s.parameters.get(i), Some(ScriptType::Optional(_)))),
+        });
     }
     Some(SignatureSpec {
         id: SignatureId(0),
         type_parameters: sig
             .type_parameters()
             .iter()
-            .filter_map(|id| manifest.symbols().resolve(*id).map(String::from))
+            .filter_map(|sym| manifest.symbols().resolve(*sym).map(String::from))
             .collect(),
         params,
         variadic: sig
@@ -325,49 +570,100 @@ pub(super) fn native_signature(
     })
 }
 
-pub(super) fn fluent_params(
-    callee: &str,
-    schema: &[FluentParamSchema],
-    base: &[ParamSpec],
-) -> Vec<ParamSpec> {
-    use FluentParamKind as K;
-    schema
+/// Converts a schema [`InvocationVariantSchema`] into a [`CallShapeSignature`] for shared
+/// compiler [`bind_call_shape`] binding (Astra §4.5).
+pub fn call_shape_for_variant(variant: &InvocationVariantSchema) -> CallShapeSignature {
+    let params = variant
+        .params
         .iter()
-        .enumerate()
-        .map(|(i, s)| {
-            let spelling = match &s.kind {
-                K::Enum { enum_names } => enum_names.join(" | "),
-                K::Handle { type_name } => type_name.clone(),
-                K::String { .. } => "String".to_owned(),
-                other => format!("{other:?}"),
-            };
-            let ty = base.get(i).map(|p| p.ty.clone()).unwrap_or_else(|| {
-                TypeRef(if s.nullable {
-                    format!("{spelling}?")
-                } else {
-                    spelling
-                })
-            });
-            let raw = base
-                .get(i)
-                .filter(|p| !p.name.starts_with("argument"))
-                .map_or_else(
-                    || s.name.replace(' ', "_").to_lowercase(),
-                    |p| p.name.clone(),
-                );
-            let mut p = param(callee, i, &raw, ty);
-            if !s.name.is_empty() {
-                p.label = s.name.clone();
+        .map(|param| call_param_spec_from_decl(param))
+        .collect();
+    CallShapeSignature {
+        params,
+        is_variadic: false,
+        variadic_accepts_callable: false,
+        allow_labels: true,
+    }
+}
+
+fn call_param_spec_from_decl(param: &ParamDecl) -> CallParamSpec {
+    let omission = match &param.omission {
+        SchemaOmission::Required => CallOmission::Required,
+        SchemaOmission::DefaultConst(_) => CallOmission::DefaultConst(ConstValue::Null),
+        SchemaOmission::ImplicitNone => CallOmission::ImplicitNone,
+        SchemaOmission::NativeOmission => CallOmission::NativeOmission,
+    };
+    let accepts_callable = param.is_trailing_callable
+        || param.type_name.contains("->")
+        || param.type_name.contains("Function")
+        || param.type_name == "Any";
+    CallParamSpec {
+        label: Some(param.names.external_label.clone()),
+        omission,
+        accepts_trailing_callable: accepts_callable,
+    }
+}
+
+/// Binds AST call `arguments` and optional `trailing_block` against `invocation`'s overloads via
+/// [`hiraku_script::call_binding::bind_call_shape`], preferring an overload whose literal argument
+/// categories match formal parameter types when multiple arities tie.
+pub fn bind_invocation_call<'inv, 'arg>(
+    invocation: &'inv InvocationSchema,
+    arguments: &'arg [Argument],
+    trailing_block: Option<&'arg Block>,
+) -> Option<(&'arg [Argument], &'inv InvocationVariantSchema, BoundCall)> {
+    let (paren_args, trailing_syntax) = split_call_arguments(arguments, trailing_block);
+    let mut fallback: Option<(&InvocationVariantSchema, BoundCall)> = None;
+    for variant in &invocation.overloads {
+        let sig = call_shape_for_variant(variant);
+        if let Ok(bound) = bind_call_shape(&sig, paren_args, trailing_syntax) {
+            if overload_literals_compatible(variant, &bound, paren_args) {
+                return Some((paren_args, variant, bound));
             }
-            p.nullable = s.nullable;
-            p.optional = s.optional;
-            match &s.kind {
-                K::String { asset_hint } => p.asset_hint = *asset_hint,
-                K::Enum { enum_names } => p.kind = ParamValueKind::Enum(enum_names.clone()),
-                K::Handle { type_name } => p.kind = ParamValueKind::Handle(type_name.clone()),
-                _ => {}
+            if fallback.is_none() {
+                fallback = Some((variant, bound));
             }
-            p
-        })
-        .collect()
+        }
+    }
+    let (variant, bound) = fallback?;
+    Some((paren_args, variant, bound))
+}
+
+fn overload_literals_compatible(
+    variant: &InvocationVariantSchema,
+    bound: &BoundCall,
+    paren_args: &[Argument],
+) -> bool {
+    for (idx, slot) in bound.slots.iter().enumerate() {
+        let BoundSlot::Explicit {
+            source_arg_index, ..
+        } = slot
+        else {
+            continue;
+        };
+        let Some(arg) = paren_args.get(*source_arg_index) else {
+            continue;
+        };
+        let Some(param) = variant.params.get(idx) else {
+            continue;
+        };
+        let base_type = param.type_name.trim_end_matches('?');
+        match &arg.value.kind {
+            ExprKind::String { .. }
+                if matches!(base_type, "Int" | "UInt" | "Float" | "Duration" | "Bool") =>
+            {
+                return false;
+            }
+            ExprKind::Duration(_) if base_type != "Duration" && base_type != "Any" => {
+                return false;
+            }
+            ExprKind::Number { .. } | ExprKind::Integer(_)
+                if matches!(base_type, "Duration" | "String" | "Bool") =>
+            {
+                return false;
+            }
+            _ => {}
+        }
+    }
+    true
 }

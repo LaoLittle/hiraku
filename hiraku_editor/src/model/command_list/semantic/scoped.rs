@@ -5,13 +5,13 @@ use hiraku_script::ast::{Expr, ExprKind};
 
 use super::classify::{SemanticContext, call_path};
 use super::operations::CallArg;
-use super::values::{LiteralValue, ValueExpr, parse_value};
+use super::values::{ValueExpr, parse_value};
 use crate::model::command_list::{InputPatchModel, format_input_patch_expr};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ScopedCommand {
-    /// `story.withClickSkip()` or `story.withClickSkip(enabled)`.
-    ClickSkip { enabled: Option<bool> },
+    /// `story.withClickSkip { ... }` / `story.withClickSkip() { ... }` (zero non-body parameters).
+    ClickSkip,
     /// `story.withInput(.{ ... }) { ... }`.
     WithInput { patch: InputPatchModel },
     /// `ui.withRole(.dialogue, @ui.dialogue.view) { ... }`.
@@ -45,18 +45,10 @@ impl ScopedCommand {
             .collect();
         let unlabeled = args.iter().all(|a| a.label.is_none());
         match (name.as_str(), args.as_slice()) {
-            ("story.withClickSkip", []) => Some(Self::ClickSkip { enabled: None }),
-            ("story.withClickSkip", [only])
-                if unlabeled
-                    && matches!(only.value, ValueExpr::Literal(LiteralValue::Bool(_))) =>
-            {
-                let ValueExpr::Literal(LiteralValue::Bool(b)) = only.value else {
-                    unreachable!()
-                };
-                Some(Self::ClickSkip { enabled: Some(b) })
-            }
+            ("story.withClickSkip", []) => Some(Self::ClickSkip),
             ("story.withInput", [only])
-                if unlabeled && matches!(only.value, ValueExpr::InputPatch(_)) =>
+                if (unlabeled || only.label.as_deref() == Some("patch"))
+                    && matches!(only.value, ValueExpr::InputPatch(_)) =>
             {
                 let ValueExpr::InputPatch(patch) = only.value.clone() else {
                     unreachable!()
@@ -73,8 +65,7 @@ impl ScopedCommand {
 
     pub fn to_hks_header(&self) -> String {
         match self {
-            Self::ClickSkip { enabled: None } => "story.withClickSkip()".into(),
-            Self::ClickSkip { enabled: Some(b) } => format!("story.withClickSkip({b})"),
+            Self::ClickSkip => "story.withClickSkip()".into(),
             Self::WithInput { patch } => {
                 format!("story.withInput({})", format_input_patch_expr(patch))
             }

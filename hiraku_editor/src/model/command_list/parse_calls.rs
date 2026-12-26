@@ -204,16 +204,19 @@ pub(super) fn collect_container(
     }
 
     // 2b. Scoped container blocks (`story.withClickSkip() { ... }`, `story.withInput(...) { ... }`, `ui.withRole(...) { ... }`)
+    // Driven 100% by `requires_trailing_block` (`CallableRole::TrailingBody`) on `EngineCatalog`!
     if let ExprKind::Call {
         callee,
         arguments,
         trailing_block: Some(block),
         ..
     } = &expr.kind
-        && matches!(
-            callee_name(callee).as_str(),
-            "story.withClickSkip" | "story.withInput" | "ui.withRole"
-        )
+        && crate::model::authoring::engine_catalog()
+            .operation_by_callee(
+                hiraku_engine::authoring::ScriptDomain::Story,
+                &callee_name(callee),
+            )
+            .is_some_and(|op| op.execution.requires_trailing_block)
     {
         let callee_str = callee_name(callee);
         let args: Vec<String> = arguments

@@ -2,6 +2,7 @@ use super::{
     document_facts::DocumentFacts,
     types::{ExecutionContract, TypeRef},
 };
+use hiraku_schema::InvocationSchema;
 use hiraku_script::{
     Span,
     ast::{Expr, ExprKind, ModuleAnchor},
@@ -27,6 +28,8 @@ pub struct AuthoringFunctionSig {
     pub is_ui_component: bool,
     pub line: usize,
     pub span: Span,
+    pub doc: Option<String>,
+    pub schema: InvocationSchema,
     pub execution: ExecutionContract,
 }
 
@@ -62,7 +65,7 @@ pub(super) fn module_path(path: &str) -> String {
 }
 
 /// Resolve @ references relative to the directory of the importing script.
-fn resolve_reference(path: &str, selector: &str) -> Option<String> {
+pub(super) fn resolve_reference(path: &str, selector: &str) -> Option<String> {
     let selector = selector.strip_prefix('@')?;
     let module = module_path(path);
     let mut parts: Vec<_> = module.split('.').collect();
@@ -121,6 +124,10 @@ impl FunctionIndex {
             }
             self.declarations.push(function.clone());
         }
+    }
+
+    pub fn imports_for(&self, active_script: &str) -> Option<&BTreeMap<String, String>> {
+        self.imports.get(active_script)
     }
 
     pub fn resolve_project_call(

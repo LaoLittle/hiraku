@@ -47,8 +47,8 @@ pub fn expand_compact_fluent_view(fields: &CommandFields) -> Option<CommandField
             awaited,
         } => {
             let mut s = format!("char(\"{}\")", escape_hks_string(name.trim()));
-            if !pose.trim().is_empty() {
-                s.push_str(&format!(".pose(\"{}\")", escape_hks_string(pose.trim())));
+            if !pose.is_empty() {
+                s.push_str(&format!(".pose(\"{}\")", escape_hks_string(pose)));
             }
             if !slot.trim().is_empty() {
                 s.push_str(&format!(".at({})", slot.trim()));

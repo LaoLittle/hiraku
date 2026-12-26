@@ -27,12 +27,18 @@ mod state;
 mod tests;
 
 pub use components::UiEditorWorkspaceRoot;
+pub use modifiers::{
+    ui_color_encoding_for_modifier, ui_numeric_policy_for_modifier, ui_numeric_range_for_modifier,
+};
 pub use scene::ui_editor_workspace_scene;
 pub use state::{UiEditorState, UiPreviewState};
 
 use self::canvas_gestures::handle_ui_canvas_drag;
+use self::inspector::retry_deferred_ui_inspector_slots;
+use self::modifiers::UiEditorInspectorSession;
 use self::rebuild::{rebuild_ui_editor_views, seed_ui_editor_inputs};
 use self::state::sync_ui_editor_model;
+use crate::ui::universal_inspector::UniversalInspectorPlugin;
 use bevy::prelude::{App, IntoScheduleConfigs, Plugin, Update};
 
 pub(super) const MAX_UI_TEXTURE_CACHE: usize = 64;
@@ -42,15 +48,21 @@ pub struct UiEditorPlugin;
 
 impl Plugin for UiEditorPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<UiEditorState>().add_systems(
-            Update,
-            (
-                sync_ui_editor_model,
-                handle_ui_canvas_drag,
-                rebuild_ui_editor_views,
-                seed_ui_editor_inputs,
-            )
-                .chain(),
-        );
+        if !app.is_plugin_added::<UniversalInspectorPlugin>() {
+            app.add_plugins(UniversalInspectorPlugin);
+        }
+        app.init_resource::<UiEditorState>()
+            .init_resource::<UiEditorInspectorSession>()
+            .add_systems(
+                Update,
+                (
+                    sync_ui_editor_model,
+                    handle_ui_canvas_drag,
+                    rebuild_ui_editor_views,
+                    retry_deferred_ui_inspector_slots,
+                    seed_ui_editor_inputs,
+                )
+                    .chain(),
+            );
     }
 }

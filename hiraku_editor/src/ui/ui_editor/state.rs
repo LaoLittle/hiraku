@@ -431,7 +431,7 @@ pub(super) fn sync_ui_editor_model(
                 })
                 .collect();
             let diags = hiraku_engine::authoring::check_ui_entry_source(&path, &relevant_sources);
-            state.diagnostics = diags
+            let next_diags: Vec<String> = diags
                 .into_iter()
                 .filter(|d| {
                     d.labels
@@ -440,7 +440,10 @@ pub(super) fn sync_ui_editor_model(
                 })
                 .map(|d| d.message)
                 .collect();
-            state.inspector_dirty = true;
+            if state.diagnostics != next_diags {
+                state.diagnostics = next_diags;
+                state.inspector_dirty = true;
+            }
         }
     }
 }

@@ -38,15 +38,16 @@ pub use render::render_command_replacement;
 pub use semantic::{
     ArgRef, AssignmentCommand, AssignmentSpans, AudioActionCommand, BoundInvocation, CallArg,
     CallShape, CatalogOperation, ClassifiedCall, CompletionMode, DynamicCall, EditOutcome,
-    EditPlan, EditPlanError, FluentCommand, FluentModifier, FluentRoot, HandleTypes,
-    InvocationSpans, LiteralValue, Operation, PrinterCommand, ProfileCommand, ProfileFallback,
-    ProfileRead, ProfileReadSpans, ProjectFnCall, ResultBinding, SaveSlotCommand,
-    SaveSlotQueryKind, SceneActionCommand, ScopedCommand, SemanticContext, SemanticStatement,
-    SourcePatch, StoryCommand, SuspendPolicy, SystemCommand, TypeSelection, UiCommand, ValueExpr,
-    VariableCommand, VariableSpans, analyze_source, analyze_statement, call_path,
-    call_type_args_range, classify_call, parse_value, plan_assignment_edit, plan_invocation_edit,
-    plan_statement_edit, plan_value_edit, plan_variable_edit, profile_kind_from_hks,
-    profile_kind_hks, render_fallback, semantic_statement_at, with_profile_type,
+    EditPlan, EditPlanError, EditPostcondition, EditSyntaxMode, FluentCommand, FluentModifier,
+    FluentRoot, HandleTypes, InvocationSpans, LiteralValue, Operation, PrinterCommand,
+    ProfileCommand, ProfileFallback, ProfileRead, ProfileReadSpans, ProjectFnCall, ProtectedSpan,
+    ResultBinding, SaveSlotCommand, SaveSlotQueryKind, SceneActionCommand, ScopedCommand,
+    SemanticContext, SemanticStatement, SourcePatch, StoryCommand, SuspendPolicy, SystemCommand,
+    TypeSelection, UiCommand, ValueExpr, VariableCommand, VariableSpans, analyze_source,
+    analyze_statement, call_path, call_type_args_range, classify_call, parse_value,
+    plan_assignment_edit, plan_invocation_edit, plan_statement_edit, plan_value_edit,
+    plan_variable_edit, profile_kind_from_hks, profile_kind_hks, render_fallback,
+    semantic_statement_at, with_profile_type,
 };
 pub use source_patch::{apply_command_edit, escape_hks_string};
 pub(crate) use source_patch::quote_hks_string;

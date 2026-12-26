@@ -7,12 +7,28 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use hiraku_engine::toon::{GltfShadingConfig, ToonConfig, ToonMaterialOverride};
-use hiraku_script::hson::{self, HsonMap, HsonValue};
+use hiraku_schema::{
+    ColorEncoding, EnumSchemaRef, NumericContract, NumericPolicy, NumericRange,
+    PreviewCapability, PropertyLiteral, PropertySchema, PropertySubType, PropertyUnit, ScalarKind,
+    StructSchemaRef, ValueDomain,
+};
+use hiraku_script::hson::{
+    self, HsonKeyStyle, HsonMap, HsonSeqStyle, HsonValue, SpannedHsonDocument, SpannedHsonKind,
+    SpannedHsonMap,
+};
 
+use crate::model::EditorProject;
 use crate::model::asset_import::{normalize_asset_slug, resolve_project_asset_dirs};
+use crate::model::command_list::{EditPlan, SourcePatch};
+use crate::model::universal_inspector::{
+    HsonSourceBackend, LeafWrite, PathSegment, PreviewMessage, PreviewPayload, PreviewSink,
+    PropertyAddress, PropertyPath, PropertySession, SessionError, SessionId, TargetId,
+};
 
 /// Multi-mode actor backend matching `hiraku_engine::character::CharacterKind`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -361,6 +377,8 @@ pub struct CharacterPartDoc {
     pub path: Option<String>,
     pub slot: Option<String>,
     pub offset: [f32; 2],
+    pub scale: f32,
+    pub pivot: [f32; 2],
     pub layer: f32,
     pub blend: PartBlendMode,
     pub color: [u8; 4],
@@ -375,6 +393,8 @@ impl Default for CharacterPartDoc {
             path: None,
             slot: Some("body".to_string()),
             offset: [0.0, 0.0],
+            scale: 1.0,
+            pivot: [0.0, 0.0],
             layer: 0.0,
             blend: PartBlendMode::Normal,
             color: [255, 255, 255, 255],
@@ -392,10 +412,12 @@ pub struct CharacterExpressionDoc {
     pub expressions: Vec<String>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct CharacterDocument {
     pub name: String,
     pub kind: ActorKind,
+    pub scale: f32,
+    pub offset: [f32; 2],
     pub slots: Vec<String>,
     pub parts: BTreeMap<String, CharacterPartDoc>,
     pub expressions: BTreeMap<String, CharacterExpressionDoc>,
@@ -407,6 +429,28 @@ pub struct CharacterDocument {
     pub default_fade_ms: Option<u32>,
     pub video: CharacterVideoDoc,
     pub gltf: CharacterGltfDoc,
+}
+
+impl Default for CharacterDocument {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            kind: ActorKind::Layered2d,
+            scale: 1.0,
+            offset: [0.0, 0.0],
+            slots: Vec::new(),
+            parts: BTreeMap::new(),
+            expressions: BTreeMap::new(),
+            basis: Vec::new(),
+            default_expression: None,
+            motions: BTreeMap::new(),
+            transitions: Vec::new(),
+            default_motion: None,
+            default_fade_ms: None,
+            video: CharacterVideoDoc::default(),
+            gltf: CharacterGltfDoc::default(),
+        }
+    }
 }
 
 impl CharacterDocument {
@@ -430,6 +474,8 @@ impl CharacterDocument {
         Self {
             name: name.into(),
             kind,
+            scale: 1.0,
+            offset: [0.0, 0.0],
             slots,
             parts: BTreeMap::new(),
             expressions: BTreeMap::new(),
@@ -530,6 +576,11 @@ impl CharacterDocument {
                     slots.push(s.clone());
                 }
                 let offset = parse_vec2(pm.get("offset")).unwrap_or([0.0, 0.0]);
+                let scale = pm
+                    .get("scale")
+                    .and_then(|v| as_f32(v).or_else(|| parse_vec2(Some(v)).map(|xy| xy[0])))
+                    .unwrap_or(1.0);
+                let pivot = parse_vec2(pm.get("pivot")).unwrap_or([0.0, 0.0]);
                 let layer = pm
                     .get("layer")
                     .and_then(as_f32)
@@ -549,6 +600,8 @@ impl CharacterDocument {
                         path,
                         slot,
                         offset,
+                        scale,
+                        pivot,
                         layer,
                         blend,
                         color,
@@ -645,10 +698,25 @@ impl CharacterDocument {
         let transitions = parse_transitions(map.get("transitions"));
         let video = parse_video_doc(map, kind, &mut slots);
         let gltf = parse_gltf_doc(map, kind, &mut slots);
+        let root_scale = map
+            .get("scale")
+            .and_then(as_f32)
+            .unwrap_or_else(|| match kind {
+                ActorKind::Video => video.scale,
+                ActorKind::Gltf => gltf.scale,
+                ActorKind::Layered2d => 1.0,
+            });
+        let root_offset = parse_vec2(map.get("offset")).unwrap_or_else(|| match kind {
+            ActorKind::Video => video.offset,
+            ActorKind::Gltf => gltf.offset,
+            ActorKind::Layered2d => [0.0, 0.0],
+        });
 
         Ok(Self {
             name,
             kind,
+            scale: root_scale,
+            offset: root_offset,
             slots,
             parts,
             expressions,
@@ -663,10 +731,11 @@ impl CharacterDocument {
         })
     }
 
-    /// Serializes this `CharacterDocument` back into clean, deterministic `.char.hson`.
+    /// Scaffolds a brand-new `CharacterDocument` into clean, deterministic `.char.hson`.
     ///
-    /// For `Layered2d` characters without motions/transitions, omits `kind` and all multi-mode
-    /// fields so 100% of existing `.char.hson` files round-trip cleanly.
+    /// NOTE: Use `to_hson()` **only** when scaffolding a brand-new character file from scratch;
+    /// all edits to existing `*.char.hson` documents must go through lossless [`PropertySession`]
+    /// / [`HsonSourceBackend`] span patching to preserve comments, CRLF, formatting, and extension fields.
     pub fn to_hson(&self) -> String {
         let mut out = String::new();
         out.push_str(".{\n");
@@ -704,6 +773,16 @@ impl CharacterDocument {
                         fmt_num(part.offset[0]),
                         fmt_num(part.offset[1])
                     ));
+                    if (part.scale - 1.0).abs() > 1e-4 {
+                        fields.push(format!("scale: {}", fmt_num(part.scale)));
+                    }
+                    if part.pivot[0].abs() > 1e-4 || part.pivot[1].abs() > 1e-4 {
+                        fields.push(format!(
+                            "pivot: ({}, {})",
+                            fmt_num(part.pivot[0]),
+                            fmt_num(part.pivot[1])
+                        ));
+                    }
                     fields.push(format!("layer: {}", fmt_num(part.layer)));
                     if part.blend != PartBlendMode::Normal {
                         fields.push(format!("blend: {}", quote(part.blend.as_hson_str())));
@@ -1464,6 +1543,8 @@ impl CharacterDocument {
                     path: None,
                     slot: slot_owned.clone(),
                     offset: [0.0, 0.0],
+                    scale: 1.0,
+                    pivot: [0.0, 0.0],
                     layer: base_layer,
                     blend: PartBlendMode::Normal,
                     color: [255, 255, 255, 255],
@@ -1558,31 +1639,537 @@ impl CharacterDocument {
         fallback
     }
 
-    /// Writes this `.char.hson` into `<project_root>/<charactersDir>/<slug>.char.hson` (or
-    /// overwrites `existing_rel` when editing an existing character). Returns the project-relative
+    /// Resolves the canonical project-relative `.char.hson` path for a newly created character.
+    pub fn default_character_rel_path(project_root: &Path, character_name: &str) -> String {
+        let chars_dir = resolve_project_asset_dirs(project_root).characters;
+        format!(
+            "{}/{}.char.hson",
+            chars_dir.trim_end_matches('/'),
+            normalize_asset_slug(character_name)
+        )
+    }
+
+    /// Finds the `.char.hson` path for `character_id` consulting [`EditorProject`]'s in-memory
+    /// `hson_documents` working copies and `psd_overlay` before falling back to on-disk scan.
+    pub fn find_character_file_in_project(
+        project: &EditorProject,
+        character_id: &str,
+    ) -> Option<String> {
+        for (rel, hdoc) in &project.hson_documents {
+            if rel.ends_with(".char.hson")
+                && let Ok(doc) = Self::parse(&hdoc.source)
+                && doc.name == character_id
+            {
+                return Some(rel.clone());
+            }
+        }
+        for (rel, bytes) in &project.psd_overlay.files {
+            if rel.ends_with(".char.hson")
+                && !project.hson_documents.contains_key(rel)
+                && let Ok(text) = std::str::from_utf8(bytes)
+                && let Ok(doc) = Self::parse(text)
+                && doc.name == character_id
+            {
+                return Some(rel.clone());
+            }
+        }
+        for rel in &project.assets.characters {
+            if rel.ends_with(".char.hson")
+                && let Ok(text) = project.read_hson_text(rel)
+                && let Ok(doc) = Self::parse(&text)
+                && doc.name == character_id
+            {
+                return Some(rel.clone());
+            }
+        }
+        if let Some(disk_rel) = Self::find_character_file(&project.root, character_id)
+            && let Ok(text) = project.read_hson_text(&disk_rel)
+            && let Ok(doc) = Self::parse(&text)
+            && doc.name == character_id
+        {
+            return Some(disk_rel);
+        }
+        Self::find_character_file(&project.root, character_id)
+    }
+
+    /// Validates create-only uniqueness for a requested new character name before any scaffolding
+    /// or `to_hson()` working-copy registration occurs (Astra Review P0-01).
+    ///
+    /// Checks for collisions across:
+    /// (a) on-disk `*.char.hson` files in `charactersDir` (exact/case-insensitive relative path,
+    ///     file stem, normalized slug, and parsed `name`),
+    /// (b) `project.hson_documents` unsaved working copies (case-insensitive path, stem/slug, and
+    ///     parsed `name`),
+    /// (c) `project.assets` catalog (`has_character_id`, `engine_catalog.characters`, and
+    ///     `assets.characters`), and
+    /// (d) `project.psd_overlay` virtual overlay files.
+    ///
+    /// Returns `Ok((trimmed_name, canonical_rel_path))` when unique, or `Err(reason)` on collision.
+    pub fn check_create_character_collision(
+        project: &EditorProject,
+        requested_name: &str,
+    ) -> Result<(String, String), String> {
+        let trimmed = requested_name.trim();
+        if trimmed.is_empty() {
+            return Err("character name must not be empty".to_string());
+        }
+        if !trimmed.chars().any(char::is_alphanumeric) {
+            return Err(format!(
+                "character name `{trimmed}` must contain at least one letter or digit"
+            ));
+        }
+
+        let slug = normalize_asset_slug(trimmed);
+        let target_rel = Self::default_character_rel_path(&project.root, trimmed);
+
+        let char_stem_of = |rel_path: &str| -> Option<String> {
+            let norm = rel_path.replace('\\', "/");
+            let file_name = norm.rsplit('/').next()?;
+            let lower = file_name.to_ascii_lowercase();
+            if !lower.ends_with(".char.hson") {
+                return None;
+            }
+            let stem_len = file_name.len().saturating_sub(".char.hson".len());
+            Some(file_name[..stem_len].to_string())
+        };
+
+        let matches_id_or_slug = |existing_id: &str| -> bool {
+            let existing_trimmed = existing_id.trim();
+            existing_trimmed == trimmed
+                || existing_trimmed.eq_ignore_ascii_case(trimmed)
+                || normalize_asset_slug(existing_trimmed).eq_ignore_ascii_case(&slug)
+        };
+
+        let matches_rel_or_stem = |existing_rel: &str| -> bool {
+            let norm = existing_rel.replace('\\', "/");
+            let clean = norm.trim_start_matches('/');
+            if clean.eq_ignore_ascii_case(&target_rel) {
+                return true;
+            }
+            if let Some(stem) = char_stem_of(clean) {
+                return stem.eq_ignore_ascii_case(trimmed)
+                    || stem.eq_ignore_ascii_case(&slug)
+                    || normalize_asset_slug(&stem).eq_ignore_ascii_case(&slug);
+            }
+            false
+        };
+
+        // (b) Unsaved & tracked `project.hson_documents` working copies.
+        for (rel, hdoc) in &project.hson_documents {
+            if char_stem_of(rel).is_none() {
+                continue;
+            }
+            if matches_rel_or_stem(rel) {
+                return Err(format!(
+                    "character `{trimmed}` already exists in working copy `{rel}`"
+                ));
+            }
+            if let Ok(doc) = Self::parse(&hdoc.source)
+                && matches_id_or_slug(&doc.name)
+            {
+                return Err(format!(
+                    "character `{trimmed}` conflicts with existing character `{}` in working copy `{rel}`",
+                    doc.name
+                ));
+            }
+        }
+
+        // (d) Virtual `project.psd_overlay` entries.
+        for (rel, bytes) in &project.psd_overlay.files {
+            if char_stem_of(rel).is_none() {
+                continue;
+            }
+            if matches_rel_or_stem(rel) {
+                return Err(format!(
+                    "character `{trimmed}` already exists in overlay `{rel}`"
+                ));
+            }
+            if let Ok(text) = std::str::from_utf8(bytes)
+                && let Ok(doc) = Self::parse(text)
+                && matches_id_or_slug(&doc.name)
+            {
+                return Err(format!(
+                    "character `{trimmed}` conflicts with existing overlay character `{}` (`{rel}`)",
+                    doc.name
+                ));
+            }
+        }
+
+        // (c) `project.assets` catalog (`has_character_id`, `engine_catalog`, `assets.characters`).
+        if project.assets.has_character_id(trimmed) || project.assets.has_character_id(&slug) {
+            return Err(format!(
+                "character `{trimmed}` already exists in the project character catalog"
+            ));
+        }
+        for entry in &project.assets.engine_catalog.characters {
+            if matches_id_or_slug(&entry.id) {
+                return Err(format!(
+                    "character `{trimmed}` conflicts with existing catalog character `{}`",
+                    entry.id
+                ));
+            }
+        }
+        for rel in &project.assets.characters {
+            if matches_rel_or_stem(rel) {
+                return Err(format!(
+                    "character `{trimmed}` conflicts with existing character file `{rel}`"
+                ));
+            }
+        }
+
+        // (a) On-disk `*.char.hson` files under `project.root` / `charactersDir`.
+        if project.root.join(&target_rel).exists() {
+            return Err(format!(
+                "character file `{target_rel}` already exists on disk"
+            ));
+        }
+        let chars_dir_rel = resolve_project_asset_dirs(&project.root).characters;
+        let chars_dir = project.root.join(&chars_dir_rel);
+        let mut disk_files = Vec::new();
+        collect_char_files_recursive(&chars_dir, &mut disk_files);
+        disk_files.sort();
+        for abs_path in disk_files {
+            let Ok(rel_path) = abs_path.strip_prefix(&project.root) else {
+                continue;
+            };
+            let rel = rel_path.to_string_lossy().replace('\\', "/");
+            if matches_rel_or_stem(&rel) {
+                return Err(format!(
+                    "character `{trimmed}` conflicts with existing character file `{rel}` on disk"
+                ));
+            }
+            if let Ok(text) = fs::read_to_string(&abs_path)
+                && let Ok(doc) = Self::parse(&text)
+                && matches_id_or_slug(&doc.name)
+            {
+                return Err(format!(
+                    "character `{trimmed}` conflicts with existing character `{}` in `{rel}`",
+                    doc.name
+                ));
+            }
+        }
+
+        Ok((trimmed.to_string(), target_rel))
+    }
+
+    /// Flushes the dirty in-memory `.char.hson` working copy in `project.hson_documents` to disk
+    /// verbatim and atomically **without** re-serializing via `to_hson()`, preserving 100% of
+    /// comments, CRLF, formatting, and custom extension fields.
+    ///
+    /// Uses `HsonDocument::create_only_until_saved` as the single authoritative source of truth for
+    /// first-save create-only persistence across both Composer Save and `EditorProject::save_all_dirty`
+    /// (`P0-03`, `P1-01`).
+    pub fn flush_working_copy_to_disk(
+        project: &mut EditorProject,
+        rel_path: &str,
+    ) -> Result<bool, String> {
+        let Some(hdoc) = project.hson_document(rel_path) else {
+            return Ok(false);
+        };
+        if !hdoc.dirty {
+            return Ok(false);
+        }
+        let source = hdoc.source.clone();
+        let canonical_rel = hdoc.path.clone();
+        let create_only = hdoc.create_only_until_saved;
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let safe_rel = project.validate_project_rel_path(&canonical_rel)?;
+            let abs = project.root.join(&safe_rel);
+            write_character_file_atomic(&project.root, &abs, &source, create_only)?;
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = create_only;
+        }
+
+        project.mark_hson_saved(&canonical_rel, &source);
+        Ok(true)
+    }
+
+    /// Writes this `.char.hson` into `<project_root>/<charactersDir>/<slug>.char.hson` (enforcing
+    /// create-only non-overwriting persistence when `existing_rel.is_none()`, or atomically
+    /// replacing `existing_rel` when updating an existing path). Returns the project-relative
     /// forward-slash path.
     pub fn save_to_project(
         &self,
         project_root: &Path,
         existing_rel: Option<&str>,
     ) -> Result<String, String> {
-        let rel = existing_rel.map(ToString::to_string).unwrap_or_else(|| {
-            let chars_dir = resolve_project_asset_dirs(project_root).characters;
-            format!(
-                "{}/{}.char.hson",
-                chars_dir.trim_end_matches('/'),
-                normalize_asset_slug(&self.name)
-            )
-        });
+        let create_only = existing_rel.is_none();
+        let rel = existing_rel
+            .map(ToString::to_string)
+            .unwrap_or_else(|| Self::default_character_rel_path(project_root, &self.name));
         let abs = project_root.join(&rel);
-        if let Some(parent) = abs.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("failed to create characters dir: {e}"))?;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            write_character_file_atomic(project_root, &abs, &self.to_hson(), create_only)?;
         }
-        fs::write(&abs, self.to_hson())
-            .map_err(|e| format!("failed to write `{rel}`: {e}"))?;
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (abs, create_only);
+        }
         Ok(rel)
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn canonical_character_dir_within_root(root: &Path, dir: &Path) -> Result<PathBuf, String> {
+    let canon_root = fs::canonicalize(root)
+        .map_err(|e| format!("failed to canonicalize project root {}: {e}", root.display()))?;
+    let canon_dir = fs::canonicalize(dir)
+        .map_err(|e| format!("failed to canonicalize {}: {e}", dir.display()))?;
+    if !canon_dir.is_dir() {
+        return Err(format!("{} is not a directory", canon_dir.display()));
+    }
+    if !canon_dir.starts_with(&canon_root) {
+        return Err(format!(
+            "refusing to write outside project root: {} resolves to {}",
+            dir.display(),
+            canon_dir.display()
+        ));
+    }
+    Ok(canon_dir)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn check_create_only_character_disk_collision(
+    project_root: &Path,
+    canon_parent: &Path,
+    file_name: &str,
+    contents: &str,
+) -> Result<(), String> {
+    let dest_stem = {
+        let lower = file_name.to_ascii_lowercase();
+        if lower.ends_with(".char.hson") {
+            &file_name[..file_name.len() - ".char.hson".len()]
+        } else {
+            file_name
+        }
+    };
+    let parsed_name = CharacterDocument::parse(contents).ok().map(|d| d.name);
+    let requested_name = parsed_name.as_deref().unwrap_or(dest_stem).trim();
+    let slug = normalize_asset_slug(requested_name);
+    let dest_slug = normalize_asset_slug(dest_stem);
+
+    let dest = canon_parent.join(file_name);
+    if fs::symlink_metadata(&dest).is_ok() {
+        return Err(format!(
+            "Refusing to overwrite externally created file `{}` on first save",
+            dest.display()
+        ));
+    }
+
+    let mut candidate_files = Vec::new();
+    collect_char_files_recursive(canon_parent, &mut candidate_files);
+    let chars_dir_rel = resolve_project_asset_dirs(project_root).characters;
+    let chars_dir = project_root.join(&chars_dir_rel);
+    if chars_dir.is_dir() {
+        collect_char_files_recursive(&chars_dir, &mut candidate_files);
+    }
+    candidate_files.sort();
+    candidate_files.dedup();
+
+    for abs_path in candidate_files {
+        let Some(existing_fname) = abs_path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if existing_fname.starts_with(".hiraku_char_tmp_")
+            || existing_fname.starts_with(".hiraku_tmp_")
+        {
+            continue;
+        }
+        let lower_fname = existing_fname.to_ascii_lowercase();
+        if !lower_fname.ends_with(".char.hson") {
+            continue;
+        }
+        let existing_stem = &existing_fname[..existing_fname.len() - ".char.hson".len()];
+        let existing_stem_slug = normalize_asset_slug(existing_stem);
+        let rel_display = abs_path
+            .strip_prefix(project_root)
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_else(|_| abs_path.display().to_string());
+
+        if existing_fname.eq_ignore_ascii_case(file_name)
+            || existing_stem.eq_ignore_ascii_case(dest_stem)
+            || existing_stem.eq_ignore_ascii_case(requested_name)
+            || existing_stem_slug.eq_ignore_ascii_case(&slug)
+            || existing_stem_slug.eq_ignore_ascii_case(&dest_slug)
+        {
+            return Err(format!(
+                "Refusing to overwrite externally created file `{rel_display}` on first save"
+            ));
+        }
+
+        if let Ok(existing_src) = fs::read_to_string(&abs_path)
+            && let Ok(existing_doc) = CharacterDocument::parse(&existing_src)
+        {
+            let existing_id = existing_doc.name.trim();
+            if existing_id.eq_ignore_ascii_case(requested_name)
+                || normalize_asset_slug(existing_id).eq_ignore_ascii_case(&slug)
+            {
+                return Err(format!(
+                    "Refusing to overwrite externally created file `{rel_display}` (character `{existing_id}` conflicts with `{requested_name}`)"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Atomically writes `full` (verified inside `project_root`) via an exclusively created sibling
+/// temporary file + `sync_all`.
+///
+/// - When `create_only` is `true` (first persistence of a newly created character, Astra `P0-D`),
+///   re-checks `canon_parent` and `charactersDir` for any colliding on-disk `*.char.hson` file and
+///   commits `tmp_path -> dest` via `fs::hard_link` (`EEXIST` / `AlreadyExists` on any race, never
+///   replacing an existing file; `create_new(true)` fallback only on `ErrorKind::Unsupported`).
+/// - When `create_only` is `false` (subsequent saves of an already-persisted character), atomically
+///   replaces `dest` via `fs::rename`.
+#[cfg(not(target_arch = "wasm32"))]
+fn write_character_file_atomic(
+    project_root: &Path,
+    full: &Path,
+    contents: &str,
+    create_only: bool,
+) -> Result<(), String> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static CHAR_ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    let parent = full.parent().ok_or_else(|| {
+        format!(
+            "refusing to write {} without a parent directory",
+            full.display()
+        )
+    })?;
+    let file_name = full
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty() && *n != "." && *n != "..")
+        .ok_or_else(|| format!("invalid destination file name: {}", full.display()))?
+        .to_string();
+
+    let mut probe = parent;
+    while !probe.exists() {
+        match probe.parent() {
+            Some(p) => probe = p,
+            None => break,
+        }
+    }
+    canonical_character_dir_within_root(project_root, probe)?;
+    fs::create_dir_all(parent)
+        .map_err(|e| format!("failed to create characters dir {}: {e}", parent.display()))?;
+    let canon_parent = canonical_character_dir_within_root(project_root, parent)?;
+
+    if create_only {
+        check_create_only_character_disk_collision(
+            project_root,
+            &canon_parent,
+            &file_name,
+            contents,
+        )?;
+    }
+
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = CHAR_ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = canon_parent.join(format!(
+        ".hiraku_char_tmp_{}_{}_{}_{}",
+        file_name,
+        std::process::id(),
+        nonce,
+        seq
+    ));
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        file.write_all(contents.as_bytes())?;
+        file.sync_all()
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "failed writing temporary character file {}: {e}",
+            tmp_path.display()
+        ));
+    }
+
+    match canonical_character_dir_within_root(project_root, &canon_parent) {
+        Ok(again) if again == canon_parent => {}
+        Ok(again) => {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!(
+                "refusing to replace {}: parent directory changed to {} during save",
+                full.display(),
+                again.display()
+            ));
+        }
+        Err(err) => {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+    }
+
+    let dest = canon_parent.join(&file_name);
+    if create_only {
+        if let Err(err) = check_create_only_character_disk_collision(
+            project_root,
+            &canon_parent,
+            &file_name,
+            contents,
+        ) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+        match fs::hard_link(&tmp_path, &dest) {
+            Ok(()) => {
+                let _ = fs::remove_file(&tmp_path);
+            }
+            Err(link_err) if link_err.kind() == std::io::ErrorKind::Unsupported => {
+                let mut created_dest = false;
+                let direct_res = (|| -> std::io::Result<()> {
+                    let mut file = fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&dest)?;
+                    created_dest = true;
+                    file.write_all(contents.as_bytes())?;
+                    file.sync_all()
+                })();
+                let _ = fs::remove_file(&tmp_path);
+                if let Err(create_err) = direct_res {
+                    if created_dest {
+                        let _ = fs::remove_file(&dest);
+                    }
+                    return Err(format!(
+                        "refusing to overwrite existing `{}` on first save: {create_err}",
+                        full.display()
+                    ));
+                }
+            }
+            Err(link_err) => {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(format!(
+                    "refusing to overwrite existing `{}` on first save: {link_err}",
+                    full.display()
+                ));
+            }
+        }
+    } else if let Err(rename_err) = fs::rename(&tmp_path, &dest) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "failed atomically replacing {}: {rename_err}",
+            full.display()
+        ));
+    }
+    Ok(())
 }
 
 fn collect_char_files_recursive(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -1595,7 +2182,7 @@ fn collect_char_files_recursive(dir: &Path, out: &mut Vec<PathBuf>) {
             collect_char_files_recursive(&path, out);
         } else if path.is_file() {
             let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
-            if name.ends_with(".char.hson") {
+            if name.to_ascii_lowercase().ends_with(".char.hson") {
                 out.push(path);
             }
         }
@@ -2197,6 +2784,1765 @@ fn parse_rgba_u8(v: Option<&HsonValue>) -> Option<[u8; 4]> {
     ])
 }
 
+// ===========================================================================
+// Lossless `HsonSourceBackend`, `PropertySession` & `CharacterPreviewSink`
+// ===========================================================================
+
+const MAX_RECORDED_CHAR_PREVIEW_MESSAGES: usize = 128;
+
+/// Shared state updated by [`CharacterPreviewSink`] during 60Hz `PropertySession` scrubs,
+/// commits, and cancellations (Astra Review §8).
+#[derive(Clone, Debug, Default)]
+pub struct CharacterPreviewSinkState {
+    pub last_sequence: u64,
+    pub last_project_generation: u64,
+    pub pending_refresh: bool,
+    pub last_was_cancel: bool,
+    pub messages: Vec<PreviewMessage>,
+}
+
+impl CharacterPreviewSinkState {
+    pub fn take_pending_refresh(&mut self) -> bool {
+        std::mem::replace(&mut self.pending_refresh, false)
+    }
+}
+
+pub type CharacterPreviewSinkHandle = Arc<Mutex<CharacterPreviewSinkState>>;
+
+/// Orthogonal character canvas preview adapter implementing [`PreviewSink`] (Astra Review §8).
+#[derive(Clone, Debug)]
+pub struct CharacterPreviewSink {
+    state: CharacterPreviewSinkHandle,
+}
+
+impl CharacterPreviewSink {
+    pub fn new() -> (Self, CharacterPreviewSinkHandle) {
+        let handle = Arc::new(Mutex::new(CharacterPreviewSinkState::default()));
+        (
+            Self {
+                state: Arc::clone(&handle),
+            },
+            handle,
+        )
+    }
+}
+
+impl PreviewSink for CharacterPreviewSink {
+    fn supports(&self, capability: PreviewCapability) -> bool {
+        matches!(
+            capability,
+            PreviewCapability::LocalOnly
+                | PreviewCapability::LiveOverride
+                | PreviewCapability::DebouncedReload
+        )
+    }
+
+    fn push_preview(&mut self, message: PreviewMessage) {
+        let Ok(mut guard) = self.state.lock() else {
+            return;
+        };
+        if message.sequence < guard.last_sequence {
+            return;
+        }
+        guard.last_sequence = message.sequence;
+        guard.last_project_generation = message.project_generation;
+        guard.pending_refresh = true;
+        guard.last_was_cancel = matches!(message.kind, PreviewPayload::Cancel { .. });
+        if guard.messages.len() >= MAX_RECORDED_CHAR_PREVIEW_MESSAGES {
+            let excess = guard.messages.len() + 1 - MAX_RECORDED_CHAR_PREVIEW_MESSAGES;
+            guard.messages.drain(..excess);
+        }
+        guard.messages.push(message);
+    }
+
+    fn clear_session(&mut self, session_id: SessionId) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.messages.retain(|m| m.session_id != session_id);
+        }
+    }
+}
+
+/// Authoritative domain decoder validator registered for `CharacterDefinition` (`*.char.hson`)
+/// on [`HsonSourceBackend`] (Astra Review §7.5).
+pub fn validate_character_hson_source(source: &str) -> Result<(), String> {
+    let doc = CharacterDocument::parse(source)?;
+    if doc.name.trim().is_empty() {
+        return Err("character `name` must not be empty".to_string());
+    }
+    if !doc.scale.is_finite() || doc.scale <= 0.0 {
+        return Err("character `scale` must be finite and positive".to_string());
+    }
+    if !doc.offset.into_iter().all(f32::is_finite) {
+        return Err("character `offset` must be finite".to_string());
+    }
+    if !doc.video.scale.is_finite() || doc.video.scale <= 0.0 {
+        return Err("video character `scale` must be finite and positive".to_string());
+    }
+    if !doc.video.offset.into_iter().all(f32::is_finite) {
+        return Err("video character `offset` must be finite".to_string());
+    }
+    if !doc.gltf.scale.is_finite() || doc.gltf.scale <= 0.0 {
+        return Err("gltf character `scale` must be finite and positive".to_string());
+    }
+    if !doc.gltf.offset.into_iter().all(f32::is_finite) {
+        return Err("gltf character `offset` must be finite".to_string());
+    }
+    for (part_id, part) in &doc.parts {
+        if !part.offset.into_iter().all(f32::is_finite) {
+            return Err(format!("part `{part_id}` offset must be finite"));
+        }
+        if !part.scale.is_finite() || !(0.0..=16.0).contains(&part.scale) {
+            return Err(format!("part `{part_id}` scale must be in 0.0..=16.0"));
+        }
+        if !part.pivot.into_iter().all(f32::is_finite) {
+            return Err(format!("part `{part_id}` pivot must be finite"));
+        }
+        if !part.layer.is_finite() {
+            return Err(format!("part `{part_id}` layer must be finite"));
+        }
+        if let Some(rect) = part.rect
+            && !rect.into_iter().all(f32::is_finite)
+        {
+            return Err(format!("part `{part_id}` rect must be finite"));
+        }
+    }
+    let cam = &doc.gltf.camera;
+    if !cam.distance.is_finite() || cam.distance <= 0.0 {
+        return Err("gltf camera `distance` must be finite and positive".to_string());
+    }
+    if !cam.fov_deg.is_finite() || !(1.0..=179.0).contains(&cam.fov_deg) {
+        return Err("gltf camera `fov_deg` must be in 1.0..=179.0".to_string());
+    }
+    if !cam.look_at.into_iter().all(f32::is_finite) || !cam.offset.into_iter().all(f32::is_finite) {
+        return Err("gltf camera `look_at` and `offset` must be finite".to_string());
+    }
+    if !cam.light_intensity.is_finite() || cam.light_intensity < 0.0 {
+        return Err("gltf camera `light_intensity` must be finite and non-negative".to_string());
+    }
+    for (motion_id, motion) in &doc.motions {
+        if !motion.speed.is_finite() || motion.speed <= 0.0 {
+            return Err(format!("motion `{motion_id}` speed must be positive"));
+        }
+    }
+    if let GltfShadingConfig::Toon(cfg) = &doc.gltf.shading {
+        cfg.validate()?;
+    }
+    Ok(())
+}
+
+/// Builds a [`PropertySession`] configured with `hiraku_engine::authoring::data_schema_bundle()`,
+/// the `CharacterDefinition` lossless HSON validator, and a live [`CharacterPreviewSink`].
+pub fn build_character_property_session() -> (PropertySession, CharacterPreviewSinkHandle) {
+    let mut session = PropertySession::new()
+        .with_schema_bundles(vec![hiraku_engine::authoring::data_schema_bundle()]);
+    session
+        .hson_backend
+        .register_validator("CharacterDefinition", validate_character_hson_source);
+    let (sink, handle) = CharacterPreviewSink::new();
+    session.set_preview_sink(Box::new(sink));
+    (session, handle)
+}
+
+pub fn character_root_target() -> TargetId {
+    TargetId::hson_root(StructSchemaRef::from("CharacterDefinition"))
+}
+
+pub fn character_property_address(rel_path: &str, path: PropertyPath) -> PropertyAddress {
+    PropertyAddress::new(rel_path, character_root_target(), path)
+}
+
+fn live_char_schema(id: &str, label: &str, domain: ValueDomain) -> PropertySchema {
+    let mut prop = PropertySchema::new(id, domain);
+    prop.meta.label = label.to_owned();
+    prop.meta.preview = PreviewCapability::LiveOverride;
+    prop
+}
+
+pub fn char_name_schema() -> PropertySchema {
+    live_char_schema("name", "Character ID", ValueDomain::String)
+}
+
+pub fn char_kind_schema() -> PropertySchema {
+    live_char_schema(
+        "kind",
+        "Actor Mode",
+        ValueDomain::Enum(EnumSchemaRef::from("CharacterKind")),
+    )
+}
+
+pub fn char_scale_schema() -> PropertySchema {
+    let mut prop = live_char_schema("scale", "Scale", ValueDomain::Float);
+    prop.subtype = PropertySubType::Multiplier;
+    prop.numeric = Some(NumericPolicy::with_contract(
+        NumericRange {
+            soft_min: Some(0.1),
+            soft_max: Some(3.0),
+            hard_min: Some(0.01),
+            hard_max: Some(16.0),
+            step: 0.01,
+            precision: Some(3),
+            unit: PropertyUnit::Multiplier,
+        },
+        NumericContract {
+            min: Some(0.0001),
+            max: Some(100.0),
+            allow_nan: false,
+        },
+    ));
+    prop
+}
+
+pub fn char_offset_schema() -> PropertySchema {
+    let mut prop = live_char_schema(
+        "offset",
+        "Offset",
+        ValueDomain::VecN {
+            dim: 2,
+            scalar: ScalarKind::Float,
+        },
+    );
+    prop.subtype = PropertySubType::Vec2Position;
+    prop.numeric = Some(NumericPolicy::authoring_only(NumericRange {
+        soft_min: Some(-2048.0),
+        soft_max: Some(2048.0),
+        hard_min: None,
+        hard_max: None,
+        step: 1.0,
+        precision: Some(3),
+        unit: PropertyUnit::Pixels,
+    }));
+    prop
+}
+
+pub fn char_default_fade_schema() -> PropertySchema {
+    let mut prop = live_char_schema("defaultFadeMs", "Default Fade (ms)", ValueDomain::Int);
+    prop.numeric = Some(NumericPolicy::with_contract(
+        NumericRange {
+            soft_min: Some(0.0),
+            soft_max: Some(2_000.0),
+            hard_min: Some(0.0),
+            hard_max: Some(60_000.0),
+            step: 10.0,
+            precision: Some(0),
+            unit: PropertyUnit::Milliseconds,
+        },
+        NumericContract::bounded(0.0, 3_600_000.0),
+    ));
+    prop
+}
+
+pub fn char_string_prop_schema(id: &str, label: &str) -> PropertySchema {
+    live_char_schema(id, label, ValueDomain::String)
+}
+
+pub fn char_bool_prop_schema(id: &str, label: &str) -> PropertySchema {
+    live_char_schema(id, label, ValueDomain::Bool)
+}
+
+pub fn char_string_list_schema(id: &str, label: &str) -> PropertySchema {
+    live_char_schema(
+        id,
+        label,
+        ValueDomain::List {
+            item: Box::new(PropertySchema::new("item", ValueDomain::String)),
+            min_len: None,
+            max_len: None,
+        },
+    )
+}
+
+pub fn part_offset_schema() -> PropertySchema {
+    char_offset_schema()
+}
+
+pub fn part_scale_schema() -> PropertySchema {
+    let mut prop = live_char_schema("scale", "Part Scale", ValueDomain::Float);
+    prop.subtype = PropertySubType::Multiplier;
+    prop.numeric = Some(NumericPolicy::with_contract(
+        NumericRange {
+            soft_min: Some(0.1),
+            soft_max: Some(3.0),
+            hard_min: Some(0.0),
+            hard_max: Some(16.0),
+            step: 0.01,
+            precision: Some(3),
+            unit: PropertyUnit::Multiplier,
+        },
+        NumericContract::bounded(0.0, 16.0),
+    ));
+    prop
+}
+
+pub fn part_pivot_schema() -> PropertySchema {
+    let mut prop = live_char_schema(
+        "pivot",
+        "Pivot",
+        ValueDomain::VecN {
+            dim: 2,
+            scalar: ScalarKind::Float,
+        },
+    );
+    prop.subtype = PropertySubType::Vec2Position;
+    prop.numeric = Some(NumericPolicy::authoring_only(NumericRange {
+        soft_min: Some(-2048.0),
+        soft_max: Some(2048.0),
+        hard_min: None,
+        hard_max: None,
+        step: 1.0,
+        precision: Some(3),
+        unit: PropertyUnit::Pixels,
+    }));
+    prop
+}
+
+pub fn part_layer_schema() -> PropertySchema {
+    let mut prop = live_char_schema("layer", "Layer Order", ValueDomain::Float);
+    prop.numeric = Some(NumericPolicy::authoring_only(NumericRange {
+        soft_min: Some(-100.0),
+        soft_max: Some(200.0),
+        hard_min: None,
+        hard_max: None,
+        step: 1.0,
+        precision: Some(3),
+        unit: PropertyUnit::None,
+    }));
+    prop
+}
+
+pub fn part_color_schema() -> PropertySchema {
+    let mut prop = live_char_schema("color", "Tint Color", ValueDomain::Color);
+    prop.subtype = PropertySubType::ColorSrgb {
+        alpha: true,
+        encoding: ColorEncoding::Byte255,
+    };
+    prop.numeric = Some(NumericPolicy::with_contract(
+        NumericRange {
+            soft_min: Some(0.0),
+            soft_max: Some(255.0),
+            hard_min: Some(0.0),
+            hard_max: Some(255.0),
+            step: 1.0,
+            precision: Some(0),
+            unit: PropertyUnit::None,
+        },
+        NumericContract::bounded(0.0, 255.0),
+    ));
+    prop
+}
+
+pub fn part_blend_schema() -> PropertySchema {
+    live_char_schema(
+        "blend",
+        "Blend Mode",
+        ValueDomain::Enum(EnumSchemaRef::from("CharacterBlendMode")),
+    )
+}
+
+pub fn part_rect_schema() -> PropertySchema {
+    let mut prop = live_char_schema(
+        "rect",
+        "Atlas Sub-Rect",
+        ValueDomain::VecN {
+            dim: 4,
+            scalar: ScalarKind::Float,
+        },
+    );
+    prop.subtype = PropertySubType::RectEdges4;
+    prop.numeric = Some(NumericPolicy::authoring_only(NumericRange {
+        soft_min: Some(0.0),
+        soft_max: Some(4096.0),
+        hard_min: Some(0.0),
+        hard_max: None,
+        step: 1.0,
+        precision: Some(3),
+        unit: PropertyUnit::Pixels,
+    }));
+    prop
+}
+
+pub fn part_mask_ref_schema() -> PropertySchema {
+    let mut prop = live_char_schema("ref", "Mask Ref", ValueDomain::Int);
+    prop.numeric = Some(NumericPolicy::with_contract(
+        NumericRange {
+            soft_min: Some(0.0),
+            soft_max: Some(16.0),
+            hard_min: Some(0.0),
+            hard_max: Some(255.0),
+            step: 1.0,
+            precision: Some(0),
+            unit: PropertyUnit::None,
+        },
+        NumericContract::bounded(0.0, 255.0),
+    ));
+    prop
+}
+
+pub fn gltf_cam_dist_schema() -> PropertySchema {
+    let mut prop = live_char_schema("distance", "Camera Distance", ValueDomain::Float);
+    prop.numeric = Some(NumericPolicy::with_contract(
+        NumericRange {
+            soft_min: Some(0.5),
+            soft_max: Some(10.0),
+            hard_min: Some(0.05),
+            hard_max: Some(100.0),
+            step: 0.05,
+            precision: Some(2),
+            unit: PropertyUnit::Meters,
+        },
+        NumericContract {
+            min: Some(0.0001),
+            max: None,
+            allow_nan: false,
+        },
+    ));
+    prop
+}
+
+pub fn gltf_cam_fov_schema() -> PropertySchema {
+    let mut prop = live_char_schema("fovDeg", "Vertical FOV", ValueDomain::Float);
+    prop.subtype = PropertySubType::AngleDeg;
+    prop.numeric = Some(NumericPolicy::with_contract(
+        NumericRange {
+            soft_min: Some(15.0),
+            soft_max: Some(90.0),
+            hard_min: Some(1.0),
+            hard_max: Some(175.0),
+            step: 0.5,
+            precision: Some(1),
+            unit: PropertyUnit::Degrees,
+        },
+        NumericContract::bounded(1.0, 179.0),
+    ));
+    prop
+}
+
+pub fn gltf_cam_light_schema() -> PropertySchema {
+    let mut prop = live_char_schema("lightIntensity", "Light Intensity", ValueDomain::Float);
+    prop.numeric = Some(NumericPolicy::with_contract(
+        NumericRange {
+            soft_min: Some(0.0),
+            soft_max: Some(5.0),
+            hard_min: Some(0.0),
+            hard_max: Some(100.0),
+            step: 0.05,
+            precision: Some(2),
+            unit: PropertyUnit::Multiplier,
+        },
+        NumericContract {
+            min: Some(0.0),
+            max: None,
+            allow_nan: false,
+        },
+    ));
+    prop
+}
+
+pub fn gltf_cam_look_at_schema() -> PropertySchema {
+    let mut prop = live_char_schema(
+        "lookAt",
+        "Look-At Target",
+        ValueDomain::VecN {
+            dim: 3,
+            scalar: ScalarKind::Float,
+        },
+    );
+    prop.subtype = PropertySubType::Vec3Position;
+    prop.numeric = Some(NumericPolicy::authoring_only(NumericRange {
+        soft_min: Some(-10.0),
+        soft_max: Some(10.0),
+        hard_min: None,
+        hard_max: None,
+        step: 0.02,
+        precision: Some(3),
+        unit: PropertyUnit::Meters,
+    }));
+    prop
+}
+
+pub fn gltf_cam_offset_schema() -> PropertySchema {
+    char_offset_schema()
+}
+
+pub fn gltf_cam_resolution_schema() -> PropertySchema {
+    let mut prop = live_char_schema(
+        "resolution",
+        "Render Resolution",
+        ValueDomain::VecN {
+            dim: 2,
+            scalar: ScalarKind::UInt,
+        },
+    );
+    prop.subtype = PropertySubType::Vec2Size;
+    prop.numeric = Some(NumericPolicy::with_contract(
+        NumericRange {
+            soft_min: Some(256.0),
+            soft_max: Some(4_096.0),
+            hard_min: Some(16.0),
+            hard_max: Some(8_192.0),
+            step: 16.0,
+            precision: Some(0),
+            unit: PropertyUnit::Pixels,
+        },
+        NumericContract::bounded(1.0, 16_384.0),
+    ));
+    prop
+}
+
+pub fn gltf_toon_shading_record_schema() -> PropertySchema {
+    let mut prop = live_char_schema(
+        "shading",
+        "Toon Shading",
+        ValueDomain::Struct(StructSchemaRef::from("GltfToonShading")),
+    );
+    prop.numeric = Some(NumericPolicy::authoring_only(NumericRange {
+        soft_min: None,
+        soft_max: None,
+        hard_min: None,
+        hard_max: None,
+        step: 0.01,
+        precision: Some(3),
+        unit: PropertyUnit::None,
+    }));
+    prop
+}
+
+pub fn gltf_toon_outline_width_schema() -> PropertySchema {
+    let mut prop = live_char_schema("outlineWidth", "Outline Width", ValueDomain::Float);
+    prop.numeric = Some(NumericPolicy::with_contract(
+        NumericRange {
+            soft_min: Some(0.0),
+            soft_max: Some(4.0),
+            hard_min: Some(0.0),
+            hard_max: Some(32.0),
+            step: 0.05,
+            precision: Some(2),
+            unit: PropertyUnit::Pixels,
+        },
+        NumericContract {
+            min: Some(0.0),
+            max: None,
+            allow_nan: false,
+        },
+    ));
+    prop
+}
+
+pub fn gltf_toon_softness_schema() -> PropertySchema {
+    let mut prop = live_char_schema("softness", "Band Softness", ValueDomain::Float);
+    prop.numeric = Some(NumericPolicy::with_contract(
+        NumericRange {
+            soft_min: Some(0.001),
+            soft_max: Some(0.25),
+            hard_min: Some(0.001),
+            hard_max: Some(1.0),
+            step: 0.005,
+            precision: Some(3),
+            unit: PropertyUnit::None,
+        },
+        NumericContract::bounded(0.001, 1.0),
+    ));
+    prop
+}
+
+pub fn gltf_toon_rgb_color_schema(id: &str, label: &str) -> PropertySchema {
+    let mut prop = live_char_schema(id, label, ValueDomain::Color);
+    prop.subtype = PropertySubType::ColorSrgb {
+        alpha: false,
+        encoding: ColorEncoding::Float01,
+    };
+    prop.numeric = Some(NumericPolicy::with_contract(
+        NumericRange {
+            soft_min: Some(0.0),
+            soft_max: Some(1.0),
+            hard_min: Some(0.0),
+            hard_max: Some(1.0),
+            step: 0.01,
+            precision: Some(3),
+            unit: PropertyUnit::None,
+        },
+        NumericContract::bounded(0.0, 1.0),
+    ));
+    prop
+}
+
+pub fn gltf_morph_weight_schema() -> PropertySchema {
+    let mut prop = live_char_schema("weight", "Morph Weight", ValueDomain::Float);
+    prop.subtype = PropertySubType::Factor;
+    prop.numeric = Some(NumericPolicy::with_contract(
+        NumericRange {
+            soft_min: Some(0.0),
+            soft_max: Some(1.0),
+            hard_min: Some(0.0),
+            hard_max: Some(1.0),
+            step: 0.01,
+            precision: Some(3),
+            unit: PropertyUnit::None,
+        },
+        NumericContract::bounded(-10.0, 10.0),
+    ));
+    prop
+}
+
+pub fn motion_speed_schema() -> PropertySchema {
+    let mut prop = live_char_schema("speed", "Motion Speed", ValueDomain::Float);
+    prop.subtype = PropertySubType::Multiplier;
+    prop.numeric = Some(NumericPolicy::with_contract(
+        NumericRange {
+            soft_min: Some(0.1),
+            soft_max: Some(3.0),
+            hard_min: Some(0.01),
+            hard_max: Some(16.0),
+            step: 0.05,
+            precision: Some(2),
+            unit: PropertyUnit::Multiplier,
+        },
+        NumericContract {
+            min: Some(0.0001),
+            max: None,
+            allow_nan: false,
+        },
+    ));
+    prop
+}
+
+pub fn transition_fade_ms_schema(id: &str, label: &str) -> PropertySchema {
+    let mut prop = live_char_schema(id, label, ValueDomain::Int);
+    prop.numeric = Some(NumericPolicy::with_contract(
+        NumericRange {
+            soft_min: Some(0.0),
+            soft_max: Some(2_000.0),
+            hard_min: Some(0.0),
+            hard_max: Some(60_000.0),
+            step: 10.0,
+            precision: Some(0),
+            unit: PropertyUnit::Milliseconds,
+        },
+        NumericContract::bounded(0.0, 3_600_000.0),
+    ));
+    prop
+}
+
+// ---------------------------------------------------------------------------
+// Alias-Preserving Path & Spelling Resolution (`hiraku_hson::parse_spanned`)
+// ---------------------------------------------------------------------------
+
+fn resolve_map_alias<'a>(
+    map: Option<&SpannedHsonMap>,
+    preferred: &'a str,
+    aliases: &[&'a str],
+) -> &'a str {
+    let Some(m) = map else {
+        return preferred;
+    };
+    if m.contains_key(preferred) {
+        return preferred;
+    }
+    for &alias in aliases {
+        if m.contains_key(alias) {
+            return alias;
+        }
+    }
+    preferred
+}
+
+pub fn resolve_character_root_alias_path(
+    source: &str,
+    preferred: &str,
+    aliases: &[&str],
+) -> PropertyPath {
+    let spanned = hson::parse_spanned(source).ok();
+    let root_map = spanned.as_ref().and_then(|d| d.root.as_map());
+    let key = resolve_map_alias(root_map, preferred, aliases);
+    PropertyPath::field(key)
+}
+
+pub fn resolve_mode_scoped_field_path(
+    source: &str,
+    kind: ActorKind,
+    preferred: &str,
+    aliases: &[&str],
+) -> PropertyPath {
+    let section_name = match kind {
+        ActorKind::Video => Some("video"),
+        ActorKind::Gltf => Some("gltf"),
+        ActorKind::Layered2d => None,
+    };
+    let spanned = hson::parse_spanned(source).ok();
+    let root_map = spanned.as_ref().and_then(|d| d.root.as_map());
+    if let Some(sec) = section_name
+        && let Some(sec_map) = root_map
+            .and_then(|m| m.get_value(sec))
+            .and_then(|v| v.as_map())
+    {
+        let in_sec = sec_map.contains_key(preferred)
+            || aliases.iter().any(|a| sec_map.contains_key(a));
+        let in_root = root_map.is_some_and(|m| {
+            m.contains_key(preferred) || aliases.iter().any(|a| m.contains_key(a))
+        });
+        if in_sec || !in_root {
+            let key = resolve_map_alias(Some(sec_map), preferred, aliases);
+            return PropertyPath::new(vec![
+                PathSegment::Field(sec.to_owned()),
+                PathSegment::Field(key.to_owned()),
+            ]);
+        }
+    }
+    let key = resolve_map_alias(root_map, preferred, aliases);
+    PropertyPath::field(key)
+}
+
+pub fn resolve_gltf_camera_field_path(
+    source: &str,
+    preferred: &str,
+    aliases: &[&str],
+) -> PropertyPath {
+    let spanned = hson::parse_spanned(source).ok();
+    let root_map = spanned.as_ref().and_then(|d| d.root.as_map());
+    if let Some(gltf_map) = root_map
+        .and_then(|m| m.get_value("gltf"))
+        .and_then(|v| v.as_map())
+        && (gltf_map.contains_key("camera") || !root_map.is_some_and(|m| m.contains_key("camera")))
+    {
+        let cam_map = gltf_map.get_value("camera").and_then(|v| v.as_map());
+        let key = resolve_map_alias(cam_map, preferred, aliases);
+        return PropertyPath::new(vec![
+            PathSegment::Field("gltf".to_owned()),
+            PathSegment::Field("camera".to_owned()),
+            PathSegment::Field(key.to_owned()),
+        ]);
+    }
+    let cam_map = root_map
+        .and_then(|m| m.get_value("camera"))
+        .and_then(|v| v.as_map());
+    let key = resolve_map_alias(cam_map, preferred, aliases);
+    PropertyPath::new(vec![
+        PathSegment::Field("camera".to_owned()),
+        PathSegment::Field(key.to_owned()),
+    ])
+}
+
+pub fn resolve_gltf_shading_base_path(source: &str) -> PropertyPath {
+    resolve_mode_scoped_field_path(source, ActorKind::Gltf, "shading", &[])
+}
+
+pub fn resolve_poses_map_path(source: &str, kind: ActorKind) -> PropertyPath {
+    resolve_mode_scoped_field_path(source, kind, "poses", &[])
+}
+
+pub fn part_field_path(part_id: &str, field: &str) -> PropertyPath {
+    PropertyPath::new(vec![
+        PathSegment::Field("parts".to_owned()),
+        PathSegment::MapKey(part_id.to_owned()),
+        PathSegment::Field(field.to_owned()),
+    ])
+}
+
+/// Inspects `source` via `parse_spanned` to determine whether `path` is currently present in the
+/// `.char.hson` tree (so absent vectors/colors can supply all channels on initial materialization).
+pub fn is_character_hson_path_present(source: &str, path: &PropertyPath) -> bool {
+    let Ok(spanned) = hson::parse_spanned(source) else {
+        return false;
+    };
+    lookup_spanned_by_path(&spanned.root, path.segments()).is_some()
+}
+
+/// Preserves `.symbol` vs `"string"` spelling when updating an enum-like `.char.hson` field.
+pub fn enum_write_preserving_style(source: &str, path: &PropertyPath, variant: &str) -> LeafWrite {
+    if let Ok(spanned) = hson::parse_spanned(source)
+        && let Some(val) = lookup_spanned_by_path(&spanned.root, path.segments())
+        && matches!(val.kind, SpannedHsonKind::Symbol(_))
+    {
+        return LeafWrite::SelectVariant {
+            variant: variant.to_owned(),
+            payload: Vec::new(),
+        };
+    }
+    LeafWrite::SetLiteral(PropertyLiteral::String(variant.to_owned()))
+}
+
+fn lookup_spanned_by_path<'a>(
+    root: &'a hiraku_script::hson::SpannedHsonValue,
+    segments: &[PathSegment],
+) -> Option<&'a hiraku_script::hson::SpannedHsonValue> {
+    let mut cur = root;
+    for seg in segments {
+        match seg {
+            PathSegment::Field(k) | PathSegment::RootProp(k) | PathSegment::MapKey(k) => {
+                cur = cur.as_map()?.get_value(k)?;
+            }
+            PathSegment::ListIndex(i) => {
+                cur = &cur.as_seq()?.get(*i)?.value;
+            }
+            PathSegment::Channel(c) => {
+                cur = &cur.as_seq()?.get(usize::from(*c))?.value;
+            }
+            _ => return None,
+        }
+    }
+    Some(cur)
+}
+
+// ---------------------------------------------------------------------------
+// Lossless Multi-Step & Spanned Key-Rename / Duplicate Operations
+// ---------------------------------------------------------------------------
+
+/// Atomic single-file HSON operation step executed sequentially through [`HsonSourceBackend`].
+#[derive(Clone, Debug)]
+pub enum CharacterBatchOp {
+    Write {
+        path: PropertyPath,
+        schema: PropertySchema,
+        write: LeafWrite,
+    },
+    RevertIfPresent {
+        path: PropertyPath,
+        schema: PropertySchema,
+    },
+}
+
+/// Applies a sequence of [`CharacterBatchOp`]s losslessly against `source` using [`HsonSourceBackend`],
+/// preserving all `//` and `/* */` comments, CRLF, formatting, and unknown extension fields, and
+/// verifying `validate_character_hson_source` on the final output.
+pub fn apply_character_hson_ops_to_source(
+    source: &str,
+    generation: u64,
+    backend: &HsonSourceBackend,
+    schemas: &[hiraku_schema::PluginSchemaBundle],
+    rel_path: &str,
+    ops: &[CharacterBatchOp],
+) -> Result<String, SessionError> {
+    let mut working = source.to_owned();
+    for op in ops {
+        match op {
+            CharacterBatchOp::Write {
+                path,
+                schema,
+                write,
+            } => {
+                let addr = character_property_address(rel_path, path.clone());
+                let prep = backend.plan_write(
+                    &working,
+                    generation,
+                    schemas,
+                    &addr,
+                    schema,
+                    write,
+                    None,
+                )?;
+                if prep.changed && !prep.plan.is_empty() {
+                    working = prep
+                        .verify_and_apply(&working, generation)
+                        .map_err(SessionError::EditPlan)?;
+                }
+            }
+            CharacterBatchOp::RevertIfPresent { path, schema } => {
+                if !is_character_hson_path_present(&working, path) {
+                    continue;
+                }
+                let addr = character_property_address(rel_path, path.clone());
+                let prep =
+                    backend.plan_revert(&working, generation, schemas, &addr, schema, None)?;
+                if prep.changed && !prep.plan.is_empty() {
+                    working = prep
+                        .verify_and_apply(&working, generation)
+                        .map_err(SessionError::EditPlan)?;
+                }
+            }
+        }
+    }
+    if working != source {
+        validate_character_hson_source(&working).map_err(SessionError::InvalidWrite)?;
+    }
+    Ok(working)
+}
+
+fn is_valid_hson_ident(key: &str) -> bool {
+    let mut chars = key.chars();
+    chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && !matches!(key, "true" | "false" | "null")
+}
+
+fn format_key_preserving_style(key: &str, style: HsonKeyStyle) -> String {
+    match style {
+        HsonKeyStyle::Ident if is_valid_hson_ident(key) => key.to_owned(),
+        HsonKeyStyle::SingleQuoted
+            if !key.contains('\'')
+                && !key.contains('\n')
+                && !key.contains('\r')
+                && !key.contains('\\') =>
+        {
+            format!("'{key}'")
+        }
+        _ => quote(key),
+    }
+}
+
+fn format_string_preserving_existing(
+    val: &hiraku_script::hson::SpannedHsonValue,
+    next: &str,
+) -> String {
+    if let SpannedHsonKind::String {
+        style: hiraku_script::hson::HsonStringStyle::SingleQuoted,
+        ..
+    } = &val.kind
+        && !next.contains('\'')
+        && !next.contains('\n')
+        && !next.contains('\r')
+        && !next.contains('\\')
+    {
+        return format!("'{next}'");
+    }
+    quote(next)
+}
+
+fn apply_protected_spanned_patches(
+    source: &str,
+    generation: u64,
+    spanned: &SpannedHsonDocument,
+    patches: Vec<SourcePatch>,
+    allowed_deleted_comments: &[Range<usize>],
+) -> Result<String, String> {
+    if patches.is_empty() {
+        return Ok(source.to_owned());
+    }
+    let mut plan = EditPlan::new(patches)
+        .for_hson()
+        .with_expected_generation(generation);
+    for comment in &spanned.comments {
+        let cr = comment.span.range();
+        if !allowed_deleted_comments.contains(&cr) {
+            plan = plan
+                .protect_span(source, cr)
+                .map_err(|e| format!("comment protection failed: {e:?}"))?;
+        }
+    }
+    let next = plan
+        .apply_with_postconditions(source, generation, |_orig: &str, patched: &str| {
+            validate_character_hson_source(patched)
+        })
+        .map_err(|e| format!("spanned HSON edit plan failed: {e:?}"))?;
+    Ok(next)
+}
+
+/// Renames `parts[old_id]` to `new_id` in-place via `hiraku_hson::parse_spanned` (replacing only
+/// `key_span` so all comments and custom extension fields inside the part survive byte-for-byte)
+/// and updates every reference in `expressions`, `basis`, and `default_expression`/`defaultExpression`.
+pub fn rename_character_part_in_hson(
+    source: &str,
+    generation: u64,
+    old_id: &str,
+    new_id: &str,
+) -> Result<String, String> {
+    let trimmed = new_id.trim();
+    if trimmed.is_empty() || trimmed == old_id {
+        return Err("enter a different non-empty Part ID".to_string());
+    }
+    let spanned = hson::parse_spanned(source).map_err(|e| format!("HSON parse error: {e}"))?;
+    let root_map = spanned
+        .root
+        .as_map()
+        .ok_or_else(|| "character root must be a `.{ ... }` map".to_string())?;
+    let parts_map = root_map
+        .get_value("parts")
+        .and_then(|v| v.as_map())
+        .ok_or_else(|| "character has no `parts` map".to_string())?;
+    let Some(part_entry) = parts_map.get(old_id) else {
+        return Err(format!("part `{old_id}` not found"));
+    };
+    if parts_map.contains_key(trimmed) {
+        return Err(format!("part `{trimmed}` already exists"));
+    }
+
+    let mut patches = vec![SourcePatch::replace(
+        part_entry.key_span.range(),
+        format_key_preserving_style(trimmed, part_entry.key_style),
+    )];
+
+    if let Some(exprs_map) = root_map.get_value("expressions").and_then(|v| v.as_map()) {
+        for (_ename, expr_entry) in &exprs_map.entries {
+            if let Some(seq) = expr_entry.value.as_seq() {
+                for el in &seq.elements {
+                    if el.value.as_str() == Some(old_id) {
+                        patches.push(SourcePatch::replace(
+                            el.value_span.range(),
+                            format_string_preserving_existing(&el.value, trimmed),
+                        ));
+                    }
+                }
+            } else if let Some(em) = expr_entry.value.as_map() {
+                for list_key in ["parts", "expressions"] {
+                    if let Some(seq) = em.get_value(list_key).and_then(|v| v.as_seq()) {
+                        for el in &seq.elements {
+                            if el.value.as_str() == Some(old_id) {
+                                patches.push(SourcePatch::replace(
+                                    el.value_span.range(),
+                                    format_string_preserving_existing(&el.value, trimmed),
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(basis_seq) = root_map.get_value("basis").and_then(|v| v.as_seq()) {
+        for el in &basis_seq.elements {
+            if el.value.as_str() == Some(old_id) {
+                patches.push(SourcePatch::replace(
+                    el.value_span.range(),
+                    format_string_preserving_existing(&el.value, trimmed),
+                ));
+            }
+        }
+    }
+
+    for def_key in ["default_expression", "defaultExpression"] {
+        if let Some(def_val) = root_map.get_value(def_key)
+            && def_val.as_str() == Some(old_id)
+        {
+            patches.push(SourcePatch::replace(
+                def_val.span.range(),
+                format_string_preserving_existing(def_val, trimmed),
+            ));
+        }
+    }
+
+    apply_protected_spanned_patches(source, generation, &spanned, patches, &[])
+}
+
+/// Renames `expressions[old_name]` to `new_name` in-place via `hiraku_hson::parse_spanned` and
+/// updates every reference in nested `expressions`, `basis`, and `default_expression`/`defaultExpression`.
+pub fn rename_character_expression_in_hson(
+    source: &str,
+    generation: u64,
+    old_name: &str,
+    new_name: &str,
+) -> Result<String, String> {
+    let trimmed = new_name.trim();
+    if trimmed.is_empty() || trimmed == old_name {
+        return Err("enter a different non-empty expression name".to_string());
+    }
+    let spanned = hson::parse_spanned(source).map_err(|e| format!("HSON parse error: {e}"))?;
+    let root_map = spanned
+        .root
+        .as_map()
+        .ok_or_else(|| "character root must be a `.{ ... }` map".to_string())?;
+    let exprs_map = root_map
+        .get_value("expressions")
+        .and_then(|v| v.as_map())
+        .ok_or_else(|| "character has no `expressions` map".to_string())?;
+    let Some(expr_entry) = exprs_map.get(old_name) else {
+        return Err(format!("expression `{old_name}` not found"));
+    };
+    if exprs_map.contains_key(trimmed) {
+        return Err(format!("expression `{trimmed}` already exists"));
+    }
+
+    let mut patches = vec![SourcePatch::replace(
+        expr_entry.key_span.range(),
+        format_key_preserving_style(trimmed, expr_entry.key_style),
+    )];
+
+    for (ename, other_entry) in &exprs_map.entries {
+        if ename == old_name {
+            continue;
+        }
+        if let Some(em) = other_entry.value.as_map()
+            && let Some(seq) = em.get_value("expressions").and_then(|v| v.as_seq())
+        {
+            for el in &seq.elements {
+                if el.value.as_str() == Some(old_name) {
+                    patches.push(SourcePatch::replace(
+                        el.value_span.range(),
+                        format_string_preserving_existing(&el.value, trimmed),
+                    ));
+                }
+            }
+        }
+    }
+
+    if let Some(basis_seq) = root_map.get_value("basis").and_then(|v| v.as_seq()) {
+        for el in &basis_seq.elements {
+            if el.value.as_str() == Some(old_name) {
+                patches.push(SourcePatch::replace(
+                    el.value_span.range(),
+                    format_string_preserving_existing(&el.value, trimmed),
+                ));
+            }
+        }
+    }
+
+    for def_key in ["default_expression", "defaultExpression"] {
+        if let Some(def_val) = root_map.get_value(def_key)
+            && def_val.as_str() == Some(old_name)
+        {
+            patches.push(SourcePatch::replace(
+                def_val.span.range(),
+                format_string_preserving_existing(def_val, trimmed),
+            ));
+        }
+    }
+
+    apply_protected_spanned_patches(source, generation, &spanned, patches, &[])
+}
+
+/// Duplicates `root[map_field][source_key]` verbatim (preserving every inner field, custom
+/// extension field, and formatting inside the entry's value span) under a unique target key.
+pub fn duplicate_character_map_entry_in_hson(
+    source: &str,
+    generation: u64,
+    map_field: &str,
+    source_key: &str,
+    explicit_new_key: Option<&str>,
+) -> Result<(String, String), String> {
+    let spanned = hson::parse_spanned(source).map_err(|e| format!("HSON parse error: {e}"))?;
+    let root_map = spanned
+        .root
+        .as_map()
+        .ok_or_else(|| "character root must be a `.{ ... }` map".to_string())?;
+    let target_map = root_map
+        .get_value(map_field)
+        .and_then(|v| v.as_map())
+        .ok_or_else(|| format!("character has no `{map_field}` map"))?;
+    let Some(src_entry) = target_map.get(source_key) else {
+        return Err(format!("`{source_key}` not found in `{map_field}`"));
+    };
+
+    let new_key = match explicit_new_key.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(k) if !target_map.contains_key(k) => k.to_owned(),
+        _ => unique_suffixed_name(source_key, "_copy", |cand| target_map.contains_key(cand)),
+    };
+    let verbatim_value = &source[src_entry.value_span.range()];
+    let formatted_key = format_key_preserving_style(&new_key, src_entry.key_style);
+    let nl = if source.contains("\r\n") { "\r\n" } else { "\n" };
+
+    let patches = build_spanned_map_append_patches(source, target_map, &formatted_key, verbatim_value, nl);
+    let next_source = apply_protected_spanned_patches(source, generation, &spanned, patches, &[])?;
+    Ok((next_source, new_key))
+}
+
+fn line_indent_at(source: &str, offset: usize) -> String {
+    let clamped = offset.min(source.len());
+    let line_start = source[..clamped].rfind('\n').map_or(0, |pos| pos + 1);
+    source[line_start..clamped]
+        .chars()
+        .take_while(|c| *c == ' ' || *c == '\t')
+        .collect()
+}
+
+fn build_spanned_map_append_patches(
+    source: &str,
+    map: &SpannedHsonMap,
+    formatted_key: &str,
+    value_text: &str,
+    nl: &str,
+) -> Vec<SourcePatch> {
+    let is_multiline = source[map.open_brace_span.end..map.close_brace_span.start].contains('\n');
+    let Some((_, last_entry)) = map.entries.last() else {
+        if is_multiline {
+            let parent_indent = line_indent_at(source, map.span.start);
+            let entry_indent = format!("{parent_indent}    ");
+            return vec![SourcePatch::insert(
+                map.close_brace_span.start - line_indent_at(source, map.close_brace_span.start).len(),
+                format!("{entry_indent}{formatted_key}: {value_text},{nl}"),
+            )];
+        }
+        return vec![SourcePatch::replace(
+            map.inner_span.range(),
+            format!(" {formatted_key}: {value_text} "),
+        )];
+    };
+
+    let any_trailing_comma = map
+        .entries
+        .values()
+        .any(|e| e.trailing_comma_span.is_some());
+
+    if is_multiline {
+        let entry_indent = map
+            .entries
+            .first()
+            .map(|(_, first)| line_indent_at(source, first.entry_span.start))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format!("{}    ", line_indent_at(source, map.span.start)));
+        let trailing = if any_trailing_comma { "," } else { "" };
+        let mut patches = Vec::new();
+        if last_entry.trailing_comma_span.is_none() && any_trailing_comma {
+            patches.push(SourcePatch::insert(last_entry.value_span.end, ","));
+        }
+        let bytes = source.as_bytes();
+        let mut line_end = last_entry.entry_span.end;
+        while line_end < map.close_brace_span.start && !matches!(bytes[line_end], b'\r' | b'\n') {
+            line_end += 1;
+        }
+        patches.push(SourcePatch::insert(
+            line_end,
+            format!("{nl}{entry_indent}{formatted_key}: {value_text}{trailing}"),
+        ));
+        patches
+    } else if last_entry.trailing_comma_span.is_some() {
+        vec![SourcePatch::insert(
+            last_entry.entry_span.end,
+            format!(" {formatted_key}: {value_text},"),
+        )]
+    } else {
+        vec![SourcePatch::insert(
+            last_entry.entry_span.end,
+            format!(", {formatted_key}: {value_text}"),
+        )]
+    }
+}
+
+/// Inserts or replaces a verbatim HSON value entry inside `root[map_field][entry_key]` (creating
+/// `root[map_field]` first if absent), preserving all comments, CRLF, and sibling fields.
+pub fn upsert_raw_hson_map_entry(
+    source: &str,
+    generation: u64,
+    map_path: &[&str],
+    entry_key: &str,
+    prefer_quoted_key: bool,
+    raw_value_hson: &str,
+) -> Result<String, String> {
+    let spanned = hson::parse_spanned(source).map_err(|e| format!("HSON parse error: {e}"))?;
+    let nl = if source.contains("\r\n") { "\r\n" } else { "\n" };
+
+    // Walk down `map_path` as far as maps exist.
+    let mut cur_map = spanned
+        .root
+        .as_map()
+        .ok_or_else(|| "character root must be a `.{ ... }` map".to_string())?;
+    let mut depth = 0usize;
+    while depth < map_path.len() {
+        if let Some(next_val) = cur_map.get_value(map_path[depth]) {
+            let next_map = next_val
+                .as_map()
+                .ok_or_else(|| format!("expected `.{{ ... }}` map at `{}`", map_path[depth]))?;
+            cur_map = next_map;
+            depth += 1;
+        } else {
+            break;
+        }
+    }
+
+    let formatted_leaf_key = if !prefer_quoted_key && is_valid_hson_ident(entry_key) {
+        entry_key.to_owned()
+    } else {
+        quote(entry_key)
+    };
+
+    let patches = if depth == map_path.len() {
+        if let Some(existing) = cur_map.get(entry_key) {
+            if source[existing.value_span.range()].trim() == raw_value_hson.trim() {
+                Vec::new()
+            } else {
+                vec![SourcePatch::replace(
+                    existing.value_span.range(),
+                    raw_value_hson.to_owned(),
+                )]
+            }
+        } else {
+            let inferred_style = cur_map
+                .entries
+                .first()
+                .map(|(_, e)| e.key_style)
+                .unwrap_or(if prefer_quoted_key {
+                    HsonKeyStyle::DoubleQuoted
+                } else {
+                    HsonKeyStyle::Ident
+                });
+            let fk = format_key_preserving_style(entry_key, inferred_style);
+            build_spanned_map_append_patches(source, cur_map, &fk, raw_value_hson, nl)
+        }
+    } else {
+        let base_indent = cur_map
+            .entries
+            .first()
+            .map(|(_, first)| line_indent_at(source, first.entry_span.start))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format!("{}    ", line_indent_at(source, cur_map.span.start)));
+        let missing_head = map_path[depth];
+        let nested_val = wrap_nested_raw_maps(
+            &map_path[depth + 1..],
+            &formatted_leaf_key,
+            raw_value_hson,
+            &base_indent,
+            nl,
+        );
+        let head_key = if is_valid_hson_ident(missing_head) {
+            missing_head.to_owned()
+        } else {
+            quote(missing_head)
+        };
+        build_spanned_map_append_patches(source, cur_map, &head_key, &nested_val, nl)
+    };
+
+    apply_protected_spanned_patches(source, generation, &spanned, patches, &[])
+}
+
+fn wrap_nested_raw_maps(
+    remaining_maps: &[&str],
+    leaf_formatted_key: &str,
+    leaf_raw_val: &str,
+    current_indent: &str,
+    nl: &str,
+) -> String {
+    let child_indent = format!("{current_indent}    ");
+    if let Some((first, rest)) = remaining_maps.split_first() {
+        let inner =
+            wrap_nested_raw_maps(rest, leaf_formatted_key, leaf_raw_val, &child_indent, nl);
+        let fk = if is_valid_hson_ident(first) {
+            (*first).to_owned()
+        } else {
+            quote(first)
+        };
+        format!(".{{{nl}{child_indent}{fk}: {inner},{nl}{current_indent}}}")
+    } else {
+        format!(".{{{nl}{child_indent}{leaf_formatted_key}: {leaf_raw_val},{nl}{current_indent}}}")
+    }
+}
+
+/// Formats a brand-new `CharacterPartDoc` entry as a compact inline `.{ ... }` HSON map literal.
+pub fn format_new_part_entry_hson(part: &CharacterPartDoc) -> String {
+    let mut fields = Vec::new();
+    if let Some(ref tex) = part.texture
+        && !tex.is_empty()
+    {
+        fields.push(format!("texture: {}", quote(tex)));
+    } else if let Some(ref path) = part.path
+        && !path.is_empty()
+    {
+        fields.push(format!("path: {}", quote(path)));
+    }
+    if let Some(ref slot) = part.slot
+        && !slot.is_empty()
+    {
+        fields.push(format!("slot: {}", quote(slot)));
+    }
+    fields.push(format!(
+        "offset: ({}, {})",
+        fmt_num(part.offset[0]),
+        fmt_num(part.offset[1])
+    ));
+    if (part.scale - 1.0).abs() > 1e-4 {
+        fields.push(format!("scale: {}", fmt_num(part.scale)));
+    }
+    if part.pivot[0].abs() > 1e-4 || part.pivot[1].abs() > 1e-4 {
+        fields.push(format!(
+            "pivot: ({}, {})",
+            fmt_num(part.pivot[0]),
+            fmt_num(part.pivot[1])
+        ));
+    }
+    fields.push(format!("layer: {}", fmt_num(part.layer)));
+    if part.blend != PartBlendMode::Normal {
+        fields.push(format!("blend: {}", quote(part.blend.as_hson_str())));
+    }
+    if part.color != [255, 255, 255, 255] {
+        fields.push(format!(
+            "color: [{}, {}, {}, {}]",
+            part.color[0], part.color[1], part.color[2], part.color[3]
+        ));
+    }
+    if let Some(r) = part.rect {
+        fields.push(format!(
+            "rect: [{}, {}, {}, {}]",
+            fmt_num(r[0]),
+            fmt_num(r[1]),
+            fmt_num(r[2]),
+            fmt_num(r[3])
+        ));
+    }
+    if let Some(mask) = part.mask {
+        fields.push(format!("mask: {}", mask.to_hson()));
+    }
+    format!(".{{ {} }}", fields.join(", "))
+}
+
+/// Formats a brand-new `CharacterExpressionDoc` entry as an inline `.{ ... }` HSON map literal.
+pub fn format_new_expression_entry_hson(expr: &CharacterExpressionDoc) -> String {
+    let mut fields = Vec::new();
+    if let Some(ref slot) = expr.slot
+        && !slot.is_empty()
+    {
+        fields.push(format!("slot: {}", quote(slot)));
+    }
+    if !expr.parts.is_empty() || expr.slot.is_some() || expr.expressions.is_empty() {
+        let list = expr
+            .parts
+            .iter()
+            .map(|p| quote(p))
+            .collect::<Vec<_>>()
+            .join(", ");
+        fields.push(format!("parts: [{list}]"));
+    }
+    if !expr.expressions.is_empty() {
+        let list = expr
+            .expressions
+            .iter()
+            .map(|e| quote(e))
+            .collect::<Vec<_>>()
+            .join(", ");
+        fields.push(format!("expressions: [{list}]"));
+    }
+    format!(".{{ {} }}", fields.join(", "))
+}
+
+/// Formats a brand-new `CharacterMotionDoc` entry as an inline `.{ ... }` HSON map literal.
+pub fn format_new_motion_entry_hson(m: &CharacterMotionDoc) -> String {
+    let mut fields = Vec::new();
+    if !m.clip.trim().is_empty() {
+        fields.push(format!("clip: {}", quote(&m.clip)));
+    }
+    fields.push(format!("looped: {}", m.looped));
+    if (m.speed - 1.0).abs() > 1e-4 {
+        fields.push(format!("speed: {}", fmt_num(m.speed)));
+    }
+    if !m.frames.is_empty() {
+        let list = m
+            .frames
+            .iter()
+            .map(|f| quote(f))
+            .collect::<Vec<_>>()
+            .join(", ");
+        fields.push(format!("frames: [{list}]"));
+        if (m.fps - 12.0).abs() > 1e-4 {
+            fields.push(format!("fps: {}", fmt_num(m.fps)));
+        }
+    }
+    if let Some(ref layout) = m.layout
+        && !layout.trim().is_empty()
+    {
+        fields.push(format!("layout: {}", quote(layout)));
+    }
+    format!(".{{ {} }}", fields.join(", "))
+}
+
+/// Formats a brand-new `CharacterTransitionDoc` rule as a `PropertyLiteral::Record` for `InsertListItem`.
+pub fn transition_doc_to_literal(rule: &CharacterTransitionDoc, camel_case: bool) -> PropertyLiteral {
+    let mut map = hiraku_script::IndexMap::new();
+    map.insert("from".to_owned(), PropertyLiteral::String(rule.from.clone()));
+    map.insert("to".to_owned(), PropertyLiteral::String(rule.to.clone()));
+    map.insert("clip".to_owned(), PropertyLiteral::String(rule.clip.clone()));
+    if let Some(ms) = rule.entry_fade_ms {
+        let key = if camel_case {
+            "entryFadeMs"
+        } else {
+            "entry_fade_ms"
+        };
+        map.insert(key.to_owned(), PropertyLiteral::int(i64::from(ms)));
+    }
+    if let Some(ms) = rule.exit_fade_ms {
+        let key = if camel_case {
+            "exitFadeMs"
+        } else {
+            "exit_fade_ms"
+        };
+        map.insert(key.to_owned(), PropertyLiteral::int(i64::from(ms)));
+    }
+    PropertyLiteral::Record(map)
+}
+
+/// Removes `part_id` from `parts` AND cleans any references in `expressions`, `basis`, and
+/// `default_expression`/`defaultExpression` losslessly in one pass via [`HsonSourceBackend`].
+pub fn remove_character_part_in_hson(
+    source: &str,
+    generation: u64,
+    backend: &HsonSourceBackend,
+    schemas: &[hiraku_schema::PluginSchemaBundle],
+    rel_path: &str,
+    part_id: &str,
+) -> Result<String, String> {
+    let mut ops = Vec::new();
+    let spanned = hson::parse_spanned(source).map_err(|e| format!("HSON parse error: {e}"))?;
+    let root_map = spanned
+        .root
+        .as_map()
+        .ok_or_else(|| "character root must be a `.{ ... }` map".to_string())?;
+    let parts_map = root_map
+        .get_value("parts")
+        .and_then(|v| v.as_map())
+        .ok_or_else(|| "character has no `parts` map".to_string())?;
+    if !parts_map.contains_key(part_id) {
+        return Err(format!("part `{part_id}` not found"));
+    }
+
+    // 1. Clean references from `expressions` first (so intermediate postconditions never see dangling refs!).
+    if let Some(exprs_map) = root_map.get_value("expressions").and_then(|v| v.as_map()) {
+        for (ename, expr_entry) in &exprs_map.entries {
+            if let Some(seq) = expr_entry.value.as_seq() {
+                let idxs: Vec<usize> = seq
+                    .elements
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, el)| (el.value.as_str() == Some(part_id)).then_some(i))
+                    .rev()
+                    .collect();
+                for idx in idxs {
+                    ops.push(CharacterBatchOp::Write {
+                        path: PropertyPath::new(vec![
+                            PathSegment::Field("expressions".to_owned()),
+                            PathSegment::MapKey(ename.clone()),
+                        ]),
+                        schema: char_string_list_schema("parts", "Parts"),
+                        write: LeafWrite::RemoveListItem {
+                            index: idx,
+                            expected_item_id: None,
+                        },
+                    });
+                }
+            } else if let Some(em) = expr_entry.value.as_map() {
+                for list_key in ["parts", "expressions"] {
+                    if let Some(seq) = em.get_value(list_key).and_then(|v| v.as_seq()) {
+                        let idxs: Vec<usize> = seq
+                            .elements
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(i, el)| (el.value.as_str() == Some(part_id)).then_some(i))
+                            .rev()
+                            .collect();
+                        for idx in idxs {
+                            ops.push(CharacterBatchOp::Write {
+                                path: PropertyPath::new(vec![
+                                    PathSegment::Field("expressions".to_owned()),
+                                    PathSegment::MapKey(ename.clone()),
+                                    PathSegment::Field(list_key.to_owned()),
+                                ]),
+                                schema: char_string_list_schema(list_key, list_key),
+                                write: LeafWrite::RemoveListItem {
+                                    index: idx,
+                                    expected_item_id: None,
+                                },
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Clean `basis` and `default_expression` / `defaultExpression`.
+    if let Some(basis_seq) = root_map.get_value("basis").and_then(|v| v.as_seq()) {
+        let idxs: Vec<usize> = basis_seq
+            .elements
+            .iter()
+            .enumerate()
+            .filter_map(|(i, el)| (el.value.as_str() == Some(part_id)).then_some(i))
+            .rev()
+            .collect();
+        for idx in idxs {
+            ops.push(CharacterBatchOp::Write {
+                path: PropertyPath::field("basis"),
+                schema: char_string_list_schema("basis", "Basis"),
+                write: LeafWrite::RemoveListItem {
+                    index: idx,
+                    expected_item_id: None,
+                },
+            });
+        }
+    }
+    for def_key in ["default_expression", "defaultExpression"] {
+        if let Some(def_val) = root_map.get_value(def_key)
+            && def_val.as_str() == Some(part_id)
+        {
+            ops.push(CharacterBatchOp::RevertIfPresent {
+                path: PropertyPath::field(def_key),
+                schema: char_string_prop_schema(def_key, "Default Expression"),
+            });
+        }
+    }
+
+    // 3. Remove `parts[part_id]`.
+    ops.push(CharacterBatchOp::Write {
+        path: PropertyPath::field("parts"),
+        schema: PropertySchema::new(
+            "parts",
+            ValueDomain::Map {
+                key_subtype: PropertySubType::None,
+                value: Box::new(PropertySchema::new(
+                    "part",
+                    ValueDomain::Struct(StructSchemaRef::from("CharacterPartDefinition")),
+                )),
+            },
+        ),
+        write: LeafWrite::RemoveMapEntry {
+            key: part_id.to_owned(),
+        },
+    });
+
+    apply_character_hson_ops_to_source(source, generation, backend, schemas, rel_path, &ops)
+        .map_err(|e| e.to_string())
+}
+
+/// Removes `expr_name` from `expressions` AND cleans references in nested `expressions`, `basis`,
+/// and `default_expression`/`defaultExpression` losslessly in one pass via [`HsonSourceBackend`].
+pub fn remove_character_expression_in_hson(
+    source: &str,
+    generation: u64,
+    backend: &HsonSourceBackend,
+    schemas: &[hiraku_schema::PluginSchemaBundle],
+    rel_path: &str,
+    expr_name: &str,
+) -> Result<String, String> {
+    let mut ops = Vec::new();
+    let spanned = hson::parse_spanned(source).map_err(|e| format!("HSON parse error: {e}"))?;
+    let root_map = spanned
+        .root
+        .as_map()
+        .ok_or_else(|| "character root must be a `.{ ... }` map".to_string())?;
+    let exprs_map = root_map
+        .get_value("expressions")
+        .and_then(|v| v.as_map())
+        .ok_or_else(|| "character has no `expressions` map".to_string())?;
+    if !exprs_map.contains_key(expr_name) {
+        return Err(format!("expression `{expr_name}` not found"));
+    }
+
+    for (ename, expr_entry) in &exprs_map.entries {
+        if ename == expr_name {
+            continue;
+        }
+        if let Some(em) = expr_entry.value.as_map()
+            && let Some(seq) = em.get_value("expressions").and_then(|v| v.as_seq())
+        {
+            let idxs: Vec<usize> = seq
+                .elements
+                .iter()
+                .enumerate()
+                .filter_map(|(i, el)| (el.value.as_str() == Some(expr_name)).then_some(i))
+                .rev()
+                .collect();
+            for idx in idxs {
+                ops.push(CharacterBatchOp::Write {
+                    path: PropertyPath::new(vec![
+                        PathSegment::Field("expressions".to_owned()),
+                        PathSegment::MapKey(ename.clone()),
+                        PathSegment::Field("expressions".to_owned()),
+                    ]),
+                    schema: char_string_list_schema("expressions", "Sub-Expressions"),
+                    write: LeafWrite::RemoveListItem {
+                        index: idx,
+                        expected_item_id: None,
+                    },
+                });
+            }
+        }
+    }
+
+    if let Some(basis_seq) = root_map.get_value("basis").and_then(|v| v.as_seq()) {
+        let idxs: Vec<usize> = basis_seq
+            .elements
+            .iter()
+            .enumerate()
+            .filter_map(|(i, el)| (el.value.as_str() == Some(expr_name)).then_some(i))
+            .rev()
+            .collect();
+        for idx in idxs {
+            ops.push(CharacterBatchOp::Write {
+                path: PropertyPath::field("basis"),
+                schema: char_string_list_schema("basis", "Basis"),
+                write: LeafWrite::RemoveListItem {
+                    index: idx,
+                    expected_item_id: None,
+                },
+            });
+        }
+    }
+    for def_key in ["default_expression", "defaultExpression"] {
+        if let Some(def_val) = root_map.get_value(def_key)
+            && def_val.as_str() == Some(expr_name)
+        {
+            ops.push(CharacterBatchOp::RevertIfPresent {
+                path: PropertyPath::field(def_key),
+                schema: char_string_prop_schema(def_key, "Default Expression"),
+            });
+        }
+    }
+
+    ops.push(CharacterBatchOp::Write {
+        path: PropertyPath::field("expressions"),
+        schema: PropertySchema::new(
+            "expressions",
+            ValueDomain::Map {
+                key_subtype: PropertySubType::None,
+                value: Box::new(PropertySchema::new(
+                    "expression",
+                    ValueDomain::Struct(StructSchemaRef::from("CharacterExpressionDefinition")),
+                )),
+            },
+        ),
+        write: LeafWrite::RemoveMapEntry {
+            key: expr_name.to_owned(),
+        },
+    });
+
+    apply_character_hson_ops_to_source(source, generation, backend, schemas, rel_path, &ops)
+        .map_err(|e| e.to_string())
+}
+
+/// Ensures `shading` on a 3D glTF character is an expandable `.{ kind: "toon", ... }` map when
+/// editing detailed Toon fields (`outlineWidth`, `softness`, `shadeColor`, `outlineColor`),
+/// preserving all existing Toon fields and comments if already a map.
+pub fn ensure_gltf_toon_table_in_hson(source: &str, generation: u64) -> Result<String, String> {
+    let spanned = hson::parse_spanned(source).map_err(|e| format!("HSON parse error: {e}"))?;
+    let base_path = resolve_gltf_shading_base_path(source);
+    if let Some(existing) = lookup_spanned_by_path(&spanned.root, base_path.segments()) {
+        if existing.as_map().is_some() {
+            return Ok(source.to_owned());
+        }
+        let patches = vec![SourcePatch::replace(
+            existing.span.range(),
+            ".{ kind: \"toon\" }".to_owned(),
+        )];
+        return apply_protected_spanned_patches(source, generation, &spanned, patches, &[]);
+    }
+    let map_path: Vec<&str> = if base_path.len() == 2 {
+        vec!["gltf"]
+    } else {
+        Vec::new()
+    };
+    upsert_raw_hson_map_entry(
+        source,
+        generation,
+        &map_path,
+        "shading",
+        false,
+        ".{ kind: \"toon\" }",
+    )
+}
+
+/// Returns `true` if `source` uses camelCase keys (e.g. `defaultFadeMs`, `entryFadeMs`, `fovDeg`).
+pub fn prefers_camel_case_hson(source: &str) -> bool {
+    let Ok(spanned) = hson::parse_spanned(source) else {
+        return true;
+    };
+    let Some(root) = spanned.root.as_map() else {
+        return true;
+    };
+    if root.contains_key("default_expression")
+        || root.contains_key("default_motion")
+        || root.contains_key("default_fade_ms")
+    {
+        return false;
+    }
+    true
+}
+
+/// Returns `true` if `seq` in `source` uses `HsonSeqStyle::List` (`[...]`) rather than `Tuple` (`(...)`).
+pub fn path_uses_list_brackets(source: &str, path: &PropertyPath) -> bool {
+    hson::parse_spanned(source)
+        .ok()
+        .and_then(|spanned| {
+            lookup_spanned_by_path(&spanned.root, path.segments())
+                .and_then(|v| v.as_seq())
+                .map(|seq| seq.style == HsonSeqStyle::List)
+        })
+        .unwrap_or(false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2348,6 +4694,7 @@ mod tests {
                 color: [255, 255, 255, 255],
                 rect: Some([0.0, 0.0, 4.0, 4.0]),
                 mask: None,
+                ..Default::default()
             },
         );
         doc.upsert_part(
@@ -2367,6 +4714,7 @@ mod tests {
                     visible: Some(false),
                     coverage: Some(PartMaskCoverage::Alpha),
                 }),
+                ..Default::default()
             },
         );
         doc.upsert_part(
@@ -2386,6 +4734,7 @@ mod tests {
                     visible: None,
                     coverage: Some(PartMaskCoverage::Stencil),
                 }),
+                ..Default::default()
             },
         );
         doc.upsert_expression(

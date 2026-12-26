@@ -34,10 +34,10 @@ use crate::model::{
     EditorProject,
     asset_import::{
         AssetImportKind, AudioCategory, AudioImportOptions, BatchImportContext,
-        FolderImportOptions, TextureCategory, TextureImportOptions, find_movie_alpha_layout,
-        import_audio, import_character_bundle_with_ctx, import_folder_recursive_with_progress,
-        import_font, import_localization_csv, import_movie, import_project_icon, import_psd,
-        import_texture_with_ctx, toggle_movie_alpha_layout,
+        FolderImportOptions, TextureCategory, TextureImportOptions, copy_project_icon_file,
+        find_movie_alpha_layout, import_audio, import_character_bundle_with_ctx,
+        import_folder_recursive_with_progress, import_font, import_localization_csv, import_movie,
+        import_psd, import_texture_with_ctx, toggle_movie_alpha_layout,
     },
 };
 use crate::theme::colors;
@@ -125,11 +125,15 @@ enum ImportJobKind {
 
 enum AsyncImportEvent {
     Progress {
+        origin_project_root: PathBuf,
+        origin_project_session_id: u64,
         done: usize,
         total: usize,
         label: String,
     },
     Finished {
+        origin_project_root: PathBuf,
+        origin_project_session_id: u64,
         tab_after: Option<AssetTab>,
         summary: String,
         warnings: Vec<String>,
@@ -138,9 +142,16 @@ enum AsyncImportEvent {
     },
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ActiveImportJobOrigin {
+    project_root: PathBuf,
+    project_session_id: u64,
+}
+
 #[derive(Resource, Default)]
 struct AsyncAssetImportWorker {
     active_rx: Option<Receiver<AsyncImportEvent>>,
+    active_origin: Option<ActiveImportJobOrigin>,
 }
 
 #[derive(Resource)]
@@ -654,13 +665,21 @@ fn start_async_import(
         return;
     }
     if worker.active_rx.is_some() {
-        state.status_message = "An asset import is already running...".to_string();
-        state.status_is_error = true;
-        state.dirty = true;
-        return;
+        let same_project = worker.active_origin.as_ref().is_some_and(|origin| {
+            origin.project_session_id == project.session_id && origin.project_root == project.root
+        });
+        if same_project {
+            state.status_message = "An asset import is already running...".to_string();
+            state.status_is_error = true;
+            state.dirty = true;
+            return;
+        }
+        worker.active_rx = None;
+        worker.active_origin = None;
     }
 
     let assets_root = project.root.clone();
+    let origin_session_id = project.session_id;
     let (tx, rx) = crossbeam_channel::unbounded::<AsyncImportEvent>();
     project.async_busy = true;
     state.status_message = match &kind {
@@ -670,8 +689,16 @@ fn start_async_import(
     state.status_is_error = false;
     state.dirty = true;
 
+    let worker_root = assets_root.clone();
     let run_job = move || {
-        execute_import_job(&assets_root, paths, kind, tab_after, &tx);
+        execute_import_job(
+            &worker_root,
+            origin_session_id,
+            paths,
+            kind,
+            tab_after,
+            &tx,
+        );
     };
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -686,15 +713,21 @@ fn start_async_import(
     }
 
     worker.active_rx = Some(rx);
+    worker.active_origin = Some(ActiveImportJobOrigin {
+        project_root: assets_root,
+        project_session_id: origin_session_id,
+    });
 }
 
 fn execute_import_job(
     assets_root: &Path,
+    origin_project_session_id: u64,
     paths: Vec<PathBuf>,
     kind: ImportJobKind,
     tab_after: Option<AssetTab>,
     tx: &Sender<AsyncImportEvent>,
 ) {
+    let origin_root_buf = assets_root.to_path_buf();
     if let ImportJobKind::FolderRecursive {
         default_texture_category,
     } = kind
@@ -705,7 +738,9 @@ fn execute_import_job(
             default_audio_category: None,
             import_psd_as_character: false,
             include_icon_and_localization: true,
+            patch_settings_on_disk: false,
         };
+        let progress_root = origin_root_buf.clone();
         let result = import_folder_recursive_with_progress(
             assets_root,
             folder,
@@ -713,6 +748,8 @@ fn execute_import_job(
             &opts,
             |done, total, label| {
                 let _ = tx.send(AsyncImportEvent::Progress {
+                    origin_project_root: progress_root.clone(),
+                    origin_project_session_id,
                     done,
                     total,
                     label: label.to_string(),
@@ -721,11 +758,7 @@ fn execute_import_job(
         );
         match result {
             Ok(report) => {
-                let updated_icon = if report.counts_by_kind.contains_key(AssetImportKind::Icon.label()) {
-                    read_settings_icon_name(assets_root)
-                } else {
-                    None
-                };
+                let updated_icon = report.imported_icon.clone();
                 let summary = if report.errors.is_empty() {
                     report.summary_line()
                 } else {
@@ -737,6 +770,8 @@ fn execute_import_job(
                     )
                 };
                 let _ = tx.send(AsyncImportEvent::Finished {
+                    origin_project_root: origin_root_buf,
+                    origin_project_session_id,
                     tab_after,
                     summary,
                     warnings: report.warnings,
@@ -746,6 +781,8 @@ fn execute_import_job(
             }
             Err(err) => {
                 let _ = tx.send(AsyncImportEvent::Finished {
+                    origin_project_root: origin_root_buf,
+                    origin_project_session_id,
                     tab_after: None,
                     summary: format!("Folder import error: {err}"),
                     warnings: Vec::new(),
@@ -772,6 +809,8 @@ fn execute_import_job(
             .unwrap_or("asset")
             .to_string();
         let _ = tx.send(AsyncImportEvent::Progress {
+            origin_project_root: origin_root_buf.clone(),
+            origin_project_session_id,
             done: idx,
             total,
             label,
@@ -813,7 +852,7 @@ fn execute_import_job(
             ImportJobKind::Movies => import_movie(assets_root, path),
             ImportJobKind::Fonts => import_font(assets_root, path),
             ImportJobKind::Localization => import_localization_csv(assets_root, path),
-            ImportJobKind::Icon => import_project_icon(assets_root, path),
+            ImportJobKind::Icon => copy_project_icon_file(assets_root, path),
             ImportJobKind::FolderRecursive { .. } => unreachable!(),
         };
 
@@ -851,6 +890,8 @@ fn execute_import_job(
     };
 
     let _ = tx.send(AsyncImportEvent::Finished {
+        origin_project_root: origin_root_buf,
+        origin_project_session_id,
         tab_after,
         summary,
         warnings,
@@ -859,19 +900,40 @@ fn execute_import_job(
     });
 }
 
-fn read_settings_icon_name(assets_root: &Path) -> Option<String> {
-    let raw = std::fs::read_to_string(assets_root.join("settings.hson")).ok()?;
-    let map = hiraku_script::hson::from_str::<hiraku_script::hson::HsonMap>(&raw).ok()?;
-    map.get("icon")
-        .and_then(|v| v.as_str())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+#[cfg(test)]
+pub(crate) fn queue_test_finished_icon_import_event(
+    world: &mut World,
+    origin_project_root: PathBuf,
+    origin_project_session_id: u64,
+    updated_icon: Option<String>,
+    summary: &str,
+) {
+    let (tx, rx) = crossbeam_channel::unbounded::<AsyncImportEvent>();
+    let _ = tx.send(AsyncImportEvent::Finished {
+        origin_project_root: origin_project_root.clone(),
+        origin_project_session_id,
+        tab_after: Some(AssetTab::Data),
+        summary: summary.to_string(),
+        warnings: Vec::new(),
+        errors: Vec::new(),
+        updated_icon,
+    });
+    drop(tx);
+    let mut worker = world.resource_mut::<AsyncAssetImportWorker>();
+    worker.active_rx = Some(rx);
+    worker.active_origin = Some(ActiveImportJobOrigin {
+        project_root: origin_project_root,
+        project_session_id: origin_project_session_id,
+    });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn poll_async_asset_import(
     mut worker: ResMut<AsyncAssetImportWorker>,
     mut project: ResMut<EditorProject>,
     mut state: ResMut<AssetBrowserState>,
+    mut settings_panel: Option<ResMut<crate::ui::project_settings_panel::ProjectSettingsPanelState>>,
+    mut script_editor: Option<ResMut<crate::ui::script_editor::ScriptEditorState>>,
     mut redraw: MessageWriter<RequestRedraw>,
 ) {
     let mut events = Vec::new();
@@ -891,10 +953,17 @@ fn poll_async_asset_import(
 
     if events.is_empty() {
         if disconnected {
+            let matches_active = worker.active_origin.as_ref().is_some_and(|origin| {
+                origin.project_session_id == project.session_id
+                    && origin.project_root == project.root
+            });
             worker.active_rx = None;
+            worker.active_origin = None;
             project.async_busy = false;
-            state.dirty = true;
-            redraw.write(RequestRedraw);
+            if matches_active {
+                state.dirty = true;
+                redraw.write(RequestRedraw);
+            }
         }
         return;
     }
@@ -902,15 +971,25 @@ fn poll_async_asset_import(
     let mut finished_event = None;
     for ev in events {
         match ev {
-            AsyncImportEvent::Progress { done, total, label } => {
-                state.status_message = if total > 0 {
-                    format!("Importing {}/{total}: {label}", (done + 1).min(total))
-                } else {
-                    format!("Importing: {label}")
-                };
-                state.status_is_error = false;
-                state.dirty = true;
-                redraw.write(RequestRedraw);
+            AsyncImportEvent::Progress {
+                origin_project_root,
+                origin_project_session_id,
+                done,
+                total,
+                label,
+            } => {
+                if origin_project_session_id == project.session_id
+                    && origin_project_root == project.root
+                {
+                    state.status_message = if total > 0 {
+                        format!("Importing {}/{total}: {label}", (done + 1).min(total))
+                    } else {
+                        format!("Importing: {label}")
+                    };
+                    state.status_is_error = false;
+                    state.dirty = true;
+                    redraw.write(RequestRedraw);
+                }
             }
             fin @ AsyncImportEvent::Finished { .. } => {
                 finished_event = Some(fin);
@@ -919,19 +998,37 @@ fn poll_async_asset_import(
     }
 
     if let Some(AsyncImportEvent::Finished {
+        origin_project_root,
+        origin_project_session_id,
         tab_after,
         summary,
         warnings,
-        errors,
+        mut errors,
         updated_icon,
     }) = finished_event
     {
         worker.active_rx = None;
+        worker.active_origin = None;
         project.async_busy = false;
 
-        if let Some(icon) = updated_icon {
-            project.settings_icon = Some(icon);
-            project.settings_icon_revision = project.settings_icon_revision.wrapping_add(1);
+        // P1-G guard: if the user switched to another project (or reopened a fresh session) while
+        // the background import worker was running, discard stale completion effects so we never
+        // mutate the newly opened project's `settings.hson`, `settings_icon`, Undo stack, or catalog.
+        if origin_project_session_id != project.session_id || origin_project_root != project.root {
+            state.dirty = true;
+            redraw.write(RequestRedraw);
+            return;
+        }
+
+        if let Some(icon) = updated_icon
+            && let Err(err) = crate::ui::project_settings_panel::commit_imported_project_icon(
+                &mut project,
+                settings_panel.as_deref_mut(),
+                script_editor.as_deref_mut(),
+                &icon,
+            )
+        {
+            errors.push(err);
         }
 
         // Refresh catalog and diagnostics ONCE at the end of the entire batch.

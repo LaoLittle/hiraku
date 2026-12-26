@@ -9,7 +9,9 @@ mod types;
 #[cfg(test)]
 mod tests;
 
-pub use catalog::{EngineCatalog, engine_catalog};
+pub use catalog::{
+    EngineCatalog, VersionedResolvedCatalog, call_site_callable_key, engine_catalog,
+};
 pub use discovery::{AuthoringIndex, ProfileKeyFacts, SaveSlotFacts, TypeResolution};
 pub use document_facts::{DocumentFacts, ProfileValueKind, SymbolOccurrence};
 pub use functions::{
@@ -19,6 +21,7 @@ pub use functions::{
 pub use hiraku_engine::authoring::{
     AssetHint, EnumSchema, FluentCardinality, FluentPropertyMeta, ScriptDomain,
 };
+pub use signatures::{bind_invocation_call, call_shape_for_variant, subtype_to_asset_hint};
 pub use types::{
     BuilderId, BuilderSpec, ConstructorId, ConstructorSpec, ExecutionContract, KeyValidationError,
     MethodId, MethodSpec, OperationCategory, OperationId, OperationSpec, ParamSpec, ParamValueKind,

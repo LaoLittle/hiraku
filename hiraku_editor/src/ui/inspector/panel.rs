@@ -12,6 +12,7 @@ use crate::model::command_list::semantic::semantic_statement_at;
 use crate::model::{AsyncExecMode, CommandFields, CommandItem, EditorProject};
 use crate::theme::colors;
 use crate::ui::toolbar::PreviewLaunchRequest;
+use crate::ui::universal_inspector::UniversalCatalogResolver;
 use crate::ui::widgets::{
     PillBadgeSpec, PillTone, SectionToggled, mount_or_reconcile_property_form,
     spawn_collapsible_section, spawn_pill_badge,
@@ -36,7 +37,14 @@ use super::schema::build_command_inspector_schema;
 use super::state::{
     DropdownTarget, DropdownTrigger, InspectorBody, InspectorExtrasRoot, InspectorFooterRoot,
     InspectorFormRoot, InspectorHeaderMeta, InspectorHeaderRoot, InspectorScrollArea,
-    InspectorSourcePreview, InspectorState, InspectorTab, JumpToCommandBtn, JumpToScriptLineBtn,
+    InspectorSourcePreview, InspectorState, InspectorTab, InspectorUniversalRoot, JumpToCommandBtn,
+    JumpToScriptLineBtn,
+};
+use super::universal_bridge::{
+    mount_live_universal_command_view, on_universal_command_add_modifier,
+    on_universal_command_await_toggled, on_universal_command_jump_to_source,
+    on_universal_command_overload_selected, on_universal_command_property_edited,
+    on_universal_command_statement_action, prepare_live_universal_command_view,
 };
 
 pub fn inspector_panel_scene() -> impl Scene {
@@ -209,10 +217,12 @@ pub(super) fn rebuild_inspector_on_change(
     workspace_tab: Option<Res<WorkbenchWorkspaceTab>>,
     mut project: ResMut<EditorProject>,
     mut state: ResMut<InspectorState>,
+    mut universal_catalog: Option<ResMut<UniversalCatalogResolver>>,
     mut q_scroll: Query<&mut ScrollPosition, With<InspectorScrollArea>>,
     q_body: Query<Entity, With<InspectorBody>>,
     q_header: Query<Entity, With<InspectorHeaderRoot>>,
     q_form: Query<Entity, With<InspectorFormRoot>>,
+    q_universal: Query<Entity, With<InspectorUniversalRoot>>,
     q_extras: Query<Entity, With<InspectorExtrasRoot>>,
     q_footer: Query<Entity, With<InspectorFooterRoot>>,
     mut redraw: MessageWriter<RequestRedraw>,
@@ -226,8 +236,16 @@ pub(super) fn rebuild_inspector_on_change(
     {
         return;
     }
+    let current_doc_gen = project
+        .active_tab
+        .as_deref()
+        .and_then(|p| project.documents.get(p))
+        .map(|d| d.source_generation);
     if state.last_revision == project.revision
         && state.last_tab == state.tab
+        && state.last_active_script == project.active_tab
+        && state.last_selected_command == project.selected_command
+        && state.last_doc_source_generation == current_doc_gen
         && state.last_raw_condition_mode == state.raw_condition_mode
         && state.last_condition_draft_revision == state.condition_draft_revision
     {
@@ -240,6 +258,8 @@ pub(super) fn rebuild_inspector_on_change(
     let selection_changed = state.last_tab != state.tab
         || state.last_active_script != project.active_tab
         || state.last_selected_command != project.selected_command;
+    let external_doc_gen_changed = state.last_doc_source_generation != current_doc_gen
+        && state.property_session.active_scrub_address().is_none();
     if selection_changed {
         state.reset_command_transient_state();
         state.raw_condition_mode = false;
@@ -248,11 +268,15 @@ pub(super) fn rebuild_inspector_on_change(
         if let Ok(mut scroll_pos) = q_scroll.single_mut() {
             scroll_pos.y = 0.0;
         }
+    } else if external_doc_gen_changed {
+        state.property_session.bump_form_generation();
+        state.token_anchors.clear();
     }
     state.last_revision = project.revision;
     state.last_tab = state.tab;
     state.last_active_script = project.active_tab.clone();
     state.last_selected_command = project.selected_command;
+    state.last_doc_source_generation = current_doc_gen;
     state.last_raw_condition_mode = state.raw_condition_mode;
     state.last_condition_draft_revision = state.condition_draft_revision;
     redraw.write(RequestRedraw);
@@ -264,6 +288,15 @@ pub(super) fn rebuild_inspector_on_change(
         }
         InspectorTab::Command => {
             project.sync_authoring_index();
+            let combined_catalog_rev = project
+                .assets_revision
+                .wrapping_add(project.authoring_index.index_generation);
+            if state.synced_catalog_assets_rev != combined_catalog_rev {
+                if let Some(ref mut resolver) = universal_catalog {
+                    **resolver = UniversalCatalogResolver::from_editor_project(&project);
+                }
+                state.synced_catalog_assets_rev = combined_catalog_rev;
+            }
             let Some(item) = project.selected_command_item().cloned() else {
                 state.draft = None;
                 state.semantic_draft = None;
@@ -291,13 +324,14 @@ pub(super) fn rebuild_inspector_on_change(
             state.semantic_draft = semantic_stmt;
 
             let existing_slots = if !selection_changed {
-                if let (Ok(h), Ok(f), Ok(e), Ok(ft)) = (
+                if let (Ok(h), Ok(f), Ok(u), Ok(e), Ok(ft)) = (
                     q_header.single(),
                     q_form.single(),
+                    q_universal.single(),
                     q_extras.single(),
                     q_footer.single(),
                 ) {
-                    Some((h, f, e, ft))
+                    Some((h, f, u, e, ft))
                 } else {
                     None
                 }
@@ -305,56 +339,111 @@ pub(super) fn rebuild_inspector_on_change(
                 None
             };
 
-            let (header_root, form_root, extras_root, footer_root) = match existing_slots {
-                Some((h, f, e, ft)) => {
-                    commands.entity(h).despawn_children();
-                    commands.entity(e).despawn_children();
-                    commands.entity(ft).despawn_children();
-                    (h, f, e, ft)
-                }
-                None => {
-                    commands.entity(body_entity).despawn_children();
-                    let col = || Node {
-                        width: percent(100),
-                        display: Display::Flex,
-                        flex_direction: FlexDirection::Column,
-                        row_gap: px(6),
-                        ..default()
-                    };
-                    let h = commands.spawn((InspectorHeaderRoot, col())).id();
-                    let f = commands
-                        .spawn((InspectorFormRoot, col()))
-                        .observe(on_inspector_property_edited)
-                        .observe(on_inspector_picker_requested)
-                        .id();
-                    let e = commands.spawn((InspectorExtrasRoot, col())).id();
-                    let ft = commands.spawn((InspectorFooterRoot, col())).id();
-                    commands
-                        .entity(body_entity)
-                        .add_children(&[h, f, e, ft]);
-                    (h, f, e, ft)
-                }
-            };
+            let (header_root, form_root, universal_root, extras_root, footer_root) =
+                match existing_slots {
+                    Some((h, f, u, e, ft)) => {
+                        commands.entity(h).despawn_children();
+                        commands.entity(e).despawn_children();
+                        commands.entity(ft).despawn_children();
+                        (h, f, u, e, ft)
+                    }
+                    None => {
+                        commands.entity(body_entity).despawn_children();
+                        let col = || Node {
+                            width: percent(100),
+                            display: Display::Flex,
+                            flex_direction: FlexDirection::Column,
+                            row_gap: px(6),
+                            ..default()
+                        };
+                        let h = commands.spawn((InspectorHeaderRoot, col())).id();
+                        let f = commands
+                            .spawn((InspectorFormRoot, col()))
+                            .observe(on_inspector_property_edited)
+                            .observe(on_inspector_picker_requested)
+                            .id();
+                        let u = commands
+                            .spawn((InspectorUniversalRoot, col()))
+                            .observe(on_universal_command_property_edited)
+                            .observe(on_universal_command_add_modifier)
+                            .observe(on_universal_command_await_toggled)
+                            .observe(on_universal_command_overload_selected)
+                            .observe(on_universal_command_jump_to_source)
+                            .observe(on_universal_command_statement_action)
+                            .id();
+                        let e = commands.spawn((InspectorExtrasRoot, col())).id();
+                        let ft = commands.spawn((InspectorFooterRoot, col())).id();
+                        commands
+                            .entity(body_entity)
+                            .add_children(&[h, f, u, e, ft]);
+                        (h, f, u, e, ft)
+                    }
+                };
 
-            let draft_ref = state.draft.as_ref().unwrap();
-            let (header_meta, form) = build_command_inspector_schema(
+            let draft_clone = state.draft.clone().unwrap();
+            let sem_clone = state.semantic_draft.clone();
+            let (header_meta, mut form) = build_command_inspector_schema(
                 &item,
-                draft_ref,
-                state.semantic_draft.as_ref(),
+                &draft_clone,
+                sem_clone.as_ref(),
                 &state,
                 &project,
             );
+            let universal_view = prepare_live_universal_command_view(
+                &item,
+                &draft_clone,
+                sem_clone.as_ref(),
+                &mut form,
+                &mut state,
+                &project,
+            );
+            let has_universal_view = universal_view.is_some();
 
             spawn_inspector_header(&mut commands, header_root, &header_meta, item.line);
 
             let form_gen = state.form_generation;
+            let form_empty = form.sections.is_empty();
             commands.queue(move |world: &mut World| {
                 if world.get_entity(form_root).is_ok() {
+                    if let Some(mut node) = world.get_mut::<Node>(form_root) {
+                        node.display = if form_empty {
+                            Display::None
+                        } else {
+                            Display::Flex
+                        };
+                    }
                     mount_or_reconcile_property_form(world, form_root, form_gen, form);
                 }
             });
 
-            spawn_command_extras(&mut commands, extras_root, &item, &state, &project);
+            commands.queue(move |world: &mut World| {
+                if world.get_entity(universal_root).is_err() {
+                    return;
+                }
+                match universal_view {
+                    Some(view) => {
+                        if let Some(mut node) = world.get_mut::<Node>(universal_root) {
+                            node.display = Display::Flex;
+                        }
+                        mount_live_universal_command_view(world, universal_root, view);
+                    }
+                    None => {
+                        if let Some(mut node) = world.get_mut::<Node>(universal_root) {
+                            node.display = Display::None;
+                        }
+                        world.entity_mut(universal_root).despawn_children();
+                    }
+                }
+            });
+
+            spawn_command_extras(
+                &mut commands,
+                extras_root,
+                &item,
+                &state,
+                &project,
+                has_universal_view,
+            );
             spawn_inspector_footer(
                 &mut commands,
                 footer_root,
@@ -517,6 +606,7 @@ fn spawn_command_extras(
     item: &CommandItem,
     state: &InspectorState,
     project: &EditorProject,
+    has_universal_view: bool,
 ) {
     match &item.fields {
         CommandFields::Background { .. } | CommandFields::Audio { .. } => {
@@ -849,6 +939,7 @@ fn spawn_command_extras(
                 modifiers,
                 handle_name,
                 project,
+                has_universal_view,
             );
         }
         _ => {}

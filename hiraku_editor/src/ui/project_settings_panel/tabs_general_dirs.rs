@@ -1,45 +1,22 @@
-use super::dialog::{
-    active_palette, spawn_action_chips, spawn_bool_toggle_row, spawn_choice_chips,
-    spawn_choice_row, spawn_field_label, spawn_labeled_text_row, spawn_muted_note,
-    spawn_section_card, spawn_text_input,
+use std::collections::BTreeSet;
+
+use hiraku_schema::{
+    EmptyContainerPolicy, EnumSchemaRef, NumericContract, NumericLiteral, NumericPolicy,
+    NumericRange, PluginSchemaBundle, PreviewCapability, PropertyLiteral, PropertySchema,
+    PropertySubType, PropertyUnit, QuickPickSpec, RecordSemantics, ScriptDomain,
+    StructFieldSchema, StructSchema, StructSchemaRef, UiMeta, ValueDomain,
 };
-use super::observers::{
-    on_add_char_voice_vol_clicked, on_browse_icon_clicked, on_remove_char_voice_vol_clicked,
-    quick_fill_char_voice, select_auto_voice, select_blend_space, select_canvas_preset,
-    select_deband, select_startup_script, select_tonemapping,
-};
-use super::state::{
-    MAX_STARTUP_SCRIPT_CHIPS, RemoveCharVoiceVolBtn, SettingsBoolToggle, SettingsFieldKey,
-    StartupScriptChipsContainer,
-};
+
+use super::state::SettingsTab;
 use super::*;
+use crate::ui::universal_inspector::StructInspectorSpec;
 
-pub(super) const TONEMAPPING_CHOICES: [(hiraku_engine::TonemappingMode, &str); 8] = [
-    (hiraku_engine::TonemappingMode::None, "None"),
-    (hiraku_engine::TonemappingMode::AgX, "AgX"),
-    (hiraku_engine::TonemappingMode::TonyMcMapface, "TonyMcMapface"),
-    (hiraku_engine::TonemappingMode::AcesFitted, "ACES Fitted"),
-    (hiraku_engine::TonemappingMode::BlenderFilmic, "Blender Filmic"),
-    (hiraku_engine::TonemappingMode::Reinhard, "Reinhard"),
-    (hiraku_engine::TonemappingMode::ReinhardLuminance, "Reinhard Lum"),
-    (
-        hiraku_engine::TonemappingMode::SomewhatBoringDisplayTransform,
-        "SBDT",
-    ),
-];
-pub(super) const DEBAND_CHOICES: [(Option<bool>, &str); 3] =
-    [(None, "Auto"), (Some(true), "On"), (Some(false), "Off")];
-pub(super) const AUTO_VOICE_CHOICES: [(Option<&str>, &str); 4] = [
-    (None, "Default"),
-    (Some("always"), "always"),
-    (Some("nextVoiced"), "nextVoiced"),
-    (Some("never"), "never"),
-];
+pub(super) const SETTINGS_DOC_PATH: &str = "settings.hson";
+pub(super) const CUSTOM_DRAWER_GAMEPAD_NAV: &str = "hiraku.settings.gamepad_navigation";
+pub(super) const CUSTOM_DRAWER_LOCALIZATION: &str = "hiraku.settings.localization";
+pub(super) const USER_PREFERENCES_STRUCT_ID: &str = "UserPreferencesSettings";
+pub(super) const READING_PREFERENCES_STRUCT_ID: &str = "ReadingPreferencesSettings";
 
-/// Stable segment id for a 2D/UI canvas blend space mode (`"linear"` | `"srgb"`).
-pub(super) const fn blend_space_id(mode: hiraku_engine::BlendSpace) -> &'static str {
-    mode.as_str()
-}
 /// Localized display label for a `BlendSpace` choice chip.
 pub(super) fn blend_space_label(mode: hiraku_engine::BlendSpace) -> String {
     match mode {
@@ -47,714 +24,947 @@ pub(super) fn blend_space_label(mode: hiraku_engine::BlendSpace) -> String {
         hiraku_engine::BlendSpace::Srgb => tr("project_settings.blend_space_srgb"),
     }
 }
-/// Stable segment id for a tonemapping mode.
-pub(super) fn tonemapping_id(mode: hiraku_engine::TonemappingMode) -> String {
-    format!("{mode:?}")
+
+/// Authoritative root [`StructSchemaRef`] for `"settings.hson"` from `hiraku_engine::authoring`.
+pub(super) fn settings_root_schema_ref() -> StructSchemaRef {
+    hiraku_engine::authoring::hson_document_root_schema(SETTINGS_DOC_PATH)
+        .unwrap_or_else(|| StructSchemaRef::from("ProjectSettings"))
 }
-/// Stable segment id for the tri-state deband dither option.
-pub(super) fn deband_id(value: Option<bool>) -> &'static str {
-    match value {
-        None => "auto",
-        Some(true) => "on",
-        Some(false) => "off",
+
+/// Root [`PropertyAddress`] targeting `"settings.hson"` via `TargetId::HsonRoot`.
+pub(super) fn settings_root_address() -> PropertyAddress {
+    PropertyAddress::new(
+        DocumentId::new(SETTINGS_DOC_PATH),
+        TargetId::hson_root(settings_root_schema_ref()),
+        PropertyPath::root(),
+    )
+}
+
+fn pref_prop(
+    id: &str,
+    label: &str,
+    section: &str,
+    order: i32,
+    tooltip: Option<&str>,
+    domain: ValueDomain,
+) -> PropertySchema {
+    PropertySchema {
+        id: id.to_owned(),
+        domain,
+        subtype: PropertySubType::None,
+        numeric: None,
+        empty_container_policy: EmptyContainerPolicy::Preserve,
+        meta: UiMeta {
+            label: label.to_owned(),
+            section: Some(section.to_owned()),
+            tooltip: tooltip.map(str::to_owned),
+            order,
+            preview: PreviewCapability::DebouncedReload,
+            ..UiMeta::default()
+        },
     }
 }
 
-// ---------------------------------------------------------------------------
-// Tab Builders
-// ---------------------------------------------------------------------------
+fn bounded_pref_float(
+    id: &str,
+    label: &str,
+    section: &str,
+    order: i32,
+    min: f64,
+    max: f64,
+    step: f64,
+    subtype: PropertySubType,
+    suggested: f64,
+) -> PropertySchema {
+    let mut p = pref_prop(id, label, section, order, None, ValueDomain::Float);
+    p.subtype = subtype;
+    p.numeric = Some(NumericPolicy::with_contract(
+        NumericRange {
+            soft_min: Some(min),
+            soft_max: Some(max),
+            hard_min: Some(min),
+            hard_max: Some(max),
+            step,
+            precision: Some(3),
+            unit: PropertyUnit::None,
+        },
+        NumericContract::bounded(min, max),
+    ));
+    p.meta.suggested_value = Some(PropertyLiteral::float(suggested));
+    p
+}
 
-pub(super) fn build_general_tab(
-    commands: &mut Commands,
-    parent: Entity,
-    project: &EditorProject,
-    state: &ProjectSettingsPanelState,
-    palette: &EditorPalette,
-) {
-    let meta_sec = spawn_section_card(commands, parent, "Project Metadata");
-    spawn_labeled_text_row(
-        commands,
-        meta_sec,
-        "Project Name",
-        state.doc.name.as_deref().unwrap_or(""),
-        SettingsFieldKey::Name,
-        palette,
-    );
-    spawn_labeled_text_row(
-        commands,
-        meta_sec,
-        "Project ID",
-        state.doc.id.as_deref().unwrap_or(""),
-        SettingsFieldKey::Id,
-        palette,
-    );
+fn quick_pick(label: impl Into<String>, value: PropertyLiteral) -> QuickPickSpec {
+    QuickPickSpec {
+        label: label.into(),
+        value,
+        badge: None,
+    }
+}
 
-    // Icon path + Browse Icon button
-    let icon_row = commands
-        .spawn(Node {
-            width: percent(100),
-            display: Display::Flex,
-            flex_direction: FlexDirection::Row,
-            align_items: AlignItems::Center,
-            column_gap: px(8),
-            ..default()
-        })
-        .id();
-    let icon_lbl = spawn_field_label(commands, "Icon Path", 130.0, palette);
-    let icon_inp = spawn_text_input(
-        commands,
-        state.doc.icon.as_deref().unwrap_or(""),
-        SettingsFieldKey::Icon,
-        palette,
-    );
-    let browse_btn = commands
-        .spawn_scene(bsn! {
-            @PetalsButton {
-                @caption: bsn! { @petals_caption("Import Icon...") },
-                @variant: PetalsButtonVariant::Normal,
+fn struct_field(
+    name: &str,
+    property: PropertySchema,
+    required: bool,
+    default_const: Option<PropertyLiteral>,
+) -> StructFieldSchema {
+    StructFieldSchema {
+        name: name.to_owned(),
+        property,
+        required,
+        default_const,
+    }
+}
+
+/// Builds the complete Project Settings [`PluginSchemaBundle`] anchored on
+/// `hiraku_engine::authoring::data_schema_bundle()`, enriching UI quick-picks, Tier-1 custom
+/// drawers for `gamepadNavigation` / `localization`, and structured `userPreferences` schemas.
+pub(super) fn build_project_settings_schema_bundle() -> PluginSchemaBundle {
+    let mut bundle = hiraku_engine::authoring::data_schema_bundle();
+
+    // 1. Localize `BlendSpace` variant labels while preserving canonical `"linear"` / `"srgb"` IDs.
+    if let Some(blend_enum) = bundle.enums.get_mut(&EnumSchemaRef::from("BlendSpace")) {
+        for variant in &mut blend_enum.variants {
+            if variant.name == "linear" {
+                variant.label = blend_space_label(hiraku_engine::BlendSpace::Linear);
+            } else if variant.name == "srgb" {
+                variant.label = blend_space_label(hiraku_engine::BlendSpace::Srgb);
             }
-            on(on_browse_icon_clicked)
-        })
-        .id();
-    commands
-        .entity(icon_row)
-        .add_children(&[icon_lbl, icon_inp, browse_btn]);
-    commands.entity(meta_sec).add_child(icon_row);
-
-    // Canvas size section (720p / 1080p / 2160p / Custom)
-    let res_title = tr("project_settings.canvas_resolution");
-    let res_sec = spawn_section_card(commands, parent, &res_title);
-    spawn_choice_chips(
-        commands,
-        res_sec,
-        state.canvas_preset.i18n_key(),
-        CanvasSizePreset::ALL
-            .map(|preset| (preset.i18n_key().to_string(), preset.label()))
-            .to_vec(),
-        select_canvas_preset,
-    );
-
-    if state.canvas_preset == CanvasSizePreset::Custom {
-        let custom_row = commands
-            .spawn(Node {
-                width: percent(100),
-                display: Display::Flex,
-                flex_direction: FlexDirection::Row,
-                align_items: AlignItems::Center,
-                column_gap: px(8),
-                ..default()
-            })
-            .id();
-        let w_lbl_str = tr("new_project.width");
-        let h_lbl_str = tr("new_project.height");
-        let w_lbl = spawn_field_label(commands, &w_lbl_str, 70.0, palette);
-        let w_inp = spawn_text_input(
-            commands,
-            &state.canvas_w_text,
-            SettingsFieldKey::CanvasW,
-            palette,
-        );
-        let h_lbl = spawn_field_label(commands, &h_lbl_str, 56.0, palette);
-        let h_inp = spawn_text_input(
-            commands,
-            &state.canvas_h_text,
-            SettingsFieldKey::CanvasH,
-            palette,
-        );
-        commands
-            .entity(custom_row)
-            .add_children(&[w_lbl, w_inp, h_lbl, h_inp]);
-        commands.entity(res_sec).add_child(custom_row);
+        }
     }
 
-    // Rendering (2D/UI Blend Space + optional 3D HDR & Tonemapping)
-    let render_sec = spawn_section_card(
-        commands,
-        parent,
-        "Rendering (Blend Space, HDR & Tonemapping)",
+    // 2. Ensure `GamepadNavigationSettings` includes all 6 `HirakuGamepadNavigation` fields.
+    if let Some(gp_struct) = bundle
+        .structs
+        .get_mut(&StructSchemaRef::from("GamepadNavigationSettings"))
+    {
+        if gp_struct.field("rightTriggerSkips").is_none() {
+            let prop = pref_prop(
+                "rightTriggerSkips",
+                "Right Trigger Skips",
+                "Input",
+                13,
+                Some("Allow the right trigger to activate dialogue skip mode."),
+                ValueDomain::Bool,
+            );
+            gp_struct.fields.push(struct_field(
+                "rightTriggerSkips",
+                prop,
+                false,
+                Some(PropertyLiteral::bool(false)),
+            ));
+        }
+        if gp_struct.field("cardinalNavigation").is_none() {
+            let prop = pref_prop(
+                "cardinalNavigation",
+                "Cardinal Navigation",
+                "Input",
+                13,
+                Some("Enable 2D cardinal directional UI focus movement."),
+                ValueDomain::Bool,
+            );
+            gp_struct.fields.push(struct_field(
+                "cardinalNavigation",
+                prop,
+                false,
+                Some(PropertyLiteral::bool(false)),
+            ));
+        }
+        gp_struct
+            .fields
+            .sort_by_key(|f| (f.property.meta.order, f.name.clone()));
+    }
+
+    // 3. Register `ReadingPreferencesSettings` & `UserPreferencesSettings` (`SparseMerge` +
+    //    `PruneIfEquivalentToAbsent`) so `userPreferences` edits patch float/bool/map entries
+    //    losslessly while leaving any unknown custom preference keys untouched.
+    let mut auto_voice_prop = pref_prop(
+        "autoVoice",
+        "Auto Voice Mode",
+        "Reading",
+        20,
+        Some("Voice playback policy during auto-advance (`always`, `nextVoiced`, or `never`)."),
+        ValueDomain::String,
     );
-    let blend_label = tr("project_settings.blend_space");
-    let blend_row = spawn_choice_row(commands, render_sec, &blend_label, palette);
-    spawn_choice_chips(
-        commands,
-        blend_row,
-        blend_space_id(state.doc.blend_space),
-        hiraku_engine::BlendSpace::ALL
-            .into_iter()
-            .map(|mode| (blend_space_id(mode).to_string(), blend_space_label(mode)))
-            .collect(),
-        select_blend_space,
-    );
-    spawn_bool_toggle_row(
-        commands,
-        render_sec,
-        "hdr (16-bit float 3D pipeline)",
-        state.doc.rendering.hdr,
-        SettingsBoolToggle::RenderingHdr,
-        palette,
-    );
-    let tm_row = spawn_choice_row(commands, render_sec, "Tonemapping", palette);
-    spawn_choice_chips(
-        commands,
-        tm_row,
-        &tonemapping_id(state.doc.rendering.tonemapping),
-        TONEMAPPING_CHOICES
-            .iter()
-            .map(|(mode, label)| (tonemapping_id(*mode), label.to_string()))
-            .collect(),
-        select_tonemapping,
+    auto_voice_prop.meta.quick_picks = vec![
+        quick_pick("always", PropertyLiteral::string("always")),
+        quick_pick("nextVoiced", PropertyLiteral::string("nextVoiced")),
+        quick_pick("never", PropertyLiteral::string("never")),
+    ];
+
+    let reading_id = StructSchemaRef::from(READING_PREFERENCES_STRUCT_ID);
+    bundle.structs.insert(
+        reading_id.clone(),
+        StructSchema {
+            id: reading_id.clone(),
+            public_name: READING_PREFERENCES_STRUCT_ID.into(),
+            domain: ScriptDomain::Data,
+            module: Some("settings".into()),
+            doc: Some("Default reading & skip preferences under `userPreferences.reading`.".into()),
+            semantics: RecordSemantics::SparseMerge,
+            empty_container_policy: EmptyContainerPolicy::PruneIfEquivalentToAbsent,
+            fields: vec![
+                struct_field(
+                    "skipTimeScale",
+                    bounded_pref_float(
+                        "skipTimeScale",
+                        "Skip Time Scale",
+                        "Reading",
+                        10,
+                        0.0,
+                        1.0,
+                        0.01,
+                        PropertySubType::Factor,
+                        0.1,
+                    ),
+                    false,
+                    None,
+                ),
+                struct_field(
+                    "highlightRead",
+                    pref_prop(
+                        "highlightRead",
+                        "Highlight Read Text",
+                        "Reading",
+                        12,
+                        None,
+                        ValueDomain::Bool,
+                    ),
+                    false,
+                    Some(PropertyLiteral::bool(false)),
+                ),
+                struct_field(
+                    "skipUnread",
+                    pref_prop(
+                        "skipUnread",
+                        "Skip Unread Text",
+                        "Reading",
+                        14,
+                        None,
+                        ValueDomain::Bool,
+                    ),
+                    false,
+                    Some(PropertyLiteral::bool(false)),
+                ),
+                struct_field(
+                    "skipAfterChoice",
+                    pref_prop(
+                        "skipAfterChoice",
+                        "Continue Skip After Choice",
+                        "Reading",
+                        16,
+                        None,
+                        ValueDomain::Bool,
+                    ),
+                    false,
+                    Some(PropertyLiteral::bool(false)),
+                ),
+                struct_field(
+                    "autoAfterChoice",
+                    pref_prop(
+                        "autoAfterChoice",
+                        "Continue Auto After Choice",
+                        "Reading",
+                        18,
+                        None,
+                        ValueDomain::Bool,
+                    ),
+                    false,
+                    Some(PropertyLiteral::bool(true)),
+                ),
+                struct_field("autoVoice", auto_voice_prop, false, None),
+            ],
+        },
     );
 
-    let dither_row = spawn_choice_row(commands, render_sec, "Deband Dither", palette);
-    spawn_choice_chips(
-        commands,
-        dither_row,
-        deband_id(state.doc.rendering.deband_dither),
-        DEBAND_CHOICES
-            .iter()
-            .map(|(value, label)| (deband_id(*value).to_string(), label.to_string()))
-            .collect(),
-        select_deband,
+    let mut reading_container_prop = pref_prop(
+        "reading",
+        "Reading Defaults",
+        "Text Pacing & Reading",
+        30,
+        None,
+        ValueDomain::Struct(reading_id),
+    );
+    reading_container_prop.empty_container_policy =
+        EmptyContainerPolicy::PruneIfEquivalentToAbsent;
+
+    let mut char_vol_val = bounded_pref_float(
+        "volume",
+        "Volume",
+        "Character Voice Volumes",
+        10,
+        0.0,
+        1.0,
+        0.01,
+        PropertySubType::Factor,
+        1.0,
+    );
+    char_vol_val.meta.suggested_value = Some(PropertyLiteral::float(1.0));
+    let mut char_voice_vols_prop = pref_prop(
+        "characterVoiceVolumes",
+        "Per-Character Voice Volumes",
+        "Character Voice Volumes",
+        10,
+        Some("Per-character voice volume overrides (`0.0..=1.0`)."),
+        ValueDomain::Map {
+            key_subtype: PropertySubType::None,
+            value: Box::new(char_vol_val),
+        },
+    );
+    char_voice_vols_prop.empty_container_policy = EmptyContainerPolicy::PruneIfEquivalentToAbsent;
+
+    let user_prefs_id = StructSchemaRef::from(USER_PREFERENCES_STRUCT_ID);
+    bundle.structs.insert(
+        user_prefs_id.clone(),
+        StructSchema {
+            id: user_prefs_id.clone(),
+            public_name: USER_PREFERENCES_STRUCT_ID.into(),
+            domain: ScriptDomain::Data,
+            module: Some("settings".into()),
+            doc: Some("Default player preferences under `userPreferences` in `settings.hson`.".into()),
+            semantics: RecordSemantics::SparseMerge,
+            empty_container_policy: EmptyContainerPolicy::PruneIfEquivalentToAbsent,
+            fields: vec![
+                struct_field(
+                    "masterVolume",
+                    bounded_pref_float(
+                        "masterVolume",
+                        "Master Volume",
+                        "Audio Volumes",
+                        10,
+                        0.0,
+                        1.0,
+                        0.01,
+                        PropertySubType::Factor,
+                        1.0,
+                    ),
+                    false,
+                    Some(PropertyLiteral::float(1.0)),
+                ),
+                struct_field(
+                    "bgmVolume",
+                    bounded_pref_float(
+                        "bgmVolume",
+                        "BGM Volume",
+                        "Audio Volumes",
+                        12,
+                        0.0,
+                        1.0,
+                        0.01,
+                        PropertySubType::Factor,
+                        0.8,
+                    ),
+                    false,
+                    Some(PropertyLiteral::float(1.0)),
+                ),
+                struct_field(
+                    "voiceVolume",
+                    bounded_pref_float(
+                        "voiceVolume",
+                        "Voice Volume",
+                        "Audio Volumes",
+                        14,
+                        0.0,
+                        1.0,
+                        0.01,
+                        PropertySubType::Factor,
+                        1.0,
+                    ),
+                    false,
+                    Some(PropertyLiteral::float(1.0)),
+                ),
+                struct_field(
+                    "sfxVolume",
+                    bounded_pref_float(
+                        "sfxVolume",
+                        "SFX Volume",
+                        "Audio Volumes",
+                        16,
+                        0.0,
+                        1.0,
+                        0.01,
+                        PropertySubType::Factor,
+                        1.0,
+                    ),
+                    false,
+                    Some(PropertyLiteral::float(1.0)),
+                ),
+                struct_field(
+                    "movieVolume",
+                    bounded_pref_float(
+                        "movieVolume",
+                        "Movie Volume",
+                        "Audio Volumes",
+                        18,
+                        0.0,
+                        1.0,
+                        0.01,
+                        PropertySubType::Factor,
+                        1.0,
+                    ),
+                    false,
+                    Some(PropertyLiteral::float(1.0)),
+                ),
+                struct_field(
+                    "guideVolume",
+                    bounded_pref_float(
+                        "guideVolume",
+                        "Guide Volume",
+                        "Audio Volumes",
+                        20,
+                        0.0,
+                        1.0,
+                        0.01,
+                        PropertySubType::Factor,
+                        1.0,
+                    ),
+                    false,
+                    Some(PropertyLiteral::float(1.0)),
+                ),
+                struct_field(
+                    "duckBgm",
+                    pref_prop(
+                        "duckBgm",
+                        "Duck BGM During Voice",
+                        "Audio Volumes",
+                        22,
+                        None,
+                        ValueDomain::Bool,
+                    ),
+                    false,
+                    Some(PropertyLiteral::bool(false)),
+                ),
+                struct_field(
+                    "duckBgmLevel",
+                    bounded_pref_float(
+                        "duckBgmLevel",
+                        "Duck BGM Level",
+                        "Audio Volumes",
+                        24,
+                        0.0,
+                        1.0,
+                        0.01,
+                        PropertySubType::Factor,
+                        0.45,
+                    ),
+                    false,
+                    Some(PropertyLiteral::float(0.5)),
+                ),
+                struct_field(
+                    "masterMuted",
+                    pref_prop(
+                        "masterMuted",
+                        "Master Muted",
+                        "Channel Mutes & Display",
+                        10,
+                        None,
+                        ValueDomain::Bool,
+                    ),
+                    false,
+                    Some(PropertyLiteral::bool(false)),
+                ),
+                struct_field(
+                    "bgmMuted",
+                    pref_prop(
+                        "bgmMuted",
+                        "BGM Muted",
+                        "Channel Mutes & Display",
+                        12,
+                        None,
+                        ValueDomain::Bool,
+                    ),
+                    false,
+                    Some(PropertyLiteral::bool(false)),
+                ),
+                struct_field(
+                    "voiceMuted",
+                    pref_prop(
+                        "voiceMuted",
+                        "Voice Muted",
+                        "Channel Mutes & Display",
+                        14,
+                        None,
+                        ValueDomain::Bool,
+                    ),
+                    false,
+                    Some(PropertyLiteral::bool(false)),
+                ),
+                struct_field(
+                    "sfxMuted",
+                    pref_prop(
+                        "sfxMuted",
+                        "SFX Muted",
+                        "Channel Mutes & Display",
+                        16,
+                        None,
+                        ValueDomain::Bool,
+                    ),
+                    false,
+                    Some(PropertyLiteral::bool(false)),
+                ),
+                struct_field(
+                    "movieMuted",
+                    pref_prop(
+                        "movieMuted",
+                        "Movie Muted",
+                        "Channel Mutes & Display",
+                        18,
+                        None,
+                        ValueDomain::Bool,
+                    ),
+                    false,
+                    Some(PropertyLiteral::bool(false)),
+                ),
+                struct_field(
+                    "guideMuted",
+                    pref_prop(
+                        "guideMuted",
+                        "Guide Muted",
+                        "Channel Mutes & Display",
+                        20,
+                        None,
+                        ValueDomain::Bool,
+                    ),
+                    false,
+                    Some(PropertyLiteral::bool(false)),
+                ),
+                struct_field(
+                    "screenEffects",
+                    pref_prop(
+                        "screenEffects",
+                        "Screen Effects",
+                        "Channel Mutes & Display",
+                        22,
+                        None,
+                        ValueDomain::Bool,
+                    ),
+                    false,
+                    Some(PropertyLiteral::bool(true)),
+                ),
+                struct_field(
+                    "fullscreen",
+                    pref_prop(
+                        "fullscreen",
+                        "Fullscreen",
+                        "Channel Mutes & Display",
+                        24,
+                        None,
+                        ValueDomain::Bool,
+                    ),
+                    false,
+                    Some(PropertyLiteral::bool(false)),
+                ),
+                struct_field(
+                    "textInterval",
+                    bounded_pref_float(
+                        "textInterval",
+                        "Text Interval (sec/char)",
+                        "Text Pacing & Reading",
+                        10,
+                        0.0,
+                        10.0,
+                        0.005,
+                        PropertySubType::None,
+                        0.03,
+                    ),
+                    false,
+                    Some(PropertyLiteral::float(0.03)),
+                ),
+                struct_field(
+                    "autoDelay",
+                    bounded_pref_float(
+                        "autoDelay",
+                        "Auto Advance Delay (sec)",
+                        "Text Pacing & Reading",
+                        12,
+                        0.0,
+                        10.0,
+                        0.1,
+                        PropertySubType::None,
+                        1.5,
+                    ),
+                    false,
+                    Some(PropertyLiteral::float(1.5)),
+                ),
+                struct_field(
+                    "storyDurationScale",
+                    bounded_pref_float(
+                        "storyDurationScale",
+                        "Story Duration Scale",
+                        "Text Pacing & Reading",
+                        14,
+                        0.0,
+                        2.0,
+                        0.05,
+                        PropertySubType::Multiplier,
+                        1.0,
+                    ),
+                    false,
+                    Some(PropertyLiteral::float(1.0)),
+                ),
+                struct_field(
+                    "voiceSpeed",
+                    bounded_pref_float(
+                        "voiceSpeed",
+                        "Voice Speed",
+                        "Text Pacing & Reading",
+                        16,
+                        1.0,
+                        3.0,
+                        0.05,
+                        PropertySubType::Multiplier,
+                        1.0,
+                    ),
+                    false,
+                    Some(PropertyLiteral::float(1.0)),
+                ),
+                struct_field(
+                    "syncVoiceSpeed",
+                    pref_prop(
+                        "syncVoiceSpeed",
+                        "Sync Voice Speed",
+                        "Text Pacing & Reading",
+                        18,
+                        None,
+                        ValueDomain::Bool,
+                    ),
+                    false,
+                    Some(PropertyLiteral::bool(false)),
+                ),
+                struct_field(
+                    "cutVoiceOnAdvance",
+                    pref_prop(
+                        "cutVoiceOnAdvance",
+                        "Cut Voice On Advance",
+                        "Text Pacing & Reading",
+                        20,
+                        None,
+                        ValueDomain::Bool,
+                    ),
+                    false,
+                    Some(PropertyLiteral::bool(false)),
+                ),
+                struct_field("reading", reading_container_prop, false, None),
+                struct_field("characterVoiceVolumes", char_voice_vols_prop, false, None),
+            ],
+        },
     );
 
-    // Startup script picker (any non-UI script, including nested subfolders)
-    let startup_sec = spawn_section_card(commands, parent, "Startup Script (Any Story Script or Subfolder)");
-    let current_startup = state.doc.effective_startup().unwrap_or("");
-    spawn_labeled_text_row(
-        commands,
-        startup_sec,
-        "Startup Path",
-        current_startup,
-        SettingsFieldKey::Startup,
-        palette,
-    );
-    spawn_labeled_text_row(
-        commands,
-        startup_sec,
-        "Filter Scripts",
-        &state.startup_filter,
-        SettingsFieldKey::StartupFilter,
-        palette,
-    );
+    // 4. Refine root `ProjectSettings` UI metadata while preserving authoritative engine schemas.
+    let root_ref = settings_root_schema_ref();
+    if let Some(root_struct) = bundle.structs.get_mut(&root_ref) {
+        for f in &mut root_struct.fields {
+            match f.name.as_str() {
+                "canvasSize" => {
+                    f.property.meta.label = tr("project_settings.canvas_resolution");
+                    f.property.meta.quick_picks = CanvasSizePreset::ALL
+                        .into_iter()
+                        .filter_map(|preset| {
+                            let (w, h) = preset.dimensions()?;
+                            Some(quick_pick(
+                                preset.label(),
+                                PropertyLiteral::Vector(vec![
+                                    NumericLiteral::UInt(u64::from(w)),
+                                    NumericLiteral::UInt(u64::from(h)),
+                                ]),
+                            ))
+                        })
+                        .collect();
+                }
+                "blendSpace" => {
+                    f.property.meta.label = tr("project_settings.blend_space");
+                }
+                "gamepadNavigation" => {
+                    f.property.meta.custom_drawer = Some(CUSTOM_DRAWER_GAMEPAD_NAV.into());
+                }
+                "localization" => {
+                    f.property.meta.custom_drawer = Some(CUSTOM_DRAWER_LOCALIZATION.into());
+                }
+                "userPreferences" => {
+                    f.property.domain = ValueDomain::Struct(user_prefs_id.clone());
+                    f.property.empty_container_policy =
+                        EmptyContainerPolicy::PruneIfEquivalentToAbsent;
+                }
+                _ => {}
+            }
+        }
+        if root_struct.field("backgroundsDir").is_none() {
+            let prop = pref_prop(
+                "backgroundsDir",
+                "Backgrounds Directory (Legacy)",
+                "Directories",
+                103,
+                Some("Optional legacy backgrounds directory override."),
+                ValueDomain::String,
+            );
+            root_struct
+                .fields
+                .push(struct_field("backgroundsDir", prop, false, None));
+        }
+    }
 
-    let chips_row = commands
-        .spawn((
-            Node {
-                width: percent(100),
-                display: Display::Flex,
-                flex_direction: FlexDirection::Row,
-                flex_wrap: FlexWrap::Wrap,
-                column_gap: px(5),
-                row_gap: px(5),
-                ..default()
-            },
-            StartupScriptChipsContainer,
-        ))
-        .id();
-    populate_startup_script_chips(
-        commands,
-        chips_row,
-        project,
-        current_startup,
-        &state.startup_filter,
-        palette,
-    );
-    commands.entity(startup_sec).add_child(chips_row);
+    bundle
 }
 
-fn populate_startup_script_chips(
-    commands: &mut Commands,
-    chips_row: Entity,
+fn tab_field_names(tab: SettingsTab) -> &'static [&'static str] {
+    match tab {
+        SettingsTab::General => &[
+            "name",
+            "id",
+            "icon",
+            "canvasSize",
+            "blendSpace",
+            "rendering",
+            "startup",
+            "boot",
+        ],
+        SettingsTab::Directories => &[
+            "texturesDir",
+            "charactersDir",
+            "backgroundsDir",
+            "bgmDir",
+            "soundeffectsDir",
+            "voiceDir",
+            "moviesDir",
+            "effectsDir",
+            "resRoot",
+            "fonts",
+        ],
+        SettingsTab::InputPrinter => &["keyboardFocus", "gamepadNavigation", "printer"],
+        SettingsTab::Localization => &["localization"],
+        SettingsTab::Preferences => &["userPreferences"],
+    }
+}
+
+/// Builds the active tab's [`StructInspectorSpec`] directly from `state.session` and `project`.
+pub(super) fn build_active_tab_inspector_spec(
     project: &EditorProject,
-    current_startup: &str,
-    filter: &str,
-    palette: &EditorPalette,
-) {
-    let needle = filter.trim().to_ascii_lowercase();
-    let mut options = Vec::new();
-    let mut hidden = 0usize;
-    for (path, doc) in &project.documents {
-        if doc.is_ui_script {
-            continue;
-        }
-        if !needle.is_empty() && !path.to_ascii_lowercase().contains(&needle) {
-            continue;
-        }
-        if options.len() >= MAX_STARTUP_SCRIPT_CHIPS {
-            hidden += 1;
-            continue;
-        }
-        options.push((path.clone(), path.clone()));
-    }
-    spawn_choice_chips(
-        commands,
-        chips_row,
-        current_startup,
-        options,
-        select_startup_script,
-    );
-    if hidden > 0 {
-        let note = spawn_muted_note(
-            commands,
-            &format!("+{hidden} more scripts — use Filter Scripts above to narrow"),
-            palette,
+    state: &mut ProjectSettingsPanelState,
+) -> StructInspectorSpec {
+    let root_addr = settings_root_address();
+
+    if state.active_tab == SettingsTab::Preferences
+        && let Some(prefs_schema) = state
+            .session
+            .resolve_struct_schema(&StructSchemaRef::from(USER_PREFERENCES_STRUCT_ID))
+            .cloned()
+    {
+        let prefs_addr = root_addr.child(PathSegment::Field("userPreferences".into()));
+        return build_struct_inspector_spec(
+            project,
+            &mut state.session,
+            prefs_addr,
+            &prefs_schema,
+            false,
         );
-        commands.entity(chips_row).add_child(note);
     }
+
+    let root_ref = settings_root_schema_ref();
+    let mut tab_schema = state
+        .session
+        .resolve_struct_schema(&root_ref)
+        .cloned()
+        .unwrap_or_else(|| StructSchema {
+            id: root_ref,
+            public_name: "ProjectSettings".into(),
+            domain: ScriptDomain::Data,
+            module: Some("settings".into()),
+            doc: None,
+            semantics: RecordSemantics::Complete,
+            empty_container_policy: EmptyContainerPolicy::Preserve,
+            fields: Vec::new(),
+        });
+
+    let allowed = tab_field_names(state.active_tab);
+    tab_schema
+        .fields
+        .retain(|field| allowed.contains(&field.name.as_str()));
+
+    let mut spec = build_struct_inspector_spec(
+        project,
+        &mut state.session,
+        root_addr.clone(),
+        &tab_schema,
+        false,
+    );
+
+    // Populate true HSON child rows for our Tier-1 custom drawers (`gamepadNavigation` & `localization`).
+    for section in &mut spec.form.sections {
+        for row in &mut section.rows {
+            if row.schema.id == "gamepadNavigation" {
+                populate_gamepad_custom_child_rows(project, &mut state.session, row);
+            } else if row.schema.id == "localization" {
+                populate_localization_custom_child_rows(project, &mut state.session, row);
+            }
+        }
+    }
+
+    spec
 }
 
-pub(super) fn rebuild_startup_script_chips_on_filter(
-    project: Res<EditorProject>,
-    theme: Option<Res<ThemeManager>>,
-    mut state: ResMut<ProjectSettingsPanelState>,
-    q_chips_container: Query<Entity, With<StartupScriptChipsContainer>>,
-    mut redraw: MessageWriter<RequestRedraw>,
-    mut commands: Commands,
+fn populate_gamepad_custom_child_rows(
+    project: &EditorProject,
+    session: &mut PropertySession,
+    gp_row: &mut UniversalRowSpec,
 ) {
-    if !state.open || !state.startup_chips_dirty {
+    gp_row.child_rows.clear();
+    if !matches!(
+        gp_row.snapshot.value.effective_literal(),
+        Some(PropertyLiteral::Record(_))
+    ) {
         return;
     }
-    state.startup_chips_dirty = false;
-    if let Ok(container) = q_chips_container.single() {
-        let palette = active_palette(theme.as_deref());
-        commands.entity(container).despawn_children();
-        let current_startup = state.doc.effective_startup().unwrap_or("").to_string();
-        populate_startup_script_chips(
-            &mut commands,
-            container,
-            &project,
-            &current_startup,
-            &state.startup_filter,
-            &palette,
-        );
-        redraw.write(RequestRedraw);
+    let Some(gp_struct) = session
+        .resolve_struct_schema(&StructSchemaRef::from("GamepadNavigationSettings"))
+        .cloned()
+    else {
+        return;
+    };
+    for field in &gp_struct.fields {
+        let child_addr = gp_row.address.child(PathSegment::Field(field.name.clone()));
+        gp_row.child_rows.push(UniversalRowSpec::from_session(
+            project,
+            session,
+            child_addr,
+            field.property.clone(),
+        ));
     }
 }
 
-pub(super) fn build_directories_tab(
-    commands: &mut Commands,
-    parent: Entity,
-    state: &ProjectSettingsPanelState,
-    palette: &EditorPalette,
-) {
-    let sec = spawn_section_card(commands, parent, "Asset Directory Overrides (leave blank for engine default)");
-    let rows: &[(&str, Option<&str>, SettingsFieldKey)] = &[
-        (
-            "texturesDir (textures)",
-            state.doc.textures_dir.as_deref(),
-            SettingsFieldKey::TexturesDir,
-        ),
-        (
-            "charactersDir (characters)",
-            state.doc.characters_dir.as_deref(),
-            SettingsFieldKey::CharactersDir,
-        ),
-        (
-            "backgroundsDir (legacy)",
-            state.doc.backgrounds_dir.as_deref(),
-            SettingsFieldKey::BackgroundsDir,
-        ),
-        (
-            "bgmDir (bgm)",
-            state.doc.bgm_dir.as_deref(),
-            SettingsFieldKey::BgmDir,
-        ),
-        (
-            "soundeffectsDir (soundeffects)",
-            state.doc.soundeffects_dir.as_deref(),
-            SettingsFieldKey::SoundeffectsDir,
-        ),
-        (
-            "voiceDir (voice)",
-            state.doc.voice_dir.as_deref(),
-            SettingsFieldKey::VoiceDir,
-        ),
-        (
-            "moviesDir (movies)",
-            state.doc.movies_dir.as_deref(),
-            SettingsFieldKey::MoviesDir,
-        ),
-        (
-            "resRoot (optional)",
-            state.doc.res_root.as_deref(),
-            SettingsFieldKey::ResRoot,
-        ),
-        (
-            "fonts.path (fonts)",
-            state.doc.fonts_path.as_deref(),
-            SettingsFieldKey::FontsPath,
-        ),
-    ];
-    for (label, val, key) in rows {
-        spawn_labeled_text_row(
-            commands,
-            sec,
-            label,
-            val.unwrap_or(""),
-            key.clone(),
-            palette,
-        );
-    }
-}
-
-pub(super) fn build_preferences_tab(
-    commands: &mut Commands,
-    parent: Entity,
+fn populate_localization_custom_child_rows(
     project: &EditorProject,
-    state: &ProjectSettingsPanelState,
-    palette: &EditorPalette,
+    session: &mut PropertySession,
+    loc_row: &mut UniversalRowSpec,
 ) {
-    let p = &state.doc.user_preferences;
+    loc_row.child_rows.clear();
+    if loc_row.snapshot.presence != Presence::Explicit
+        || !matches!(
+            loc_row.snapshot.value.effective_literal(),
+            Some(PropertyLiteral::Record(_))
+        )
+    {
+        return;
+    }
+    let Some(loc_struct) = session
+        .resolve_struct_schema(&StructSchemaRef::from("LocalizationSettings"))
+        .cloned()
+    else {
+        return;
+    };
 
-    let vol_sec = spawn_section_card(commands, parent, "Default Audio Volumes (0.0 - 1.0, blank = default)");
-    spawn_labeled_text_row(
-        commands,
-        vol_sec,
-        "masterVolume",
-        &state.pref_master_vol,
-        SettingsFieldKey::PrefMasterVol,
-        palette,
-    );
-    spawn_labeled_text_row(
-        commands,
-        vol_sec,
-        "bgmVolume",
-        &state.pref_bgm_vol,
-        SettingsFieldKey::PrefBgmVol,
-        palette,
-    );
-    spawn_labeled_text_row(
-        commands,
-        vol_sec,
-        "voiceVolume",
-        &state.pref_voice_vol,
-        SettingsFieldKey::PrefVoiceVol,
-        palette,
-    );
-    spawn_labeled_text_row(
-        commands,
-        vol_sec,
-        "sfxVolume",
-        &state.pref_sfx_vol,
-        SettingsFieldKey::PrefSfxVol,
-        palette,
-    );
-    spawn_labeled_text_row(
-        commands,
-        vol_sec,
-        "movieVolume",
-        &state.pref_movie_vol,
-        SettingsFieldKey::PrefMovieVol,
-        palette,
-    );
-    spawn_labeled_text_row(
-        commands,
-        vol_sec,
-        "guideVolume",
-        &state.pref_guide_vol,
-        SettingsFieldKey::PrefGuideVol,
-        palette,
-    );
-    spawn_bool_toggle_row(
-        commands,
-        vol_sec,
-        "duckBgm (Duck BGM during voice playback)",
-        p.duck_bgm.unwrap_or(false),
-        SettingsBoolToggle::PrefDuckBgm,
-        palette,
-    );
-    spawn_labeled_text_row(
-        commands,
-        vol_sec,
-        "duckBgmLevel (0.0 - 1.0)",
-        &state.pref_duck_bgm_level,
-        SettingsFieldKey::PrefDuckBgmLevel,
-        palette,
-    );
-
-    // Default Mute toggles
-    let mute_sec = spawn_section_card(commands, parent, "Default Channel Mutes & Display");
-    spawn_bool_toggle_row(
-        commands,
-        mute_sec,
-        "masterMuted",
-        p.master_muted.unwrap_or(false),
-        SettingsBoolToggle::PrefMasterMuted,
-        palette,
-    );
-    spawn_bool_toggle_row(
-        commands,
-        mute_sec,
-        "bgmMuted",
-        p.bgm_muted.unwrap_or(false),
-        SettingsBoolToggle::PrefBgmMuted,
-        palette,
-    );
-    spawn_bool_toggle_row(
-        commands,
-        mute_sec,
-        "voiceMuted",
-        p.voice_muted.unwrap_or(false),
-        SettingsBoolToggle::PrefVoiceMuted,
-        palette,
-    );
-    spawn_bool_toggle_row(
-        commands,
-        mute_sec,
-        "sfxMuted",
-        p.sfx_muted.unwrap_or(false),
-        SettingsBoolToggle::PrefSfxMuted,
-        palette,
-    );
-    spawn_bool_toggle_row(
-        commands,
-        mute_sec,
-        "movieMuted",
-        p.movie_muted.unwrap_or(false),
-        SettingsBoolToggle::PrefMovieMuted,
-        palette,
-    );
-    spawn_bool_toggle_row(
-        commands,
-        mute_sec,
-        "guideMuted",
-        p.guide_muted.unwrap_or(false),
-        SettingsBoolToggle::PrefGuideMuted,
-        palette,
-    );
-    spawn_bool_toggle_row(
-        commands,
-        mute_sec,
-        "screenEffects",
-        p.screen_effects.unwrap_or(true),
-        SettingsBoolToggle::PrefScreenEffects,
-        palette,
-    );
-    spawn_bool_toggle_row(
-        commands,
-        mute_sec,
-        "fullscreen",
-        p.fullscreen.unwrap_or(false),
-        SettingsBoolToggle::PrefFullscreen,
-        palette,
-    );
-
-    // Pacing & Reading preferences
-    let pace_sec = spawn_section_card(commands, parent, "Text Pacing & Reading Defaults");
-    spawn_labeled_text_row(
-        commands,
-        pace_sec,
-        "textInterval (sec/char, 0..10)",
-        &state.pref_text_interval,
-        SettingsFieldKey::PrefTextInterval,
-        palette,
-    );
-    spawn_labeled_text_row(
-        commands,
-        pace_sec,
-        "autoDelay (sec, 0..10)",
-        &state.pref_auto_delay,
-        SettingsFieldKey::PrefAutoDelay,
-        palette,
-    );
-    spawn_labeled_text_row(
-        commands,
-        pace_sec,
-        "storyDurationScale (0..2)",
-        &state.pref_story_duration_scale,
-        SettingsFieldKey::PrefStoryDurationScale,
-        palette,
-    );
-    spawn_labeled_text_row(
-        commands,
-        pace_sec,
-        "voiceSpeed (1..3)",
-        &state.pref_voice_speed,
-        SettingsFieldKey::PrefVoiceSpeed,
-        palette,
-    );
-    spawn_bool_toggle_row(
-        commands,
-        pace_sec,
-        "syncVoiceSpeed",
-        p.sync_voice_speed.unwrap_or(false),
-        SettingsBoolToggle::PrefSyncVoiceSpeed,
-        palette,
-    );
-    spawn_bool_toggle_row(
-        commands,
-        pace_sec,
-        "cutVoiceOnAdvance",
-        p.cut_voice_on_advance.unwrap_or(false),
-        SettingsBoolToggle::PrefCutVoiceOnAdvance,
-        palette,
-    );
-    spawn_labeled_text_row(
-        commands,
-        pace_sec,
-        "reading.skipTimeScale (0..1)",
-        &state.pref_skip_time_scale,
-        SettingsFieldKey::PrefSkipTimeScale,
-        palette,
-    );
-    spawn_bool_toggle_row(
-        commands,
-        pace_sec,
-        "reading.highlightRead",
-        p.reading.highlight_read.unwrap_or(false),
-        SettingsBoolToggle::PrefHighlightRead,
-        palette,
-    );
-    spawn_bool_toggle_row(
-        commands,
-        pace_sec,
-        "reading.skipUnread",
-        p.reading.skip_unread.unwrap_or(false),
-        SettingsBoolToggle::PrefSkipUnread,
-        palette,
-    );
-    spawn_bool_toggle_row(
-        commands,
-        pace_sec,
-        "reading.skipAfterChoice",
-        p.reading.skip_after_choice.unwrap_or(false),
-        SettingsBoolToggle::PrefSkipAfterChoice,
-        palette,
-    );
-    spawn_bool_toggle_row(
-        commands,
-        pace_sec,
-        "reading.autoAfterChoice",
-        p.reading.auto_after_choice.unwrap_or(true),
-        SettingsBoolToggle::PrefAutoAfterChoice,
-        palette,
-    );
-
-    // reading.autoVoice selector
-    let av_row = spawn_choice_row(commands, pace_sec, "reading.autoVoice", palette);
-    spawn_choice_chips(
-        commands,
-        av_row,
-        p.reading.auto_voice.as_deref().unwrap_or(""),
-        AUTO_VOICE_CHOICES
-            .iter()
-            .map(|(value, label)| (value.unwrap_or("").to_string(), label.to_string()))
-            .collect(),
-        select_auto_voice,
-    );
-
-    // characterVoiceVolumes section
-    let cv_sec = spawn_section_card(commands, parent, "Character Voice Volumes (characterVoiceVolumes)");
-    if p.character_voice_volumes.is_empty() {
-        let note = spawn_muted_note(
-            commands,
-            "No per-character voice volume overrides configured yet.",
-            palette,
-        );
-        commands.entity(cv_sec).add_child(note);
-    } else {
-        for (char_id, vol) in &p.character_voice_volumes {
-            let row = commands
-                .spawn(Node {
-                    width: percent(100),
-                    display: Display::Flex,
-                    flex_direction: FlexDirection::Row,
-                    align_items: AlignItems::Center,
-                    column_gap: px(8),
-                    ..default()
-                })
-                .id();
-            let lbl = spawn_field_label(commands, char_id, 160.0, palette);
-            let inp = spawn_text_input(
-                commands,
-                &format!("{vol}"),
-                SettingsFieldKey::CharVoiceVol(char_id.clone()),
-                palette,
-            );
-            let rm_btn = commands
-                .spawn_scene(bsn! {
-                    @PetalsToolButton {
-                        @caption: bsn! { @{icons::button_icon(Icon::Trash2, 12.0)} },
-                        @variant: PetalsButtonVariant::Plain,
-                    }
-                    Tooltip("Remove Character Volume Override")
-                })
-                .insert(RemoveCharVoiceVolBtn(char_id.clone()))
-                .observe(on_remove_char_voice_vol_clicked)
-                .id();
-            commands.entity(row).add_children(&[lbl, inp, rm_btn]);
-            commands.entity(cv_sec).add_child(row);
+    // Extract currently declared language IDs so `original` gets one-click quick picks and
+    // `+ Add Item` on `languages` receives a guaranteed unique non-empty default language ID.
+    let mut declared_ids: Vec<String> = Vec::new();
+    if let Some(PropertyLiteral::Record(map)) = loc_row.snapshot.value.effective_literal()
+        && let Some(PropertyLiteral::List(items)) = map.get("languages")
+    {
+        for item in items {
+            if let PropertyLiteral::Record(lm) = item
+                && let Some(PropertyLiteral::String(id)) = lm.get("id")
+                && !id.trim().is_empty()
+            {
+                declared_ids.push(id.clone());
+            }
         }
     }
+    let next_lang_seed = synthesize_next_unique_language_record(&declared_ids);
 
-    // Add character voice volume row
-    let add_cv_row = commands
-        .spawn(Node {
-            width: percent(100),
-            display: Display::Flex,
-            flex_direction: FlexDirection::Row,
-            align_items: AlignItems::Center,
-            column_gap: px(6),
-            ..default()
-        })
-        .id();
-    let new_ch_inp = spawn_text_input(
-        commands,
-        &state.new_char_voice_id,
-        SettingsFieldKey::NewCharVoiceId,
-        palette,
-    );
-    let new_vol_inp = spawn_text_input(
-        commands,
-        &state.new_char_voice_vol,
-        SettingsFieldKey::NewCharVoiceVol,
-        palette,
-    );
-    let add_cv_btn = commands
-        .spawn_scene(bsn! {
-            @PetalsButton {
-                @caption: bsn! { @petals_caption("+ Add") },
-                @variant: PetalsButtonVariant::Normal,
+    for field in &loc_struct.fields {
+        let mut prop = field.property.clone();
+        if field.name == "original" && !declared_ids.is_empty() {
+            prop.meta.quick_picks = declared_ids
+                .iter()
+                .map(|id| quick_pick(id.clone(), PropertyLiteral::string(id.clone())))
+                .collect();
+        } else if field.name == "languages"
+            && let ValueDomain::List { item, .. } = &mut prop.domain
+        {
+            item.meta.suggested_value = Some(next_lang_seed.clone());
+        }
+        let child_addr = loc_row.address.child(PathSegment::Field(field.name.clone()));
+        loc_row.child_rows.push(UniversalRowSpec::from_session(
+            project,
+            session,
+            child_addr,
+            prop,
+        ));
+    }
+}
+
+fn synthesize_next_unique_language_record(existing_ids: &[String]) -> PropertyLiteral {
+    let used: BTreeSet<&str> = existing_ids.iter().map(String::as_str).collect();
+    let candidates = [
+        ("en", "English"),
+        ("ja", "Japanese"),
+        ("zh-CN", "Simplified Chinese"),
+        ("zh-TW", "Traditional Chinese"),
+        ("ko", "Korean"),
+        ("fr", "French"),
+        ("de", "German"),
+        ("es", "Spanish"),
+    ];
+    let (chosen_id, chosen_name) = candidates
+        .into_iter()
+        .find(|(id, _)| !used.contains(id))
+        .map(|(id, name)| (id.to_owned(), name.to_owned()))
+        .unwrap_or_else(|| {
+            let mut n = existing_ids.len() + 1;
+            loop {
+                let candidate = format!("lang_{n}");
+                if !used.contains(candidate.as_str()) {
+                    break (candidate, format!("Language {n}"));
+                }
+                n += 1;
             }
-            on(on_add_char_voice_vol_clicked)
-        })
-        .id();
-    commands
-        .entity(add_cv_row)
-        .add_children(&[new_ch_inp, new_vol_inp, add_cv_btn]);
-    commands.entity(cv_sec).add_child(add_cv_row);
+        });
+    let mut rec = hiraku_script::IndexMap::new();
+    rec.insert("id".into(), PropertyLiteral::string(chosen_id));
+    rec.insert("name".into(), PropertyLiteral::string(chosen_name));
+    PropertyLiteral::Record(rec)
+}
 
-    // Quick-fill chips from existing project characters (bounded to 12)
-    let quick_chars: Vec<&str> = project
-        .assets
-        .engine_catalog
-        .characters
-        .iter()
-        .map(|c| c.id.as_str())
-        .filter(|id| !p.character_voice_volumes.contains_key(*id))
-        .take(12)
-        .collect();
-    if !quick_chars.is_empty() {
-        let qrow = spawn_choice_row(commands, cv_sec, "Quick add:", palette);
-        spawn_action_chips(
-            commands,
-            qrow,
-            quick_chars
-                .into_iter()
-                .map(|cid| (cid.to_string(), format!("+ {cid}")))
-                .collect(),
-            quick_fill_char_voice,
-        );
+/// Synchronizes [`UniversalCatalogResolver`] with `project`'s live textures, fonts, characters,
+/// and runnable non-UI story `.hks` scripts whenever project assets or scripts change.
+pub(super) fn sync_project_settings_catalog_if_needed(world: &mut World) {
+    let needs_sync = {
+        let (Some(project), Some(state)) = (
+            world.get_resource::<EditorProject>(),
+            world.get_resource::<ProjectSettingsPanelState>(),
+        ) else {
+            return;
+        };
+        state.last_catalog_workspace.as_deref() != Some(project.workspace_root.as_path())
+            || state.last_catalog_assets_revision != project.assets_revision
+            || state.last_catalog_script_count != project.documents.len()
+    };
+    if !needs_sync {
+        return;
     }
 
-    if !p.extra.is_empty() || !p.reading.extra.is_empty() {
-        let extra_count = p.extra.len() + p.reading.extra.len();
-        let note = spawn_muted_note(
-            commands,
-            &format!("{extra_count} custom userPreferences key(s) will be preserved losslessly on save."),
-            palette,
-        );
-        commands.entity(cv_sec).add_child(note);
+    let resolver = {
+        let project = world.resource::<EditorProject>();
+        let mut r = UniversalCatalogResolver::from_editor_project(project);
+        let story_scripts = project
+            .documents
+            .iter()
+            .filter(|(_, doc)| !doc.is_ui_script)
+            .map(|(path, _)| crate::ui::universal_inspector::CatalogPickerEntry::simple(path.clone()))
+            .collect();
+        r.insert_asset_entries(hiraku_schema::AssetKind::Script, story_scripts);
+        r
+    };
+    let (ws, assets_rev, doc_len) = {
+        let project = world.resource::<EditorProject>();
+        (
+            project.workspace_root.clone(),
+            project.assets_revision,
+            project.documents.len(),
+        )
+    };
+    world.insert_resource(resolver);
+    if let Some(mut state) = world.get_resource_mut::<ProjectSettingsPanelState>() {
+        state.last_catalog_workspace = Some(ws);
+        state.last_catalog_assets_revision = assets_rev;
+        state.last_catalog_script_count = doc_len;
     }
-
 }

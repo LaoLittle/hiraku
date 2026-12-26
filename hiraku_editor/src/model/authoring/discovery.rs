@@ -1,8 +1,10 @@
 use super::{
+    catalog::VersionedResolvedCatalog,
     document_facts::{DocumentFacts, ProfileValueKind, SymbolOccurrence},
     functions::{FunctionIndex, GlobalVarIndex, UiScreen, UiScreenIndex, VariableBinding},
 };
 use crate::model::EditorProject;
+use hiraku_schema::PluginSchemaBundle;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -37,6 +39,7 @@ pub struct AuthoringIndex {
     pub functions: FunctionIndex,
     pub globals: GlobalVarIndex,
     pub ui_screens: UiScreenIndex,
+    pub resolved_catalog: VersionedResolvedCatalog,
 }
 
 impl AuthoringIndex {
@@ -89,7 +92,7 @@ impl AuthoringIndex {
         for (path, doc) in &project.documents {
             changed |= self.update(path, &doc.source, doc.source_generation);
         }
-        if changed {
+        if changed || self.resolved_catalog.index_generation() != self.index_generation {
             self.rebuild();
         }
         changed
@@ -102,7 +105,14 @@ impl AuthoringIndex {
         self.functions = FunctionIndex::default();
         self.globals.clear();
         self.ui_screens.clear();
+        let mut harvested_bundles: Vec<PluginSchemaBundle> = Vec::new();
         for doc in self.documents.values() {
+            if !doc.harvested_schemas.invocations.is_empty()
+                || !doc.harvested_schemas.structs.is_empty()
+                || !doc.harvested_schemas.enums.is_empty()
+            {
+                harvested_bundles.push(doc.harvested_schemas.clone());
+            }
             self.functions.add(doc);
             for global in &doc.globals {
                 self.globals
@@ -126,6 +136,8 @@ impl AuthoringIndex {
                 );
             }
         }
+        self.resolved_catalog
+            .rebuild_from_documents(self.index_generation, harvested_bundles);
         for doc in self.documents.values() {
             for (role, target) in &doc.ui_roles {
                 if let Some(screen) = self.ui_screens.get_mut(target)

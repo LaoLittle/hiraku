@@ -86,11 +86,13 @@ pub(super) struct ScalarPartSpec {
     pub placeholder: String,
 }
 
-#[derive(Component, Clone, Copy, Debug)]
+#[derive(Component, Clone, Debug)]
 pub(super) struct ColorPreviewSpec {
     pub rgba: [f32; 4],
     pub has_alpha: bool,
     pub is_byte_range: bool,
+    pub locked_channels: [Option<String>; 4],
+    pub has_driven_channel: bool,
 }
 
 pub(super) enum Part {
@@ -334,11 +336,23 @@ pub(super) fn parts(control: &PropertyControl, out: &mut Vec<Part>) {
             has_alpha,
             is_byte_range,
             preview,
+            channel_mask,
         } => {
+            let active_count = if *has_alpha { 4 } else { 3 };
+            let locked_channels: [Option<String>; 4] = std::array::from_fn(|i| {
+                if i < active_count && (*channel_mask & (1u8 << i)) == 0 {
+                    Some(channels[i].trim().to_string())
+                } else {
+                    None
+                }
+            });
+            let has_driven_channel = locked_channels.iter().any(Option::is_some);
             out.push(Part::Preview(ColorPreviewSpec {
                 rgba: *preview,
                 has_alpha: *has_alpha,
                 is_byte_range: *is_byte_range,
+                locked_channels,
+                has_driven_channel,
             }));
             let max = if *is_byte_range { 255.0 } else { 1.0 };
             let step = if *is_byte_range { 1.0 } else { 0.01 };
@@ -347,21 +361,28 @@ pub(super) fn parts(control: &PropertyControl, out: &mut Vec<Part>) {
                 .take(if *has_alpha { 4 } else { 3 })
                 .enumerate()
             {
-                out.push(Part::Scalar(ScalarPartSpec {
-                    role: TextRole::Channel(index),
-                    raw_text: value.clone(),
-                    constraints: NumberConstraints {
-                        allow_float: !*is_byte_range,
-                        min: Some(0.0),
-                        max: Some(max),
-                        step: Some(step),
-                    },
-                    prefix: Some(["R", "G", "B", "A"][index]),
-                    // Keep R/G/B/A prefixes neutral gray per #521 so they never clash with the swatch.
-                    prefix_accent: None,
-                    suffix: None,
-                    placeholder: String::new(),
-                }));
+                if (*channel_mask & (1u8 << index)) == 0 {
+                    out.push(Part::Read(
+                        format!("{}: fx({})", ["R", "G", "B", "A"][index], value.trim()),
+                        true,
+                    ));
+                } else {
+                    out.push(Part::Scalar(ScalarPartSpec {
+                        role: TextRole::Channel(index),
+                        raw_text: value.clone(),
+                        constraints: NumberConstraints {
+                            allow_float: !*is_byte_range,
+                            min: Some(0.0),
+                            max: Some(max),
+                            step: Some(step),
+                        },
+                        prefix: Some(["R", "G", "B", "A"][index]),
+                        // Keep R/G/B/A prefixes neutral gray per #521 so they never clash with the swatch.
+                        prefix_accent: None,
+                        suffix: None,
+                        placeholder: String::new(),
+                    }));
+                }
             }
         }
         ExprOrLiteral {

@@ -12,6 +12,7 @@ mod pickers;
 mod project;
 mod schema;
 mod state;
+mod universal_bridge;
 
 #[cfg(test)]
 mod tests;
@@ -44,7 +45,9 @@ use self::panel::rebuild_inspector_on_change;
 use self::pickers::{build_dropdown_options, compute_dropdown_popup_rect, filter_dropdown_indices};
 #[cfg(test)]
 use self::schema::{
-    build_command_inspector_schema, format_rgba_channel, parse_rgba_preview, rgba_channel_spec,
+    RGBA_CHANNEL_MASK_G, RGBA_CHANNEL_MASK_RGB, RGBA_CHANNEL_MASK_RGBA, RgbaChannelKind,
+    build_command_inspector_schema, classify_rgba_channel_arg, format_rgba_channel,
+    parse_rgba_preview, rgba_channel_spec, rgba_writable_channel_mask,
 };
 use self::state::{ConditionDragState, InspectorState};
 #[cfg(test)]
@@ -64,6 +67,9 @@ pub struct InspectorPlugin;
 
 impl Plugin for InspectorPlugin {
     fn build(&self, app: &mut App) {
+        if !app.is_plugin_added::<crate::ui::universal_inspector::UniversalInspectorPlugin>() {
+            app.add_plugins(crate::ui::universal_inspector::UniversalInspectorPlugin);
+        }
         app.init_resource::<InspectorState>()
             .init_resource::<ConditionDragState>()
             .add_systems(

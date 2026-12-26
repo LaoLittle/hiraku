@@ -1,16 +1,17 @@
 use super::observers::{
-    apply_bool_toggle, on_preferences_dialog_close_requested, on_preferences_section_clicked,
-    on_settings_close_clicked, on_settings_field_committed, on_settings_reload_clicked,
-    on_settings_save_clicked, select_settings_tab,
+    on_browse_icon_clicked, on_preferences_dialog_close_requested, on_preferences_section_clicked,
+    on_settings_close_clicked, on_settings_reload_clicked, on_settings_save_clicked,
+    on_settings_tab_selected, on_universal_settings_property_edited, sync_live_host_resources,
 };
 use super::persistence::save_settings_to_project;
 use super::state::{
-    PreferencesSectionBtn, PreferencesSidebar, ProjectSettingsBody, ProjectSettingsFooter,
-    ProjectSettingsScrollArea, ProjectSettingsStatusText, ProjectSettingsTabsBar,
-    SettingsBoolToggle, SettingsFieldInput, SettingsFieldKey, SettingsTab,
+    PreferencesSectionBtn, PreferencesSidebar, ProjectSettingsActionToolbar, ProjectSettingsBody,
+    ProjectSettingsFooter, ProjectSettingsInspectorRoot, ProjectSettingsScrollArea,
+    ProjectSettingsStatusText, ProjectSettingsTabChipsGroup, ProjectSettingsTabsBar, SettingsTab,
 };
-use super::tabs_general_dirs::{build_directories_tab, build_general_tab, build_preferences_tab};
-use super::tabs_input_i18n::{build_input_printer_tab, build_localization_tab};
+use super::tabs_general_dirs::{
+    SETTINGS_DOC_PATH, build_active_tab_inspector_spec, sync_project_settings_catalog_if_needed,
+};
 use super::*;
 
 /// Shared `DialogShell` contract for the Preferences window: `sync_dialog_shells` derives the
@@ -190,7 +191,7 @@ pub fn project_settings_overlay_scene() -> impl Scene {
                             ProjectSettingsBody
                         ]
                         --
-                        // Footer (shown on Project section: status/validation + Reload / Cancel / Save Settings)
+                        // Footer (shown on Project section: status/validation + Reload / Close / Save Settings)
                         Node {
                             width: percent(100),
                             flex_shrink: 0.0,
@@ -297,6 +298,9 @@ pub(super) fn consume_open_project_settings_requests(
     hub: Option<Res<HubState>>,
     lang: Option<Res<LanguageState>>,
     theme: Option<Res<ThemeManager>>,
+    mut script_editor: Option<ResMut<ScriptEditorState>>,
+    mut blend_space: Option<ResMut<hiraku_engine::BlendSpace>>,
+    mut rendering: Option<ResMut<hiraku_engine::RenderingSettings>>,
     mut project: ResMut<EditorProject>,
     mut state: ResMut<ProjectSettingsPanelState>,
     mut redraw: MessageWriter<RequestRedraw>,
@@ -321,18 +325,31 @@ pub(super) fn consume_open_project_settings_requests(
         if !state.open {
             state.open = true;
             if *view_mode == AppViewMode::Workbench {
+                if let Some(se) = script_editor.as_deref_mut() {
+                    se.flush_pending_edits(&mut project);
+                }
                 state.load_from_project(&project);
             }
             state.dirty = true;
             redraw.write(RequestRedraw);
         } else if section_changed {
+            if effective_sec == PreferencesSection::Project {
+                if let Some(se) = script_editor.as_deref_mut() {
+                    se.flush_pending_edits(&mut project);
+                }
+                let _ = state.sync_from_project_working_copy(&project);
+                state.needs_inspector_reconcile = true;
+            }
             state.dirty = true;
             state.pending_scroll_top = true;
             redraw.write(RequestRedraw);
         }
     }
 
-    if *view_mode != AppViewMode::Workbench && state.open && state.section == PreferencesSection::Project {
+    if *view_mode != AppViewMode::Workbench
+        && state.open
+        && state.section == PreferencesSection::Project
+    {
         state.section = PreferencesSection::Editor;
         state.dirty = true;
         redraw.write(RequestRedraw);
@@ -341,6 +358,9 @@ pub(super) fn consume_open_project_settings_requests(
     if project.show_project_settings && !state.open {
         state.open = true;
         if *view_mode == AppViewMode::Workbench {
+            if let Some(se) = script_editor.as_deref_mut() {
+                se.flush_pending_edits(&mut project);
+            }
             state.load_from_project(&project);
         } else {
             state.section = PreferencesSection::Editor;
@@ -348,20 +368,32 @@ pub(super) fn consume_open_project_settings_requests(
         state.dirty = true;
         redraw.write(RequestRedraw);
     } else if !project.show_project_settings && state.open {
+        state.active_scrub_owner = None;
+        let _ = state.session.cancel_scrub(&mut project);
         state.open = false;
         state.dirty = true;
         redraw.write(RequestRedraw);
     } else if state.open {
+        // Synchronize inspector state when `settings_icon_revision` advances (e.g. after live icon
+        // import commits through `commit_imported_project_icon` or after Undo/Redo).
         if project.settings_icon_revision != state.last_synced_icon_revision {
             state.last_synced_icon_revision = project.settings_icon_revision;
-            if let Some(icon) = project.settings_icon.clone() {
-                state.doc.icon = Some(icon);
-                state.dirty = true;
-                redraw.write(RequestRedraw);
-            }
+            let _ = state.sync_from_project_working_copy(&project);
+            state.needs_inspector_reconcile = true;
+            redraw.write(RequestRedraw);
         }
-        // Editor preference cards (`ui::preferences`) re-sync themselves from `HubState`, so a
-        // hub revision only needs tracking here, not a full body rebuild.
+
+        // Watch for external edits / Undo / Redo on `settings.hson` so Project Settings stays 100%
+        // synchronized with `EditorProject` and `ScriptEditorState` without clobbering (Astra §7.7).
+        if *view_mode == AppViewMode::Workbench
+            && state.section == PreferencesSection::Project
+            && state.sync_from_project_working_copy(&project)
+        {
+            sync_live_host_resources(&project, &mut blend_space, &mut rendering);
+            state.needs_inspector_reconcile = true;
+            redraw.write(RequestRedraw);
+        }
+
         if let Some(hub) = hub.as_deref() {
             state.last_hub_revision = hub.revision;
         }
@@ -369,6 +401,7 @@ pub(super) fn consume_open_project_settings_requests(
             && lang.revision != state.last_lang_revision
         {
             state.last_lang_revision = lang.revision;
+            state.refresh_schema_labels();
             state.dirty = true;
             redraw.write(RequestRedraw);
         }
@@ -377,6 +410,7 @@ pub(super) fn consume_open_project_settings_requests(
         {
             state.last_theme_revision = theme.revision;
             state.dirty = true;
+            state.needs_inspector_reconcile = true;
             redraw.write(RequestRedraw);
         }
     }
@@ -384,29 +418,33 @@ pub(super) fn consume_open_project_settings_requests(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn handle_project_settings_keyboard(
-    keys: Res<ButtonInput<KeyCode>>,
+    mut keys: ResMut<ButtonInput<KeyCode>>,
+    focus: Option<Res<InputFocus>>,
+    editable: Query<(), With<EditableText>>,
+    code_surface: Query<(), With<CodeEditorSurface>>,
     mut project: ResMut<EditorProject>,
     mut state: ResMut<ProjectSettingsPanelState>,
+    mut script_editor: Option<ResMut<ScriptEditorState>>,
     mut blend_space: Option<ResMut<hiraku_engine::BlendSpace>>,
     mut rendering: Option<ResMut<hiraku_engine::RenderingSettings>>,
     mut preview_requests: Option<ResMut<Messages<crate::ui::toolbar::PreviewLaunchRequest>>>,
     mut redraw: MessageWriter<RequestRedraw>,
 ) {
-    if !state.open {
+    if !state.open || state.section != PreferencesSection::Project {
         return;
     }
-    let modifier = keys.pressed(KeyCode::SuperLeft)
-        || keys.pressed(KeyCode::SuperRight)
-        || keys.pressed(KeyCode::ControlLeft)
-        || keys.pressed(KeyCode::ControlRight);
+    let modifier = keys.any_pressed([
+        KeyCode::SuperLeft,
+        KeyCode::SuperRight,
+        KeyCode::ControlLeft,
+        KeyCode::ControlRight,
+    ]);
+    let shift = keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]);
+
     if modifier && keys.just_pressed(KeyCode::KeyS) {
-        if save_settings_to_project(&mut state, &mut project) {
-            if let Some(bs) = blend_space.as_mut() {
-                bs.set_if_neq(state.doc.blend_space);
-            }
-            if let Some(rs) = rendering.as_mut() {
-                rs.set_if_neq(state.doc.rendering);
-            }
+        keys.clear_just_pressed(KeyCode::KeyS);
+        if save_settings_to_project(&mut state, &mut project, script_editor.as_deref_mut()) {
+            sync_live_host_resources(&project, &mut blend_space, &mut rendering);
             if let Some(msgs) = preview_requests.as_deref_mut() {
                 msgs.write(crate::ui::toolbar::PreviewLaunchRequest {
                     origin_project_root: project.root.clone(),
@@ -418,6 +456,39 @@ pub(super) fn handle_project_settings_keyboard(
             }
         }
         redraw.write(RequestRedraw);
+        return;
+    }
+
+    let in_text_editor = focus
+        .as_deref()
+        .and_then(InputFocus::get)
+        .is_some_and(|e| editable.contains(e) || code_surface.contains(e));
+
+    if !in_text_editor && modifier && keys.just_pressed(KeyCode::KeyZ) {
+        keys.clear_just_pressed(KeyCode::KeyZ);
+        if let Some(se) = script_editor.as_deref_mut() {
+            se.flush_pending_edits(&mut project);
+        }
+        let target = if shift {
+            project.redo_active_with_target()
+        } else {
+            project.undo_active_with_target()
+        };
+        if let Some(target) = target {
+            if let Some(se) = script_editor.as_deref_mut() {
+                se.sync_undo_target_from_project(&project, &target);
+            }
+            let _ = state.sync_from_project_working_copy(&project);
+            sync_live_host_resources(&project, &mut blend_space, &mut rendering);
+            state.status_message = Some(if shift {
+                "Redid settings.hson edit".to_string()
+            } else {
+                "Undid settings.hson edit".to_string()
+            });
+            state.status_is_error = false;
+            state.needs_inspector_reconcile = true;
+            redraw.write(RequestRedraw);
+        }
     }
 }
 
@@ -452,25 +523,40 @@ pub(super) fn rebuild_project_settings_ui(
         (
             With<ProjectSettingsTabsBar>,
             Without<ProjectSettingsFooter>,
+            Without<ProjectSettingsActionToolbar>,
         ),
     >,
+    q_tab_chips: Query<Entity, With<ProjectSettingsTabChipsGroup>>,
     mut q_footer: Query<
         &mut Node,
         (
             With<ProjectSettingsFooter>,
             Without<ProjectSettingsTabsBar>,
+            Without<ProjectSettingsActionToolbar>,
         ),
     >,
     q_body: Query<Entity, With<ProjectSettingsBody>>,
+    mut q_action_bar: Query<
+        &mut Node,
+        (
+            With<ProjectSettingsActionToolbar>,
+            Without<ProjectSettingsTabsBar>,
+            Without<ProjectSettingsFooter>,
+        ),
+    >,
+    q_inspector_root: Query<Entity, With<ProjectSettingsInspectorRoot>>,
     mut q_status: Query<(&mut Text, &mut TextColor), With<ProjectSettingsStatusText>>,
     mut q_scroll: Query<&mut ScrollPosition, With<ProjectSettingsScrollArea>>,
     mut redraw: MessageWriter<RequestRedraw>,
     mut commands: Commands,
 ) {
-    if !state.dirty {
+    if !state.dirty && !state.needs_inspector_reconcile {
         return;
     }
+    let shell_dirty = state.dirty;
+    let inspector_dirty = state.needs_inspector_reconcile;
     state.dirty = false;
+    state.needs_inspector_reconcile = false;
     redraw.write(RequestRedraw);
 
     if !state.open {
@@ -481,8 +567,8 @@ pub(super) fn rebuild_project_settings_ui(
     let in_workbench = *view_mode == AppViewMode::Workbench;
     let is_project_section = state.section == PreferencesSection::Project;
 
-    // 1. Rebuild left sidebar (`Editor` / `Project`)
-    if let Ok(sidebar_ent) = q_sidebar.single() {
+    // 1. Rebuild left sidebar (`Editor` / `Project`) only when shell state changed.
+    if shell_dirty && let Ok(sidebar_ent) = q_sidebar.single() {
         commands.entity(sidebar_ent).despawn_children();
         let sections: &[(PreferencesSection, Icon, String)] = if in_workbench {
             &[
@@ -557,24 +643,45 @@ pub(super) fn rebuild_project_settings_ui(
         }
     }
 
-    // 2. Toggle Project sub-tabs bar & footer visibility
+    // 2. Toggle Project sub-tabs bar & footer visibility (updating tab chip selection in-place!).
     if let Ok((tabs_entity, mut tabs_node)) = q_tabs.single_mut() {
         tabs_node.display = if is_project_section && in_workbench {
             Display::Flex
         } else {
             Display::None
         };
-        commands.entity(tabs_entity).despawn_children();
-        if is_project_section && in_workbench {
-            spawn_choice_chips(
-                &mut commands,
-                tabs_entity,
-                state.active_tab.id(),
-                SettingsTab::ALL
-                    .map(|tab| (tab.id().to_string(), tab.label()))
-                    .to_vec(),
-                select_settings_tab,
-            );
+        let active_tab_id = state.active_tab.id().to_string();
+        if shell_dirty || q_tab_chips.is_empty() {
+            commands.entity(tabs_entity).despawn_children();
+            if is_project_section && in_workbench {
+                let options: Vec<SegmentOption> = SettingsTab::ALL
+                    .map(|tab| SegmentOption {
+                        id: tab.id().to_string(),
+                        label: tab.label(),
+                        ..default()
+                    })
+                    .to_vec();
+                commands.queue(move |world: &mut World| {
+                    if world.get_entity(tabs_entity).is_err() {
+                        return;
+                    }
+                    let group =
+                        spawn_segmented_chips(world, tabs_entity, &active_tab_id, &options);
+                    world
+                        .entity_mut(group)
+                        .insert(ProjectSettingsTabChipsGroup)
+                        .observe(on_settings_tab_selected);
+                });
+            }
+        } else if is_project_section
+            && in_workbench
+            && let Ok(chips_group) = q_tab_chips.single()
+        {
+            commands.queue(move |world: &mut World| {
+                if world.get_entity(chips_group).is_ok() {
+                    set_segment_selection(world, chips_group, &active_tab_id);
+                }
+            });
         }
     }
 
@@ -586,9 +693,7 @@ pub(super) fn rebuild_project_settings_ui(
         };
     }
 
-    if is_project_section
-        && let Ok((mut status_text, mut status_color)) = q_status.single_mut()
-    {
+    if is_project_section && let Ok((mut status_text, mut status_color)) = q_status.single_mut() {
         if let Some(msg) = &state.status_message {
             status_text.0 = msg.clone();
             status_color.0 = if state.status_is_error {
@@ -597,50 +702,65 @@ pub(super) fn rebuild_project_settings_ui(
                 colors::PLAY_GREEN
             };
         } else {
-            status_text.0 = format!("Editing {}", project.root.join("settings.hson").display());
+            let dirty_suffix = if project
+                .hson_document(SETTINGS_DOC_PATH)
+                .is_some_and(|d| d.dirty)
+            {
+                " (modified in memory)"
+            } else {
+                ""
+            };
+            status_text.0 = format!(
+                "Editing {}{dirty_suffix}",
+                project.root.join(SETTINGS_DOC_PATH).display()
+            );
             status_color.0 = palette.text_muted;
         }
     }
 
-    // 3. Rebuild active section/tab body
+    // 3. Reconcile active section/tab body (preserving `ProjectSettingsInspectorRoot` across edits!).
     let Ok(body_entity) = q_body.single() else {
         return;
     };
-    commands.entity(body_entity).despawn_children();
 
     match state.section {
         PreferencesSection::Editor => {
-            let heading = tr("settings.title");
-            let text_primary = palette.text_primary;
-            let border_col = palette.hub_row_border;
-            let header = commands
-                .spawn_scene(bsn! {
-                    Node {
-                        width: percent(100),
-                        max_width: px(720),
-                        display: Display::Flex,
-                        flex_direction: FlexDirection::Column,
-                        padding: UiRect::bottom(px(8)),
-                        border: UiRect::bottom(px(1)),
-                    }
-                    BorderColor::all(border_col)
-                    Children [
-                        Text({heading})
-                        TextFont {
-                            font: FontSourceTemplate::Handle(fonts::BOLD),
-                            font_size: FontSize::Px(18.0),
+            if shell_dirty || state.mounted_body_section != Some(PreferencesSection::Editor) {
+                state.mounted_body_section = Some(PreferencesSection::Editor);
+                commands.entity(body_entity).despawn_children();
+                let heading = tr("settings.title");
+                let text_primary = palette.text_primary;
+                let border_col = palette.hub_row_border;
+                let header = commands
+                    .spawn_scene(bsn! {
+                        Node {
+                            width: percent(100),
+                            max_width: px(720),
+                            display: Display::Flex,
+                            flex_direction: FlexDirection::Column,
+                            padding: UiRect::bottom(px(8)),
+                            border: UiRect::bottom(px(1)),
                         }
-                        TextColor({text_primary})
-                    ]
-                })
-                .id();
-            commands.entity(body_entity).add_child(header);
-            // The Hub Settings view mounts these very same cards, so theme, language and
-            // editor toggles live in exactly one place (`ui::preferences`).
-            commands.queue(move |world: &mut World| mount_editor_preferences(world, body_entity));
+                        BorderColor::all(border_col)
+                        Children [
+                            Text({heading})
+                            TextFont {
+                                font: FontSourceTemplate::Handle(fonts::BOLD),
+                                font_size: FontSize::Px(18.0),
+                            }
+                            TextColor({text_primary})
+                        ]
+                    })
+                    .id();
+                commands.entity(body_entity).add_child(header);
+                commands
+                    .queue(move |world: &mut World| mount_editor_preferences(world, body_entity));
+            }
         }
         PreferencesSection::Project => {
             if !in_workbench {
+                state.mounted_body_section = None;
+                commands.entity(body_entity).despawn_children();
                 let msg = tr("preferences.no_project_open");
                 let text_muted = palette.text_muted;
                 let empty = commands
@@ -655,49 +775,74 @@ pub(super) fn rebuild_project_settings_ui(
                     .id();
                 commands.entity(body_entity).add_child(empty);
             } else {
-                match state.active_tab {
-                    SettingsTab::General => {
-                        build_general_tab(
-                            &mut commands,
-                            body_entity,
-                            &project,
-                            &state,
-                            &palette,
-                        );
+                let show_icon_import = state.active_tab == SettingsTab::General;
+                let existing_inspector = (state.mounted_body_section
+                    == Some(PreferencesSection::Project))
+                .then(|| q_inspector_root.single().ok())
+                .flatten();
+
+                let inspector_root = if let Some(existing) = existing_inspector {
+                    if let Ok(mut bar_node) = q_action_bar.single_mut() {
+                        bar_node.display = if show_icon_import {
+                            Display::Flex
+                        } else {
+                            Display::None
+                        };
                     }
-                    SettingsTab::Directories => {
-                        build_directories_tab(
-                            &mut commands,
-                            body_entity,
-                            &state,
-                            &palette,
-                        );
-                    }
-                    SettingsTab::InputPrinter => {
-                        build_input_printer_tab(
-                            &mut commands,
-                            body_entity,
-                            &state,
-                            &palette,
-                        );
-                    }
-                    SettingsTab::Localization => {
-                        build_localization_tab(
-                            &mut commands,
-                            body_entity,
-                            &state,
-                            &palette,
-                        );
-                    }
-                    SettingsTab::Preferences => {
-                        build_preferences_tab(
-                            &mut commands,
-                            body_entity,
-                            &project,
-                            &state,
-                            &palette,
-                        );
-                    }
+                    existing
+                } else {
+                    state.mounted_body_section = Some(PreferencesSection::Project);
+                    commands.entity(body_entity).despawn_children();
+
+                    let action_bar_display = if show_icon_import {
+                        Display::Flex
+                    } else {
+                        Display::None
+                    };
+                    let action_bar = commands
+                        .spawn_scene(bsn! {
+                            Node {
+                                width: percent(100),
+                                display: {action_bar_display},
+                                flex_direction: FlexDirection::Row,
+                                justify_content: JustifyContent::FlexEnd,
+                                align_items: AlignItems::Center,
+                                column_gap: px(8),
+                            }
+                            ProjectSettingsActionToolbar
+                            Children [
+                                @PetalsButton {
+                                    @caption: bsn! { @petals_caption("Import Icon...") },
+                                    @variant: PetalsButtonVariant::Normal,
+                                }
+                                on(on_browse_icon_clicked)
+                            ]
+                        })
+                        .id();
+
+                    let insp = commands
+                        .spawn((
+                            Node {
+                                width: percent(100),
+                                flex_direction: FlexDirection::Column,
+                                row_gap: px(12),
+                                ..default()
+                            },
+                            ProjectSettingsInspectorRoot,
+                        ))
+                        .observe(on_universal_settings_property_edited)
+                        .id();
+
+                    commands
+                        .entity(body_entity)
+                        .add_children(&[action_bar, insp]);
+                    insp
+                };
+
+                if shell_dirty || inspector_dirty || existing_inspector.is_none() {
+                    commands.queue(move |world: &mut World| {
+                        reconcile_project_settings_inspector_in_world(world, inspector_root);
+                    });
                 }
             }
         }
@@ -710,10 +855,6 @@ pub(super) fn rebuild_project_settings_ui(
         state.pending_scroll_top = false;
     }
 }
-
-// ---------------------------------------------------------------------------
-// Reusable UI Widget Helpers
-// ---------------------------------------------------------------------------
 
 /// Mounts the shared editor preference cards (theme thumbnails, language, editor toggles).
 pub(super) fn mount_editor_preferences(world: &mut World, body: Entity) {
@@ -730,287 +871,32 @@ pub(super) fn mount_editor_preferences(world: &mut World, body: Entity) {
     if world.contains_resource::<HubState>() {
         spawn_editor_settings(world, body);
     }
-    paint_widget_styles_in_subtree(world, body, &palette);
+    hiraku_petals::paint_widget_styles(world, body, &palette.to_petals_palette());
 }
 
-fn paint_widget_styles_in_subtree(world: &mut World, root: Entity, palette: &EditorPalette) {
-    hiraku_petals::paint_widget_styles(world, root, &palette.to_petals_palette());
-}
-
-/// Spawns a shared `SectionCard` under `parent` and returns a column that is reparented into the
-/// card body, so tab builders can keep composing rows with `Commands`.
-pub(super) fn spawn_section_card(commands: &mut Commands, parent: Entity, title: &str) -> Entity {
-    let body = commands
-        .spawn(Node {
-            width: percent(100),
-            flex_direction: FlexDirection::Column,
-            row_gap: px(9),
-            ..default()
-        })
-        .id();
-    let title = title.to_string();
-    commands.queue(move |world: &mut World| {
-        if world.get_entity(parent).is_err() || world.get_entity(body).is_err() {
-            return;
-        }
-        let card = spawn_widget_section_card(
-            world,
-            parent,
-            SectionCardSpec {
-                title,
-                ..default()
-            },
-        );
-        world.entity_mut(card.root).insert(Node {
-            width: percent(100),
-            flex_shrink: 0.0,
-            flex_direction: FlexDirection::Column,
-            padding: UiRect::all(px(14)),
-            row_gap: px(9),
-            border: UiRect::all(px(1)),
-            border_radius: BorderRadius::all(px(7)),
-            ..default()
-        });
-        world.entity_mut(body).insert(ChildOf(card.body));
-    });
-    body
-}
-
-pub(super) fn spawn_field_label(
-    commands: &mut Commands,
-    label: &str,
-    width_px: f32,
-    palette: &EditorPalette,
-) -> Entity {
-    let label_text = label.to_string();
-    let fg = palette.text_muted;
-    commands
-        .spawn_scene(bsn! {
-            Node {
-                width: px(width_px),
-                flex_shrink: 0.0,
-                overflow: Overflow::clip(),
-            }
-            Children [
-                Text({label_text})
-                TextFont {
-                    font: FontSourceTemplate::Handle(fonts::REGULAR),
-                    font_size: FontSize::Px(12.0),
-                }
-                TextColor({fg})
-            ]
-        })
-        .id()
-}
-
-pub(super) fn spawn_muted_note(commands: &mut Commands, text: &str, palette: &EditorPalette) -> Entity {
-    let note_text = text.to_string();
-    let fg = palette.text_muted;
-    commands
-        .spawn_scene(bsn! {
-            Text({note_text})
-            TextFont {
-                font: FontSourceTemplate::Handle(fonts::REGULAR),
-                font_size: FontSize::Px(11.5),
-            }
-            TextColor({fg})
-        })
-        .id()
-}
-
-/// Row container (label + chip slot) used for segmented choices inside a section card.
-pub(super) fn spawn_choice_row(
-    commands: &mut Commands,
-    parent: Entity,
-    label: &str,
-    palette: &EditorPalette,
-) -> Entity {
-    let row = commands
-        .spawn(Node {
-            width: percent(100),
-            display: Display::Flex,
-            flex_direction: FlexDirection::Row,
-            flex_wrap: FlexWrap::Wrap,
-            align_items: AlignItems::Center,
-            column_gap: px(6),
-            row_gap: px(6),
-            ..default()
-        })
-        .id();
-    let lbl = spawn_field_label(commands, label, 160.0, palette);
-    commands.entity(row).add_child(lbl);
-    commands.entity(parent).add_child(row);
-    row
-}
-
-/// Applies a segment/quick-pick id to the draft settings document.
-pub(super) type ChoiceHandler = fn(&mut ProjectSettingsPanelState, &str);
-
-/// Mounts shared `SegmentedChips` under `parent`; selecting a chip runs `on_select` and rebuilds.
-pub(super) fn spawn_choice_chips(
-    commands: &mut Commands,
-    parent: Entity,
-    selected: &str,
-    options: Vec<(String, String)>,
-    on_select: ChoiceHandler,
+/// Incrementally reconciles the active Project Settings tab onto `inspector_root` via
+/// [`mount_or_reconcile_struct_inspector`] (preserving focused inputs, IME state, active
+/// `PetalsScalarInput` drag scrubs, open `Dropdown` overlays, and collapsible sections).
+pub(super) fn reconcile_project_settings_inspector_in_world(
+    world: &mut World,
+    inspector_root: Entity,
 ) {
-    let selected = selected.to_string();
-    commands.queue(move |world: &mut World| {
-        if world.get_entity(parent).is_err() {
-            return;
-        }
-        let options: Vec<SegmentOption> = options
-            .into_iter()
-            .map(|(id, label)| SegmentOption {
-                id,
-                label,
-                ..default()
-            })
-            .collect();
-        let group = spawn_segmented_chips(world, parent, &selected, &options);
-        world.entity_mut(group).observe(
-            move |ev: On<SegmentSelected>, mut state: ResMut<ProjectSettingsPanelState>| {
-                on_select(&mut state, &ev.selected_id);
-                state.dirty = true;
-            },
-        );
-    });
-}
+    if world.get_entity(inspector_root).is_err() {
+        return;
+    }
+    let petals_palette = active_palette(world.get_resource::<ThemeManager>()).to_petals_palette();
+    world.insert_resource(petals_palette);
+    sync_project_settings_catalog_if_needed(world);
 
-/// Mounts shared quick-pick chips (one-shot actions, no persistent selection).
-pub(super) fn spawn_action_chips(
-    commands: &mut Commands,
-    parent: Entity,
-    items: Vec<(String, String)>,
-    on_pick: ChoiceHandler,
-) {
-    commands.queue(move |world: &mut World| {
-        if world.get_entity(parent).is_err() {
-            return;
-        }
-        let items: Vec<QuickPickItem> = items
-            .into_iter()
-            .map(|(value, label)| QuickPickItem {
-                value,
-                label,
-                badge: None,
-            })
-            .collect();
-        let group = spawn_quick_pick_chips(world, parent, &items);
-        world.entity_mut(group).observe(
-            move |ev: On<QuickPickActivated>, mut state: ResMut<ProjectSettingsPanelState>| {
-                on_pick(&mut state, &ev.value);
-                state.dirty = true;
-            },
-        );
-    });
-}
-
-fn mount_settings_text_field(world: &mut World, parent: Entity, initial: &str, key: SettingsFieldKey) {
-    let input = spawn_text_field(world, parent, initial, "", true);
-    world
-        .entity_mut(input)
-        .insert(SettingsFieldInput(key))
-        .observe(on_settings_field_committed);
-}
-
-/// Shared `TextField` seeded at spawn via `EditableText::new` + `FieldSync`, so seeding and caret
-/// moves never echo back into the draft document. Returns a flexible slot for row layouts.
-pub(super) fn spawn_text_input(
-    commands: &mut Commands,
-    initial_value: &str,
-    key: SettingsFieldKey,
-    _palette: &EditorPalette,
-) -> Entity {
-    let slot = commands
-        .spawn(Node {
-            flex_grow: 1.0,
-            flex_basis: px(0),
-            min_width: px(70),
-            ..default()
-        })
-        .id();
-    let initial = initial_value.to_string();
-    commands.queue(move |world: &mut World| {
-        if world.get_entity(slot).is_ok() {
-            mount_settings_text_field(world, slot, &initial, key);
-        }
-    });
-    slot
-}
-
-/// Shared `FormRow` (label + `TextField`).
-pub(super) fn spawn_labeled_text_row(
-    commands: &mut Commands,
-    parent: Entity,
-    label: &str,
-    initial_value: &str,
-    key: SettingsFieldKey,
-    _palette: &EditorPalette,
-) {
-    let label = label.to_string();
-    let initial = initial_value.to_string();
-    commands.queue(move |world: &mut World| {
-        if world.get_entity(parent).is_err() {
-            return;
-        }
-        let row = spawn_form_row(
-            world,
-            parent,
-            &label,
-            FormRowLayout::Horizontal,
-            None,
-            false,
-            &ValidationState::Valid,
-        );
-        mount_settings_text_field(world, row.control, &initial, key);
-    });
-}
-
-/// Shared `FormRow` with an `Off | Enabled` segmented switch.
-pub(super) fn spawn_bool_toggle_row(
-    commands: &mut Commands,
-    parent: Entity,
-    label: &str,
-    enabled: bool,
-    toggle: SettingsBoolToggle,
-    _palette: &EditorPalette,
-) {
-    let label = label.to_string();
-    commands.queue(move |world: &mut World| {
-        if world.get_entity(parent).is_err() {
-            return;
-        }
-        let row = spawn_form_row(
-            world,
-            parent,
-            &label,
-            FormRowLayout::Horizontal,
-            None,
-            false,
-            &ValidationState::Valid,
-        );
-        let options = [
-            SegmentOption {
-                id: "off".into(),
-                label: "Off".into(),
-                ..default()
-            },
-            SegmentOption {
-                id: "on".into(),
-                label: "Enabled".into(),
-                ..default()
-            },
-        ];
-        let group =
-            spawn_segmented_chips(world, row.control, if enabled { "on" } else { "off" }, &options);
-        world.entity_mut(group).insert(toggle).observe(
-            move |ev: On<SegmentSelected>, mut state: ResMut<ProjectSettingsPanelState>| {
-                if (ev.selected_id == "on") != enabled {
-                    apply_bool_toggle(&mut state, toggle);
-                    state.dirty = true;
-                }
-            },
-        );
-    });
+    let spec = world.resource_scope(
+        |world, mut state: Mut<ProjectSettingsPanelState>| -> Option<
+            crate::ui::universal_inspector::StructInspectorSpec,
+        > {
+            let project = world.get_resource::<EditorProject>()?;
+            Some(build_active_tab_inspector_spec(project, &mut state))
+        },
+    );
+    if let Some(spec) = spec {
+        mount_or_reconcile_struct_inspector(world, inspector_root, spec);
+    }
 }

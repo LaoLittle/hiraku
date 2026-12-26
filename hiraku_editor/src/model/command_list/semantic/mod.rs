@@ -20,8 +20,9 @@ pub use operations::{
     SceneActionCommand, StoryCommand, SuspendPolicy, SystemCommand, UiCommand,
 };
 pub use patch::{
-    EditOutcome, EditPlan, EditPlanError, SourcePatch, plan_assignment_edit, plan_invocation_edit,
-    plan_statement_edit, plan_value_edit, plan_variable_edit, render_fallback, with_profile_type,
+    EditOutcome, EditPlan, EditPlanError, EditPostcondition, EditSyntaxMode, ProtectedSpan,
+    SourcePatch, plan_assignment_edit, plan_invocation_edit, plan_statement_edit, plan_value_edit,
+    plan_variable_edit, render_fallback, with_profile_type,
 };
 pub use scoped::ScopedCommand;
 pub use values::{

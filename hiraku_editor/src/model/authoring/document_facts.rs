@@ -3,12 +3,17 @@ use super::{
     functions::{
         AuthoringFunctionSig, AuthoringParamSig, VariableBinding, module_path, module_reference,
     },
-    signatures::source_type,
+    signatures::{bind_invocation_call, source_type},
     types::{TypeRef, validate_profile_key, validate_save_slot_key},
 };
-use hiraku_engine::authoring::{ScriptDomain, script_domain_for_source};
+use hiraku_engine::authoring::{
+    ScriptDomain, harvest_script_module_schemas, script_domain_for_source,
+};
+use hiraku_schema::{
+    CallableKey, CallableRole, InvocationSchema, PluginSchemaBundle, ScriptDomain as SchemaDomain,
+};
 use hiraku_script::{
-    Span,
+    BoundSlot, Program, ScriptSource, Span,
     ast::{Argument, Block, Expr, ExprKind as E, FunctionParameter, Stmt, TypeExpr},
     source_text::LineIndex,
 };
@@ -59,6 +64,7 @@ pub struct DocumentFacts {
     pub(super) source_len: usize,
     pub content_hash: blake3::Hash,
     pub stale_on_parse_error: bool,
+    pub harvested_schemas: PluginSchemaBundle,
     pub profile_accesses: Vec<SymbolOccurrence>,
     pub save_slot_accesses: Vec<SymbolOccurrence>,
     pub functions: Vec<AuthoringFunctionSig>,
@@ -97,6 +103,20 @@ impl DocumentFacts {
         } else {
             script_domain_for_source(path, source).expect("HKS path")
         };
+
+        let mod_path = module_path(path);
+        let schema_domain: SchemaDomain = domain.into();
+        let harvested_schemas = if program.is_ok() {
+            let src_desc = ScriptSource {
+                path: path.to_owned(),
+                namespace: Some(mod_path.clone()),
+                source: source.to_owned(),
+            };
+            harvest_script_module_schemas(schema_domain, &src_desc)
+        } else {
+            PluginSchemaBundle::new(format!("hiraku.module.{mod_path}"), env!("CARGO_PKG_VERSION"))
+        };
+
         let mut facts = Self {
             path: path.into(),
             domain,
@@ -104,6 +124,7 @@ impl DocumentFacts {
             source_len: source.len(),
             content_hash,
             stale_on_parse_error: program.is_err(),
+            harvested_schemas,
             profile_accesses: vec![],
             save_slot_accesses: vec![],
             functions: vec![],
@@ -143,11 +164,64 @@ fn member(expr: &Expr) -> Option<(&str, &str)> {
     }
 }
 
-fn argument<'a>(args: &'a [Argument], index: usize, label: &str) -> Option<&'a Expr> {
+/// Binds `args` (plus optional `trailing_block`) against `callee` in `domain` via
+/// [`hiraku_script::call_binding::bind_call_shape`] (Astra §3.1, §4.5), returning the source
+/// expression bound to formal parameter `param_index` (or external `label`).
+fn bound_call_argument<'a>(
+    domain: ScriptDomain,
+    callee: &str,
+    args: &'a [Argument],
+    trailing_block: Option<&'a Block>,
+    param_index: usize,
+    label: &str,
+) -> Option<&'a Expr> {
+    if let Some(inv_schema) = engine_catalog().invocation_schema(domain, callee)
+        && let Some((paren_args, variant, bound)) =
+            bind_invocation_call(inv_schema, args, trailing_block)
+    {
+        let resolved_param_idx = variant
+            .params
+            .iter()
+            .position(|p| p.names.external_label == label)
+            .unwrap_or(param_index);
+        if let Some(BoundSlot::Explicit {
+            source_arg_index, ..
+        }) = bound.slots.get(resolved_param_idx)
+        {
+            return paren_args.get(*source_arg_index).map(|a| &a.value);
+        }
+        return None;
+    }
+
+    // Fallback for partially typed/malformed calls while typing in the editor.
     args.iter()
         .find(|a| a.label.as_deref() == Some(label))
-        .or_else(|| args.get(index).filter(|a| a.label.is_none()))
+        .or_else(|| args.get(param_index).filter(|a| a.label.is_none()))
         .map(|a| &a.value)
+}
+
+fn harvest_local_function_schema(
+    domain: ScriptDomain,
+    mod_path: &str,
+    source: &str,
+    stmt: &Stmt,
+) -> Option<InvocationSchema> {
+    let mut cloned = stmt.clone();
+    if let Stmt::Function { exported, .. } = &mut cloned {
+        *exported = true;
+    } else {
+        return None;
+    }
+    let temp_program = Program {
+        module: None,
+        statements: vec![cloned],
+        warnings: Vec::new(),
+    };
+    let schema_domain: SchemaDomain = domain.into();
+    let mut bundle = harvest_script_module_schemas(schema_domain, (source, &temp_program));
+    let mut inv = bundle.invocations.pop()?;
+    inv.callable = CallableKey::namespaced(schema_domain, mod_path, inv.callable.public_name);
+    Some(inv)
 }
 
 impl Walker<'_> {
@@ -204,7 +278,11 @@ impl Walker<'_> {
                     self.infer(value)?.as_str().trim_end_matches('?').into(),
                 ));
             }
-            E::If { then_block, else_block: Some(other), .. } => {
+            E::If {
+                then_block,
+                else_block: Some(other),
+                ..
+            } => {
                 let yes = self.infer(then_block.tail_expression()?)?;
                 let no = self.infer(other.tail_expression()?)?;
                 return (yes == no).then_some(yes);
@@ -281,11 +359,51 @@ impl Walker<'_> {
                     return;
                 }
                 if scope.is_none() && !engine_catalog().is_engine_symbol(self.facts.domain, name) {
+                    let mod_path = module_path(&self.facts.path);
+                    let schema_domain: SchemaDomain = self.facts.domain.into();
+                    let expected_key = CallableKey::namespaced(schema_domain, &mod_path, name);
+                    let fn_schema = self
+                        .facts
+                        .harvested_schemas
+                        .invocation(&expected_key)
+                        .cloned()
+                        .or_else(|| {
+                            harvest_local_function_schema(
+                                self.facts.domain,
+                                &mod_path,
+                                self.source,
+                                stmt,
+                            )
+                        })
+                        .unwrap_or_else(|| InvocationSchema {
+                            callable: expected_key,
+                            display_name: name.clone(),
+                            category: Some(mod_path.clone()),
+                            icon: None,
+                            doc: None,
+                            role: CallableRole::Ordinary,
+                            is_awaitable: false,
+                            is_statement_commit: false,
+                            preview: hiraku_schema::PreviewCapability::None,
+                            overloads: Vec::new(),
+                            fluent_modifiers: Vec::new(),
+                        });
+
                     let ty = return_type
                         .as_ref()
                         .map(|t| source_type(self.source, t))
                         .unwrap_or_else(|| TypeRef("Unit".into()));
-                    let params = parameters
+                    let requires_trailing_block = fn_schema.role == CallableRole::TrailingBody;
+                    let trailing_count = usize::from(
+                        requires_trailing_block
+                            && fn_schema
+                                .overloads
+                                .first()
+                                .and_then(|ov| ov.params.last())
+                                .is_some_and(|p| p.is_trailing_callable),
+                    );
+                    let visible_params_end = parameters.len().saturating_sub(trailing_count);
+                    let params = parameters[..visible_params_end]
                         .iter()
                         .map(|p| AuthoringParamSig {
                             name: p.name.clone(),
@@ -296,9 +414,12 @@ impl Walker<'_> {
                                 .unwrap_or_else(|| TypeRef("Any".into())),
                         })
                         .collect();
+                    let mut execution = engine_catalog().contract_for_type(self.facts.domain, &ty);
+                    execution.requires_trailing_block = requires_trailing_block;
+                    let doc = fn_schema.doc.clone();
                     self.facts.functions.push(AuthoringFunctionSig {
                         path: self.facts.path.clone(),
-                        module_path: module_path(&self.facts.path),
+                        module_path: mod_path,
                         name: name.clone(),
                         exported: *exported,
                         type_parameters: type_parameters.clone(),
@@ -308,7 +429,9 @@ impl Walker<'_> {
                             .is_some_and(hiraku_ui::is_ui_node_type),
                         line: self.line(*span),
                         span: *span,
-                        execution: engine_catalog().contract_for_type(self.facts.domain, &ty),
+                        doc,
+                        schema: fn_schema,
+                        execution,
                         return_type: ty,
                     });
                 }
@@ -423,7 +546,15 @@ impl Walker<'_> {
             } => {
                 self.expr(callee, None, None);
                 if let Some((owner, name)) = member(callee) {
-                    self.call(owner, name, type_arguments, arguments, expected, fallback);
+                    self.call(
+                        owner,
+                        name,
+                        type_arguments,
+                        arguments,
+                        trailing_block.as_ref(),
+                        expected,
+                        fallback,
+                    );
                 }
                 for arg in arguments {
                     self.expr(&arg.value, None, None);
@@ -444,7 +575,11 @@ impl Walker<'_> {
             | E::SafeMember { object, .. }
             | E::UnaryMinus(object)
             | E::Not(object) => self.expr(object, None, None),
-            E::If { condition, then_block, else_block } => {
+            E::If {
+                condition,
+                then_block,
+                else_block,
+            } => {
                 self.expr(condition, None, None);
                 for branch in std::iter::once(then_block).chain(else_block) {
                     for (index, stmt) in branch.statements.iter().enumerate() {
@@ -483,7 +618,11 @@ impl Walker<'_> {
                     self.expr(&field.value, None, None);
                 }
             }
-            E::String { env, interpolations, .. } => {
+            E::String {
+                env,
+                interpolations,
+                ..
+            } => {
                 for expression in interpolations {
                     self.expr(expression, None, None);
                 }
@@ -505,23 +644,39 @@ impl Walker<'_> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn call(
         &mut self,
         owner: &str,
         name: &str,
         types: &[TypeExpr],
         args: &[Argument],
+        trailing_block: Option<&Block>,
         expected: Option<&TypeRef>,
         fallback: Option<&Expr>,
     ) {
+        let callee = format!("{owner}.{name}");
         let labels: &[&str] = match (owner, name) {
             ("ui", "set") => {
                 if let Some(Expr {
                     kind: E::Symbol(role),
                     ..
-                }) = argument(args, 0, "role")
-                    && let Some(target) = argument(args, 1, "component")
-                        .and_then(|arg| module_reference(&self.facts.path, arg))
+                }) = bound_call_argument(
+                    self.facts.domain,
+                    &callee,
+                    args,
+                    trailing_block,
+                    0,
+                    "role",
+                ) && let Some(target) = bound_call_argument(
+                    self.facts.domain,
+                    &callee,
+                    args,
+                    trailing_block,
+                    1,
+                    "component",
+                )
+                .and_then(|arg| module_reference(&self.facts.path, arg))
                 {
                     self.facts
                         .ui_roles
@@ -542,14 +697,14 @@ impl Walker<'_> {
             let Some(Expr {
                 kind: E::String { value: key, .. },
                 span,
-            }) = argument(args, i, label)
+            }) = bound_call_argument(self.facts.domain, &callee, args, trailing_block, i, label)
             else {
                 continue;
             };
             let mut access = SymbolOccurrence {
                 path: self.facts.path.clone(),
                 domain: self.facts.domain,
-                operation: format!("{owner}.{name}"),
+                operation: callee.clone(),
                 argument_index: i,
                 key: key.clone(),
                 line: self.line(*span),
@@ -571,7 +726,14 @@ impl Walker<'_> {
                 access.fallback = fallback.map(|e| e.span.str_slice(self.source).to_owned());
                 fallback
             } else {
-                argument(args, 1, "value")
+                bound_call_argument(
+                    self.facts.domain,
+                    &callee,
+                    args,
+                    trailing_block,
+                    1,
+                    "value",
+                )
             };
             access.inferred_type = types
                 .first()

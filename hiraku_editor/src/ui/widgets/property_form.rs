@@ -111,6 +111,7 @@ pub enum PropertyControl {
         has_alpha: bool,
         is_byte_range: bool,
         preview: [f32; 4],
+        channel_mask: u8,
     },
     ExprOrLiteral {
         mode: ValueSourceMode,
@@ -173,6 +174,7 @@ pub enum PropertyEdit {
     PointAxis { is_y: bool, text: String },
     RgbaChannel { index: usize, text: String },
     RgbaPreset([f32; 4]),
+    RgbaMasked { rgba: [f32; 4], changed_mask: u8 },
     QuickPick(String),
     ResetOptional,
 }
@@ -213,7 +215,18 @@ fn same_shape(a: &PropertyControl, b: &PropertyControl) -> bool {
                 mode: n, inner: j, ..
             },
         ) => m == n && same_shape(i, j),
-        (RgbaColorField { has_alpha: a, .. }, RgbaColorField { has_alpha: b, .. }) => a == b,
+        (
+            RgbaColorField {
+                has_alpha: a,
+                channel_mask: ma,
+                ..
+            },
+            RgbaColorField {
+                has_alpha: b,
+                channel_mask: mb,
+                ..
+            },
+        ) => a == b && ma == mb,
         _ => std::mem::discriminant(a) == std::mem::discriminant(b),
     }
 }
@@ -442,13 +455,16 @@ fn refresh_row<K: PropertyKey>(
                 channels,
                 has_alpha,
                 is_byte_range,
+                channel_mask,
                 ..
             } => {
                 let max = if *is_byte_range { 255.0 } else { 1.0 };
                 channels
                     .iter()
+                    .enumerate()
                     .take(if *has_alpha { 4 } else { 3 })
-                    .map(|c| validate_number_raw(c, !*is_byte_range, Some(0.0), Some(max)))
+                    .filter(|(idx, _)| (*channel_mask & (1u8 << *idx)) != 0)
+                    .map(|(_, c)| validate_number_raw(c, !*is_byte_range, Some(0.0), Some(max)))
                     .find(|v| *v != ValidationState::Valid)
                     .unwrap_or(ValidationState::Valid)
             }
