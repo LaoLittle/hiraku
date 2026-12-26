@@ -416,11 +416,11 @@ const CAMERA_HANDLE_TYPE: u32 = 3;
 #[hiraku_script::hks_module(effect = control)]
 mod random_api {
     use crate::script::capabilities::{NativeError, StoryHostContext};
-    #[hks(name = "randomInt")]
+    #[hks(name = "randomInt", label = "Random Integer", category = "Math")]
     fn random_int(
         _context: &mut StoryHostContext,
-        _min: i32,
-        _max: i32,
+        #[hks(name = "min", label = "Min")] _min: i32,
+        #[hks(name = "max", label = "Max")] _max: i32,
     ) -> Result<i32, NativeError> {
         Err(NativeError::message(
             "randomInt requires a story host response",
@@ -534,22 +534,22 @@ mod native_api {
 
 
 
-    #[hks(name = "enable", receiver)]
+    #[hks(name = "enable", receiver, label = "Enabled", fluent(group = "Choice", order = 10))]
     fn native_option_enable(
         _context: &mut StoryHostContext,
         _option: OptionBuilderHandle,
-        _enabled: bool,
+        #[hks(name = "enabled", label = "Enabled", seed = true)] _enabled: bool,
     ) -> Result<OptionBuilderHandle, NativeError> {
         Err(NativeError::message(
             "option enable requires the story choice builder",
         ))
     }
 
-    #[hks(name = "params", receiver)]
+    #[hks(name = "params", receiver, label = "Params", fluent(group = "Choice", order = 12))]
     fn native_option_parameters(
         _context: &mut StoryHostContext,
         _option: OptionBuilderHandle,
-        _value: Value,
+        #[hks(name = "params", label = "Params")] _value: Value,
     ) -> Result<OptionBuilderHandle, NativeError> {
         Err(NativeError::message(
             "option params requires the story choice builder",
@@ -1050,16 +1050,16 @@ mod native_api {
         Ok(())
     }
 
-    #[hks(name = "camera")]
+    #[hks(name = "camera", label = "Camera", category = "Camera")]
     fn native_camera(
         context: &mut StoryHostContext,
-        scope: Option<CameraScope>,
+        #[hks(label = "Scope")] scope: Option<CameraScope>,
     ) -> Result<CameraHandle, NativeError> {
         context.camera.begin(scope.unwrap_or(CameraScope::Scene))
     }
 
     /// Reset the selected view, retaining this builder's timing and easing.
-    #[hks(name = "reset", selector = "CameraBuilder", receiver)]
+    #[hks(name = "reset", selector = "CameraBuilder", receiver, label = "Reset", fluent(group = "Transform", order = 24))]
     fn native_camera_reset(
         context: &mut StoryHostContext,
         CameraHandle(handle): CameraHandle,
@@ -1075,11 +1075,11 @@ mod native_api {
         Ok(CameraHandle(handle))
     }
 
-    #[hks(name = "blur", selector = "CameraBuilder", receiver)]
+    #[hks(name = "blur", selector = "CameraBuilder", receiver, label = "Blur", fluent(group = "Appearance", order = 30))]
     fn native_camera_blur(
         context: &mut StoryHostContext,
         CameraHandle(handle): CameraHandle,
-        intensity: f64,
+        #[hks(label = "Intensity", subtype = "pixel", range(0.0, 128.0, step = 0.5, soft_min = 0.0, soft_max = 32.0, decimals = 1), seed = 0.0)] intensity: f64,
     ) -> Result<CameraHandle, NativeError> {
         if !is_finite_f32(intensity) || intensity < 0.0 {
             return Err(NativeError::message(
@@ -1090,11 +1090,11 @@ mod native_api {
         Ok(CameraHandle(handle))
     }
 
-    #[hks(name = "zoom", selector = "CameraBuilder", receiver)]
+    #[hks(name = "zoom", selector = "CameraBuilder", receiver, label = "Zoom", fluent(group = "Transform", order = 12))]
     fn native_camera_zoom(
         context: &mut StoryHostContext,
         CameraHandle(handle): CameraHandle,
-        zoom: f64,
+        #[hks(label = "Zoom", subtype = "multiplier", range(0.01, 100.0, step = 0.01, soft_min = 0.25, soft_max = 4.0, decimals = 2), seed = 1.0)] zoom: f64,
     ) -> Result<CameraHandle, NativeError> {
         let zoom = zoom as f32;
         if !zoom.is_finite() || zoom <= 0.0 {
@@ -1109,11 +1109,11 @@ mod native_api {
 
     /// Scale of the visible camera area relative to the default view.
     /// Unlike zoom(), transitions interpolate view size, not magnification.
-    #[hks(name = "viewScale", selector = "CameraBuilder", receiver)]
+    #[hks(name = "viewScale", selector = "CameraBuilder", receiver, label = "View Scale", fluent(group = "Transform", order = 16))]
     fn native_camera_view_scale(
         context: &mut StoryHostContext,
         CameraHandle(handle): CameraHandle,
-        scale: f64,
+        #[hks(label = "Scale", subtype = "multiplier", range(0.0001, 100.0, step = 0.01, soft_min = 0.25, soft_max = 4.0, decimals = 2), seed = 1.0)] scale: f64,
     ) -> Result<CameraHandle, NativeError> {
         if !scale.is_finite() || !(0.0001..=100.0).contains(&scale) {
             return Err(NativeError::message(
@@ -1127,11 +1127,11 @@ mod native_api {
     }
 
     /// Relative anchors resolve against the active canvas at submission.
-    #[hks(name = "at", selector = "CameraBuilder", receiver)]
+    #[hks(name = "at", selector = "CameraBuilder", receiver, label = "Position", fluent(group = "Transform", order = 10))]
     fn native_camera_at(
         context: &mut StoryHostContext,
         CameraHandle(handle): CameraHandle,
-        position: Point,
+        #[hks(label = "Position")] position: Point,
     ) -> Result<CameraHandle, NativeError> {
         let (offset, anchor) = match position {
             Point::Absolute(x, y) => {
@@ -1153,13 +1153,13 @@ mod native_api {
         Ok(CameraHandle(handle))
     }
 
-    #[hks(name = "offset", selector = "CameraBuilder", receiver)]
+    #[hks(name = "offset", selector = "CameraBuilder", receiver, label = "Offset", fluent(group = "Transform", order = 14))]
     fn native_camera_offset(
         context: &mut StoryHostContext,
         CameraHandle(handle): CameraHandle,
-        x: f64,
-        y: f64,
-        z: f64,
+        #[hks(label = "X")] x: f64,
+        #[hks(label = "Y")] y: f64,
+        #[hks(label = "Z")] z: f64,
     ) -> Result<CameraHandle, NativeError> {
         if ![x, y, z].into_iter().all(is_finite_f32) {
             return Err(NativeError::message(
@@ -1177,13 +1177,13 @@ mod native_api {
         Ok(CameraHandle(handle))
     }
 
-    #[hks(name = "rotation", selector = "CameraBuilder", receiver)]
+    #[hks(name = "rotation", selector = "CameraBuilder", receiver, label = "Rotation", fluent(group = "Transform", order = 18))]
     fn native_camera_rotation(
         context: &mut StoryHostContext,
         CameraHandle(handle): CameraHandle,
-        x: f64,
-        y: f64,
-        z: f64,
+        #[hks(label = "X", subtype = "angleDeg")] x: f64,
+        #[hks(label = "Y", subtype = "angleDeg")] y: f64,
+        #[hks(label = "Z", subtype = "angleDeg")] z: f64,
     ) -> Result<CameraHandle, NativeError> {
         if ![x, y, z].into_iter().all(is_finite_f32) {
             return Err(NativeError::message(
@@ -1200,11 +1200,11 @@ mod native_api {
         Ok(CameraHandle(handle))
     }
 
-    #[hks(name = "roll", selector = "CameraBuilder", receiver)]
+    #[hks(name = "roll", selector = "CameraBuilder", receiver, label = "Roll", fluent(group = "Transform", order = 20))]
     fn native_camera_roll(
         context: &mut StoryHostContext,
         CameraHandle(handle): CameraHandle,
-        degrees: f64,
+        #[hks(label = "Degrees", subtype = "angleDeg", range(-3600.0, 3600.0, step = 1.0, soft_min = -180.0, soft_max = 180.0, decimals = 1), seed = 0.0)] degrees: f64,
     ) -> Result<CameraHandle, NativeError> {
         if !is_finite_f32(degrees) {
             return Err(NativeError::message(
@@ -1218,11 +1218,11 @@ mod native_api {
         Ok(CameraHandle(handle))
     }
 
-    #[hks(name = "projection", selector = "CameraBuilder", receiver)]
+    #[hks(name = "projection", selector = "CameraBuilder", receiver, label = "Projection", fluent(group = "Transform", order = 22))]
     fn native_camera_projection(
         context: &mut StoryHostContext,
         CameraHandle(handle): CameraHandle,
-        projection: CameraProjection,
+        #[hks(label = "Projection")] projection: CameraProjection,
     ) -> Result<CameraHandle, NativeError> {
         let camera = context.camera.pending_mut(handle)?;
         if camera.scope != CameraEffectScope::World && projection == CameraProjection::Perspective {
@@ -1237,22 +1237,22 @@ mod native_api {
         Ok(CameraHandle(handle))
     }
 
-    #[hks(name = "time", selector = "CameraBuilder", receiver)]
+    #[hks(name = "time", selector = "CameraBuilder", receiver, label = "Duration", fluent(group = "Timing", order = 50))]
     fn native_camera_time(
         context: &mut StoryHostContext,
         CameraHandle(handle): CameraHandle,
-        time: ScriptDuration,
+        #[hks(name = "duration", label = "Duration")] time: ScriptDuration,
     ) -> Result<CameraHandle, NativeError> {
         let duration = duration(time)?;
         context.camera.pending_mut(handle)?.duration = duration;
         Ok(CameraHandle(handle))
     }
 
-    #[hks(name = "easing", selector = "CameraBuilder", receiver)]
+    #[hks(name = "easing", selector = "CameraBuilder", receiver, label = "Easing", fluent(group = "Timing", order = 52))]
     fn native_camera_easing(
         context: &mut StoryHostContext,
         CameraHandle(handle): CameraHandle,
-        easing: Easing,
+        #[hks(label = "Easing", subtype = "easing")] easing: Easing,
     ) -> Result<CameraHandle, NativeError> {
         easing.validate()?;
         context.camera.pending_mut(handle)?.ease = easing;
@@ -1268,10 +1268,10 @@ mod native_api {
     }
 
     /// Story-authored speed, independent of the user's text-speed preference.
-    #[hks(name = "speed", selector = "printer")]
+    #[hks(name = "speed", selector = "printer", label = "Text Speed", category = "Printer")]
     fn native_printer_speed(
         context: &mut StoryHostContext,
-        multiplier: f64,
+        #[hks(label = "Multiplier", subtype = "multiplier", range(0.05, 20.0, step = 0.05, soft_min = 0.25, soft_max = 4.0, decimals = 2), seed = 1.0)] multiplier: f64,
     ) -> Result<(), NativeError> {
         if !multiplier.is_finite()
             || (multiplier as f32) <= 0.0
@@ -1559,17 +1559,17 @@ mod story_api {
         Ok(())
     }
 
-    #[hks(name = "sceneTitles")]
-    fn scene_titles(context: &mut StoryHostContext, titles: Vec<String>) -> Result<(), NativeError> {
+    #[hks(name = "sceneTitles", label = "Scene Titles")]
+    fn scene_titles(context: &mut StoryHostContext, #[hks(label = "Titles")] titles: Vec<String>) -> Result<(), NativeError> {
         context.push_effect(StoryEffect::SceneTitles(titles));
         Ok(())
     }
 
-    #[hks(name = "goto", effect = control)]
+    #[hks(name = "goto", effect = control, label = "Go To Script")]
     fn native_goto_story(
         context: &mut StoryHostContext,
-        _target: hiraku_script::native::ModuleValue,
-        _options: Option<NavigationOptions>,
+        #[hks(name = "target", label = "Target", asset = "script")] _target: hiraku_script::native::ModuleValue,
+        #[hks(name = "options", label = "Options")] _options: Option<NavigationOptions>,
     ) -> Result<hiraku_script::native::Never, NativeError> {
         let _ = context;
         Err(NativeError::message(
@@ -1577,10 +1577,10 @@ mod story_api {
         ))
     }
 
-    #[hks(name = "call", effect = control)]
+    #[hks(name = "call", effect = control, label = "Call Script")]
     fn native_call_story(
         context: &mut StoryHostContext,
-        target: hiraku_script::native::ModuleValue,
+        #[hks(label = "Target", asset = "script")] target: hiraku_script::native::ModuleValue,
     ) -> Result<(), NativeError> {
         let path = crate::script::navigation::module_name_to_path(&target.0);
         context.push_effect(StoryEffect::Navigate(NavigationRequest::call(path)?));

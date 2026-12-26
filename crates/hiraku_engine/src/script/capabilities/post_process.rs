@@ -47,12 +47,14 @@ mod modifiers {
     #[hks(
         selector = "PostProcess",
         receiver = "PostProcess",
-        result = "PostProcess"
+        result = "PostProcess",
+        label = "Blur",
+        fluent(group = "Appearance", order = 10)
     )]
     fn blur(
         context: &mut StoryHostContext,
         effect: Value,
-        radius: f64,
+        #[hks(label = "Radius", subtype = "pixel", range(0.0, 128.0, step = 0.5, soft_min = 0.0, soft_max = 32.0, decimals = 1))] radius: f64,
     ) -> Result<Value, NativeError> {
         let _ = context;
         if !radius.is_finite() || !(0.0..=128.0).contains(&radius) {
@@ -71,12 +73,14 @@ mod modifiers {
     #[hks(
         selector = "PostProcess",
         receiver = "PostProcess",
-        result = "PostProcess"
+        result = "PostProcess",
+        label = "Exposure",
+        fluent(group = "Appearance", order = 12)
     )]
     fn exposure(
         context: &mut StoryHostContext,
         effect: Value,
-        stops: f64,
+        #[hks(label = "Stops", range(-16.0, 16.0, step = 0.05, soft_min = -4.0, soft_max = 4.0, decimals = 2))] stops: f64,
     ) -> Result<Value, NativeError> {
         let _ = context;
         if !stops.is_finite() || !(-16.0..=16.0).contains(&stops) {
@@ -93,12 +97,14 @@ mod modifiers {
     #[hks(
         selector = "PostProcess",
         receiver = "PostProcess",
-        result = "PostProcess"
+        result = "PostProcess",
+        label = "Saturation",
+        fluent(group = "Appearance", order = 14)
     )]
     fn saturation(
         context: &mut StoryHostContext,
         effect: Value,
-        value: f64,
+        #[hks(name = "saturation", label = "Saturation", range(0.0, 8.0, step = 0.05, soft_min = 0.0, soft_max = 2.0, decimals = 2))] value: f64,
     ) -> Result<Value, NativeError> {
         let _ = context;
         if !value.is_finite() || !(0.0..=8.0).contains(&value) {
@@ -116,14 +122,16 @@ mod modifiers {
         name = "grayscaleGamma",
         selector = "PostProcess",
         receiver = "PostProcess",
-        result = "PostProcess"
+        result = "PostProcess",
+        label = "Grayscale Gamma",
+        fluent(group = "Appearance", order = 16)
     )]
     fn grayscale_gamma(
         context: &mut StoryHostContext,
         effect: Value,
-        red: f64,
-        green: f64,
-        blue: f64,
+        #[hks(label = "Red", range(0.01, 16.0, step = 0.05, soft_min = 0.25, soft_max = 4.0, decimals = 2))] red: f64,
+        #[hks(label = "Green", range(0.01, 16.0, step = 0.05, soft_min = 0.25, soft_max = 4.0, decimals = 2))] green: f64,
+        #[hks(label = "Blue", range(0.01, 16.0, step = 0.05, soft_min = 0.25, soft_max = 4.0, decimals = 2))] blue: f64,
     ) -> Result<Value, NativeError> {
         let _ = context;
         if [red, green, blue]
@@ -162,12 +170,14 @@ mod shader_modifiers {
     #[hks(
         selector = "ShaderEffect",
         receiver = "ShaderEffect",
-        result = "ShaderEffect"
+        result = "ShaderEffect",
+        label = "Strength",
+        fluent(group = "Appearance", order = 10)
     )]
     fn strength(
         context: &mut StoryHostContext,
         effect: Value,
-        value: f64,
+        #[hks(name = "strength", label = "Strength", subtype = "factor", range(0.0, 1.0, step = 0.01, decimals = 2))] value: f64,
     ) -> Result<Value, NativeError> {
         let _ = context;
         if !value.is_finite() || !(0.0..=1.0).contains(&value) {
@@ -186,12 +196,14 @@ mod shader_modifiers {
     #[hks(
         selector = "ShaderEffect",
         receiver = "ShaderEffect",
-        result = "ShaderEffect"
+        result = "ShaderEffect",
+        label = "Params",
+        fluent(group = "Appearance", order = 12)
     )]
     fn param(
         context: &mut StoryHostContext,
         effect: Value,
-        value: Value,
+        #[hks(label = "Value")] value: Value,
     ) -> Result<Value, NativeError> {
         let _ = context;
         modify_shader(effect, |current| match current {
@@ -235,11 +247,11 @@ pub(crate) fn register(registry: &mut NativeRegistry<StoryHostContext>) {
 mod api {
     use crate::script::capabilities::post_process::{CameraEffectScope, CameraScope, NativeError, PostProcess, SceneEffectHandle, SceneVisualTarget, ShaderEffect, StoryEffect, StoryHostContext};
 
-    #[hks(name = "postProcess")]
+    #[hks(name = "postProcess", label = "Post-Process Layer")]
     fn post_process(
         context: &mut StoryHostContext,
-        scope: CameraScope,
-        effect: PostProcess,
+        #[hks(label = "Scope")] scope: CameraScope,
+        #[hks(label = "Effect")] effect: PostProcess,
     ) -> Result<SceneEffectHandle, NativeError> {
         let scope = match scope {
             CameraScope::Background => CameraEffectScope::Background,
@@ -253,11 +265,11 @@ mod api {
         }))
     }
 
-    #[hks(name = "postProcessPicture")]
+    #[hks(name = "postProcessPicture", label = "Post-Process Picture")]
     fn picture(
         context: &mut StoryHostContext,
-        id: String,
-        effect: PostProcess,
+        #[hks(label = "ID")] id: String,
+        #[hks(label = "Effect")] effect: PostProcess,
     ) -> Result<SceneEffectHandle, NativeError> {
         if id.trim().is_empty() {
             return Err(NativeError::message("picture identity must not be empty"));
@@ -271,11 +283,11 @@ mod api {
     }
 
     /// Attach or clear a project-authored `.effect.hson`/`.wesl` shader on a layer scope.
-    #[hks(name = "shader")]
+    #[hks(name = "shader", label = "Layer Shader")]
     fn layer_shader(
         context: &mut StoryHostContext,
-        scope: CameraScope,
-        effect: ShaderEffect,
+        #[hks(label = "Scope")] scope: CameraScope,
+        #[hks(label = "Effect")] effect: ShaderEffect,
     ) -> Result<SceneEffectHandle, NativeError> {
         let scope = match scope {
             CameraScope::Background => CameraEffectScope::Background,
@@ -290,11 +302,11 @@ mod api {
     }
 
     /// Attach or clear a project-authored `.effect.hson`/`.wesl` shader on a shown picture.
-    #[hks(name = "shaderPicture")]
+    #[hks(name = "shaderPicture", label = "Picture Shader")]
     fn picture_shader(
         context: &mut StoryHostContext,
-        id: String,
-        effect: ShaderEffect,
+        #[hks(label = "ID")] id: String,
+        #[hks(label = "Effect")] effect: ShaderEffect,
     ) -> Result<SceneEffectHandle, NativeError> {
         if id.trim().is_empty() {
             return Err(NativeError::message("picture identity must not be empty"));

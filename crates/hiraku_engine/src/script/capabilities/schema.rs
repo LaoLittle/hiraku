@@ -531,7 +531,45 @@ fn story_registry() -> NativeRegistry<StoryHostContext> {
                 },
             )
             .expect("task closure signature must target its registered builtin");
+        registry
+            .set_authoring_metadata(
+                builtin,
+                hiraku_script::NativeAuthoringMeta::new()
+                    .with_display_label(if name == "seq" { "Sequence" } else { "Parallel" })
+                    .with_category("Flow")
+                    .with_role("trailingBody")
+                    .with_parameters(vec![
+                        hiraku_script::NativeParamAuthoringMeta::from_rust_ident("body")
+                            .with_display_label("Body")
+                            .with_role("trailingBody"),
+                    ]),
+            )
+            .expect("task closure authoring metadata");
     }
+    let open_comp = || {
+        hiraku_script::NativeParamAuthoringMeta::from_rust_ident("component")
+            .with_display_label("Component")
+    };
+    let open_props = || {
+        hiraku_script::NativeParamAuthoringMeta::from_rust_ident("props")
+            .with_display_label("Props")
+    };
+    registry
+        .set_authoring_metadata(
+            open_id,
+            hiraku_script::NativeAuthoringMeta::new()
+                .with_display_label("Open Modal UI")
+                .with_category("ui")
+                .with_parameters(vec![open_comp()])
+                .with_overload_parameters(vec![
+                    vec![open_comp()],
+                    vec![open_comp(), open_props()],
+                    vec![open_comp(), open_props()],
+                    vec![open_comp()],
+                    vec![open_comp(), open_props()],
+                ]),
+        )
+        .expect("ui.open authoring metadata");
     let builder_type = registry.define_type("ChoiceBuilder");
     let choice_builder_lambda = ScriptType::Callable {
         receiver: Some(Box::new(ScriptType::Named(builder_type))),
@@ -557,8 +595,23 @@ fn story_registry() -> NativeRegistry<StoryHostContext> {
             },
         )
         .expect("choice has a typed selection result");
+    let choice_body_param = || {
+        hiraku_script::NativeParamAuthoringMeta::from_rust_ident("options")
+            .with_display_label("Options")
+            .with_role("trailingBody")
+    };
     registry
-        .add_overload(
+        .set_authoring_metadata(
+            choice,
+            hiraku_script::NativeAuthoringMeta::new()
+                .with_display_label("Choice")
+                .with_category("Choice")
+                .with_role("trailingBody")
+                .with_parameters(vec![choice_body_param()]),
+        )
+        .expect("choice authoring metadata");
+    registry
+        .add_overload_with_params(
             choice,
             hiraku_script::FunctionSignature {
                 receiver: None,
@@ -567,6 +620,12 @@ fn story_registry() -> NativeRegistry<StoryHostContext> {
                 result: ScriptType::Int,
                 auto_bounds: Vec::new(),
             },
+            vec![
+                hiraku_script::NativeParamAuthoringMeta::from_rust_ident("prompt")
+                    .with_display_label("Prompt")
+                    .with_subtype("markupText"),
+                choice_body_param(),
+            ],
         )
         .expect("choice(prompt) { ... } overload must register cleanly");
     let option = registry
@@ -598,6 +657,23 @@ fn story_registry() -> NativeRegistry<StoryHostContext> {
             },
         )
         .expect("option signature must target its registered builtin");
+    registry
+        .set_authoring_metadata(
+            option,
+            hiraku_script::NativeAuthoringMeta::new()
+                .with_display_label("Option")
+                .with_fluent(hiraku_script::NativeFluentMeta {
+                    group: Some("Choice".into()),
+                    repeatable: true,
+                    order: Some(10),
+                })
+                .with_parameters(vec![
+                    hiraku_script::NativeParamAuthoringMeta::from_rust_ident("label")
+                        .with_display_label("Label")
+                        .with_subtype("markupText"),
+                ]),
+        )
+        .expect("ChoiceBuilder.option authoring metadata");
     let commit_option = registry
         .register_raw_fn(
             "intrinsics.engine.commitChoiceOption",

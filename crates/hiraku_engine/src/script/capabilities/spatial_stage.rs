@@ -166,12 +166,12 @@ mod api {
     use crate::{script::capabilities::spatial_stage::{NativeError, SceneEffectHandle, SceneVisualTarget, Stage, StageAnimationHandle, StageCameraTransitionHandle, StageLoadBuilder, StageLoadOperation, StageShakeHandle, StageViewTransitionHandle, StoryEffect, StoryHostContext, Value}, stage::StageRuntimeCommand};
     use crate::script::capabilities::ActorIdentity;
 
-    #[hks(name = "setEffect", selector = "Stage", receiver)]
+    #[hks(name = "setEffect", selector = "Stage", receiver, label = "Set Effect", fluent(group = "Effects", order = 60))]
     fn set_effect(
         context: &mut StoryHostContext,
         stage: Stage,
-        name: String,
-        enabled: bool,
+        #[hks(label = "Effect", asset = "effect")] name: String,
+        #[hks(label = "Enabled")] enabled: bool,
     ) -> Result<SceneEffectHandle, NativeError> {
         if name.trim().is_empty() {
             return Err(NativeError::message("stage effect name must not be empty"));
@@ -183,14 +183,14 @@ mod api {
             }))
     }
 
-    #[hks(name = "setLightColor", selector = "Stage", receiver)]
+    #[hks(name = "setLightColor", selector = "Stage", receiver, label = "Set Light Color", fluent(group = "Lighting", order = 50))]
     fn set_light_color(
         context: &mut StoryHostContext,
         stage: Stage,
-        name: String,
-        red: f64,
-        green: f64,
-        blue: f64,
+        #[hks(label = "Light")] name: String,
+        #[hks(label = "Red", range(0.0, 1.0, step = 0.01, decimals = 2), seed = 1.0)] red: f64,
+        #[hks(label = "Green", range(0.0, 1.0, step = 0.01, decimals = 2), seed = 1.0)] green: f64,
+        #[hks(label = "Blue", range(0.0, 1.0, step = 0.01, decimals = 2), seed = 1.0)] blue: f64,
     ) -> Result<SceneEffectHandle, NativeError> {
         let color = [red as f32, green as f32, blue as f32];
         if name.trim().is_empty()
@@ -209,11 +209,11 @@ mod api {
             }))
     }
 
-    #[hks(name = "resetLightColor", selector = "Stage", receiver)]
+    #[hks(name = "resetLightColor", selector = "Stage", receiver, label = "Reset Light Color", fluent(group = "Lighting", order = 52))]
     fn reset_light_color(
         context: &mut StoryHostContext,
         stage: Stage,
-        name: String,
+        #[hks(label = "Light")] name: String,
     ) -> Result<SceneEffectHandle, NativeError> {
         if name.trim().is_empty() {
             return Err(NativeError::message("stage light name must not be empty"));
@@ -225,11 +225,11 @@ mod api {
             }))
     }
 
-    #[hks(name = "play", selector = "Stage", receiver)]
+    #[hks(name = "play", selector = "Stage", receiver, label = "Play Animation", fluent(group = "Animation", order = 30))]
     fn play(
         context: &mut StoryHostContext,
         stage: Stage,
-        name: String,
+        #[hks(label = "Animation")] name: String,
     ) -> Result<StageAnimationHandle, NativeError> {
         if name.trim().is_empty() {
             return Err(NativeError::message(
@@ -253,11 +253,11 @@ mod api {
         Ok(handle)
     }
 
-    #[hks(name = "looped", selector = "StageAnimationBuilder", receiver)]
+    #[hks(name = "looped", selector = "StageAnimationBuilder", receiver, label = "Looped", fluent(group = "Playback", order = 10))]
     fn looped(
         context: &mut StoryHostContext,
         handle: StageAnimationHandle,
-        value: bool,
+        #[hks(label = "Looped", seed = true)] value: bool,
     ) -> Result<StageAnimationHandle, NativeError> {
         let Some((SceneVisualTarget::Spatial(StageRuntimeCommand::Play { looping, .. }), _)) =
             context.scene_visuals.pending.get_mut(&handle.0)
@@ -270,12 +270,12 @@ mod api {
         Ok(handle)
     }
 
-    #[hks(name = "clipView", selector = "Stage", receiver)]
+    #[hks(name = "clipView", selector = "Stage", receiver, label = "Clip View", fluent(group = "Views", order = 44))]
     fn clip_view(
         context: &mut StoryHostContext,
         stage: Stage,
-        name: String,
-        clip: crate::stage::ViewClip,
+        #[hks(label = "View")] name: String,
+        #[hks(label = "Clip")] clip: crate::stage::ViewClip,
     ) -> Result<SceneEffectHandle, NativeError> {
         context.scene_visuals.begin_as(SceneVisualTarget::Spatial(StageRuntimeCommand::Clip {
                 id: stage.0,
@@ -284,8 +284,8 @@ mod api {
             }))
     }
 
-    #[hks(name = "open", selector = "stage")]
-    fn open(context: &mut StoryHostContext, path: String) -> Result<StageLoadBuilder, NativeError> {
+    #[hks(name = "open", selector = "stage", label = "Open 3D Stage", category = "Stage")]
+    fn open(context: &mut StoryHostContext, #[hks(label = "Stage", asset = "stage")] path: String) -> Result<StageLoadBuilder, NativeError> {
         if path.trim().is_empty() {
             return Err(NativeError::message("stage path must not be empty"));
         }
@@ -328,16 +328,16 @@ mod api {
         context.cancel_operation(operation.0)
     }
 
-    #[hks(name = "close", selector = "Stage", receiver)]
+    #[hks(name = "close", selector = "Stage", receiver, label = "Close Stage", fluent(group = "Stage", order = 70))]
     fn close(context: &mut StoryHostContext, stage: Stage) -> Result<SceneEffectHandle, NativeError> {
         context.scene_visuals.begin_as(SceneVisualTarget::Spatial(StageRuntimeCommand::Close { id: stage.0 }))
     }
 
-    #[hks(name = "camera", selector = "Stage", receiver)]
+    #[hks(name = "camera", selector = "Stage", receiver, label = "Camera", fluent(group = "Camera", order = 20))]
     fn camera(
         context: &mut StoryHostContext,
         stage: Stage,
-        name: String,
+        #[hks(label = "Camera")] name: String,
     ) -> Result<StageCameraTransitionHandle, NativeError> {
         context
             .scene_visuals
@@ -349,13 +349,13 @@ mod api {
             }))
     }
 
-    #[hks(name = "shakeCamera", selector = "Stage", receiver)]
+    #[hks(name = "shakeCamera", selector = "Stage", receiver, label = "Shake Camera", fluent(group = "Camera", order = 22))]
     fn shake_camera(
         context: &mut StoryHostContext,
         stage: Stage,
-        x: f64,
-        y: f64,
-        z: f64,
+        #[hks(label = "X")] x: f64,
+        #[hks(label = "Y")] y: f64,
+        #[hks(label = "Z")] z: f64,
     ) -> Result<StageShakeHandle, NativeError> {
         let force = bevy::prelude::Vec3::new(x as f32, y as f32, z as f32);
         if !force.is_finite() {
@@ -384,11 +384,11 @@ mod api {
         Ok(handle)
     }
 
-    #[hks(name = "randomized", selector = "StageShakeBuilder", receiver)]
+    #[hks(name = "randomized", selector = "StageShakeBuilder", receiver, label = "Randomized", fluent(group = "Shake", order = 12))]
     fn randomized(
         context: &mut StoryHostContext,
         handle: StageShakeHandle,
-        enabled: bool,
+        #[hks(label = "Randomized", seed = true)] enabled: bool,
     ) -> Result<StageShakeHandle, NativeError> {
         let Some((SceneVisualTarget::Spatial(StageRuntimeCommand::Shake { randomized, .. }), _)) =
             context.scene_visuals.pending.get_mut(&handle.0)
@@ -401,11 +401,11 @@ mod api {
         Ok(handle)
     }
 
-    #[hks(name = "frequency", selector = "StageShakeBuilder", receiver)]
+    #[hks(name = "frequency", selector = "StageShakeBuilder", receiver, label = "Frequency", fluent(group = "Shake", order = 14))]
     fn frequency(
         context: &mut StoryHostContext,
         handle: StageShakeHandle,
-        value: i64,
+        #[hks(label = "Frequency", range(1, 240, step = 1, soft_min = 1, soft_max = 60), seed = 10)] value: i64,
     ) -> Result<StageShakeHandle, NativeError> {
         let value = u32::try_from(value)
             .ok()
@@ -424,11 +424,11 @@ mod api {
         Ok(handle)
     }
 
-    #[hks(name = "damping", selector = "StageShakeBuilder", receiver)]
+    #[hks(name = "damping", selector = "StageShakeBuilder", receiver, label = "Damping", fluent(group = "Shake", order = 16))]
     fn damping(
         context: &mut StoryHostContext,
         handle: StageShakeHandle,
-        value: f64,
+        #[hks(label = "Damping", range(0.0, 100.0, step = 0.05, soft_min = 0.0, soft_max = 10.0, decimals = 2), seed = 1.0)] value: f64,
     ) -> Result<StageShakeHandle, NativeError> {
         let value = value as f32;
         if !value.is_finite() || value < 0.0 {
@@ -447,11 +447,11 @@ mod api {
         Ok(handle)
     }
 
-    #[hks(name = "track", selector = "StageCameraBuilder", receiver)]
+    #[hks(name = "track", selector = "StageCameraBuilder", receiver, label = "View Track", fluent(group = "Camera", order = 10))]
     fn track(
         context: &mut StoryHostContext,
         handle: StageCameraTransitionHandle,
-        name: String,
+        #[hks(label = "View")] name: String,
     ) -> Result<StageCameraTransitionHandle, NativeError> {
         if name.trim().is_empty() {
             return Err(NativeError::message("stage view name must not be empty"));
@@ -471,8 +471,8 @@ mod api {
         Ok(handle)
     }
 
-    #[hks(name = "track", selector = "StageShakeBuilder", receiver)]
-    fn shake_track(context: &mut StoryHostContext, handle: StageShakeHandle, name: String) -> Result<StageShakeHandle, NativeError> {
+    #[hks(name = "track", selector = "StageShakeBuilder", receiver, label = "View Track", fluent(group = "Camera", order = 10))]
+    fn shake_track(context: &mut StoryHostContext, handle: StageShakeHandle, #[hks(label = "View")] name: String) -> Result<StageShakeHandle, NativeError> {
         if name.trim().is_empty() {
             return Err(NativeError::message("stage view name must not be empty"));
         }
@@ -485,11 +485,11 @@ mod api {
         Ok(handle)
     }
 
-    #[hks(name = "showView", selector = "Stage", receiver)]
+    #[hks(name = "showView", selector = "Stage", receiver, label = "Show View", fluent(group = "Views", order = 40))]
     fn show_view(
         context: &mut StoryHostContext,
         stage: Stage,
-        name: String,
+        #[hks(label = "View")] name: String,
     ) -> Result<StageViewTransitionHandle, NativeError> {
         context
             .scene_visuals
@@ -501,11 +501,11 @@ mod api {
             }))
     }
 
-    #[hks(name = "hideView", selector = "Stage", receiver)]
+    #[hks(name = "hideView", selector = "Stage", receiver, label = "Hide View", fluent(group = "Views", order = 42))]
     fn hide_view(
         context: &mut StoryHostContext,
         stage: Stage,
-        name: String,
+        #[hks(label = "View")] name: String,
     ) -> Result<StageViewTransitionHandle, NativeError> {
         context
             .scene_visuals

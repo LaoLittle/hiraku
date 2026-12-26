@@ -94,8 +94,29 @@ pub(crate) fn register(registry: &mut NativeRegistry<StoryHostContext>) {
                 },
             )
             .expect("onExpire Module signature");
+        let expire_param = || {
+            vec![
+                hiraku_script::NativeParamAuthoringMeta::from_rust_ident("target")
+                    .with_display_label("Target")
+                    .with_asset_kind("script"),
+            ]
+        };
+        let order = if selector_type == "CountdownBuilder" { 14 } else { 12 };
         registry
-            .add_overload(
+            .set_authoring_metadata(
+                id,
+                hiraku_script::NativeAuthoringMeta::new()
+                    .with_display_label("On Expire")
+                    .with_fluent(hiraku_script::NativeFluentMeta {
+                        group: Some("Navigation".into()),
+                        repeatable: false,
+                        order: Some(order),
+                    })
+                    .with_parameters(expire_param()),
+            )
+            .expect("onExpire authoring metadata");
+        registry
+            .add_overload_with_params(
                 id,
                 hiraku_script::FunctionSignature {
                     receiver: Some(hiraku_script::ScriptType::Named(sym)),
@@ -104,6 +125,7 @@ pub(crate) fn register(registry: &mut NativeRegistry<StoryHostContext>) {
                     result: hiraku_script::ScriptType::Named(sym),
                     auto_bounds: Vec::new(),
                 },
+                expire_param(),
             )
             .expect("onExpire String overload");
     }
@@ -132,24 +154,24 @@ mod factory {
 #[hiraku_script::hks_module(effect = effect)]
 mod methods {
     use crate::script::capabilities::clock::{Countdown, CountdownBuilder, CountdownResetBuilder, Duration, NativeError, NavigationRequest, PendingTimer, ScriptDuration, StoryHostContext, TimerState, script_duration};
-    #[hks(name = "time", selector = "CountdownBuilder", receiver)]
-    pub(crate) fn time(context: &mut StoryHostContext, builder: CountdownBuilder, value: ScriptDuration) -> Result<CountdownBuilder, NativeError> {
+    #[hks(name = "time", selector = "CountdownBuilder", receiver, label = "Duration", fluent(group = "Timing", order = 10))]
+    pub(crate) fn time(context: &mut StoryHostContext, builder: CountdownBuilder, #[hks(label = "Duration")] value: ScriptDuration) -> Result<CountdownBuilder, NativeError> {
         let value = crate::script::capabilities::duration(value)?;
         let PendingTimer::Create { duration, .. } = context.clock.create(builder.0)? else { unreachable!() };
         *duration = value; Ok(builder)
     }
-    #[hks(name = "pause", selector = "CountdownBuilder", receiver)]
+    #[hks(name = "pause", selector = "CountdownBuilder", receiver, label = "Start Paused", fluent(group = "State", order = 20))]
     pub(crate) fn builder_pause(context: &mut StoryHostContext, builder: CountdownBuilder) -> Result<CountdownBuilder, NativeError> {
         let PendingTimer::Create { running, .. } = context.clock.create(builder.0)? else { unreachable!() };
         *running = false; Ok(builder)
     }
-    #[hks(name = "resume", selector = "CountdownBuilder", receiver)]
+    #[hks(name = "resume", selector = "CountdownBuilder", receiver, label = "Start Running", fluent(group = "State", order = 21))]
     pub(crate) fn builder_resume(context: &mut StoryHostContext, builder: CountdownBuilder) -> Result<CountdownBuilder, NativeError> {
         let PendingTimer::Create { running, .. } = context.clock.create(builder.0)? else { unreachable!() };
         *running = true; Ok(builder)
     }
-    #[hks(name = "named", selector = "CountdownBuilder", receiver)]
-    fn builder_named(context: &mut StoryHostContext, builder: CountdownBuilder, name: String) -> Result<CountdownBuilder, NativeError> {
+    #[hks(name = "named", selector = "CountdownBuilder", receiver, label = "Name", fluent(group = "Timer", order = 12))]
+    fn builder_named(context: &mut StoryHostContext, builder: CountdownBuilder, #[hks(label = "Name")] name: String) -> Result<CountdownBuilder, NativeError> {
         context.clock.validate_name(builder.0, &name)?;
         let PendingTimer::Create { name: target, .. } = context.clock.create(builder.0)? else { unreachable!() };
         *target = Some(name); Ok(builder)
@@ -184,8 +206,8 @@ mod methods {
         context.clock.timers.insert(builder.0, TimerState { remaining: duration, elapsed: Duration::ZERO, running, navigation, name });
         Ok(Countdown(builder.0))
     }
-    #[hks(selector = "Countdown", receiver)]
-    pub(crate) fn named(context: &mut StoryHostContext, timer: Countdown, name: String) -> Result<Countdown, NativeError> {
+    #[hks(selector = "Countdown", receiver, label = "Name", fluent(group = "Timer", order = 10))]
+    pub(crate) fn named(context: &mut StoryHostContext, timer: Countdown, #[hks(label = "Name")] name: String) -> Result<Countdown, NativeError> {
         context.clock.validate_name(timer.0, &name)?;
         context.clock.get_mut(timer)?.name = Some(name); Ok(timer)
     }
@@ -212,29 +234,29 @@ mod methods {
         let timer = set_identity_on_expire(context, timer, path)?;
         Ok(hiraku_script::native::IntoHksValue::into_hks_value(timer))
     }
-    #[hks(selector = "Countdown", receiver, effect = query)]
+    #[hks(selector = "Countdown", receiver, effect = query, label = "Remaining", fluent(group = "Query", order = 50))]
     pub(crate) fn remaining(context: &mut StoryHostContext, timer: Countdown) -> Result<ScriptDuration, NativeError> {
         script_duration(context.clock.get_mut(timer)?.remaining)
     }
-    #[hks(selector = "Countdown", receiver, effect = query)]
+    #[hks(selector = "Countdown", receiver, effect = query, label = "Elapsed", fluent(group = "Query", order = 52))]
     pub(crate) fn elapsed(context: &mut StoryHostContext, timer: Countdown) -> Result<ScriptDuration, NativeError> {
         script_duration(context.clock.get_mut(timer)?.elapsed)
     }
-    #[hks(selector = "Countdown", receiver)]
+    #[hks(selector = "Countdown", receiver, label = "Pause", fluent(group = "State", order = 20))]
     pub(crate) fn pause(context: &mut StoryHostContext, timer: Countdown) -> Result<Countdown, NativeError> {
         context.clock.get_mut(timer)?.running = false; Ok(timer)
     }
-    #[hks(selector = "Countdown", receiver)]
+    #[hks(selector = "Countdown", receiver, label = "Resume", fluent(group = "State", order = 21))]
     pub(crate) fn resume(context: &mut StoryHostContext, timer: Countdown) -> Result<Countdown, NativeError> {
         context.clock.get_mut(timer)?.running = true; Ok(timer)
     }
-    #[hks(selector = "Countdown", receiver)]
+    #[hks(selector = "Countdown", receiver, label = "Reset", fluent(group = "Timer", order = 30))]
     pub(crate) fn reset(context: &mut StoryHostContext, timer: Countdown) -> Result<CountdownResetBuilder, NativeError> {
         context.clock.get_mut(timer)?;
         context.clock.insert(PendingTimer::Reset { timer: timer.0, duration: Duration::ZERO }).map(CountdownResetBuilder)
     }
-    #[hks(name = "time", selector = "CountdownResetBuilder", receiver)]
-    pub(crate) fn reset_time(context: &mut StoryHostContext, builder: CountdownResetBuilder, value: ScriptDuration) -> Result<CountdownResetBuilder, NativeError> {
+    #[hks(name = "time", selector = "CountdownResetBuilder", receiver, label = "Duration", fluent(group = "Timing", order = 10))]
+    pub(crate) fn reset_time(context: &mut StoryHostContext, builder: CountdownResetBuilder, #[hks(label = "Duration")] value: ScriptDuration) -> Result<CountdownResetBuilder, NativeError> {
         let value = crate::script::capabilities::duration(value)?;
         match context.clock.pending.get_mut(&builder.0) {
             Some(PendingTimer::Reset { duration, .. }) => *duration = value,
@@ -253,7 +275,7 @@ mod methods {
         context.clock.pending.remove(&builder.0);
         Ok(timer)
     }
-    #[hks(selector = "Countdown", receiver)]
+    #[hks(selector = "Countdown", receiver, label = "Dispose", fluent(group = "Timer", order = 40))]
     pub(crate) fn dispose(context: &mut StoryHostContext, timer: Countdown) -> Result<(), NativeError> {
         context.clock.get_mut(timer)?;
         context.clock.timers.remove(&timer.0); Ok(())

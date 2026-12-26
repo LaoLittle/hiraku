@@ -179,8 +179,8 @@ mod reveal_operation {
 mod printer_api {
     use crate::script::capabilities::ui_roles::{NativeError, PrinterRevealOperation, REVEAL_OPERATION, StoryEffect, StoryHostContext, Value};
 
-    #[hks(name = "waitForReveal")]
-    fn wait_for_reveal(context: &mut StoryHostContext, count: i64) -> Result<PrinterRevealOperation, NativeError> {
+    #[hks(name = "waitForReveal", label = "Wait For Text Reveal")]
+    fn wait_for_reveal(context: &mut StoryHostContext, #[hks(label = "Count", range(0, 100000, step = 1, soft_min = 0, soft_max = 200))] count: i64) -> Result<PrinterRevealOperation, NativeError> {
         let count = u64::try_from(count)
             .map_err(|_| NativeError::message("printer.waitForReveal requires a nonnegative character count"))?;
         let id = context.submit_operation([StoryEffect::WaitForReveal { count, page_started: false }], Value::Unit)?;

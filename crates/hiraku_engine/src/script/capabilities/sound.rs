@@ -175,6 +175,16 @@ pub(crate) fn register(registry: &mut NativeRegistry<StoryHostContext>) {
         receiver: None, parameters: vec![target.clone()], variadic: None, result,
         auto_bounds: Vec::new(),
     }).expect("audio stop exposes its target enum schema");
+    registry.set_authoring_metadata(
+        stop,
+        hiraku_script::NativeAuthoringMeta::new()
+            .with_display_label("Stop Audio")
+            .with_category("Audio")
+            .with_parameters(vec![
+                hiraku_script::NativeParamAuthoringMeta::from_rust_ident("target")
+                    .with_display_label("Target"),
+            ]),
+    ).expect("audio stop authoring metadata");
     let volume = registry.register_selector_raw_fn("audio", "volume", hiraku_script::NativeEffect::Effect,
         move |context, call| {
             let [target, volume] = call.arguments.as_slice() else {
@@ -197,6 +207,28 @@ pub(crate) fn register(registry: &mut NativeRegistry<StoryHostContext>) {
         variadic: None, result,
         auto_bounds: Vec::new(),
     }).expect("audio volume exposes named channels and the main score");
+    registry.set_authoring_metadata(
+        volume,
+        hiraku_script::NativeAuthoringMeta::new()
+            .with_display_label("Set Audio Volume")
+            .with_category("Audio")
+            .with_parameters(vec![
+                hiraku_script::NativeParamAuthoringMeta::from_rust_ident("target")
+                    .with_display_label("Target"),
+                hiraku_script::NativeParamAuthoringMeta::from_rust_ident("volume")
+                    .with_display_label("Volume")
+                    .with_subtype("multiplier")
+                    .with_range(hiraku_script::NativeRangeMeta {
+                        min: hiraku_script::AuthoringFloat(0.0),
+                        max: hiraku_script::AuthoringFloat(1.0),
+                        step: Some(hiraku_script::AuthoringFloat(0.01)),
+                        soft_min: Some(hiraku_script::AuthoringFloat(0.0)),
+                        soft_max: Some(hiraku_script::AuthoringFloat(1.0)),
+                        unit: None,
+                        decimals: Some(2),
+                    }),
+            ]),
+    ).expect("audio volume authoring metadata");
     registry.removed_function("stopBgm", "use audio.stop(.bgm).time(duration)").expect("removed music stop diagnostic");
     registry.removed_function("stopVoice", "use audio.stopVoice()").expect("removed voice stop diagnostic");
     for owner in ["MusicBuilder", "NamedSfxBuilder"] {
@@ -221,8 +253,11 @@ pub(crate) fn register(registry: &mut NativeRegistry<StoryHostContext>) {
 #[hiraku_script::hks_module("playback", effect = effect)]
 mod guide_api {
     use super::{NativeError, StoryEffect, StoryHostContext, nonempty};
-    #[hks(name = "playGuide")]
-    fn play_guide(context: &mut StoryHostContext, name: String) -> Result<(), NativeError> {
+    #[hks(name = "playGuide", label = "Play Guide Voice", category = "Audio")]
+    fn play_guide(
+        context: &mut StoryHostContext,
+        #[hks(label = "Voice", asset = "voice")] name: String,
+    ) -> Result<(), NativeError> {
         nonempty(&name)?;
         context.push_effect(StoryEffect::PlayGuide(name));
         Ok(())
@@ -248,55 +283,55 @@ mod channel_api {
 #[hiraku_script::hks_module(effect = effect)]
 mod api {
     use crate::script::capabilities::sound::{AudioStopBuilder, AudioStopOperation, AudioVolumeBuilder, AudioVolumeOperation, Channel, MusicBuilder, MusicOperation, NamedSfxBuilder, NativeError, PendingAudio, ScriptDuration, SfxBuilder, SfxOperation, StoryEffect, StoryHostContext, Value, VoiceBuilder, VoiceOperation, commit_sound, gain, nonempty};
-    #[hks(name = "bgm")]
-    pub(crate) fn bgm(context: &mut StoryHostContext, path: String) -> Result<MusicBuilder, NativeError> {
+    #[hks(name = "bgm", label = "Play Music", category = "Audio")]
+    pub(crate) fn bgm(context: &mut StoryHostContext, #[hks(label = "Music", asset = "music")] path: String) -> Result<MusicBuilder, NativeError> {
         context.sound.begin(Channel::Music, path).map(MusicBuilder)
     }
-    #[hks(name = "sfx")]
-    fn sfx(context: &mut StoryHostContext, path: String) -> Result<SfxBuilder, NativeError> {
+    #[hks(name = "sfx", label = "Play SFX", category = "Audio")]
+    fn sfx(context: &mut StoryHostContext, #[hks(label = "SFX", asset = "sfx")] path: String) -> Result<SfxBuilder, NativeError> {
         context.sound.begin(Channel::Sfx, path).map(SfxBuilder)
     }
-    #[hks(name = "voice")]
-    fn voice(context: &mut StoryHostContext, path: String) -> Result<VoiceBuilder, NativeError> {
+    #[hks(name = "voice", label = "Play Voice", category = "Audio")]
+    fn voice(context: &mut StoryHostContext, #[hks(label = "Voice", asset = "voice")] path: String) -> Result<VoiceBuilder, NativeError> {
         context.sound.begin(Channel::Voice, path).map(VoiceBuilder)
     }
-    #[hks(name = "channel", selector = "MusicBuilder", receiver)]
-    fn music_channel(context: &mut StoryHostContext, builder: MusicBuilder, name: String) -> Result<MusicBuilder, NativeError> {
+    #[hks(name = "channel", selector = "MusicBuilder", receiver, label = "Channel", fluent(group = "Audio", order = 14))]
+    fn music_channel(context: &mut StoryHostContext, builder: MusicBuilder, #[hks(label = "Channel")] name: String) -> Result<MusicBuilder, NativeError> {
         nonempty(&name)?; context.sound.sound(builder.0, Channel::Music, false)?.channel_name = Some(name); Ok(builder)
     }
-    #[hks(name = "channel", selector = "SfxBuilder", receiver)]
-    fn sfx_channel(context: &mut StoryHostContext, builder: SfxBuilder, name: String) -> Result<NamedSfxBuilder, NativeError> {
+    #[hks(name = "channel", selector = "SfxBuilder", receiver, label = "Channel", fluent(group = "Audio", order = 12))]
+    fn sfx_channel(context: &mut StoryHostContext, builder: SfxBuilder, #[hks(label = "Channel")] name: String) -> Result<NamedSfxBuilder, NativeError> {
         nonempty(&name)?; context.sound.sound(builder.0, Channel::Sfx, false)?.channel_name = Some(name); Ok(NamedSfxBuilder(builder.0))
     }
-    #[hks(name = "channel", selector = "NamedSfxBuilder", receiver)]
-    fn named_sfx_channel(context: &mut StoryHostContext, builder: NamedSfxBuilder, name: String) -> Result<NamedSfxBuilder, NativeError> {
+    #[hks(name = "channel", selector = "NamedSfxBuilder", receiver, label = "Channel", fluent(group = "Audio", order = 12))]
+    fn named_sfx_channel(context: &mut StoryHostContext, builder: NamedSfxBuilder, #[hks(label = "Channel")] name: String) -> Result<NamedSfxBuilder, NativeError> {
         nonempty(&name)?; context.sound.sound(builder.0, Channel::Sfx, true)?.channel_name = Some(name); Ok(builder)
     }
-    #[hks(name = "looped", selector = "MusicBuilder", receiver)]
-    fn music_looped(context: &mut StoryHostContext, builder: MusicBuilder, enabled: Option<bool>) -> Result<MusicBuilder, NativeError> {
+    #[hks(name = "looped", selector = "MusicBuilder", receiver, label = "Looped", fluent(group = "Audio", order = 12))]
+    fn music_looped(context: &mut StoryHostContext, builder: MusicBuilder, #[hks(label = "Looped", seed = true)] enabled: Option<bool>) -> Result<MusicBuilder, NativeError> {
         context.sound.sound(builder.0, Channel::Music, false)?.looped = enabled.unwrap_or(true); Ok(builder)
     }
-    #[hks(name = "looped", selector = "NamedSfxBuilder", receiver)]
-    fn sfx_looped(context: &mut StoryHostContext, builder: NamedSfxBuilder, enabled: Option<bool>) -> Result<NamedSfxBuilder, NativeError> {
+    #[hks(name = "looped", selector = "NamedSfxBuilder", receiver, label = "Looped", fluent(group = "Audio", order = 14))]
+    fn sfx_looped(context: &mut StoryHostContext, builder: NamedSfxBuilder, #[hks(label = "Looped", seed = true)] enabled: Option<bool>) -> Result<NamedSfxBuilder, NativeError> {
         context.sound.sound(builder.0, Channel::Sfx, true)?.looped = enabled.unwrap_or(true); Ok(builder)
     }
-    #[hks(name = "voices", selector = "NamedSfxBuilder", receiver)]
-    fn sfx_voices(context: &mut StoryHostContext, builder: NamedSfxBuilder, count: i64) -> Result<NamedSfxBuilder, NativeError> {
+    #[hks(name = "voices", selector = "NamedSfxBuilder", receiver, label = "Max Voices", fluent(group = "Audio", order = 16))]
+    fn sfx_voices(context: &mut StoryHostContext, builder: NamedSfxBuilder, #[hks(label = "Voices", range(1, 255, step = 1, soft_min = 1, soft_max = 16), seed = 4)] count: i64) -> Result<NamedSfxBuilder, NativeError> {
         let count = u8::try_from(count).ok().and_then(std::num::NonZeroU8::new)
             .ok_or_else(|| NativeError::message("sound voices must be between 1 and 255"))?;
         context.sound.sound(builder.0, Channel::Sfx, true)?.voices = (count.get() > 1).then_some(count);
         Ok(builder)
     }
-    #[hks(name = "time", selector = "AudioStopBuilder", receiver)]
-    fn stop_time(context: &mut StoryHostContext, builder: AudioStopBuilder, value: ScriptDuration) -> Result<AudioStopBuilder, NativeError> {
+    #[hks(name = "time", selector = "AudioStopBuilder", receiver, label = "Fade Duration", fluent(group = "Timing", order = 10))]
+    fn stop_time(context: &mut StoryHostContext, builder: AudioStopBuilder, #[hks(label = "Duration")] value: ScriptDuration) -> Result<AudioStopBuilder, NativeError> {
         let value = crate::script::capabilities::duration(value)?;
         match context.sound.pending.get_mut(&builder.0) {
             Some(PendingAudio::Stop { duration, .. }) => *duration = value,
             _ => return Err(NativeError::message("invalid or committed audio stop builder")),
         } Ok(builder)
     }
-    #[hks(name = "time", selector = "AudioVolumeBuilder", receiver)]
-    fn volume_time(context: &mut StoryHostContext, builder: AudioVolumeBuilder, value: ScriptDuration) -> Result<AudioVolumeBuilder, NativeError> {
+    #[hks(name = "time", selector = "AudioVolumeBuilder", receiver, label = "Fade Duration", fluent(group = "Timing", order = 10))]
+    fn volume_time(context: &mut StoryHostContext, builder: AudioVolumeBuilder, #[hks(label = "Duration")] value: ScriptDuration) -> Result<AudioVolumeBuilder, NativeError> {
         let value = crate::script::capabilities::duration(value)?;
         match context.sound.pending.get_mut(&builder.0) {
             Some(PendingAudio::Volume { duration, .. }) => *duration = value,
@@ -331,13 +366,13 @@ mod api {
         context.register_operation_kind(operation, 144)?;
         Ok(AudioVolumeOperation(operation))
     }
-    #[hks(name = "volume", selector = "MusicBuilder", receiver)]
-    fn music_volume(context: &mut StoryHostContext, builder: MusicBuilder, volume: f64) -> Result<MusicBuilder, NativeError> {
+    #[hks(name = "volume", selector = "MusicBuilder", receiver, label = "Volume", fluent(group = "Audio", order = 10))]
+    fn music_volume(context: &mut StoryHostContext, builder: MusicBuilder, #[hks(label = "Volume", subtype = "multiplier", range(0.0, 1.0, step = 0.01, soft_min = 0.0, soft_max = 1.0, decimals = 2), seed = 1.0)] volume: f64) -> Result<MusicBuilder, NativeError> {
         let volume = gain(volume)?;
         context.sound.sound(builder.0, Channel::Music, false)?.volume = volume; Ok(builder)
     }
-    #[hks(name = "time", selector = "MusicBuilder", receiver)]
-    pub(crate) fn music_time(context: &mut StoryHostContext, builder: MusicBuilder, value: ScriptDuration) -> Result<MusicBuilder, NativeError> {
+    #[hks(name = "time", selector = "MusicBuilder", receiver, label = "Fade Duration", fluent(group = "Timing", order = 20))]
+    pub(crate) fn music_time(context: &mut StoryHostContext, builder: MusicBuilder, #[hks(label = "Duration")] value: ScriptDuration) -> Result<MusicBuilder, NativeError> {
         let value = crate::script::capabilities::duration(value)?;
         context.sound.sound(builder.0, Channel::Music, false)?.fade_in = (!value.is_zero()).then_some(value); Ok(builder)
     }
@@ -351,13 +386,13 @@ mod api {
         context.validate_operation_kind(operation.0, 140)?;
         context.await_operation(operation.0)
     }
-    #[hks(name = "volume", selector = "SfxBuilder", receiver)]
-    fn sfx_volume(context: &mut StoryHostContext, builder: SfxBuilder, volume: f64) -> Result<SfxBuilder, NativeError> {
+    #[hks(name = "volume", selector = "SfxBuilder", receiver, label = "Volume", fluent(group = "Audio", order = 10))]
+    fn sfx_volume(context: &mut StoryHostContext, builder: SfxBuilder, #[hks(label = "Volume", subtype = "multiplier", range(0.0, 1.0, step = 0.01, soft_min = 0.0, soft_max = 1.0, decimals = 2), seed = 1.0)] volume: f64) -> Result<SfxBuilder, NativeError> {
         let volume = gain(volume)?;
         context.sound.sound(builder.0, Channel::Sfx, false)?.volume = volume; Ok(builder)
     }
-    #[hks(name = "time", selector = "SfxBuilder", receiver)]
-    fn sfx_time(context: &mut StoryHostContext, builder: SfxBuilder, value: ScriptDuration) -> Result<SfxBuilder, NativeError> {
+    #[hks(name = "time", selector = "SfxBuilder", receiver, label = "Fade Duration", fluent(group = "Timing", order = 20))]
+    fn sfx_time(context: &mut StoryHostContext, builder: SfxBuilder, #[hks(label = "Duration")] value: ScriptDuration) -> Result<SfxBuilder, NativeError> {
         let value = crate::script::capabilities::duration(value)?;
         context.sound.sound(builder.0, Channel::Sfx, false)?.fade_in = (!value.is_zero()).then_some(value); Ok(builder)
     }
@@ -371,13 +406,13 @@ mod api {
         context.validate_operation_kind(operation.0, 141)?;
         context.await_operation(operation.0)
     }
-    #[hks(name = "volume", selector = "NamedSfxBuilder", receiver)]
-    fn named_sfx_volume(context: &mut StoryHostContext, builder: NamedSfxBuilder, volume: f64) -> Result<NamedSfxBuilder, NativeError> {
+    #[hks(name = "volume", selector = "NamedSfxBuilder", receiver, label = "Volume", fluent(group = "Audio", order = 10))]
+    fn named_sfx_volume(context: &mut StoryHostContext, builder: NamedSfxBuilder, #[hks(label = "Volume", subtype = "multiplier", range(0.0, 1.0, step = 0.01, soft_min = 0.0, soft_max = 1.0, decimals = 2), seed = 1.0)] volume: f64) -> Result<NamedSfxBuilder, NativeError> {
         let volume = gain(volume)?;
         context.sound.sound(builder.0, Channel::Sfx, true)?.volume = volume; Ok(builder)
     }
-    #[hks(name = "time", selector = "NamedSfxBuilder", receiver)]
-    fn named_sfx_time(context: &mut StoryHostContext, builder: NamedSfxBuilder, value: ScriptDuration) -> Result<NamedSfxBuilder, NativeError> {
+    #[hks(name = "time", selector = "NamedSfxBuilder", receiver, label = "Fade Duration", fluent(group = "Timing", order = 20))]
+    fn named_sfx_time(context: &mut StoryHostContext, builder: NamedSfxBuilder, #[hks(label = "Duration")] value: ScriptDuration) -> Result<NamedSfxBuilder, NativeError> {
         let value = crate::script::capabilities::duration(value)?;
         context.sound.sound(builder.0, Channel::Sfx, true)?.fade_in = (!value.is_zero()).then_some(value); Ok(builder)
     }
@@ -392,18 +427,18 @@ mod api {
         context.await_operation(operation.0)
     }
     /// Retain the recording for dialogue history without starting a playback operation.
-    #[hks(name = "enabled", selector = "VoiceBuilder", receiver)]
-    fn voice_enabled(context: &mut StoryHostContext, builder: VoiceBuilder, enabled: bool) -> Result<VoiceBuilder, NativeError> {
+    #[hks(name = "enabled", selector = "VoiceBuilder", receiver, label = "Enabled", fluent(group = "Audio", order = 14))]
+    fn voice_enabled(context: &mut StoryHostContext, builder: VoiceBuilder, #[hks(label = "Enabled", seed = true)] enabled: bool) -> Result<VoiceBuilder, NativeError> {
         context.sound.sound(builder.0, Channel::Voice, false)?.suppressed = !enabled; Ok(builder)
     }
-    #[hks(name = "channel", selector = "VoiceBuilder", receiver)]
-    fn voice_channel(context: &mut StoryHostContext, builder: VoiceBuilder, name: String) -> Result<VoiceBuilder, NativeError> {
+    #[hks(name = "channel", selector = "VoiceBuilder", receiver, label = "Channel", fluent(group = "Audio", order = 12))]
+    fn voice_channel(context: &mut StoryHostContext, builder: VoiceBuilder, #[hks(label = "Channel")] name: String) -> Result<VoiceBuilder, NativeError> {
         nonempty(&name)?;
         context.sound.sound(builder.0, Channel::Voice, false)?.channel_name = Some(name);
         Ok(builder)
     }
-    #[hks(name = "volume", selector = "VoiceBuilder", receiver)]
-    fn voice_volume(context: &mut StoryHostContext, builder: VoiceBuilder, volume: f64) -> Result<VoiceBuilder, NativeError> {
+    #[hks(name = "volume", selector = "VoiceBuilder", receiver, label = "Volume", fluent(group = "Audio", order = 10))]
+    fn voice_volume(context: &mut StoryHostContext, builder: VoiceBuilder, #[hks(label = "Volume", subtype = "multiplier", range(0.0, 1.0, step = 0.01, soft_min = 0.0, soft_max = 1.0, decimals = 2), seed = 1.0)] volume: f64) -> Result<VoiceBuilder, NativeError> {
         let volume = gain(volume)?;
         context.sound.sound(builder.0, Channel::Voice, false)?.volume = volume; Ok(builder)
     }

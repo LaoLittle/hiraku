@@ -4,12 +4,47 @@
 //! modules used by the runtime. They do not instantiate a VM, grant capabilities,
 //! or execute project source.
 
-use hiraku_script::{BuiltinManifest, ScriptSource, ScriptType};
+use hiraku_script::{BuiltinManifest, ScriptSource};
+
+pub mod authoring_schema;
+pub mod hson_schemas;
+pub mod lint;
+
+pub use authoring_schema::{
+    IntoHarvestModule, harvest_script_module_schemas, universal_schema_bundle,
+};
+pub use hiraku_schema::{PluginSchemaBundle, ScriptDomain as SchemaDomain};
+pub use hson_schemas::{data_schema_bundle, hson_document_root_schema};
+pub use lint::{
+    CODE_AUTHORING_HARD_RANGE_EXCEEDED, CODE_RUNTIME_CONTRACT_VIOLATION, check_authoring_literals,
+    check_authoring_literals_with_bundles,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScriptDomain {
     Story,
     Ui,
+}
+
+impl From<ScriptDomain> for hiraku_schema::ScriptDomain {
+    fn from(domain: ScriptDomain) -> Self {
+        match domain {
+            ScriptDomain::Story => Self::Story,
+            ScriptDomain::Ui => Self::Ui,
+        }
+    }
+}
+
+impl TryFrom<hiraku_schema::ScriptDomain> for ScriptDomain {
+    type Error = ();
+
+    fn try_from(domain: hiraku_schema::ScriptDomain) -> Result<Self, Self::Error> {
+        match domain {
+            hiraku_schema::ScriptDomain::Story => Ok(Self::Story),
+            hiraku_schema::ScriptDomain::Ui => Ok(Self::Ui),
+            hiraku_schema::ScriptDomain::Data => Err(()),
+        }
+    }
 }
 
 impl ScriptDomain {
@@ -791,1290 +826,14 @@ impl FluentApiSchema {
     }
 }
 
-fn humanize_param_name(raw: &str) -> String {
-    let trimmed = raw.trim().trim_start_matches('_');
-    if trimmed.is_empty() {
-        return String::new();
-    }
-    if trimmed.eq_ignore_ascii_case("id") {
-        return "ID".to_string();
-    }
-    let mut words: Vec<String> = Vec::new();
-    let mut current = String::new();
-    let mut prev_was_lower = false;
-    for ch in trimmed.chars() {
-        if ch == '_' || ch == '-' {
-            if !current.is_empty() {
-                words.push(std::mem::take(&mut current));
-            }
-            prev_was_lower = false;
-            continue;
-        }
-        if ch.is_ascii_uppercase() && prev_was_lower && !current.is_empty() {
-            words.push(std::mem::take(&mut current));
-        }
-        current.push(ch);
-        prev_was_lower = ch.is_ascii_lowercase() || ch.is_ascii_digit();
-    }
-    if !current.is_empty() {
-        words.push(current);
-    }
-    words
-        .into_iter()
-        .map(|w| {
-            if w.eq_ignore_ascii_case("id") {
-                "ID".to_string()
-            } else if w.eq_ignore_ascii_case("sfx") {
-                "SFX".to_string()
-            } else {
-                let mut chars = w.chars();
-                match chars.next() {
-                    Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
-                    None => String::new(),
-                }
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-fn infer_param_name(
-    callee_or_selector: &str,
-    method: Option<&str>,
-    param_index: usize,
-    raw_name: Option<&str>,
-) -> String {
-    let explicit: Option<&'static str> = match (callee_or_selector, method, param_index) {
-        // Constructors & namespace actions (`method == None`)
-        ("bg" | "cg", None, 0) => Some("Texture"),
-        ("char", None, 0) => Some("Character"),
-        ("scene.picture", None, 0) => Some("ID"),
-        ("scene.picture", None, 1) => Some("Texture"),
-        ("scene.video", None, 0) => Some("ID"),
-        ("scene.video", None, 1) => Some("Movie"),
-        (
-            "scene.transformPicture"
-            | "scene.hidePicture"
-            | "scene.stopPictureMotion"
-            | "scene.waitPictureReady",
-            None,
-            0,
-        ) => Some("ID"),
-        ("scene.movePicture" | "scene.pivotPicture", None, 0) => Some("ID"),
-        ("scene.movePicture" | "scene.pivotPicture", None, 1) => Some("X"),
-        ("scene.movePicture" | "scene.pivotPicture", None, 2) => Some("Y"),
-        ("scene.tintPicture", None, 0) => Some("ID"),
-        ("scene.tintPicture", None, 1) => Some("Red"),
-        ("scene.tintPicture", None, 2) => Some("Green"),
-        ("scene.tintPicture", None, 3) => Some("Blue"),
-        ("scene.tintPicture", None, 4) => Some("Alpha"),
-        ("scene.blurPicture", None, 0) => Some("ID"),
-        ("scene.blurPicture", None, 1) => Some("Radius"),
-        ("scene.noisePicture", None, 0) => Some("ID"),
-        ("scene.noisePicture", None, 1) => Some("Width"),
-        ("scene.noisePicture", None, 2) => Some("Height"),
-        ("scene.noisePicture", None, 3) => Some("Interval"),
-        ("scene.startPictureJitter", None, 0) => Some("ID"),
-        ("scene.startPictureJitter", None, 1) => Some("X"),
-        ("scene.startPictureJitter", None, 2) => Some("Y"),
-        ("scene.startPictureJitter", None, 3) => Some("Interval"),
-        ("scene.oscillatePicture", None, 0) => Some("ID"),
-        ("scene.oscillatePicture", None, 1) => Some("X"),
-        ("scene.oscillatePicture", None, 2) => Some("Y"),
-        ("scene.oscillatePicture", None, 3) => Some("Period X"),
-        ("scene.oscillatePicture", None, 4) => Some("Period Y"),
-        ("scene.animatePictureX", None, 0) => Some("ID"),
-        ("scene.animatePictureX", None, 1) => Some("Offsets"),
-        ("scene.animatePictureX", None, 2) => Some("Step"),
-        ("scene.clipRect", None, 0) => Some("Name"),
-        ("scene.clipRect", None, 1) => Some("Width"),
-        ("scene.clipRect", None, 2) => Some("Height"),
-        ("scene.clipPicture", None, 0) => Some("ID"),
-        ("scene.clipPicture", None, 1) => Some("Region"),
-        ("scene.removeClip", None, 0) => Some("Name"),
-        ("scene.postProcess", None, 0) => Some("Scope"),
-        ("scene.postProcess", None, 1) => Some("Effect"),
-        ("scene.postProcessPicture", None, 0) => Some("ID"),
-        ("scene.postProcessPicture", None, 1) => Some("Effect"),
-        ("scene.shader", None, 0) => Some("Scope"),
-        ("scene.shader", None, 1) => Some("Effect"),
-        ("scene.shaderPicture", None, 0) => Some("ID"),
-        ("scene.shaderPicture", None, 1) => Some("Effect"),
-        ("scene.blendPicture", None, 0) => Some("ID"),
-        ("scene.blendPicture", None, 1) => Some("Mode"),
-        ("scene.curtain", None, 0) => Some("Opacity"),
-        ("scene.shake" | "scene.startShake", None, 0) => Some("X"),
-        ("scene.shake" | "scene.startShake", None, 1) => Some("Y"),
-        ("scene.shake" | "scene.startShake", None, 2) => Some("Interval"),
-        ("movie", None, 0) => Some("Movie"),
-        ("movie.stop", None, 0) => Some("Playback"),
-        ("camera", None, 0) => Some("Scope"),
-        ("bgm", None, 0) => Some("Music"),
-        ("sfx", None, 0) => Some("SFX"),
-        ("voice", None, 0) => Some("Voice"),
-        ("audio.stop", None, 0) => Some("Target"),
-        ("audio.volume", None, 0) => Some("Target"),
-        ("audio.volume", None, 1) => Some("Volume"),
-        ("printer.waitForReveal", None, 0) => Some("Count"),
-        ("printer.speed", None, 0) => Some("Multiplier"),
-        ("ui.mount", None, 0) => Some("Component"),
-        ("ui.mount", None, 1) => Some("Props"),
-        ("ui.set", None, 0) => Some("Role"),
-        ("ui.set", None, 1) => Some("Component"),
-        ("stage.open", None, 0) => Some("Stage"),
-        ("story.goto", None, 0) => Some("Target"),
-        ("story.goto", None, 1) => Some("Options"),
-        ("story.call", None, 0) => Some("Target"),
-        ("story.sceneTitles", None, 0) => Some("Titles"),
-        ("story.input", None, 0) => Some("Patch"),
-        (
-            "storage.save" | "storage.load" | "storage.delete" | "storage.setSuspendSlot",
-            None,
-            0,
-        ) => Some("Slot"),
-        ("playback.playGuide", None, 0) => Some("Voice"),
-        ("profile.write_any" | "profile.write", None, 0) => Some("Key"),
-        ("profile.write_any" | "profile.write", None, 1) => Some("Value"),
-        ("story.withInput", None, 0) => Some("Patch"),
-        ("story.withClickSkip", None, 0) => Some("Enabled"),
-        ("ui.withRole", None, 0) => Some("Role"),
-        ("ui.withRole", None, 1) => Some("Component"),
-
-        // Shared multi-arg & common builder methods
-        (_, Some("tint"), 0) => Some("Red"),
-        (_, Some("tint"), 1) => Some("Green"),
-        (_, Some("tint"), 2) => Some("Blue"),
-        (_, Some("tint"), 3) => Some("Alpha"),
-        (_, Some("colorGrade"), 0) => Some("Red"),
-        (_, Some("colorGrade"), 1) => Some("Green"),
-        (_, Some("colorGrade"), 2) => Some("Blue"),
-        (_, Some("colorGrade"), 3) => Some("Alpha"),
-        (_, Some("colorGrade"), 4) => Some("Brightness"),
-        (_, Some("colorGrade"), 5) => Some("Contrast"),
-        (_, Some("dissolve"), 0) => Some("Mask"),
-        (_, Some("dissolve"), 1) => Some("Softness"),
-        (_, Some("grayscaleGamma"), 0) => Some("Red"),
-        (_, Some("grayscaleGamma"), 1) => Some("Green"),
-        (_, Some("grayscaleGamma"), 2) => Some("Blue"),
-        (_, Some("time"), 0) => Some("Duration"),
-        (_, Some("easing"), 0) => Some("Easing"),
-
-        // Actor / ActorBuilder
-        ("Actor" | "ActorBuilder", Some("at"), 0) => Some("Position"),
-        ("Actor" | "ActorBuilder", Some("scale"), 0) => Some("Scale"),
-        ("Actor" | "ActorBuilder", Some("rotation"), 0) => Some("Degrees"),
-        ("Actor" | "ActorBuilder", Some("depth"), 0) => Some("Depth"),
-        ("Actor" | "ActorBuilder", Some("clip"), 0) => Some("Region"),
-        ("Actor" | "ActorBuilder", Some("pose"), 0) => Some("Pose"),
-        ("Actor" | "ActorBuilder", Some("motion" | "play"), 0) => Some("Motion"),
-        ("Actor" | "ActorBuilder", Some("focus"), 0) => Some("Focused"),
-        ("Actor" | "ActorBuilder", Some("blur"), 0) => Some("Radius"),
-        ("Actor" | "ActorBuilder", Some("offset"), 0) => Some("Offset"),
-        ("Actor" | "ActorBuilder", Some("oscillate"), 0) => Some("Amplitude"),
-        ("Actor" | "ActorBuilder", Some("oscillate"), 1) => Some("Period X"),
-        ("Actor" | "ActorBuilder", Some("oscillate"), 2) => Some("Period Y"),
-        ("Actor" | "ActorBuilder", Some("jitter" | "startJitter"), 0) => Some("Amplitude"),
-        ("Actor" | "ActorBuilder", Some("jitter" | "startJitter"), 1) => Some("Interval"),
-        ("Actor", Some("alias"), 0) => Some("Alias"),
-        ("Actor", Some("clone"), 0) => Some("Name"),
-        ("Actor", Some("voice"), 0) => Some("Voice"),
-
-        // Picture / Curtain / Clip builders
-        ("PictureShowBuilder" | "PictureTransformBuilder" | "SceneClipBuilder", Some("at"), 0) => {
-            Some("Position")
-        }
-        ("PictureShowBuilder", Some("view"), 0) => Some("Scope"),
-        ("PictureShowBuilder", Some("frame"), 0) => Some("X"),
-        ("PictureShowBuilder", Some("frame"), 1) => Some("Y"),
-        ("PictureShowBuilder", Some("frame"), 2) => Some("Scale"),
-        ("PictureShowBuilder", Some("frame"), 3) => Some("Rotation"),
-        ("PictureShowBuilder", Some("frame"), 4) => Some("Layer"),
-        ("PictureShowBuilder", Some("layer"), 0) => Some("Layer"),
-        ("PictureShowBuilder", Some("transition"), 0) => Some("Transition"),
-        ("PictureShowBuilder", Some("blur"), 0) => Some("Radius"),
-        ("PictureShowBuilder", Some("size"), 0) => Some("Width"),
-        ("PictureShowBuilder", Some("size"), 1) => Some("Height"),
-        ("PictureShowBuilder", Some("slice"), 0) => Some("Left"),
-        ("PictureShowBuilder", Some("slice"), 1) => Some("Top"),
-        ("PictureShowBuilder", Some("slice"), 2) => Some("Right"),
-        ("PictureShowBuilder", Some("slice"), 3) => Some("Bottom"),
-        ("PictureShowBuilder" | "PictureTransformBuilder", Some("scaleAxes"), 0) => Some("X"),
-        ("PictureShowBuilder" | "PictureTransformBuilder", Some("scaleAxes"), 1) => Some("Y"),
-        ("PictureShowBuilder" | "PictureTransformBuilder", Some("x"), 0) => Some("X"),
-        ("PictureShowBuilder" | "PictureTransformBuilder", Some("y"), 0) => Some("Y"),
-        ("PictureShowBuilder" | "PictureTransformBuilder", Some("scale"), 0) => Some("Scale"),
-        (
-            "PictureShowBuilder" | "PictureTransformBuilder" | "SceneClipBuilder",
-            Some("rotation"),
-            0,
-        ) => Some("Degrees"),
-        ("PictureHideBuilder", Some("to"), 0) => Some("X"),
-        ("PictureHideBuilder", Some("to"), 1) => Some("Y"),
-        ("CurtainBuilder", Some("color"), 0) => Some("Red"),
-        ("CurtainBuilder", Some("color"), 1) => Some("Green"),
-        ("CurtainBuilder", Some("color"), 2) => Some("Blue"),
-        ("SceneClipBuilder", Some("mask"), 0) => Some("Mask"),
-
-        // Camera & PostProcess
-        ("CameraBuilder", Some("at"), 0) => Some("Position"),
-        ("CameraBuilder", Some("offset" | "rotation"), 0) => Some("X"),
-        ("CameraBuilder", Some("offset" | "rotation"), 1) => Some("Y"),
-        ("CameraBuilder", Some("offset" | "rotation"), 2) => Some("Z"),
-        ("CameraBuilder", Some("roll"), 0) => Some("Degrees"),
-        ("CameraBuilder", Some("zoom"), 0) => Some("Zoom"),
-        ("CameraBuilder", Some("viewScale"), 0) => Some("Scale"),
-        ("CameraBuilder", Some("blur"), 0) => Some("Intensity"),
-        ("CameraBuilder", Some("projection"), 0) => Some("Projection"),
-        ("PostProcess", Some("blur"), 0) => Some("Radius"),
-        ("PostProcess", Some("exposure"), 0) => Some("Stops"),
-        ("PostProcess", Some("saturation"), 0) => Some("Saturation"),
-        ("ShaderEffect", Some("strength"), 0) => Some("Strength"),
-        ("ShaderEffect", Some("param"), 0) => Some("Value"),
-        ("PictureShowBuilder", Some("blend"), 0) => Some("Mode"),
-        ("PictureShowBuilder", Some("shader"), 0) => Some("Effect"),
-
-        // Audio / Choice
-        (_, Some("channel"), 0) => Some("Channel"),
-        (_, Some("looped"), 0) => Some("Looped"),
-        (_, Some("voices"), 0) => Some("Voices"),
-        (_, Some("volume"), 0) => Some("Volume"),
-        (_, Some("enabled" | "enable"), 0) => Some("Enabled"),
-        ("OptionBuilder", Some("params"), 0) => Some("Params"),
-        ("ChoiceBuilder", Some("option"), 0) => Some("Label"),
-        ("Easing", Some("evaluate"), 0) => Some("Progress"),
-
-        // 3D Stage & Stage*Builders
-        ("Stage", Some("place"), 0) => Some("Actor"),
-        ("Stage", Some("place"), 1) => Some("Anchor"),
-        ("Stage", Some("camera"), 0) => Some("Camera"),
-        ("Stage", Some("shakeCamera"), 0) => Some("X"),
-        ("Stage", Some("shakeCamera"), 1) => Some("Y"),
-        ("Stage", Some("shakeCamera"), 2) => Some("Z"),
-        ("Stage", Some("play"), 0) => Some("Animation"),
-        ("Stage", Some("showView" | "hideView"), 0) => Some("View"),
-        ("Stage", Some("clipView"), 0) => Some("View"),
-        ("Stage", Some("clipView"), 1) => Some("Clip"),
-        ("Stage", Some("setLightColor"), 0) => Some("Light"),
-        ("Stage", Some("setLightColor"), 1) => Some("Red"),
-        ("Stage", Some("setLightColor"), 2) => Some("Green"),
-        ("Stage", Some("setLightColor"), 3) => Some("Blue"),
-        ("Stage", Some("resetLightColor"), 0) => Some("Light"),
-        ("Stage", Some("setEffect"), 0) => Some("Effect"),
-        ("Stage", Some("setEffect"), 1) => Some("Enabled"),
-        ("StageCameraBuilder" | "StageShakeBuilder", Some("track"), 0) => Some("View"),
-        ("StageShakeBuilder", Some("randomized"), 0) => Some("Randomized"),
-        ("StageShakeBuilder", Some("frequency"), 0) => Some("Frequency"),
-        ("StageShakeBuilder", Some("damping"), 0) => Some("Damping"),
-
-        // Countdown
-        ("CountdownBuilder" | "Countdown", Some("named"), 0) => Some("Name"),
-        ("CountdownBuilder" | "Countdown", Some("onExpire"), 0) => Some("Target"),
-
-        _ => None,
-    };
-
-    if let Some(label) = explicit {
-        return label.to_string();
-    }
-    if let Some(raw) = raw_name {
-        let humanized = humanize_param_name(raw);
-        if !humanized.is_empty() {
-            return humanized;
-        }
-    }
-    format!("Arg {}", param_index + 1)
-}
-
-fn infer_asset_hint(callee_or_selector: &str, method: Option<&str>, param_index: usize) -> AssetHint {
-    match (callee_or_selector, method, param_index) {
-        (_, Some("dissolve"), 0) | (_, Some("mask"), 0) => AssetHint::Texture,
-        (_, Some("pose"), 0) => AssetHint::CharacterPose,
-        ("Actor" | "ActorBuilder", Some("motion" | "play"), 0) => AssetHint::CharacterMotion,
-        (_, Some("onExpire"), 0) => AssetHint::Script,
-        (_, Some("effect"), 0) | ("Stage", Some("setEffect"), 0) => AssetHint::Effect,
-        ("Actor", Some("voice"), 0) | ("playback.playGuide", None, 0) => AssetHint::Voice,
-        ("bg", None, 0) | ("cg", None, 0) | ("picture", None, 1) | ("scene.picture", None, 1) => {
-            AssetHint::Texture
-        }
-        ("char", None, 0) => AssetHint::Character,
-        ("bgm", None, 0) => AssetHint::Music,
-        ("sfx", None, 0) => AssetHint::Sfx,
-        ("voice", None, 0) => AssetHint::Voice,
-        ("story.goto", None, 0) | ("story.call", None, 0) => AssetHint::Script,
-        ("stage.open", None, 0) => AssetHint::Stage,
-        ("movie", None, 0) | ("scene.video", None, 1) => AssetHint::Movie,
-        _ => AssetHint::None,
-    }
-}
-
-fn infer_fluent_property_meta(
-    builder: &str,
-    method: &str,
-    is_terminal: bool,
-) -> FluentPropertyMeta {
-    use FluentCardinality::{ExclusiveGroup, OrderedList, Sequential, Singleton};
-    let meta = |label: &'static str,
-                group: &'static str,
-                pinned: bool,
-                cardinality: FluentCardinality,
-                order: u16| FluentPropertyMeta {
-        label,
-        group,
-        pinned,
-        cardinality,
-        order,
-    };
-
-    if method == "await" {
-        return meta("Await", "Execution", false, Sequential, 900);
-    }
-    if method == "commit" {
-        return meta("Commit", "Execution", false, Sequential, 901);
-    }
-    if method == "cancel" {
-        return meta("Cancel", "Execution", false, Sequential, 902);
-    }
-
-    match (builder, method) {
-        // Character staging (`Actor` / `ActorBuilder`)
-        ("Actor" | "ActorBuilder", "pose") => meta("Poses", "Character", true, OrderedList, 10),
-        ("Actor" | "ActorBuilder", "show") => {
-            meta("Show", "Character", false, ExclusiveGroup("visibility"), 15)
-        }
-        ("Actor" | "ActorBuilder", "hide") => {
-            meta("Hide", "Character", false, ExclusiveGroup("visibility"), 16)
-        }
-        ("Actor" | "ActorBuilder", "at") => meta("Position", "Transform", true, Singleton, 20),
-        ("Actor" | "ActorBuilder", "scale") => meta("Scale", "Transform", true, Singleton, 22),
-        ("Actor" | "ActorBuilder", "offset") => meta("Offset", "Transform", false, Singleton, 24),
-        ("Actor" | "ActorBuilder", "rotation") => {
-            meta("Rotation", "Transform", false, Singleton, 26)
-        }
-        ("Actor" | "ActorBuilder", "depth") => meta("Depth", "Transform", false, Singleton, 28),
-        ("Actor" | "ActorBuilder", "tint") => meta("Tint", "Appearance", false, Singleton, 40),
-        ("Actor" | "ActorBuilder", "blur") => meta("Blur", "Appearance", false, Singleton, 42),
-        ("Actor" | "ActorBuilder", "clip") => meta("Clip", "Appearance", false, Singleton, 44),
-        ("Actor" | "ActorBuilder", "colorGrade") => {
-            meta("Color Grade", "Appearance", false, Singleton, 46)
-        }
-        ("Actor" | "ActorBuilder", "focus") => meta("Focus", "Appearance", false, Singleton, 48),
-        ("Actor" | "ActorBuilder", "time") => meta("Duration", "Timing", true, Singleton, 60),
-        ("Actor" | "ActorBuilder", "easing") => meta("Easing", "Timing", false, Singleton, 62),
-        ("Actor" | "ActorBuilder", "dissolve") => {
-            meta("Dissolve Mask", "Timing", false, Singleton, 64)
-        }
-        ("Actor" | "ActorBuilder", "motion") => {
-            meta("Motion", "Motion", true, Singleton, 76)
-        }
-        ("Actor" | "ActorBuilder", "play") => {
-            meta("Play Clip", "Motion", false, Sequential, 78)
-        }
-        ("Actor" | "ActorBuilder", "oscillate") => {
-            meta("Oscillate", "Motion", false, Sequential, 80)
-        }
-        ("Actor" | "ActorBuilder", "jitter") => meta("Jitter", "Motion", false, Sequential, 82),
-        ("Actor" | "ActorBuilder", "startJitter") => {
-            meta("Start Jitter", "Motion", false, Sequential, 84)
-        }
-        ("Actor" | "ActorBuilder", "stopMotion") => {
-            meta("Stop Motion", "Motion", false, Sequential, 86)
-        }
-        ("Actor" | "ActorBuilder", "clearMotion") => {
-            meta("Clear Motion", "Motion", false, Sequential, 88)
-        }
-        ("Actor", "alias") => meta("Alias", "Character", false, Sequential, 90),
-        ("Actor", "clone") => meta("Clone", "Character", false, Sequential, 92),
-        ("Actor", "voice") => meta("Voice", "Audio", false, Sequential, 94),
-
-        // Pictures & video layers (`PictureShowBuilder` / `PictureTransformBuilder` / `PictureHideBuilder`)
-        ("PictureShowBuilder", "at") => meta("Position", "Transform", true, Singleton, 10),
-        ("PictureShowBuilder", "size") => meta("Size", "Transform", true, Singleton, 12),
-        ("PictureShowBuilder", "scale") => meta("Scale", "Transform", true, Singleton, 14),
-        ("PictureShowBuilder", "scaleAxes") => {
-            meta("Scale Axes", "Transform", false, Singleton, 16)
-        }
-        ("PictureShowBuilder", "rotation") => meta("Rotation", "Transform", false, Singleton, 18),
-        ("PictureShowBuilder", "x") => meta("X", "Transform", false, Singleton, 20),
-        ("PictureShowBuilder", "y") => meta("Y", "Transform", false, Singleton, 22),
-        ("PictureShowBuilder", "screenSpace") => {
-            meta("Screen Space", "Transform", false, Singleton, 24)
-        }
-        ("PictureShowBuilder", "view") => meta("Camera View", "Transform", false, Singleton, 26),
-        ("PictureShowBuilder", "slice") => meta("Slice", "Transform", false, Singleton, 27),
-        ("PictureShowBuilder", "frame") => meta("Frame", "Transform", false, Singleton, 28),
-        ("PictureShowBuilder", "layer") => meta("Layer", "Appearance", true, Singleton, 30),
-        ("PictureShowBuilder", "tint") => meta("Tint", "Appearance", false, Singleton, 32),
-        ("PictureShowBuilder", "blur") => meta("Blur", "Appearance", false, Singleton, 34),
-        ("PictureShowBuilder", "grayscaleGamma") => {
-            meta("Grayscale Gamma", "Appearance", false, Singleton, 36)
-        }
-        ("PictureShowBuilder", "blend") => meta("Blend Mode", "Appearance", false, Singleton, 37),
-        ("PictureShowBuilder", "shader") => meta("Shader", "Appearance", false, Singleton, 37),
-        ("PictureShowBuilder", "looped") => meta("Looped", "Playback", false, Singleton, 38),
-        ("PictureShowBuilder", "time") => meta("Duration", "Timing", true, Singleton, 50),
-        ("PictureShowBuilder", "easing") => meta("Easing", "Timing", false, Singleton, 52),
-        ("PictureShowBuilder", "transition") => {
-            meta("Transition", "Timing", false, ExclusiveGroup("transition"), 54)
-        }
-        ("PictureShowBuilder", "dissolve") => meta(
-            "Dissolve Mask",
-            "Timing",
-            false,
-            ExclusiveGroup("transition"),
-            55,
-        ),
-
-        ("PictureTransformBuilder", "at") => meta("Position", "Transform", true, Singleton, 10),
-        ("PictureTransformBuilder", "scale") => meta("Scale", "Transform", true, Singleton, 12),
-        ("PictureTransformBuilder", "scaleAxes") => {
-            meta("Scale Axes", "Transform", false, Singleton, 14)
-        }
-        ("PictureTransformBuilder", "rotation") => {
-            meta("Rotation", "Transform", false, Singleton, 16)
-        }
-        ("PictureTransformBuilder", "x") => meta("X", "Transform", false, Singleton, 18),
-        ("PictureTransformBuilder", "y") => meta("Y", "Transform", false, Singleton, 20),
-        ("PictureTransformBuilder", "time") => meta("Duration", "Timing", true, Singleton, 50),
-        ("PictureTransformBuilder", "easing") => meta("Easing", "Timing", false, Singleton, 52),
-        ("PictureHideBuilder", "to") => meta("Exit Target", "Transform", true, Singleton, 10),
-        ("PictureHideBuilder", "time") => meta("Duration", "Timing", true, Singleton, 20),
-        ("PictureHideBuilder", "easing") => meta("Easing", "Timing", false, Singleton, 22),
-        ("PictureExitBuilder" | "PictureTintBuilder", "time") => {
-            meta("Duration", "Timing", true, Singleton, 10)
-        }
-        ("PictureExitBuilder" | "PictureTintBuilder", "easing") => {
-            meta("Easing", "Timing", false, Singleton, 12)
-        }
-
-        // Camera & post-process
-        ("CameraBuilder", "at") => meta("Position", "Transform", true, Singleton, 10),
-        ("CameraBuilder", "zoom") => meta("Zoom", "Transform", true, Singleton, 12),
-        ("CameraBuilder", "offset") => meta("Offset", "Transform", false, Singleton, 14),
-        ("CameraBuilder", "viewScale") => meta("View Scale", "Transform", false, Singleton, 16),
-        ("CameraBuilder", "rotation") => meta("Rotation", "Transform", false, Singleton, 18),
-        ("CameraBuilder", "roll") => meta("Roll", "Transform", false, Singleton, 20),
-        ("CameraBuilder", "projection") => meta("Projection", "Transform", false, Singleton, 22),
-        ("CameraBuilder", "reset") => meta("Reset", "Transform", false, Singleton, 24),
-        ("CameraBuilder", "blur") => meta("Blur", "Appearance", false, Singleton, 30),
-        ("CameraBuilder", "time") => meta("Duration", "Timing", true, Singleton, 50),
-        ("CameraBuilder", "easing") => meta("Easing", "Timing", false, Singleton, 52),
-
-        ("PostProcess", "blur") => meta("Blur", "Appearance", true, Singleton, 10),
-        ("PostProcess", "exposure") => meta("Exposure", "Appearance", true, Singleton, 12),
-        ("PostProcess", "saturation") => meta("Saturation", "Appearance", true, Singleton, 14),
-        ("PostProcess", "grayscaleGamma") => {
-            meta("Grayscale Gamma", "Appearance", true, Singleton, 16)
-        }
-        ("ShaderEffect", "strength") => meta("Strength", "Appearance", true, Singleton, 10),
-        ("ShaderEffect", "param") => meta("Params", "Appearance", false, Singleton, 12),
-
-        // Composition / Curtain / Clip
-        ("CompositionRevealBuilder", "dissolve") => {
-            meta("Dissolve Mask", "Timing", true, Singleton, 10)
-        }
-        ("CompositionRevealBuilder", "time") => meta("Duration", "Timing", true, Singleton, 12),
-        ("CompositionRevealBuilder", "easing") => meta("Easing", "Timing", false, Singleton, 14),
-
-        ("CurtainBuilder", "color") => meta("Color", "Appearance", true, Singleton, 10),
-        ("CurtainBuilder", "dissolve") => meta("Dissolve Mask", "Timing", false, Singleton, 20),
-        ("CurtainBuilder", "time") => meta("Duration", "Timing", true, Singleton, 22),
-
-        ("SceneClipBuilder", "mask") => meta("Mask Texture", "Appearance", true, Singleton, 10),
-        ("SceneClipBuilder", "at") => meta("Position", "Transform", true, Singleton, 12),
-        ("SceneClipBuilder", "rotation") => meta("Rotation", "Transform", false, Singleton, 14),
-
-        // Audio builders
-        ("MusicBuilder", "volume") => meta("Volume", "Audio", true, Singleton, 10),
-        ("MusicBuilder", "looped") => meta("Looped", "Audio", true, Singleton, 12),
-        ("MusicBuilder", "channel") => meta("Channel", "Audio", false, Singleton, 14),
-        ("MusicBuilder", "time") => meta("Fade Duration", "Timing", true, Singleton, 20),
-
-        ("SfxBuilder" | "NamedSfxBuilder", "volume") => meta("Volume", "Audio", true, Singleton, 10),
-        ("SfxBuilder" | "NamedSfxBuilder", "channel") => {
-            meta("Channel", "Audio", false, Singleton, 12)
-        }
-        ("NamedSfxBuilder", "looped") => meta("Looped", "Audio", true, Singleton, 14),
-        ("NamedSfxBuilder", "voices") => meta("Max Voices", "Audio", false, Singleton, 16),
-        ("SfxBuilder" | "NamedSfxBuilder", "time") => {
-            meta("Fade Duration", "Timing", false, Singleton, 20)
-        }
-
-        ("VoiceBuilder", "volume") => meta("Volume", "Audio", true, Singleton, 10),
-        ("VoiceBuilder", "channel") => meta("Channel", "Audio", false, Singleton, 12),
-        ("VoiceBuilder", "enabled") => meta("Enabled", "Audio", false, Singleton, 14),
-
-        ("AudioStopBuilder" | "AudioVolumeBuilder" | "MovieStopBuilder", "time") => {
-            meta("Fade Duration", "Timing", true, Singleton, 10)
-        }
-
-        // Delay / Printer / UI Mount
-        ("DelayBuilder", "time") => meta("Duration", "Timing", true, Singleton, 10),
-        ("DelayBuilder", "interruptible") => meta("Interruptible", "Timing", false, Singleton, 12),
-        ("DelayBuilder", "unscaled") => meta("Unscaled", "Timing", false, Singleton, 14),
-
-        ("PrinterHideBuilder", "keep") => meta("Keep Text", "Options", true, Singleton, 10),
-        (
-            "PrinterHideBuilder"
-            | "UiMountBuilder"
-            | "UiUnmountBuilder"
-            | "SceneFadeBuilder"
-            | "SceneTimedBuilder",
-            "time",
-        ) => meta("Duration", "Timing", true, Singleton, 20),
-        ("MountedUi", "unmount") => meta("Unmount", "Overlay", false, Sequential, 10),
-        ("MountedUi", "exists") => meta("Exists", "Query", false, Sequential, 20),
-
-        // 3D Spatial Stage (`Stage` & `Stage*Builder`)
-        ("Stage", "place") => meta("Place Actor", "Stage", false, Sequential, 10),
-        ("Stage", "camera") => meta("Camera", "Camera", false, Sequential, 20),
-        ("Stage", "shakeCamera") => meta("Shake Camera", "Camera", false, Sequential, 22),
-        ("Stage", "play") => meta("Play Animation", "Animation", false, Sequential, 30),
-        ("Stage", "showView") => meta("Show View", "Views", false, Sequential, 40),
-        ("Stage", "hideView") => meta("Hide View", "Views", false, Sequential, 42),
-        ("Stage", "clipView") => meta("Clip View", "Views", false, Sequential, 44),
-        ("Stage", "setLightColor") => meta("Set Light Color", "Lighting", false, Sequential, 50),
-        ("Stage", "resetLightColor") => meta("Reset Light Color", "Lighting", false, Sequential, 52),
-        ("Stage", "setEffect") => meta("Set Effect", "Effects", false, Sequential, 60),
-        ("Stage", "close") => meta("Close Stage", "Stage", false, Sequential, 70),
-
-        ("StageCameraBuilder", "track") => meta("View Track", "Camera", false, Singleton, 10),
-        ("StageCameraBuilder", "time") => meta("Duration", "Timing", true, Singleton, 20),
-        ("StageCameraBuilder", "easing") => meta("Easing", "Timing", false, Singleton, 22),
-
-        ("StageShakeBuilder", "track") => meta("View Track", "Camera", false, Singleton, 10),
-        ("StageShakeBuilder", "randomized") => meta("Randomized", "Shake", false, Singleton, 12),
-        ("StageShakeBuilder", "frequency") => meta("Frequency", "Shake", true, Singleton, 14),
-        ("StageShakeBuilder", "damping") => meta("Damping", "Shake", true, Singleton, 16),
-        ("StageShakeBuilder", "time") => meta("Duration", "Timing", true, Singleton, 20),
-        ("StageShakeBuilder", "easing") => meta("Easing", "Timing", false, Singleton, 22),
-
-        ("StageAnimationBuilder", "looped") => meta("Looped", "Playback", true, Singleton, 10),
-
-        ("StageViewBuilder", "time") => meta("Duration", "Timing", true, Singleton, 10),
-        ("StageViewBuilder", "easing") => meta("Easing", "Timing", false, Singleton, 12),
-
-        // Clock / Countdown (`CountdownBuilder`, `Countdown`, `CountdownResetBuilder`)
-        ("CountdownBuilder", "time") => meta("Duration", "Timing", true, Singleton, 10),
-        ("CountdownBuilder", "named") => meta("Name", "Timer", true, Singleton, 12),
-        ("CountdownBuilder", "onExpire") => meta("On Expire", "Navigation", true, Singleton, 14),
-        ("CountdownBuilder", "pause") => {
-            meta("Start Paused", "State", false, ExclusiveGroup("run_state"), 20)
-        }
-        ("CountdownBuilder", "resume") => {
-            meta("Start Running", "State", false, ExclusiveGroup("run_state"), 21)
-        }
-
-        ("Countdown", "named") => meta("Name", "Timer", false, Singleton, 10),
-        ("Countdown", "onExpire") => meta("On Expire", "Navigation", false, Singleton, 12),
-        ("Countdown", "pause") => meta("Pause", "State", false, ExclusiveGroup("run_state"), 20),
-        ("Countdown", "resume") => meta("Resume", "State", false, ExclusiveGroup("run_state"), 21),
-        ("Countdown", "reset") => meta("Reset", "Timer", false, Sequential, 30),
-        ("Countdown", "dispose") => meta("Dispose", "Timer", false, Sequential, 40),
-        ("Countdown", "remaining") => meta("Remaining", "Query", false, Sequential, 50),
-        ("Countdown", "elapsed") => meta("Elapsed", "Query", false, Sequential, 52),
-
-        ("CountdownResetBuilder", "time") => meta("Duration", "Timing", true, Singleton, 10),
-
-        // Choice options
-        ("OptionBuilder", "enable") => meta("Enabled", "Choice", true, Singleton, 10),
-        ("OptionBuilder", "params") => meta("Params", "Choice", false, Singleton, 12),
-
-        // Generic fallbacks for common method names across any other builder
-        (_, "at") => meta("Position", "Transform", false, Singleton, 20),
-        (_, "size") => meta("Size", "Transform", false, Singleton, 22),
-        (_, "scale") => meta("Scale", "Transform", false, Singleton, 24),
-        (_, "rotation") => meta("Rotation", "Transform", false, Singleton, 26),
-        (_, "layer") => meta("Layer", "Appearance", false, Singleton, 30),
-        (_, "tint") => meta("Tint", "Appearance", false, Singleton, 32),
-        (_, "blur") => meta("Blur", "Appearance", false, Singleton, 34),
-        (_, "volume") => meta("Volume", "Audio", false, Singleton, 40),
-        (_, "looped") => meta("Looped", "Playback", false, Singleton, 42),
-        (_, "time") => meta("Duration", "Timing", true, Singleton, 60),
-        (_, "easing") => meta("Easing", "Timing", false, Singleton, 62),
-        (_, "dissolve") => meta("Dissolve Mask", "Timing", false, Singleton, 64),
-        _ => meta(
-            "",
-            if is_terminal { "Actions" } else { "Properties" },
-            false,
-            if is_terminal { Sequential } else { Singleton },
-            500,
-        ),
-    }
-}
-
-fn resolve_type_name(ty: &ScriptType, manifest: &BuiltinManifest) -> Option<String> {
-    let symbols = manifest.symbols();
-    match ty {
-        ScriptType::Named(sym) => symbols.resolve(*sym).map(str::to_string),
-        ScriptType::Enum { name, .. } | ScriptType::Struct { name, .. } => {
-            symbols.resolve(*name).map(str::to_string)
-        }
-        ScriptType::Unit => Some("Unit".into()),
-        ScriptType::Never => Some("Never".into()),
-        ScriptType::Bool => Some("Bool".into()),
-        ScriptType::Int => Some("Int".into()),
-        ScriptType::UInt => Some("UInt".into()),
-        ScriptType::Float => Some("Float".into()),
-        ScriptType::Percent => Some("Percent".into()),
-        ScriptType::Duration => Some("Duration".into()),
-        ScriptType::String | ScriptType::TextTemplate => Some("String".into()),
-        _ => None,
-    }
-}
-
-fn collect_enum_names(
-    ty: &ScriptType,
-    manifest: &BuiltinManifest,
-    known_enums: &std::collections::BTreeMap<String, EnumSchema>,
-    out: &mut Vec<String>,
-) -> bool {
-    let symbols = manifest.symbols();
-    match ty {
-        ScriptType::Enum { name, .. } => {
-            if let Some(name) = symbols.resolve(*name) {
-                let owned = name.to_string();
-                if !out.contains(&owned) {
-                    out.push(owned);
-                }
-                return true;
-            }
-            false
-        }
-        ScriptType::Named(sym) => {
-            if let Some(name) = symbols.resolve(*sym)
-                && known_enums.contains_key(name)
-            {
-                let owned = name.to_string();
-                if !out.contains(&owned) {
-                    out.push(owned);
-                }
-                return true;
-            }
-            if let Some(nominal) = manifest.foreign_nominal(*sym) {
-                return collect_enum_names(nominal, manifest, known_enums, out);
-            }
-            false
-        }
-        ScriptType::Union(members) => {
-            let mut all_enums = !members.is_empty();
-            for member in members {
-                if matches!(member, ScriptType::Unit) {
-                    continue;
-                }
-                if !collect_enum_names(member, manifest, known_enums, out) {
-                    all_enums = false;
-                }
-            }
-            all_enums && !out.is_empty()
-        }
-        _ => false,
-    }
-}
-
-fn convert_param_type(
-    ty: &ScriptType,
-    manifest: &BuiltinManifest,
-    known_enums: &std::collections::BTreeMap<String, EnumSchema>,
-    asset_hint: AssetHint,
-    name: String,
-) -> FluentParamSchema {
-    let (inner, nullable) = match ty {
-        ScriptType::Optional(inner) => (inner.as_ref(), true),
-        other => (other, false),
-    };
-    let mut enum_names = Vec::new();
-    let kind = if collect_enum_names(inner, manifest, known_enums, &mut enum_names) {
-        FluentParamKind::Enum { enum_names }
-    } else {
-        match inner {
-            ScriptType::Bool => FluentParamKind::Bool,
-            ScriptType::Int | ScriptType::UInt => FluentParamKind::Int,
-            ScriptType::Float | ScriptType::Percent => FluentParamKind::Float,
-            ScriptType::Duration => FluentParamKind::Duration,
-            ScriptType::String | ScriptType::TextTemplate => {
-                FluentParamKind::String { asset_hint }
-            }
-            ScriptType::Module => FluentParamKind::String {
-                asset_hint: if matches!(asset_hint, AssetHint::None) {
-                    AssetHint::Script
-                } else {
-                    asset_hint
-                },
-            },
-            ScriptType::Named(sym) => FluentParamKind::Handle {
-                type_name: manifest
-                    .symbols()
-                    .resolve(*sym)
-                    .unwrap_or("Handle")
-                    .to_string(),
-            },
-            _ => FluentParamKind::Any,
-        }
-    };
-    FluentParamSchema {
-        name,
-        kind,
-        optional: false,
-        nullable,
-    }
-}
-
-fn convert_signature_params(
-    builtin_id: hiraku_script::BuiltinId,
-    sig: &hiraku_script::FunctionSignature,
-    manifest: &BuiltinManifest,
-    known_enums: &std::collections::BTreeMap<String, EnumSchema>,
-    callee_or_selector: &str,
-    method: Option<&str>,
-) -> Vec<FluentParamSchema> {
-    let overloads = manifest.overloads(builtin_id).unwrap_or(&[]);
-    let min_required = std::iter::once(sig)
-        .chain(overloads.iter())
-        .map(|s| {
-            s.parameters
-                .iter()
-                .rposition(|ty| !matches!(ty, ScriptType::Optional(_)))
-                .map_or(0, |index| index + 1)
-        })
-        .min()
-        .unwrap_or(0);
-    let max_params = std::iter::once(sig)
-        .chain(overloads.iter())
-        .map(|s| s.parameters.len())
-        .max()
-        .unwrap_or(0);
-
-    (0..max_params)
-        .map(|idx| {
-            let ty = sig
-                .parameters
-                .get(idx)
-                .or_else(|| overloads.iter().find_map(|ov| ov.parameters.get(idx)))
-                .expect("parameter index is bounded by max_params");
-            let mut param = convert_param_type(
-                ty,
-                manifest,
-                known_enums,
-                infer_asset_hint(callee_or_selector, method, idx),
-                infer_param_name(callee_or_selector, method, idx, None),
-            );
-            if idx >= min_required {
-                param.optional = true;
-            }
-            if !param.nullable
-                && overloads
-                    .iter()
-                    .any(|ov| matches!(ov.parameters.get(idx), Some(ScriptType::Optional(_))))
-            {
-                param.nullable = true;
-            }
-            param
-        })
-        .collect()
-}
-
-fn convert_type_expr(
-    ty: &hiraku_script::ast::TypeExpr,
-    enums: &std::collections::BTreeMap<String, EnumSchema>,
-    asset_hint: AssetHint,
-    name: String,
-) -> FluentParamSchema {
-    use hiraku_script::ast::TypeExprKind;
-    let (inner, nullable) = match &ty.kind {
-        TypeExprKind::Nullable(inner) => (inner.as_ref(), true),
-        _ => (ty, false),
-    };
-    let kind = match &inner.kind {
-        TypeExprKind::Named(name) => match name.as_str() {
-            "Bool" => FluentParamKind::Bool,
-            "Int" | "UInt" => FluentParamKind::Int,
-            "Float" | "Percent" => FluentParamKind::Float,
-            "Duration" => FluentParamKind::Duration,
-            "String" | "TextTemplate" => FluentParamKind::String { asset_hint },
-            other if enums.contains_key(other) => FluentParamKind::Enum {
-                enum_names: vec![other.to_string()],
-            },
-            other => FluentParamKind::Handle {
-                type_name: other.to_string(),
-            },
-        },
-        TypeExprKind::Union(members) => {
-            let mut enum_names = Vec::new();
-            let mut all_enums = !members.is_empty();
-            for member in members {
-                if matches!(member.kind, TypeExprKind::Unit) {
-                    continue;
-                }
-                if let TypeExprKind::Named(name) = &member.kind
-                    && enums.contains_key(name.as_str())
-                {
-                    if !enum_names.contains(name) {
-                        enum_names.push(name.clone());
-                    }
-                } else {
-                    all_enums = false;
-                }
-            }
-            if all_enums && !enum_names.is_empty() {
-                FluentParamKind::Enum { enum_names }
-            } else {
-                FluentParamKind::Any
-            }
-        }
-        _ => FluentParamKind::Any,
-    };
-    FluentParamSchema {
-        name,
-        kind,
-        optional: false,
-        nullable,
-    }
-}
-
 /// Inspect the story scripting manifest and standard modules, returning all
 /// fluent constructors, chainable builder selectors/methods, and enum schemas.
+///
+/// Projected directly from [`universal_schema_bundle`] (`hiraku_schema::ScriptDomain::Story`)
+/// so all Inspector and authoring clients share one unified source of truth.
 pub fn fluent_api_schema() -> FluentApiSchema {
-    use hiraku_script::ast::{Stmt, TypeExprKind};
-    use std::collections::{BTreeMap, BTreeSet};
-
-    let api = script_api(false);
-    let manifest = api.manifest;
-    let symbols = manifest.symbols();
-    let statement_commits = manifest.statement_commits();
-
-    let empty_enums = BTreeMap::<String, EnumSchema>::new();
-    let mut enums = BTreeMap::<String, EnumSchema>::new();
-    // 1) Collect enums defined via `hks_define!` static members (e.g. `.fade`, `.pos(x, y)`).
-    for member in manifest.static_members() {
-        let Some(owner_name) = symbols.resolve(member.owner) else {
-            continue;
-        };
-        let Some(variant_name) = symbols.resolve(member.name) else {
-            continue;
-        };
-        let Some(sig) = manifest.signature(member.builtin) else {
-            continue;
-        };
-        let result_name = resolve_type_name(&sig.result, &manifest);
-        if result_name.as_deref() != Some(owner_name) {
-            continue;
-        }
-        let params = sig
-            .parameters
-            .iter()
-            .map(|param_ty| {
-                convert_param_type(
-                    param_ty,
-                    &manifest,
-                    &empty_enums,
-                    AssetHint::None,
-                    String::new(),
-                )
-                .kind
-            })
-            .collect();
-        let entry = enums.entry(owner_name.to_string()).or_insert_with(|| EnumSchema {
-            name: owner_name.to_string(),
-            variants: Vec::new(),
-        });
-        if !entry.variants.iter().any(|v| v.name == variant_name) {
-            entry.variants.push(EnumVariantSchema {
-                name: variant_name.to_string(),
-                params,
-            });
-        }
-    }
-    // 2) Collect structural ScriptType::Enum schemas from manifest signatures and nominals.
-    let mut register_enum = |ty: &ScriptType| {
-        if let ScriptType::Enum { name, variants, .. } = ty {
-            let Some(enum_name) = symbols.resolve(*name) else {
-                return;
-            };
-            let converted_variants = variants
-                .iter()
-                .map(|(variant_name, payload)| EnumVariantSchema {
-                    name: variant_name.clone(),
-                    params: payload
-                        .iter()
-                        .map(|param_ty| {
-                            convert_param_type(
-                                param_ty,
-                                &manifest,
-                                &empty_enums,
-                                AssetHint::None,
-                                String::new(),
-                            )
-                            .kind
-                        })
-                        .collect(),
-                })
-                .collect();
-            enums.entry(enum_name.to_string()).or_insert_with(|| EnumSchema {
-                name: enum_name.to_string(),
-                variants: converted_variants,
-            });
-        }
-    };
-    manifest.visit_enum_schemas(&mut register_enum);
-    for ty in manifest.foreign_nominals().values() {
-        register_enum(ty);
-    }
-
-    let mut constructors = BTreeMap::<String, FluentConstructorSchema>::new();
-    let mut actions = BTreeMap::<String, FluentConstructorSchema>::new();
-    let mut builder_types = BTreeSet::<String>::new();
-    let mut named_receiver_methods = BTreeMap::<String, Vec<(&str, hiraku_script::BuiltinId)>>::new();
-
-    for (callee, builtin_id) in manifest.names() {
-        if callee == "intrinsics" || callee.starts_with("intrinsics.") {
-            continue;
-        }
-        let Some(sig) = manifest.signature(builtin_id) else {
-            continue;
-        };
-        if let Some(receiver_ty) = &sig.receiver {
-            if let ScriptType::Named(sym) = receiver_ty
-                && manifest.foreign_nominal(*sym).is_none()
-                && let Some(receiver_name) = symbols.resolve(*sym)
-            {
-                builder_types.insert(receiver_name.to_string());
-                named_receiver_methods
-                    .entry(receiver_name.to_string())
-                    .or_default()
-                    .push((callee, builtin_id));
-            }
-            continue;
-        }
-        let Some(ScriptType::Named(sym)) = Some(&sig.result) else {
-            continue;
-        };
-        if manifest.foreign_nominal(*sym).is_some() {
-            continue;
-        }
-        let Some(builder_type) = symbols.resolve(*sym).map(str::to_string) else {
-            continue;
-        };
-        let params = convert_signature_params(builtin_id, sig, &manifest, &enums, callee, None);
-        builder_types.insert(builder_type.clone());
-        constructors.insert(
-            callee.to_string(),
-            FluentConstructorSchema {
-                callee: callee.to_string(),
-                params,
-                builder_type,
-            },
-        );
-    }
-
-    let mut namespace_types = BTreeSet::<String>::new();
-    for selector_name in manifest.selectors() {
-        if selector_name == "intrinsics" || selector_name.starts_with("intrinsics.") {
-            continue;
-        }
-        let Some(methods) = manifest.selectors_for(selector_name) else {
-            continue;
-        };
-        let mut has_static_member = false;
-        let mut has_receiver_member = false;
-        for (method_name, builtin_id) in methods {
-            let Some(sig) = manifest.signature(builtin_id) else {
-                continue;
-            };
-            if sig.receiver.is_some() {
-                has_receiver_member = true;
-                continue;
-            }
-            has_static_member = true;
-            let callee = format!("{selector_name}.{method_name}");
-            let return_name = resolve_type_name(&sig.result, &manifest);
-            let is_handle_result = matches!(
-                sig.result,
-                ScriptType::Named(sym) if manifest.foreign_nominal(sym).is_none()
-            );
-            if !is_handle_result && !matches!(sig.result, ScriptType::Unit | ScriptType::Never) {
-                continue;
-            }
-            let Some(builder_type) = return_name else {
-                continue;
-            };
-            let params = convert_signature_params(builtin_id, sig, &manifest, &enums, &callee, None);
-            if is_handle_result {
-                builder_types.insert(builder_type.clone());
-                constructors.insert(
-                    callee.clone(),
-                    FluentConstructorSchema {
-                        callee,
-                        params,
-                        builder_type,
-                    },
-                );
-            } else {
-                actions.insert(
-                    callee.clone(),
-                    FluentConstructorSchema {
-                        callee,
-                        params,
-                        builder_type,
-                    },
-                );
-            }
-        }
-        if has_static_member {
-            namespace_types.insert(selector_name.to_string());
-        } else if has_receiver_member {
-            builder_types.insert(selector_name.to_string());
-        }
-    }
-
-    let mut visited = BTreeSet::<String>::new();
-    let mut builders = BTreeMap::<String, FluentBuilderSchema>::new();
-
-    for source in &api.sources {
-        let Ok(program) = hiraku_script::parse::parse_program(&source.source) else {
-            continue;
-        };
-        for stmt in &program.statements {
-            match stmt {
-                Stmt::Function {
-                    exported: true,
-                    name,
-                    parameters,
-                    return_type: Some(ret),
-                    ..
-                } => {
-                    let TypeExprKind::Named(builder_type) = &ret.kind else {
-                        continue;
-                    };
-                    if matches!(
-                        builder_type.as_str(),
-                        "Unit" | "Never" | "Bool" | "Int" | "UInt" | "Float" | "Percent" | "Duration" | "String" | "TextTemplate"
-                    ) || enums.contains_key(builder_type.as_str())
-                    {
-                        continue;
-                    }
-                    let converted_params = parameters
-                        .iter()
-                        .enumerate()
-                        .map(|(idx, param)| {
-                            let param_name = infer_param_name(
-                                name.as_str(),
-                                None,
-                                idx,
-                                Some(param.name.as_str()),
-                            );
-                            match &param.ty {
-                                Some(ty) => convert_type_expr(
-                                    ty,
-                                    &enums,
-                                    infer_asset_hint(name.as_str(), None, idx),
-                                    param_name,
-                                ),
-                                None => FluentParamSchema {
-                                    name: param_name,
-                                    kind: FluentParamKind::Any,
-                                    optional: false,
-                                    nullable: false,
-                                },
-                            }
-                        })
-                        .collect();
-                    builder_types.insert(builder_type.clone());
-                    constructors
-                        .entry(name.clone())
-                        .or_insert_with(|| FluentConstructorSchema {
-                            callee: name.clone(),
-                            params: converted_params,
-                            builder_type: builder_type.clone(),
-                        });
-                }
-                Stmt::Extend {
-                    target, methods, ..
-                } => {
-                    let TypeExprKind::Named(target_name) = &target.kind else {
-                        continue;
-                    };
-                    let mut method_schemas = Vec::new();
-                    for method_stmt in methods {
-                        let Stmt::Function {
-                            exported: true,
-                            name: method_name,
-                            parameters,
-                            return_type,
-                            ..
-                        } = method_stmt
-                        else {
-                            continue;
-                        };
-                        if method_name == "colon" {
-                            continue;
-                        }
-                        let tail_params: Vec<_> = parameters
-                            .iter()
-                            .enumerate()
-                            .filter(|(idx, p)| !(*idx == 0 && p.name == "self"))
-                            .map(|(_, p)| p)
-                            .collect();
-                        let converted_params = tail_params
-                            .iter()
-                            .enumerate()
-                            .map(|(idx, param)| {
-                                let param_name = infer_param_name(
-                                    target_name,
-                                    Some(method_name.as_str()),
-                                    idx,
-                                    Some(param.name.as_str()),
-                                );
-                                match &param.ty {
-                                    Some(ty) => convert_type_expr(
-                                        ty,
-                                        &enums,
-                                        infer_asset_hint(
-                                            target_name,
-                                            Some(method_name.as_str()),
-                                            idx,
-                                        ),
-                                        param_name,
-                                    ),
-                                    None => FluentParamSchema {
-                                        name: param_name,
-                                        kind: FluentParamKind::Any,
-                                        optional: false,
-                                        nullable: false,
-                                    },
-                                }
-                            })
-                            .collect();
-                        let return_type_name = return_type
-                            .as_ref()
-                            .and_then(|ty| match &ty.kind {
-                                TypeExprKind::Named(n) => Some(n.clone()),
-                                TypeExprKind::Unit => Some("Unit".to_string()),
-                                _ => None,
-                            })
-                            .unwrap_or_else(|| "Unit".to_string());
-                        if !matches!(
-                            return_type_name.as_str(),
-                            "Unit" | "Never" | "Bool" | "Int" | "UInt" | "Float" | "Percent" | "Duration" | "String" | "TextTemplate"
-                        ) && !namespace_types.contains(&return_type_name)
-                        {
-                            builder_types.insert(return_type_name.clone());
-                        }
-                        let is_terminal = return_type_name != *target_name
-                            && !return_type_name.ends_with("Builder");
-                        let property = infer_fluent_property_meta(
-                            target_name,
-                            method_name.as_str(),
-                            is_terminal,
-                        );
-                        method_schemas.push(FluentMethodSchema {
-                            name: method_name.clone(),
-                            params: converted_params,
-                            return_type: return_type_name,
-                            is_terminal,
-                            is_statement_commit: false,
-                            property,
-                        });
-                    }
-                    if !method_schemas.is_empty() {
-                        builder_types.insert(target_name.clone());
-                        builders
-                            .entry(target_name.clone())
-                            .or_insert_with(|| FluentBuilderSchema {
-                                type_name: target_name.clone(),
-                                methods: Vec::new(),
-                            })
-                            .methods
-                            .extend(method_schemas);
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-
-    // Transitively include any builder types returned by methods on already-known builders
-    // (e.g. Actor -> ActorBuilder, SfxBuilder -> NamedSfxBuilder, etc.).
-    let mut queue: Vec<String> = builder_types.iter().cloned().collect();
-    while let Some(selector) = queue.pop() {
-        if !visited.insert(selector.clone()) || namespace_types.contains(&selector) {
-            continue;
-        }
-        let selector_methods = manifest
-            .selectors_for(&selector)
-            .into_iter()
-            .flatten()
-            .filter(|(_, builtin_id)| {
-                manifest
-                    .signature(*builtin_id)
-                    .is_some_and(|sig| sig.receiver.is_some())
-            });
-        let extra_receiver_methods = named_receiver_methods
-            .get(&selector)
-            .into_iter()
-            .flatten()
-            .copied();
-
-        let existing_names: BTreeSet<String> = builders
-            .get(&selector)
-            .map(|b| b.methods.iter().map(|m| m.name.clone()).collect())
-            .unwrap_or_default();
-        let mut seen_names = existing_names;
-        let mut method_schemas = Vec::new();
-        for (method_name, builtin_id) in selector_methods.chain(extra_receiver_methods) {
-            if !seen_names.insert(method_name.to_string()) {
-                continue;
-            }
-            let Some(sig) = manifest.signature(builtin_id) else {
-                continue;
-            };
-            let return_type = resolve_type_name(&sig.result, &manifest)
-                .unwrap_or_else(|| "Any".to_string());
-            let is_statement_commit = statement_commits.contains(&builtin_id);
-            let is_terminal = return_type != selector && !return_type.ends_with("Builder");
-            if let ScriptType::Named(sym) = sig.result {
-                if manifest.foreign_nominal(sym).is_none()
-                    && !namespace_types.contains(&return_type)
-                    && !visited.contains(&return_type)
-                {
-                    queue.push(return_type.clone());
-                }
-            }
-            let params = convert_signature_params(
-                builtin_id,
-                sig,
-                &manifest,
-                &enums,
-                &selector,
-                Some(method_name),
-            );
-            let property = infer_fluent_property_meta(&selector, method_name, is_terminal);
-            method_schemas.push(FluentMethodSchema {
-                name: method_name.to_string(),
-                params,
-                return_type,
-                is_terminal,
-                is_statement_commit,
-                property,
-            });
-        }
-        if !method_schemas.is_empty() {
-            builders
-                .entry(selector.clone())
-                .or_insert_with(|| FluentBuilderSchema {
-                    type_name: selector,
-                    methods: Vec::new(),
-                })
-                .methods
-                .extend(method_schemas);
-        }
-    }
-
-    FluentApiSchema {
-        constructors: constructors.into_values().collect(),
-        actions: actions.into_values().collect(),
-        builders: builders.into_values().collect(),
-        enums: enums.into_values().collect(),
-    }
+    let bundle = universal_schema_bundle(hiraku_schema::ScriptDomain::Story);
+    authoring_schema::project_fluent_api_schema(&bundle)
 }
 
 /// Summary of animation clips, morph target (blend shape) names, and mesh-bearing node names
@@ -3975,5 +2734,599 @@ mod tests {
         assert_eq!(sprite_entry.poses, vec!["calm"]);
         assert_eq!(sprite_entry.motions, vec!["breathe"]);
         assert_eq!(sprite_entry.model_path, None);
+    }
+
+    #[test]
+    fn universal_schema_bundles_validate_self_contained_complete_coverage_and_wire_roundtrip() {
+        for domain in [
+            SchemaDomain::Story,
+            SchemaDomain::Ui,
+            SchemaDomain::Data,
+        ] {
+            let bundle = universal_schema_bundle(domain);
+            bundle
+                .validate()
+                .unwrap_or_else(|err| panic!("{domain:?} bundle failed validate(): {err}"));
+            bundle
+                .validate_self_contained()
+                .unwrap_or_else(|err| panic!("{domain:?} bundle failed validate_self_contained(): {err}"));
+
+            for inv in &bundle.invocations {
+                for ov in &inv.overloads {
+                    ov.validate_complete_coverage().unwrap_or_else(|err| {
+                        panic!(
+                            "{domain:?} invocation `{}` overload `{}` failed complete coverage: {err}",
+                            inv.callable, ov.signature
+                        )
+                    });
+                }
+                for modifier in &inv.fluent_modifiers {
+                    for ov in &modifier.overloads {
+                        ov.validate_complete_coverage().unwrap_or_else(|err| {
+                            panic!(
+                                "{domain:?} modifier `{}::{}` overload `{}` failed complete coverage: {err}",
+                                modifier.receiver_type, modifier.method_name, ov.signature
+                            )
+                        });
+                    }
+                }
+            }
+
+            let hson_str = bundle.to_hson_string().expect("encode bundle to HSON");
+            let from_hson =
+                PluginSchemaBundle::from_hson_str(&hson_str).expect("decode bundle from HSON");
+            assert_eq!(from_hson, bundle);
+
+            let bhson = bundle.to_bhson_vec().expect("encode bundle to BHSON");
+            let from_bhson =
+                PluginSchemaBundle::from_bhson_slice(&bhson).expect("decode bundle from BHSON");
+            assert_eq!(from_bhson, bundle);
+        }
+
+        // Legacy `authoring::ScriptDomain` also converts seamlessly into `universal_schema_bundle`.
+        assert_eq!(
+            universal_schema_bundle(ScriptDomain::Story),
+            universal_schema_bundle(SchemaDomain::Story)
+        );
+        assert_eq!(
+            universal_schema_bundle(ScriptDomain::Ui),
+            universal_schema_bundle(SchemaDomain::Ui)
+        );
+    }
+
+    #[test]
+    fn universal_story_bundle_enforces_real_runtime_contracts_record_semantics_and_callable_roles() {
+        use hiraku_schema::{
+            ArgProjection, CallableKey, CallableRole, ColorEncoding, EmptyContainerPolicy,
+            NumericContract, ParameterOmission, PropertySubType, RecordSemantics, StructSchemaRef,
+            ValueDomain,
+        };
+
+        let story = universal_schema_bundle(SchemaDomain::Story);
+
+        // 1) Audio gain runtime contract `0.0..=1.0` (`sound.rs`)
+        for rx in ["MusicBuilder", "SfxBuilder", "NamedSfxBuilder", "VoiceBuilder"] {
+            let vol = story
+                .invocation(&CallableKey::method(SchemaDomain::Story, rx, "volume"))
+                .unwrap_or_else(|| panic!("missing {rx}::volume"));
+            let policy = vol.overloads[0].projections[0]
+                .property
+                .numeric
+                .expect("volume numeric policy");
+            assert_eq!(policy.authoring.hard_min, Some(0.0));
+            assert_eq!(policy.authoring.hard_max, Some(1.0));
+            assert_eq!(
+                policy.runtime_contract,
+                Some(NumericContract::bounded(0.0, 1.0))
+            );
+        }
+
+        // 2) `Actor` / `ActorBuilder` `tint` (RGBA Byte255 `0..=255`) and `colorGrade` (`-1..=1` brightness/contrast)
+        for rx in ["Actor", "ActorBuilder"] {
+            let tint = story
+                .invocation(&CallableKey::method(SchemaDomain::Story, rx, "tint"))
+                .unwrap_or_else(|| panic!("missing {rx}::tint"));
+            let tint_proj = &tint.overloads[0].projections[0];
+            assert_eq!(tint_proj.property.domain, ValueDomain::Color);
+            assert_eq!(
+                tint_proj.property.subtype,
+                PropertySubType::ColorSrgb {
+                    alpha: true,
+                    encoding: ColorEncoding::Byte255
+                }
+            );
+            assert_eq!(
+                tint_proj.property.numeric.unwrap().runtime_contract,
+                Some(NumericContract::bounded(0.0, 255.0))
+            );
+
+            let cg = story
+                .invocation(&CallableKey::method(SchemaDomain::Story, rx, "colorGrade"))
+                .unwrap_or_else(|| panic!("missing {rx}::colorGrade"));
+            assert_eq!(cg.overloads[0].projections.len(), 3);
+            for idx in [1, 2] {
+                let policy = cg.overloads[0].projections[idx]
+                    .property
+                    .numeric
+                    .expect("brightness/contrast policy");
+                assert_eq!(policy.authoring.hard_min, Some(-1.0));
+                assert_eq!(policy.authoring.hard_max, Some(1.0));
+                assert_eq!(
+                    policy.runtime_contract,
+                    Some(NumericContract::bounded(-1.0, 1.0))
+                );
+            }
+        }
+
+        // 3) `Stage::setLightColor` RGB `0.0..=1.0` linear color projection
+        let stage_light = story
+            .invocation(&CallableKey::method(SchemaDomain::Story, "Stage", "setLightColor"))
+            .expect("Stage::setLightColor");
+        assert_eq!(stage_light.overloads[0].projections.len(), 2);
+        let light_color_prop = &stage_light.overloads[0].projections[1].property;
+        assert_eq!(light_color_prop.domain, ValueDomain::Color);
+        assert_eq!(
+            light_color_prop.subtype,
+            PropertySubType::ColorLinear {
+                alpha: false,
+                hdr: false,
+                encoding: ColorEncoding::Float01
+            }
+        );
+        assert_eq!(
+            light_color_prop.numeric.unwrap().runtime_contract,
+            Some(NumericContract::bounded(0.0, 1.0))
+        );
+
+        // 4) Astra §5.5 P0: `InputPatch` (`SparseMerge`) vs `InputPermissions` (`ReplaceWithDefaults` + `Preserve`)
+        let perms = story
+            .struct_schema(&StructSchemaRef::from("InputPermissions"))
+            .expect("InputPermissions struct");
+        assert_eq!(perms.semantics, RecordSemantics::ReplaceWithDefaults);
+        assert_eq!(perms.empty_container_policy, EmptyContainerPolicy::Preserve);
+        assert_eq!(
+            perms.field("advance").unwrap().default_const,
+            Some(hiraku_schema::PropertyLiteral::bool(true))
+        );
+
+        let patch = story
+            .struct_schema(&StructSchemaRef::from("InputPatch"))
+            .expect("InputPatch struct");
+        assert_eq!(patch.semantics, RecordSemantics::SparseMerge);
+        assert_eq!(
+            patch.field("enabled").unwrap().property.empty_container_policy,
+            EmptyContainerPolicy::PruneIfEquivalentToAbsent
+        );
+        assert_eq!(
+            patch.field("permissions").unwrap().property.empty_container_policy,
+            EmptyContainerPolicy::Preserve
+        );
+
+        let with_input = story
+            .invocation(&CallableKey::namespaced(SchemaDomain::Story, "story", "withInput"))
+            .expect("story.withInput");
+        assert_eq!(with_input.role, CallableRole::TrailingBody);
+        assert_eq!(
+            with_input.overloads[0].params[0].omission,
+            ParameterOmission::Required
+        );
+        assert!(with_input.overloads[0].params[1].is_trailing_callable);
+        assert!(matches!(
+            with_input.overloads[0].projections[0].projection,
+            ArgProjection::RecordExpand { .. }
+        ));
+
+        for (ns, name) in [("story", "withClickSkip"), ("ui", "withRole")] {
+            let inv = story
+                .invocation(&CallableKey::namespaced(SchemaDomain::Story, ns, name))
+                .unwrap_or_else(|| panic!("missing {ns}.{name}"));
+            assert_eq!(inv.role, CallableRole::TrailingBody);
+            assert!(inv.overloads[0].params.last().unwrap().is_trailing_callable);
+        }
+    }
+
+    #[test]
+    fn universal_ui_and_data_bundles_cover_ui_widgets_modifiers_and_hson_settings_and_characters() {
+        use hiraku_schema::{
+            AssetKind, CallableKey, CallableRole, ColorEncoding, ConditionExpr, ExpressionMode,
+            PropertyLiteral, PropertySubType, StructSchemaRef, ValueDomain,
+        };
+
+        let ui = universal_schema_bundle(SchemaDomain::Ui);
+
+        // UI containers (`button`, `column`, `row`, `screen`, `canvas`, `scrollable`) carry `CallableRole::ContentBuilder`
+        let button = ui
+            .invocation(&CallableKey::global(SchemaDomain::Ui, "button"))
+            .expect("UI button");
+        assert_eq!(button.role, CallableRole::ContentBuilder);
+        assert_eq!(button.overloads.len(), 2, "button exposes 1-arg and 2-arg overloads");
+        assert!(button.overloads[0].params[0].is_trailing_callable);
+        assert!(!button.overloads[1].params[0].is_trailing_callable);
+        assert!(button.overloads[1].params[1].is_trailing_callable);
+        assert!(button.fluent_modifier("surface").is_some());
+        assert!(button.fluent_modifier("at").is_some());
+        assert!(button.fluent_modifier("size").is_some());
+
+        for container in ["screen", "canvas", "column", "row", "scrollable"] {
+            let inv = ui
+                .invocation(&CallableKey::global(SchemaDomain::Ui, container))
+                .unwrap_or_else(|| panic!("missing UI container `{container}`"));
+            assert_eq!(inv.role, CallableRole::ContentBuilder);
+            assert!(inv.overloads[0].params[0].is_trailing_callable);
+            assert!(inv.doc.as_deref().is_some_and(|d| !d.is_empty()));
+        }
+
+        let image = ui
+            .invocation(&CallableKey::global(SchemaDomain::Ui, "image"))
+            .expect("UI image");
+        assert_eq!(
+            image.overloads[0].projections[0].property.subtype,
+            PropertySubType::AssetPath(AssetKind::Texture)
+        );
+
+        let ui_surface = ui
+            .invocation(&CallableKey::method(SchemaDomain::Ui, "UiNode", "surface"))
+            .expect("UiNode::surface");
+        let surf_prop = &ui_surface.overloads[0].projections[0].property;
+        assert_eq!(surf_prop.domain, ValueDomain::Color);
+        assert_eq!(
+            surf_prop.subtype,
+            PropertySubType::ColorSrgb {
+                alpha: true,
+                encoding: ColorEncoding::Float01
+            }
+        );
+
+        // `UiNode::at` & `UiNode::size` unwrap `HksBindable<T>` into `UiPosition` / `UiSize` enums + reactive expression modes!
+        for (method, expected_enum) in [("at", "UiPosition"), ("size", "UiSize")] {
+            let inv = ui
+                .invocation(&CallableKey::method(SchemaDomain::Ui, "UiNode", method))
+                .expect(method);
+            let param = &inv.overloads[0].params[0];
+            assert_eq!(param.domain, ValueDomain::Enum(expected_enum.into()));
+            assert!(param.expression_modes.contains(&ExpressionMode::ReactiveBinding));
+        }
+
+        // Data domain (`settings.hson` & `*.char.hson`)
+        let data = universal_schema_bundle(SchemaDomain::Data);
+        assert_eq!(
+            hson_document_root_schema("settings.hson"),
+            Some(StructSchemaRef::from("ProjectSettings"))
+        );
+        assert_eq!(
+            hson_document_root_schema("characters/akari.char.hson"),
+            Some(StructSchemaRef::from("CharacterDefinition"))
+        );
+
+        let proj = data
+            .struct_schema(&StructSchemaRef::from("ProjectSettings"))
+            .expect("ProjectSettings");
+        assert_eq!(
+            proj.field("blendSpace").unwrap().default_const,
+            Some(PropertyLiteral::unit_enum("linear"))
+        );
+        let rendering = data
+            .struct_schema(&StructSchemaRef::from("RenderingSettings"))
+            .expect("RenderingSettings");
+        assert_eq!(
+            rendering.field("hdr").unwrap().default_const,
+            Some(PropertyLiteral::bool(false))
+        );
+        assert_eq!(
+            rendering.field("tonemapping").unwrap().property.meta.active_when,
+            Some(ConditionExpr::Eq("../hdr".into(), PropertyLiteral::bool(true)))
+        );
+
+        let char_def = data
+            .struct_schema(&StructSchemaRef::from("CharacterDefinition"))
+            .expect("CharacterDefinition");
+        assert_eq!(
+            char_def.field("kind").unwrap().default_const,
+            Some(PropertyLiteral::unit_enum("layered2d"))
+        );
+        assert!(data.enum_schema(&"BlendSpace".into()).is_some());
+        assert!(data.enum_schema(&"CharacterKind".into()).is_some());
+    }
+
+    #[test]
+    fn harvest_script_module_schemas_extracts_user_attrs_doc_comments_and_const_defaults() {
+        use hiraku_schema::{
+            AssetKind, CallableKey, ColorEncoding, ParameterOmission, PropertyLiteral,
+            PropertySubType, StructSchemaRef, ValueDomain,
+        };
+
+        let user_source = r#"
+            /// Mood lighting modes for custom stage transitions.
+            global enum LightingMood {
+                /// Warm sunset glow.
+                @:label("Warm Sunset")
+                sunset,
+                moonlight,
+            }
+
+            /// Custom camera flash configuration record.
+            global struct FlashConfig {
+                /// Texture overlay used during flash.
+                @:label("Flash Texture")
+                @:asset(.texture)
+                texture: String = "fx/white_flash",
+
+                @:range(0.0, 2.0, soft: (0.0, 1.0), step: 0.05, precision: 2)
+                intensity: Float = 0.75,
+
+                mood: LightingMood = .sunset,
+            }
+
+            /// Triggers a stylized screen flash with sound and RGB color.
+            @:label("Trigger Flash")
+            @:group("Effects")
+            @:colorSlice(id: "flashColor", label: "Flash Color", start: 1, channels: 3, space: .srgb, encoding: .float01, alpha: false)
+            global fn triggerFlash(
+                @:label("SFX")
+                @:asset(.sfx)
+                sfxId: String,
+                @:range(0.0, 1.0, step: 0.01) r: Float = 1.0,
+                @:range(0.0, 1.0, step: 0.01) g: Float = 1.0,
+                @:range(0.0, 1.0, step: 0.01) b: Float = 1.0,
+                @:range(0ms, 5s, soft: (50ms, 1s), step: 25ms)
+                duration: Duration = 250ms
+            ) {
+                ()
+            }
+        "#;
+
+        let bundle = harvest_script_module_schemas(SchemaDomain::Story, user_source);
+        bundle
+            .validate_self_contained()
+            .expect("harvested user bundle must validate as self-contained");
+
+        let mood = bundle.enum_schema(&"LightingMood".into()).expect("LightingMood");
+        assert_eq!(
+            mood.doc.as_deref(),
+            Some("Mood lighting modes for custom stage transitions.")
+        );
+        assert_eq!(mood.variant("sunset").unwrap().label, "Warm Sunset");
+        assert_eq!(
+            mood.variant("sunset").unwrap().doc.as_deref(),
+            Some("Warm sunset glow.")
+        );
+
+        let flash_cfg = bundle
+            .struct_schema(&StructSchemaRef::from("FlashConfig"))
+            .expect("FlashConfig");
+        assert_eq!(
+            flash_cfg.doc.as_deref(),
+            Some("Custom camera flash configuration record.")
+        );
+        let tex_field = flash_cfg.field("texture").unwrap();
+        assert!(!tex_field.required);
+        assert_eq!(
+            tex_field.default_const,
+            Some(PropertyLiteral::string("fx/white_flash"))
+        );
+        assert_eq!(
+            tex_field.property.subtype,
+            PropertySubType::AssetPath(AssetKind::Texture)
+        );
+        assert_eq!(
+            flash_cfg.field("intensity").unwrap().default_const,
+            Some(PropertyLiteral::float(0.75))
+        );
+        assert_eq!(
+            flash_cfg.field("mood").unwrap().default_const,
+            Some(PropertyLiteral::unit_enum("sunset"))
+        );
+
+        let inv = bundle
+            .invocation(&CallableKey::global(SchemaDomain::Story, "triggerFlash"))
+            .expect("triggerFlash");
+        inv.overloads[0]
+            .validate_complete_coverage()
+            .expect("triggerFlash complete coverage");
+        assert_eq!(inv.display_name, "Trigger Flash");
+        assert_eq!(inv.category.as_deref(), Some("Effects"));
+        assert_eq!(
+            inv.doc.as_deref(),
+            Some("Triggers a stylized screen flash with sound and RGB color.")
+        );
+        assert_eq!(inv.overloads[0].projections.len(), 3);
+        assert_eq!(
+            inv.overloads[0].projections[0].property.subtype,
+            PropertySubType::AssetPath(AssetKind::Sfx)
+        );
+        assert_eq!(
+            inv.overloads[0].projections[1].property.domain,
+            ValueDomain::Color
+        );
+        assert_eq!(
+            inv.overloads[0].projections[1].property.subtype,
+            PropertySubType::ColorSrgb {
+                alpha: false,
+                encoding: ColorEncoding::Float01
+            }
+        );
+        assert_eq!(
+            inv.overloads[0].params[4].omission,
+            ParameterOmission::DefaultConst(PropertyLiteral::duration_ms(250.0))
+        );
+
+        // Also verify `BuiltinManifest::hash()` is strictly invariant to `NativeAuthoringMeta` mutations.
+        let mut manifest = script_api(false).manifest;
+        let baseline_hash = manifest.hash();
+        let bgm_id = manifest.resolve("bgm").expect("bgm builtin");
+        manifest.set_authoring_metadata(
+            bgm_id,
+            hiraku_script::NativeAuthoringMeta::new()
+                .with_display_label("Renamed BGM Label")
+                .with_doc("Updated inspector tooltip"),
+        );
+        assert_eq!(
+            manifest.hash(),
+            baseline_hash,
+            "authoring sidecar edits must never mutate runtime BuiltinManifest::hash()"
+        );
+    }
+
+    #[test]
+    fn check_authoring_literals_distinguishes_runtime_errors_hard_warnings_soft_bounds_and_dynamic_exprs() {
+        let story_sources = vec![
+            ScriptSource {
+                path: "fx.hks".into(),
+                namespace: None,
+                source: r#"
+                    global fn customBloom(
+                        @:range(0.0, 2.0, soft: (0.0, 1.0), step: 0.05)
+                        strength: Float = 0.5
+                    ) {
+                        ()
+                    }
+                "#
+                .into(),
+            },
+            ScriptSource {
+                path: "scene1.hks".into(),
+                namespace: None,
+                source: r#"
+                    let .{ customBloom } = @fx
+                    let dynamicVol = 0.8
+                    let fadeAlpha = 200
+
+                    // 1) Valid literals & dynamic expressions & soft-only exceedance -> 0 diagnostics:
+                    bgm("theme").volume(0.85)
+                    bgm("theme").volume(dynamicVol)
+                    char("akari").tint(255, 128, 64, fadeAlpha)
+                    customBloom(1.5)
+
+                    // 2) Runtime contract violations -> Severity::Error:
+                    bgm("theme").volume(1.25)
+                    char("akari").colorGrade(255, 255, 255, 255, 0.0, 1.5)
+                    char("akari").blur(-2.0)
+
+                    // 3) Authoring hard-range exceedances (accepted by runtime) -> Severity::Warning:
+                    char("akari").blur(200.0)
+                    customBloom(3.5)
+                "#
+                .into(),
+            },
+        ];
+
+        let diags = check_authoring_literals(SchemaDomain::Story, &story_sources);
+        let errors: Vec<_> = diags
+            .iter()
+            .filter(|d| d.severity == hiraku_script::Severity::Error)
+            .collect();
+        let warnings: Vec<_> = diags
+            .iter()
+            .filter(|d| d.severity == hiraku_script::Severity::Warning)
+            .collect();
+
+        assert_eq!(
+            errors.len(),
+            3,
+            "expected 3 runtime_contract Errors, got: {diags:#?}"
+        );
+        assert!(errors.iter().all(|d| d.code.as_deref() == Some(CODE_RUNTIME_CONTRACT_VIOLATION)));
+        assert!(errors.iter().any(|d| d.message.contains("1.25")));
+        assert!(errors.iter().any(|d| d.message.contains("1.5")));
+        assert!(errors.iter().any(|d| d.message.contains("-2")));
+
+        assert_eq!(
+            warnings.len(),
+            2,
+            "expected 2 authoring hard_range Warnings, got: {diags:#?}"
+        );
+        assert!(
+            warnings
+                .iter()
+                .all(|d| d.code.as_deref() == Some(CODE_AUTHORING_HARD_RANGE_EXCEEDED))
+        );
+        assert!(warnings.iter().any(|d| d.message.contains("200")));
+        assert!(warnings.iter().any(|d| d.message.contains("3.5")));
+
+        // Also check UI domain trailing-block modifier chains (`button { ... }.surface(...)`)
+        let ui_sources = vec![ScriptSource {
+            path: "ui/menu.hks".into(),
+            namespace: None,
+            source: r#"
+                global fn view() -> UiNode {
+                    let dynAlpha = 0.5
+                    column {
+                        button { text("Start") }.surface(0.2, 0.3, 0.4, dynAlpha)
+                        button(1) { text("Bad") }.surface(0.2, 1.5, 0.4, 1.0)
+                    }
+                }
+            "#
+            .into(),
+        }];
+        let ui_diags = check_authoring_literals(SchemaDomain::Ui, &ui_sources);
+        assert_eq!(ui_diags.len(), 1, "UI diagnostics: {ui_diags:#?}");
+        assert_eq!(ui_diags[0].severity, hiraku_script::Severity::Error);
+        assert!(ui_diags[0].message.contains("1.5"));
+    }
+
+    #[test]
+    fn receiver_methods_only_mark_explicit_statement_commits_not_builder_returning_modifiers() {
+        use hiraku_schema::CallableKey;
+
+        let schema = fluent_api_schema();
+        let story_bundle = universal_schema_bundle(SchemaDomain::Story);
+
+        for (builder_name, non_commit_methods) in [
+            ("Stage", &["close"][..]),
+            ("Countdown", &["reset", "pause", "resume", "dispose", "remaining", "elapsed"][..]),
+            ("MountedUi", &["unmount", "exists", "await"][..]),
+            ("Actor", &["show", "hide", "stopMotion", "clearMotion"][..]),
+            ("ActorBuilder", &["show", "hide", "stopMotion", "clearMotion", "await"][..]),
+            ("CountdownBuilder", &["pause", "resume"][..]),
+            ("DelayBuilder", &["interruptible", "unscaled", "await"][..]),
+            ("PictureShowBuilder", &["screenSpace", "await"][..]),
+            ("CameraBuilder", &["reset", "await"][..]),
+        ] {
+            let builder = schema
+                .builder(builder_name)
+                .unwrap_or_else(|| panic!("missing builder `{builder_name}`"));
+            for method_name in non_commit_methods {
+                let method = builder
+                    .methods
+                    .iter()
+                    .find(|m| m.name == *method_name)
+                    .unwrap_or_else(|| panic!("missing `{builder_name}.{method_name}`"));
+                assert!(
+                    !method.is_statement_commit,
+                    "`{builder_name}::{method_name}` must not be marked is_statement_commit"
+                );
+                let inv = story_bundle
+                    .invocation(&CallableKey::method(
+                        SchemaDomain::Story,
+                        builder_name,
+                        *method_name,
+                    ))
+                    .unwrap_or_else(|| panic!("missing invocation `{builder_name}::{method_name}`"));
+                assert!(
+                    !inv.is_statement_commit,
+                    "InvocationSchema `{builder_name}::{method_name}` must not be marked is_statement_commit"
+                );
+            }
+        }
+
+        // Conversely, genuine `.commit` methods ARE marked `is_statement_commit` and no non-`commit`
+        // method on any story builder is marked `is_statement_commit`.
+        for builder in &schema.builders {
+            for method in &builder.methods {
+                if method.name == "commit" {
+                    assert!(
+                        method.is_statement_commit,
+                        "`{}::commit` must be marked is_statement_commit",
+                        builder.type_name
+                    );
+                } else {
+                    assert!(
+                        !method.is_statement_commit,
+                        "`{}::{}` must not be marked is_statement_commit",
+                        builder.type_name, method.name
+                    );
+                }
+            }
+        }
     }
 }

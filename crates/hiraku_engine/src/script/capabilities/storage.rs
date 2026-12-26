@@ -21,6 +21,17 @@ pub(crate) fn register(registry: &mut NativeRegistry<StoryHostContext>) {
         },
     ).expect("story suspend policy registers once");
     registry.require_capability(policy, "storage.story.blocking").expect("story-only suspend policy");
+    registry.set_authoring_metadata(
+        policy,
+        hiraku_script::NativeAuthoringMeta::new()
+            .with_display_label("Set Suspend Slot")
+            .with_category("storage")
+            .with_parameters(vec![
+                hiraku_script::NativeParamAuthoringMeta::from_rust_ident("slot")
+                    .with_is_option(true)
+                    .with_display_label("Slot"),
+            ]),
+    ).expect("suspend policy authoring metadata");
     registry.removed_selector("story", "save", "use storage.save(slot)")
         .expect("removed story persistence selector is unique");
 }

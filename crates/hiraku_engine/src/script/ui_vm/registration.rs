@@ -65,37 +65,37 @@ mod native_ui {
         Ok(context.insert(UiDraft::new(UiDraftKind::Scrollable, Some(content))))
     }
 
-    #[hks(name = "toggle")]
+    #[hks(name = "toggle", label = "Toggle", category = "Widgets", role = "contentBuilder")]
     fn ui_toggle(
         context: &mut UiVmContext,
-        value: HksBindable<bool>,
-        content: UiVoidCallable,
+        #[hks(label = "Value")] value: HksBindable<bool>,
+        #[hks(label = "Content", role = "contentBuilder")] content: UiVoidCallable,
     ) -> Result<UiNodeHandle, NativeError> {
         Ok(context.insert(UiDraft::new(UiDraftKind::Toggle(value), Some(content))))
     }
 
-    #[hks(name = "choiceOptions")]
+    #[hks(name = "choiceOptions", label = "Choice Options", category = "Widgets", role = "contentBuilder")]
     fn ui_choice_options(
         context: &mut UiVmContext,
-        renderer: HksCallable,
+        #[hks(label = "Renderer", role = "contentBuilder")] renderer: HksCallable,
     ) -> Result<UiNodeHandle, NativeError> {
         Ok(context.insert(UiDraft::new(UiDraftKind::ChoiceOptions(renderer), None)))
     }
 
-    #[hks(name = "checkbox")]
+    #[hks(name = "checkbox", label = "Checkbox", category = "Widgets")]
     fn checkbox(
         context: &mut UiVmContext,
-        value: HksBindable<bool>,
+        #[hks(label = "Checked")] value: HksBindable<bool>,
     ) -> Result<UiNodeHandle, NativeError> {
         Ok(context.insert(UiDraft::new(UiDraftKind::Checkbox(value), None)))
     }
 
-    #[hks(name = "slider")]
+    #[hks(name = "slider", label = "Slider", category = "Widgets")]
     fn slider(
         context: &mut UiVmContext,
-        value: HksBindable<f64>,
-        min: f64,
-        max: f64,
+        #[hks(label = "Value")] value: HksBindable<f64>,
+        #[hks(label = "Min")] min: f64,
+        #[hks(label = "Max")] max: f64,
     ) -> Result<UiNodeHandle, NativeError> {
         if !min.is_finite() || !max.is_finite() || min >= max {
             return Err(NativeError::message("slider requires finite min < max"));
@@ -115,13 +115,13 @@ mod native_ui {
         Ok(node)
     }
 
-    #[hks(name = "skin", receiver)]
+    #[hks(name = "skin", receiver, label = "Slider Skin", fluent(group = "Appearance", order = 48))]
     fn slider_skin(
         context: &mut UiVmContext,
         node: UiNodeHandle,
-        track: Option<String>,
-        fill: Option<String>,
-        thumb: String,
+        #[hks(label = "Track", asset = "texture")] track: Option<String>,
+        #[hks(label = "Fill", asset = "texture")] fill: Option<String>,
+        #[hks(label = "Thumb", asset = "texture")] thumb: String,
     ) -> Result<UiNodeHandle, NativeError> {
         let draft = context
             .nodes
@@ -242,11 +242,11 @@ mod native_ui {
         Ok(node)
     }
 
-    #[hks(name = "hoverBrightness", receiver)]
+    #[hks(name = "hoverBrightness", receiver, label = "Hover Brightness", fluent(group = "Interaction", order = 70))]
     fn hover_brightness(
         context: &mut UiVmContext,
         node: UiNodeHandle,
-        factor: f64,
+        #[hks(label = "Factor", subtype = "multiplier", range(0.0, 4.0, step = 0.05, soft_min = 0.5, soft_max = 2.0, decimals = 2), seed = 1.1)] factor: f64,
     ) -> Result<UiNodeHandle, NativeError> {
         if !factor.is_finite() || !(0.0..=4.0).contains(&factor) {
             return Err(NativeError::message("hover brightness must be within 0..4"));
@@ -793,7 +793,7 @@ mod native_ui {
         Ok(context.insert(UiDraft::new(UiDraftKind::Term(term), None)))
     }
 
-    #[hks(name = "button", raw)]
+    #[hks(name = "button", raw, label = "Button", category = "Widgets", role = "contentBuilder", params("value", "content"))]
     fn ui_button(
         context: &mut UiVmContext,
         call: &hiraku_script::BuiltinCall,
@@ -859,11 +859,11 @@ mod native_ui {
         )))
     }
 
-    #[hks(name = "at", receiver)]
+    #[hks(name = "at", receiver, label = "Position", preview = "localOnly", fluent(group = "Layout", order = 10))]
     fn ui_at(
         context: &mut UiVmContext,
         node: UiNodeHandle,
-        position: HksBindable<UiPosition>,
+        #[hks(label = "Position")] position: HksBindable<UiPosition>,
     ) -> Result<UiNodeHandle, NativeError> {
         let draft = context.node_mut(node)?;
         match position {
@@ -876,11 +876,11 @@ mod native_ui {
         Ok(node)
     }
 
-    #[hks(name = "size", receiver)]
+    #[hks(name = "size", receiver, label = "Size", preview = "localOnly", fluent(group = "Layout", order = 12))]
     fn ui_size(
         context: &mut UiVmContext,
         node: UiNodeHandle,
-        size: HksBindable<UiSize>,
+        #[hks(label = "Size")] size: HksBindable<UiSize>,
     ) -> Result<UiNodeHandle, NativeError> {
         let draft = context.node_mut(node)?;
         match size {
@@ -894,11 +894,11 @@ mod native_ui {
         Ok(node)
     }
 
-    #[hks(name = "gap", receiver)]
+    #[hks(name = "gap", receiver, label = "Gap", preview = "localOnly", fluent(group = "Layout", order = 16))]
     fn ui_gap(
         context: &mut UiVmContext,
         node: UiNodeHandle,
-        gap: f64,
+        #[hks(label = "Gap", subtype = "pixel", range(0.0, 10000.0, step = 1.0, soft_min = 0.0, soft_max = 128.0, decimals = 1), seed = 12.0)] gap: f64,
     ) -> Result<UiNodeHandle, NativeError> {
         let draft = context.node_mut(node)?;
         draft.gap = non_negative(gap, "UI gap")?;
@@ -906,11 +906,11 @@ mod native_ui {
         Ok(node)
     }
 
-    #[hks(name = "padding", receiver)]
+    #[hks(name = "padding", receiver, label = "Padding", preview = "localOnly", fluent(group = "Layout", order = 18))]
     fn ui_padding(
         context: &mut UiVmContext,
         node: UiNodeHandle,
-        padding: f64,
+        #[hks(label = "Padding", subtype = "pixel", range(0.0, 10000.0, step = 1.0, soft_min = 0.0, soft_max = 128.0, decimals = 1), seed = 16.0)] padding: f64,
     ) -> Result<UiNodeHandle, NativeError> {
         let draft = context.node_mut(node)?;
         draft.padding = non_negative(padding, "UI padding")?;
@@ -918,14 +918,14 @@ mod native_ui {
         Ok(node)
     }
 
-    #[hks(name = "surface", receiver)]
+    #[hks(name = "surface", receiver, label = "Surface", preview = "localOnly", fluent(group = "Appearance", order = 30))]
     fn ui_surface(
         context: &mut UiVmContext,
         node: UiNodeHandle,
-        red: f64,
-        green: f64,
-        blue: f64,
-        alpha: f64,
+        #[hks(label = "Red", range(0.0, 1.0, step = 0.01, decimals = 2), seed = 0.1)] red: f64,
+        #[hks(label = "Green", range(0.0, 1.0, step = 0.01, decimals = 2), seed = 0.1)] green: f64,
+        #[hks(label = "Blue", range(0.0, 1.0, step = 0.01, decimals = 2), seed = 0.12)] blue: f64,
+        #[hks(label = "Alpha", range(0.0, 1.0, step = 0.01, decimals = 2), seed = 0.9)] alpha: f64,
     ) -> Result<UiNodeHandle, NativeError> {
         context.node_mut(node)?.surface = Some([
             color_component(red)?,
@@ -937,14 +937,14 @@ mod native_ui {
     }
 
     /// Set a custom-content button's hover surface without replacing its children.
-    #[hks(name = "hoveredSurface", receiver)]
+    #[hks(name = "hoveredSurface", receiver, label = "Hovered Surface", fluent(group = "Appearance", order = 32))]
     fn ui_hovered_surface(
         context: &mut UiVmContext,
         node: UiNodeHandle,
-        red: f64,
-        green: f64,
-        blue: f64,
-        alpha: f64,
+        #[hks(label = "Red", range(0.0, 1.0, step = 0.01, decimals = 2), seed = 0.2)] red: f64,
+        #[hks(label = "Green", range(0.0, 1.0, step = 0.01, decimals = 2), seed = 0.2)] green: f64,
+        #[hks(label = "Blue", range(0.0, 1.0, step = 0.01, decimals = 2), seed = 0.25)] blue: f64,
+        #[hks(label = "Alpha", range(0.0, 1.0, step = 0.01, decimals = 2), seed = 0.95)] alpha: f64,
     ) -> Result<UiNodeHandle, NativeError> {
         context.node_mut(node)?.hovered_surface = Some([
             color_component(red)?,
@@ -955,22 +955,22 @@ mod native_ui {
         Ok(node)
     }
 
-    #[hks(name = "fontSize", receiver)]
+    #[hks(name = "fontSize", receiver, label = "Font Size", preview = "localOnly", fluent(group = "Typography", order = 50))]
     fn ui_font_size(
         context: &mut UiVmContext,
         node: UiNodeHandle,
-        size: f64,
+        #[hks(label = "Size", subtype = "pixel", range(0.0, 1024.0, step = 1.0, soft_min = 8.0, soft_max = 128.0, decimals = 1), seed = 28.0)] size: f64,
     ) -> Result<UiNodeHandle, NativeError> {
         context.node_mut(node)?.text_size = Some(non_negative(size, "UI font size")?);
         Ok(node)
     }
 
     /// Absolute baseline spacing in logical layout pixels, independent of font size.
-    #[hks(name = "lineHeight", receiver)]
+    #[hks(name = "lineHeight", receiver, label = "Line Height", fluent(group = "Typography", order = 52))]
     fn ui_line_height(
         context: &mut UiVmContext,
         node: UiNodeHandle,
-        height: f64,
+        #[hks(label = "Height", subtype = "pixel", range(1.0, 2048.0, step = 1.0, soft_min = 10.0, soft_max = 160.0, decimals = 1), seed = 36.0)] height: f64,
     ) -> Result<UiNodeHandle, NativeError> {
         let draft = context.node_mut(node)?;
         if !matches!(draft.kind, UiDraftKind::Text(_)) {
@@ -980,11 +980,11 @@ mod native_ui {
         Ok(node)
     }
 
-    #[hks(name = "fontFamily", receiver)]
+    #[hks(name = "fontFamily", receiver, label = "Font Family", fluent(group = "Typography", order = 54))]
     fn ui_font_family(
         context: &mut UiVmContext,
         node: UiNodeHandle,
-        family: String,
+        #[hks(label = "Family", asset = "font")] family: String,
     ) -> Result<UiNodeHandle, NativeError> {
         if family.trim().is_empty() {
             return Err(NativeError::message("font family must not be empty"));
@@ -994,11 +994,11 @@ mod native_ui {
     }
 
     /// Horizontal text alignment: 0 = left, 0.5 = center, 1 = right.
-    #[hks(name = "textAlign", receiver)]
+    #[hks(name = "textAlign", receiver, label = "Text Align", fluent(group = "Typography", order = 56))]
     fn ui_text_align(
         context: &mut UiVmContext,
         node: UiNodeHandle,
-        align: f64,
+        #[hks(label = "Align", subtype = "factor", range(0.0, 1.0, step = 0.05, decimals = 2), seed = 0.5)] align: f64,
     ) -> Result<UiNodeHandle, NativeError> {
         if !align.is_finite() || !(0.0..=1.0).contains(&align) {
             return Err(NativeError::message(
@@ -1009,14 +1009,14 @@ mod native_ui {
         Ok(node)
     }
 
-    #[hks(name = "color", receiver)]
+    #[hks(name = "color", receiver, label = "Text Color", preview = "localOnly", fluent(group = "Typography", order = 58))]
     fn ui_color(
         context: &mut UiVmContext,
         node: UiNodeHandle,
-        red: f64,
-        green: f64,
-        blue: f64,
-        alpha: f64,
+        #[hks(label = "Red", range(0.0, 1.0, step = 0.01, decimals = 2), seed = 1.0)] red: f64,
+        #[hks(label = "Green", range(0.0, 1.0, step = 0.01, decimals = 2), seed = 1.0)] green: f64,
+        #[hks(label = "Blue", range(0.0, 1.0, step = 0.01, decimals = 2), seed = 1.0)] blue: f64,
+        #[hks(label = "Alpha", range(0.0, 1.0, step = 0.01, decimals = 2), seed = 1.0)] alpha: f64,
     ) -> Result<UiNodeHandle, NativeError> {
         context.node_mut(node)?.text_color = Some([
             color_component(red)?,
@@ -1075,44 +1075,44 @@ mod native_ui {
         Ok(node)
     }
 
-    #[hks(name = "background", receiver)]
+    #[hks(name = "background", receiver, label = "Background Texture", fluent(group = "Appearance", order = 34))]
     fn ui_background(
         context: &mut UiVmContext,
         node: UiNodeHandle,
-        texture: String,
+        #[hks(label = "Texture", asset = "texture")] texture: String,
     ) -> Result<UiNodeHandle, NativeError> {
         context.node_mut(node)?.background_texture = Some(texture);
         Ok(node)
     }
 
-    #[hks(name = "buttonImage", receiver)]
+    #[hks(name = "buttonImage", receiver, label = "Button Image", fluent(group = "Appearance", order = 36))]
     fn ui_button_image(
         context: &mut UiVmContext,
         node: UiNodeHandle,
-        texture: String,
+        #[hks(label = "Texture", asset = "texture")] texture: String,
     ) -> Result<UiNodeHandle, NativeError> {
         context.node_mut(node)?.button_background_texture = Some(texture);
         Ok(node)
     }
 
-    #[hks(name = "hoveredButtonImage", receiver)]
+    #[hks(name = "hoveredButtonImage", receiver, label = "Hovered Button Image", fluent(group = "Appearance", order = 38))]
     fn ui_hovered_button_image(
         context: &mut UiVmContext,
         node: UiNodeHandle,
-        texture: String,
+        #[hks(label = "Texture", asset = "texture")] texture: String,
     ) -> Result<UiNodeHandle, NativeError> {
         context.node_mut(node)?.button_hovered_background_texture = Some(texture);
         Ok(node)
     }
 
-    #[hks(name = "overlay", receiver)]
+    #[hks(name = "overlay", receiver, label = "Overlay Color", fluent(group = "Appearance", order = 40))]
     fn ui_overlay(
         context: &mut UiVmContext,
         node: UiNodeHandle,
-        red: f64,
-        green: f64,
-        blue: f64,
-        alpha: f64,
+        #[hks(label = "Red", range(0.0, 1.0, step = 0.01, decimals = 2), seed = 0.0)] red: f64,
+        #[hks(label = "Green", range(0.0, 1.0, step = 0.01, decimals = 2), seed = 0.0)] green: f64,
+        #[hks(label = "Blue", range(0.0, 1.0, step = 0.01, decimals = 2), seed = 0.0)] blue: f64,
+        #[hks(label = "Alpha", range(0.0, 1.0, step = 0.01, decimals = 2), seed = 0.5)] alpha: f64,
     ) -> Result<UiNodeHandle, NativeError> {
         context.node_mut(node)?.overlay = Some([
             color_component(red)?,
@@ -1177,11 +1177,11 @@ mod native_ui {
         Ok(node)
     }
 
-    #[hks(name = "opacity", receiver)]
+    #[hks(name = "opacity", receiver, label = "Opacity", preview = "localOnly", fluent(group = "Appearance", order = 42))]
     fn ui_opacity(
         context: &mut UiVmContext,
         node: UiNodeHandle,
-        alpha: HksBindable<f64>,
+        #[hks(label = "Opacity", subtype = "factor", range(0.0, 1.0, step = 0.01, decimals = 2), seed = 1.0)] alpha: HksBindable<f64>,
     ) -> Result<UiNodeHandle, NativeError> {
         match alpha {
             HksBindable::Value(alpha) => {
@@ -1216,14 +1216,14 @@ mod native_ui {
         Ok(node)
     }
 
-    #[hks(name = "tint", receiver)]
+    #[hks(name = "tint", receiver, label = "Image Tint", preview = "localOnly", fluent(group = "Appearance", order = 44))]
     fn ui_tint(
         context: &mut UiVmContext,
         node: UiNodeHandle,
-        red: f64,
-        green: f64,
-        blue: f64,
-        alpha: f64,
+        #[hks(label = "Red", range(0.0, 1.0, step = 0.01, decimals = 2), seed = 1.0)] red: f64,
+        #[hks(label = "Green", range(0.0, 1.0, step = 0.01, decimals = 2), seed = 1.0)] green: f64,
+        #[hks(label = "Blue", range(0.0, 1.0, step = 0.01, decimals = 2), seed = 1.0)] blue: f64,
+        #[hks(label = "Alpha", range(0.0, 1.0, step = 0.01, decimals = 2), seed = 1.0)] alpha: f64,
     ) -> Result<UiNodeHandle, NativeError> {
         let tint = [
             color_component(red)?,
@@ -1409,11 +1409,11 @@ mod native_ui {
         Ok(node)
     }
 
-    #[hks(name = "checked", receiver)]
+    #[hks(name = "checked", receiver, label = "Checked Content", role = "contentBuilder", fluent(group = "Content", order = 80))]
     fn ui_checked(
         context: &mut UiVmContext,
         node: UiNodeHandle,
-        content: UiVoidCallable,
+        #[hks(label = "Content", role = "contentBuilder")] content: UiVoidCallable,
     ) -> Result<UiNodeHandle, NativeError> {
         let draft = context.node_mut(node)?;
         if !matches!(draft.kind, UiDraftKind::Toggle(_)) {
@@ -1425,11 +1425,11 @@ mod native_ui {
         Ok(node)
     }
 
-    #[hks(name = "hovered", receiver)]
+    #[hks(name = "hovered", receiver, label = "Hovered Content", role = "contentBuilder", fluent(group = "Content", order = 82))]
     fn ui_hovered(
         context: &mut UiVmContext,
         node: UiNodeHandle,
-        content: UiVoidCallable,
+        #[hks(label = "Content", role = "contentBuilder")] content: UiVoidCallable,
     ) -> Result<UiNodeHandle, NativeError> {
         let draft = context.node_mut(node)?;
         if !matches!(draft.kind, UiDraftKind::Button(_)) {
@@ -1441,11 +1441,11 @@ mod native_ui {
         Ok(node)
     }
 
-    #[hks(name = "pressed", receiver)]
+    #[hks(name = "pressed", receiver, label = "Pressed Content", role = "contentBuilder", fluent(group = "Content", order = 84))]
     fn ui_pressed(
         context: &mut UiVmContext,
         node: UiNodeHandle,
-        content: UiVoidCallable,
+        #[hks(label = "Content", role = "contentBuilder")] content: UiVoidCallable,
     ) -> Result<UiNodeHandle, NativeError> {
         let draft = context.node_mut(node)?;
         if !matches!(draft.kind, UiDraftKind::Button(_)) {
@@ -2258,11 +2258,11 @@ mod story_actions {
         Ok(context.insert_effect(UiEffect::HideInterface))
     }
 
-    #[hks(name = "goto", effect = control)]
+    #[hks(name = "goto", effect = control, label = "Go To Script")]
     fn native_goto_story(
         context: &mut UiVmContext,
-        _target: hiraku_script::native::ModuleValue,
-        _options: Option<NavigationOptions>,
+        #[hks(name = "target", label = "Target", asset = "script")] _target: hiraku_script::native::ModuleValue,
+        #[hks(name = "options", label = "Options")] _options: Option<NavigationOptions>,
     ) -> Result<hiraku_script::native::Never, NativeError> {
         let _ = context;
         Err(NativeError::message(
@@ -2835,6 +2835,85 @@ pub(super) fn registry_with_models(values: &UiContext, expose: impl Fn(&str) -> 
             },
         )
         .expect("button signature must target its raw native implementation");
+    registry
+        .set_authoring_metadata(
+            hiraku_script::native::stable_builtin_id("button"),
+            hiraku_script::NativeAuthoringMeta::new()
+                .with_display_label("Button")
+                .with_category("Widgets")
+                .with_role("contentBuilder")
+                .with_parameters(vec![
+                    hiraku_script::NativeParamAuthoringMeta::from_rust_ident("value")
+                        .with_display_label("Value"),
+                    hiraku_script::NativeParamAuthoringMeta::from_rust_ident("content")
+                        .with_is_option(true)
+                        .with_display_label("Content")
+                        .with_role("contentBuilder"),
+                ]),
+        )
+        .expect("button authoring metadata");
+    registry
+        .set_raw_param_names(hiraku_script::native::stable_builtin_id("item"), ["list", "index"])
+        .expect("item param names");
+    registry
+        .set_raw_param_names(hiraku_script::native::stable_builtin_id("count"), ["list"])
+        .expect("count param names");
+    registry
+        .set_raw_param_names(hiraku_script::native::stable_builtin_id("ui.state"), ["key", "initial"])
+        .expect("ui.state param names");
+    registry
+        .set_raw_param_names(hiraku_script::native::stable_builtin_id("ui.setState"), ["key", "value"])
+        .expect("ui.setState param names");
+    registry
+        .set_raw_param_names(hiraku_script::native::stable_builtin_id("ui.complete"), ["value"])
+        .expect("ui.complete param names");
+    registry
+        .set_raw_param_names(hiraku_script::native::stable_builtin_id("ui.close"), ["value"])
+        .expect("ui.close param names");
+    let overlay_target_param = || {
+        vec![
+            hiraku_script::NativeParamAuthoringMeta::from_rust_ident("component")
+                .with_display_label("Component"),
+        ]
+    };
+    registry
+        .set_authoring_metadata(
+            allow_overlay_id,
+            hiraku_script::NativeAuthoringMeta::new()
+                .with_display_label("Allow Overlay")
+                .with_fluent(hiraku_script::NativeFluentMeta {
+                    group: Some("Screen".into()),
+                    repeatable: true,
+                    order: Some(90),
+                })
+                .with_parameters(overlay_target_param())
+                .with_overload_parameters(vec![overlay_target_param(), overlay_target_param()]),
+        )
+        .expect("allowOverlay authoring metadata");
+    let ui_open_comp = || {
+        hiraku_script::NativeParamAuthoringMeta::from_rust_ident("component")
+            .with_display_label("Component")
+    };
+    let ui_open_props = || {
+        hiraku_script::NativeParamAuthoringMeta::from_rust_ident("props")
+            .with_display_label("Props")
+    };
+    registry
+        .set_authoring_metadata(
+            ui_open_id,
+            hiraku_script::NativeAuthoringMeta::new()
+                .with_display_label("Open UI")
+                .with_category("ui")
+                .with_parameters(vec![ui_open_comp()])
+                .with_overload_parameters(vec![
+                    vec![ui_open_comp()],
+                    vec![ui_open_comp(), ui_open_props()],
+                    vec![ui_open_comp(), ui_open_props()],
+                    vec![ui_open_comp()],
+                    vec![ui_open_comp(), ui_open_props()],
+                ]),
+        )
+        .expect("ui.open authoring metadata");
     registry
         .define_global(
             "time",

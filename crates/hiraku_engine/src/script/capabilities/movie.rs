@@ -50,18 +50,18 @@ pub(crate) fn register(registry: &mut NativeRegistry<StoryHostContext>) {
 #[hiraku_script::hks_module(effect = effect)]
 mod api {
     use crate::script::capabilities::movie::{MovieBuilder, MovieOperation, MovieStopBuilder, MovieStopOperation, NativeError, PendingMovie, ScriptDuration, StoryEffect, StoryHostContext, Value};
-    #[hks(name = "movie")]
-    fn movie(context: &mut StoryHostContext, path: String) -> Result<MovieBuilder, NativeError> {
+    #[hks(name = "movie", label = "Play Movie", category = "Movie")]
+    fn movie(context: &mut StoryHostContext, #[hks(label = "Movie", asset = "movie")] path: String) -> Result<MovieBuilder, NativeError> {
         if path.trim().is_empty() { return Err(NativeError::message("movie path must not be empty")); }
         context.movie.insert(PendingMovie::Play(path)).map(MovieBuilder)
     }
-    #[hks(name = "stop", selector = "movie")]
-    pub(crate) fn stop_movie(context: &mut StoryHostContext, playback: Option<MovieOperation>) -> Result<MovieStopBuilder, NativeError> {
+    #[hks(name = "stop", selector = "movie", label = "Stop Movie", category = "Movie")]
+    pub(crate) fn stop_movie(context: &mut StoryHostContext, #[hks(label = "Playback")] playback: Option<MovieOperation>) -> Result<MovieStopBuilder, NativeError> {
         if let Some(playback) = playback { context.validate_operation_kind(playback.0, 145)?; }
         context.movie.insert(PendingMovie::Stop { duration: std::time::Duration::ZERO, target: playback.map(|playback| playback.0) }).map(MovieStopBuilder)
     }
-    #[hks(name = "time", selector = "MovieStopBuilder", receiver)]
-    fn stop_time(context: &mut StoryHostContext, builder: MovieStopBuilder, value: ScriptDuration) -> Result<MovieStopBuilder, NativeError> {
+    #[hks(name = "time", selector = "MovieStopBuilder", receiver, label = "Fade Duration", fluent(group = "Timing", order = 10))]
+    fn stop_time(context: &mut StoryHostContext, builder: MovieStopBuilder, #[hks(label = "Duration")] value: ScriptDuration) -> Result<MovieStopBuilder, NativeError> {
         let value = crate::script::capabilities::duration(value)?;
         match context.movie.pending.get_mut(&builder.0) {
             Some(PendingMovie::Stop { duration, .. }) => *duration = value,

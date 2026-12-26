@@ -49,17 +49,19 @@ pub(super) fn register(registry: &mut NativeRegistry<UiVmContext>) {
         |_: &mut UiVmContext, slot: String| crate::storage::ui_queries::peek_slot(&slot)
     ).expect("slot presentation query registers once");
     registry.require_capability(peek, "storage.read").expect("slot query capability");
+    registry.set_raw_param_names(peek, ["slot"]).expect("peekSlot param names");
     let details = registry.register_selector_fn("storage", "details", NativeEffect::Query,
         |context: &mut UiVmContext, slot: String| crate::storage::ui_queries::details(&slot, context.read_mode)
     ).expect("slot details query registers once");
     registry.require_capability(details, "storage.read").expect("slot query capability");
+    registry.set_raw_param_names(details, ["slot"]).expect("details param names");
     let configure = |registry: &mut NativeRegistry<UiVmContext>, builtin| {
         registry.require_capability(builtin, "storage.ui.queued").expect("queued storage capability");
         registry.set_replay_policy(builtin, NativeReplayPolicy::Skip).expect("slot mutations do not repeat during replay");
     };
-    for (name, make_effect) in [
-        ("saveTitled", (|slot, title| UiEffect::SaveTitled { slot, title }) as fn(String, String) -> UiEffect),
-        ("setComment", |slot, comment| UiEffect::SetSlotComment { slot, comment }),
+    for (name, second_param, make_effect) in [
+        ("saveTitled", "title", (|slot, title| UiEffect::SaveTitled { slot, title }) as fn(String, String) -> UiEffect),
+        ("setComment", "comment", |slot, comment| UiEffect::SetSlotComment { slot, comment }),
     ] {
         let builtin = registry.register_selector_fn("storage", name, NativeEffect::Effect,
             move |context: &mut UiVmContext, slot: String, argument: String| {
@@ -67,6 +69,7 @@ pub(super) fn register(registry: &mut NativeRegistry<UiVmContext>) {
                 Ok::<_, NativeError>(context.insert_effect(make_effect(slot, argument)))
             }).expect("slot annotation mutation registers once");
         configure(registry, builtin);
+        registry.set_raw_param_names(builtin, ["slot", second_param]).expect("slot annotation param names");
     }
     for (name, operation) in [("copy", SlotTransfer::Copy), ("move", SlotTransfer::Move)] {
         let builtin = registry.register_selector_fn("storage", name, NativeEffect::Effect,
@@ -75,5 +78,6 @@ pub(super) fn register(registry: &mut NativeRegistry<UiVmContext>) {
                 Ok::<_, NativeError>(context.insert_effect(UiEffect::TransferSave { operation, source, destination }))
             }).expect("slot transfer registers once");
         configure(registry, builtin);
+        registry.set_raw_param_names(builtin, ["source", "destination"]).expect("slot transfer param names");
     }
 }

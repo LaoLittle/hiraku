@@ -116,8 +116,8 @@ struct MountedUi(u64);
 #[hiraku_script::hks_module(effect = effect)]
 mod mount {
     use crate::script::capabilities::ui_overlay::{Duration, MOUNTED_UI, MountedUi, NativeError, PendingUi, ScriptDuration, StoryHostContext, UiKind, UiMountBuilder, UiUnmountBuilder, commit, instance_key, set_time, validate_mounted};
-    #[hks(name = "time", selector = "UiMountBuilder", receiver)]
-    fn time(context: &mut StoryHostContext, builder: UiMountBuilder, value: ScriptDuration) -> Result<UiMountBuilder, NativeError> {
+    #[hks(name = "time", selector = "UiMountBuilder", receiver, label = "Duration", fluent(group = "Timing", order = 20))]
+    fn time(context: &mut StoryHostContext, builder: UiMountBuilder, #[hks(label = "Duration")] value: ScriptDuration) -> Result<UiMountBuilder, NativeError> {
         set_time(context, builder.0, UiKind::Mount, value)?;
         Ok(builder)
     }
@@ -135,14 +135,14 @@ mod mount {
         validate_mounted(context, mounted.0)?;
         context.await_operation(mounted.0)
     }
-    #[hks(name = "unmount", selector = "MountedUi", receiver)]
+    #[hks(name = "unmount", selector = "MountedUi", receiver, label = "Unmount", fluent(group = "Overlay", order = 10))]
     pub(crate) fn unmount(context: &mut StoryHostContext, mounted: MountedUi) -> Result<UiUnmountBuilder, NativeError> {
         validate_mounted(context, mounted.0)?;
         context.ui_overlay.insert(PendingUi::Unmount {
             name: instance_key(mounted.0), duration: Duration::ZERO,
         }).map(UiUnmountBuilder)
     }
-    #[hks(name = "exists", selector = "MountedUi", receiver, effect = query)]
+    #[hks(name = "exists", selector = "MountedUi", receiver, effect = query, label = "Exists", fluent(group = "Query", order = 20))]
     pub(crate) fn exists(context: &mut StoryHostContext, mounted: MountedUi) -> Result<bool, NativeError> {
         if mounted.0 <= context.ui_overlay.invalid_through { return Ok(false); }
         context.validate_operation_kind(mounted.0, MOUNTED_UI)?;
@@ -172,8 +172,8 @@ macro_rules! operation_api {
             use crate::script::capabilities::ui_overlay::{$builder, $operation, UiKind, commit, set_time};
             use crate::script::capabilities::StoryHostContext;
             use hiraku_script::{ScriptDuration, native::NativeError};
-            #[hks(name = "time", selector = $builder_name, receiver)]
-            fn time(context: &mut StoryHostContext, builder: $builder, value: ScriptDuration) -> Result<$builder, NativeError> {
+            #[hks(name = "time", selector = $builder_name, receiver, label = "Duration", fluent(group = "Timing", order = 20))]
+            fn time(context: &mut StoryHostContext, builder: $builder, #[hks(label = "Duration")] value: ScriptDuration) -> Result<$builder, NativeError> {
                 set_time(context, builder.0, UiKind::$kind, value)?;
                 Ok(builder)
             }
@@ -237,7 +237,7 @@ mod printer_api {
     fn hide(context: &mut StoryHostContext) -> Result<PrinterHideBuilder, NativeError> {
         context.ui_overlay.insert(PendingUi::HidePrinter { duration: None, clear: true }).map(PrinterHideBuilder)
     }
-    #[hks(name = "keep", selector = "PrinterHideBuilder", receiver)]
+    #[hks(name = "keep", selector = "PrinterHideBuilder", receiver, label = "Keep Text", fluent(group = "Options", order = 10))]
     fn keep(context: &mut StoryHostContext, builder: PrinterHideBuilder) -> Result<PrinterHideBuilder, NativeError> {
         if let PendingUi::HidePrinter { clear, .. } = context.ui_overlay.pending(builder.0, UiKind::PrinterHide)? {
             *clear = false;
@@ -308,8 +308,25 @@ pub(crate) fn register(registry: &mut NativeRegistry<StoryHostContext>, ui_node:
             },
         )
         .expect("ui.mount no-arg signature");
+    let comp_param = || {
+        hiraku_script::NativeParamAuthoringMeta::from_rust_ident("component")
+            .with_display_label("Component")
+    };
+    let props_param = || {
+        hiraku_script::NativeParamAuthoringMeta::from_rust_ident("props")
+            .with_display_label("Props")
+    };
     registry
-        .add_overload(
+        .set_authoring_metadata(
+            mount_id,
+            hiraku_script::NativeAuthoringMeta::new()
+                .with_display_label("Mount UI Overlay")
+                .with_category("ui")
+                .with_parameters(vec![comp_param()]),
+        )
+        .expect("ui.mount authoring metadata");
+    registry
+        .add_overload_with_params(
             mount_id,
             hiraku_script::FunctionSignature {
                 receiver: None,
@@ -328,10 +345,11 @@ pub(crate) fn register(registry: &mut NativeRegistry<StoryHostContext>, ui_node:
                     (props_sym, "Deserialize".into()),
                 ],
             },
+            vec![comp_param(), props_param()],
         )
         .expect("ui.mount props overload");
     registry
-        .add_overload(
+        .add_overload_with_params(
             mount_id,
             hiraku_script::FunctionSignature {
                 receiver: None,
@@ -340,10 +358,11 @@ pub(crate) fn register(registry: &mut NativeRegistry<StoryHostContext>, ui_node:
                 result: result.clone(),
                 auto_bounds: Vec::new(),
             },
+            vec![comp_param()],
         )
         .expect("ui.mount role overload");
     registry
-        .add_overload(
+        .add_overload_with_params(
             mount_id,
             hiraku_script::FunctionSignature {
                 receiver: None,
@@ -355,6 +374,7 @@ pub(crate) fn register(registry: &mut NativeRegistry<StoryHostContext>, ui_node:
                     (props_sym, "Deserialize".into()),
                 ],
             },
+            vec![comp_param(), props_param()],
         )
         .expect("ui.mount role+props overload");
     registry.removed_function("ui.mountFor", "use ui.mount(component).time(duration)")

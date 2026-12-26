@@ -21,6 +21,7 @@ event-listener.workspace = true
 futures-lite.workspace = true
 hiraku-hdp.workspace = true
 hiraku-errors.workspace = true
+hiraku-schema.workspace = true
 hiraku-script.workspace = true
 hiraku-ui.workspace = true
 hiraku-text.workspace = true

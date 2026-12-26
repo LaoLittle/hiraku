@@ -216,12 +216,12 @@ mod api {
 
     /// Additive, frame-stepped camera displacement in canvas units. No decay
     /// is imposed; the camera returns to its base transform at completion.
-    #[hks(name = "shake", selector = "scene")]
+    #[hks(name = "shake", selector = "scene", label = "Shake Camera", category = "Scene")]
     fn shake(
         context: &mut StoryHostContext,
-        x: f64,
-        y: f64,
-        interval: hiraku_script::ScriptDuration,
+        #[hks(label = "X", range(0.0, 4096.0, step = 1.0, soft_min = 0.0, soft_max = 128.0))] x: f64,
+        #[hks(label = "Y", range(0.0, 4096.0, step = 1.0, soft_min = 0.0, soft_max = 128.0))] y: f64,
+        #[hks(label = "Interval")] interval: hiraku_script::ScriptDuration,
     ) -> Result<TimedSceneTransitionHandle, NativeError> {
         let spec = super::shake_spec(x, y, interval)?;
         context.scene_visuals.begin_as(SceneVisualTarget::Shake {
@@ -231,12 +231,12 @@ mod api {
     }
 
     /// Replace any camera shake with an unbounded stepped displacement.
-    #[hks(name = "startShake", selector = "scene")]
+    #[hks(name = "startShake", selector = "scene", label = "Start Camera Shake", category = "Scene")]
     fn start_shake(
         context: &mut StoryHostContext,
-        x: f64,
-        y: f64,
-        interval: hiraku_script::ScriptDuration,
+        #[hks(label = "X", range(0.0, 4096.0, step = 1.0, soft_min = 0.0, soft_max = 128.0))] x: f64,
+        #[hks(label = "Y", range(0.0, 4096.0, step = 1.0, soft_min = 0.0, soft_max = 128.0))] y: f64,
+        #[hks(label = "Interval")] interval: hiraku_script::ScriptDuration,
     ) -> Result<(), NativeError> {
         let spec = super::shake_spec(x, y, interval)?;
         context.push_effect(StoryEffect::SetPersistentCameraShake(Some(spec)));
@@ -244,19 +244,19 @@ mod api {
     }
 
     /// Immediately remove finite or persistent displacement from the base camera.
-    #[hks(name = "stopShake", selector = "scene")]
+    #[hks(name = "stopShake", selector = "scene", label = "Stop Camera Shake", category = "Scene")]
     fn stop_shake(context: &mut StoryHostContext) -> Result<(), NativeError> {
         context.push_effect(StoryEffect::SetPersistentCameraShake(None));
         Ok(())
     }
 
     /// Dimensions and position are world-space canvas units, not percentages.
-    #[hks(name = "clipRect", selector = "scene")]
+    #[hks(name = "clipRect", selector = "scene", label = "Define Clip Rect", category = "Scene")]
     fn clip_rect(
         context: &mut StoryHostContext,
-        name: String,
-        width: f64,
-        height: f64,
+        #[hks(label = "Name")] name: String,
+        #[hks(label = "Width", subtype = "pixel")] width: f64,
+        #[hks(label = "Height", subtype = "pixel")] height: f64,
     ) -> Result<ClipBuilderHandle, NativeError> {
         if name.trim().is_empty() {
             return Err(NativeError::message("clip name must not be empty"));
@@ -275,11 +275,11 @@ mod api {
     }
 
     /// Use texture alpha inside the world-space clip rectangle (pictures only).
-    #[hks(name = "mask", selector = "SceneClipBuilder", receiver)]
+    #[hks(name = "mask", selector = "SceneClipBuilder", receiver, label = "Mask Texture", fluent(group = "Appearance", order = 10))]
     fn clip_mask(
         context: &mut StoryHostContext,
         handle: ClipBuilderHandle,
-        texture: String,
+        #[hks(label = "Mask", asset = "texture")] texture: String,
     ) -> Result<ClipBuilderHandle, NativeError> {
         if texture.trim().is_empty() {
             return Err(NativeError::message("clip mask texture must not be empty"));
@@ -293,11 +293,11 @@ mod api {
         Ok(handle)
     }
 
-    #[hks(name = "at", selector = "SceneClipBuilder", receiver)]
+    #[hks(name = "at", selector = "SceneClipBuilder", receiver, label = "Position", fluent(group = "Transform", order = 12))]
     fn clip_at(
         context: &mut StoryHostContext,
         handle: ClipBuilderHandle,
-        position: Point,
+        #[hks(label = "Position")] position: Point,
     ) -> Result<ClipBuilderHandle, NativeError> {
         let Point::Absolute(x, y) = position else {
             return Err(NativeError::message(
@@ -316,11 +316,11 @@ mod api {
         Ok(handle)
     }
 
-    #[hks(name = "rotation", selector = "SceneClipBuilder", receiver)]
+    #[hks(name = "rotation", selector = "SceneClipBuilder", receiver, label = "Rotation", fluent(group = "Transform", order = 14))]
     fn clip_rotation(
         context: &mut StoryHostContext,
         handle: ClipBuilderHandle,
-        degrees: f64,
+        #[hks(label = "Degrees", subtype = "angleDeg")] degrees: f64,
     ) -> Result<ClipBuilderHandle, NativeError> {
         let Some((SceneVisualTarget::Clip { region, .. }, _)) =
             context.scene_visuals.pending.get_mut(&handle.0)
@@ -334,26 +334,26 @@ mod api {
         Ok(handle)
     }
 
-    #[hks(name = "removeClip", selector = "scene")]
-    fn remove_clip(context: &mut StoryHostContext, name: String) -> Result<SceneEffectHandle, NativeError> {
+    #[hks(name = "removeClip", selector = "scene", label = "Remove Clip", category = "Scene")]
+    fn remove_clip(context: &mut StoryHostContext, #[hks(label = "Name")] name: String) -> Result<SceneEffectHandle, NativeError> {
         context.scene_visuals.begin_as(SceneVisualTarget::Effect(StoryEffect::Clip(ClipCommand::Remove { name })))
     }
 
     /// Attach independently of picture visibility; replacement retains the clip.
-    #[hks(name = "clipPicture", selector = "scene")]
+    #[hks(name = "clipPicture", selector = "scene", label = "Clip Picture", category = "Picture")]
     fn clip_picture(
         context: &mut StoryHostContext,
-        id: String,
-        region: Option<String>,
+        #[hks(label = "ID")] id: String,
+        #[hks(label = "Region")] region: Option<String>,
     ) -> Result<SceneEffectHandle, NativeError> {
         context.scene_visuals.begin_as(SceneVisualTarget::Effect(StoryEffect::Clip(ClipCommand::Picture { id, region })))
     }
 
-    #[hks(name = "picture", selector = "scene")]
+    #[hks(name = "picture", selector = "scene", label = "Show Picture", category = "Picture")]
     fn picture(
         context: &mut StoryHostContext,
-        id: String,
-        texture: String,
+        #[hks(label = "ID")] id: String,
+        #[hks(label = "Texture", asset = "texture")] texture: String,
     ) -> Result<PictureShowHandle, NativeError> {
         if id.trim().is_empty() || texture.trim().is_empty() {
             return Err(NativeError::message(
@@ -388,8 +388,8 @@ mod api {
 
     /// Wait for this picture's texture or first uploaded video frame, not its
     /// animation or playback end. Observing a picture never takes ownership.
-    #[hks(name = "waitPictureReady", selector = "scene")]
-    fn wait_picture_ready(context: &mut StoryHostContext, id: String) -> Result<SceneEffectHandle, NativeError> {
+    #[hks(name = "waitPictureReady", selector = "scene", label = "Wait Picture Ready", category = "Picture")]
+    fn wait_picture_ready(context: &mut StoryHostContext, #[hks(label = "ID")] id: String) -> Result<SceneEffectHandle, NativeError> {
         if id.trim().is_empty() {
             return Err(NativeError::message("picture identity must not be empty"));
         }
@@ -397,11 +397,11 @@ mod api {
     }
 
     /// A named animated picture; pose, transitions and hiding use Picture APIs.
-    #[hks(name = "video", selector = "scene")]
+    #[hks(name = "video", selector = "scene", label = "Show Video Picture", category = "Picture")]
     fn video(
         context: &mut StoryHostContext,
-        id: String,
-        movie: String,
+        #[hks(label = "ID")] id: String,
+        #[hks(label = "Movie", asset = "movie")] movie: String,
     ) -> Result<PictureShowHandle, NativeError> {
         let handle = picture(context, id, movie)?;
         let Some((SceneVisualTarget::Picture(PictureCommand::Show { video, .. }), _)) =
@@ -416,11 +416,11 @@ mod api {
         Ok(handle)
     }
 
-    #[hks(name = "looped", receiver)]
+    #[hks(name = "looped", receiver, label = "Looped", fluent(group = "Playback", order = 38))]
     fn video_looped(
         context: &mut StoryHostContext,
         handle: PictureShowHandle,
-        looped: bool,
+        #[hks(label = "Looped")] looped: bool,
     ) -> Result<PictureShowHandle, NativeError> {
         let Some((
             SceneVisualTarget::Picture(PictureCommand::Show {
@@ -667,11 +667,11 @@ mod api {
         Ok(handle)
     }
 
-    #[hks(name = "blendPicture", selector = "scene")]
+    #[hks(name = "blendPicture", selector = "scene", label = "Blend Picture", category = "Picture")]
     fn blend_picture(
         context: &mut StoryHostContext,
-        id: String,
-        mode: BlendMode,
+        #[hks(label = "ID")] id: String,
+        #[hks(label = "Mode")] mode: BlendMode,
     ) -> Result<SceneEffectHandle, NativeError> {
         if id.trim().is_empty() {
             return Err(NativeError::message("picture identity must not be empty"));
@@ -761,14 +761,14 @@ mod api {
     }
 
     /// Change only a shown picture's tint; channels use sRGB bytes.
-    #[hks(name = "tintPicture", selector = "scene")]
+    #[hks(name = "tintPicture", selector = "scene", label = "Tint Picture", category = "Picture")]
     fn tint_picture(
         context: &mut StoryHostContext,
-        id: String,
-        r: i32,
-        g: i32,
-        b: i32,
-        a: i32,
+        #[hks(label = "ID")] id: String,
+        #[hks(label = "Red", range(0, 255, step = 1), seed = 255)] r: i32,
+        #[hks(label = "Green", range(0, 255, step = 1), seed = 255)] g: i32,
+        #[hks(label = "Blue", range(0, 255, step = 1), seed = 255)] b: i32,
+        #[hks(label = "Alpha", range(0, 255, step = 1), seed = 255)] a: i32,
     ) -> Result<PictureTintHandle, NativeError> {
         let bytes = [r, g, b, a];
         if id.trim().is_empty() || !bytes.iter().all(|v| (0..=255).contains(v)) {
@@ -788,13 +788,13 @@ mod api {
 
     /// A frame-stepped monochrome raster. Uses story time, independent of wall
     /// time; pausing a story also pauses the noise. Dimensions are sample cells.
-    #[hks(name = "noisePicture", selector = "scene")]
+    #[hks(name = "noisePicture", selector = "scene", label = "Noise Picture", category = "Picture")]
     fn noise_picture(
         context: &mut StoryHostContext,
-        id: String,
-        width: i32,
-        height: i32,
-        interval: hiraku_script::ScriptDuration,
+        #[hks(label = "ID")] id: String,
+        #[hks(label = "Width", range(1, 16384, step = 1, soft_min = 16, soft_max = 1920))] width: i32,
+        #[hks(label = "Height", range(1, 16384, step = 1, soft_min = 16, soft_max = 1080))] height: i32,
+        #[hks(label = "Interval")] interval: hiraku_script::ScriptDuration,
     ) -> Result<SceneEffectHandle, NativeError> {
         let interval = crate::script::capabilities::duration_seconds(interval)?;
         if id.trim().is_empty()
@@ -814,11 +814,11 @@ mod api {
     }
 
     /// Radius is in source-image pixels, not a global camera blur amount.
-    #[hks(name = "blurPicture", selector = "scene")]
+    #[hks(name = "blurPicture", selector = "scene", label = "Blur Picture", category = "Picture")]
     fn blur_picture(
         context: &mut StoryHostContext,
-        id: String,
-        radius: f64,
+        #[hks(label = "ID")] id: String,
+        #[hks(label = "Radius", subtype = "pixel", range(0.0, 128.0, step = 0.5, soft_min = 0.0, soft_max = 32.0, decimals = 1))] radius: f64,
     ) -> Result<FadeTransitionHandle, NativeError> {
         if id.trim().is_empty() || !radius.is_finite() || !(0.0..=128.0).contains(&radius) {
             return Err(NativeError::message(
@@ -834,10 +834,10 @@ mod api {
             }))
     }
 
-    #[hks(name = "hidePicture", selector = "scene")]
+    #[hks(name = "hidePicture", selector = "scene", label = "Hide Picture", category = "Picture")]
     fn hide_picture(
         context: &mut StoryHostContext,
-        id: String,
+        #[hks(label = "ID")] id: String,
     ) -> Result<PictureHideHandle, NativeError> {
         context
             .scene_visuals
@@ -848,12 +848,12 @@ mod api {
             }))
     }
 
-    #[hks(name = "movePicture", selector = "scene")]
+    #[hks(name = "movePicture", selector = "scene", label = "Move Picture", category = "Picture")]
     fn move_picture(
         context: &mut StoryHostContext,
-        id: String,
-        x: f64,
-        y: f64,
+        #[hks(label = "ID")] id: String,
+        #[hks(label = "X")] x: f64,
+        #[hks(label = "Y")] y: f64,
     ) -> Result<PictureTransformHandle, NativeError> {
         if ![x, y].iter().all(|n| n.is_finite() && n.abs() <= 100000.0)
         {
@@ -873,10 +873,10 @@ mod api {
 
     /// Edit the displayed pose without showing/replacing the texture. Missing
     /// fields are resolved from the current pose when ECS applies the command.
-    #[hks(name = "transformPicture", selector = "scene")]
+    #[hks(name = "transformPicture", selector = "scene", label = "Transform Picture", category = "Picture")]
     fn transform_picture(
         context: &mut StoryHostContext,
-        id: String,
+        #[hks(label = "ID")] id: String,
     ) -> Result<PictureTransformHandle, NativeError> {
         if id.trim().is_empty() {
             return Err(NativeError::message("picture identity must not be empty"));
@@ -1127,12 +1127,12 @@ mod api {
     }
 
     /// Select the image point used by subsequent placement, scale and rotation.
-    #[hks(name = "pivotPicture", selector = "scene")]
+    #[hks(name = "pivotPicture", selector = "scene", label = "Pivot Picture", category = "Picture")]
     fn pivot_picture(
         context: &mut StoryHostContext,
-        id: String,
-        x: f64,
-        y: f64,
+        #[hks(label = "ID")] id: String,
+        #[hks(label = "X", subtype = "factor", range(0.0, 1.0, step = 0.01, decimals = 2))] x: f64,
+        #[hks(label = "Y", subtype = "factor", range(0.0, 1.0, step = 0.01, decimals = 2))] y: f64,
     ) -> Result<SceneEffectHandle, NativeError> {
         if ![x, y]
             .iter()
@@ -1147,13 +1147,13 @@ mod api {
     }
 
     /// Install a persistent additive displacement in canvas percentages.
-    #[hks(name = "startPictureJitter", selector = "scene")]
+    #[hks(name = "startPictureJitter", selector = "scene", label = "Start Picture Jitter", category = "Picture")]
     fn start_picture_jitter(
         context: &mut StoryHostContext,
-        id: String,
-        x: f64,
-        y: f64,
-        interval: hiraku_script::ScriptDuration,
+        #[hks(label = "ID")] id: String,
+        #[hks(label = "X")] x: f64,
+        #[hks(label = "Y")] y: f64,
+        #[hks(label = "Interval")] interval: hiraku_script::ScriptDuration,
     ) -> Result<SceneEffectHandle, NativeError> {
         let spec = crate::script::actor_motion::JitterSpec::new(
             x, y, crate::script::capabilities::duration(interval)?,
@@ -1164,20 +1164,20 @@ mod api {
     }
 
     /// Freeze placement at its displayed value; tint, blur and fade continue.
-    #[hks(name = "stopPictureMotion", selector = "scene")]
-    fn stop_picture_motion(context: &mut StoryHostContext, id: String) -> Result<SceneEffectHandle, NativeError> {
+    #[hks(name = "stopPictureMotion", selector = "scene", label = "Stop Picture Motion", category = "Picture")]
+    fn stop_picture_motion(context: &mut StoryHostContext, #[hks(label = "ID")] id: String) -> Result<SceneEffectHandle, NativeError> {
         context.scene_visuals.begin_as(SceneVisualTarget::Effect(StoryEffect::Picture(PictureCommand::StopMotion { id })))
     }
 
     /// Amplitudes are canvas percentages; periods and total time use Duration.
-    #[hks(name = "oscillatePicture", selector = "scene")]
+    #[hks(name = "oscillatePicture", selector = "scene", label = "Oscillate Picture", category = "Picture")]
     fn oscillate_picture(
         context: &mut StoryHostContext,
-        id: String,
-        x: f64,
-        y: f64,
-        period_x: hiraku_script::ScriptDuration,
-        period_y: hiraku_script::ScriptDuration,
+        #[hks(label = "ID")] id: String,
+        #[hks(label = "X")] x: f64,
+        #[hks(label = "Y")] y: f64,
+        #[hks(label = "Period X")] period_x: hiraku_script::ScriptDuration,
+        #[hks(label = "Period Y")] period_y: hiraku_script::ScriptDuration,
     ) -> Result<TimedSceneTransitionHandle, NativeError> {
         let period_x = crate::script::capabilities::duration_seconds(period_x)?;
         let period_y = crate::script::capabilities::duration_seconds(period_y)?;
@@ -1200,12 +1200,12 @@ mod api {
             }))
     }
 
-    #[hks(name = "animatePictureX", selector = "scene")]
+    #[hks(name = "animatePictureX", selector = "scene", label = "Animate Picture X", category = "Picture")]
     fn animate_picture_x(
         context: &mut StoryHostContext,
-        id: String,
-        offsets: Vec<f64>,
-        step: hiraku_script::ScriptDuration,
+        #[hks(label = "ID")] id: String,
+        #[hks(label = "Offsets")] offsets: Vec<f64>,
+        #[hks(label = "Step")] step: hiraku_script::ScriptDuration,
     ) -> Result<SceneEffectHandle, NativeError> {
         let step_seconds = crate::script::capabilities::duration_seconds(step)?;
         if offsets.is_empty()
@@ -1224,10 +1224,10 @@ mod api {
             }))
     }
 
-    #[hks(name = "bg")]
+    #[hks(name = "bg", label = "Background", category = "Scene")]
     fn background(
         context: &mut StoryHostContext,
-        texture: String,
+        #[hks(label = "Texture", asset = "texture")] texture: String,
     ) -> Result<PictureShowHandle, NativeError> {
         let picture = picture(context, "Backgrounds".into(), texture)?;
         picture_view(
@@ -1270,10 +1270,10 @@ mod api {
         Ok(handle)
     }
 
-    #[hks(name = "cg")]
+    #[hks(name = "cg", label = "CG Still", category = "Scene")]
     fn cg(
         context: &mut StoryHostContext,
-        texture: String,
+        #[hks(label = "Texture", asset = "texture")] texture: String,
     ) -> Result<PictureShowHandle, NativeError> {
         picture(context, "Stills".into(), texture)
     }
@@ -1308,10 +1308,10 @@ mod api {
 
     /// A scene-space blackout, below script-owned UI. Independent of background
     /// identity, so replacing a background does not reveal it before the fade.
-    #[hks(name = "curtain", selector = "scene")]
+    #[hks(name = "curtain", selector = "scene", label = "Scene Curtain", category = "Scene")]
     fn curtain(
         context: &mut StoryHostContext,
-        opacity: f64,
+        #[hks(label = "Opacity", subtype = "factor", range(0.0, 1.0, step = 0.01, decimals = 2), seed = 1.0)] opacity: f64,
     ) -> Result<CurtainTransitionHandle, NativeError> {
         if !(0.0..=1.0).contains(&opacity) {
             return Err(NativeError::message(

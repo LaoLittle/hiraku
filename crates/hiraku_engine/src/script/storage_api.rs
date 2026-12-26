@@ -48,11 +48,13 @@ pub(super) fn register<C: StorageHost>(registry: &mut NativeRegistry<C>) {
         registry.require_capability(builtin, capability).expect("storage mode capability");
         registry.set_replay_policy(builtin, NativeReplayPolicy::Skip)
             .expect("durable storage mutations are not repeated during replay");
+        registry.set_raw_param_names(builtin, ["slot"]).expect("storage mutation param names");
     }
     let builtin = registry.register_selector_fn(
         "storage", "exists", NativeEffect::Query, exists::<C>,
     ).expect("storage existence query registers once");
     registry.require_capability(builtin, "storage.read").expect("storage query capability");
+    registry.set_raw_param_names(builtin, ["slot"]).expect("storage.exists param names");
     for (name, query) in [
         ("thumbnail", thumbnail as fn(&mut C, String) -> Result<Option<String>, NativeError>),
         ("problem", problem as fn(&mut C, String) -> Result<Option<String>, NativeError>),
@@ -60,6 +62,7 @@ pub(super) fn register<C: StorageHost>(registry: &mut NativeRegistry<C>) {
         let builtin = registry.register_selector_fn("storage", name, NativeEffect::Query, query)
             .expect("storage optional query registers once");
         registry.require_capability(builtin, "storage.read").expect("storage query capability");
+        registry.set_raw_param_names(builtin, ["slot"]).expect("storage query param names");
     }
 }
 

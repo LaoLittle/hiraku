@@ -479,6 +479,7 @@ pub(crate) fn register_animation_api<C: 'static>(
             auto_bounds: Vec::new(),
         },
     )?;
+    registry.set_raw_param_names(evaluate, ["progress"])?;
     AnimationPhase::register_hks(registry)?;
     Ok(())
 }

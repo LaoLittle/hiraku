@@ -83,8 +83,12 @@ mod api {
     use crate::script::ui_vm::UiVmContext;
     use crate::script::ui_vm::audio::{SfxBuilder, NamedSfxBuilder, AudioCommand, Sound, gain, sound, channel, commit};
 
-    #[hks(name = "sfx")]
-    pub(super) fn sfx(context: &mut UiVmContext, name: String, volume: Option<f64>) -> Result<SfxBuilder, NativeError> {
+    #[hks(name = "sfx", label = "Play UI SFX", category = "Audio")]
+    pub(super) fn sfx(
+        context: &mut UiVmContext,
+        #[hks(label = "SFX", asset = "sfx")] name: String,
+        #[hks(label = "Volume", subtype = "multiplier", range(0.0, 1.0, step = 0.01, decimals = 2), seed = 1.0)] volume: Option<f64>,
+    ) -> Result<SfxBuilder, NativeError> {
         if name.trim().is_empty() {
             return Err(NativeError::message("UI sound effect name must not be empty"));
         }
@@ -96,32 +100,52 @@ mod api {
         Ok(SfxBuilder(id))
     }
 
-    #[hks(name = "volume", selector = "UiSfxBuilder", receiver)]
-    pub(super) fn volume(context: &mut UiVmContext, builder: SfxBuilder, value: f64) -> Result<SfxBuilder, NativeError> {
+    #[hks(name = "volume", selector = "UiSfxBuilder", receiver, label = "Volume", fluent(group = "Audio", order = 10))]
+    pub(super) fn volume(
+        context: &mut UiVmContext,
+        builder: SfxBuilder,
+        #[hks(name = "volume", label = "Volume", subtype = "multiplier", range(0.0, 1.0, step = 0.01, decimals = 2), seed = 1.0)] value: f64,
+    ) -> Result<SfxBuilder, NativeError> {
         let value = gain(value)?;
         sound(context, builder.0, false)?.volume = value;
         Ok(builder)
     }
-    #[hks(name = "volume", selector = "UiNamedSfxBuilder", receiver)]
-    fn named_volume(context: &mut UiVmContext, builder: NamedSfxBuilder, value: f64) -> Result<NamedSfxBuilder, NativeError> {
+    #[hks(name = "volume", selector = "UiNamedSfxBuilder", receiver, label = "Volume", fluent(group = "Audio", order = 10))]
+    fn named_volume(
+        context: &mut UiVmContext,
+        builder: NamedSfxBuilder,
+        #[hks(name = "volume", label = "Volume", subtype = "multiplier", range(0.0, 1.0, step = 0.01, decimals = 2), seed = 1.0)] value: f64,
+    ) -> Result<NamedSfxBuilder, NativeError> {
         let value = gain(value)?;
         sound(context, builder.0, true)?.volume = value;
         Ok(builder)
     }
-    #[hks(name = "channel", selector = "UiSfxBuilder", receiver)]
-    pub(super) fn named(context: &mut UiVmContext, builder: SfxBuilder, value: String) -> Result<NamedSfxBuilder, NativeError> {
+    #[hks(name = "channel", selector = "UiSfxBuilder", receiver, label = "Channel", fluent(group = "Audio", order = 12))]
+    pub(super) fn named(
+        context: &mut UiVmContext,
+        builder: SfxBuilder,
+        #[hks(name = "channel", label = "Channel")] value: String,
+    ) -> Result<NamedSfxBuilder, NativeError> {
         let value = channel(value)?;
         sound(context, builder.0, false)?.channel = Some(value);
         Ok(NamedSfxBuilder(builder.0))
     }
-    #[hks(name = "channel", selector = "UiNamedSfxBuilder", receiver)]
-    fn rename(context: &mut UiVmContext, builder: NamedSfxBuilder, value: String) -> Result<NamedSfxBuilder, NativeError> {
+    #[hks(name = "channel", selector = "UiNamedSfxBuilder", receiver, label = "Channel", fluent(group = "Audio", order = 12))]
+    fn rename(
+        context: &mut UiVmContext,
+        builder: NamedSfxBuilder,
+        #[hks(name = "channel", label = "Channel")] value: String,
+    ) -> Result<NamedSfxBuilder, NativeError> {
         let value = channel(value)?;
         sound(context, builder.0, true)?.channel = Some(value);
         Ok(builder)
     }
-    #[hks(name = "looped", selector = "UiNamedSfxBuilder", receiver)]
-    pub(super) fn looped(context: &mut UiVmContext, builder: NamedSfxBuilder, enabled: bool) -> Result<NamedSfxBuilder, NativeError> {
+    #[hks(name = "looped", selector = "UiNamedSfxBuilder", receiver, label = "Looped", fluent(group = "Audio", order = 14))]
+    pub(super) fn looped(
+        context: &mut UiVmContext,
+        builder: NamedSfxBuilder,
+        #[hks(label = "Looped", seed = true)] enabled: bool,
+    ) -> Result<NamedSfxBuilder, NativeError> {
         sound(context, builder.0, true)?.looped = enabled;
         Ok(builder)
     }

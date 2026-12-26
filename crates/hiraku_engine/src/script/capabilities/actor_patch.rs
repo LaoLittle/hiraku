@@ -275,28 +275,44 @@ mod api {
         context.actors.patches.pending.insert(id, (actor.0, speaker, ActorPatch::default()));
         Ok(ActorBuilder(id))
     }
-    #[hks(name = "at", selector = "ActorBuilder", receiver)]
-    fn actor_modifier_0(context: &mut StoryHostContext, b: ActorBuilder, value: ActorPlacement) -> Result<ActorBuilder, NativeError> { if !value.resolve_for(context.canvas_size()).into_iter().all(f32::is_finite) { return Err(NativeError::message("invalid actor position")); } patch(context, b)?.position = Some(value); Ok(b) }
-    #[hks(name = "scale", selector = "ActorBuilder", receiver)]
-    fn actor_modifier_1(context: &mut StoryHostContext, b: ActorBuilder, value: f64) -> Result<ActorBuilder, NativeError> { if !value.is_finite() || !(value as f32).is_finite() || value <= 0.0 { return Err(NativeError::message("invalid actor scale")); } patch(context, b)?.scale = Some(value); Ok(b) }
-    #[hks(name = "rotation", selector = "ActorBuilder", receiver)]
-    fn actor_modifier_2(context: &mut StoryHostContext, b: ActorBuilder, value: f64) -> Result<ActorBuilder, NativeError> { if !value.is_finite() || !(value as f32).is_finite() { return Err(NativeError::message("invalid actor rotation")); } patch(context, b)?.rotation = Some(value); Ok(b) }
-    #[hks(name = "depth", selector = "ActorBuilder", receiver)]
-    fn actor_modifier_3(context: &mut StoryHostContext, b: ActorBuilder, value: f64) -> Result<ActorBuilder, NativeError> { if !value.is_finite() || !(0.0..=29.0).contains(&value) { return Err(NativeError::message("invalid actor depth")); } patch(context, b)?.depth = Some(value); Ok(b) }
-    #[hks(name = "easing", selector = "ActorBuilder", receiver)]
-    fn actor_modifier_4(context: &mut StoryHostContext, b: ActorBuilder, value: Easing) -> Result<ActorBuilder, NativeError> { value.validate().map_err(|error| NativeError::message(error.to_string()))?; patch(context, b)?.easing = Some(value); Ok(b) }
-    #[hks(name = "clip", selector = "ActorBuilder", receiver)]
-    fn actor_modifier_5(context: &mut StoryHostContext, b: ActorBuilder, value: Option<String>) -> Result<ActorBuilder, NativeError> { patch(context, b)?.clip = Some(value); Ok(b) }
-    #[hks(name = "pose", selector = "ActorBuilder", receiver)]
-    fn actor_modifier_6(context: &mut StoryHostContext, b: ActorBuilder, value: String) -> Result<ActorBuilder, NativeError> { let p = patch(context, b)?; p.expressions.retain(|v| v != &value); p.expressions.push(value); Ok(b) }
-    #[hks(name = "focus", selector = "ActorBuilder", receiver)]
-    fn actor_modifier_7(context: &mut StoryHostContext, b: ActorBuilder, value: Option<bool>) -> Result<ActorBuilder, NativeError> { patch(context, b)?.focus = Some(value.unwrap_or(true)); Ok(b) }
-    #[hks(name = "blur", selector = "ActorBuilder", receiver)]
-    fn actor_modifier_8(context: &mut StoryHostContext, b: ActorBuilder, radius: f64) -> Result<ActorBuilder, NativeError> { if !radius.is_finite() || radius < 0.0 || radius > f32::MAX as f64 { return Err(NativeError::message("Actor.blur requires a finite, non-negative radius")); } patch(context, b)?.blur = Some(radius); Ok(b) }
-    #[hks(name = "tint", selector = "ActorBuilder", receiver)]
-    fn actor_modifier_9(context: &mut StoryHostContext, b: ActorBuilder, red: i64, green: i64, blue: i64, alpha: i64) -> Result<ActorBuilder, NativeError> { let values = [red, green, blue, alpha]; if values.iter().any(|v| !(0..=255).contains(v)) { return Err(NativeError::message("Actor.tint requires four color bytes in 0..255")); } patch(context, b)?.tint = Some(values); Ok(b) }
-    #[hks(name = "colorGrade", selector = "ActorBuilder", receiver)]
-    fn actor_modifier_color_grade(context: &mut StoryHostContext, b: ActorBuilder, red: i64, green: i64, blue: i64, alpha: i64, brightness: f64, contrast: f64) -> Result<ActorBuilder, NativeError> {
+    #[hks(name = "at", selector = "ActorBuilder", receiver, label = "Position", preview = "liveOverride", fluent(group = "Transform", order = 20))]
+    fn actor_modifier_0(context: &mut StoryHostContext, b: ActorBuilder, #[hks(label = "Position")] value: ActorPlacement) -> Result<ActorBuilder, NativeError> { if !value.resolve_for(context.canvas_size()).into_iter().all(f32::is_finite) { return Err(NativeError::message("invalid actor position")); } patch(context, b)?.position = Some(value); Ok(b) }
+    #[hks(name = "scale", selector = "ActorBuilder", receiver, label = "Scale", preview = "liveOverride", fluent(group = "Transform", order = 22))]
+    fn actor_modifier_1(context: &mut StoryHostContext, b: ActorBuilder, #[hks(label = "Scale", subtype = "multiplier", range(0.001, 100.0, step = 0.01, soft_min = 0.1, soft_max = 4.0, decimals = 2), seed = 1.0)] value: f64) -> Result<ActorBuilder, NativeError> { if !value.is_finite() || !(value as f32).is_finite() || value <= 0.0 { return Err(NativeError::message("invalid actor scale")); } patch(context, b)?.scale = Some(value); Ok(b) }
+    #[hks(name = "rotation", selector = "ActorBuilder", receiver, label = "Rotation", preview = "liveOverride", fluent(group = "Transform", order = 26))]
+    fn actor_modifier_2(context: &mut StoryHostContext, b: ActorBuilder, #[hks(label = "Degrees", subtype = "angleDeg", range(-3600.0, 3600.0, step = 1.0, soft_min = -180.0, soft_max = 180.0, decimals = 1), seed = 0.0)] value: f64) -> Result<ActorBuilder, NativeError> { if !value.is_finite() || !(value as f32).is_finite() { return Err(NativeError::message("invalid actor rotation")); } patch(context, b)?.rotation = Some(value); Ok(b) }
+    #[hks(name = "depth", selector = "ActorBuilder", receiver, label = "Depth", preview = "liveOverride", fluent(group = "Transform", order = 28))]
+    fn actor_modifier_3(context: &mut StoryHostContext, b: ActorBuilder, #[hks(label = "Depth", range(0.0, 29.0, step = 0.1, soft_min = 0.0, soft_max = 29.0, decimals = 1), seed = 0.0)] value: f64) -> Result<ActorBuilder, NativeError> { if !value.is_finite() || !(0.0..=29.0).contains(&value) { return Err(NativeError::message("invalid actor depth")); } patch(context, b)?.depth = Some(value); Ok(b) }
+    #[hks(name = "easing", selector = "ActorBuilder", receiver, label = "Easing", fluent(group = "Timing", order = 62))]
+    fn actor_modifier_4(context: &mut StoryHostContext, b: ActorBuilder, #[hks(label = "Easing", subtype = "easing")] value: Easing) -> Result<ActorBuilder, NativeError> { value.validate().map_err(|error| NativeError::message(error.to_string()))?; patch(context, b)?.easing = Some(value); Ok(b) }
+    #[hks(name = "clip", selector = "ActorBuilder", receiver, label = "Clip", fluent(group = "Appearance", order = 44))]
+    fn actor_modifier_5(context: &mut StoryHostContext, b: ActorBuilder, #[hks(label = "Region")] value: Option<String>) -> Result<ActorBuilder, NativeError> { patch(context, b)?.clip = Some(value); Ok(b) }
+    #[hks(name = "pose", selector = "ActorBuilder", receiver, label = "Poses", preview = "liveOverride", fluent(group = "Character", repeatable, order = 10))]
+    fn actor_modifier_6(context: &mut StoryHostContext, b: ActorBuilder, #[hks(label = "Pose", asset = "characterPose")] value: String) -> Result<ActorBuilder, NativeError> { let p = patch(context, b)?; p.expressions.retain(|v| v != &value); p.expressions.push(value); Ok(b) }
+    #[hks(name = "focus", selector = "ActorBuilder", receiver, label = "Focus", fluent(group = "Appearance", order = 48))]
+    fn actor_modifier_7(context: &mut StoryHostContext, b: ActorBuilder, #[hks(label = "Focused")] value: Option<bool>) -> Result<ActorBuilder, NativeError> { patch(context, b)?.focus = Some(value.unwrap_or(true)); Ok(b) }
+    #[hks(name = "blur", selector = "ActorBuilder", receiver, label = "Blur", fluent(group = "Appearance", order = 42))]
+    fn actor_modifier_8(context: &mut StoryHostContext, b: ActorBuilder, #[hks(label = "Radius", subtype = "pixel", range(0.0, 128.0, step = 0.5, soft_min = 0.0, soft_max = 32.0, decimals = 1), seed = 0.0)] radius: f64) -> Result<ActorBuilder, NativeError> { if !radius.is_finite() || radius < 0.0 || radius > f32::MAX as f64 { return Err(NativeError::message("Actor.blur requires a finite, non-negative radius")); } patch(context, b)?.blur = Some(radius); Ok(b) }
+    #[hks(name = "tint", selector = "ActorBuilder", receiver, label = "Tint", fluent(group = "Appearance", order = 40))]
+    fn actor_modifier_9(
+        context: &mut StoryHostContext,
+        b: ActorBuilder,
+        #[hks(label = "Red", range(0, 255, step = 1), seed = 255)] red: i64,
+        #[hks(label = "Green", range(0, 255, step = 1), seed = 255)] green: i64,
+        #[hks(label = "Blue", range(0, 255, step = 1), seed = 255)] blue: i64,
+        #[hks(label = "Alpha", range(0, 255, step = 1), seed = 255)] alpha: i64,
+    ) -> Result<ActorBuilder, NativeError> { let values = [red, green, blue, alpha]; if values.iter().any(|v| !(0..=255).contains(v)) { return Err(NativeError::message("Actor.tint requires four color bytes in 0..255")); } patch(context, b)?.tint = Some(values); Ok(b) }
+    #[hks(name = "colorGrade", selector = "ActorBuilder", receiver, label = "Color Grade", fluent(group = "Appearance", order = 46))]
+    fn actor_modifier_color_grade(
+        context: &mut StoryHostContext,
+        b: ActorBuilder,
+        #[hks(label = "Red", range(0, 255, step = 1), seed = 255)] red: i64,
+        #[hks(label = "Green", range(0, 255, step = 1), seed = 255)] green: i64,
+        #[hks(label = "Blue", range(0, 255, step = 1), seed = 255)] blue: i64,
+        #[hks(label = "Alpha", range(0, 255, step = 1), seed = 255)] alpha: i64,
+        #[hks(label = "Brightness", range(-1.0, 1.0, step = 0.01, decimals = 2), seed = 0.0)] brightness: f64,
+        #[hks(label = "Contrast", range(-1.0, 1.0, step = 0.01, decimals = 2), seed = 0.0)] contrast: f64,
+    ) -> Result<ActorBuilder, NativeError> {
         let values = [red, green, blue, alpha];
         if values.iter().any(|v| !(0..=255).contains(v)) || !brightness.is_finite() || !(-1.0..=1.0).contains(&brightness) || !contrast.is_finite() || !(-1.0..=1.0).contains(&contrast) {
             return Err(NativeError::message("Actor.colorGrade requires four bytes in 0..255 and brightness/contrast in -1..1"));
@@ -304,24 +320,24 @@ mod api {
         patch(context, b)?.color_grade = Some((values, brightness, contrast));
         Ok(b)
     }
-    #[hks(name = "dissolve", selector = "ActorBuilder", receiver)]
-    fn actor_modifier_10(context: &mut StoryHostContext, b: ActorBuilder, mask: String, softness: f64) -> Result<ActorBuilder, NativeError> { if mask.is_empty() || !softness.is_finite() || !(0.0..=1.0).contains(&softness) { return Err(NativeError::message("Actor.dissolve needs a texture and softness between 0 and 1")); } let p = patch(context, b)?; p.dissolve_mask = Some(mask); p.dissolve_softness = Some(softness); Ok(b) }
-    #[hks(name = "show", selector = "ActorBuilder", receiver)]
+    #[hks(name = "dissolve", selector = "ActorBuilder", receiver, label = "Dissolve Mask", fluent(group = "Timing", order = 64))]
+    fn actor_modifier_10(context: &mut StoryHostContext, b: ActorBuilder, #[hks(label = "Mask", asset = "texture")] mask: String, #[hks(label = "Softness", subtype = "factor", range(0.0, 1.0, step = 0.01, decimals = 2), seed = 0.1)] softness: f64) -> Result<ActorBuilder, NativeError> { if mask.is_empty() || !softness.is_finite() || !(0.0..=1.0).contains(&softness) { return Err(NativeError::message("Actor.dissolve needs a texture and softness between 0 and 1")); } let p = patch(context, b)?; p.dissolve_mask = Some(mask); p.dissolve_softness = Some(softness); Ok(b) }
+    #[hks(name = "show", selector = "ActorBuilder", receiver, label = "Show", fluent(group = "Character", order = 15))]
     fn actor_modifier_11(context: &mut StoryHostContext, b: ActorBuilder) -> Result<ActorBuilder, NativeError> { let p = patch(context, b)?; p.showing = Some(true); p.hiding = None; Ok(b) }
-    #[hks(name = "hide", selector = "ActorBuilder", receiver)]
+    #[hks(name = "hide", selector = "ActorBuilder", receiver, label = "Hide", fluent(group = "Character", order = 16))]
     fn actor_modifier_12(context: &mut StoryHostContext, b: ActorBuilder) -> Result<ActorBuilder, NativeError> { let p = patch(context, b)?; p.showing = Some(false); p.hiding = Some(true); Ok(b) }
-    #[hks(name = "time", selector = "ActorBuilder", receiver)]
-    fn actor_modifier_13(context: &mut StoryHostContext, b: ActorBuilder, value: ScriptDuration) -> Result<ActorBuilder, NativeError> { let value = duration(value)?; patch(context, b)?.time = Some(value); Ok(b) }
-    #[hks(name = "offset", selector = "ActorBuilder", receiver)]
-    fn actor_modifier_14(context: &mut StoryHostContext, b: ActorBuilder, value: Point) -> Result<ActorBuilder, NativeError> { let Point::Absolute(x, y) = value else { return Err(NativeError::message("actor motion requires .pos(x, y)")); }; if [x, y].iter().any(|v| !v.is_finite() || v.abs() > 100000.0) { return Err(NativeError::message("invalid actor motion coordinates")); } let p = patch(context, b)?; p.offset = None; p.oscillation = None; p.jitter = None; p.stopping = false; p.offset = Some(value); Ok(b) }
-    #[hks(name = "oscillate", selector = "ActorBuilder", receiver)]
-    fn actor_modifier_15(context: &mut StoryHostContext, b: ActorBuilder, value: Point, period_x: ScriptDuration, period_y: ScriptDuration) -> Result<ActorBuilder, NativeError> { let period_x = duration_seconds(period_x)?; let period_y = duration_seconds(period_y)?; if period_x <= 0.0 || period_y <= 0.0 { return Err(NativeError::message("actor periods must be positive")); } let Point::Absolute(x, y) = value else { return Err(NativeError::message("actor motion requires .pos(x, y)")); }; if [x, y].iter().any(|v| !v.is_finite() || v.abs() > 100000.0) { return Err(NativeError::message("invalid actor motion coordinates")); } let p = patch(context, b)?; p.offset = None; p.oscillation = None; p.jitter = None; p.stopping = false; p.oscillation = Some(value);p.period_x = period_x; p.period_y = period_y; Ok(b) }
-    #[hks(name = "jitter", selector = "ActorBuilder", receiver)]
-    fn actor_modifier_16(context: &mut StoryHostContext, b: ActorBuilder, value: Point, interval: ScriptDuration) -> Result<ActorBuilder, NativeError> { let interval = duration_seconds(interval)?; if interval <= 0.0 { return Err(NativeError::message("actor interval must be positive")); } let Point::Absolute(x, y) = value else { return Err(NativeError::message("actor motion requires .pos(x, y)")); }; if [x, y].iter().any(|v| !v.is_finite() || v.abs() > 100000.0) { return Err(NativeError::message("invalid actor motion coordinates")); } let p = patch(context, b)?; p.offset = None; p.oscillation = None; p.jitter = None; p.stopping = false; p.jitter = Some(value);p.jitter_interval = interval; Ok(b) }
-    #[hks(name = "stopMotion", selector = "ActorBuilder", receiver)]
+    #[hks(name = "time", selector = "ActorBuilder", receiver, label = "Duration", fluent(group = "Timing", order = 60))]
+    fn actor_modifier_13(context: &mut StoryHostContext, b: ActorBuilder, #[hks(label = "Duration")] value: ScriptDuration) -> Result<ActorBuilder, NativeError> { let value = duration(value)?; patch(context, b)?.time = Some(value); Ok(b) }
+    #[hks(name = "offset", selector = "ActorBuilder", receiver, label = "Offset", fluent(group = "Transform", order = 24))]
+    fn actor_modifier_14(context: &mut StoryHostContext, b: ActorBuilder, #[hks(label = "Offset")] value: Point) -> Result<ActorBuilder, NativeError> { let Point::Absolute(x, y) = value else { return Err(NativeError::message("actor motion requires .pos(x, y)")); }; if [x, y].iter().any(|v| !v.is_finite() || v.abs() > 100000.0) { return Err(NativeError::message("invalid actor motion coordinates")); } let p = patch(context, b)?; p.offset = None; p.oscillation = None; p.jitter = None; p.stopping = false; p.offset = Some(value); Ok(b) }
+    #[hks(name = "oscillate", selector = "ActorBuilder", receiver, label = "Oscillate", fluent(group = "Motion", order = 80))]
+    fn actor_modifier_15(context: &mut StoryHostContext, b: ActorBuilder, #[hks(label = "Amplitude")] value: Point, #[hks(label = "Period X")] period_x: ScriptDuration, #[hks(label = "Period Y")] period_y: ScriptDuration) -> Result<ActorBuilder, NativeError> { let period_x = duration_seconds(period_x)?; let period_y = duration_seconds(period_y)?; if period_x <= 0.0 || period_y <= 0.0 { return Err(NativeError::message("actor periods must be positive")); } let Point::Absolute(x, y) = value else { return Err(NativeError::message("actor motion requires .pos(x, y)")); }; if [x, y].iter().any(|v| !v.is_finite() || v.abs() > 100000.0) { return Err(NativeError::message("invalid actor motion coordinates")); } let p = patch(context, b)?; p.offset = None; p.oscillation = None; p.jitter = None; p.stopping = false; p.oscillation = Some(value);p.period_x = period_x; p.period_y = period_y; Ok(b) }
+    #[hks(name = "jitter", selector = "ActorBuilder", receiver, label = "Jitter", fluent(group = "Motion", order = 82))]
+    fn actor_modifier_16(context: &mut StoryHostContext, b: ActorBuilder, #[hks(label = "Amplitude")] value: Point, #[hks(label = "Interval")] interval: ScriptDuration) -> Result<ActorBuilder, NativeError> { let interval = duration_seconds(interval)?; if interval <= 0.0 { return Err(NativeError::message("actor interval must be positive")); } let Point::Absolute(x, y) = value else { return Err(NativeError::message("actor motion requires .pos(x, y)")); }; if [x, y].iter().any(|v| !v.is_finite() || v.abs() > 100000.0) { return Err(NativeError::message("invalid actor motion coordinates")); } let p = patch(context, b)?; p.offset = None; p.oscillation = None; p.jitter = None; p.stopping = false; p.jitter = Some(value);p.jitter_interval = interval; Ok(b) }
+    #[hks(name = "stopMotion", selector = "ActorBuilder", receiver, label = "Stop Motion", fluent(group = "Motion", order = 86))]
     fn actor_modifier_17(context: &mut StoryHostContext, b: ActorBuilder) -> Result<ActorBuilder, NativeError> { let p = patch(context, b)?; p.offset = None; p.oscillation = None; p.jitter = None; p.clip_motion = None; p.stopping = true; Ok(b) }
-    #[hks(name = "motion", selector = "ActorBuilder", receiver)]
-    fn actor_modifier_motion(context: &mut StoryHostContext, b: ActorBuilder, name: String) -> Result<ActorBuilder, NativeError> {
+    #[hks(name = "motion", selector = "ActorBuilder", receiver, label = "Motion", fluent(group = "Motion", order = 76))]
+    fn actor_modifier_motion(context: &mut StoryHostContext, b: ActorBuilder, #[hks(label = "Motion", asset = "characterMotion")] name: String) -> Result<ActorBuilder, NativeError> {
         let trimmed = name.trim();
         if trimmed.is_empty() {
             return Err(NativeError::message("Actor.motion requires a non-empty motion name"));
@@ -330,8 +346,8 @@ mod api {
         p.clip_motion = Some((ActorClipMotionKind::Loop, Some(trimmed.to_string())));
         Ok(b)
     }
-    #[hks(name = "play", selector = "ActorBuilder", receiver)]
-    fn actor_modifier_play(context: &mut StoryHostContext, b: ActorBuilder, name: String) -> Result<ActorBuilder, NativeError> {
+    #[hks(name = "play", selector = "ActorBuilder", receiver, label = "Play Clip", fluent(group = "Motion", order = 78))]
+    fn actor_modifier_play(context: &mut StoryHostContext, b: ActorBuilder, #[hks(label = "Motion", asset = "characterMotion")] name: String) -> Result<ActorBuilder, NativeError> {
         let trimmed = name.trim();
         if trimmed.is_empty() {
             return Err(NativeError::message("Actor.play requires a non-empty motion name"));
@@ -340,7 +356,7 @@ mod api {
         p.clip_motion = Some((ActorClipMotionKind::OneShot, Some(trimmed.to_string())));
         Ok(b)
     }
-    #[hks(name = "clearMotion", selector = "ActorBuilder", receiver)]
+    #[hks(name = "clearMotion", selector = "ActorBuilder", receiver, label = "Clear Motion", fluent(group = "Motion", order = 88))]
     fn actor_modifier_clear_motion(context: &mut StoryHostContext, b: ActorBuilder) -> Result<ActorBuilder, NativeError> {
         let p = patch(context, b)?;
         p.clip_motion = Some((ActorClipMotionKind::Clear, None));

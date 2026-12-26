@@ -4,11 +4,17 @@
 //! depending on internal engine primitives.
 
 /// Creates a full-screen declarative UI root container with default panel and overlay styling.
+@:label("Screen")
+@:group("Containers")
+@:role(.contentBuilder)
 global fn screen(content: () -> Unit) -> UiNode {
     __uiScreen(content)
 }
 
 /// Creates a transparent, unpanelled full-root layout suitable for HUDs and overlays.
+@:label("Canvas")
+@:group("Containers")
+@:role(.contentBuilder)
 global fn canvas(content: () -> Unit) -> UiNode {
     __uiScreen(content)
         .panel(false)
@@ -16,31 +22,47 @@ global fn canvas(content: () -> Unit) -> UiNode {
 }
 
 /// Arranges child UI nodes vertically in a column.
+@:label("Column")
+@:group("Layout")
+@:role(.contentBuilder)
 global fn column(content: () -> Unit) -> UiNode {
     __uiColumn(content)
 }
 
 /// Arranges child UI nodes horizontally in a row.
+@:label("Row")
+@:group("Layout")
+@:role(.contentBuilder)
 global fn row(content: () -> Unit) -> UiNode {
     __uiRow(content)
 }
 
 /// Wraps child UI nodes in a vertically scrollable container.
+@:label("Scrollable")
+@:group("Layout")
+@:role(.contentBuilder)
 global fn scrollable(content: () -> Unit) -> UiNode {
     __uiScrollable(content)
 }
 
 /// Displays an image asset or texture identifier at `path`.
+@:label("Image")
+@:group("Widgets")
+@:project(id: "path", param: 0, label: "Texture", subtype: .texture)
 global fn image(path: String) -> UiNode {
     __uiImage(path)
 }
 
 /// Renders a localized glossary term referenced by its `id` from `glossary.hson`.
+@:label("Glossary Term")
+@:group("Widgets")
 global fn term(id: String) -> UiNode {
     __uiTerm(id)
 }
 
 /// Inserts flexible empty space inside a `row` or `column` layout.
+@:label("Spacer")
+@:group("Layout")
 global fn spacer() -> UiNode {
     __uiSpacer()
 }

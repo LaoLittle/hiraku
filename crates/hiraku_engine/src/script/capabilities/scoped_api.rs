@@ -50,19 +50,19 @@ pub(crate) fn role_scope(context: &StoryHostContext, call: &BuiltinCall) -> Resu
 mod input_api {
     use crate::script::capabilities::scoped_api::{BuiltinCall, InputPatch, NativeError, StoryHostContext, Value};
 
-    #[hks(name = "input")]
-    fn input(context: &mut StoryHostContext, patch: InputPatch) -> Result<(), NativeError> {
+    #[hks(name = "input", label = "Set Input Policy", category = "Input")]
+    fn input(context: &mut StoryHostContext, #[hks(label = "Patch")] patch: InputPatch) -> Result<(), NativeError> {
         let changes = context.scopes.set_input(context.execution, &patch);
         context.apply_scope_changes(changes);
         Ok(())
     }
 
-    #[hks(name = "withInput", raw, effect = control)]
+    #[hks(name = "withInput", raw, effect = control, label = "With Input", role = "trailingBody", params("patch", "body"))]
     fn with_input(_context: &mut StoryHostContext, _call: &BuiltinCall) -> Result<Value, NativeError> {
         Err(NativeError::message("story.withInput requires a story execution host"))
     }
 
-    #[hks(name = "withClickSkip", raw, effect = control)]
+    #[hks(name = "withClickSkip", raw, effect = control, label = "With Click Skip", role = "trailingBody", params("body"))]
     fn with_click_skip(_context: &mut StoryHostContext, _call: &BuiltinCall) -> Result<Value, NativeError> {
         Err(NativeError::message("story.withClickSkip requires a story execution host"))
     }
@@ -72,7 +72,7 @@ mod input_api {
 mod role_api {
     use crate::script::capabilities::scoped_api::{BuiltinCall, NativeError, StoryHostContext, Value};
 
-    #[hks(name = "set", raw)]
+    #[hks(name = "set", raw, label = "Set UI Role", params("role", "component"))]
     fn set(context: &mut StoryHostContext, call: &BuiltinCall) -> Result<Value, NativeError> {
         let [role, component] = call.arguments.as_slice() else {
             return Err(NativeError::message("ui.set requires one role and component function"));
@@ -84,7 +84,7 @@ mod role_api {
         Ok(Value::Unit)
     }
 
-    #[hks(name = "withRole", raw, effect = control)]
+    #[hks(name = "withRole", raw, effect = control, label = "With UI Role", role = "trailingBody", params("role", "component", "body"))]
     fn with_role(_context: &mut StoryHostContext, _call: &BuiltinCall) -> Result<Value, NativeError> {
         Err(NativeError::message("ui.withRole requires a story execution host"))
     }
@@ -235,9 +235,79 @@ pub(crate) fn register(registry: &mut NativeRegistry<StoryHostContext>, ui_node:
     }
     let set_id = hiraku_script::native::stable_builtin_id("ui.set");
     let with_role_id = hiraku_script::native::stable_builtin_id("ui.withRole");
+    let with_input_id = hiraku_script::native::stable_builtin_id("story.withInput");
+    let with_click_skip_id = hiraku_script::native::stable_builtin_id("story.withClickSkip");
+    registry
+        .set_authoring_metadata(
+            with_input_id,
+            hiraku_script::NativeAuthoringMeta::new()
+                .with_display_label("With Input")
+                .with_category("story")
+                .with_role("trailingBody")
+                .with_parameters(vec![
+                    hiraku_script::NativeParamAuthoringMeta::from_rust_ident("patch")
+                        .with_display_label("Patch"),
+                    hiraku_script::NativeParamAuthoringMeta::from_rust_ident("body")
+                        .with_display_label("Body")
+                        .with_role("trailingBody"),
+                ]),
+        )
+        .expect("story.withInput authoring metadata");
+    registry
+        .set_authoring_metadata(
+            with_click_skip_id,
+            hiraku_script::NativeAuthoringMeta::new()
+                .with_display_label("With Click Skip")
+                .with_category("story")
+                .with_role("trailingBody")
+                .with_parameters(vec![
+                    hiraku_script::NativeParamAuthoringMeta::from_rust_ident("body")
+                        .with_display_label("Body")
+                        .with_role("trailingBody"),
+                ]),
+        )
+        .expect("story.withClickSkip authoring metadata");
+    let set_params = || {
+        vec![
+            hiraku_script::NativeParamAuthoringMeta::from_rust_ident("role")
+                .with_display_label("Role"),
+            hiraku_script::NativeParamAuthoringMeta::from_rust_ident("component")
+                .with_display_label("Component"),
+        ]
+    };
+    let with_role_params = || {
+        vec![
+            hiraku_script::NativeParamAuthoringMeta::from_rust_ident("role")
+                .with_display_label("Role"),
+            hiraku_script::NativeParamAuthoringMeta::from_rust_ident("component")
+                .with_display_label("Component"),
+            hiraku_script::NativeParamAuthoringMeta::from_rust_ident("body")
+                .with_display_label("Body")
+                .with_role("trailingBody"),
+        ]
+    };
+    registry
+        .set_authoring_metadata(
+            set_id,
+            hiraku_script::NativeAuthoringMeta::new()
+                .with_display_label("Set UI Role")
+                .with_category("ui")
+                .with_parameters(set_params()),
+        )
+        .expect("ui.set authoring metadata");
+    registry
+        .set_authoring_metadata(
+            with_role_id,
+            hiraku_script::NativeAuthoringMeta::new()
+                .with_display_label("With UI Role")
+                .with_category("ui")
+                .with_role("trailingBody")
+                .with_parameters(with_role_params()),
+        )
+        .expect("ui.withRole authoring metadata");
     for comp_ty in [ui_fn_loading, ui_fn_modal, ui_fn_modal_unit] {
         registry
-            .add_overload(
+            .add_overload_with_params(
                 set_id,
                 FunctionSignature {
                     receiver: None,
@@ -246,10 +316,11 @@ pub(crate) fn register(registry: &mut NativeRegistry<StoryHostContext>, ui_node:
                     result: ScriptType::Unit,
                     auto_bounds: Vec::new(),
                 },
+                set_params(),
             )
             .expect("ui.set overload");
         registry
-            .add_overload(
+            .add_overload_with_params(
                 with_role_id,
                 FunctionSignature {
                     receiver: None,
@@ -258,6 +329,7 @@ pub(crate) fn register(registry: &mut NativeRegistry<StoryHostContext>, ui_node:
                     result: result.clone(),
                     auto_bounds: Vec::new(),
                 },
+                with_role_params(),
             )
             .expect("ui.withRole overload");
     }

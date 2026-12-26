@@ -6,6 +6,8 @@
  * Returns `null` (`.none`) if the key has not been written yet; combine with
  * `?: default()` or `?: fallback`. Stored values are validated via `Deserialize`.
  */
+@:label("Read Profile")
+@:group("Profile")
 global fn read<T: Deserialize>(key: String) -> T? {
     when profile.read_raw(key) {
         .some(value) -> .some(deserialize<T>(value)),
@@ -16,6 +18,8 @@ global fn read<T: Deserialize>(key: String) -> T? {
 /// Persists `value` under `key` in project-wide profile storage.
 ///
 /// The value must conform to `Serialize` and persists across story save slots.
+@:label("Write Profile")
+@:group("Profile")
 global fn write<T: Serialize>(key: String, value: T) {
     profile.write_any(key, serialize<T>(value))
 }

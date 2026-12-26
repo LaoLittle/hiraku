@@ -17,6 +17,7 @@ pub(super) fn register_markup<C: 'static>(registry: &mut hiraku_script::native::
         receiver: None, parameters: vec![ScriptType::String], variadic: None, result: ScriptType::String,
         auto_bounds: Vec::new(),
     }).expect("rich text literal signature");
+    registry.set_raw_param_names(id, ["text"]).expect("rich text literal param names");
     let id = registry.register_selector_raw_fn("richText", "withFamily", NativeEffect::Pure, |_, call| {
         let [family, body] = call.arguments.as_slice() else {
             return Err(NativeError::Arity { expected: 2, actual: call.arguments.len() });
@@ -30,6 +31,7 @@ pub(super) fn register_markup<C: 'static>(registry: &mut hiraku_script::native::
         receiver: None, parameters: vec![ScriptType::String, ScriptType::String], variadic: None, result: ScriptType::String,
         auto_bounds: Vec::new(),
     }).expect("rich text family signature");
+    registry.set_raw_param_names(id, ["family", "body"]).expect("rich text family param names");
 
     let locale = registry.register_raw_fn("system::get#locale", NativeEffect::Query, |_, _| {
         Ok(Value::String(crate::localization::system_locale()))
@@ -58,6 +60,7 @@ pub(super) fn register_markup<C: 'static>(registry: &mut hiraku_script::native::
         result: ScriptType::Bool,
         auto_bounds: Vec::new(),
     }).expect("String.startsWith signature");
+    registry.set_raw_param_names(starts_with, ["prefix"]).expect("String.startsWith param names");
 }
 
 pub(crate) struct RecordedText {
