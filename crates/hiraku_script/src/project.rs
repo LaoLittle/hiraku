@@ -76,7 +76,7 @@ pub(crate) use metadata::Budget;
 mod origins;
 pub use origins::TypeOrigins;
 mod visibility;
-pub(crate) use visibility::{FunctionView, GlobalView};
+pub(crate) use visibility::{CallSpecView, FunctionView, GlobalView};
 
 #[derive(Clone, Debug)]
 pub struct ScriptSource {
@@ -96,6 +96,9 @@ pub struct ProjectInterface {
     pub(crate) type_parameters: Arc<BTreeMap<SymbolId, Arc<[SymbolId]>>>,
     pub(crate) symbols: SymbolManifest,
     pub(crate) functions: Arc<BTreeMap<SymbolId, Arc<FunctionSignature>>>,
+    pub(crate) call_specs: Arc<BTreeMap<SymbolId, Arc<crate::call_binding::FunctionCallSpec>>>,
+    pub(crate) struct_constructions:
+        Arc<BTreeMap<String, Arc<crate::call_binding::StructConstructionSpec>>>,
     pub(crate) globals: Arc<BTreeMap<Arc<str>, Arc<(crate::ScriptType, bool)>>>,
     pub(crate) namespaces: Arc<BTreeMap<String, usize>>,
     pub(crate) unqualified_globals: Arc<std::collections::BTreeSet<Arc<str>>>,
@@ -217,6 +220,95 @@ pub fn compile_project_with_hir_pass(
     compile_project_impl(sources, natives, Some(pass), None)
 }
 
+/// Summary of which modules executed [`crate::vm::compile_with_hir_pass`] vs reused cached
+/// [`crate::Bytecode`] during [`compile_project_incremental`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct IncrementalCompileReport {
+    /// Module paths that executed full HIR/MIR/register-codegen compilation in this build.
+    pub compiled_modules: Vec<String>,
+    /// Module paths whose cached bytecode & inferred exports were reused without running
+    /// [`crate::vm::compile_with_hir_pass`].
+    pub cached_modules: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ModuleCompileCacheKey {
+    namespace: Option<String>,
+    source_hash: u64,
+    natives_hash: u64,
+    natives_call_interface_hash: u64,
+    require_text_ids: bool,
+    dependency_fingerprints: Vec<(String, [u8; 32])>,
+}
+
+#[derive(Clone, Debug)]
+struct CachedModuleArtifact {
+    key: ModuleCompileCacheKey,
+    inferred_exports_fp: [u8; 32],
+    artifact_symbols: SymbolManifest,
+    inferred_globals: Vec<(Arc<str>, crate::ScriptType, bool)>,
+    inferred_functions: Vec<(String, FunctionSignature)>,
+    module_text_ids: Vec<(String, String, Option<crate::Span>)>,
+    bytecode: crate::Bytecode,
+}
+
+/// Stateful per-module bytecode & export-interface cache for selective incremental project
+/// compilation (§13 `#9`).
+///
+/// Reuses a module's compiled [`crate::Bytecode`] (genuinely skipping
+/// [`crate::vm::compile_with_hir_pass`]) whenever its own `source_hash` and the effective call
+/// interfaces (`FunctionSignature`, `FunctionCallSpec` parameter labels & `= const` defaults,
+/// nominal types & `StructConstructionSpec` field defaults, and inferred exported types) of all
+/// transitive dependencies are unchanged — while automatically invalidating and recompiling caller
+/// modules when an imported `= const` default changes!
+#[derive(Clone, Debug, Default)]
+pub struct IncrementalProjectCache {
+    entries: BTreeMap<String, CachedModuleArtifact>,
+    compile_counts: BTreeMap<String, usize>,
+}
+
+impl IncrementalProjectCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.compile_counts.clear();
+    }
+
+    /// Total number of times [`crate::vm::compile_with_hir_pass`] actually ran for `path`
+    /// across incremental builds using this cache instance.
+    pub fn compile_count(&self, path: &str) -> usize {
+        self.compile_counts.get(path).copied().unwrap_or(0)
+    }
+
+    /// Total module compilations executed across all paths in this cache instance.
+    pub fn total_compilations(&self) -> usize {
+        self.compile_counts.values().copied().sum()
+    }
+}
+
+/// Compiles `sources` selectively using `cache`, skipping [`crate::vm::compile_with_hir_pass`]
+/// for clean modules whose own source and transitive dependency call interfaces are unchanged.
+pub fn compile_project_incremental(
+    sources: Vec<ScriptSource>,
+    natives: &BuiltinManifest,
+    cache: &mut IncrementalProjectCache,
+) -> Result<(CompiledProject, IncrementalCompileReport), Vec<ProjectError>> {
+    compile_project_incremental_impl(sources, natives, None, None, Some(cache))
+}
+
+/// Policy-aware variant of [`compile_project_incremental`].
+pub fn compile_project_incremental_with_policy(
+    sources: Vec<ScriptSource>,
+    natives: &BuiltinManifest,
+    policy: &ProjectLinkPolicy,
+    cache: &mut IncrementalProjectCache,
+) -> Result<(CompiledProject, IncrementalCompileReport), Vec<ProjectError>> {
+    compile_project_incremental_impl(sources, natives, None, Some(policy), Some(cache))
+}
+
 /// Declaration-only project metadata. Bodies are neither typed nor executed.
 #[derive(Clone, Debug)]
 pub struct ProjectMetadata {
@@ -227,13 +319,53 @@ pub struct ProjectMetadata {
 pub(crate) struct DeclarationMetadata {
     pub symbols: SymbolManifest,
     pub functions: BTreeMap<String, FunctionSignature>,
+    pub call_specs: BTreeMap<String, Arc<crate::call_binding::FunctionCallSpec>>,
     pub types: BTreeMap<String, crate::ScriptType>,
+    pub struct_constructions: BTreeMap<String, Arc<crate::call_binding::StructConstructionSpec>>,
     pub origins: TypeOrigins,
 }
 
 impl ProjectMetadata {
     pub fn function_signature(&self, path: &str, name: &str) -> Option<&FunctionSignature> {
         self.modules.get(path)?.functions.get(name)
+    }
+
+    pub fn function_call_spec(
+        &self,
+        path: &str,
+        name: &str,
+    ) -> Option<&crate::call_binding::FunctionCallSpec> {
+        self.modules.get(path)?.call_specs.get(name).map(Arc::as_ref)
+    }
+
+    pub fn struct_construction_spec(
+        &self,
+        path: &str,
+        name: &str,
+    ) -> Option<&crate::call_binding::StructConstructionSpec> {
+        self.modules
+            .get(path)?
+            .struct_constructions
+            .get(name)
+            .map(Arc::as_ref)
+    }
+
+    /// Deterministic fingerprint of a module's public/declared call interface,
+    /// including parameter labels, constant parameter defaults, and nominal
+    /// struct field defaults, so changing a default value in module A invalidates
+    /// downstream callers in module B.
+    pub fn module_call_interface_fingerprint(
+        &self,
+        path: &str,
+    ) -> Option<crate::ProgramFingerprint> {
+        let module = self.modules.get(path)?;
+        crate::fingerprint::fingerprint(&(
+            &module.functions,
+            &module.call_specs,
+            &module.types,
+            &module.struct_constructions,
+        ))
+        .ok()
     }
 
     pub fn type_signature(&self, path: &str, name: &str) -> Option<&crate::ScriptType> {
@@ -941,9 +1073,20 @@ fn prepare_project<'source, S: std::borrow::Borrow<ScriptSource>>(
 fn compile_project_impl(
     sources: Vec<ScriptSource>,
     natives: &BuiltinManifest,
-    mut pass: Option<&mut dyn crate::hir::HirPass>,
+    pass: Option<&mut dyn crate::hir::HirPass>,
     policy: Option<&ProjectLinkPolicy>,
 ) -> Result<CompiledProject, Vec<ProjectError>> {
+    compile_project_incremental_impl(sources, natives, pass, policy, None).map(|(proj, _)| proj)
+}
+
+fn compile_project_incremental_impl(
+    sources: Vec<ScriptSource>,
+    natives: &BuiltinManifest,
+    mut pass: Option<&mut dyn crate::hir::HirPass>,
+    policy: Option<&ProjectLinkPolicy>,
+    mut cache: Option<&mut IncrementalProjectCache>,
+) -> Result<(CompiledProject, IncrementalCompileReport), Vec<ProjectError>> {
+    let mut report = IncrementalCompileReport::default();
     let PreparedProject {
         sources,
         parsed,
@@ -1088,6 +1231,25 @@ fn compile_project_impl(
         }
     }
     let mut modules = vec![None; sources.len()];
+    let (transitive_deps, in_mutual_cycle) = compute_transitive_deps_and_cycles(&dependencies);
+    let declared_interface_fps: Vec<[u8; 32]> = if cache.is_some() {
+        (0..sources.len())
+            .map(|idx| {
+                compute_declared_module_call_interface_fp(
+                    idx,
+                    &sources[idx],
+                    &parsed[idx],
+                    &exports[idx],
+                    &function_owners,
+                    &interface,
+                )
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let mut inferred_exports_fps = vec![[0u8; 32]; sources.len()];
+
     for index in compile_order {
         let source = &sources[index];
         let program = &parsed[index];
@@ -1117,12 +1279,152 @@ fn compile_project_impl(
                 .try_into()
                 .expect("hash has eight bytes"),
         );
-        let (compiled, globals, functions, symbols, temporary_bytes) = {
+        let scoped_natives = natives.for_source(&source.path);
+
+        let maybe_cache_key = if cache.is_some() && pass.is_none() && !in_mutual_cycle[index] {
+            let dep_fps: Vec<(String, [u8; 32])> = transitive_deps[index]
+                .iter()
+                .map(|&dep_idx| {
+                    let mut h = blake3::Hasher::new();
+                    h.update(&declared_interface_fps[dep_idx]);
+                    h.update(&inferred_exports_fps[dep_idx]);
+                    (sources[dep_idx].path.clone(), *h.finalize().as_bytes())
+                })
+                .collect();
+            Some(ModuleCompileCacheKey {
+                namespace: source.namespace.clone(),
+                source_hash,
+                natives_hash: scoped_natives.hash(),
+                natives_call_interface_hash: scoped_natives.call_interface_hash(),
+                require_text_ids: interface.require_text_ids,
+                dependency_fingerprints: dep_fps,
+            })
+        } else {
+            None
+        };
+
+        if let (Some(cache_ref), Some(expected_key)) = (cache.as_deref(), maybe_cache_key.as_ref())
+            && let Some(cached) = cache_ref
+                .entries
+                .get(&source.path)
+                .filter(|e| &e.key == expected_key)
+                .cloned()
+        {
+            drop(scoped);
+            budget.release_bytes(scoped_bytes);
+
+            let mut text_id_conflicts = Vec::new();
+            for (tid, tsrc, tspan) in &cached.module_text_ids {
+                let (owner, existing_src) = text_ids
+                    .entry(tid.clone())
+                    .or_insert_with(|| (source.path.clone(), tsrc.clone()));
+                if existing_src != tsrc {
+                    text_id_conflicts.push(ProjectError {
+                        path: source.path.clone(),
+                        error: CompileError {
+                            message: format!(
+                                "text id `{tid}` already marks different text in `{owner}`; an id may only repeat the same literal"
+                            ),
+                            span: *tspan,
+                        },
+                    });
+                }
+            }
+            if !text_id_conflicts.is_empty() {
+                errors.extend(text_id_conflicts);
+                continue;
+            }
+
+            if !cached.inferred_globals.is_empty() || !cached.inferred_functions.is_empty() {
+                let mut interner = crate::SymbolInterner::from_manifest(interface.symbols.clone())
+                    .map_err(|error| {
+                        vec![ProjectError {
+                            path: source.path.clone(),
+                            error: CompileError {
+                                message: format!("invalid symbol manifest: {error}"),
+                                span: None,
+                            },
+                        }]
+                    })?;
+                let mut remapped_globals = Vec::with_capacity(cached.inferred_globals.len());
+                for (gname, gty, gmut) in &cached.inferred_globals {
+                    let rty =
+                        remap_script_type_symbols(gty, &cached.artifact_symbols, &mut interner);
+                    remapped_globals.push((gname.clone(), Arc::new((rty, *gmut))));
+                }
+                let mut remapped_fns = Vec::with_capacity(cached.inferred_functions.len());
+                for (fname, fsig) in &cached.inferred_functions {
+                    let sym = interner.intern(fname.as_str());
+                    let rsig = remap_function_signature_symbols(
+                        fsig,
+                        &cached.artifact_symbols,
+                        &mut interner,
+                    );
+                    remapped_fns.push((sym, Arc::new(rsig)));
+                }
+                let updated_symbols = interner.manifest();
+                budget.symbols(&updated_symbols).map_err(|error| {
+                    vec![ProjectError {
+                        path: source.path.clone(),
+                        error,
+                    }]
+                })?;
+                interface.symbols = updated_symbols;
+                for (name, value) in remapped_globals {
+                    interface
+                        .insert_global(name, value, &mut budget)
+                        .map_err(|error| {
+                            vec![ProjectError {
+                                path: source.path.clone(),
+                                error,
+                            }]
+                        })?;
+                }
+                for (symbol, signature) in remapped_fns {
+                    Arc::make_mut(&mut interface.functions).insert(symbol, signature);
+                }
+            }
+
+            let mut bytecode = cached.bytecode;
+            bytecode.symbols.discard_lookup_cache();
+            budget.retain_symbols(&bytecode.symbols).map_err(|error| {
+                vec![ProjectError {
+                    path: source.path.clone(),
+                    error,
+                }]
+            })?;
+            budget
+                .charge(
+                    1,
+                    source
+                        .path
+                        .len()
+                        .saturating_add(source.source.len())
+                        .saturating_add(source.namespace.as_ref().map_or(0, String::len)),
+                )
+                .map_err(|error| {
+                    vec![ProjectError {
+                        path: source.path.clone(),
+                        error,
+                    }]
+                })?;
+            Arc::make_mut(&mut bytecode.debug).source = Some(crate::debug::DebugSource {
+                path: source.path.clone(),
+                text: source.source.to_owned(),
+            });
+            inferred_exports_fps[index] = cached.inferred_exports_fp;
+            modules[index] = Some((source.namespace.clone(), bytecode));
+            report.cached_modules.push(source.path.clone());
+            continue;
+        }
+
+        let (compiled, globals, functions, symbols, module_text_ids, temporary_bytes) = {
             let mut inferred = InferredExports {
                 inner: pass.as_deref_mut(),
                 globals: Vec::new(),
                 functions: Vec::new(),
                 symbols: None,
+                module_text_ids: Vec::new(),
                 existing: &scoped,
                 owners: &function_owners,
                 module: index,
@@ -1134,7 +1436,6 @@ fn compile_project_impl(
             if let Some(pass) = inferred.inner.as_deref_mut() {
                 pass.begin_module(&source.path);
             }
-            let scoped_natives = natives.for_source(&source.path);
             let compiled = crate::vm::compile_with_hir_pass(
                 program,
                 source_hash,
@@ -1147,6 +1448,7 @@ fn compile_project_impl(
                 inferred.globals,
                 inferred.functions,
                 inferred.symbols,
+                inferred.module_text_ids,
                 inferred.temporary_bytes,
             )
         };
@@ -1164,6 +1466,37 @@ fn compile_project_impl(
                     })?;
                     interface.symbols = symbols;
                 }
+                let own_inferred_fp = if maybe_cache_key.is_some() {
+                    hash_inferred_module_exports(&globals, &functions, &interface.symbols)
+                } else {
+                    [0u8; 32]
+                };
+                inferred_exports_fps[index] = own_inferred_fp;
+
+                let cached_inferred_globals: Vec<(Arc<str>, crate::ScriptType, bool)> =
+                    if maybe_cache_key.is_some() {
+                        globals
+                            .iter()
+                            .map(|(n, v)| (n.clone(), v.0.clone(), v.1))
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                let cached_inferred_fns: Vec<(String, FunctionSignature)> =
+                    if maybe_cache_key.is_some() {
+                        functions
+                            .iter()
+                            .filter_map(|(sym, sig)| {
+                                interface
+                                    .symbols
+                                    .resolve(*sym)
+                                    .map(|s| (s.to_owned(), (**sig).clone()))
+                            })
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+
                 for (name, value) in globals {
                     interface
                         .insert_global(name, value, &mut budget)
@@ -1178,6 +1511,27 @@ fn compile_project_impl(
                     Arc::make_mut(&mut interface.functions).insert(symbol, signature);
                 }
                 bytecode.symbols.discard_lookup_cache();
+                if let Some(cache_mut) = cache.as_deref_mut() {
+                    *cache_mut
+                        .compile_counts
+                        .entry(source.path.clone())
+                        .or_insert(0) += 1;
+                    if let Some(cache_key) = maybe_cache_key {
+                        cache_mut.entries.insert(
+                            source.path.clone(),
+                            CachedModuleArtifact {
+                                key: cache_key,
+                                inferred_exports_fp: own_inferred_fp,
+                                artifact_symbols: interface.symbols.clone(),
+                                inferred_globals: cached_inferred_globals,
+                                inferred_functions: cached_inferred_fns,
+                                module_text_ids,
+                                bytecode: bytecode.clone(),
+                            },
+                        );
+                    }
+                }
+                report.compiled_modules.push(source.path.clone());
                 budget.retain_symbols(&bytecode.symbols).map_err(|error| {
                     vec![ProjectError {
                         path: source.path.clone(),
@@ -1307,12 +1661,659 @@ fn compile_project_impl(
             })?;
         type_origins.insert(paths[&source.path], origins);
     }
-    Ok(CompiledProject {
-        paths,
-        modules: module_ids,
-        program,
-        type_origins,
-    })
+    Ok((
+        CompiledProject {
+            paths,
+            modules: module_ids,
+            program,
+            type_origins,
+        },
+        report,
+    ))
+}
+
+fn compute_transitive_deps_and_cycles(dependencies: &[Vec<usize>]) -> (Vec<Vec<usize>>, Vec<bool>) {
+    let n = dependencies.len();
+    let mut reach = Vec::with_capacity(n);
+    for start in 0..n {
+        let mut seen = std::collections::BTreeSet::new();
+        let mut stack = dependencies[start].clone();
+        while let Some(cur) = stack.pop() {
+            if seen.insert(cur) {
+                stack.extend(dependencies[cur].iter().copied());
+            }
+        }
+        reach.push(seen);
+    }
+    let mut transitive = Vec::with_capacity(n);
+    let mut in_cycle = vec![false; n];
+    for idx in 0..n {
+        if reach[idx].contains(&idx)
+            || reach[idx]
+                .iter()
+                .any(|&other| other != idx && reach[other].contains(&idx))
+        {
+            in_cycle[idx] = true;
+        }
+        transitive.push(
+            reach[idx]
+                .iter()
+                .copied()
+                .filter(|&d| d != idx)
+                .collect(),
+        );
+    }
+    (transitive, in_cycle)
+}
+
+fn compute_declared_module_call_interface_fp(
+    module_idx: usize,
+    source: &ResolvedSource<'_>,
+    program: &Program,
+    own_exports: &std::collections::BTreeSet<Arc<str>>,
+    function_owners: &BTreeMap<SymbolId, usize>,
+    interface: &ProjectInterface,
+) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"mod_ns:");
+    if let Some(ns) = &source.namespace {
+        hasher.update(ns.as_bytes());
+    }
+    hasher.update(&[0]);
+
+    // 1. Exported functions owned by `module_idx` (signatures, call_specs with labels & `= const`
+    //    defaults, `@:mustUse`, statement hooks, receiver flags, and type parameters — excluding
+    //    non-semantic UI `@:range` / `@:tooltip` metadata and function bodies!).
+    let mut named_fns: Vec<(&str, SymbolId)> = function_owners
+        .iter()
+        .filter(|&(_, &owner)| owner == module_idx)
+        .filter_map(|(&sym, _)| interface.symbols.resolve(sym).map(|n| (n, sym)))
+        .collect();
+    named_fns.sort_by(|a, b| a.0.cmp(b.0));
+    for (fname, sym) in named_fns {
+        hasher.update(b"fn:");
+        hasher.update(fname.as_bytes());
+        hasher.update(&[
+            u8::from(interface.receiver_functions.contains(&sym)),
+            u8::from(interface.must_use_functions.contains(&sym)),
+            u8::from(interface.statement_hooks.contains(&sym)),
+        ]);
+        if let Some(tp) = interface.type_parameters.get(&sym) {
+            for &tpid in tp.iter() {
+                if let Some(tp_name) = interface.symbols.resolve(tpid) {
+                    hasher.update(tp_name.as_bytes());
+                    hasher.update(&[0]);
+                }
+            }
+        }
+        if let Some(sig) = interface.functions.get(&sym) {
+            hash_canonical_function_signature(sig, &interface.symbols, &mut hasher);
+        }
+        if let Some(cs) = interface.call_specs.get(&sym)
+            && let Ok(fp) = crate::fingerprint::fingerprint(cs.as_ref())
+        {
+            hasher.update(fp.0.as_bytes());
+        }
+    }
+
+    // 2. Exported / module-scoped types & nominal struct construction specs (including `= const`
+    //    struct field defaults while ignoring authoring-only `@:range` / `@:tooltip` attributes!).
+    let ns_prefix = source.namespace.as_deref();
+    for stmt in &program.statements {
+        match stmt {
+            crate::Stmt::Struct {
+                exported,
+                name,
+                type_parameters,
+                ty,
+                ..
+            } => {
+                hasher.update(b"struct:");
+                hasher.update(&[u8::from(*exported)]);
+                hasher.update(name.as_bytes());
+                for tp in type_parameters {
+                    hasher.update(tp.as_bytes());
+                    hasher.update(&[0]);
+                }
+                hash_type_expr_without_authoring_attrs(ty, &mut hasher);
+                let qualified = ns_prefix
+                    .map(|ns| format!("{ns}.{name}"))
+                    .unwrap_or_else(|| name.clone());
+                for key in [qualified.as_str(), name.as_str()] {
+                    if let Some(sc) = interface.struct_constructions.get(key)
+                        && let Ok(fp) = crate::fingerprint::fingerprint(sc.as_ref())
+                    {
+                        hasher.update(key.as_bytes());
+                        hasher.update(fp.0.as_bytes());
+                    }
+                }
+            }
+            crate::Stmt::Enum {
+                exported,
+                name,
+                type_parameters,
+                variants,
+                ..
+            } => {
+                hasher.update(b"enum:");
+                hasher.update(&[u8::from(*exported)]);
+                hasher.update(name.as_bytes());
+                for tp in type_parameters {
+                    hasher.update(tp.as_bytes());
+                    hasher.update(&[0]);
+                }
+                for v in variants {
+                    hasher.update(v.name.as_bytes());
+                    hasher.update(&[0]);
+                    for f in &v.fields {
+                        hash_type_expr_without_authoring_attrs(f, &mut hasher);
+                    }
+                }
+            }
+            crate::Stmt::TypeAlias {
+                exported,
+                name,
+                type_parameters,
+                ty,
+                ..
+            } => {
+                hasher.update(b"alias:");
+                hasher.update(&[u8::from(*exported)]);
+                hasher.update(name.as_bytes());
+                for tp in type_parameters {
+                    hasher.update(tp.as_bytes());
+                    hasher.update(&[0]);
+                }
+                hash_type_expr_without_authoring_attrs(ty, &mut hasher);
+            }
+            crate::Stmt::Protocol {
+                auto,
+                name,
+                type_parameters,
+                associated_types,
+                methods,
+                ..
+            } => {
+                hasher.update(b"proto:");
+                hasher.update(&[u8::from(*auto)]);
+                hasher.update(name.as_bytes());
+                for tp in type_parameters {
+                    hasher.update(tp.as_bytes());
+                }
+                for at in associated_types {
+                    hasher.update(at.as_bytes());
+                }
+                for m in methods {
+                    if let crate::Stmt::Function {
+                        name: mname,
+                        parameters,
+                        return_type,
+                        ..
+                    } = m
+                    {
+                        hasher.update(mname.as_bytes());
+                        for p in parameters {
+                            hasher.update(p.name.as_bytes());
+                            if let Some(pty) = &p.ty {
+                                hash_type_expr_without_authoring_attrs(pty, &mut hasher);
+                            }
+                        }
+                        if let Some(rty) = return_type {
+                            hash_type_expr_without_authoring_attrs(rty, &mut hasher);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // 3. Pre-declared exported globals in `own_exports`.
+    for canonical_name in own_exports {
+        hasher.update(b"glob:");
+        hasher.update(canonical_name.as_bytes());
+        hasher.update(&[0]);
+        if let Some(g) = interface.globals.get(canonical_name.as_ref()) {
+            hasher.update(&[u8::from(g.1)]);
+            hash_canonical_script_type(&g.0, &interface.symbols, &mut hasher);
+        }
+    }
+
+    *hasher.finalize().as_bytes()
+}
+
+fn hash_type_expr_without_authoring_attrs(ty: &crate::TypeExpr, hasher: &mut blake3::Hasher) {
+    use crate::TypeExprKind::*;
+    match &ty.kind {
+        Unit => {
+            hasher.update(b"()");
+        }
+        Named(n) => {
+            hasher.update(b"N:");
+            hasher.update(n.as_bytes());
+        }
+        Member { object, name } => {
+            hasher.update(b"Mem:");
+            hash_type_expr_without_authoring_attrs(object, hasher);
+            hasher.update(b".");
+            hasher.update(name.as_bytes());
+        }
+        Qualified { owner, protocol } => {
+            hasher.update(b"Q<");
+            hash_type_expr_without_authoring_attrs(owner, hasher);
+            hasher.update(b" as ");
+            hash_type_expr_without_authoring_attrs(protocol, hasher);
+            hasher.update(b">");
+        }
+        Applied { name, arguments } => {
+            hasher.update(b"A:");
+            hasher.update(name.as_bytes());
+            for a in arguments {
+                hash_type_expr_without_authoring_attrs(a, hasher);
+            }
+        }
+        Nullable(inner) => {
+            hasher.update(b"?");
+            hash_type_expr_without_authoring_attrs(inner, hasher);
+        }
+        Tuple(items) => {
+            hasher.update(b"T(");
+            for item in items {
+                hash_type_expr_without_authoring_attrs(item, hasher);
+            }
+            hasher.update(b")");
+        }
+        List(inner) => {
+            hasher.update(b"[");
+            hash_type_expr_without_authoring_attrs(inner, hasher);
+            hasher.update(b"]");
+        }
+        Record(fields) => {
+            hasher.update(b"R{");
+            for f in fields {
+                // Intentionally ignore `f.attributes` (`@:range`, `@:tooltip`, etc.); field defaults
+                // are hashed via `StructConstructionSpec`.
+                hasher.update(f.name.as_bytes());
+                hasher.update(b":");
+                hash_type_expr_without_authoring_attrs(&f.ty, hasher);
+                hasher.update(b";");
+            }
+            hasher.update(b"}");
+        }
+        Function {
+            receiver,
+            parameters,
+            result,
+        } => {
+            hasher.update(b"Fn(");
+            if let Some(rx) = receiver {
+                hash_type_expr_without_authoring_attrs(rx, hasher);
+            }
+            for p in parameters {
+                hash_type_expr_without_authoring_attrs(p, hasher);
+            }
+            hasher.update(b")->");
+            hash_type_expr_without_authoring_attrs(result, hasher);
+        }
+        Union(arms) => {
+            hasher.update(b"U(");
+            for arm in arms {
+                hash_type_expr_without_authoring_attrs(arm, hasher);
+            }
+            hasher.update(b")");
+        }
+    }
+}
+
+fn hash_inferred_module_exports(
+    globals: &[(Arc<str>, Arc<(crate::ScriptType, bool)>)],
+    functions: &[(SymbolId, Arc<FunctionSignature>)],
+    symbols: &SymbolManifest,
+) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    for (gname, gval) in globals {
+        hasher.update(b"ig:");
+        hasher.update(gname.as_bytes());
+        hasher.update(&[u8::from(gval.1)]);
+        hash_canonical_script_type(&gval.0, symbols, &mut hasher);
+    }
+    for (fsym, fsig) in functions {
+        hasher.update(b"if:");
+        if let Some(fname) = symbols.resolve(*fsym) {
+            hasher.update(fname.as_bytes());
+        }
+        hash_canonical_function_signature(fsig, symbols, &mut hasher);
+    }
+    *hasher.finalize().as_bytes()
+}
+
+fn hash_canonical_function_signature(
+    sig: &FunctionSignature,
+    symbols: &SymbolManifest,
+    hasher: &mut blake3::Hasher,
+) {
+    if let Some(rx) = &sig.receiver {
+        hasher.update(b"rx:");
+        hash_canonical_script_type(rx, symbols, hasher);
+    }
+    hasher.update(&(sig.parameters.len() as u32).to_le_bytes());
+    for p in &sig.parameters {
+        hash_canonical_script_type(p, symbols, hasher);
+    }
+    if let Some(v) = &sig.variadic {
+        hasher.update(b"var:");
+        hash_canonical_script_type(v, symbols, hasher);
+    }
+    hasher.update(b"ret:");
+    hash_canonical_script_type(&sig.result, symbols, hasher);
+    for (param_sym, proto) in &sig.auto_bounds {
+        if let Some(pname) = symbols.resolve(*param_sym) {
+            hasher.update(pname.as_bytes());
+        }
+        hasher.update(proto.as_bytes());
+    }
+}
+
+fn hash_canonical_script_type(
+    ty: &crate::ScriptType,
+    symbols: &SymbolManifest,
+    hasher: &mut blake3::Hasher,
+) {
+    use crate::ScriptType::*;
+    match ty {
+        Never => {
+            hasher.update(b"Never");
+        }
+        Any => {
+            hasher.update(b"Any");
+        }
+        Unit => {
+            hasher.update(b"Unit");
+        }
+        Ellipsis => {
+            hasher.update(b"...");
+        }
+        Bool => {
+            hasher.update(b"Bool");
+        }
+        Int => {
+            hasher.update(b"Int");
+        }
+        UInt => {
+            hasher.update(b"UInt");
+        }
+        Float => {
+            hasher.update(b"Float");
+        }
+        Percent => {
+            hasher.update(b"Percent");
+        }
+        Duration => {
+            hasher.update(b"Duration");
+        }
+        String => {
+            hasher.update(b"String");
+        }
+        TextTemplate => {
+            hasher.update(b"TextTemplate");
+        }
+        Symbol => {
+            hasher.update(b"Symbol");
+        }
+        Selector => {
+            hasher.update(b"Selector");
+        }
+        Module => {
+            hasher.update(b"Module");
+        }
+        Function => {
+            hasher.update(b"Function");
+        }
+        Task => {
+            hasher.update(b"Task");
+        }
+        Tuple => {
+            hasher.update(b"Tuple");
+        }
+        TypeParameter(sym) => {
+            hasher.update(b"TP:");
+            if let Some(s) = symbols.resolve(*sym) {
+                hasher.update(s.as_bytes());
+            }
+        }
+        Named(sym) => {
+            hasher.update(b"Nm:");
+            if let Some(s) = symbols.resolve(*sym) {
+                hasher.update(s.as_bytes());
+            }
+        }
+        Callable {
+            receiver,
+            parameters,
+            result,
+        } => {
+            hasher.update(b"Call(");
+            if let Some(rx) = receiver {
+                hash_canonical_script_type(rx, symbols, hasher);
+            }
+            for p in parameters {
+                hash_canonical_script_type(p, symbols, hasher);
+            }
+            hash_canonical_script_type(result, symbols, hasher);
+            hasher.update(b")");
+        }
+        TupleOf(items) => {
+            hasher.update(b"Tup(");
+            for i in items {
+                hash_canonical_script_type(i, symbols, hasher);
+            }
+            hasher.update(b")");
+        }
+        Enum {
+            name,
+            arguments,
+            variants,
+        } => {
+            hasher.update(b"En:");
+            if let Some(s) = symbols.resolve(*name) {
+                hasher.update(s.as_bytes());
+            }
+            for a in arguments {
+                hash_canonical_script_type(a, symbols, hasher);
+            }
+            for (vname, vfields) in variants {
+                hasher.update(vname.as_bytes());
+                for vf in vfields {
+                    hash_canonical_script_type(vf, symbols, hasher);
+                }
+            }
+        }
+        Struct {
+            name,
+            arguments,
+            fields,
+            field_order,
+        } => {
+            hasher.update(b"St:");
+            if let Some(s) = symbols.resolve(*name) {
+                hasher.update(s.as_bytes());
+            }
+            for a in arguments {
+                hash_canonical_script_type(a, symbols, hasher);
+            }
+            for fo in field_order {
+                hasher.update(fo.as_bytes());
+            }
+            for (fname, fty) in fields {
+                hasher.update(fname.as_bytes());
+                hash_canonical_script_type(fty, symbols, hasher);
+            }
+        }
+        Union(arms) => {
+            hasher.update(b"Un(");
+            for a in arms {
+                hash_canonical_script_type(a, symbols, hasher);
+            }
+            hasher.update(b")");
+        }
+        Optional(inner) => {
+            hasher.update(b"Opt(");
+            hash_canonical_script_type(inner, symbols, hasher);
+            hasher.update(b")");
+        }
+        List(inner) => {
+            hasher.update(b"List(");
+            hash_canonical_script_type(inner, symbols, hasher);
+            hasher.update(b")");
+        }
+        Record(fields) | PartialRecord(fields) => {
+            hasher.update(if matches!(ty, PartialRecord(_)) {
+                b"PRec("
+            } else {
+                b"Rec("
+            });
+            for (k, v) in fields {
+                hasher.update(k.as_bytes());
+                hash_canonical_script_type(v, symbols, hasher);
+            }
+            hasher.update(b")");
+        }
+        Map(k, v) => {
+            hasher.update(b"Map(");
+            hash_canonical_script_type(k, symbols, hasher);
+            hash_canonical_script_type(v, symbols, hasher);
+            hasher.update(b")");
+        }
+    }
+}
+
+fn remap_function_signature_symbols(
+    sig: &FunctionSignature,
+    from: &SymbolManifest,
+    to: &mut crate::SymbolInterner,
+) -> FunctionSignature {
+    FunctionSignature {
+        receiver: sig
+            .receiver
+            .as_ref()
+            .map(|r| remap_script_type_symbols(r, from, to)),
+        parameters: sig
+            .parameters
+            .iter()
+            .map(|p| remap_script_type_symbols(p, from, to))
+            .collect(),
+        variadic: sig
+            .variadic
+            .as_ref()
+            .map(|v| remap_script_type_symbols(v, from, to)),
+        result: remap_script_type_symbols(&sig.result, from, to),
+        auto_bounds: sig
+            .auto_bounds
+            .iter()
+            .map(|(sym, proto)| {
+                let mapped = from.resolve(*sym).map_or(*sym, |s| to.intern(s));
+                (mapped, proto.clone())
+            })
+            .collect(),
+    }
+}
+
+fn remap_script_type_symbols(
+    ty: &crate::ScriptType,
+    from: &SymbolManifest,
+    to: &mut crate::SymbolInterner,
+) -> crate::ScriptType {
+    use crate::ScriptType::*;
+    let map_sym = |sym: SymbolId, to: &mut crate::SymbolInterner| -> SymbolId {
+        from.resolve(sym).map_or(sym, |s| to.intern(s))
+    };
+    match ty {
+        TypeParameter(sym) => TypeParameter(map_sym(*sym, to)),
+        Named(sym) => Named(map_sym(*sym, to)),
+        Callable {
+            receiver,
+            parameters,
+            result,
+        } => Callable {
+            receiver: receiver
+                .as_deref()
+                .map(|r| Box::new(remap_script_type_symbols(r, from, to))),
+            parameters: parameters
+                .iter()
+                .map(|p| remap_script_type_symbols(p, from, to))
+                .collect(),
+            result: Box::new(remap_script_type_symbols(result, from, to)),
+        },
+        TupleOf(items) => TupleOf(
+            items
+                .iter()
+                .map(|i| remap_script_type_symbols(i, from, to))
+                .collect(),
+        ),
+        Enum {
+            name,
+            arguments,
+            variants,
+        } => Enum {
+            name: map_sym(*name, to),
+            arguments: arguments
+                .iter()
+                .map(|a| remap_script_type_symbols(a, from, to))
+                .collect(),
+            variants: variants
+                .iter()
+                .map(|(k, v)| {
+                    (
+                        k.clone(),
+                        v.iter()
+                            .map(|f| remap_script_type_symbols(f, from, to))
+                            .collect(),
+                    )
+                })
+                .collect(),
+        },
+        Struct {
+            name,
+            arguments,
+            fields,
+            field_order,
+        } => Struct {
+            name: map_sym(*name, to),
+            arguments: arguments
+                .iter()
+                .map(|a| remap_script_type_symbols(a, from, to))
+                .collect(),
+            fields: fields
+                .iter()
+                .map(|(k, v)| (k.clone(), remap_script_type_symbols(v, from, to)))
+                .collect(),
+            field_order: field_order.clone(),
+        },
+        Union(arms) => Union(
+            arms.iter()
+                .map(|a| remap_script_type_symbols(a, from, to))
+                .collect(),
+        ),
+        Optional(inner) => Optional(Box::new(remap_script_type_symbols(inner, from, to))),
+        List(inner) => List(Box::new(remap_script_type_symbols(inner, from, to))),
+        Record(fields) => Record(
+            fields
+                .iter()
+                .map(|(k, v)| (k.clone(), remap_script_type_symbols(v, from, to)))
+                .collect(),
+        ),
+        PartialRecord(fields) => PartialRecord(
+            fields
+                .iter()
+                .map(|(k, v)| (k.clone(), remap_script_type_symbols(v, from, to)))
+                .collect(),
+        ),
+        Map(k, v) => Map(
+            Box::new(remap_script_type_symbols(k, from, to)),
+            Box::new(remap_script_type_symbols(v, from, to)),
+        ),
+        other => other.clone(),
+    }
 }
 
 struct InferredExports<'borrow, 'object> {
@@ -1320,6 +2321,7 @@ struct InferredExports<'borrow, 'object> {
     globals: Vec<(Arc<str>, Arc<(crate::ScriptType, bool)>)>,
     functions: Vec<(SymbolId, Arc<FunctionSignature>)>,
     symbols: Option<SymbolManifest>,
+    module_text_ids: Vec<(String, String, Option<crate::Span>)>,
     existing: &'borrow ProjectInterface,
     owners: &'borrow BTreeMap<SymbolId, usize>,
     module: usize,
@@ -1337,19 +2339,27 @@ impl crate::hir::HirPass for InferredExports<'_, '_> {
         program: &mut crate::hir::HirProgram<'hir>,
         manifest: &BuiltinManifest,
     ) -> Result<(), Vec<CompileError>> {
-        let duplicates = program
-            .texts
-            .iter()
-            .filter_map(|text| {
-                let id = text.id.as_ref()?;
-                let (owner, source) = self.text_ids.entry(id.clone())
-                    .or_insert_with(|| (self.path.to_owned(), text.source.clone()));
-                (*source != text.source).then(|| CompileError {
-                    message: format!("text id `{id}` already marks different text in `{owner}`; an id may only repeat the same literal"),
-                    span: text.id_span.or(Some(text.span)),
-                })
-            })
-            .collect::<Vec<_>>();
+        let mut duplicates = Vec::new();
+        for text in &program.texts {
+            let Some(id) = text.id.as_ref() else {
+                continue;
+            };
+            let err_span = text.id_span.or(Some(text.span));
+            self.module_text_ids
+                .push((id.clone(), text.source.clone(), err_span));
+            let (owner, source) = self
+                .text_ids
+                .entry(id.clone())
+                .or_insert_with(|| (self.path.to_owned(), text.source.clone()));
+            if *source != text.source {
+                duplicates.push(CompileError {
+                    message: format!(
+                        "text id `{id}` already marks different text in `{owner}`; an id may only repeat the same literal"
+                    ),
+                    span: err_span,
+                });
+            }
+        }
         if !duplicates.is_empty() {
             return Err(duplicates);
         }

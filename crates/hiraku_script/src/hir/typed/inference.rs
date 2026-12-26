@@ -30,6 +30,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
             globals: self.globals,
             functions: self.functions,
             external_functions: self.external_functions,
+            external_call_specs: self.external_call_specs,
             external_receiver_functions: self.external_receiver_functions,
             external_statics: self.external_statics,
             external_types: self.external_types,
@@ -56,6 +57,8 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
             static_methods: self.static_methods,
             aliases: self.aliases,
             enums: self.enums,
+            struct_constructions: self.struct_constructions,
+            struct_constructions_by_name: self.struct_constructions_by_name,
             type_parameters: self.type_parameters,
             type_expansions: self.type_expansions,
             current_function: self.current_function,
@@ -93,6 +96,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
         let mut analysis =
             Lowerer::new(&scratch, source, self.manifest, Some(self.symbols.clone()));
         analysis.external_functions = self.external_functions.clone();
+        analysis.external_call_specs = self.external_call_specs.clone();
         analysis.external_receiver_functions = self.external_receiver_functions.clone();
         analysis.external_statics = self.external_statics.clone();
         analysis.external_types = self.external_types.clone();

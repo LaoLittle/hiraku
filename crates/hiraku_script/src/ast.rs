@@ -27,7 +27,34 @@ pub struct SyntaxWarning {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Attribute {
     pub name: String,
+    pub name_span: Span,
+    pub arguments: Vec<Argument>,
     pub span: Span,
+}
+
+impl Attribute {
+    pub fn new(name: impl Into<String>, span: Span) -> Self {
+        Self {
+            name: name.into(),
+            name_span: span,
+            arguments: Vec::new(),
+            span,
+        }
+    }
+
+    pub fn with_arguments(
+        name: impl Into<String>,
+        name_span: Span,
+        arguments: Vec<Argument>,
+        span: Span,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            name_span,
+            arguments,
+            span,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -94,6 +121,7 @@ pub enum Stmt {
     /// A nominal record declaration; unlike a transparent type alias its
     /// identity is the declaring module and name.
     Enum {
+        attributes: Vec<Attribute>,
         exported: bool,
         name: String,
         type_parameters: Vec<String>,
@@ -198,6 +226,7 @@ pub struct WhenArm {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct EnumVariant {
+    pub attributes: Vec<Attribute>,
     pub name: String,
     pub fields: Vec<TypeExpr>,
     pub span: Span,
@@ -205,8 +234,10 @@ pub struct EnumVariant {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct FunctionParameter {
+    pub attributes: Vec<Attribute>,
     pub name: String,
     pub ty: Option<TypeExpr>,
+    pub default: Option<Expr>,
     pub span: Span,
 }
 
@@ -249,8 +280,10 @@ pub enum TypeExprKind {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct TypeField {
+    pub attributes: Vec<Attribute>,
     pub name: String,
     pub ty: TypeExpr,
+    pub default: Option<Expr>,
     pub span: Span,
 }
 

@@ -79,6 +79,35 @@ pub(crate) fn analyze(
     )
 }
 
+fn ast_type_can_accept_callable(ty: &TypeExpr) -> bool {
+    match &ty.kind {
+        TypeExprKind::Function { .. } => true,
+        TypeExprKind::Nullable(inner) => ast_type_can_accept_callable(inner),
+        TypeExprKind::Union(arms) => arms.iter().any(ast_type_can_accept_callable),
+        TypeExprKind::Named(name) => !matches!(
+            name.as_str(),
+            "Bool"
+                | "Int"
+                | "UInt"
+                | "Float"
+                | "Percent"
+                | "Duration"
+                | "String"
+                | "TextTemplate"
+                | "Symbol"
+                | "Selector"
+                | "Module"
+                | "Task"
+                | "Unit"
+                | "Never"
+                | "List"
+                | "Map"
+                | "Set"
+        ),
+        _ => false,
+    }
+}
+
 pub(crate) fn analyze_with_init_requirements(
     programs: &[Program],
     namespaces: &[Option<String>],
@@ -650,11 +679,18 @@ impl<'a, 'b> Scanner<'a, 'b> {
                     // definitions, never from a public callable-name whitelist.
                 } else if let Some(id) = function {
                     self.call(id);
-                    let direct_params = self.index.functions[id]
+                    let non_self_params: Vec<_> = self.index.functions[id]
                         .parameters
-                        .len()
-                        .saturating_sub(usize::from(self.index.functions[id].receiver.is_some()));
-                    if has_trailing_callable && total_args > direct_params {
+                        .iter()
+                        .filter(|p| p.name != "self")
+                        .collect();
+                    let direct_params = non_self_params.len();
+                    let last_accepts_callable = non_self_params
+                        .last()
+                        .is_some_and(|p| p.ty.as_ref().is_none_or(ast_type_can_accept_callable));
+                    if has_trailing_callable
+                        && (total_args > direct_params || !last_accepts_callable)
+                    {
                         if let Some(owner) = self.binding(expression).owner
                             && let Ok(Some(call_id)) = self.member(&self.index.methods, &owner, "call")
                         {

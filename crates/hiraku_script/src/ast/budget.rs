@@ -11,6 +11,7 @@ enum Node<'a> {
     Type(&'a TypeExpr),
     Block(&'a Block),
     Text(&'a str),
+    Attribute(&'a Attribute),
     Parameter(&'a FunctionParameter),
     Field(&'a MapField),
     TypeField(&'a TypeField),
@@ -34,6 +35,7 @@ impl<'a> Admission<'a> {
             Node::Expression(value) => value.span,
             Node::Type(value) => value.span,
             Node::Block(value) => value.span,
+            Node::Attribute(value) => value.span,
             Node::Parameter(value) => value.span,
             Node::Field(value) => value.span,
             Node::TypeField(value) => value.span,
@@ -127,11 +129,13 @@ impl<'a> Admission<'a> {
                         many!(Statement, methods);
                     }
                     Stmt::Enum {
+                        attributes,
                         name,
                         type_parameters,
                         variants,
                         ..
                     } => {
+                        many!(Attribute, attributes);
                         push!(Text, name);
                         many!(Text, type_parameters);
                         many!(Variant, variants);
@@ -151,9 +155,7 @@ impl<'a> Admission<'a> {
                         push!(Text, name);
                         many!(Text, type_parameters);
                         if let Stmt::Struct { attributes, .. } = statement {
-                            for attribute in attributes {
-                                self.push(Node::LocatedText(&attribute.name, attribute.span), depth)?;
-                            }
+                            many!(Attribute, attributes);
                         }
                         push!(Type, ty);
                     }
@@ -168,9 +170,7 @@ impl<'a> Admission<'a> {
                         body,
                         ..
                     } => {
-                        for attribute in attributes {
-                            self.push(Node::LocatedText(&attribute.name, attribute.span), depth)?;
-                        }
+                        many!(Attribute, attributes);
                         push!(Text, name);
                         many!(Text, type_parameters);
                         many!(Bound, bounds);
@@ -344,10 +344,18 @@ impl<'a> Admission<'a> {
                 Node::Block(block) => {
                     many!(Statement, &block.statements);
                 }
+                Node::Attribute(value) => {
+                    self.push(Node::LocatedText(&value.name, value.name_span), depth)?;
+                    many!(Argument, &value.arguments);
+                }
                 Node::Parameter(value) => {
+                    many!(Attribute, &value.attributes);
                     push!(Text, &value.name);
                     if let Some(ty) = &value.ty {
                         push!(Type, ty);
+                    }
+                    if let Some(default) = &value.default {
+                        push!(Expression, default);
                     }
                 }
                 Node::Field(value) => {
@@ -355,10 +363,15 @@ impl<'a> Admission<'a> {
                     push!(Expression, &value.value);
                 }
                 Node::TypeField(value) => {
+                    many!(Attribute, &value.attributes);
                     push!(Text, &value.name);
                     push!(Type, &value.ty);
+                    if let Some(default) = &value.default {
+                        push!(Expression, default);
+                    }
                 }
                 Node::Variant(value) => {
+                    many!(Attribute, &value.attributes);
                     push!(Text, &value.name);
                     many!(Type, &value.fields);
                 }

@@ -227,6 +227,62 @@ fn replay_override(options: &FunctionOptions) -> proc_macro2::TokenStream {
     }).unwrap_or_default()
 }
 
+#[derive(Clone, Default)]
+struct FluentOptions {
+    group: Option<String>,
+    repeatable: bool,
+    order: Option<i32>,
+}
+
+#[derive(Clone)]
+struct RangeOptions {
+    min: f64,
+    max: f64,
+    step: Option<f64>,
+    soft_min: Option<f64>,
+    soft_max: Option<f64>,
+    unit: Option<String>,
+    decimals: Option<u8>,
+}
+
+#[derive(Clone)]
+enum ConstLit {
+    Bool(bool),
+    Int(i64),
+    UInt(u64),
+    Float(f64),
+    String(String),
+}
+
+impl ConstLit {
+    fn to_tokens(&self) -> proc_macro2::TokenStream {
+        match self {
+            Self::Bool(v) => quote!(::hiraku_script::ConstValue::Bool(#v)),
+            Self::Int(v) => quote!(::hiraku_script::ConstValue::Int(#v)),
+            Self::UInt(v) => quote!(::hiraku_script::ConstValue::UInt(#v)),
+            Self::Float(v) => quote!(
+                ::hiraku_script::ConstValue::Float(::hiraku_script::AuthoringFloat(#v))
+            ),
+            Self::String(v) => quote!(::hiraku_script::ConstValue::String(#v.to_string())),
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+struct ParamAuthoringOptions {
+    external_label: Option<String>,
+    display_label: Option<String>,
+    doc: Option<String>,
+    group: Option<String>,
+    placeholder: Option<String>,
+    subtype: Option<String>,
+    asset_kind: Option<String>,
+    role: Option<String>,
+    default_value: Option<ConstLit>,
+    suggested_seed: Option<ConstLit>,
+    range: Option<RangeOptions>,
+}
+
 #[derive(Default)]
 struct FunctionOptions {
     name: Option<String>,
@@ -238,6 +294,537 @@ struct FunctionOptions {
     statement_commit: bool,
     effect: Option<syn::Ident>,
     replay: Option<syn::Ident>,
+    display_label: Option<String>,
+    category: Option<String>,
+    icon: Option<String>,
+    role: Option<String>,
+    preview: Option<String>,
+    fluent: Option<FluentOptions>,
+    raw_params: Vec<String>,
+}
+
+impl FunctionOptions {
+    fn has_authoring_options(&self) -> bool {
+        self.display_label.is_some()
+            || self.category.is_some()
+            || self.icon.is_some()
+            || self.role.is_some()
+            || self.preview.is_some()
+            || self.fluent.is_some()
+            || !self.raw_params.is_empty()
+    }
+}
+
+fn extract_doc_comment(attrs: &[Attribute]) -> Option<String> {
+    let mut lines = Vec::new();
+    for attr in attrs {
+        if !attr.path().is_ident("doc") {
+            continue;
+        }
+        if let Meta::NameValue(nv) = &attr.meta
+            && let Expr::Lit(expr_lit) = ungroup_expr(&nv.value)
+            && let Lit::Str(lit) = &expr_lit.lit
+        {
+            let value = lit.value();
+            for line in value.split('\n') {
+                let trimmed = line.strip_prefix(' ').unwrap_or(line).trim_end();
+                lines.push(trimmed.to_string());
+            }
+        }
+    }
+    while lines.first().is_some_and(|l| l.is_empty()) {
+        lines.remove(0);
+    }
+    while lines.last().is_some_and(|l| l.is_empty()) {
+        lines.pop();
+    }
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
+fn parse_number_option(expression: &Expr, message: &str) -> syn::Result<f64> {
+    let (neg, inner) = match ungroup_expr(expression) {
+        Expr::Unary(unary) if matches!(unary.op, syn::UnOp::Neg(_)) => {
+            (true, ungroup_expr(&unary.expr))
+        }
+        other => (false, other),
+    };
+    let val = match inner {
+        Expr::Lit(expr_lit) => match &expr_lit.lit {
+            Lit::Float(lit) => lit.base10_parse::<f64>()?,
+            Lit::Int(lit) => lit.base10_parse::<f64>()?,
+            _ => return Err(syn::Error::new_spanned(expression, message)),
+        },
+        _ => return Err(syn::Error::new_spanned(expression, message)),
+    };
+    let signed = if neg { -val } else { val };
+    if !signed.is_finite() {
+        return Err(syn::Error::new_spanned(
+            expression,
+            "numeric metadata option must be finite",
+        ));
+    }
+    Ok(signed)
+}
+
+fn parse_i32_option(expression: &Expr, message: &str) -> syn::Result<i32> {
+    let (neg, inner) = match ungroup_expr(expression) {
+        Expr::Unary(unary) if matches!(unary.op, syn::UnOp::Neg(_)) => {
+            (true, ungroup_expr(&unary.expr))
+        }
+        other => (false, other),
+    };
+    match inner {
+        Expr::Lit(expr_lit) => match &expr_lit.lit {
+            Lit::Int(lit) => {
+                let raw = lit.base10_parse::<i64>()?;
+                let signed = if neg { -raw } else { raw };
+                i32::try_from(signed).map_err(|_| syn::Error::new_spanned(expression, message))
+            }
+            _ => Err(syn::Error::new_spanned(expression, message)),
+        },
+        _ => Err(syn::Error::new_spanned(expression, message)),
+    }
+}
+
+fn parse_const_lit(expression: &Expr, message: &str) -> syn::Result<ConstLit> {
+    match ungroup_expr(expression) {
+        Expr::Unary(unary) if matches!(unary.op, syn::UnOp::Neg(_)) => {
+            match ungroup_expr(&unary.expr) {
+                Expr::Lit(expr_lit) => match &expr_lit.lit {
+                    Lit::Int(lit) => {
+                        let raw = lit.base10_parse::<i128>()?;
+                        let neg = -raw;
+                        let val = i64::try_from(neg)
+                            .map_err(|_| syn::Error::new_spanned(expression, message))?;
+                        Ok(ConstLit::Int(val))
+                    }
+                    Lit::Float(lit) => {
+                        let val = -lit.base10_parse::<f64>()?;
+                        if !val.is_finite() {
+                            return Err(syn::Error::new_spanned(expression, message));
+                        }
+                        Ok(ConstLit::Float(val))
+                    }
+                    _ => Err(syn::Error::new_spanned(expression, message)),
+                },
+                _ => Err(syn::Error::new_spanned(expression, message)),
+            }
+        }
+        Expr::Lit(expr_lit) => match &expr_lit.lit {
+            Lit::Bool(lit) => Ok(ConstLit::Bool(lit.value)),
+            Lit::Int(lit) => match lit.base10_parse::<i64>() {
+                Ok(v) => Ok(ConstLit::Int(v)),
+                Err(_) => Ok(ConstLit::UInt(lit.base10_parse::<u64>()?)),
+            },
+            Lit::Float(lit) => {
+                let val = lit.base10_parse::<f64>()?;
+                if !val.is_finite() {
+                    return Err(syn::Error::new_spanned(expression, message));
+                }
+                Ok(ConstLit::Float(val))
+            }
+            Lit::Str(lit) => Ok(ConstLit::String(lit.value())),
+            _ => Err(syn::Error::new_spanned(expression, message)),
+        },
+        _ => Err(syn::Error::new_spanned(expression, message)),
+    }
+}
+
+fn parse_fluent_list(list: &syn::MetaList) -> syn::Result<FluentOptions> {
+    let metas = list.parse_args_with(Punctuated::<Meta, Comma>::parse_terminated)?;
+    let mut fluent = FluentOptions::default();
+    for meta in metas {
+        match meta {
+            Meta::Path(path) if path.is_ident("repeatable") => fluent.repeatable = true,
+            Meta::NameValue(nv) if nv.path.is_ident("repeatable") => {
+                let Expr::Lit(expr_lit) = ungroup_expr(&nv.value) else {
+                    return Err(syn::Error::new_spanned(nv.value, "repeatable requires a bool"));
+                };
+                let Lit::Bool(b) = &expr_lit.lit else {
+                    return Err(syn::Error::new_spanned(nv.value, "repeatable requires a bool"));
+                };
+                fluent.repeatable = b.value;
+            }
+            Meta::NameValue(nv) if nv.path.is_ident("group") => {
+                fluent.group =
+                    Some(string_option(&nv.value, "fluent group requires a string")?.value());
+            }
+            Meta::NameValue(nv) if nv.path.is_ident("order") => {
+                fluent.order = Some(parse_i32_option(
+                    &nv.value,
+                    "fluent order requires an integer",
+                )?);
+            }
+            other => {
+                return Err(syn::Error::new_spanned(
+                    other,
+                    "unknown fluent(...) option; expected group, repeatable, or order",
+                ));
+            }
+        }
+    }
+    Ok(fluent)
+}
+
+fn parse_range_list(list: &syn::MetaList) -> syn::Result<RangeOptions> {
+    let args = list.parse_args_with(Punctuated::<Expr, Comma>::parse_terminated)?;
+    let mut min_opt = None::<f64>;
+    let mut max_opt = None::<f64>;
+    let mut step = None::<f64>;
+    let mut soft_min = None::<f64>;
+    let mut soft_max = None::<f64>;
+    let mut unit = None::<String>;
+    let mut decimals = None::<u8>;
+    let mut saw_named = false;
+
+    for (idx, expr) in args.iter().enumerate() {
+        if let Expr::Assign(assign) = expr {
+            saw_named = true;
+            let Expr::Path(key_path) = assign.left.as_ref() else {
+                return Err(syn::Error::new_spanned(&assign.left, "expected range option name"));
+            };
+            let Some(ident) = key_path.path.get_ident() else {
+                return Err(syn::Error::new_spanned(&assign.left, "expected range option name"));
+            };
+            match ident.to_string().as_str() {
+                "min" => min_opt = Some(parse_number_option(&assign.right, "min requires a number")?),
+                "max" => max_opt = Some(parse_number_option(&assign.right, "max requires a number")?),
+                "step" => step = Some(parse_number_option(&assign.right, "step requires a number")?),
+                "soft_min" => {
+                    soft_min = Some(parse_number_option(
+                        &assign.right,
+                        "soft_min requires a number",
+                    )?)
+                }
+                "soft_max" => {
+                    soft_max = Some(parse_number_option(
+                        &assign.right,
+                        "soft_max requires a number",
+                    )?)
+                }
+                "unit" => {
+                    unit = Some(string_option(&assign.right, "unit requires a string")?.value())
+                }
+                "decimals" => {
+                    let raw = parse_i32_option(&assign.right, "decimals requires a u8 integer")?;
+                    decimals = Some(u8::try_from(raw).map_err(|_| {
+                        syn::Error::new_spanned(&assign.right, "decimals must be in 0..=255")
+                    })?);
+                }
+                _ => {
+                    return Err(syn::Error::new_spanned(
+                        ident,
+                        "unknown range(...) option; expected min, max, step, soft_min, soft_max, unit, or decimals",
+                    ));
+                }
+            }
+        } else {
+            if saw_named {
+                return Err(syn::Error::new_spanned(
+                    expr,
+                    "positional range bounds must precede named range options",
+                ));
+            }
+            let val = parse_number_option(expr, "range bound requires a number")?;
+            match idx {
+                0 => min_opt = Some(val),
+                1 => max_opt = Some(val),
+                _ => {
+                    return Err(syn::Error::new_spanned(
+                        expr,
+                        "range(...) accepts at most 2 positional bounds (min, max)",
+                    ));
+                }
+            }
+        }
+    }
+
+    let (Some(min), Some(max)) = (min_opt, max_opt) else {
+        return Err(syn::Error::new_spanned(
+            list,
+            "range(...) requires both min and max bounds",
+        ));
+    };
+    if min > max {
+        return Err(syn::Error::new_spanned(
+            list,
+            "range(...) requires min <= max",
+        ));
+    }
+    if let Some(s) = step
+        && s <= 0.0
+    {
+        return Err(syn::Error::new_spanned(
+            list,
+            "range(...) requires step > 0",
+        ));
+    }
+    if let (Some(smin), Some(smax)) = (soft_min, soft_max)
+        && smin > smax
+    {
+        return Err(syn::Error::new_spanned(
+            list,
+            "range(...) requires soft_min <= soft_max",
+        ));
+    }
+    if let Some(smin) = soft_min
+        && (smin < min || smin > max)
+    {
+        return Err(syn::Error::new_spanned(
+            list,
+            "range(...) requires soft_min within [min, max]",
+        ));
+    }
+    if let Some(smax) = soft_max
+        && (smax < min || smax > max)
+    {
+        return Err(syn::Error::new_spanned(
+            list,
+            "range(...) requires soft_max within [min, max]",
+        ));
+    }
+    Ok(RangeOptions {
+        min,
+        max,
+        step,
+        soft_min,
+        soft_max,
+        unit,
+        decimals,
+    })
+}
+
+fn take_param_authoring_options(attrs: &mut Vec<Attribute>) -> syn::Result<ParamAuthoringOptions> {
+    let mut out = ParamAuthoringOptions::default();
+    for attr in attrs.iter().filter(|a| a.path().is_ident("hks")) {
+        let metas = attr.parse_args_with(Punctuated::<Meta, Comma>::parse_terminated)?;
+        for meta in metas {
+            match meta {
+                Meta::List(list) if list.path.is_ident("range") => {
+                    out.range = Some(parse_range_list(&list)?);
+                }
+                Meta::NameValue(nv) => {
+                    let Some(key) = nv.path.get_ident().map(ToString::to_string) else {
+                        return Err(syn::Error::new_spanned(nv.path, "invalid HKS parameter option"));
+                    };
+                    match key.as_str() {
+                        "default" => {
+                            out.default_value = Some(parse_const_lit(
+                                &nv.value,
+                                "parameter default requires a constant literal",
+                            )?);
+                        }
+                        "seed" => {
+                            out.suggested_seed = Some(parse_const_lit(
+                                &nv.value,
+                                "parameter seed requires a constant literal",
+                            )?);
+                        }
+                        "name" | "external_label" => {
+                            out.external_label = Some(
+                                string_option(&nv.value, "external_label requires a string")?
+                                    .value(),
+                            );
+                        }
+                        "label" => {
+                            out.display_label =
+                                Some(string_option(&nv.value, "label requires a string")?.value());
+                        }
+                        "doc" => {
+                            out.doc =
+                                Some(string_option(&nv.value, "doc requires a string")?.value());
+                        }
+                        "group" => {
+                            out.group =
+                                Some(string_option(&nv.value, "group requires a string")?.value());
+                        }
+                        "placeholder" => {
+                            out.placeholder = Some(
+                                string_option(&nv.value, "placeholder requires a string")?.value(),
+                            );
+                        }
+                        "subtype" => {
+                            out.subtype = Some(
+                                string_option(&nv.value, "subtype requires a string")?.value(),
+                            );
+                        }
+                        "asset" => {
+                            out.asset_kind =
+                                Some(string_option(&nv.value, "asset requires a string")?.value());
+                        }
+                        "role" => {
+                            out.role =
+                                Some(string_option(&nv.value, "role requires a string")?.value());
+                        }
+                        _ => {
+                            return Err(syn::Error::new_spanned(
+                                nv.path,
+                                "unknown HKS parameter option",
+                            ));
+                        }
+                    }
+                }
+                other => {
+                    return Err(syn::Error::new_spanned(
+                        other,
+                        "invalid HKS parameter option",
+                    ));
+                }
+            }
+        }
+    }
+    attrs.retain(|a| !a.path().is_ident("hks"));
+    Ok(out)
+}
+
+fn is_option_type(ty: &Type) -> bool {
+    let Type::Path(type_path) = ty else {
+        return false;
+    };
+    type_path
+        .path
+        .segments
+        .last()
+        .is_some_and(|seg| {
+            seg.ident == "Option"
+                && matches!(seg.arguments, syn::PathArguments::AngleBracketed(_))
+        })
+}
+
+fn extract_param_rust_ident(pat: &Pat, fallback_index: usize) -> String {
+    match pat {
+        Pat::Ident(pat_ident) => {
+            let raw = pat_ident.ident.to_string();
+            raw.strip_prefix("r#").unwrap_or(&raw).to_string()
+        }
+        _ => format!("arg_{fallback_index}"),
+    }
+}
+
+fn emit_opt_string(value: &Option<String>) -> proc_macro2::TokenStream {
+    match value {
+        Some(v) => quote!(Some(#v.to_string())),
+        None => quote!(None),
+    }
+}
+
+fn emit_opt_float(value: Option<f64>) -> proc_macro2::TokenStream {
+    match value {
+        Some(v) => quote!(Some(::hiraku_script::AuthoringFloat(#v))),
+        None => quote!(None),
+    }
+}
+
+fn emit_param_authoring_meta(
+    rust_ident: &str,
+    is_option: bool,
+    opts: &ParamAuthoringOptions,
+) -> proc_macro2::TokenStream {
+    let mut expr = quote!(
+        ::hiraku_script::NativeParamAuthoringMeta::from_rust_ident(#rust_ident)
+            .with_is_option(#is_option)
+    );
+    if let Some(ext) = &opts.external_label {
+        expr = quote!(#expr.with_external_label(#ext));
+    }
+    if let Some(disp) = &opts.display_label {
+        expr = quote!(#expr.with_display_label(#disp));
+    }
+    if let Some(def) = &opts.default_value {
+        let tok = def.to_tokens();
+        expr = quote!(#expr.with_default(#tok));
+    }
+    if let Some(seed) = &opts.suggested_seed {
+        let tok = seed.to_tokens();
+        expr = quote!(#expr.with_seed(#tok));
+    }
+    if let Some(doc) = &opts.doc {
+        expr = quote!(#expr.with_doc(#doc));
+    }
+    if let Some(group) = &opts.group {
+        expr = quote!(#expr.with_group(#group));
+    }
+    if let Some(ph) = &opts.placeholder {
+        expr = quote!(#expr.with_placeholder(#ph));
+    }
+    if let Some(sub) = &opts.subtype {
+        expr = quote!(#expr.with_subtype(#sub));
+    }
+    if let Some(asset) = &opts.asset_kind {
+        expr = quote!(#expr.with_asset_kind(#asset));
+    }
+    if let Some(role) = &opts.role {
+        expr = quote!(#expr.with_role(#role));
+    }
+    if let Some(range) = &opts.range {
+        let min = range.min;
+        let max = range.max;
+        let step = emit_opt_float(range.step);
+        let soft_min = emit_opt_float(range.soft_min);
+        let soft_max = emit_opt_float(range.soft_max);
+        let unit = emit_opt_string(&range.unit);
+        let decimals = match range.decimals {
+            Some(d) => quote!(Some(#d)),
+            None => quote!(None),
+        };
+        expr = quote!(
+            #expr.with_range(::hiraku_script::NativeRangeMeta {
+                min: ::hiraku_script::AuthoringFloat(#min),
+                max: ::hiraku_script::AuthoringFloat(#max),
+                step: #step,
+                soft_min: #soft_min,
+                soft_max: #soft_max,
+                unit: #unit,
+                decimals: #decimals,
+            })
+        );
+    }
+    expr
+}
+
+fn emit_native_authoring_meta(
+    doc: &Option<String>,
+    options: &FunctionOptions,
+    fallback_category: Option<&str>,
+    param_tokens: &[proc_macro2::TokenStream],
+) -> proc_macro2::TokenStream {
+    let doc_tok = emit_opt_string(doc);
+    let label_tok = emit_opt_string(&options.display_label);
+    let cat_owned = options
+        .category
+        .clone()
+        .or_else(|| fallback_category.map(str::to_owned));
+    let cat_tok = emit_opt_string(&cat_owned);
+    let icon_tok = emit_opt_string(&options.icon);
+    let role_tok = emit_opt_string(&options.role);
+    let preview_tok = emit_opt_string(&options.preview);
+    let fluent_tok = match &options.fluent {
+        Some(f) => {
+            let group = emit_opt_string(&f.group);
+            let repeatable = f.repeatable;
+            let order = match f.order {
+                Some(o) => quote!(Some(#o)),
+                None => quote!(None),
+            };
+            quote!(Some(::hiraku_script::NativeFluentMeta {
+                group: #group,
+                repeatable: #repeatable,
+                order: #order,
+            }))
+        }
+        None => quote!(None),
+    };
+    quote!(::hiraku_script::NativeAuthoringMeta {
+        doc: #doc_tok,
+        display_label: #label_tok,
+        category: #cat_tok,
+        icon: #icon_tok,
+        role: #role_tok,
+        preview: #preview_tok,
+        fluent: #fluent_tok,
+        parameters: vec![ #( #param_tokens ),* ],
+        overload_parameters: Vec::new(),
+    })
 }
 
 fn expand_module(
@@ -308,6 +895,20 @@ fn parse_function_options(attribute: &Attribute) -> syn::Result<FunctionOptions>
                 options.statement_commit = true;
             }
             Meta::Path(path) if path.is_ident("receiver") => options.receiver = Some(String::new()),
+            Meta::Path(path) if path.is_ident("fluent") => {
+                options.fluent = Some(FluentOptions::default());
+            }
+            Meta::List(list) if list.path.is_ident("fluent") => {
+                options.fluent = Some(parse_fluent_list(&list)?);
+            }
+            Meta::List(list) if list.path.is_ident("params") => {
+                let exprs = list.parse_args_with(Punctuated::<Expr, Comma>::parse_terminated)?;
+                for expr in exprs {
+                    options
+                        .raw_params
+                        .push(string_option(&expr, "params(...) requires string literals")?.value());
+                }
+            }
             Meta::NameValue(value) => {
                 let Some(key) = value.path.get_ident().map(ToString::to_string) else {
                     return Err(syn::Error::new_spanned(value.path, "invalid HKS option"));
@@ -327,6 +928,11 @@ fn parse_function_options(attribute: &Attribute) -> syn::Result<FunctionOptions>
                     "result" => options.result = Some(value.value()),
                     "selector" => options.selector = Some(value.value()),
                     "operator" => options.operator = Some(value.value()),
+                    "label" => options.display_label = Some(value.value()),
+                    "category" | "group" => options.category = Some(value.value()),
+                    "icon" => options.icon = Some(value.value()),
+                    "role" => options.role = Some(value.value()),
+                    "preview" => options.preview = Some(value.value()),
                     _ => return Err(syn::Error::new_spanned(value, "unknown HKS option")),
                 }
             }
@@ -368,11 +974,12 @@ fn function_context_type(signature: &syn::Signature) -> syn::Result<Type> {
 }
 
 fn register_module_function(
-    function: &syn::ItemFn,
+    function: &mut syn::ItemFn,
     options: &FunctionOptions,
     namespace: Option<&str>,
     effect: &syn::Ident,
 ) -> syn::Result<proc_macro2::TokenStream> {
+    let doc = extract_doc_comment(&function.attrs);
     let rust_name = &function.sig.ident;
     let rust_name_string = rust_name.to_string();
     let public_name = options.name.clone().unwrap_or_else(|| {
@@ -385,6 +992,11 @@ fn register_module_function(
     let effect = quote!(::hiraku_script::NativeEffect::#effect);
     let replay = replay_override(options);
     if options.raw {
+        for input in &mut function.sig.inputs {
+            if let FnArg::Typed(pat_type) = input {
+                let _ = take_param_authoring_options(&mut pat_type.attrs)?;
+            }
+        }
         let registration = if let Some(operator) = &options.operator {
             quote!(registry.register_operator_raw_fn(#operator, #effect, #rust_name)?)
         } else if let Some(selector) = options.selector.as_deref().or_else(|| {
@@ -398,33 +1010,71 @@ fn register_module_function(
         } else {
             quote!(registry.register_raw_fn(#public_name, #effect, #rust_name)?)
         };
+        let authoring = if doc.is_some() || options.has_authoring_options() {
+            let raw_param_tokens = options
+                .raw_params
+                .iter()
+                .map(|ident| {
+                    emit_param_authoring_meta(ident, false, &ParamAuthoringOptions::default())
+                })
+                .collect::<Vec<_>>();
+            let meta_expr = emit_native_authoring_meta(&doc, options, namespace, &raw_param_tokens);
+            quote!(registry.set_authoring_metadata(builtin, #meta_expr)?;)
+        } else {
+            proc_macro2::TokenStream::new()
+        };
         return Ok(quote! {
             let builtin = #registration;
+            #authoring
             #replay
         });
     }
 
-    let script_arguments = function.sig.inputs.iter().skip(1).collect::<Vec<_>>();
     let receiver_count = usize::from(options.receiver.is_some());
-    if script_arguments.len() < receiver_count {
+    if function.sig.inputs.len().saturating_sub(1) < receiver_count {
         return Err(syn::Error::new_spanned(
             &function.sig,
             "missing HKS receiver parameter",
         ));
     }
-    let parameters = script_arguments
-        .iter()
-        .skip(receiver_count)
-        .map(|argument| match argument {
-            FnArg::Typed(argument) => module_script_type(&argument.ty, None),
-            FnArg::Receiver(receiver) => {
-                Err(syn::Error::new_spanned(receiver, "self is unsupported"))
+    if let Some(FnArg::Typed(ctx_arg)) = function.sig.inputs.first_mut() {
+        let _ = take_param_authoring_options(&mut ctx_arg.attrs)?;
+    }
+    if receiver_count == 1
+        && let Some(FnArg::Typed(recv_arg)) = function.sig.inputs.iter_mut().nth(1)
+    {
+        let _ = take_param_authoring_options(&mut recv_arg.attrs)?;
+    }
+
+    let mut parameters = Vec::new();
+    let mut param_authoring_tokens = Vec::new();
+    for (param_idx, argument) in function
+        .sig
+        .inputs
+        .iter_mut()
+        .skip(1 + receiver_count)
+        .enumerate()
+    {
+        match argument {
+            FnArg::Typed(argument) => {
+                let param_opts = take_param_authoring_options(&mut argument.attrs)?;
+                let rust_ident = extract_param_rust_ident(&argument.pat, param_idx);
+                let is_opt = is_option_type(&argument.ty);
+                parameters.push(module_script_type(&argument.ty, None)?);
+                param_authoring_tokens.push(emit_param_authoring_meta(
+                    &rust_ident,
+                    is_opt,
+                    &param_opts,
+                ));
             }
-        })
-        .collect::<syn::Result<Vec<_>>>()?;
+            FnArg::Receiver(receiver) => {
+                return Err(syn::Error::new_spanned(receiver, "self is unsupported"));
+            }
+        }
+    }
     let receiver = if let Some(name) = &options.receiver {
         let receiver = if name.is_empty() {
-            let FnArg::Typed(argument) = script_arguments[0] else {
+            let Some(FnArg::Typed(argument)) = function.sig.inputs.iter().nth(1) else {
                 unreachable!();
             };
             module_script_type(&argument.ty, None)?
@@ -453,6 +1103,7 @@ fn register_module_function(
     let commit = options.statement_commit.then(|| quote! {
         registry.set_statement_commit(builtin)?;
     });
+    let meta_expr = emit_native_authoring_meta(&doc, options, namespace, &param_authoring_tokens);
     Ok(quote! {
         let builtin = #registration;
         let signature = ::hiraku_script::FunctionSignature {
@@ -463,6 +1114,7 @@ fn register_module_function(
             auto_bounds: Vec::new(),
         };
         registry.set_signature(builtin, signature)?;
+        registry.set_authoring_metadata(builtin, #meta_expr)?;
         #replay
         #commit
     })
@@ -567,7 +1219,7 @@ pub fn hks_define(input: TokenStream) -> TokenStream {
 }
 
 fn expand(mut item: ItemEnum, implementation: &mut ItemImpl) -> syn::Result<proc_macro2::TokenStream> {
-    let defaults = take_effect_options(&mut item.attrs)?;
+    let defaults = take_effect_options(&mut item.attrs, false)?;
     if defaults.replay.is_some() {
         return Err(syn::Error::new_spanned(
             &item.ident, "declare replay overrides on individual methods, not the enum",
@@ -604,9 +1256,16 @@ fn expand(mut item: ItemEnum, implementation: &mut ItemImpl) -> syn::Result<proc
             continue;
         };
         let getter = take_marker(&mut method.attrs, "getter");
-        let options = take_effect_options(&mut method.attrs)?;
+        let options = take_effect_options(&mut method.attrs, true)?;
         let effect = declared_effect(&options, defaults.effect.as_ref(), &method.sig)?;
-        registrations.push(register_method(type_name, method, getter, effect, &options)?);
+        registrations.push(register_method(
+            type_name,
+            method,
+            getter,
+            effect,
+            &options,
+            defaults.category.as_deref(),
+        )?);
     }
 
     Ok(quote! {
@@ -688,16 +1347,31 @@ fn take_marker(attributes: &mut Vec<Attribute>, name: &str) -> bool {
     found
 }
 
-fn take_effect_options(attributes: &mut Vec<Attribute>) -> syn::Result<FunctionOptions> {
+fn take_effect_options(
+    attributes: &mut Vec<Attribute>,
+    allow_method_authoring: bool,
+) -> syn::Result<FunctionOptions> {
     let mut options = None;
     for attribute in attributes.iter().filter(|attribute| attribute.path().is_ident("hks")) {
         if options.is_some() {
             return Err(syn::Error::new_spanned(attribute, "duplicate #[hks] declaration"));
         }
         let parsed = parse_function_options(attribute)?;
-        if parsed.name.is_some() || parsed.receiver.is_some() || parsed.result.is_some()
-            || parsed.selector.is_some() || parsed.operator.is_some() || parsed.raw || parsed.statement_commit
-        {
+        let has_disallowed_routing = parsed.name.is_some()
+            || parsed.receiver.is_some()
+            || parsed.result.is_some()
+            || parsed.selector.is_some()
+            || parsed.operator.is_some()
+            || parsed.raw
+            || parsed.statement_commit
+            || !parsed.raw_params.is_empty();
+        let has_disallowed_enum_meta = !allow_method_authoring
+            && (parsed.display_label.is_some()
+                || parsed.icon.is_some()
+                || parsed.role.is_some()
+                || parsed.preview.is_some()
+                || parsed.fluent.is_some());
+        if has_disallowed_routing || has_disallowed_enum_meta {
             return Err(syn::Error::new_spanned(attribute, "expected effect or replay option"));
         }
         options = Some(parsed);
@@ -708,10 +1382,11 @@ fn take_effect_options(attributes: &mut Vec<Attribute>) -> syn::Result<FunctionO
 
 fn register_method(
     type_name: &syn::Ident,
-    method: &ImplItemFn,
+    method: &mut ImplItemFn,
     getter: bool,
     effect: &syn::Ident,
     options: &FunctionOptions,
+    default_category: Option<&str>,
 ) -> syn::Result<proc_macro2::TokenStream> {
     if method.sig.receiver().is_some() {
         return Err(syn::Error::new_spanned(
@@ -726,16 +1401,19 @@ fn register_method(
         ));
     };
     let fallible = registered_return_is_fallible(type_name, result)?;
+    let doc = extract_doc_comment(&method.attrs);
 
     let method_name = &method.sig.ident;
     let public_name = method_name.to_string();
     let mut parameter_types = Vec::new();
+    let mut param_authoring_tokens = Vec::new();
     let mut conversions = Vec::new();
     let mut arguments = Vec::new();
-    for (index, argument) in method.sig.inputs.iter().enumerate() {
+    for (index, argument) in method.sig.inputs.iter_mut().enumerate() {
         let FnArg::Typed(argument) = argument else {
             unreachable!();
         };
+        let param_opts = take_param_authoring_options(&mut argument.attrs)?;
         let Pat::Ident(pattern) = argument.pat.as_ref() else {
             return Err(syn::Error::new_spanned(
                 &argument.pat,
@@ -743,9 +1421,12 @@ fn register_method(
             ));
         };
         let name = &pattern.ident;
+        let rust_ident = extract_param_rust_ident(&argument.pat, index);
+        let is_opt = is_option_type(&argument.ty);
         let value = format_ident!("value_{index}");
         let ty = &argument.ty;
         parameter_types.push(module_script_type(ty, None)?);
+        param_authoring_tokens.push(emit_param_authoring_meta(&rust_ident, is_opt, &param_opts));
         conversions.push(quote! {
             let #value = call.arguments.get(#index).ok_or(
                 ::hiraku_script::native::NativeError::Arity {
@@ -779,6 +1460,8 @@ fn register_method(
     };
 
     let replay = replay_override(options);
+    let fallback_cat = default_category.or(Some(&public_name)).and(default_category);
+    let meta_expr = emit_native_authoring_meta(&doc, options, fallback_cat, &param_authoring_tokens);
     Ok(quote! {
         let signature = ::hiraku_script::FunctionSignature {
             receiver: None,
@@ -809,6 +1492,7 @@ fn register_method(
                 ))
             },
         )?;
+        registry.set_authoring_metadata(builtin, #meta_expr)?;
         #replay
     })
 }

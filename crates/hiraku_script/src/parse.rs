@@ -761,6 +761,12 @@ struct PendingInfix {
     left: Operand,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RecordParseContext {
+    NominalStructDeclaration,
+    StructuralType,
+}
+
 enum Postfix {
     Record,
     Member {
@@ -1046,20 +1052,24 @@ impl Parser {
         }
     }
 
-    fn parse_attributed_statement(&mut self) -> Stmt {
+    fn parse_attribute_list(&mut self, allow_semicolons: bool) -> Vec<Attribute> {
         let mut attributes = Vec::new();
         while self.at_attribute() {
+            if !self.enter_syntax(1, 0) {
+                break;
+            }
             let start = self.advance().span;
             let colon = self.advance().span;
             let token = self.advance();
+            let name_span = token.span;
             let name = match token.kind {
                 TokenKind::Ident(name) => {
-                    if token.span.start != colon.end {
+                    if name_span.start != colon.end {
                         self.errors.push(ParseError {
                             kind: ParseErrorKind::Syntax,
                             message: "whitespace is not allowed between `@:` and attribute name"
                                 .to_string(),
-                            span: Span::join(&start, &token.span),
+                            span: Span::join(&start, &name_span),
                         });
                     }
                     name
@@ -1068,7 +1078,7 @@ impl Parser {
                     self.errors.push(ParseError {
                         kind: ParseErrorKind::Syntax,
                         message: "expected attribute name after `@:`".to_string(),
-                        span: token.span,
+                        span: name_span,
                     });
                     "<error>".to_string()
                 }
@@ -1079,24 +1089,52 @@ impl Parser {
                     message:
                         "@:getter has been removed; declare a var property with get() or get(self)"
                             .into(),
-                    span: token.span,
+                    span: name_span,
                 });
             }
+            let (arguments, end_span) = if self.at(TokenKind::LParen) {
+                let lparen_span = self.current().span;
+                if lparen_span.start != name_span.end {
+                    self.errors.push(ParseError {
+                        kind: ParseErrorKind::Syntax,
+                        message: "attribute arguments require tight parentheses `@:name(...)` without whitespace before `(`"
+                            .to_string(),
+                        span: lparen_span,
+                    });
+                }
+                let args = self.parse_arguments();
+                (args, self.previous().span)
+            } else {
+                (Vec::new(), name_span)
+            };
             self.charge_syntax(1);
+            self.leave_syntax();
             attributes.push(Attribute {
                 name,
-                span: Span::join(&start, &token.span),
+                name_span,
+                arguments,
+                span: Span::join(&start, &end_span),
             });
-            self.skip_separators();
+            if allow_semicolons {
+                self.skip_separators();
+            } else {
+                self.skip_newlines();
+            }
         }
+        attributes
+    }
+
+    fn parse_attributed_statement(&mut self) -> Stmt {
+        let attributes = self.parse_attribute_list(true);
 
         let mut statement = self.parse_statement();
         match &mut statement {
             Stmt::Function { attributes: target, .. }
-            | Stmt::Struct { attributes: target, .. } => *target = attributes,
+            | Stmt::Struct { attributes: target, .. }
+            | Stmt::Enum { attributes: target, .. } => *target = attributes,
             _ => self.errors.push(ParseError {
                 kind: ParseErrorKind::Syntax,
-                message: "attributes are currently supported only on functions and structs".to_string(),
+                message: "attributes are supported only on functions, structs, enums, enum variants, parameters, and struct fields".to_string(),
                 span: attributes
                     .first()
                     .map(|attribute| attribute.span)
@@ -1152,6 +1190,7 @@ impl Parser {
             if !self.enter_syntax(1, 0) {
                 break;
             }
+            let attributes = self.parse_attribute_list(false);
             self.charge_syntax(1);
             let parameter_start = self.current().span.clone();
             let name = match self.advance().kind {
@@ -1167,14 +1206,23 @@ impl Parser {
             } else {
                 None
             };
-            let end = ty
+            let default = if self.at(TokenKind::Equal) {
+                self.advance();
+                Some(self.parse_expression())
+            } else {
+                None
+            };
+            let end = default
                 .as_ref()
-                .map(|ty| ty.span.clone())
+                .map(|expr| expr.span.clone())
+                .or_else(|| ty.as_ref().map(|ty| ty.span.clone()))
                 .unwrap_or_else(|| parameter_start.clone());
             self.leave_syntax();
             parameters.push(FunctionParameter {
+                attributes,
                 name,
                 ty,
+                default,
                 span: Span::join(&parameter_start, &end),
             });
             self.skip_newlines();
@@ -1244,6 +1292,30 @@ impl Parser {
                 methods.push(method);
             } else if matches!(&self.current().kind, TokenKind::Ident(name) if name == "type") {
                 methods.push(self.parse_type_alias());
+            } else if self.at_attribute() {
+                let attributes = self.parse_attribute_list(false);
+                if matches!(&self.current().kind, TokenKind::Ident(name) if name == "fn") {
+                    if !self.enter_syntax(1, 0) {
+                        break;
+                    }
+                    let mut method = self.parse_function_declaration(false, false);
+                    if let Stmt::Function {
+                        attributes: target, ..
+                    } = &mut method
+                    {
+                        *target = attributes;
+                    }
+                    methods.push(method);
+                    self.leave_syntax();
+                } else {
+                    self.errors.push(ParseError {
+                        kind: ParseErrorKind::Syntax,
+                        message: "protocol attributes must annotate a function signature".into(),
+                        span: attributes
+                            .first()
+                            .map_or(self.current().span, |attr| attr.span),
+                    });
+                }
             } else if matches!(&self.current().kind, TokenKind::Ident(name) if name == "fn") {
                 methods.push(self.parse_function(false));
             } else if matches!(&self.current().kind, TokenKind::Ident(name) if name == "global") {
@@ -1322,6 +1394,30 @@ impl Parser {
                         associated_type_spans.push(assoc_token.span);
                     }
                     _ => self.error_here("expected associated type name"),
+                }
+            } else if self.at_attribute() {
+                let attributes = self.parse_attribute_list(false);
+                if matches!(&self.current().kind, TokenKind::Ident(name) if name == "fn") {
+                    if !self.enter_syntax(1, 0) {
+                        break;
+                    }
+                    let mut method = self.parse_function_declaration(false, false);
+                    if let Stmt::Function {
+                        attributes: target, ..
+                    } = &mut method
+                    {
+                        *target = attributes;
+                    }
+                    methods.push(method);
+                    self.leave_syntax();
+                } else {
+                    self.errors.push(ParseError {
+                        kind: ParseErrorKind::Syntax,
+                        message: "protocol attributes must annotate a function signature".into(),
+                        span: attributes
+                            .first()
+                            .map_or(self.current().span, |attr| attr.span),
+                    });
                 }
             } else if matches!(&self.current().kind, TokenKind::Ident(name) if name == "fn") {
                 if !self.enter_syntax(1, 0) {
@@ -1617,6 +1713,7 @@ impl Parser {
             if !self.enter_syntax(1, 0) {
                 break;
             }
+            let variant_attributes = self.parse_attribute_list(false);
             self.charge_syntax(1);
             let token = self.advance();
             let name = match token.kind {
@@ -1627,6 +1724,7 @@ impl Parser {
                 }
             };
             let mut fields = Vec::new();
+            let mut end_span = token.span;
             if self.at(TokenKind::LParen) {
                 self.advance();
                 self.skip_newlines();
@@ -1639,7 +1737,9 @@ impl Parser {
                     self.advance();
                     self.skip_newlines();
                 }
-                self.expect(TokenKind::RParen, "expected `)` after variant payload");
+                end_span = self
+                    .expect(TokenKind::RParen, "expected `)` after variant payload")
+                    .span;
             }
             if variants
                 .iter()
@@ -1649,9 +1749,10 @@ impl Parser {
             }
             self.leave_syntax();
             variants.push(crate::ast::EnumVariant {
+                attributes: variant_attributes,
                 name,
                 fields,
-                span: Span::join(&token.span, &self.current().span),
+                span: Span::join(&token.span, &end_span),
             });
             self.skip_newlines();
             if self.at(TokenKind::Comma) {
@@ -1668,6 +1769,7 @@ impl Parser {
             self.error_here("enum requires at least one variant");
         }
         Stmt::Enum {
+            attributes: Vec::new(),
             exported: false,
             name,
             type_parameters,
@@ -1689,7 +1791,7 @@ impl Parser {
         let type_parameters = self.parse_type_parameter_names();
         self.skip_newlines();
         self.expect(TokenKind::LBrace, "expected `{` after struct name");
-        let ty = self.parse_record_type_contents(start);
+        let ty = self.parse_record_type_contents(start, RecordParseContext::NominalStructDeclaration);
         let span = ty.span;
         Stmt::Struct {
             attributes: Vec::new(),
@@ -1702,25 +1804,45 @@ impl Parser {
     }
 
     #[inline(always)]
-    fn parse_record_type_contents(&mut self, start: Span) -> TypeExpr {
+    fn parse_record_type_contents(&mut self, start: Span, context: RecordParseContext) -> TypeExpr {
         if !self.enter_syntax(1, 0) {
             return TypeExpr {
                 kind: TypeExprKind::Unit,
                 span: self.current().span,
             };
         }
-        let result = self.parse_record_type_contents_budgeted(start);
+        let result = self.parse_record_type_contents_budgeted(start, context);
         self.leave_syntax();
         result
     }
 
-    fn parse_record_type_contents_budgeted(&mut self, start: Span) -> TypeExpr {
+    fn parse_record_type_contents_budgeted(
+        &mut self,
+        start: Span,
+        context: RecordParseContext,
+    ) -> TypeExpr {
         let mut fields = Vec::new();
         self.skip_separators();
         while !self.at(TokenKind::RBrace) && !self.at(TokenKind::Eof) {
             if !self.enter_syntax(1, 0) {
                 break;
             }
+            let attributes = if self.at_attribute() {
+                let parsed = self.parse_attribute_list(false);
+                if context == RecordParseContext::StructuralType
+                    && let Some(first) = parsed.first()
+                {
+                    self.errors.push(ParseError {
+                        kind: ParseErrorKind::Syntax,
+                        message: "field attributes are only allowed on nominal `struct` declarations, not structural record types"
+                            .to_string(),
+                        span: first.span,
+                    });
+                }
+                parsed
+            } else {
+                Vec::new()
+            };
             self.charge_syntax(1);
             let field_start = self.current().span.clone();
             let name = match self.advance().kind {
@@ -1732,11 +1854,31 @@ impl Parser {
             };
             self.expect(TokenKind::Colon, "expected `:` after record field name");
             let field_type = self.parse_type();
-            let span = Span::join(&field_start, &field_type.span);
+            let default = if self.at(TokenKind::Equal) {
+                let eq_span = self.advance().span;
+                let expr = self.parse_expression();
+                if context == RecordParseContext::StructuralType {
+                    self.errors.push(ParseError {
+                        kind: ParseErrorKind::Syntax,
+                        message: "field default values are only allowed on nominal `struct` declarations, not structural record types"
+                            .to_string(),
+                        span: Span::join(&eq_span, &expr.span),
+                    });
+                }
+                Some(expr)
+            } else {
+                None
+            };
+            let end_span = default
+                .as_ref()
+                .map_or(field_type.span, |expr| expr.span);
+            let span = Span::join(&field_start, &end_span);
             self.leave_syntax();
             fields.push(TypeField {
+                attributes,
                 name,
                 ty: field_type,
+                default,
                 span,
             });
             if self.at(TokenKind::Comma) {
@@ -2173,7 +2315,7 @@ impl Parser {
         } else if self.at(TokenKind::Dot) && matches!(self.peek().kind, TokenKind::LBrace) {
             self.advance();
             self.advance();
-            self.parse_record_type_contents(start)
+            self.parse_record_type_contents(start, RecordParseContext::StructuralType)
         } else {
             self.parse_named_type()
         }
@@ -3343,7 +3485,13 @@ impl Parser {
                 .as_ref()
                 .map_or(parameter_start, |ty| Span::join(&parameter_start, &ty.span));
             self.leave_syntax();
-            parameters.push(FunctionParameter { name, ty, span });
+            parameters.push(FunctionParameter {
+                attributes: Vec::new(),
+                name,
+                ty,
+                default: None,
+                span,
+            });
             self.skip_newlines();
             if self.at(TokenKind::Comma) {
                 self.advance();
@@ -3571,7 +3719,7 @@ mod tests {
         assert!(
             non_fn_errors.iter().any(|err| err
                 .message
-                .contains("attributes are currently supported only on functions and structs")),
+                .contains("attributes are supported only on functions, structs, enums")),
             "{non_fn_errors:?}"
         );
 

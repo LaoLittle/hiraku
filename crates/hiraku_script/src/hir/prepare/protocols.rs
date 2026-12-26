@@ -99,6 +99,13 @@ pub(super) fn resolve(
                     ..
                 } = method
                 {
+                    if parameters.iter().any(|parameter| parameter.default.is_some()) {
+                        errors.push(LoweringError {
+                            message: "protocol method declarations cannot specify default parameter values".into(),
+                            span: *span,
+                        });
+                        continue;
+                    }
                     if !method_names.insert(name)
                         || !method_generics.is_empty()
                         || return_type.is_none()
@@ -545,6 +552,8 @@ pub(crate) fn canonical(ty: &TypeExpr) -> TypeExpr {
             }
             TypeExprKind::Record(fields) => {
                 for field in fields {
+                    field.attributes.clear();
+                    field.default = None;
                     field.span = crate::Span { start: 0, end: 0 };
                     clear(&mut field.ty);
                 }

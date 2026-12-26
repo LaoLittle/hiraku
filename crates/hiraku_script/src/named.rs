@@ -746,6 +746,9 @@ impl<'a> Scope<'a> {
             if let Some(ty) = &mut parameter.ty {
                 self.ty(ty);
             }
+            if let Some(default) = &mut parameter.default {
+                self.expr(default);
+            }
             self.bind_runtime(&parameter.name);
         }
     }
@@ -1020,6 +1023,9 @@ impl<'a> Scope<'a> {
             TypeExprKind::Record(fields) => {
                 for field in fields {
                     self.ty(&mut field.ty);
+                    if let Some(default) = &mut field.default {
+                        self.expr(default);
+                    }
                 }
             }
             TypeExprKind::Unit => {}

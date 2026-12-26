@@ -166,6 +166,311 @@ pub struct StaticMember {
     pub kind: StaticMemberKind,
 }
 
+/// Converts a Rust `snake_case` (or leading-underscore `_snake_case`) identifier
+/// into HKS `camelCase` external parameter label form.
+pub fn snake_to_camel_case(ident: &str) -> String {
+    let trimmed = ident.trim_start_matches('_');
+    let source = if trimmed.is_empty() { ident } else { trimmed };
+    let mut out = String::with_capacity(source.len());
+    let mut uppercase_next = false;
+    for (idx, ch) in source.chars().enumerate() {
+        if ch == '_' {
+            if !out.is_empty() {
+                uppercase_next = true;
+            }
+        } else if uppercase_next {
+            out.extend(ch.to_uppercase());
+            uppercase_next = false;
+        } else if idx == 0 {
+            out.extend(ch.to_lowercase());
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Converts a Rust `snake_case` or HKS `camelCase` identifier into a human-facing
+/// `Title Case` display label for inspector / UI surfaces.
+pub fn ident_to_display_label(ident: &str) -> String {
+    let trimmed = ident.trim_start_matches('_');
+    let source = if trimmed.is_empty() { ident } else { trimmed };
+    let mut words: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut prev_was_lower_or_digit = false;
+    for ch in source.chars() {
+        if ch == '_' {
+            if !current.is_empty() {
+                words.push(std::mem::take(&mut current));
+            }
+            prev_was_lower_or_digit = false;
+            continue;
+        }
+        if ch.is_uppercase() && prev_was_lower_or_digit && !current.is_empty() {
+            words.push(std::mem::take(&mut current));
+        }
+        current.push(ch);
+        prev_was_lower_or_digit = ch.is_lowercase() || ch.is_ascii_digit();
+    }
+    if !current.is_empty() {
+        words.push(current);
+    }
+    words
+        .into_iter()
+        .map(|word| {
+            let mut chars = word.chars();
+            match chars.next() {
+                Some(first) => {
+                    let mut titled = String::new();
+                    titled.extend(first.to_uppercase());
+                    titled.push_str(chars.as_str());
+                    titled
+                }
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Three-tier parameter naming captured from Rust native declarations without
+/// polluting runtime [`SymbolManifest`] or [`BuiltinManifest::hash`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct NativeParamNames {
+    pub rust_ident: String,
+    pub external_label: String,
+    pub display_label: String,
+}
+
+impl NativeParamNames {
+    pub fn from_rust_ident(rust_ident: impl Into<String>) -> Self {
+        let rust_ident = rust_ident.into();
+        let external_label = snake_to_camel_case(&rust_ident);
+        let display_label = ident_to_display_label(&rust_ident);
+        Self {
+            rust_ident,
+            external_label,
+            display_label,
+        }
+    }
+
+    pub fn new(
+        rust_ident: impl Into<String>,
+        external_label: impl Into<String>,
+        display_label: impl Into<String>,
+    ) -> Self {
+        Self {
+            rust_ident: rust_ident.into(),
+            external_label: external_label.into(),
+            display_label: display_label.into(),
+        }
+    }
+}
+
+/// Sidecar numeric range hint captured on a native parameter.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct NativeRangeMeta {
+    pub min: crate::call_binding::AuthoringFloat,
+    pub max: crate::call_binding::AuthoringFloat,
+    #[serde(default)]
+    pub step: Option<crate::call_binding::AuthoringFloat>,
+    #[serde(default)]
+    pub soft_min: Option<crate::call_binding::AuthoringFloat>,
+    #[serde(default)]
+    pub soft_max: Option<crate::call_binding::AuthoringFloat>,
+    #[serde(default)]
+    pub unit: Option<String>,
+    #[serde(default)]
+    pub decimals: Option<u8>,
+}
+
+/// Sidecar authoring metadata for a single formal parameter of a native callable.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NativeParamAuthoringMeta {
+    pub names: NativeParamNames,
+    #[serde(default)]
+    pub is_option: bool,
+    #[serde(default)]
+    pub default_value: Option<crate::call_binding::ConstValue>,
+    #[serde(default)]
+    pub suggested_seed: Option<crate::call_binding::ConstValue>,
+    #[serde(default)]
+    pub doc: Option<String>,
+    #[serde(default)]
+    pub group: Option<String>,
+    #[serde(default)]
+    pub placeholder: Option<String>,
+    #[serde(default)]
+    pub subtype: Option<String>,
+    #[serde(default)]
+    pub asset_kind: Option<String>,
+    #[serde(default)]
+    pub range: Option<NativeRangeMeta>,
+    #[serde(default)]
+    pub role: Option<String>,
+}
+
+impl NativeParamAuthoringMeta {
+    pub fn from_rust_ident(rust_ident: impl Into<String>) -> Self {
+        Self {
+            names: NativeParamNames::from_rust_ident(rust_ident),
+            ..Self::default()
+        }
+    }
+
+    pub fn with_external_label(mut self, label: impl Into<String>) -> Self {
+        self.names.external_label = label.into();
+        self
+    }
+
+    pub fn with_display_label(mut self, label: impl Into<String>) -> Self {
+        self.names.display_label = label.into();
+        self
+    }
+
+    pub fn with_is_option(mut self, is_option: bool) -> Self {
+        self.is_option = is_option;
+        self
+    }
+
+    pub fn with_default(mut self, value: crate::call_binding::ConstValue) -> Self {
+        self.default_value = Some(value);
+        self
+    }
+
+    pub fn with_seed(mut self, value: crate::call_binding::ConstValue) -> Self {
+        self.suggested_seed = Some(value);
+        self
+    }
+
+    pub fn with_doc(mut self, doc: impl Into<String>) -> Self {
+        self.doc = Some(doc.into());
+        self
+    }
+
+    pub fn with_group(mut self, group: impl Into<String>) -> Self {
+        self.group = Some(group.into());
+        self
+    }
+
+    pub fn with_placeholder(mut self, placeholder: impl Into<String>) -> Self {
+        self.placeholder = Some(placeholder.into());
+        self
+    }
+
+    pub fn with_subtype(mut self, subtype: impl Into<String>) -> Self {
+        self.subtype = Some(subtype.into());
+        self
+    }
+
+    pub fn with_asset_kind(mut self, asset_kind: impl Into<String>) -> Self {
+        self.asset_kind = Some(asset_kind.into());
+        self
+    }
+
+    pub fn with_range(mut self, range: NativeRangeMeta) -> Self {
+        self.range = Some(range);
+        self
+    }
+
+    pub fn with_role(mut self, role: impl Into<String>) -> Self {
+        self.role = Some(role.into());
+        self
+    }
+}
+
+/// Sidecar fluent-modifier metadata for native builder methods.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NativeFluentMeta {
+    #[serde(default)]
+    pub group: Option<String>,
+    #[serde(default)]
+    pub repeatable: bool,
+    #[serde(default)]
+    pub order: Option<i32>,
+}
+
+/// Sidecar authoring & inspector metadata for a native callable.
+///
+/// Stored on [`BuiltinManifest`] outside [`BuiltinManifest::rehash`] and never
+/// interned into [`SymbolManifest`], guaranteeing zero runtime bytecode hash
+/// invalidation when pure UI labels, docs, categories, or slider bounds change.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NativeAuthoringMeta {
+    #[serde(default)]
+    pub doc: Option<String>,
+    #[serde(default)]
+    pub display_label: Option<String>,
+    #[serde(default)]
+    pub category: Option<String>,
+    #[serde(default)]
+    pub icon: Option<String>,
+    #[serde(default)]
+    pub role: Option<String>,
+    #[serde(default)]
+    pub preview: Option<String>,
+    #[serde(default)]
+    pub fluent: Option<NativeFluentMeta>,
+    #[serde(default)]
+    pub parameters: Vec<NativeParamAuthoringMeta>,
+    #[serde(default)]
+    pub overload_parameters: Vec<Vec<NativeParamAuthoringMeta>>,
+}
+
+impl NativeAuthoringMeta {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_doc(mut self, doc: impl Into<String>) -> Self {
+        self.doc = Some(doc.into());
+        self
+    }
+
+    pub fn with_display_label(mut self, label: impl Into<String>) -> Self {
+        self.display_label = Some(label.into());
+        self
+    }
+
+    pub fn with_category(mut self, category: impl Into<String>) -> Self {
+        self.category = Some(category.into());
+        self
+    }
+
+    pub fn with_icon(mut self, icon: impl Into<String>) -> Self {
+        self.icon = Some(icon.into());
+        self
+    }
+
+    pub fn with_role(mut self, role: impl Into<String>) -> Self {
+        self.role = Some(role.into());
+        self
+    }
+
+    pub fn with_preview(mut self, preview: impl Into<String>) -> Self {
+        self.preview = Some(preview.into());
+        self
+    }
+
+    pub fn with_fluent(mut self, fluent: NativeFluentMeta) -> Self {
+        self.fluent = Some(fluent);
+        self
+    }
+
+    pub fn with_parameters(mut self, parameters: Vec<NativeParamAuthoringMeta>) -> Self {
+        self.parameters = parameters;
+        self
+    }
+
+    pub fn with_overload_parameters(
+        mut self,
+        overload_parameters: Vec<Vec<NativeParamAuthoringMeta>>,
+    ) -> Self {
+        self.overload_parameters = overload_parameters;
+        self
+    }
+}
+
 // HSON object keys cannot preserve typed builtin IDs or selector tuples.
 mod manifest_entries {
     use serde::{
@@ -338,6 +643,8 @@ pub struct BuiltinManifest {
     foreign_origins: Arc<BTreeMap<String, crate::contract::NominalOrigin>>,
     #[serde(default)]
     native_enums: Arc<BTreeMap<String, SymbolId>>,
+    #[serde(default, with = "shared_manifest_entries")]
+    authoring_metadata: Arc<BTreeMap<BuiltinId, NativeAuthoringMeta>>,
     #[serde(skip)]
     caller_source: Option<String>,
     #[serde(skip)]
@@ -390,6 +697,7 @@ impl BuiltinManifest {
             foreign_nominals: Arc::default(),
             foreign_origins: Arc::default(),
             native_enums: Arc::default(),
+            authoring_metadata: Arc::default(),
             caller_source: None,
             callable_index: CallableIndex::default(),
         };
@@ -819,6 +1127,30 @@ impl BuiltinManifest {
         self.migration_hints.get(&builtin).map(String::as_str)
     }
 
+    /// Attaches sidecar authoring/UI metadata without mutating [`Self::hash`] or
+    /// interning strings into [`Self::symbols`].
+    pub fn with_authoring_metadata(
+        mut self,
+        metadata: BTreeMap<BuiltinId, NativeAuthoringMeta>,
+    ) -> Self {
+        self.authoring_metadata = Arc::new(metadata);
+        self
+    }
+
+    /// Inserts or replaces sidecar authoring/UI metadata for a single builtin
+    /// without mutating [`Self::hash`] or interning strings into [`Self::symbols`].
+    pub fn set_authoring_metadata(&mut self, builtin: BuiltinId, meta: NativeAuthoringMeta) {
+        Arc::make_mut(&mut self.authoring_metadata).insert(builtin, meta);
+    }
+
+    pub fn authoring_metadata(&self, builtin: BuiltinId) -> Option<&NativeAuthoringMeta> {
+        self.authoring_metadata.get(&builtin)
+    }
+
+    pub fn all_authoring_metadata(&self) -> &BTreeMap<BuiltinId, NativeAuthoringMeta> {
+        &self.authoring_metadata
+    }
+
     pub fn with_globals(mut self, globals: BTreeMap<String, ScriptType>) -> Self {
         self.globals = globals;
         self.refresh_native_enums();
@@ -890,6 +1222,84 @@ impl BuiltinManifest {
     }
     pub fn hash(&self) -> u64 {
         self.hash
+    }
+
+    /// Deterministic fingerprint combining [`Self::hash`] with ONLY the compile-relevant
+    /// native call-interface semantics of sidecar authoring metadata (`role`, parameter
+    /// `external_label`, `is_option`, `default_value`, and parameter `role` across primary and
+    /// overload signatures) — excluding pure UI presentation fields (`doc`, `display_label`,
+    /// `category`, `icon`, `preview`, `fluent`, `range`, `suggested_seed`, `group`, etc.) so
+    /// [`crate::compile_project_incremental`] invalidates modules when native defaults or labels
+    /// change while skipping recompilation on UI-only metadata edits and leaving [`Self::hash`]
+    /// 100% invariant.
+    pub fn call_interface_hash(&self) -> u64 {
+        #[derive(Serialize)]
+        struct ParamCallSemantics<'a> {
+            external_label: &'a str,
+            is_option: bool,
+            default_value: &'a Option<crate::call_binding::ConstValue>,
+            role: &'a Option<String>,
+        }
+
+        #[derive(Serialize)]
+        struct CallableCallSemantics<'a> {
+            builtin: BuiltinId,
+            role: &'a Option<String>,
+            parameters: Vec<ParamCallSemantics<'a>>,
+            overload_parameters: Vec<Vec<ParamCallSemantics<'a>>>,
+        }
+
+        fn param_has_semantics(p: &NativeParamAuthoringMeta) -> bool {
+            !p.names.external_label.is_empty()
+                || p.is_option
+                || p.default_value.is_some()
+                || p.role.is_some()
+        }
+
+        fn project_param(p: &NativeParamAuthoringMeta) -> ParamCallSemantics<'_> {
+            ParamCallSemantics {
+                external_label: p.names.external_label.as_str(),
+                is_option: p.is_option,
+                default_value: &p.default_value,
+                role: &p.role,
+            }
+        }
+
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"hiraku/native-call-interface/v1\0");
+        hasher.update(&self.hash.to_le_bytes());
+
+        for (&builtin, meta) in self.authoring_metadata.iter() {
+            let has_compile_semantics = meta.role.is_some()
+                || meta.parameters.iter().any(param_has_semantics)
+                || meta
+                    .overload_parameters
+                    .iter()
+                    .any(|ov| ov.iter().any(param_has_semantics));
+            if !has_compile_semantics {
+                continue;
+            }
+            let item = CallableCallSemantics {
+                builtin,
+                role: &meta.role,
+                parameters: meta.parameters.iter().map(project_param).collect(),
+                overload_parameters: meta
+                    .overload_parameters
+                    .iter()
+                    .map(|ov| ov.iter().map(project_param).collect())
+                    .collect(),
+            };
+            if let Ok(fp) = crate::fingerprint::fingerprint(&item) {
+                hasher.update(fp.0.as_bytes());
+                hasher.update(&[0]);
+            }
+        }
+
+        u64::from_le_bytes(
+            hasher.finalize().as_bytes()[..8]
+                .try_into()
+                .expect("blake3 hash has at least 8 bytes"),
+        )
     }
     pub fn resolve(&self, name: &str) -> Option<BuiltinId> {
         self.names.get(name).copied()
@@ -1038,6 +1448,7 @@ impl BuiltinManifest {
             removed_selectors: self.removed_selectors.clone(),
             migration_hints: self.migration_hints.clone(),
             selector_migration_hints: self.selector_migration_hints.clone(),
+            authoring_metadata: self.authoring_metadata.clone(),
             caller_source: self.caller_source.clone(),
             callable_index: CallableIndex::default(),
         })

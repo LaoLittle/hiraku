@@ -194,6 +194,9 @@ fn enqueue_statement<'a>(statement: &'a Stmt, work: &mut Vec<SymbolWork<'a>>) {
                 if let Some(ty) = &parameter.ty {
                     work.push(SymbolWork::Type(ty));
                 }
+                if let Some(default) = &parameter.default {
+                    work.push(SymbolWork::Expression(default));
+                }
             }
             if let Some(ty) = return_type {
                 work.push(SymbolWork::Type(ty));
@@ -296,6 +299,9 @@ fn intern_type<'a>(ty: &'a TypeExpr, work: &mut Vec<SymbolWork<'a>>) {
             for field in fields {
                 work.push(SymbolWork::Name(std::borrow::Cow::Borrowed(&field.name)));
                 work.push(SymbolWork::Type(&field.ty));
+                if let Some(default) = &field.default {
+                    work.push(SymbolWork::Expression(default));
+                }
             }
         }
     }
@@ -394,6 +400,9 @@ fn intern_expression<'a>(expression: &'a Expr, work: &mut Vec<SymbolWork<'a>>) {
                 work.push(SymbolWork::Name(std::borrow::Cow::Borrowed(&parameter.name)));
                 if let Some(ty) = &parameter.ty {
                     work.push(SymbolWork::Type(ty));
+                }
+                if let Some(default) = &parameter.default {
+                    work.push(SymbolWork::Expression(default));
                 }
             }
             work.push(SymbolWork::Block(body));

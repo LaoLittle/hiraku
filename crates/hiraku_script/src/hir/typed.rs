@@ -81,6 +81,10 @@ pub struct HirProgram<'hir> {
     pub nominal_types: Vec<ScriptType>,
     /// Overflow symbol spellings referenced by `nominal_types` beyond `symbols.len()`.
     pub nominal_type_symbols: Vec<String>,
+    /// Sidecar parameter labels and constant defaults for declared functions in this module.
+    pub function_call_specs: BTreeMap<SymbolId, Arc<crate::call_binding::FunctionCallSpec>>,
+    /// Sidecar nominal `struct` field default construction specs visible in this module.
+    pub struct_constructions: BTreeMap<SymbolId, Arc<crate::call_binding::StructConstructionSpec>>,
 }
 
 /// A string literal lowered as translatable `TextTemplate` rich text.
@@ -467,6 +471,7 @@ pub(crate) fn resolve_declaration_metadata(
         }
     }
     let mut functions = BTreeMap::new();
+    let mut call_specs = BTreeMap::new();
     for function in std::mem::take(&mut lowerer.functions) {
         let name = lowerer
             .symbols
@@ -488,12 +493,16 @@ pub(crate) fn resolve_declaration_metadata(
                 }]
             })?;
         functions.insert(name.to_owned(), signature);
+        call_specs.insert(name.to_owned(), function.call_spec);
     }
+    let struct_constructions = std::mem::take(&mut lowerer.struct_constructions_by_name);
     if lowerer.errors.is_empty() {
         Ok(crate::project::DeclarationMetadata {
             symbols: lowerer.symbols.manifest(),
             functions,
+            call_specs,
             types,
+            struct_constructions,
             origins,
         })
     } else {
@@ -628,7 +637,15 @@ pub(crate) fn collect_project_exports(
         Arc::make_mut(&mut interface.type_parameters)
             .insert(symbol, Arc::from(function.type_parameters));
         Arc::make_mut(&mut interface.functions).insert(symbol, Arc::new(signature));
+        Arc::make_mut(&mut interface.call_specs).insert(symbol, function.call_spec);
         exported_symbols.push(symbol);
+    }
+    for (name, spec) in std::mem::take(&mut lowerer.struct_constructions_by_name) {
+        if program.statements.iter().any(|s| {
+            matches!(s, Stmt::Struct { exported: true, name: n, .. } if n == &name)
+        }) {
+            Arc::make_mut(&mut interface.struct_constructions).insert(name, spec);
+        }
     }
     interface.symbols = lowerer.symbols.manifest();
     if lowerer.errors.is_empty() {
@@ -655,6 +672,7 @@ pub(crate) fn lower_with_project_interface<'hir>(
     let mut lowerer = Lowerer::new(arena, &program, Some(&manifest), Some(symbols));
     lowerer.protocol_associated_types = protocol_associated_types;
     lowerer.external_functions = interface.function_view();
+    lowerer.external_call_specs = interface.call_spec_view();
     lowerer.external_receiver_functions = interface.receiver_functions.clone();
     lowerer.external_types = interface.types.clone();
     lowerer.external_nominal_origins = interface.nominal_origins.clone();
@@ -682,12 +700,14 @@ struct FunctionDeclaration {
     compiler_intrinsics: bool,
     must_use: bool,
     statement_commit: bool,
+    has_self: bool,
     name: SymbolId,
     exported: bool,
     type_parameters: Vec<SymbolId>,
     auto_bounds: Vec<(SymbolId, String)>,
     witnesses: Vec<FunctionWitness>,
     parameters: Vec<ScriptType>,
+    call_spec: Arc<crate::call_binding::FunctionCallSpec>,
     result: ScriptType,
     span: Span,
 }
@@ -710,6 +730,7 @@ struct Lowerer<'hir, 'manifest> {
     globals: Vec<HirGlobal>,
     functions: Vec<FunctionDeclaration>,
     external_functions: crate::project::FunctionView,
+    external_call_specs: crate::project::CallSpecView,
     external_receiver_functions: Arc<BTreeSet<SymbolId>>,
     external_statics: Arc<std::sync::OnceLock<ExternalStatics>>,
     external_types: Arc<BTreeMap<String, Arc<Stmt>>>,
@@ -736,6 +757,8 @@ struct Lowerer<'hir, 'manifest> {
     static_methods: BTreeMap<(TypeId, SymbolId), HirFunctionId>,
     aliases: BTreeMap<String, Arc<Stmt>>,
     enums: BTreeMap<String, Arc<Stmt>>,
+    struct_constructions: BTreeMap<SymbolId, Arc<crate::call_binding::StructConstructionSpec>>,
+    struct_constructions_by_name: BTreeMap<String, Arc<crate::call_binding::StructConstructionSpec>>,
     type_parameters: Vec<BTreeMap<String, ScriptType>>,
     type_expansions: Vec<String>,
     current_function: Option<HirFunctionId>,
@@ -814,6 +837,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
             globals: Vec::new(),
             functions: Vec::new(),
             external_functions: Default::default(),
+            external_call_specs: Default::default(),
             external_receiver_functions: Arc::default(),
             external_statics: Arc::default(),
             external_types: Arc::default(),
@@ -848,6 +872,8 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
             static_methods: BTreeMap::new(),
             aliases: BTreeMap::new(),
             enums: BTreeMap::new(),
+            struct_constructions: BTreeMap::new(),
+            struct_constructions_by_name: BTreeMap::new(),
             type_parameters: Vec::new(),
             type_expansions: Vec::new(),
             current_function: None,
@@ -1025,6 +1051,12 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
             .skip(base_symbol_count)
             .map(|name| name.to_string())
             .collect();
+        let function_call_specs = self
+            .functions
+            .iter()
+            .map(|decl| (decl.name, decl.call_spec.clone()))
+            .collect();
+        let struct_constructions = self.struct_constructions.clone();
         let mut warnings = self.warnings.take().unwrap_or_default();
         warnings.sort_by_key(|warning| warning.span.map(|span| span.start));
         let program = HirProgram {
@@ -1039,6 +1071,8 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
             texts: std::mem::take(&mut self.texts).into_values().collect(),
             nominal_types,
             nominal_type_symbols,
+            function_call_specs,
+            struct_constructions,
         };
         let errors = lifecycle::validate(
             &program,
@@ -1093,21 +1127,36 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
             }
         }
         for statement in &program.statements {
-            if let Stmt::Struct { attributes, .. } = statement {
-                for attribute in attributes {
-                    if matches!(
-                        attribute.name.as_str(),
-                        "inline" | "trackCaller" | "statementCommit"
-                    ) {
-                        self.error(
-                            format!(
-                                "@:{} applies only to functions and methods, not structs",
-                                attribute.name
-                            ),
-                            attribute.span,
+            match statement {
+                Stmt::Struct { attributes, .. } => {
+                    crate::attributes::validate_attribute_list(
+                        attributes,
+                        crate::AttributeTarget::Struct,
+                        None,
+                        &mut self.errors,
+                    );
+                }
+                Stmt::Enum {
+                    attributes,
+                    variants,
+                    ..
+                } => {
+                    crate::attributes::validate_attribute_list(
+                        attributes,
+                        crate::AttributeTarget::Enum,
+                        None,
+                        &mut self.errors,
+                    );
+                    for variant in variants {
+                        crate::attributes::validate_attribute_list(
+                            &variant.attributes,
+                            crate::AttributeTarget::EnumVariant,
+                            None,
+                            &mut self.errors,
                         );
                     }
                 }
+                _ => {}
             }
             let (name, exported, span) = match statement {
                 Stmt::Enum {
@@ -1151,6 +1200,127 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                 &mut self.aliases
             };
             declarations.insert(name.clone(), Arc::new(statement.clone()));
+        }
+
+        // Second pass: validate nominal struct field attributes/defaults and build
+        // sidecar StructConstructionSpec tables for both external and local structs.
+        let external_structs: Vec<Arc<Stmt>> = self
+            .external_types
+            .values()
+            .filter(|stmt| matches!(stmt.as_ref(), Stmt::Struct { .. }))
+            .cloned()
+            .collect();
+        for ext_stmt in &external_structs {
+            self.collect_struct_construction_spec(ext_stmt, false);
+        }
+        for statement in &program.statements {
+            if matches!(statement, Stmt::Struct { .. }) {
+                self.collect_struct_construction_spec(statement, true);
+            }
+        }
+    }
+
+    fn collect_struct_construction_spec(&mut self, statement: &Stmt, validate_local: bool) {
+        let Stmt::Struct {
+            name,
+            type_parameters,
+            ty,
+            ..
+        } = statement
+        else {
+            return;
+        };
+        let TypeExprKind::Record(fields) = &ty.kind else {
+            return;
+        };
+        let saved_errors = self.errors.len();
+        self.push_type_parameters(type_parameters);
+        let mut field_specs = Vec::with_capacity(fields.len());
+        let mut seen_fields = BTreeSet::new();
+        for field in fields {
+            if validate_local && !seen_fields.insert(field.name.as_str()) {
+                self.error(
+                    format!("duplicate field `{}` in struct `{name}`", field.name),
+                    field.span,
+                );
+            }
+            let needs_field_type =
+                (validate_local && !field.attributes.is_empty()) || field.default.is_some();
+            if !needs_field_type {
+                field_specs.push(crate::call_binding::FieldConstructionSpec {
+                    name: field.name.clone(),
+                    default: None,
+                });
+                continue;
+            }
+            let err_start = self.errors.len();
+            let saved_work = self.type_work;
+            let field_ty = match self.type_from_ast(&field.ty) {
+                Some(ty) => ty,
+                None => {
+                    let self_rec_msg =
+                        format!("recursive type alias `{name}` requires an indirection type");
+                    if self.errors.len() > err_start
+                        && self.errors[err_start..]
+                            .iter()
+                            .all(|e| e.message == self_rec_msg)
+                    {
+                        self.errors.truncate(err_start);
+                        self.type_work = saved_work;
+                        if matches!(field.ty.kind, TypeExprKind::Nullable(_))
+                            || matches!(
+                                &field.ty.kind,
+                                TypeExprKind::Applied { name: app, .. } if app == "Optional"
+                            )
+                        {
+                            ScriptType::Optional(Box::new(ScriptType::Any))
+                        } else {
+                            ScriptType::Any
+                        }
+                    } else {
+                        ScriptType::Any
+                    }
+                }
+            };
+            if validate_local && !field.attributes.is_empty() {
+                let category = crate::attributes::classify_script_type_for_attribute(&field_ty);
+                let desc = format!("{field_ty:?}");
+                crate::attributes::validate_attribute_list(
+                    &field.attributes,
+                    crate::AttributeTarget::Field,
+                    Some((category, desc.as_str())),
+                    &mut self.errors,
+                );
+            }
+            let default = field.default.as_ref().and_then(|default_expr| {
+                self.eval_and_check_const_default(default_expr, &field_ty, validate_local)
+            });
+            field_specs.push(crate::call_binding::FieldConstructionSpec {
+                name: field.name.clone(),
+                default,
+            });
+        }
+        self.type_parameters.pop();
+        if !validate_local {
+            self.errors.truncate(saved_errors);
+        }
+        let origin = self
+            .external_nominal_origins
+            .get(name)
+            .or(self.source_origin.as_ref())
+            .cloned();
+        let spec = Arc::new(crate::call_binding::StructConstructionSpec {
+            module: origin,
+            name: name.clone(),
+            fields: field_specs,
+        });
+        let nominal_sym = self.nominal_symbol(name);
+        let direct_sym = self.symbol(name);
+        self.struct_constructions.insert(nominal_sym, spec.clone());
+        self.struct_constructions.insert(direct_sym, spec.clone());
+        if validate_local {
+            self.struct_constructions_by_name
+                .insert(name.clone(), spec);
         }
     }
 
@@ -1275,6 +1445,21 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                 continue;
             }
             let id = HirFunctionId(self.functions.len() as u32);
+            let is_method = name.contains("::");
+            let has_self = is_method
+                && parameters
+                    .first()
+                    .is_some_and(|parameter| parameter.name == "self");
+            crate::attributes::validate_attribute_list(
+                attributes,
+                if is_method {
+                    crate::AttributeTarget::Method
+                } else {
+                    crate::AttributeTarget::Function
+                },
+                None,
+                &mut self.errors,
+            );
             self.push_type_parameters(type_parameters);
             let parameter_types: Vec<ScriptType> = parameters
                 .iter()
@@ -1292,6 +1477,64 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                     }
                 })
                 .collect();
+            let mut param_specs = Vec::new();
+            let mut seen_param_names = BTreeSet::new();
+            let mut saw_default = false;
+            for (param_idx, (parameter, param_ty)) in
+                parameters.iter().zip(parameter_types.iter()).enumerate()
+            {
+                if !seen_param_names.insert(parameter.name.as_str()) {
+                    self.error(
+                        format!("duplicate parameter name `{}`", parameter.name),
+                        parameter.span,
+                    );
+                }
+                if !parameter.attributes.is_empty() {
+                    let category = crate::attributes::classify_script_type_for_attribute(param_ty);
+                    let desc = format!("{param_ty:?}");
+                    crate::attributes::validate_attribute_list(
+                        &parameter.attributes,
+                        crate::AttributeTarget::Parameter,
+                        Some((category, desc.as_str())),
+                        &mut self.errors,
+                    );
+                }
+                if (param_idx == 0 && has_self) || parameter.name == "self" {
+                    if let Some(def) = &parameter.default {
+                        self.error(
+                            "`self` parameter cannot declare a default value",
+                            def.span,
+                        );
+                    }
+                    continue;
+                }
+                let default = if let Some(def_expr) = &parameter.default {
+                    saw_default = true;
+                    self.eval_and_check_const_default(def_expr, param_ty, true)
+                } else {
+                    if saw_default {
+                        let is_trailing_callable = param_idx + 1 == parameters.len()
+                            && Self::type_can_accept_callable(param_ty);
+                        if !is_trailing_callable {
+                            self.error(
+                                format!(
+                                    "non-default parameter `{}` cannot follow a parameter with a default value (except for a single trailing callable parameter)",
+                                    parameter.name
+                                ),
+                                parameter.span,
+                            );
+                        }
+                    }
+                    None
+                };
+                param_specs.push(crate::call_binding::FunctionParamSpec {
+                    name: parameter.name.clone(),
+                    default,
+                });
+            }
+            let call_spec = Arc::new(crate::call_binding::FunctionCallSpec {
+                parameters: param_specs,
+            });
             if let Some((owner_name, method)) = name.split_once("::") {
                 let owner_name = owner_name
                     .split_once(".__extend#")
@@ -1411,12 +1654,14 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                 compiler_intrinsics: *compiler_intrinsics,
                 must_use: attributes.iter().any(|attribute| attribute.name == "mustUse"),
                 statement_commit,
+                has_self,
                 name: symbol,
                 exported: *exported,
                 type_parameters: generic_parameters,
                 auto_bounds,
                 witnesses,
                 parameters: parameter_types,
+                call_spec,
                 result,
                 span: *span,
             });
@@ -3247,9 +3492,22 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                     && let Some(manifest) = self.manifest
                     && let Some(index) = manifest.literal_argument(builtin)
                 {
+                    let find_arg_at_formal = |formal_index: usize| -> Option<&crate::Argument> {
+                        if let Some(meta) = manifest.authoring_metadata(builtin)
+                            && let Some(pmeta) = meta.parameters.get(formal_index)
+                            && let Some(found) = arguments.iter().find(|a| {
+                                a.label.as_deref() == Some(pmeta.names.external_label.as_str())
+                            })
+                        {
+                            return Some(found);
+                        }
+                        arguments
+                            .get(formal_index)
+                            .filter(|a| a.label.is_none())
+                    };
                     for argument in manifest.additional_literal_arguments(builtin) {
                         if !matches!(
-                            arguments.get(argument).map(|argument| &argument.value.kind),
+                            find_arg_at_formal(argument).map(|argument| &argument.value.kind),
                             Some(ExprKind::String { .. } | ExprKind::Symbol(_))
                         ) {
                             self.error(
@@ -3266,16 +3524,14 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                             );
                         }
                     }
-                    let Some(literal) =
-                        arguments
-                            .get(index)
-                            .and_then(|argument| match &argument.value.kind {
-                                ExprKind::String { value: literal, .. } | ExprKind::Symbol(literal) => {
-                                    Some(literal)
-                                }
-                                _ => None,
-                            })
-                    else {
+                    let Some(literal) = find_arg_at_formal(index).and_then(|argument| {
+                        match &argument.value.kind {
+                            ExprKind::String { value: literal, .. } | ExprKind::Symbol(literal) => {
+                                Some(literal)
+                            }
+                            _ => None,
+                        }
+                    }) else {
                         self.error(
                             "this native call requires a literal component string or role",
                             expression.span,
@@ -3310,40 +3566,33 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                 } else {
                     None
                 };
-                let has_trailing_callable =
-                    trailing_block.is_some() || arguments.last().is_some_and(|arg| arg.trailing);
-                if has_trailing_callable {
-                    let non_trailing_len = if trailing_block.is_some() {
-                        arguments.len()
-                    } else {
-                        arguments.len() - 1
-                    };
+                let (paren_args, trailing_syntax) =
+                    crate::call_binding::split_call_arguments(arguments, trailing_block.as_ref());
+                if let Some(tsyn) = trailing_syntax {
+                    let non_trailing_len = paren_args.len();
                     let base_arity = usize::from(receiver.is_some()) + non_trailing_len;
                     let direct_arity = base_arity + 1;
-                    let direct_accepts = self.call_accepts_arity(
+                    let direct_accepts = self.call_accepts_shape(
                         function,
                         callee,
+                        receiver.is_some(),
                         literal_signature,
-                        direct_arity,
-                        true,
+                        paren_args,
+                        Some(tsyn),
                     );
                     if !direct_accepts
-                        && self.call_accepts_arity(
+                        && self.call_accepts_shape(
                             function,
                             callee,
+                            receiver.is_some(),
                             literal_signature,
-                            base_arity,
-                            false,
+                            paren_args,
+                            None,
                         )
                     {
-                        let trailing_start = trailing_block
-                            .as_ref()
-                            .map(|b| b.span.start)
-                            .or_else(|| arguments.last().map(|a| a.span.start))
-                            .unwrap_or(expression.span.end);
-                        let base_end = arguments
-                            .get(..non_trailing_len)
-                            .and_then(|s| s.last())
+                        let trailing_start = tsyn.span().start;
+                        let base_end = paren_args
+                            .last()
                             .map(|a| a.span.end)
                             .unwrap_or_else(|| effective_callee.span.end.min(trailing_start));
                         let base_span = Span {
@@ -3357,7 +3606,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                             receiver,
                             explicit_types,
                             literal_signature,
-                            &arguments[..non_trailing_len],
+                            paren_args,
                             None,
                             None,
                         );
@@ -3465,23 +3714,29 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                 }
             }
             ExprKind::StructLiteral(fields) | ExprKind::TypedStructLiteral { fields, .. } => {
-                if let ExprKind::TypedStructLiteral { type_name, .. } = &expression.kind {
-                    if let Some(expected @ ScriptType::Struct { .. }) =
-                        self.instantiate_named_type(type_name, &[], expression.span)
-                    {
-                        let literal = Expr {
-                            kind: ExprKind::StructLiteral(fields.clone()),
-                            span: expression.span,
-                        };
-                        return self.lower_expression_expected(&literal, Some(&expected));
-                    }
+                if let ExprKind::TypedStructLiteral { type_name, .. } = &expression.kind
+                    && let Some(ScriptType::Struct {
+                        name,
+                        arguments,
+                        fields: expected_fields,
+                        field_order,
+                    }) = self.instantiate_named_type(type_name, &[], expression.span)
+                {
+                    return self.lower_nominal_struct_literal(
+                        name,
+                        &arguments,
+                        &expected_fields,
+                        &field_order,
+                        fields,
+                        expression.span,
+                    );
                 }
                 let type_name = match &expression.kind {
                     ExprKind::TypedStructLiteral { type_name, .. } => Some(self.symbol(type_name)),
                     _ => None,
                 };
                 let mut record = BTreeMap::new();
-                let fields = fields
+                let mut fields = fields
                     .iter()
                     .map(|field| {
                         let name = self.symbol(&field.name);
@@ -3490,6 +3745,28 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                         (name, value)
                     })
                     .collect::<Vec<_>>();
+                if let Some(type_sym) = type_name
+                    && let Some(spec) = self.struct_constructions.get(&type_sym).cloned()
+                {
+                    for fspec in &spec.fields {
+                        if !record.contains_key(&fspec.name)
+                            && let Some(const_val) = &fspec.default
+                        {
+                            let target_ty = if matches!(
+                                const_val,
+                                crate::call_binding::ConstValue::Null
+                            ) {
+                                ScriptType::Optional(Box::new(ScriptType::Any))
+                            } else {
+                                ScriptType::Any
+                            };
+                            let val =
+                                self.materialize_const_value(const_val, &target_ty, expression.span);
+                            record.insert(fspec.name.clone(), self.expression_type(val).clone());
+                            fields.push((self.symbol(&fspec.name), val));
+                        }
+                    }
+                }
                 let fields = self.arena.alloc_slice_copy(&fields);
                 let ty = match &expression.kind {
                     ExprKind::TypedStructLiteral { type_name, .. } => self
@@ -3977,6 +4254,653 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
         None
     }
 
+    fn eval_and_check_const_default(
+        &mut self,
+        expr: &Expr,
+        expected_ty: &ScriptType,
+        report_errors: bool,
+    ) -> Option<crate::call_binding::ConstValue> {
+        let raw = match crate::call_binding::eval_const_default_expr(expr) {
+            Ok(v) => v,
+            Err(msg) => {
+                if report_errors {
+                    self.error(msg, expr.span);
+                }
+                return None;
+            }
+        };
+        match self.coerce_const_value(raw, expected_ty) {
+            Ok(coerced) => Some(coerced),
+            Err(msg) => {
+                if report_errors {
+                    self.error(msg, expr.span);
+                }
+                None
+            }
+        }
+    }
+
+    fn coerce_const_value(
+        &mut self,
+        value: crate::call_binding::ConstValue,
+        expected_ty: &ScriptType,
+    ) -> Result<crate::call_binding::ConstValue, String> {
+        use crate::call_binding::{AuthoringFloat, ConstValue};
+        if let ScriptType::Optional(inner) = expected_ty {
+            return match value {
+                ConstValue::Null => Ok(ConstValue::Null),
+                ConstValue::EnumUnit(ref name) if name == "none" => Ok(ConstValue::Null),
+                other => self.coerce_const_value(other, inner),
+            };
+        }
+        if let ScriptType::Union(arms) = expected_ty {
+            for arm in arms {
+                if let Ok(coerced) = self.coerce_const_value(value.clone(), arm) {
+                    return Ok(coerced);
+                }
+            }
+            return Err(format!(
+                "default value does not match expected union type `{expected_ty:?}`"
+            ));
+        }
+        match (expected_ty, value) {
+            (ScriptType::Any, ConstValue::EnumUnit(_)) => Err(
+                "unit enum default `.variant` requires a concrete enum or `Symbol` parameter type"
+                    .into(),
+            ),
+            (ScriptType::Any, other) if !matches!(other, ConstValue::Null) => Ok(other),
+            (ScriptType::Unit, ConstValue::Unit) => Ok(ConstValue::Unit),
+            (ScriptType::Bool, ConstValue::Bool(v)) => Ok(ConstValue::Bool(v)),
+            (ScriptType::Int, ConstValue::Int(v)) => Ok(ConstValue::Int(v)),
+            (ScriptType::UInt, ConstValue::UInt(v)) => Ok(ConstValue::UInt(v)),
+            (ScriptType::UInt, ConstValue::Int(v)) if v >= 0 => Ok(ConstValue::UInt(v as u64)),
+            (ScriptType::Float, ConstValue::Float(v)) => Ok(ConstValue::Float(v)),
+            (ScriptType::Float, ConstValue::Int(v)) if v.unsigned_abs() <= (1u64 << 53) => {
+                AuthoringFloat::new(v as f64)
+                    .map(ConstValue::Float)
+                    .ok_or_else(|| "floating-point default value must be finite".into())
+            }
+            (ScriptType::Float, ConstValue::UInt(v)) if v <= (1u64 << 53) => {
+                AuthoringFloat::new(v as f64)
+                    .map(ConstValue::Float)
+                    .ok_or_else(|| "floating-point default value must be finite".into())
+            }
+            (ScriptType::Percent, ConstValue::Percent(v)) => Ok(ConstValue::Percent(v)),
+            (ScriptType::Duration, ConstValue::Duration(v)) => Ok(ConstValue::Duration(v)),
+            (ScriptType::String | ScriptType::TextTemplate, ConstValue::String(v)) => {
+                Ok(ConstValue::String(v))
+            }
+            (ScriptType::Symbol, ConstValue::EnumUnit(v)) => Ok(ConstValue::EnumUnit(v)),
+            (expected @ ScriptType::Enum { .. }, ConstValue::EnumUnit(variant_name)) => {
+                let Some((enum_sym, variants)) = self.enum_shape(expected) else {
+                    return Err(format!(
+                        "default value `.{variant_name}` does not match `{expected:?}`"
+                    ));
+                };
+                let Some(payload) = variants.get(&variant_name) else {
+                    let enum_name = self.symbols.resolve(enum_sym).unwrap_or("<enum>");
+                    return Err(format!(
+                        "enum `{enum_name}` has no variant `{variant_name}`"
+                    ));
+                };
+                if !payload.is_empty() {
+                    return Err(format!(
+                        "enum variant `.{variant_name}` requires {} payload argument(s) and cannot be used as a unit constant default",
+                        payload.len()
+                    ));
+                }
+                Ok(ConstValue::EnumUnit(variant_name))
+            }
+            (ScriptType::Named(owner), ConstValue::EnumUnit(member_name)) => {
+                if self
+                    .manifest
+                    .and_then(|m| m.resolve_getter_for(*owner, &member_name))
+                    .is_some()
+                {
+                    return Ok(ConstValue::EnumUnit(member_name));
+                }
+                if let Some(schema) = self.native_enum_schemas.get(owner).copied() {
+                    let cloned = schema.clone();
+                    return self.coerce_const_value(ConstValue::EnumUnit(member_name), &cloned);
+                }
+                let owner_name = self.symbols.resolve(*owner).unwrap_or("<type>");
+                Err(format!(
+                    "type `{owner_name}` has no unit constant `.{member_name}`"
+                ))
+            }
+            (ScriptType::TupleOf(elem_types), ConstValue::Tuple(items))
+                if elem_types.len() == items.len() =>
+            {
+                let mut out = Vec::with_capacity(items.len());
+                for (item, elem_ty) in items.into_iter().zip(elem_types) {
+                    out.push(self.coerce_const_value(item, elem_ty)?);
+                }
+                Ok(ConstValue::Tuple(out))
+            }
+            (_, ConstValue::Null) => Err(format!(
+                "`null` default value requires an Optional (`T?`) type, got `{expected_ty:?}`"
+            )),
+            (_, other) => Err(format!(
+                "default value `{other:?}` does not match expected type `{expected_ty:?}`"
+            )),
+        }
+    }
+
+    fn materialize_const_value(
+        &mut self,
+        value: &crate::call_binding::ConstValue,
+        expected: &ScriptType,
+        span: Span,
+    ) -> &'hir HirExpr<'hir> {
+        use crate::call_binding::ConstValue;
+        if let ScriptType::Optional(inner) = expected {
+            if matches!(value, ConstValue::Null)
+                || matches!(value, ConstValue::EnumUnit(s) if s == "none")
+            {
+                return self.alloc_expression(
+                    HirExprKind::Literal(HirLiteral::Null),
+                    expected.clone(),
+                    span,
+                );
+            }
+            let inner_expr = self.materialize_const_value(value, inner, span);
+            return self.alloc_expression(
+                HirExprKind::OptionalSome(inner_expr),
+                expected.clone(),
+                span,
+            );
+        }
+        if let ScriptType::Union(arms) = expected {
+            for arm in arms {
+                if self.coerce_const_value(value.clone(), arm).is_ok() {
+                    return self.materialize_const_value(value, arm, span);
+                }
+            }
+        }
+        match value {
+            ConstValue::Unit => {
+                self.alloc_expression(HirExprKind::Literal(HirLiteral::Unit), ScriptType::Unit, span)
+            }
+            ConstValue::Null => {
+                self.alloc_expression(HirExprKind::Literal(HirLiteral::Null), expected.clone(), span)
+            }
+            ConstValue::Bool(b) => self.alloc_expression(
+                HirExprKind::Literal(HirLiteral::Bool(*b)),
+                ScriptType::Bool,
+                span,
+            ),
+            ConstValue::Int(i) => {
+                if expected == &ScriptType::Float {
+                    self.alloc_expression(
+                        HirExprKind::Literal(HirLiteral::Number {
+                            value: *i as f64,
+                            unit: NumberUnit::Scalar,
+                        }),
+                        ScriptType::Float,
+                        span,
+                    )
+                } else if expected == &ScriptType::UInt && *i >= 0 {
+                    self.alloc_expression(
+                        HirExprKind::Literal(HirLiteral::UInt(*i as u64)),
+                        ScriptType::UInt,
+                        span,
+                    )
+                } else {
+                    self.alloc_expression(
+                        HirExprKind::Literal(HirLiteral::Int(*i)),
+                        ScriptType::Int,
+                        span,
+                    )
+                }
+            }
+            ConstValue::UInt(u) => {
+                if expected == &ScriptType::Float {
+                    self.alloc_expression(
+                        HirExprKind::Literal(HirLiteral::Number {
+                            value: *u as f64,
+                            unit: NumberUnit::Scalar,
+                        }),
+                        ScriptType::Float,
+                        span,
+                    )
+                } else {
+                    self.alloc_expression(
+                        HirExprKind::Literal(HirLiteral::UInt(*u)),
+                        ScriptType::UInt,
+                        span,
+                    )
+                }
+            }
+            ConstValue::Float(f) => self.alloc_expression(
+                HirExprKind::Literal(HirLiteral::Number {
+                    value: f.get(),
+                    unit: NumberUnit::Scalar,
+                }),
+                ScriptType::Float,
+                span,
+            ),
+            ConstValue::Percent(p) => self.alloc_expression(
+                HirExprKind::Literal(HirLiteral::Number {
+                    value: p.get(),
+                    unit: NumberUnit::Percent,
+                }),
+                ScriptType::Percent,
+                span,
+            ),
+            ConstValue::Duration(d) => self.alloc_expression(
+                HirExprKind::Literal(HirLiteral::Duration(*d)),
+                ScriptType::Duration,
+                span,
+            ),
+            ConstValue::String(s) => {
+                let allocated = self.arena.alloc_str(s);
+                if expected == &ScriptType::TextTemplate {
+                    self.alloc_expression(
+                        HirExprKind::TextTemplate {
+                            source: allocated,
+                            id: None,
+                            captures: &[],
+                        },
+                        ScriptType::TextTemplate,
+                        span,
+                    )
+                } else {
+                    self.alloc_expression(
+                        HirExprKind::Literal(HirLiteral::String(allocated)),
+                        ScriptType::String,
+                        span,
+                    )
+                }
+            }
+            ConstValue::EnumUnit(variant_name) => {
+                if let Some((enum_sym, _)) = self.enum_shape(expected) {
+                    let variant_sym = self.symbol(variant_name);
+                    return self.alloc_expression(
+                        HirExprKind::Variant {
+                            type_name: enum_sym,
+                            variant: variant_sym,
+                            values: &[],
+                        },
+                        expected.clone(),
+                        span,
+                    );
+                }
+                if let ScriptType::Named(owner) = expected {
+                    if let Some(member) = self
+                        .manifest
+                        .and_then(|m| m.resolve_getter_for(*owner, variant_name))
+                    {
+                        let builtin = member.builtin;
+                        let sym = self.symbol(variant_name);
+                        let callee = self.alloc_expression(
+                            HirExprKind::Symbol(sym),
+                            ScriptType::Symbol,
+                            span,
+                        );
+                        let result =
+                            self.call_result(ResolvedFunction::Builtin(builtin), callee, &[], &[]);
+                        return self.alloc_expression(
+                            HirExprKind::Call {
+                                type_bindings: &[],
+                                callee,
+                                arguments: &[],
+                                function: ResolvedFunction::Builtin(builtin),
+                            },
+                            result,
+                            span,
+                        );
+                    }
+                    if let Some(schema) = self.native_enum_schemas.get(owner).copied() {
+                        let cloned = schema.clone();
+                        return self.materialize_const_value(value, &cloned, span);
+                    }
+                }
+                let sym = self.symbol(variant_name);
+                self.alloc_expression(HirExprKind::Symbol(sym), ScriptType::Symbol, span)
+            }
+            ConstValue::Tuple(items) => {
+                let elem_types: &[ScriptType] = match expected {
+                    ScriptType::TupleOf(types) => types.as_slice(),
+                    _ => &[],
+                };
+                let lowered: Vec<&'hir HirExpr<'hir>> = items
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, item)| {
+                        let elem_ty = elem_types.get(idx).unwrap_or(&ScriptType::Any);
+                        self.materialize_const_value(item, elem_ty, span)
+                    })
+                    .collect();
+                let ty = ScriptType::TupleOf(
+                    lowered
+                        .iter()
+                        .map(|e| self.expression_type(e).clone())
+                        .collect(),
+                );
+                self.alloc_expression(
+                    HirExprKind::Tuple(self.arena.alloc_slice_copy(&lowered)),
+                    ty,
+                    span,
+                )
+            }
+        }
+    }
+
+    fn lower_nominal_struct_literal(
+        &mut self,
+        name: SymbolId,
+        arguments: &[ScriptType],
+        expected_fields: &BTreeMap<String, ScriptType>,
+        field_order: &[String],
+        syntax_fields: &[crate::MapField],
+        span: Span,
+    ) -> &'hir HirExpr<'hir> {
+        let mut actual_fields = BTreeMap::new();
+        let mut seen_explicit = BTreeSet::new();
+        let mut lowered_fields = Vec::with_capacity(expected_fields.len().max(syntax_fields.len()));
+        for field in syntax_fields {
+            if !seen_explicit.insert(field.name.as_str()) {
+                self.error(
+                    format!("duplicate field `{}` in struct literal", field.name),
+                    field.span,
+                );
+                let _ = self.lower_expression_expected(
+                    &field.value,
+                    expected_fields.get(&field.name),
+                );
+                continue;
+            }
+            let field_sym = self.symbol(&field.name);
+            let value =
+                self.lower_expression_expected(&field.value, expected_fields.get(&field.name));
+            actual_fields.insert(field.name.clone(), self.expression_type(value).clone());
+            lowered_fields.push((field_sym, value));
+        }
+
+        let spec = self.struct_constructions.get(&name).cloned();
+        for field_name in field_order {
+            if actual_fields.contains_key(field_name) {
+                continue;
+            }
+            let Some(expected_field_ty) = expected_fields.get(field_name) else {
+                continue;
+            };
+            if let Some(default_const) = spec
+                .as_ref()
+                .and_then(|s| s.field_default(field_name))
+                .cloned()
+            {
+                let field_sym = self.symbol(field_name);
+                let value = self.materialize_const_value(&default_const, expected_field_ty, span);
+                actual_fields.insert(field_name.clone(), expected_field_ty.clone());
+                lowered_fields.push((field_sym, value));
+            } else if matches!(expected_field_ty, ScriptType::Optional(_)) {
+                let field_sym = self.symbol(field_name);
+                let value = self.alloc_expression(
+                    HirExprKind::Literal(HirLiteral::Null),
+                    expected_field_ty.clone(),
+                    span,
+                );
+                actual_fields.insert(field_name.clone(), expected_field_ty.clone());
+                lowered_fields.push((field_sym, value));
+            }
+        }
+
+        self.check_assignment(
+            &ScriptType::Record(expected_fields.clone()),
+            &ScriptType::Record(actual_fields),
+            span,
+        );
+        let ty = ScriptType::Struct {
+            name,
+            arguments: arguments.to_vec(),
+            fields: expected_fields.clone(),
+            field_order: field_order.to_vec(),
+        };
+        self.alloc_expression(
+            HirExprKind::Map {
+                type_name: Some(name),
+                fields: self.arena.alloc_slice_copy(&lowered_fields),
+            },
+            ty,
+            span,
+        )
+    }
+
+    fn build_script_call_shape(
+        non_receiver_params: &[ScriptType],
+        call_spec: Option<&crate::call_binding::FunctionCallSpec>,
+        variadic: Option<&ScriptType>,
+        allow_labels: bool,
+    ) -> crate::call_binding::CallShapeSignature {
+        use crate::call_binding::{CallParamSpec, CallShapeSignature, ParameterOmission};
+        let trailing_opt_start = non_receiver_params
+            .iter()
+            .rposition(|p| !matches!(p, ScriptType::Optional(_)))
+            .map_or(0, |i| i + 1);
+        let params = non_receiver_params
+            .iter()
+            .enumerate()
+            .map(|(idx, param_ty)| {
+                let spec_param = call_spec.and_then(|s| s.parameters.get(idx));
+                let label = if allow_labels {
+                    spec_param.map(|p| p.name.clone())
+                } else {
+                    None
+                };
+                let omission = if let Some(default) = spec_param.and_then(|p| p.default.clone()) {
+                    ParameterOmission::DefaultConst(default)
+                } else if idx >= trailing_opt_start && matches!(param_ty, ScriptType::Optional(_)) {
+                    ParameterOmission::ImplicitNone
+                } else {
+                    ParameterOmission::Required
+                };
+                CallParamSpec {
+                    label,
+                    omission,
+                    accepts_trailing_callable: Self::type_can_accept_callable(param_ty),
+                }
+            })
+            .collect();
+        CallShapeSignature {
+            params,
+            is_variadic: variadic.is_some(),
+            variadic_accepts_callable: variadic.is_some_and(Self::type_can_accept_callable),
+            allow_labels,
+        }
+    }
+
+    fn build_native_call_shape(
+        sig: &crate::FunctionSignature,
+        param_meta: Option<&[crate::runtime::NativeParamAuthoringMeta]>,
+        exact_overload_arity: bool,
+    ) -> crate::call_binding::CallShapeSignature {
+        use crate::call_binding::{CallParamSpec, CallShapeSignature, ParameterOmission};
+        let trailing_opt_start = if exact_overload_arity {
+            sig.parameters.len()
+        } else {
+            sig.parameters
+                .iter()
+                .rposition(|p| !matches!(p, ScriptType::Optional(_)))
+                .map_or(0, |i| i + 1)
+        };
+        let params = sig
+            .parameters
+            .iter()
+            .enumerate()
+            .map(|(idx, param_ty)| {
+                let meta = param_meta.and_then(|list| list.get(idx));
+                let label = meta
+                    .map(|m| m.names.external_label.clone())
+                    .filter(|s| !s.is_empty());
+                let omission = if let Some(default) = meta.and_then(|m| m.default_value.clone()) {
+                    ParameterOmission::DefaultConst(default)
+                } else if idx >= trailing_opt_start && matches!(param_ty, ScriptType::Optional(_)) {
+                    ParameterOmission::NativeOmission
+                } else {
+                    ParameterOmission::Required
+                };
+                CallParamSpec {
+                    label,
+                    omission,
+                    accepts_trailing_callable: Self::type_can_accept_callable(param_ty),
+                }
+            })
+            .collect();
+        CallShapeSignature {
+            params,
+            is_variadic: sig.variadic.is_some(),
+            variadic_accepts_callable: sig
+                .variadic
+                .as_ref()
+                .is_some_and(Self::type_can_accept_callable),
+            allow_labels: true,
+        }
+    }
+
+    fn single_call_shape_signature(
+        &self,
+        function: ResolvedFunction,
+        callee: &'hir HirExpr<'hir>,
+        has_receiver_arg: bool,
+        literal_signature: Option<&crate::FunctionSignature>,
+    ) -> Option<crate::call_binding::CallShapeSignature> {
+        if let Some(sig) = literal_signature {
+            let meta = match function {
+                ResolvedFunction::Builtin(id) => self
+                    .manifest
+                    .and_then(|m| m.authoring_metadata(id))
+                    .map(|m| m.parameters.as_slice()),
+                _ => None,
+            };
+            return Some(Self::build_native_call_shape(sig, meta, false));
+        }
+        match function {
+            ResolvedFunction::Builtin(builtin) => {
+                let manifest = self.manifest?;
+                let sig = manifest.signature(builtin)?;
+                let meta = manifest
+                    .authoring_metadata(builtin)
+                    .map(|m| m.parameters.as_slice());
+                Some(Self::build_native_call_shape(sig, meta, false))
+            }
+            ResolvedFunction::User(id) => {
+                let decl = self.functions.get(id.0 as usize)?;
+                let skip = usize::from(has_receiver_arg && decl.has_self);
+                let non_recv = decl.parameters.get(skip..).unwrap_or(&[]);
+                let spec = (skip == usize::from(decl.has_self)).then_some(decl.call_spec.as_ref());
+                Some(Self::build_script_call_shape(non_recv, spec, None, true))
+            }
+            ResolvedFunction::External(symbol) => {
+                if let Some(sig) = self.external_functions.get(&symbol) {
+                    let is_recv_fn = self.external_receiver_functions.contains(&symbol);
+                    let skip = usize::from(has_receiver_arg && is_recv_fn);
+                    let non_recv = sig.parameters.get(skip..).unwrap_or(&[]);
+                    let spec = (skip == usize::from(is_recv_fn))
+                        .then(|| self.external_call_specs.get(&symbol).map(Arc::as_ref))
+                        .flatten();
+                    return Some(Self::build_script_call_shape(
+                        non_recv,
+                        spec,
+                        sig.variadic.as_ref(),
+                        true,
+                    ));
+                }
+                if let ScriptType::Callable {
+                    receiver: expected_recv,
+                    parameters,
+                    ..
+                } = self.expression_type(callee)
+                {
+                    let mut full = Vec::with_capacity(
+                        usize::from(expected_recv.is_some()) + parameters.len(),
+                    );
+                    if let Some(recv) = expected_recv {
+                        full.push((**recv).clone());
+                    }
+                    full.extend(parameters.iter().cloned());
+                    let skip = usize::from(has_receiver_arg).min(full.len());
+                    return Some(Self::build_script_call_shape(&full[skip..], None, None, false));
+                }
+                None
+            }
+            ResolvedFunction::Dynamic => {
+                if let ScriptType::Callable {
+                    receiver: expected_recv,
+                    parameters,
+                    ..
+                } = self.expression_type(callee)
+                {
+                    let mut full = Vec::with_capacity(
+                        usize::from(expected_recv.is_some()) + parameters.len(),
+                    );
+                    if let Some(recv) = expected_recv {
+                        full.push((**recv).clone());
+                    }
+                    full.extend(parameters.iter().cloned());
+                    let skip = usize::from(has_receiver_arg).min(full.len());
+                    Some(Self::build_script_call_shape(&full[skip..], None, None, false))
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    fn call_accepts_shape(
+        &self,
+        function: ResolvedFunction,
+        callee: &'hir HirExpr<'hir>,
+        has_receiver_arg: bool,
+        literal_signature: Option<&crate::FunctionSignature>,
+        paren_args: &[crate::Argument],
+        trailing: Option<crate::call_binding::TrailingSyntax>,
+    ) -> bool {
+        if literal_signature.is_none()
+            && let ResolvedFunction::Builtin(builtin) = function
+            && let Some(manifest) = self.manifest
+            && let Some(overloads) = manifest.overloads(builtin)
+            && !overloads.is_empty()
+        {
+            let Some(primary) = manifest.signature(builtin) else {
+                return true;
+            };
+            let auth = manifest.authoring_metadata(builtin);
+            return std::iter::once(primary)
+                .chain(overloads.iter())
+                .enumerate()
+                .any(|(idx, sig)| {
+                    let pmeta = if idx == 0 {
+                        auth.map(|m| m.parameters.as_slice())
+                    } else {
+                        auth.and_then(|m| m.overload_parameters.get(idx - 1).map(Vec::as_slice))
+                    };
+                    let shape = Self::build_native_call_shape(sig, pmeta, true);
+                    crate::call_binding::bind_call_shape(&shape, paren_args, trailing).is_ok()
+                });
+        }
+        let Some(shape) =
+            self.single_call_shape_signature(function, callee, has_receiver_arg, literal_signature)
+        else {
+            return true;
+        };
+        crate::call_binding::bind_call_shape(&shape, paren_args, trailing).is_ok()
+    }
+
+    fn emit_call_error_with_hint(&mut self, function: ResolvedFunction, message: String, span: Span) {
+        let hint = match function {
+            ResolvedFunction::Builtin(builtin) => self
+                .manifest
+                .and_then(|manifest| manifest.migration_hint(builtin)),
+            _ => self.receiver_migration_hint(function),
+        };
+        let full = match hint {
+            Some(h) => format!("{message}; {h}"),
+            None => message,
+        };
+        self.error(full, span);
+    }
+
     fn type_can_accept_callable(ty: &ScriptType) -> bool {
         match ty {
             ScriptType::Callable { .. }
@@ -3986,116 +4910,6 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
             ScriptType::Optional(inner) => Self::type_can_accept_callable(inner),
             ScriptType::Union(arms) => arms.iter().any(Self::type_can_accept_callable),
             _ => false,
-        }
-    }
-
-    fn params_accept_arity(
-        parameters: &[ScriptType],
-        variadic: Option<&ScriptType>,
-        arity: usize,
-        require_callable_tail: bool,
-    ) -> bool {
-        let required = parameters
-            .iter()
-            .rposition(|parameter| !matches!(parameter, ScriptType::Optional(_)))
-            .map_or(0, |index| index + 1);
-        if arity < required || (variadic.is_none() && arity > parameters.len()) {
-            return false;
-        }
-        if require_callable_tail {
-            return arity > 0
-                && parameters
-                    .get(arity - 1)
-                    .or(variadic)
-                    .is_some_and(Self::type_can_accept_callable);
-        }
-        true
-    }
-
-    fn call_accepts_arity(
-        &self,
-        function: ResolvedFunction,
-        callee: &'hir HirExpr<'hir>,
-        literal_signature: Option<&crate::FunctionSignature>,
-        arity: usize,
-        require_callable_tail: bool,
-    ) -> bool {
-        if let Some(sig) = literal_signature {
-            return Self::params_accept_arity(
-                &sig.parameters,
-                sig.variadic.as_ref(),
-                arity,
-                require_callable_tail,
-            );
-        }
-        match function {
-            ResolvedFunction::Builtin(builtin) => {
-                let Some(manifest) = self.manifest else {
-                    return false;
-                };
-                let Some(primary) = manifest.signature(builtin) else {
-                    return true;
-                };
-                let overloads = manifest.overloads(builtin);
-                let has_overloads = overloads.is_some_and(|list| !list.is_empty());
-                std::iter::once(primary)
-                    .chain(overloads.into_iter().flatten())
-                    .any(|sig| {
-                        if has_overloads {
-                            sig.parameters.len() == arity
-                                && (!require_callable_tail
-                                    || (arity > 0
-                                        && sig
-                                            .parameters
-                                            .get(arity - 1)
-                                            .is_some_and(Self::type_can_accept_callable)))
-                        } else {
-                            Self::params_accept_arity(
-                                &sig.parameters,
-                                sig.variadic.as_ref(),
-                                arity,
-                                require_callable_tail,
-                            )
-                        }
-                    })
-            }
-            ResolvedFunction::User(id) => self.functions.get(id.0 as usize).is_some_and(|decl| {
-                Self::params_accept_arity(&decl.parameters, None, arity, require_callable_tail)
-            }),
-            ResolvedFunction::External(symbol) => {
-                self.external_functions.get(&symbol).is_some_and(|sig| {
-                    Self::params_accept_arity(
-                        &sig.parameters,
-                        sig.variadic.as_ref(),
-                        arity,
-                        require_callable_tail,
-                    )
-                })
-            }
-            ResolvedFunction::Dynamic => match self.expression_type(callee) {
-                ScriptType::Callable {
-                    receiver,
-                    parameters,
-                    ..
-                } => {
-                    let full_len = usize::from(receiver.is_some()) + parameters.len();
-                    if full_len != arity {
-                        return false;
-                    }
-                    if require_callable_tail {
-                        return arity > 0
-                            && receiver
-                                .as_deref()
-                                .into_iter()
-                                .chain(parameters.iter())
-                                .nth(arity - 1)
-                                .is_some_and(Self::type_can_accept_callable);
-                    }
-                    true
-                }
-                ScriptType::Function | ScriptType::Any | ScriptType::Never => true,
-                _ => false,
-            },
         }
     }
 
@@ -4244,57 +5058,96 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                 explicit_types = types;
             }
         }
+        let (paren_args, trailing_syntax) =
+            crate::call_binding::split_call_arguments(arguments, trailing_block);
+
         let overload_candidates: Option<
-            Vec<(&crate::FunctionSignature, BTreeMap<SymbolId, ScriptType>)>,
+            Vec<(
+                &crate::FunctionSignature,
+                crate::call_binding::BoundCall,
+                BTreeMap<SymbolId, ScriptType>,
+            )>,
         > = if literal_signature.is_none()
             && let ResolvedFunction::Builtin(builtin) = function
             && let Some(manifest) = self.manifest
             && let Some(overloads) = manifest.overloads(builtin)
             && !overloads.is_empty()
         {
-            let total_arity = arguments.len()
-                + usize::from(receiver.is_some())
-                + usize::from(trailing_block.is_some());
+            let auth = manifest.authoring_metadata(builtin);
             let mut matching = Vec::new();
-            for sig in manifest.signature(builtin).into_iter().chain(overloads.iter()) {
-                if sig.parameters.len() == total_arity {
-                    matching.push((sig, BTreeMap::new()));
+            let mut first_label_err: Option<crate::call_binding::CallBindError> = None;
+            for (idx, sig) in manifest
+                .signature(builtin)
+                .into_iter()
+                .chain(overloads.iter())
+                .enumerate()
+            {
+                let pmeta = if idx == 0 {
+                    auth.map(|m| m.parameters.as_slice())
+                } else {
+                    auth.and_then(|m| m.overload_parameters.get(idx - 1).map(Vec::as_slice))
+                };
+                let shape = Self::build_native_call_shape(sig, pmeta, true);
+                match crate::call_binding::bind_call_shape(&shape, paren_args, trailing_syntax) {
+                    Ok(bound) => matching.push((sig, bound, BTreeMap::new())),
+                    Err(err) => {
+                        if err.is_label_error() && first_label_err.is_none() {
+                            first_label_err = Some(err);
+                        }
+                    }
                 }
+            }
+            if matching.is_empty()
+                && let Some(err) = first_label_err
+            {
+                for arg in paren_args {
+                    let direct = self.direct_callee;
+                    self.direct_callee = false;
+                    let _ = self.lower_expression(&arg.value);
+                    self.direct_callee = direct;
+                }
+                if let Some(block) = trailing_block {
+                    let _ = self.lower_trailing_closure(block, None);
+                } else if let Some(crate::call_binding::TrailingSyntax::Lambda {
+                    source_arg_index,
+                    ..
+                }) = trailing_syntax
+                {
+                    let _ = self.lower_expression(&arguments[source_arg_index].value);
+                }
+                self.emit_call_error_with_hint(function, err.message(), err.span(call_span));
+                return self.alloc_expression(
+                    HirExprKind::Literal(HirLiteral::Unit),
+                    ScriptType::Never,
+                    call_span,
+                );
             }
             Some(matching)
         } else {
             None
         };
         if let Some(mut candidates) = overload_candidates {
-            let mut lowered_args = Vec::with_capacity(
-                arguments.len()
-                    + usize::from(receiver.is_some())
-                    + usize::from(trailing_block.is_some()),
-            );
-            if let Some(receiver) = receiver {
-                lowered_args.push(HirArgument {
-                    label: None,
-                    value: receiver,
-                    span: receiver.span,
-                });
-            }
-            for argument in arguments.iter() {
-                let pos = lowered_args.len();
+            let recv_offset = usize::from(receiver.is_some());
+            let mut lowered_paren: Vec<&'hir HirExpr<'hir>> = Vec::with_capacity(paren_args.len());
+            for (src_idx, argument) in paren_args.iter().enumerate() {
                 let expected = if candidates.len() == 1 {
+                    let pos = candidates[0].1.source_to_param[src_idx].0 + recv_offset;
                     candidates[0]
                         .0
                         .parameters
                         .get(pos)
-                        .map(|ty| self.substituted_type(ty, &candidates[0].1, argument.span))
+                        .map(|ty| self.substituted_type(ty, &candidates[0].2, argument.span))
                 } else if !candidates.is_empty() {
+                    let first_pos = candidates[0].1.source_to_param[src_idx].0 + recv_offset;
                     let first = candidates[0]
                         .0
                         .parameters
-                        .get(pos)
-                        .map(|ty| self.substituted_type(ty, &candidates[0].1, argument.span));
+                        .get(first_pos)
+                        .map(|ty| self.substituted_type(ty, &candidates[0].2, argument.span));
                     let all_same = first.is_some() && {
                         let mut same = true;
-                        for (sig, b) in &candidates[1..] {
+                        for (sig, bound, b) in &candidates[1..] {
+                            let pos = bound.source_to_param[src_idx].0 + recv_offset;
                             let other = sig
                                 .parameters
                                 .get(pos)
@@ -4311,7 +5164,8 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                     } else if matches!(argument.value.kind, ExprKind::Symbol(_)) {
                         let mut found: Option<ScriptType> = None;
                         let mut ambiguous = false;
-                        for (sig, b) in &candidates {
+                        for (sig, bound, b) in &candidates {
+                            let pos = bound.source_to_param[src_idx].0 + recv_offset;
                             if let Some(ty) = sig.parameters.get(pos) {
                                 let sub = self.substituted_type(ty, b, argument.span);
                                 if matches!(sub, ScriptType::Enum { .. }) {
@@ -4336,90 +5190,223 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                 self.direct_callee = direct;
                 let actual = self.expression_type(value).clone();
                 let mut next = Vec::new();
-                for (sig, bindings) in candidates.iter() {
+                for (sig, bound, bindings) in candidates.iter() {
+                    let pos = bound.source_to_param[src_idx].0 + recv_offset;
                     if let Some(param) = sig.parameters.get(pos) {
                         let mut trial = bindings.clone();
                         infer_type_argument(param, &actual, &mut trial);
                         let expected_sub = self.substituted_type(param, &trial, argument.span);
                         if expected_sub.accepts_native_argument(&actual) {
-                            next.push((*sig, trial));
+                            next.push((*sig, bound.clone(), trial));
                         }
                     }
                 }
                 if !next.is_empty() {
                     candidates = next;
                 }
-                lowered_args.push(HirArgument {
-                    label: argument.label.as_deref().map(|label| self.symbol(label)),
-                    value,
-                    span: argument.span,
-                });
+                lowered_paren.push(value);
             }
-            if let Some(block) = trailing_block {
-                let pos = lowered_args.len();
-                let expected = if candidates.len() == 1 {
-                    candidates[0]
-                        .0
-                        .parameters
-                        .get(pos)
-                        .map(|ty| self.substituted_type(ty, &candidates[0].1, block.span))
+            let lowered_trailing: Option<&'hir HirExpr<'hir>> =
+                if let Some(tsyn) = trailing_syntax {
+                    let ts_span = tsyn.span();
+                    let expected = if candidates.len() == 1 {
+                        match candidates[0].1.trailing {
+                            Some(crate::call_binding::TrailingBinding::Param(p)) => candidates[0]
+                                .0
+                                .parameters
+                                .get(p.0 + recv_offset)
+                                .map(|ty| self.substituted_type(ty, &candidates[0].2, ts_span)),
+                            Some(crate::call_binding::TrailingBinding::Variadic(_)) => {
+                                candidates[0].0.variadic.as_ref().map(|ty| {
+                                    self.substituted_type(ty, &candidates[0].2, ts_span)
+                                })
+                            }
+                            None => None,
+                        }
+                    } else {
+                        None
+                    };
+                    let direct = self.direct_callee;
+                    self.direct_callee = false;
+                    let closure = match tsyn {
+                        crate::call_binding::TrailingSyntax::Block { .. } => {
+                            self.lower_trailing_closure(
+                                trailing_block.expect("TrailingSyntax::Block has trailing_block"),
+                                expected.as_ref(),
+                            )
+                        }
+                        crate::call_binding::TrailingSyntax::Lambda {
+                            source_arg_index, ..
+                        } => self.lower_expression_expected(
+                            &arguments[source_arg_index].value,
+                            expected.as_ref(),
+                        ),
+                    };
+                    self.direct_callee = direct;
+                    let actual = self.expression_type(closure).clone();
+                    let mut next = Vec::new();
+                    for (sig, bound, bindings) in candidates.iter() {
+                        let param_opt = match bound.trailing {
+                            Some(crate::call_binding::TrailingBinding::Param(p)) => {
+                                sig.parameters.get(p.0 + recv_offset)
+                            }
+                            Some(crate::call_binding::TrailingBinding::Variadic(_)) => {
+                                sig.variadic.as_ref()
+                            }
+                            None => None,
+                        };
+                        if let Some(param) = param_opt {
+                            let mut trial = bindings.clone();
+                            infer_type_argument(param, &actual, &mut trial);
+                            let expected_sub = self.substituted_type(param, &trial, ts_span);
+                            if expected_sub.accepts_native_argument(&actual) {
+                                next.push((*sig, bound.clone(), trial));
+                            }
+                        }
+                    }
+                    if !next.is_empty() {
+                        candidates = next;
+                    }
+                    Some(closure)
                 } else {
                     None
                 };
-                let direct = self.direct_callee;
-                self.direct_callee = false;
-                let closure = self.lower_trailing_closure(block, expected.as_ref());
-                self.direct_callee = direct;
-                let actual = self.expression_type(closure).clone();
-                let mut next = Vec::new();
-                for (sig, bindings) in candidates.iter() {
-                    if let Some(param) = sig.parameters.get(pos) {
-                        let mut trial = bindings.clone();
-                        infer_type_argument(param, &actual, &mut trial);
-                        let expected_sub = self.substituted_type(param, &trial, block.span);
-                        if expected_sub.accepts_native_argument(&actual) {
-                            next.push((*sig, trial));
+
+            let mut final_args = Vec::new();
+            if let Some(recv) = receiver {
+                final_args.push(HirArgument {
+                    label: None,
+                    value: recv,
+                    span: recv.span,
+                });
+            }
+            let result_ty = if let Some((sig, bound, bindings)) = candidates.first() {
+                let last_non_omitted = bound
+                    .slots
+                    .iter()
+                    .rposition(|s| !matches!(s, crate::call_binding::BoundSlot::OmittedNative));
+                for (slot_idx, slot) in bound.slots.iter().enumerate() {
+                    let param_ty = sig
+                        .parameters
+                        .get(slot_idx + recv_offset)
+                        .map(|ty| self.substituted_type(ty, bindings, call_span))
+                        .unwrap_or(ScriptType::Any);
+                    match slot {
+                        crate::call_binding::BoundSlot::Explicit {
+                            source_arg_index,
+                            argument_span,
+                            ..
+                        } => {
+                            final_args.push(HirArgument {
+                                label: None,
+                                value: lowered_paren[*source_arg_index],
+                                span: *argument_span,
+                            });
+                        }
+                        crate::call_binding::BoundSlot::TrailingCallable { span, .. } => {
+                            if let Some(closure) = lowered_trailing {
+                                final_args.push(HirArgument {
+                                    label: None,
+                                    value: closure,
+                                    span: *span,
+                                });
+                            }
+                        }
+                        crate::call_binding::BoundSlot::Defaulted { value } => {
+                            let val = self.materialize_const_value(value, &param_ty, call_span);
+                            final_args.push(HirArgument {
+                                label: None,
+                                value: val,
+                                span: call_span,
+                            });
+                        }
+                        crate::call_binding::BoundSlot::ImplicitNone => {
+                            let val = self.alloc_expression(
+                                HirExprKind::Literal(HirLiteral::Null),
+                                param_ty,
+                                call_span,
+                            );
+                            final_args.push(HirArgument {
+                                label: None,
+                                value: val,
+                                span: call_span,
+                            });
+                        }
+                        crate::call_binding::BoundSlot::OmittedNative => {
+                            if last_non_omitted.is_some_and(|last| slot_idx < last) {
+                                let val = self.alloc_expression(
+                                    HirExprKind::Literal(HirLiteral::Null),
+                                    param_ty,
+                                    call_span,
+                                );
+                                final_args.push(HirArgument {
+                                    label: None,
+                                    value: val,
+                                    span: call_span,
+                                });
+                            }
                         }
                     }
                 }
-                if !next.is_empty() {
-                    candidates = next;
+                for varg in &bound.variadic_args {
+                    if varg.is_trailing_callable {
+                        if let Some(closure) = lowered_trailing {
+                            final_args.push(HirArgument {
+                                label: None,
+                                value: closure,
+                                span: varg.argument_span,
+                            });
+                        }
+                    } else if let Some(src_idx) = varg.source_arg_index {
+                        final_args.push(HirArgument {
+                            label: None,
+                            value: lowered_paren[src_idx],
+                            span: varg.argument_span,
+                        });
+                    }
                 }
-                lowered_args.push(HirArgument {
-                    label: None,
-                    value: closure,
-                    span: block.span,
-                });
-            }
-            let lowered_args = self.arena.alloc_slice_copy(&lowered_args);
-            let result_ty = if let Some((sig, bindings)) = candidates.first() {
-                for (parameter, argument) in sig.parameters.iter().zip(lowered_args) {
+                for (parameter, argument) in sig.parameters.iter().zip(&final_args) {
                     let expected = self.substituted_type(parameter, bindings, argument.span);
                     let actual = self.expression_type(argument.value).clone();
                     self.check_assignment(&expected, &actual, argument.span);
                 }
                 for (param_sym, protocol) in &sig.auto_bounds {
-                    if let Some(bound_ty) = bindings.get(param_sym) {
-                        if let Err(message) = satisfies_auto_protocol(
+                    if let Some(bound_ty) = bindings.get(param_sym)
+                        && let Err(message) = satisfies_auto_protocol(
                             bound_ty,
                             protocol,
                             &self.current_auto_bounds,
-                        ) {
-                            self.error(message, call_span);
-                        }
+                        )
+                    {
+                        self.error(message, call_span);
                     }
                 }
                 self.substituted_type(&sig.result, bindings, call_span)
             } else {
+                for (idx, val) in lowered_paren.iter().enumerate() {
+                    final_args.push(HirArgument {
+                        label: None,
+                        value: val,
+                        span: paren_args[idx].span,
+                    });
+                }
+                if let (Some(closure), Some(tsyn)) = (lowered_trailing, trailing_syntax) {
+                    final_args.push(HirArgument {
+                        label: None,
+                        value: closure,
+                        span: tsyn.span(),
+                    });
+                }
                 self.error(
                     format!(
                         "no matching overload accepts {} arguments",
-                        lowered_args.len()
+                        final_args.len()
                     ),
                     call_span,
                 );
                 ScriptType::Never
             };
+            let lowered_args = self.arena.alloc_slice_copy(&final_args);
             return self.alloc_expression(
                 HirExprKind::Call {
                     type_bindings: &[],
@@ -4446,7 +5433,30 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                 .get(function.0 as usize)
                 .map(|function| (Some(function.parameters.clone()), None))
                 .unwrap_or((None, None)),
-            _ => match self.expression_type(callee) {
+            ResolvedFunction::External(symbol) => {
+                if let Some(sig) = self.external_functions.get(&symbol) {
+                    (Some(sig.parameters.clone()), sig.variadic.clone())
+                } else {
+                    match self.expression_type(callee) {
+                        ScriptType::Callable {
+                            receiver: expected_recv,
+                            parameters,
+                            ..
+                        } => {
+                            let mut full = Vec::with_capacity(
+                                usize::from(expected_recv.is_some()) + parameters.len(),
+                            );
+                            if let Some(recv) = expected_recv {
+                                full.push((**recv).clone());
+                            }
+                            full.extend(parameters.iter().cloned());
+                            (Some(full), None)
+                        }
+                        _ => (None, None),
+                    }
+                }
+            }
+            ResolvedFunction::Dynamic => match self.expression_type(callee) {
                 ScriptType::Callable {
                     receiver: expected_recv,
                     parameters,
@@ -4482,6 +5492,16 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
         // arguments determine the input types of subsequent closures.
         let mut contextual_bindings = if literal_signature.is_some() {
             BTreeMap::new()
+        } else if let Some(recv) = receiver {
+            self.infer_call_types(
+                function,
+                callee,
+                &[HirArgument {
+                    label: None,
+                    value: recv,
+                    span: recv.span,
+                }],
+            )
         } else {
             self.infer_call_types(function, callee, &[])
         };
@@ -4490,92 +5510,348 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
         {
             infer_type_argument(&signature.result, expected, &mut contextual_bindings);
         }
-        let mut arguments = arguments
-            .iter()
-            .enumerate()
-            .map(|(index, argument)| {
-                let parameter = expected_parameters
+
+        let call_shape = self.single_call_shape_signature(
+            function,
+            callee,
+            receiver.is_some(),
+            literal_signature,
+        );
+        let recv_offset = match function {
+            ResolvedFunction::Builtin(_) => 0,
+            _ => usize::from(receiver.is_some()),
+        };
+
+        let mut skip_post_arity_check = false;
+        let lowered_arguments_vec: Vec<HirArgument<'hir>> = if let Some(shape) = call_shape {
+            match crate::call_binding::bind_call_shape(&shape, paren_args, trailing_syntax) {
+                Ok(bound) => {
+                    let non_recv_expected: &[ScriptType] = expected_parameters
+                        .as_deref()
+                        .and_then(|p| p.get(recv_offset..))
+                        .unwrap_or(&[]);
+                    let mut lowered_paren = Vec::with_capacity(paren_args.len());
+                    for (src_idx, argument) in paren_args.iter().enumerate() {
+                        let formal_idx = bound.source_to_param[src_idx].0;
+                        let parameter = non_recv_expected
+                            .get(formal_idx)
+                            .or(expected_variadic.as_ref());
+                        let expected = parameter.map(|ty| {
+                            self.substituted_type(ty, &contextual_bindings, argument.span)
+                        });
+                        let direct = self.direct_callee;
+                        self.direct_callee = false;
+                        let value =
+                            self.lower_expression_expected(&argument.value, expected.as_ref());
+                        self.direct_callee = direct;
+                        if let Some(parameter) = parameter {
+                            infer_type_argument(
+                                parameter,
+                                self.expression_type(value),
+                                &mut contextual_bindings,
+                            );
+                        }
+                        lowered_paren.push(value);
+                    }
+                    let lowered_trailing = if let Some(tsyn) = trailing_syntax {
+                        let ts_span = tsyn.span();
+                        let raw_param = match bound.trailing {
+                            Some(crate::call_binding::TrailingBinding::Param(p)) => {
+                                non_recv_expected.get(p.0)
+                            }
+                            Some(crate::call_binding::TrailingBinding::Variadic(_)) => {
+                                expected_variadic.as_ref()
+                            }
+                            None => None,
+                        };
+                        let expected = raw_param
+                            .map(|ty| self.substituted_type(ty, &contextual_bindings, ts_span));
+                        let direct = self.direct_callee;
+                        self.direct_callee = false;
+                        let closure = match tsyn {
+                            crate::call_binding::TrailingSyntax::Block { .. } => {
+                                self.lower_trailing_closure(
+                                    trailing_block
+                                        .expect("TrailingSyntax::Block has trailing_block"),
+                                    expected.as_ref(),
+                                )
+                            }
+                            crate::call_binding::TrailingSyntax::Lambda {
+                                source_arg_index,
+                                ..
+                            } => self.lower_expression_expected(
+                                &arguments[source_arg_index].value,
+                                expected.as_ref(),
+                            ),
+                        };
+                        self.direct_callee = direct;
+                        if let Some(parameter) = raw_param {
+                            infer_type_argument(
+                                parameter,
+                                self.expression_type(closure),
+                                &mut contextual_bindings,
+                            );
+                        }
+                        Some(closure)
+                    } else {
+                        None
+                    };
+
+                    let mut ordered = Vec::new();
+                    if let Some(recv) = receiver {
+                        ordered.push(HirArgument {
+                            label: None,
+                            value: recv,
+                            span: recv.span,
+                        });
+                    }
+                    let last_non_omitted = bound
+                        .slots
+                        .iter()
+                        .rposition(|s| !matches!(s, crate::call_binding::BoundSlot::OmittedNative));
+                    for (slot_idx, slot) in bound.slots.iter().enumerate() {
+                        let target_ty = non_recv_expected
+                            .get(slot_idx)
+                            .map(|ty| self.substituted_type(ty, &contextual_bindings, call_span))
+                            .unwrap_or(ScriptType::Any);
+                        match slot {
+                            crate::call_binding::BoundSlot::Explicit {
+                                source_arg_index,
+                                argument_span,
+                                ..
+                            } => {
+                                ordered.push(HirArgument {
+                                    label: None,
+                                    value: lowered_paren[*source_arg_index],
+                                    span: *argument_span,
+                                });
+                            }
+                            crate::call_binding::BoundSlot::TrailingCallable { span, .. } => {
+                                if let Some(closure) = lowered_trailing {
+                                    ordered.push(HirArgument {
+                                        label: None,
+                                        value: closure,
+                                        span: *span,
+                                    });
+                                }
+                            }
+                            crate::call_binding::BoundSlot::Defaulted { value } => {
+                                let val =
+                                    self.materialize_const_value(value, &target_ty, call_span);
+                                ordered.push(HirArgument {
+                                    label: None,
+                                    value: val,
+                                    span: call_span,
+                                });
+                            }
+                            crate::call_binding::BoundSlot::ImplicitNone => {
+                                let val = self.alloc_expression(
+                                    HirExprKind::Literal(HirLiteral::Null),
+                                    target_ty,
+                                    call_span,
+                                );
+                                ordered.push(HirArgument {
+                                    label: None,
+                                    value: val,
+                                    span: call_span,
+                                });
+                            }
+                            crate::call_binding::BoundSlot::OmittedNative => {
+                                if last_non_omitted.is_some_and(|last| slot_idx < last) {
+                                    let val = self.alloc_expression(
+                                        HirExprKind::Literal(HirLiteral::Null),
+                                        target_ty,
+                                        call_span,
+                                    );
+                                    ordered.push(HirArgument {
+                                        label: None,
+                                        value: val,
+                                        span: call_span,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    for varg in &bound.variadic_args {
+                        if varg.is_trailing_callable {
+                            if let Some(closure) = lowered_trailing {
+                                ordered.push(HirArgument {
+                                    label: None,
+                                    value: closure,
+                                    span: varg.argument_span,
+                                });
+                            }
+                        } else if let Some(src_idx) = varg.source_arg_index {
+                            ordered.push(HirArgument {
+                                label: None,
+                                value: lowered_paren[src_idx],
+                                span: varg.argument_span,
+                            });
+                        }
+                    }
+                    ordered
+                }
+                Err(bind_err) => {
+                    skip_post_arity_check = true;
+                    let non_recv_expected: &[ScriptType] = expected_parameters
+                        .as_deref()
+                        .and_then(|p| p.get(recv_offset..))
+                        .unwrap_or(&[]);
+                    let mut fallback = Vec::new();
+                    if let Some(recv) = receiver {
+                        fallback.push(HirArgument {
+                            label: None,
+                            value: recv,
+                            span: recv.span,
+                        });
+                    }
+                    for (idx, argument) in paren_args.iter().enumerate() {
+                        let expected = non_recv_expected
+                            .get(idx)
+                            .or(expected_variadic.as_ref())
+                            .map(|ty| {
+                                self.substituted_type(ty, &contextual_bindings, argument.span)
+                            });
+                        let direct = self.direct_callee;
+                        self.direct_callee = false;
+                        let value =
+                            self.lower_expression_expected(&argument.value, expected.as_ref());
+                        self.direct_callee = direct;
+                        fallback.push(HirArgument {
+                            label: None,
+                            value,
+                            span: argument.span,
+                        });
+                    }
+                    if let Some(block) = trailing_block {
+                        let closure = self.lower_trailing_closure(block, None);
+                        fallback.push(HirArgument {
+                            label: None,
+                            value: closure,
+                            span: block.span,
+                        });
+                    } else if let Some(crate::call_binding::TrailingSyntax::Lambda {
+                        source_arg_index,
+                        span,
+                    }) = trailing_syntax
+                    {
+                        let closure = self.lower_expression(&arguments[source_arg_index].value);
+                        fallback.push(HirArgument {
+                            label: None,
+                            value: closure,
+                            span,
+                        });
+                    }
+                    self.emit_call_error_with_hint(
+                        function,
+                        bind_err.message(),
+                        bind_err.span(call_span),
+                    );
+                    fallback
+                }
+            }
+        } else {
+            if function == ResolvedFunction::Dynamic {
+                for argument in arguments {
+                    if let Some(label) = &argument.label {
+                        let err = crate::call_binding::CallBindError::LabelsNotSupportedOnDynamicCall {
+                            label: label.clone(),
+                            span: Span {
+                                start: argument.span.start,
+                                end: (argument.span.start + label.len()).min(argument.span.end),
+                            },
+                        };
+                        self.error(err.message(), err.span(argument.span));
+                        skip_post_arity_check = true;
+                        break;
+                    }
+                }
+            }
+            let mut untyped = arguments
+                .iter()
+                .enumerate()
+                .map(|(index, argument)| {
+                    let parameter = expected_parameters
+                        .as_ref()
+                        .and_then(|parameters| parameters.get(index + recv_offset))
+                        .or(expected_variadic.as_ref());
+                    let expected = parameter.map(|ty| {
+                        self.substituted_type(ty, &contextual_bindings, argument.span)
+                    });
+                    let direct = self.direct_callee;
+                    self.direct_callee = false;
+                    let value = self.lower_expression_expected(&argument.value, expected.as_ref());
+                    self.direct_callee = direct;
+                    if let Some(parameter) = parameter {
+                        infer_type_argument(
+                            parameter,
+                            self.expression_type(value),
+                            &mut contextual_bindings,
+                        );
+                    }
+                    HirArgument {
+                        label: argument.label.as_deref().map(|label| self.symbol(label)),
+                        value,
+                        span: argument.span,
+                    }
+                })
+                .collect::<Vec<_>>();
+            if let Some(recv) = receiver {
+                untyped.insert(
+                    0,
+                    HirArgument {
+                        label: None,
+                        value: recv,
+                        span: recv.span,
+                    },
+                );
+            }
+            if let Some(block) = trailing_block {
+                let expected = expected_parameters
                     .as_ref()
-                    .and_then(|parameters| {
-                        parameters.get(index + usize::from(receiver.is_some()))
-                    })
-                    .or(expected_variadic.as_ref());
-                let expected =
-                    parameter.map(|ty| self.substituted_type(ty, &contextual_bindings, argument.span));
+                    .and_then(|parameters| parameters.get(untyped.len()))
+                    .map(|ty| self.substituted_type(ty, &contextual_bindings, block.span));
                 let direct = self.direct_callee;
                 self.direct_callee = false;
-                let value = self.lower_expression_expected(&argument.value, expected.as_ref());
+                let closure = self.lower_trailing_closure(block, expected.as_ref());
                 self.direct_callee = direct;
-                if let Some(parameter) = parameter {
+                if let Some(parameter) = expected.as_ref() {
                     infer_type_argument(
                         parameter,
-                        self.expression_type(value),
+                        self.expression_type(closure),
                         &mut contextual_bindings,
                     );
                 }
-                HirArgument {
-                    label: argument.label.as_deref().map(|label| self.symbol(label)),
-                    value,
-                    span: argument.span,
-                }
-            })
-            .collect::<Vec<_>>();
-        if let Some(receiver) = receiver {
-            arguments.insert(
-                0,
-                HirArgument {
+                untyped.push(HirArgument {
                     label: None,
-                    value: receiver,
-                    span: receiver.span,
-                },
-            );
-        }
-        if let Some(block) = trailing_block {
-            let expected = expected_parameters
-                .as_ref()
-                .and_then(|parameters| parameters.get(arguments.len()))
-                .map(|ty| self.substituted_type(ty, &contextual_bindings, block.span));
-            let direct = self.direct_callee;
-            self.direct_callee = false;
-            let closure = self.lower_trailing_closure(block, expected.as_ref());
-            self.direct_callee = direct;
-            if let Some(parameter) = expected.as_ref() {
-                infer_type_argument(
-                    parameter,
-                    self.expression_type(closure),
-                    &mut contextual_bindings,
-                );
-            }
-            arguments.push(HirArgument {
-                label: None,
-                value: closure,
-                span: block.span,
-            });
-        }
-        // Match native optional-argument semantics with ordinary calls:
-        // omitted trailing Optional parameters are explicit none values.
-        if !matches!(function, ResolvedFunction::Builtin(_))
-            && let Some(parameters) = &expected_parameters
-            && arguments.len() < parameters.len()
-            && parameters[arguments.len()..]
-                .iter()
-                .all(|ty| matches!(ty, ScriptType::Optional(_)))
-        {
-            for ty in &parameters[arguments.len()..] {
-                let value = self.alloc_expression(
-                    HirExprKind::Literal(HirLiteral::Null),
-                    ty.clone(),
-                    call_span,
-                );
-                arguments.push(HirArgument {
-                    label: None,
-                    value,
-                    span: call_span,
+                    value: closure,
+                    span: block.span,
                 });
             }
-        }
-        let arguments = self.arena.alloc_slice_copy(&arguments);
-        if let Some(signature) = literal_signature {
+            untyped
+        };
+
+        let arguments = self.arena.alloc_slice_copy(&lowered_arguments_vec);
+        if skip_post_arity_check {
+            // Shape error already emitted; still validate non-callable dynamic receiver if needed.
+            if function == ResolvedFunction::Dynamic {
+                match self.expression_type(callee) {
+                    ScriptType::Any => {
+                        self.error(
+                            "cannot call Any; explicitly cast to a function type such as `(Int) -> Int` using `as`, `as?`, or `as!` before calling",
+                            callee.span,
+                        );
+                    }
+                    ScriptType::Callable { .. } | ScriptType::Function | ScriptType::Never => {}
+                    ty => {
+                        self.error(
+                            format!("cannot call {ty:?}; expected a function value"),
+                            callee.span,
+                        );
+                    }
+                }
+            }
+        } else if let Some(signature) = literal_signature {
             if arguments.len() != signature.parameters.len() {
                 self.error(
                     format!(
@@ -5192,36 +6468,23 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
             fields: expected_fields,
             field_order,
         }) = expected
-            && let ExprKind::StructLiteral(fields) = &expression.kind
+            && let Some(fields) = match &expression.kind {
+                ExprKind::StructLiteral(fields) => Some(fields.as_slice()),
+                ExprKind::TypedStructLiteral { type_name, fields }
+                    if self.nominal_symbol(type_name) == *name
+                        || self.symbols.get(type_name) == Some(*name) =>
+                {
+                    Some(fields.as_slice())
+                }
+                _ => None,
+            }
         {
-            let mut actual_fields = BTreeMap::new();
-            let fields = fields
-                .iter()
-                .map(|field| {
-                    let field_name = self.symbol(&field.name);
-                    let value = self
-                        .lower_expression_expected(&field.value, expected_fields.get(&field.name));
-                    actual_fields.insert(field.name.clone(), self.expression_type(value).clone());
-                    (field_name, value)
-                })
-                .collect::<Vec<_>>();
-            self.check_assignment(
-                &ScriptType::Record(expected_fields.clone()),
-                &ScriptType::Record(actual_fields),
-                expression.span,
-            );
-            let ty = ScriptType::Struct {
-                name: *name,
-                arguments: arguments.clone(),
-                fields: expected_fields.clone(),
-                field_order: field_order.clone(),
-            };
-            return self.alloc_expression(
-                HirExprKind::Map {
-                    type_name: Some(*name),
-                    fields: self.arena.alloc_slice_copy(&fields),
-                },
-                ty,
+            return self.lower_nominal_struct_literal(
+                *name,
+                arguments,
+                expected_fields,
+                field_order,
+                fields,
                 expression.span,
             );
         }
@@ -5267,6 +6530,32 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                     (name, value)
                 })
                 .collect::<Vec<_>>();
+            if matches!(expected_record, ScriptType::Record(_))
+                && let Some(type_sym) = type_name
+                && let Some(spec) = self.struct_constructions.get(&type_sym).cloned()
+            {
+                for fspec in &spec.fields {
+                    if !actual_fields.contains_key(&fspec.name)
+                        && let Some(const_val) = &fspec.default
+                    {
+                        let target_ty = expected_fields
+                            .get(&fspec.name)
+                            .cloned()
+                            .unwrap_or_else(|| {
+                                if matches!(const_val, crate::call_binding::ConstValue::Null) {
+                                    ScriptType::Optional(Box::new(ScriptType::Any))
+                                } else {
+                                    ScriptType::Any
+                                }
+                            });
+                        let val =
+                            self.materialize_const_value(const_val, &target_ty, expression.span);
+                        actual_fields
+                            .insert(fspec.name.clone(), self.expression_type(val).clone());
+                        fields.push((self.symbol(&fspec.name), val));
+                    }
+                }
+            }
             // A contextually typed record may omit optional fields. Materialize
             // them as none so its runtime shape still matches the full schema.
             for (name, ty) in expected_fields {
@@ -5406,46 +6695,19 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
         else {
             return self.lower_expression(expression);
         };
-        let expected_parameters = self
-            .manifest
-            .and_then(|manifest| manifest.signature(builtin))
-            .map(|signature| signature.parameters.clone())
-            .unwrap_or_default();
         let name = self.symbol(name);
         let callee =
             self.alloc_expression(HirExprKind::Symbol(name), ScriptType::Symbol, callee.span);
-        let mut lowered_arguments = arguments
-            .iter()
-            .enumerate()
-            .map(|(index, argument)| HirArgument {
-                label: argument.label.as_deref().map(|label| self.symbol(label)),
-                value: self
-                    .lower_expression_expected(&argument.value, expected_parameters.get(index)),
-                span: argument.span,
-            })
-            .collect::<Vec<_>>();
-        if let Some(block) = trailing_block {
-            let closure = self
-                .lower_trailing_closure(block, expected_parameters.get(lowered_arguments.len()));
-            lowered_arguments.push(HirArgument {
-                label: None,
-                value: closure,
-                span: block.span,
-            });
-        }
-        let lowered_arguments = self.arena.alloc_slice_copy(&lowered_arguments);
-        let function = ResolvedFunction::Builtin(builtin);
-        self.check_call(function, callee, lowered_arguments, &[], expression.span);
-        let result = self.call_result(function, callee, lowered_arguments, &[]);
-        self.alloc_expression(
-            HirExprKind::Call {
-                type_bindings: &[],
-                callee,
-                arguments: lowered_arguments,
-                function,
-            },
-            result,
+        self.finish_lowering_call(
             expression.span,
+            callee,
+            ResolvedFunction::Builtin(builtin),
+            None,
+            Vec::new(),
+            None,
+            arguments,
+            trailing_block.as_ref(),
+            expected,
         )
     }
 

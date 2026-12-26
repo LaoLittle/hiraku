@@ -346,6 +346,9 @@ impl<'budget> TypeContext<'budget> {
                     if let Some(ty) = &mut parameter.ty {
                         *ty = self.resolve(ty, errors);
                     }
+                    if let Some(default) = &mut parameter.default {
+                        self.expression(default, errors);
+                    }
                 }
                 if let Some(ty) = return_type {
                     *ty = self.resolve(ty, errors);
@@ -479,6 +482,9 @@ impl<'budget> TypeContext<'budget> {
                 for parameter in parameters {
                     if let Some(ty) = &mut parameter.ty {
                         *ty = self.resolve(ty, errors);
+                    }
+                    if let Some(default) = &mut parameter.default {
+                        self.expression(default, errors);
                     }
                 }
                 self.block(body, errors);

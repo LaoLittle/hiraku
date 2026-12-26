@@ -291,8 +291,10 @@ pub(crate) fn prepare_with_context(
             } = method
             {
                 let receiver = crate::FunctionParameter {
+                    attributes: Vec::new(),
                     name: "self".into(),
                     ty: Some(target.clone()),
+                    default: None,
                     span: *span,
                 };
                 statements.push(Stmt::Function {
@@ -330,8 +332,10 @@ pub(crate) fn prepare_with_context(
                                 Vec::new()
                             };
                             parameters.push(crate::FunctionParameter {
+                                attributes: Vec::new(),
                                 name: parameter.clone(),
                                 ty: Some(ty.clone()),
+                                default: None,
                                 span: *span,
                             });
                             parameters

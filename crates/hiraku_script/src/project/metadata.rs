@@ -109,14 +109,8 @@ impl Budget {
                 .saturating_add(name.len().saturating_mul(2))
                 .saturating_add(slice_bytes::<String>(parameters.len())),
         )?;
-        if let Stmt::Struct { attributes, .. } = declaration {
-            admitted.charge(
-                attributes.len(),
-                slice_bytes::<crate::ast::Attribute>(attributes.len()),
-            )?;
-            for attribute in attributes {
-                admitted.charge(0, attribute.name.len())?;
-            }
+        if let Stmt::Struct { attributes, .. } | Stmt::Enum { attributes, .. } = declaration {
+            admitted.admit_attributes(attributes)?;
         }
         for parameter in parameters {
             admitted.charge(0, parameter.len())?;
@@ -134,6 +128,7 @@ impl Budget {
             Stmt::Enum { variants, .. } => {
                 admitted.charge(variants.len(), slice_bytes::<EnumVariant>(variants.len()))?;
                 for variant in variants {
+                    admitted.admit_attributes(&variant.attributes)?;
                     admitted.charge(
                         variant.fields.len(),
                         variant
@@ -197,7 +192,11 @@ impl Budget {
                         slice_bytes::<TypeField>(fields.len()),
                     )?;
                     for field in fields {
+                        admitted.admit_attributes(&field.attributes)?;
                         admitted.charge(0, field.name.len())?;
+                        if let Some(default) = &field.default {
+                            admitted.admit_expr(default)?;
+                        }
                     }
                     pending.extend(fields.iter().map(|field| &field.ty));
                 }
@@ -205,6 +204,129 @@ impl Budget {
         }
         admitted.declarations += 1;
         *self = admitted;
+        Ok(())
+    }
+
+    fn admit_attributes(
+        &mut self,
+        attributes: &[crate::ast::Attribute],
+    ) -> Result<(), CompileError> {
+        if attributes.is_empty() {
+            return Ok(());
+        }
+        self.charge(
+            attributes.len(),
+            slice_bytes::<crate::ast::Attribute>(attributes.len()),
+        )?;
+        for attribute in attributes {
+            self.charge(
+                attribute.arguments.len(),
+                attribute
+                    .name
+                    .len()
+                    .saturating_add(slice_bytes::<crate::Argument>(attribute.arguments.len())),
+            )?;
+            for argument in &attribute.arguments {
+                if let Some(label) = &argument.label {
+                    self.charge(0, label.len())?;
+                }
+                self.admit_expr(&argument.value)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn admit_expr(&mut self, root: &crate::Expr) -> Result<(), CompileError> {
+        let mut pending = vec![root];
+        while let Some(expr) = pending.pop() {
+            self.charge(1, 0)?;
+            match &expr.kind {
+                crate::ExprKind::Ident(text)
+                | crate::ExprKind::Symbol(text)
+                | crate::ExprKind::ModuleValue(text) => self.charge(0, text.len())?,
+                crate::ExprKind::ModuleRef {
+                    name: Some(text), ..
+                } => self.charge(0, text.len())?,
+                crate::ExprKind::String {
+                    value,
+                    env,
+                    interpolations,
+                } => {
+                    self.charge(
+                        interpolations.len().saturating_add(env.len()),
+                        value
+                            .len()
+                            .saturating_add(slice_bytes::<crate::Expr>(interpolations.len()))
+                            .saturating_add(slice_bytes::<crate::ast::EnvReference>(env.len())),
+                    )?;
+                    pending.extend(interpolations);
+                    for r in env {
+                        self.charge(0, r.path.len())?;
+                        pending.push(&r.value);
+                    }
+                }
+                crate::ExprKind::UnaryMinus(inner)
+                | crate::ExprKind::Not(inner)
+                | crate::ExprKind::NonNull(inner) => {
+                    self.charge(0, size_of::<crate::Expr>())?;
+                    pending.push(inner);
+                }
+                crate::ExprKind::Member { object, name }
+                | crate::ExprKind::SafeMember { object, name } => {
+                    self.charge(0, size_of::<crate::Expr>().saturating_add(name.len()))?;
+                    pending.push(object);
+                }
+                crate::ExprKind::Elvis {
+                    value: left,
+                    fallback: right,
+                }
+                | crate::ExprKind::Binary { left, right, .. } => {
+                    self.charge(0, slice_bytes::<crate::Expr>(2))?;
+                    pending.push(left);
+                    pending.push(right);
+                }
+                crate::ExprKind::Tuple(items) | crate::ExprKind::List(items) => {
+                    self.charge(items.len(), slice_bytes::<crate::Expr>(items.len()))?;
+                    pending.extend(items);
+                }
+                crate::ExprKind::StructLiteral(fields) => {
+                    self.charge(fields.len(), slice_bytes::<crate::MapField>(fields.len()))?;
+                    for field in fields {
+                        self.charge(0, field.name.len())?;
+                        pending.push(&field.value);
+                    }
+                }
+                crate::ExprKind::TypedStructLiteral { type_name, fields } => {
+                    self.charge(
+                        fields.len(),
+                        type_name
+                            .len()
+                            .saturating_add(slice_bytes::<crate::MapField>(fields.len())),
+                    )?;
+                    for field in fields {
+                        self.charge(0, field.name.len())?;
+                        pending.push(&field.value);
+                    }
+                }
+                crate::ExprKind::Call {
+                    callee, arguments, ..
+                } => {
+                    self.charge(
+                        arguments.len(),
+                        size_of::<crate::Expr>()
+                            .saturating_add(slice_bytes::<crate::Argument>(arguments.len())),
+                    )?;
+                    pending.push(callee);
+                    for arg in arguments {
+                        if let Some(label) = &arg.label {
+                            self.charge(0, label.len())?;
+                        }
+                        pending.push(&arg.value);
+                    }
+                }
+                _ => {}
+            }
+        }
         Ok(())
     }
 
@@ -542,11 +664,13 @@ mod tests {
             type_parameters: vec!["T".into()],
             ty: TypeExpr {
                 kind: TypeExprKind::Record(vec![TypeField {
+                    attributes: Vec::new(),
                     name: "field".repeat(128),
                     ty: TypeExpr {
                         kind: TypeExprKind::Named("T".into()),
                         span,
                     },
+                    default: None,
                     span,
                 }]),
                 span,

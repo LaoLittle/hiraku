@@ -190,4 +190,41 @@ mod tests {
             comment
         );
     }
+
+    #[test]
+    fn attributed_declarations_and_defaults_preserve_tight_parens_and_roundtrip() {
+        let source = "\
+@:label(\"Display\")
+global enum Mode {
+    @:label(\"Smooth\")
+    smooth,
+    fast,
+}
+@:mustUse
+global struct Config {
+    @:range(0.0, 1.0, soft: (0.1, 0.9), step: 0.05)
+    weight: Float = 0.5,
+    mode: Mode = .smooth,
+}
+extend Config {
+    @:fluent(group: \"Tuning\", order: 1)
+    fn withWeight(self, @:range(0.0, 1.0) weight: Float = 0.75) -> Config {
+        Config.{ weight: weight, mode: self.mode }
+    }
+}
+";
+        let formatted =
+            format_source(source, FormatOptions::default()).expect("format attributed HKS");
+        assert!(formatted.contains("@:label(\"Display\")"));
+        assert!(formatted.contains("@:range(0.0, 1.0, soft: (0.1, 0.9), step: 0.05)"));
+        assert!(formatted.contains("@:fluent(group: \"Tuning\", order: 1)"));
+        assert!(!formatted.contains("@:range ("));
+        assert_eq!(
+            format_source(&formatted, FormatOptions::default()).expect("idempotent format"),
+            formatted
+        );
+        let ast = crate::parse_program(&formatted).expect("formatted attributed HKS parses");
+        let arena = crate::HirArena::new();
+        crate::lower_to_hir(&arena, &ast, None).expect("formatted attributed HKS lowers");
+    }
 }

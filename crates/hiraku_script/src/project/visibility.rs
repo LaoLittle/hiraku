@@ -9,6 +9,7 @@ use std::{
 };
 
 type Functions = BTreeMap<SymbolId, Arc<FunctionSignature>>;
+type CallSpecs = BTreeMap<SymbolId, Arc<crate::call_binding::FunctionCallSpec>>;
 type Globals = BTreeMap<Arc<str>, Arc<(ScriptType, bool)>>;
 type Names = BTreeSet<Arc<str>>;
 
@@ -148,6 +149,25 @@ impl Index<&SymbolId> for FunctionView {
 }
 
 #[derive(Clone, Debug, Default)]
+pub(crate) struct CallSpecView {
+    values: Option<Arc<CallSpecs>>,
+    visibility: Option<Arc<ModuleVisibility>>,
+}
+
+impl CallSpecView {
+    pub(crate) fn get(
+        &self,
+        symbol: &SymbolId,
+    ) -> Option<&Arc<crate::call_binding::FunctionCallSpec>> {
+        self.values.as_ref()?.get(symbol).filter(|_| {
+            self.visibility
+                .as_ref()
+                .is_none_or(|visibility| visibility.function(symbol))
+        })
+    }
+}
+
+#[derive(Clone, Debug, Default)]
 pub(crate) struct GlobalView {
     values: Option<Arc<Globals>>,
     unqualified: Option<Arc<Names>>,
@@ -262,6 +282,12 @@ impl ProjectInterface {
     pub(crate) fn function_view(&self) -> FunctionView {
         FunctionView {
             values: Some(self.functions.clone()),
+            visibility: self.visibility.clone(),
+        }
+    }
+    pub(crate) fn call_spec_view(&self) -> CallSpecView {
+        CallSpecView {
+            values: Some(self.call_specs.clone()),
             visibility: self.visibility.clone(),
         }
     }

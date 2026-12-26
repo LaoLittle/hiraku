@@ -6,7 +6,7 @@ use crate::{CastMode, Expr, ExprKind, ScriptType, Span, Stmt, SymbolId};
 use std::collections::BTreeMap;
 
 impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
-    fn enum_shape(
+    pub(super) fn enum_shape(
         &mut self,
         ty: &ScriptType,
     ) -> Option<(SymbolId, BTreeMap<String, Vec<ScriptType>>)> {
@@ -1123,6 +1123,16 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                 expression.span,
             ));
         };
+        for arg in args {
+            if let Some(label) = &arg.label {
+                self.error(
+                    format!(
+                        "tuple enum variant `{variant}` does not accept labeled arguments (got `{label}:`)"
+                    ),
+                    arg.span,
+                );
+            }
+        }
         if trailing || fields.len() != args.len() {
             self.error(
                 format!(

@@ -66,8 +66,10 @@
 #![cfg_attr(not(test), warn(clippy::expect_used))]
 
 pub mod ast;
+pub mod attributes;
 pub use hiraku_hson::bhson;
 pub mod blocks;
+pub mod call_binding;
 pub mod cst;
 mod duration;
 pub mod format;
@@ -104,8 +106,9 @@ pub use contract::TypeOriginLookup;
 pub mod debug;
 pub mod project;
 pub use project::{
-    CompiledProject, ProjectError, ProjectLinkPolicy, ScriptSource, TypeOrigins, compile_project,
-    compile_project_with_hir_pass,
+    CompiledProject, IncrementalCompileReport, IncrementalProjectCache, ProjectError,
+    ProjectLinkPolicy, ScriptSource, TypeOrigins, compile_project, compile_project_incremental,
+    compile_project_incremental_with_policy, compile_project_with_hir_pass,
     compile_project_with_policy, compile_project_with_policy_and_hir_pass,
 };
 pub mod parse;
@@ -119,9 +122,19 @@ pub mod template;
 pub mod vm;
 
 pub use ast::{
-    Argument, AutoOp, BinaryOp, Block, CastMode, EnvReference, Expr, ExprKind, FunctionParameter,
-    MapField, ModuleDeclaration, NumberUnit, Program, Stmt, SyntaxWarning, TypeExpr,
-    TypeExprKind, TypeField, WhenArm, WhenPattern,
+    Argument, Attribute, AutoOp, BinaryOp, Block, CastMode, EnvReference, Expr, ExprKind,
+    FunctionParameter, MapField, ModuleDeclaration, NumberUnit, Program, Stmt, SyntaxWarning,
+    TypeExpr, TypeExprKind, TypeField, WhenArm, WhenPattern,
+};
+pub use attributes::{
+    AttributeClass, AttributeSpec, AttributeTarget, AttributeTargets, BuiltinAttributeRegistry,
+    SlotTypeCategory,
+};
+pub use call_binding::{
+    AuthoringFloat, BoundCall, BoundSlot, CallBindError, CallParamSpec, CallShapeSignature,
+    ConstValue, FieldConstructionSpec, FunctionCallSpec, FunctionParamSpec, ParamIndex,
+    ParameterOmission, StructConstructionSpec, TrailingBinding, TrailingSyntax,
+    VariadicArgBinding, bind_call_shape, eval_const_default_expr, split_call_arguments,
 };
 pub use blocks::{
     BlockDocument, BlockDocumentError, BlockId, BlockSourceRange, SourceBlock, block_source_ranges,
@@ -159,7 +172,8 @@ pub use register::{
     Register, RegisterAllocation, RegisterAllocationError, RegisterFrame, allocate_registers,
 };
 pub use runtime::{
-    BuiltinCall, BuiltinId, BuiltinManifest, CallArgument, FunctionSignature, NativeEffect,
+    BuiltinCall, BuiltinId, BuiltinManifest, CallArgument, FunctionSignature, NativeAuthoringMeta,
+    NativeEffect, NativeFluentMeta, NativeParamAuthoringMeta, NativeParamNames, NativeRangeMeta,
     NativeReplayPolicy, StaticMember, StaticMemberKind, Value,
 };
 pub use span::Span;

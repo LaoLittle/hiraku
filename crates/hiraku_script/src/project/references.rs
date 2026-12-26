@@ -109,6 +109,7 @@ impl Walker<'_> {
     fn parameters(&mut self, parameters: &[FunctionParameter]) {
         for parameter in parameters {
             if let Some(ty) = &parameter.ty { self.ty(ty); }
+            if let Some(default) = &parameter.default { self.expr(default); }
             self.bind(&parameter.name);
         }
     }
@@ -213,7 +214,10 @@ impl Walker<'_> {
                 for ty in parameters { self.ty(ty); }
                 self.ty(result);
             }
-            TypeExprKind::Record(fields) => for field in fields { self.ty(&field.ty); },
+            TypeExprKind::Record(fields) => for field in fields {
+                self.ty(&field.ty);
+                if let Some(default) = &field.default { self.expr(default); }
+            },
         }
     }
 

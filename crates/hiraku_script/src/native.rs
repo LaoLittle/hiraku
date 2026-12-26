@@ -18,8 +18,9 @@ use std::{
 
 use crate::{
     runtime::{
-        BuiltinCall, BuiltinId, BuiltinManifest, FunctionSignature, NativeEffect,
-        NativeReplayPolicy, StaticMember, StaticMemberKind, TemplateValue, Value,
+        BuiltinCall, BuiltinId, BuiltinManifest, FunctionSignature, NativeAuthoringMeta,
+        NativeEffect, NativeParamAuthoringMeta, NativeReplayPolicy, StaticMember,
+        StaticMemberKind, TemplateValue, Value,
     },
     symbol::{SymbolId, SymbolInterner},
 };
@@ -71,6 +72,7 @@ pub struct NativeRegistry<C> {
     removed_selectors: BTreeMap<String, BTreeMap<String, String>>,
     migration_hints: BTreeMap<BuiltinId, String>,
     selector_migration_hints: BTreeMap<String, BTreeMap<String, String>>,
+    authoring_metadata: BTreeMap<BuiltinId, NativeAuthoringMeta>,
 }
 
 impl<C> Default for NativeRegistry<C> {
@@ -103,6 +105,7 @@ impl<C> NativeRegistry<C> {
             removed_selectors: BTreeMap::new(),
             migration_hints: BTreeMap::new(),
             selector_migration_hints: BTreeMap::new(),
+            authoring_metadata: BTreeMap::new(),
         }
     }
 
@@ -427,6 +430,62 @@ impl<C> NativeRegistry<C> {
         self.enum_argument_checks.remove(&builtin);
         self.overloads.entry(builtin).or_default().push(signature);
         Ok(())
+    }
+
+    /// Attaches sidecar authoring metadata (parameter names, docs, UI ranges/subtypes)
+    /// to a registered native callable without affecting [`BuiltinManifest::hash`].
+    pub fn set_authoring_metadata(
+        &mut self,
+        builtin: BuiltinId,
+        metadata: NativeAuthoringMeta,
+    ) -> Result<(), RegistrationError> {
+        if !self.functions.contains_key(&builtin) && !self.raw_functions.contains_key(&builtin) {
+            return Err(RegistrationError::UnknownBuiltin(builtin));
+        }
+        self.authoring_metadata.insert(builtin, metadata);
+        Ok(())
+    }
+
+    /// Convenience helper for raw native registrations to attach parameter names
+    /// (`rust_ident` -> camelCase `external_label` + Title Case `display_label`).
+    pub fn set_raw_param_names(
+        &mut self,
+        builtin: BuiltinId,
+        rust_idents: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Result<(), RegistrationError> {
+        if !self.functions.contains_key(&builtin) && !self.raw_functions.contains_key(&builtin) {
+            return Err(RegistrationError::UnknownBuiltin(builtin));
+        }
+        let parameters = rust_idents
+            .into_iter()
+            .map(NativeParamAuthoringMeta::from_rust_ident)
+            .collect();
+        self.authoring_metadata
+            .entry(builtin)
+            .or_default()
+            .parameters = parameters;
+        Ok(())
+    }
+
+    /// Registers an overload together with its sidecar parameter authoring metadata.
+    pub fn add_overload_with_params(
+        &mut self,
+        builtin: BuiltinId,
+        signature: FunctionSignature,
+        parameters: Vec<NativeParamAuthoringMeta>,
+    ) -> Result<(), RegistrationError> {
+        self.add_overload(builtin, signature)?;
+        let overload_count = self.overloads.get(&builtin).map_or(0, Vec::len);
+        let entry = self.authoring_metadata.entry(builtin).or_default();
+        while entry.overload_parameters.len() + 1 < overload_count {
+            entry.overload_parameters.push(Vec::new());
+        }
+        entry.overload_parameters.push(parameters);
+        Ok(())
+    }
+
+    pub fn authoring_metadata(&self, builtin: BuiltinId) -> Option<&NativeAuthoringMeta> {
+        self.authoring_metadata.get(&builtin)
     }
 
     pub fn set_signature_for(
@@ -864,6 +923,7 @@ impl<C> NativeRegistry<C> {
         )
         .with_selector_migration_hints(self.selector_migration_hints.clone())
         .with_overloads(self.overloads.clone())
+        .with_authoring_metadata(self.authoring_metadata.clone())
     }
 
     pub fn call(&self, context: &mut C, call: &BuiltinCall) -> NativeResult {
