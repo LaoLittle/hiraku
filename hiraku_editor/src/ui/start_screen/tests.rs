@@ -286,7 +286,7 @@ fn hub_settings_mounts_shared_preferences_cards_and_syncs_hub_state() {
             .0
     };
 
-    // Shared editor settings mount the 4 PropertyBinding<EditorSetting> toggle buttons.
+    // Shared editor settings mount the 7 PropertyBinding<EditorSetting> toggle switches.
     let call_wires_toggle = {
         let world = app.world_mut();
         let toggles: Vec<(Entity, EditorSetting)> = world
@@ -294,7 +294,7 @@ fn hub_settings_mounts_shared_preferences_cards_and_syncs_hub_state() {
             .iter(world)
             .map(|(e, b)| (e, b.key))
             .collect();
-        assert_eq!(toggles.len(), 4);
+        assert_eq!(toggles.len(), 7);
         toggles
             .into_iter()
             .find(|(_, k)| *k == EditorSetting::CallWires)

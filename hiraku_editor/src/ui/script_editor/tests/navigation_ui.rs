@@ -7,7 +7,10 @@ use super::super::components::{
 use super::super::context_menu::{on_context_menu_action_selected, rebuild_file_context_menu};
 use super::super::explorer::jump_to_navigation_location;
 use super::super::host_symbols::build_host_completion_symbols;
-use super::super::hover_status::sync_code_editor_status_bar;
+use super::super::hover_status::{
+    on_code_status_hints_toggle_press, rebuild_code_hover_popup, sync_code_editor_status_bar,
+    update_code_editor_hover,
+};
 use super::super::keyboard_ime::{after_buffer_mutated, handle_code_editor_keyboard_and_ime};
 use super::super::lsp::canonical_module_name;
 use super::super::minimap::sync_code_editor_minimap;
@@ -568,6 +571,9 @@ panic(\"fatal\")
         IntoSystem::into_system(handle_references_popup_input).initialize(&mut world);
         IntoSystem::into_system(sync_code_editor_readonly_banner).initialize(&mut world);
         IntoSystem::into_system(sync_code_editor_status_bar).initialize(&mut world);
+        IntoSystem::into_system(update_code_editor_hover).initialize(&mut world);
+        IntoSystem::into_system(rebuild_code_hover_popup).initialize(&mut world);
+        IntoSystem::into_system(on_code_status_hints_toggle_press).initialize(&mut world);
         IntoSystem::into_system(on_code_surface_press).initialize(&mut world);
         IntoSystem::into_system(on_code_vscroll_press).initialize(&mut world);
         IntoSystem::into_system(on_code_hscroll_press).initialize(&mut world);
@@ -633,4 +639,91 @@ panic(\"fatal\")
         keys.press(KeyCode::Escape);
         app.update();
         assert!(!app.world().resource::<ScriptEditorState>().references_popup.open);
+    }
+
+    #[test]
+    fn file_explorer_folders_default_to_collapsed_until_expanded() {
+        use crate::ui::script_editor::components::{
+            FileExplorerTreeList, FileTreeFileRow, FileTreeFolderRow,
+        };
+        use crate::ui::script_editor::explorer::rebuild_file_explorer_tree;
+        use bevy::prelude::{AssetApp, Font, Image, TaskPoolPlugin};
+
+        let mut app = App::new();
+        app.add_plugins((
+            TaskPoolPlugin::default(),
+            bevy::asset::AssetPlugin::default(),
+            bevy::scene::ScenePlugin,
+        ))
+        .init_asset::<Font>()
+        .init_asset::<Image>()
+        .init_resource::<Messages<RequestRedraw>>()
+        .insert_resource(WorkbenchWorkspaceTab::Script);
+
+        let mut project = EditorProject::load_embedded_demo();
+        project.documents.insert(
+            "scripts/ch01/intro.hks".into(),
+            crate::model::ScriptDocument::from_source_lazy(
+                "scripts/ch01/intro.hks".into(),
+                "\"hi\"".into(),
+                false,
+            ),
+        );
+        let mut state = ScriptEditorState::default();
+        state.project_hson_files = vec![
+            "settings.hson".into(),
+            "characters/hero.char.hson".into(),
+        ];
+        state.tree_dirty = true;
+        app.insert_resource(project);
+        app.insert_resource(state);
+        app.world_mut().spawn(FileExplorerTreeList);
+        app.add_systems(Update, rebuild_file_explorer_tree);
+
+        // 1. Default state: root-level `settings.hson` and top-level folders (`characters`, `scripts`, `ui`)
+        //    are rendered, while nested folders (`scripts/ch01`) and nested files remain collapsed.
+        app.update();
+        let folder_paths: Vec<String> = app
+            .world_mut()
+            .query::<&FileTreeFolderRow>()
+            .iter(app.world())
+            .map(|r| r.folder_path.clone())
+            .collect();
+        let file_paths: Vec<String> = app
+            .world_mut()
+            .query::<&FileTreeFileRow>()
+            .iter(app.world())
+            .map(|r| r.file_path.clone())
+            .collect();
+        assert!(folder_paths.contains(&"scripts".to_string()));
+        assert!(folder_paths.contains(&"characters".to_string()));
+        assert!(!folder_paths.contains(&"scripts/ch01".to_string()));
+        assert_eq!(
+            file_paths,
+            vec!["settings.hson".to_string(), "startup.hks".to_string()]
+        );
+
+        // 2. Expanding ONLY `scripts` reveals `scripts/ch01` (still collapsed) and top-level `scripts/*.hks`,
+        //    keeping `scripts/ch01/intro.hks` and `characters/hero.char.hson` collapsed.
+        {
+            let mut st = app.world_mut().resource_mut::<ScriptEditorState>();
+            st.expanded_folders.insert("scripts".into());
+            st.tree_dirty = true;
+        }
+        app.update();
+        let folder_paths_after: Vec<String> = app
+            .world_mut()
+            .query::<&FileTreeFolderRow>()
+            .iter(app.world())
+            .map(|r| r.folder_path.clone())
+            .collect();
+        let file_paths_after: Vec<String> = app
+            .world_mut()
+            .query::<&FileTreeFileRow>()
+            .iter(app.world())
+            .map(|r| r.file_path.clone())
+            .collect();
+        assert!(folder_paths_after.contains(&"scripts/ch01".to_string()));
+        assert!(!file_paths_after.contains(&"scripts/ch01/intro.hks".to_string()));
+        assert!(!file_paths_after.contains(&"characters/hero.char.hson".to_string()));
     }

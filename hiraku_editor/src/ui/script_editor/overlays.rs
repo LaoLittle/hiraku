@@ -7,7 +7,7 @@ use super::pointer_input::{
     compute_horizontal_scroll_metrics, compute_max_line_px, scrollbar_thumb_metrics,
 };
 use super::state::{CodeViewportPool, OpenCodeBuffer, ScriptEditorState};
-use super::text_layout::{measure_line_byte_pos, measure_subrow_end_x};
+use super::text_layout::{ByteAffinity, collect_line_inlay_hints, measure_line_byte_pos, measure_subrow_end_x};
 use super::viewport::visible_line_window;
 use super::{CODE_LINE_HEIGHT, CODE_PAD_X};
 use crate::layout::WorkbenchWorkspaceTab;
@@ -78,12 +78,15 @@ pub(super) fn bracket_pair_highlight_spans(
 
 /// Emits `(sub_row, x0, x1)` segments for a single logical line span `[s_rel .. e_rel]`,
 /// splitting cleanly across soft-wrapped visual sub-rows when `sr0 < sr1`.
+///
+/// For non-empty spans (`s_rel < e_rel`), `s_rel` uses [`ByteAffinity::AfterAll`] and `e_rel`
+/// uses [`ByteAffinity::BeforeAll`] so adjacent inlay hints outside `[s_rel .. e_rel]` are
+/// strictly excluded from token highlights, selections, and diagnostic underlines.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn collect_line_span_subrow_rects(
     line_idx: usize,
     s_rel: usize,
     e_rel: usize,
-    start_after_preedit: bool,
     trailing_newline_pad: f32,
     wrap_w: f32,
     entry: &OpenCodeBuffer,
@@ -92,10 +95,33 @@ pub(super) fn collect_line_span_subrow_rects(
     cell_w: f32,
     mut emit: impl FnMut(usize, f32, f32),
 ) {
-    let (x0, sr0, _) =
-        measure_line_byte_pos(line_idx, s_rel, start_after_preedit, entry, pool, q_line_layouts, cell_w);
-    let (mut x1, sr1, _) =
-        measure_line_byte_pos(line_idx, e_rel, false, entry, pool, q_line_layouts, cell_w);
+    let line_r = entry.buffer.line_range(line_idx);
+    let line_text = &entry.buffer.text()[line_r];
+    let s_clamped = clamp_to_char_boundary(line_text, s_rel);
+    let e_clamped = clamp_to_char_boundary(line_text, e_rel).max(s_clamped);
+    let (start_aff, end_aff) = if s_clamped < e_clamped {
+        (ByteAffinity::AfterAll, ByteAffinity::BeforeAll)
+    } else {
+        (ByteAffinity::Caret, ByteAffinity::Caret)
+    };
+    let (x0, sr0, _) = measure_line_byte_pos(
+        line_idx,
+        s_clamped,
+        start_aff,
+        entry,
+        pool,
+        q_line_layouts,
+        cell_w,
+    );
+    let (mut x1, sr1, _) = measure_line_byte_pos(
+        line_idx,
+        e_clamped,
+        end_aff,
+        entry,
+        pool,
+        q_line_layouts,
+        cell_w,
+    );
     x1 += trailing_newline_pad;
     if sr0 >= sr1 {
         emit(sr0, x0, x1);
@@ -261,7 +287,6 @@ pub(super) fn update_code_editor_overlays(
                 line,
                 s_byte - line_r.start,
                 e_byte - line_r.start,
-                false,
                 0.0,
                 wrap_w,
                 entry,
@@ -296,8 +321,22 @@ pub(super) fn update_code_editor_overlays(
 
     // 1c. Matching bracket pair highlights (`()`, `[]`, `{}`)
     if let Some(pair_match) = bracket_pair {
-        let preedit_at = has_preedit.then_some(entry.buffer.cursor);
-        let (span_buf, count, bg, border) = bracket_pair_highlight_spans(pair_match, preedit_at);
+        let mut virtual_split_at = has_preedit.then_some(entry.buffer.cursor);
+        if let BracketPairMatch::Matched { open, close } = pair_match
+            && close == open.saturating_add(1)
+            && virtual_split_at != Some(close)
+        {
+            let (b_line, _) = entry.buffer.offset_to_line_col(close);
+            let b_line_r = entry.buffer.line_range(b_line);
+            let has_hint_between = collect_line_inlay_hints(entry, b_line)
+                .iter()
+                .any(|h| b_line_r.start + h.rel_off == close);
+            if has_hint_between {
+                virtual_split_at = Some(close);
+            }
+        }
+        let (span_buf, count, bg, border) =
+            bracket_pair_highlight_spans(pair_match, virtual_split_at);
         for range in &span_buf[..count] {
             let (b_line, _) = entry.buffer.offset_to_line_col(range.start);
             if b_line < first_line || b_line >= end_line {
@@ -310,7 +349,7 @@ pub(super) fn update_code_editor_overlays(
             let (x0, sr0, _) = measure_line_byte_pos(
                 b_line,
                 range.start - line_r.start,
-                has_preedit,
+                ByteAffinity::AfterAll,
                 entry,
                 pool,
                 &q_line_layouts,
@@ -319,7 +358,7 @@ pub(super) fn update_code_editor_overlays(
             let (x1, sr1, _) = measure_line_byte_pos(
                 b_line,
                 range.end - line_r.start,
-                false,
+                ByteAffinity::BeforeAll,
                 entry,
                 pool,
                 &q_line_layouts,
@@ -356,7 +395,7 @@ pub(super) fn update_code_editor_overlays(
                     let (sx0, ssr, _) = measure_line_byte_pos(
                         b_line,
                         single.start - line_r.start,
-                        has_preedit,
+                        ByteAffinity::AfterAll,
                         entry,
                         pool,
                         &q_line_layouts,
@@ -365,7 +404,7 @@ pub(super) fn update_code_editor_overlays(
                     let (sx1, _, _) = measure_line_byte_pos(
                         b_line,
                         single.end - line_r.start,
-                        false,
+                        ByteAffinity::BeforeAll,
                         entry,
                         pool,
                         &q_line_layouts,
@@ -411,12 +450,14 @@ pub(super) fn update_code_editor_overlays(
             } else {
                 0.0
             };
+            if s_byte >= e_byte && nl_pad <= 0.0 {
+                continue;
+            }
             let base_top = entry.line_top_doc_y(line) - scroll_y;
             collect_line_span_subrow_rects(
                 line,
                 s_byte - line_r.start,
                 e_byte - line_r.start,
-                false,
                 nl_pad,
                 wrap_w,
                 entry,
@@ -473,7 +514,6 @@ pub(super) fn update_code_editor_overlays(
             d_line,
             s_byte - line_r.start,
             e_byte - line_r.start,
-            false,
             0.0,
             wrap_w,
             entry,
@@ -508,7 +548,7 @@ pub(super) fn update_code_editor_overlays(
     let (caret_doc_x, caret_sub_row, _) = measure_line_byte_pos(
         cursor_line,
         cursor_rel,
-        true,
+        ByteAffinity::Caret,
         entry,
         pool,
         &q_line_layouts,
@@ -516,23 +556,10 @@ pub(super) fn update_code_editor_overlays(
     );
     if has_preedit {
         let base_top = entry.line_top_doc_y(cursor_line) - scroll_y;
-        collect_line_span_subrow_rects(
-            cursor_line,
-            cursor_rel,
-            cursor_rel,
-            false,
-            0.0,
-            wrap_w,
-            entry,
-            pool,
-            &q_line_layouts,
-            cell_w,
-            |_, _, _| {},
-        );
         let (pre_start_x, pre_sr, _) = measure_line_byte_pos(
             cursor_line,
             cursor_rel,
-            false,
+            ByteAffinity::CaretBeforePreedit,
             entry,
             pool,
             &q_line_layouts,

@@ -47,6 +47,16 @@ pub(crate) fn document_diagnostics<'a>(
             code: "HKS-SYNTAX",
             message: warning.message.clone(),
         }));
+        result.extend(
+            hiraku_script::attributes::validate_program_declarations(ast)
+                .into_iter()
+                .map(|err| Diagnostic {
+                    span: err.span,
+                    severity: Severity::Error,
+                    code: "HKS-DECL",
+                    message: err.message,
+                }),
+        );
         let modules = modules.filter(|(other, _, _)| *other != path);
         let project_warnings = if tree.tokens.iter().any(|token| {
             token.kind == hiraku_script::lex::TokenKind::At
@@ -214,6 +224,30 @@ mod tests {
         assert_eq!(
             result.formatted.as_deref(),
             Some("fn hello() {\n    \"Alice\"\n}\n")
+        );
+    }
+
+    #[test]
+    fn reports_attribute_and_parameter_default_declaration_diagnostics() {
+        let bad = "@:unknownAttr\nfn demo(@:range(10.0, 0.0) a: Float = 1.0, b: Int) -> Float { a }";
+        let result = analyze(bad, None);
+        let messages: Vec<&str> = result
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == "HKS-DECL")
+            .map(|d| d.message.as_str())
+            .collect();
+        assert!(
+            messages.iter().any(|m| m.contains("unknown attribute `@:unknownAttr`")),
+            "{messages:?}"
+        );
+        assert!(
+            messages.iter().any(|m| m.contains("minimum bound must be <= maximum bound")),
+            "{messages:?}"
+        );
+        assert!(
+            messages.iter().any(|m| m.contains("non-default parameter `b`")),
+            "{messages:?}"
         );
     }
 }

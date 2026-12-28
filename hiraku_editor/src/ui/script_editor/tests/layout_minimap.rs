@@ -8,7 +8,7 @@ use super::super::state::{
     DirectionalScrollLock, MouseSelectMode, OpenCodeBuffer, WrapCacheKey, estimate_line_pixel_width,
 };
 use super::super::text_layout::{
-    expected_rendered_line_len, raw_byte_to_rendered_byte, rendered_byte_to_raw_byte,
+    ByteAffinity, expected_rendered_line_len, raw_byte_to_rendered_byte, rendered_byte_to_raw_byte,
 };
 use super::super::{
     CODE_LINE_HEIGHT, CODE_PAD_X, CODE_PAD_Y, CODE_SCROLL_X_RIGHT_MARGIN, DEFAULT_WIDE_CELL_WIDTH,
@@ -16,7 +16,7 @@ use super::super::{
 };
 use crate::model::code_buffer::{BracketPairMatch, CodeBuffer};
 use crate::theme::{EditorPalette, colors};
-use hiraku_lsp::{DocumentKind, HighlightKind, highlight_range};
+use hiraku_lsp::{DocumentKind, HighlightKind, InlayHintConfig, highlight_range};
 
     #[test]
     fn word_and_line_drag_selection_and_rendered_byte_mapping_are_exact() {
@@ -65,16 +65,22 @@ use hiraku_lsp::{DocumentKind, HighlightKind, highlight_range};
         let line = "\t\"你好\"";
         let pre_off = line.find("好").unwrap();
         let pre = Some((pre_off, "nihao"));
-        assert_eq!(expected_rendered_line_len(line, pre), line.len() + 3 + 5);
-        assert_eq!(raw_byte_to_rendered_byte(line, pre_off, pre, false), 4 + 1 + 3);
-        assert_eq!(raw_byte_to_rendered_byte(line, pre_off, pre, true), 4 + 1 + 3 + 5);
+        assert_eq!(expected_rendered_line_len(line, pre, &[]), line.len() + 3 + 5);
         assert_eq!(
-            rendered_byte_to_raw_byte(line, 4 + 1 + 3 + 5, pre),
+            raw_byte_to_rendered_byte(line, pre_off, pre, &[], ByteAffinity::CaretBeforePreedit),
+            4 + 1 + 3
+        );
+        assert_eq!(
+            raw_byte_to_rendered_byte(line, pre_off, pre, &[], ByteAffinity::Caret),
+            4 + 1 + 3 + 5
+        );
+        assert_eq!(
+            rendered_byte_to_raw_byte(line, 4 + 1 + 3 + 5, pre, &[]),
             pre_off
         );
         // Clicking after the tab's 2nd space snaps past `\t`.
-        assert_eq!(rendered_byte_to_raw_byte(line, 1, None), 0);
-        assert_eq!(rendered_byte_to_raw_byte(line, 3, None), 1);
+        assert_eq!(rendered_byte_to_raw_byte(line, 1, None, &[]), 0);
+        assert_eq!(rendered_byte_to_raw_byte(line, 3, None, &[]), 1);
     }
 
     #[test]
@@ -116,6 +122,10 @@ use hiraku_lsp::{DocumentKind, HighlightKind, highlight_range};
             diagnostics: Vec::new(),
             highlights: highlight_range(src, 0..src.len()),
             text_templates: Vec::new(),
+            inlay_hints: Vec::new(),
+            inlay_hints_text: String::new(),
+            inlay_hints_rev: 0,
+            inlay_config: InlayHintConfig::default(),
             lsp_synced: true,
             project_synced: true,
             diag_revision: 1,
@@ -124,6 +134,7 @@ use hiraku_lsp::{DocumentKind, HighlightKind, highlight_range};
             scroll_x: 0.0,
             scroll_y: 0.0,
             cached_width_rev: 0,
+            cached_width_inlay_key: (0, 0),
             cached_max_vcols: 0.0,
             wrap_line_rows: Vec::new(),
             wrap_line_hashes: Vec::new(),
@@ -192,6 +203,10 @@ use hiraku_lsp::{DocumentKind, HighlightKind, highlight_range};
             diagnostics: Vec::new(),
             highlights: Vec::new(),
             text_templates: Vec::new(),
+            inlay_hints: Vec::new(),
+            inlay_hints_text: String::new(),
+            inlay_hints_rev: 0,
+            inlay_config: InlayHintConfig::default(),
             lsp_synced: true,
             project_synced: true,
             diag_revision: 1,
@@ -200,6 +215,7 @@ use hiraku_lsp::{DocumentKind, HighlightKind, highlight_range};
             scroll_x: 0.0,
             scroll_y: 0.0,
             cached_width_rev: 0,
+            cached_width_inlay_key: (0, 0),
             cached_max_vcols: 0.0,
             wrap_line_rows: Vec::new(),
             wrap_line_hashes: Vec::new(),
@@ -231,7 +247,7 @@ use hiraku_lsp::{DocumentKind, HighlightKind, highlight_range};
         // 1. Direct pixel estimation uses `narrow_cols * cell_w + wide_chars * wide_w`, avoiding
         //    the ~20% `2.0 * cell_w` overestimate on CJK dialogue lines.
         let cjk_line = "    narrator(\"晨光洒在石板街道上，微风轻轻吹过树梢与窗台，远处传来清脆悠扬的钟声。\")";
-        let px_est = estimate_line_pixel_width(cjk_line, None, 7.8, 13.0);
+        let px_est = estimate_line_pixel_width(cjk_line, None, &[], 7.8, 13.0);
         // 16 ASCII chars * 7.8 + 34 fullwidth/CJK chars * 13.0 = 124.8 + 442.0 = 566.8px
         // (vs old 2.0 * 7.8 = 15.6px per CJK char -> 655.2px, which overflowed a 600px wrap width!).
         assert!((px_est - 566.8).abs() < 0.05, "unexpected px_est={px_est}");
@@ -256,6 +272,10 @@ use hiraku_lsp::{DocumentKind, HighlightKind, highlight_range};
             diagnostics: Vec::new(),
             highlights: Vec::new(),
             text_templates: Vec::new(),
+            inlay_hints: Vec::new(),
+            inlay_hints_text: String::new(),
+            inlay_hints_rev: 0,
+            inlay_config: InlayHintConfig::default(),
             lsp_synced: true,
             project_synced: true,
             diag_revision: 1,
@@ -264,6 +284,7 @@ use hiraku_lsp::{DocumentKind, HighlightKind, highlight_range};
             scroll_x: 0.0,
             scroll_y: 0.0,
             cached_width_rev: 0,
+            cached_width_inlay_key: (0, 0),
             cached_max_vcols: 0.0,
             wrap_line_rows: Vec::new(),
             wrap_line_hashes: Vec::new(),

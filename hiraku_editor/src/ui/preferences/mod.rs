@@ -160,7 +160,7 @@ mod tests {
             )>()
             .iter(world)
             .collect();
-        assert_eq!(controls.len(), 4);
+        assert_eq!(controls.len(), 7);
         for entity in controls {
             world.trigger(Activate { entity });
             world.flush();
@@ -173,9 +173,96 @@ mod tests {
                 && cfg.show_call_wires
                 && cfg.expand_all_if_blocks
                 && !cfg.code_word_wrap
+                && !cfg.code_inlay_hints
+                && !cfg.code_inlay_type_hints
+                && !cfg.code_inlay_parameter_hints
         );
         assert_eq!(project.show_line_numbers, cfg.show_line_numbers);
         assert_eq!(project.show_call_wires, cfg.show_call_wires);
         assert_eq!(project.expand_all_if_blocks, cfg.expand_all_if_blocks);
+    }
+
+    #[test]
+    fn inlay_hint_sub_toggles_dim_when_master_is_off_and_mutate_independently() {
+        use crate::ui::widgets::form_row::FormRowState;
+
+        let (mut app, parent) = setup();
+        let card = spawn_editor_settings(app.world_mut(), parent);
+        app.update();
+
+        let find_switch = |world: &mut World, key: EditorSetting| -> Entity {
+            world
+                .query_filtered::<(Entity, &PropertyBinding<EditorSetting>), With<bevy::ui_widgets::Checkbox>>()
+                .iter(world)
+                .find(|(_, b)| b.key == key)
+                .map(|(e, _)| e)
+                .expect("expected switch for EditorSetting")
+        };
+        let row_dimmed = |world: &World, key: EditorSetting| -> bool {
+            let row_entity = world
+                .get::<PropertyFormState<EditorSetting>>(card.body)
+                .and_then(|st| st.rows.get(&key).copied())
+                .expect("expected form row for EditorSetting");
+            world
+                .get::<FormRowState>(row_entity)
+                .expect("FormRowState on row")
+                .inactive_dimmed
+        };
+
+        // Defaults: master and both sub-toggles are enabled and un-dimmed.
+        {
+            let cfg = &app.world().resource::<HubState>().config;
+            assert!(cfg.code_inlay_hints);
+            assert!(cfg.code_inlay_type_hints);
+            assert!(cfg.code_inlay_parameter_hints);
+            assert!(!row_dimmed(app.world(), EditorSetting::InlayHints));
+            assert!(!row_dimmed(app.world(), EditorSetting::InlayTypeHints));
+            assert!(!row_dimmed(app.world(), EditorSetting::InlayParameterHints));
+        }
+
+        // Turning master Inlay Hints off dims Type Hints and Parameter Hints without dimming Word Wrap or Master.
+        let master_switch = find_switch(app.world_mut(), EditorSetting::InlayHints);
+        app.world_mut().trigger(Activate {
+            entity: master_switch,
+        });
+        app.world_mut().flush();
+        app.update();
+
+        assert!(!app.world().resource::<HubState>().config.code_inlay_hints);
+        assert!(!row_dimmed(app.world(), EditorSetting::WordWrap));
+        assert!(!row_dimmed(app.world(), EditorSetting::InlayHints));
+        assert!(row_dimmed(app.world(), EditorSetting::InlayTypeHints));
+        assert!(row_dimmed(app.world(), EditorSetting::InlayParameterHints));
+
+        // Sub-toggles can still be pre-configured independently while master is off, and re-enabling master un-dims them.
+        let type_switch = find_switch(app.world_mut(), EditorSetting::InlayTypeHints);
+        app.world_mut().trigger(Activate {
+            entity: type_switch,
+        });
+        app.world_mut().flush();
+        app.update();
+
+        {
+            let cfg = &app.world().resource::<HubState>().config;
+            assert!(!cfg.code_inlay_hints);
+            assert!(!cfg.code_inlay_type_hints);
+            assert!(cfg.code_inlay_parameter_hints);
+        }
+
+        let master_switch = find_switch(app.world_mut(), EditorSetting::InlayHints);
+        app.world_mut().trigger(Activate {
+            entity: master_switch,
+        });
+        app.world_mut().flush();
+        app.update();
+
+        {
+            let cfg = &app.world().resource::<HubState>().config;
+            assert!(cfg.code_inlay_hints);
+            assert!(!cfg.code_inlay_type_hints);
+            assert!(cfg.code_inlay_parameter_hints);
+            assert!(!row_dimmed(app.world(), EditorSetting::InlayTypeHints));
+            assert!(!row_dimmed(app.world(), EditorSetting::InlayParameterHints));
+        }
     }
 }

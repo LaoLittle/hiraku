@@ -178,6 +178,7 @@ pub(super) fn format_active_code_buffer(state: &mut ScriptEditorState, project: 
                     .update_for_editor(&path, kind, mod_name.as_deref(), &updated);
                 let new_diags = snap.diagnostics.clone();
                 let new_templates = snap.text_templates.clone();
+                let new_inlay_hints = snap.inlay_hints.clone();
                 let new_highlights = if kind == DocumentKind::Hks {
                     overlay_template_highlights(&updated, snap.highlights.clone(), &new_templates)
                 } else {
@@ -187,6 +188,7 @@ pub(super) fn format_active_code_buffer(state: &mut ScriptEditorState, project: 
                     entry.diagnostics = new_diags;
                     entry.highlights = new_highlights;
                     entry.text_templates = new_templates;
+                    entry.set_synced_inlay_hints(new_inlay_hints);
                     entry.lsp_synced = true;
                     entry.diag_revision = entry.diag_revision.wrapping_add(1);
                     if kind == DocumentKind::Hks {

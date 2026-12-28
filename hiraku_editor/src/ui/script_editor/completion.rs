@@ -4,7 +4,7 @@ use super::components::{
 use super::keyboard_ime::after_buffer_mutated;
 use super::state::ScriptEditorState;
 use super::template_support::{complete_in_template, cursor_has_template_completion_trigger};
-use super::text_layout::measure_line_byte_pos;
+use super::text_layout::{ByteAffinity, measure_line_byte_pos};
 use super::{CODE_GUTTER_WIDTH, CODE_LINE_HEIGHT, CODE_PAD_X, MAX_AUTOCOMPLETE_VISIBLE};
 use crate::layout::WorkbenchWorkspaceTab;
 use crate::model::EditorProject;
@@ -318,7 +318,7 @@ pub(super) fn rebuild_code_completion_popup(
     let (caret_doc_x, caret_sub_row, _) = measure_line_byte_pos(
         line,
         cursor_rel,
-        true,
+        ByteAffinity::Caret,
         entry,
         &state.viewport_pool,
         &q_line_layouts,

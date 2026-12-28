@@ -141,6 +141,12 @@ pub(super) struct CodeEditorLineText;
 pub(super) struct CodeEditorStatusLeft;
 
 #[derive(Component, Default, Clone, Copy)]
+pub(super) struct CodeEditorStatusHintsToggle;
+
+#[derive(Component, Default, Clone, Copy)]
+pub(super) struct CodeEditorStatusHintsText;
+
+#[derive(Component, Default, Clone, Copy)]
 pub(super) struct CodeEditorStatusRight;
 
 #[derive(Component, Default, Clone, Copy)]

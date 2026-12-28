@@ -1,19 +1,23 @@
 use super::explorer::parent_folder;
 use super::host_symbols::{build_host_builtin_sources, build_host_completion_symbols};
-use super::keyboard_ime::sync_edit_to_project;
+use super::keyboard_ime::{after_buffer_mutated, sync_edit_to_project};
 use super::lsp::{
     canonical_module_name, diag_error_warn_counts, document_kind_for_path, load_file_source,
 };
 use super::template_support::overlay_template_highlights;
-use super::text_layout::{active_line_preedit, count_tabs};
+use super::text_layout::{
+    LineInlayHint, active_line_preedit, collect_line_inlay_hints, count_tabs,
+    format_rendered_inlay_hint,
+};
 use super::{
-    CODE_LINE_HEIGHT, CODE_PAD_Y, DEFAULT_CELL_WIDTH, DEFAULT_WIDE_CELL_WIDTH,
-    DIRECTIONAL_CONE_RATIO, DIRECTIONAL_SAMPLE_MIN_PX, EXPLORER_DEFAULT_WIDTH,
-    PIXEL_GESTURE_IDLE_RESET_SECS,
+    CODE_FONT_SIZE, CODE_INLAY_FONT_SIZE, CODE_LINE_HEIGHT, CODE_PAD_Y, DEFAULT_CELL_WIDTH,
+    DEFAULT_WIDE_CELL_WIDTH, DIRECTIONAL_CONE_RATIO, DIRECTIONAL_SAMPLE_MIN_PX,
+    EXPLORER_DEFAULT_WIDTH, LARGE_SCRIPT_FAST_PATH_BYTES, PIXEL_GESTURE_IDLE_RESET_SECS,
 };
 use crate::model::EditorProject;
 use crate::model::code_buffer::{
-    BracketPairMatch, CodeBuffer, char_visual_width, find_bracket_pair, visual_width_of,
+    BracketPairMatch, CodeBuffer, char_visual_width, clamp_to_char_boundary, find_bracket_pair,
+    visual_width_of,
 };
 use bevy::clipboard::ClipboardRead;
 use bevy::feathers::constants::fonts;
@@ -21,7 +25,8 @@ use bevy::prelude::{AssetServer, Entity, Font, Handle, Image, Resource, Vec2};
 use bevy::text::FontSource;
 use hiraku_lsp::{
     CompletionItem, Diagnostic, DocumentHighlight, DocumentKind, HighlightToken, HoverInfo,
-    LanguageService, NavigationLocation, Severity, TextTemplateSpan, is_builtin_uri,
+    InlayHint, InlayHintConfig, InlayHintKind, LanguageService, NavigationLocation, Severity,
+    TextTemplateSpan, is_builtin_uri,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -87,21 +92,40 @@ impl DirectionalScrollLock {
 // State & Plugin
 // ---------------------------------------------------------------------------
 
+#[inline]
+pub(super) fn inlay_config_bits(cfg: InlayHintConfig) -> u8 {
+    u8::from(cfg.enabled)
+        | (u8::from(cfg.type_hints) << 1)
+        | (u8::from(cfg.parameter_hints) << 2)
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct WrapCacheKey {
     pub(super) revision: u64,
     pub(super) preedit_hash: u64,
+    pub(super) inlay_hints_rev: u64,
+    pub(super) inlay_config_bits: u8,
     pub(super) wrap_w_q: u32,
     pub(super) cell_w_q: u32,
     pub(super) wide_w_q: u32,
     pub(super) word_wrap: bool,
 }
 
-pub(super) fn hash_wrap_line(line_text: &str, preedit_rel: Option<(usize, &str)>) -> u64 {
+pub(super) fn hash_wrap_line(
+    line_text: &str,
+    preedit_rel: Option<(usize, &str)>,
+    line_hints: &[LineInlayHint<'_>],
+) -> u64 {
     use std::hash::{BuildHasher, Hash, Hasher};
     let mut hasher = foldhash::fast::FixedState::with_seed(0x5752_4150).build_hasher();
     line_text.hash(&mut hasher);
     preedit_rel.hash(&mut hasher);
+    line_hints.len().hash(&mut hasher);
+    for h in line_hints {
+        h.rel_off.hash(&mut hasher);
+        (h.kind as u8).hash(&mut hasher);
+        h.rendered.as_ref().hash(&mut hasher);
+    }
     hasher.finish()
 }
 
@@ -127,14 +151,167 @@ pub(super) fn estimate_text_pixel_width(s: &str, cell_w: f32, wide_w: f32) -> f3
     narrow_cols as f32 * cell_w + wide_chars as f32 * wide_w
 }
 
+pub(super) fn estimate_inlay_hint_pixel_width(rendered_hint: &str, cell_w: f32, wide_w: f32) -> f32 {
+    let scale = CODE_INLAY_FONT_SIZE / CODE_FONT_SIZE;
+    estimate_text_pixel_width(rendered_hint, cell_w * scale, wide_w * scale)
+}
+
 pub(super) fn estimate_line_pixel_width(
     line_text: &str,
     preedit_str: Option<&str>,
+    line_hints: &[LineInlayHint<'_>],
     cell_w: f32,
     wide_w: f32,
 ) -> f32 {
     estimate_text_pixel_width(line_text, cell_w, wide_w)
         + preedit_str.map_or(0.0, |p| estimate_text_pixel_width(p, cell_w, wide_w))
+        + line_hints
+            .iter()
+            .map(|h| estimate_inlay_hint_pixel_width(h.rendered.as_ref(), cell_w, wide_w))
+            .sum::<f32>()
+}
+
+/// Adjusts in-flight `InlayHint` byte offsets across a single text edit (`old_text` -> `new_text`)
+/// during rapid typing before the debounced LSP pass flushes (`!entry.lsp_synced`).
+///
+/// Guarantees:
+/// - Hints on untouched lines before or after the edit never jump or vanish.
+/// - Hints strictly inside a replaced/deleted span are dropped cleanly.
+/// - Every surviving hint's `offset` is clamped to a valid UTF-8 character boundary on `new_text`,
+///   and the resulting list remains sorted by `(offset, kind)`.
+pub(super) fn adjust_inlay_hints_for_edit(
+    hints: &mut Vec<InlayHint>,
+    old_text: &str,
+    new_text: &str,
+) -> bool {
+    if hints.is_empty() || old_text == new_text {
+        return false;
+    }
+    let old_bytes = old_text.as_bytes();
+    let new_bytes = new_text.as_bytes();
+    let mut prefix = old_bytes
+        .iter()
+        .zip(new_bytes.iter())
+        .take_while(|(a, b)| a == b)
+        .count();
+    while prefix > 0 && !old_text.is_char_boundary(prefix) {
+        prefix -= 1;
+    }
+    let max_suffix = (old_bytes.len() - prefix).min(new_bytes.len() - prefix);
+    let mut suffix = 0usize;
+    while suffix < max_suffix
+        && old_bytes[old_bytes.len() - 1 - suffix] == new_bytes[new_bytes.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+    while suffix > 0 && !old_text.is_char_boundary(old_bytes.len() - suffix) {
+        suffix -= 1;
+    }
+
+    let old_end = old_bytes.len() - suffix;
+    let new_end = new_bytes.len() - suffix;
+    let old_range = prefix..old_end;
+    let inserted = &new_text[prefix..new_end];
+    let new_len = inserted.len();
+    let delta = new_len as isize - old_range.len() as isize;
+
+    let mut changed = false;
+    let mut retained = Vec::with_capacity(hints.len());
+    for mut hint in hints.drain(..) {
+        let orig_offset = hint.offset;
+        if orig_offset < old_range.start {
+            hint.offset = clamp_to_char_boundary(new_text, orig_offset);
+        } else if orig_offset > old_range.end {
+            let shifted = (orig_offset as isize + delta).max(0) as usize;
+            hint.offset = clamp_to_char_boundary(new_text, shifted);
+        } else if old_range.is_empty() {
+            // Pure insertion right at `orig_offset == old_range.start`.
+            let pos = old_range.start;
+            match hint.kind {
+                InlayHintKind::Type => {
+                    let ident_len: usize = inserted
+                        .chars()
+                        .take_while(|c| c.is_alphanumeric() || *c == '_')
+                        .map(char::len_utf8)
+                        .sum();
+                    hint.offset = clamp_to_char_boundary(new_text, pos + ident_len);
+                }
+                InlayHintKind::Parameter => {
+                    let ws_len: usize = inserted
+                        .chars()
+                        .take_while(|c| c.is_whitespace())
+                        .map(char::len_utf8)
+                        .sum();
+                    hint.offset = clamp_to_char_boundary(new_text, pos + ws_len);
+                }
+            }
+        } else if orig_offset > old_range.start && orig_offset < old_range.end {
+            // Strictly inside deleted/replaced range -> drop.
+            changed = true;
+            continue;
+        } else if orig_offset == old_range.start {
+            match hint.kind {
+                InlayHintKind::Type => {
+                    hint.offset = clamp_to_char_boundary(new_text, old_range.start);
+                }
+                InlayHintKind::Parameter => {
+                    let after_start = clamp_to_char_boundary(new_text, old_range.start);
+                    let rest = &new_text[after_start..];
+                    let horiz_ws: usize = rest
+                        .chars()
+                        .take_while(|c| *c == ' ' || *c == '\t')
+                        .map(char::len_utf8)
+                        .sum();
+                    let next_ch = rest[horiz_ws..].chars().next();
+                    let arg_still_present = next_ch
+                        .is_some_and(|c| !matches!(c, ',' | ')' | ']' | '}' | '\n' | '\r'));
+                    if new_len > 0 && !inserted.trim().is_empty() {
+                        let ws_len: usize = inserted
+                            .chars()
+                            .take_while(|c| c.is_whitespace())
+                            .map(char::len_utf8)
+                            .sum();
+                        hint.offset = clamp_to_char_boundary(new_text, old_range.start + ws_len);
+                    } else if arg_still_present {
+                        hint.offset = clamp_to_char_boundary(new_text, after_start + horiz_ws);
+                    } else {
+                        changed = true;
+                        continue;
+                    }
+                }
+            }
+        } else {
+            // `orig_offset == old_range.end`
+            let repl_end = old_range.start + new_len;
+            match hint.kind {
+                InlayHintKind::Parameter => {
+                    hint.offset = clamp_to_char_boundary(new_text, repl_end);
+                }
+                InlayHintKind::Type => {
+                    let clamped_end = clamp_to_char_boundary(new_text, repl_end);
+                    let ends_ident = clamped_end > 0
+                        && new_text[..clamped_end]
+                            .chars()
+                            .next_back()
+                            .is_some_and(|c| c.is_alphanumeric() || c == '_');
+                    if ends_ident {
+                        hint.offset = clamped_end;
+                    } else {
+                        changed = true;
+                        continue;
+                    }
+                }
+            }
+        }
+        if hint.offset != orig_offset {
+            changed = true;
+        }
+        retained.push(hint);
+    }
+
+    retained.sort_by(|a, b| a.offset.cmp(&b.offset).then_with(|| a.kind.cmp(&b.kind)));
+    *hints = retained;
+    changed
 }
 
 #[derive(Clone, Debug)]
@@ -144,6 +321,10 @@ pub(super) struct OpenCodeBuffer {
     pub(super) diagnostics: Vec<Diagnostic>,
     pub(super) highlights: Vec<HighlightToken>,
     pub(super) text_templates: Vec<TextTemplateSpan>,
+    pub(super) inlay_hints: Vec<InlayHint>,
+    pub(super) inlay_hints_text: String,
+    pub(super) inlay_hints_rev: u64,
+    pub(super) inlay_config: InlayHintConfig,
     /// True when `LanguageService` holds the latest `buffer.text()` (full diagnostics & highlights).
     /// While `false` during rapid typing on large scripts, viewport highlighting uses fast
     /// `hiraku_lsp::highlight_range` until the short LSP debounce flushes.
@@ -158,6 +339,7 @@ pub(super) struct OpenCodeBuffer {
     pub(super) scroll_x: f32,
     pub(super) scroll_y: f32,
     pub(super) cached_width_rev: u64,
+    pub(super) cached_width_inlay_key: (u64, u8),
     pub(super) cached_max_vcols: f32,
     pub(super) wrap_line_rows: Vec<u16>,
     pub(super) wrap_line_hashes: Vec<u64>,
@@ -171,18 +353,105 @@ pub(super) struct OpenCodeBuffer {
 }
 
 impl OpenCodeBuffer {
+    pub(super) fn set_synced_inlay_hints(&mut self, hints: Vec<InlayHint>) {
+        if self.inlay_hints != hints {
+            self.inlay_hints = hints;
+            self.inlay_hints_rev = self.inlay_hints_rev.wrapping_add(1);
+        }
+        self.inlay_hints_text.clear();
+        if !self.inlay_hints.is_empty() || self.buffer.text().len() > LARGE_SCRIPT_FAST_PATH_BYTES {
+            self.inlay_hints_text.push_str(self.buffer.text());
+        }
+    }
+
+    pub(super) fn adjust_inlay_hints_to_current_text(&mut self) {
+        if self.inlay_hints.is_empty() {
+            if self.buffer.text().len() > LARGE_SCRIPT_FAST_PATH_BYTES {
+                self.inlay_hints_text.clear();
+                self.inlay_hints_text.push_str(self.buffer.text());
+            } else {
+                self.inlay_hints_text.clear();
+            }
+            return;
+        }
+        let cur_text = self.buffer.text();
+        if self.inlay_hints_text.is_empty() {
+            for h in &mut self.inlay_hints {
+                h.offset = clamp_to_char_boundary(cur_text, h.offset);
+            }
+            self.inlay_hints_text.push_str(cur_text);
+            self.inlay_hints_rev = self.inlay_hints_rev.wrapping_add(1);
+            return;
+        }
+        if self.inlay_hints_text == cur_text {
+            return;
+        }
+        if adjust_inlay_hints_for_edit(&mut self.inlay_hints, &self.inlay_hints_text, cur_text) {
+            self.inlay_hints_rev = self.inlay_hints_rev.wrapping_add(1);
+        }
+        self.inlay_hints_text.clear();
+        self.inlay_hints_text.push_str(cur_text);
+    }
+
     pub(super) fn max_visual_cols(&mut self) -> f32 {
         let rev = self.buffer.revision();
-        if self.cached_width_rev != rev {
-            self.cached_max_vcols = self.buffer.max_line_visual_width();
+        let inlay_key = (self.inlay_hints_rev, inlay_config_bits(self.inlay_config));
+        if self.cached_width_rev != rev || self.cached_width_inlay_key != inlay_key {
+            let mut max_w = self.buffer.max_line_visual_width();
+            if self.inlay_config.enabled
+                && !self.inlay_hints.is_empty()
+                && self.kind == DocumentKind::Hks
+            {
+                let scale = CODE_INLAY_FONT_SIZE / CODE_FONT_SIZE;
+                let text = self.buffer.text();
+                let mut active_line: Option<(usize, f32)> = None;
+                for h in &self.inlay_hints {
+                    if !self.inlay_config.allows(h.kind) {
+                        continue;
+                    }
+                    let clamped_doc = clamp_to_char_boundary(text, h.offset);
+                    let (line_idx, _) = self.buffer.offset_to_line_col(clamped_doc);
+                    let lr = self.buffer.line_range(line_idx);
+                    if clamped_doc < lr.start || clamped_doc > lr.end {
+                        continue;
+                    }
+                    let line_str = &text[lr.clone()];
+                    let rendered =
+                        format_rendered_inlay_hint(line_str, clamped_doc - lr.start, h);
+                    let h_cols = visual_width_of(rendered.as_ref()) * scale;
+                    match &mut active_line {
+                        Some((cur_l, acc_cols)) if *cur_l == line_idx => {
+                            *acc_cols += h_cols;
+                            if *acc_cols > max_w {
+                                max_w = *acc_cols;
+                            }
+                        }
+                        _ => {
+                            let total = visual_width_of(line_str) + h_cols;
+                            if total > max_w {
+                                max_w = total;
+                            }
+                            active_line = Some((line_idx, total));
+                        }
+                    }
+                }
+            }
+            self.cached_max_vcols = max_w;
             self.cached_width_rev = rev;
+            self.cached_width_inlay_key = inlay_key;
         }
         let mut max_cols = self.cached_max_vcols;
         if let Some(pre) = self.buffer.preedit.as_deref()
             && !pre.is_empty()
         {
             let (cur_line, _) = self.buffer.offset_to_line_col(self.buffer.cursor);
-            let line_cols = visual_width_of(self.buffer.line_str(cur_line)) + visual_width_of(pre);
+            let scale = CODE_INLAY_FONT_SIZE / CODE_FONT_SIZE;
+            let hint_cols: f32 = collect_line_inlay_hints(self, cur_line)
+                .iter()
+                .map(|h| visual_width_of(h.rendered.as_ref()) * scale)
+                .sum();
+            let line_cols =
+                visual_width_of(self.buffer.line_str(cur_line)) + hint_cols + visual_width_of(pre);
             if line_cols > max_cols {
                 max_cols = line_cols;
             }
@@ -224,6 +493,8 @@ impl OpenCodeBuffer {
         let key = WrapCacheKey {
             revision: self.buffer.revision(),
             preedit_hash,
+            inlay_hints_rev: self.inlay_hints_rev,
+            inlay_config_bits: inlay_config_bits(self.inlay_config),
             wrap_w_q,
             cell_w_q,
             wide_w_q,
@@ -263,7 +534,8 @@ impl OpenCodeBuffer {
                 let pre = preedit_info
                     .filter(|(cl, _, _)| *cl == i)
                     .map(|(_, rel, p)| (rel, p));
-                new_hashes.push(hash_wrap_line(slice, pre));
+                let line_hints = collect_line_inlay_hints(self, i);
+                new_hashes.push(hash_wrap_line(slice, pre, &line_hints));
             }
         }
 
@@ -277,7 +549,8 @@ impl OpenCodeBuffer {
             let pre_str = preedit_info
                 .filter(|(cl, _, _)| *cl == line_idx)
                 .map(|(_, _, p)| p);
-            let line_px = estimate_line_pixel_width(slice, pre_str, cell_w, wide_w);
+            let line_hints = collect_line_inlay_hints(self, line_idx);
+            let line_px = estimate_line_pixel_width(slice, pre_str, &line_hints, cell_w, wide_w);
             if line_px <= eff_wrap_w {
                 1u16
             } else {
@@ -372,7 +645,8 @@ impl OpenCodeBuffer {
             &self.buffer.text()[line_r]
         };
         let pre = active_line_preedit(self, line_idx).filter(|(_, p)| !p.is_empty());
-        self.wrap_line_hashes[line_idx] = hash_wrap_line(line_text, pre);
+        let line_hints = collect_line_inlay_hints(self, line_idx);
+        self.wrap_line_hashes[line_idx] = hash_wrap_line(line_text, pre, &line_hints);
         self.wrap_line_exact[line_idx] = true;
         let clamped = actual_rows.clamp(1, 4096);
         if self.wrap_line_rows[line_idx] != clamped {
@@ -499,6 +773,8 @@ pub(super) struct StatusBarKey {
     pub(super) anchor: usize,
     pub(super) diag_rev: u64,
     pub(super) read_only: bool,
+    pub(super) inlay_hints_enabled: bool,
+    pub(super) theme_rev: u64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -622,18 +898,29 @@ impl CodeCompletionState {
 
 pub(super) const CODE_HOVER_DWELL_SECS: f64 = 0.28;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum HoverTargetKey {
+    Token(std::ops::Range<usize>),
+    InlayHint {
+        inlay_rev: u64,
+        hint_index: usize,
+    },
+}
+
 #[derive(Clone, Debug, Default)]
 pub(super) struct CodeHoverState {
-    /// Active file, buffer revision, and hovered word range being dwelled on.
-    pub(super) pending_key: Option<(String, u64, std::ops::Range<usize>)>,
+    /// Active file, buffer revision, and hovered target (word range or inlay hint index) being dwelled on.
+    pub(super) pending_key: Option<(String, u64, HoverTargetKey)>,
     /// Elapsed real-time timestamp (seconds) when hovering `pending_key` began.
     pub(super) started_at_secs: f64,
-    /// True once `LanguageService::hover` has already been queried for `pending_key`.
+    /// True once `LanguageService::hover` (or inlay hint tooltip) has already been queried for `pending_key`.
     pub(super) queried: bool,
     /// Currently visible hover signature & documentation.
     pub(super) active: Option<HoverInfo>,
     /// File + buffer revision for which `active` was computed.
     pub(super) active_file_rev: Option<(String, u64)>,
+    /// Target kind for which `active` was computed.
+    pub(super) active_target: Option<HoverTargetKey>,
     /// Anchor position `(token_left_px, token_top_px)` relative to `CodeEditorSurface`.
     pub(super) anchor_px: Vec2,
     /// True whenever the popup entity needs to be rebuilt or hidden.
@@ -645,6 +932,7 @@ impl CodeHoverState {
         self.pending_key = None;
         self.started_at_secs = 0.0;
         self.queried = false;
+        self.active_target = None;
         if self.active.is_some() {
             self.active = None;
             self.active_file_rev = None;
@@ -677,7 +965,7 @@ pub struct ScriptEditorState {
     pub(super) explorer_width: f32,
     pub(super) dragging_splitter: bool,
     pub(super) explorer_filter: String,
-    pub(super) collapsed_folders: BTreeSet<String>,
+    pub(super) expanded_folders: BTreeSet<String>,
     pub(super) selected_folder: Option<String>,
     pub(super) context_menu: Option<ScriptContextMenuState>,
 
@@ -687,6 +975,10 @@ pub struct ScriptEditorState {
     pub(super) wide_cell_width: f32,
     /// Soft word wrap mode synchronized from user preferences (`HubConfig::code_word_wrap`).
     pub(super) word_wrap: bool,
+    /// Inline inlay hint preferences synchronized from `HubConfig::{code_inlay_hints, code_inlay_type_hints, code_inlay_parameter_hints}`.
+    pub(super) inlay_hints_enabled: bool,
+    pub(super) inlay_type_hints: bool,
+    pub(super) inlay_parameter_hints: bool,
     /// Remembered logical X target across consecutive visual Up/Down arrow presses when wrapped.
     pub(super) preferred_wrap_x: Option<f32>,
     /// Directional cone axis lock for 2D pixel touch/trackpad scrolling when `!word_wrap`.
@@ -787,12 +1079,15 @@ impl Default for ScriptEditorState {
             explorer_width: EXPLORER_DEFAULT_WIDTH,
             dragging_splitter: false,
             explorer_filter: String::new(),
-            collapsed_folders: BTreeSet::new(),
+            expanded_folders: BTreeSet::new(),
             selected_folder: None,
             context_menu: None,
             cell_width: DEFAULT_CELL_WIDTH,
             wide_cell_width: DEFAULT_WIDE_CELL_WIDTH,
             word_wrap: true,
+            inlay_hints_enabled: true,
+            inlay_type_hints: true,
+            inlay_parameter_hints: true,
             preferred_wrap_x: None,
             scroll_lock: DirectionalScrollLock::default(),
             mouse_selecting: false,
@@ -864,10 +1159,7 @@ impl ScriptEditorState {
         self.active_file = None;
         self.buffers.clear();
         self.hson_burst_active_paths.clear();
-        self.collapsed_folders.clear();
-        for folder in ["textures", "bgm", "sfx", "voices", "movies", "fonts"] {
-            self.collapsed_folders.insert(folder.to_string());
-        }
+        self.expanded_folders.clear();
         self.selected_folder = None;
         self.completion.close();
         self.context_menu = None;
@@ -915,6 +1207,121 @@ impl ScriptEditorState {
     /// Returns `true` when the currently active tab is a read-only buffer (e.g. `builtin://*.hks`).
     pub fn is_active_read_only(&self) -> bool {
         self.active_entry().is_some_and(|(_, b)| b.read_only)
+    }
+
+    pub(super) fn inlay_hint_config(&self) -> InlayHintConfig {
+        InlayHintConfig {
+            enabled: self.inlay_hints_enabled,
+            type_hints: self.inlay_type_hints,
+            parameter_hints: self.inlay_parameter_hints,
+        }
+    }
+
+    /// Synchronizes inlay hint visibility toggles onto `ScriptEditorState` and all open buffers,
+    /// invalidating soft-wrap estimates, horizontal scroll metrics, viewport spans, overlays, and
+    /// status bar whenever any toggle changes.
+    pub(super) fn apply_inlay_hint_preferences(
+        &mut self,
+        enabled: bool,
+        type_hints: bool,
+        parameter_hints: bool,
+    ) -> bool {
+        if self.inlay_hints_enabled == enabled
+            && self.inlay_type_hints == type_hints
+            && self.inlay_parameter_hints == parameter_hints
+        {
+            return false;
+        }
+        self.inlay_hints_enabled = enabled;
+        self.inlay_type_hints = type_hints;
+        self.inlay_parameter_hints = parameter_hints;
+        let cfg = self.inlay_hint_config();
+        for entry in self.buffers.values_mut() {
+            entry.inlay_config = cfg;
+        }
+        self.preferred_wrap_x = None;
+        self.hover.clear();
+        self.last_status_key = StatusBarKey::default();
+        self.content_dirty = true;
+        self.overlay_dirty = true;
+        self.completion_dirty = true;
+        true
+    }
+
+    /// Materializes an inlay hint's `insert_text` at `hint.offset` as 1 atomic Undo edit in the
+    /// active `CodeBuffer` (strictly blocked on read-only buffers or when `insert_text` is `None`).
+    ///
+    /// On `> LARGE_SCRIPT_FAST_PATH_BYTES` buffers, synchronizes `LanguageService` both BEFORE
+    /// reading `insert_text` (when `!lsp_synced`, preventing stale pre-debounce `insert_text` from
+    /// violating HKS positional-prefix + labeled-suffix call rules) and AFTER applying the edit
+    /// (preventing a 160ms duplicate ghost hint and immediately unlocking newly-eligible preceding
+    /// suffix parameter hints).
+    pub(super) fn materialize_inlay_hint(
+        &mut self,
+        project: &mut EditorProject,
+        hint_index: usize,
+    ) -> bool {
+        let Some(active_path) = self.active_file.clone() else {
+            return false;
+        };
+        let Some((offset, kind, label, was_lsp_synced, synced_insert_text)) =
+            self.buffers.get(&active_path).and_then(|entry| {
+                if entry.read_only || !entry.inlay_config.enabled {
+                    return None;
+                }
+                let hint = entry.inlay_hints.get(hint_index)?;
+                if !entry.inlay_config.allows(hint.kind) {
+                    return None;
+                }
+                Some((
+                    hint.offset,
+                    hint.kind,
+                    hint.label.clone(),
+                    entry.lsp_synced,
+                    hint.insert_text.clone(),
+                ))
+            })
+        else {
+            return false;
+        };
+
+        let insert_text = if was_lsp_synced {
+            let Some(text) = synced_insert_text.filter(|t| !t.is_empty()) else {
+                return false;
+            };
+            text
+        } else {
+            self.ensure_active_lsp_synced();
+            let Some(text) = self.buffers.get(&active_path).and_then(|entry| {
+                if entry.read_only || !entry.inlay_config.enabled || !entry.inlay_config.allows(kind)
+                {
+                    return None;
+                }
+                let fresh = entry
+                    .inlay_hints
+                    .iter()
+                    .find(|h| h.offset == offset && h.kind == kind && h.label == label)?;
+                fresh.insert_text.clone().filter(|t| !t.is_empty())
+            }) else {
+                return false;
+            };
+            text
+        };
+
+        if let Some(entry) = self.buffers.get_mut(&active_path) {
+            entry.buffer.apply_replacement(offset..offset, &insert_text);
+        }
+        self.hover.clear();
+        self.completion.close();
+        after_buffer_mutated(self, project, false, false);
+        if self
+            .buffers
+            .get(&active_path)
+            .is_some_and(|entry| !entry.lsp_synced)
+        {
+            self.ensure_active_lsp_synced();
+        }
+        true
     }
 
     /// Loads embedded stdlib sources (`dialogue.hks`, `ui.hks`, `profile.hks`) and the full
@@ -970,6 +1377,7 @@ impl ScriptEditorState {
             if has_buf {
                 let new_diags = snap.diagnostics.clone();
                 let new_templates = snap.text_templates.clone();
+                let new_inlay_hints = snap.inlay_hints.clone();
                 let new_highlights = overlay_template_highlights(
                     &doc.source,
                     snap.highlights.clone(),
@@ -980,6 +1388,7 @@ impl ScriptEditorState {
                     entry.diagnostics = new_diags;
                     entry.highlights = new_highlights;
                     entry.text_templates = new_templates;
+                    entry.set_synced_inlay_hints(new_inlay_hints);
                     entry.lsp_synced = true;
                     entry.project_synced = true;
                     entry.diag_revision = entry.diag_revision.wrapping_add(1);
@@ -1060,11 +1469,13 @@ impl ScriptEditorState {
             let new_diags = snap.diagnostics.clone();
             let new_highlights = snap.highlights.clone();
             let new_templates = snap.text_templates.clone();
+            let new_inlay_hints = snap.inlay_hints.clone();
             if let Some(entry) = self.buffers.get_mut(&rel) {
                 entry.buffer.replace_all_text(next_source, record_buffer_undo);
                 entry.diagnostics = new_diags;
                 entry.highlights = new_highlights;
                 entry.text_templates = new_templates;
+                entry.set_synced_inlay_hints(new_inlay_hints);
                 entry.lsp_synced = true;
                 entry.project_synced = true;
                 entry.diag_revision = entry.diag_revision.wrapping_add(1);
@@ -1234,6 +1645,11 @@ impl ScriptEditorState {
             }
             crate::model::project::UndoTargetDoc::Hson(path) => {
                 self.sync_single_hson_from_project(project, path);
+            }
+            crate::model::project::UndoTargetDoc::Batch(items) => {
+                for item in items {
+                    self.sync_undo_target_from_project(project, item);
+                }
             }
         }
     }
@@ -1421,6 +1837,7 @@ impl ScriptEditorState {
             .update_for_editor(&path, kind, mod_name.as_deref(), &text);
         let new_diags = snap.diagnostics.clone();
         let new_templates = snap.text_templates.clone();
+        let new_inlay_hints = snap.inlay_hints.clone();
         let new_highlights = if kind == DocumentKind::Hks {
             overlay_template_highlights(&text, snap.highlights.clone(), &new_templates)
         } else {
@@ -1434,6 +1851,7 @@ impl ScriptEditorState {
             entry.diagnostics = new_diags;
             entry.highlights = new_highlights;
             entry.text_templates = new_templates;
+            entry.set_synced_inlay_hints(new_inlay_hints);
             entry.lsp_synced = true;
             entry.diag_revision = entry.diag_revision.wrapping_add(1);
         }
@@ -1564,6 +1982,7 @@ impl ScriptEditorState {
                 .update_for_editor(&rel, kind, mod_name.as_deref(), &source);
             let diagnostics = snap.diagnostics.clone();
             let text_templates = snap.text_templates.clone();
+            let inlay_hints = snap.inlay_hints.clone();
             let highlights = if kind == DocumentKind::Hks {
                 overlay_template_highlights(&source, snap.highlights.clone(), &text_templates)
             } else {
@@ -1577,11 +1996,18 @@ impl ScriptEditorState {
                     DocumentKind::Hson => hson_dirty,
                 }
             };
+            let inlay_hints_text =
+                if !inlay_hints.is_empty() || source.len() > LARGE_SCRIPT_FAST_PATH_BYTES {
+                    source.clone()
+                } else {
+                    String::new()
+                };
             let buf = if is_builtin {
                 CodeBuffer::new_read_only(source.clone())
             } else {
                 CodeBuffer::new(source)
             };
+            let inlay_config = self.inlay_hint_config();
             self.buffers.insert(
                 rel.clone(),
                 OpenCodeBuffer {
@@ -1590,6 +2016,10 @@ impl ScriptEditorState {
                     diagnostics,
                     highlights,
                     text_templates,
+                    inlay_hints,
+                    inlay_hints_text,
+                    inlay_hints_rev: 1,
+                    inlay_config,
                     lsp_synced: true,
                     project_synced: true,
                     diag_revision: 1,
@@ -1598,6 +2028,7 @@ impl ScriptEditorState {
                     scroll_x: 0.0,
                     scroll_y: 0.0,
                     cached_width_rev: 0,
+                    cached_width_inlay_key: (0, 0),
                     cached_max_vcols: 0.0,
                     wrap_line_rows: Vec::new(),
                     wrap_line_hashes: Vec::new(),

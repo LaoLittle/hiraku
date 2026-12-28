@@ -5,6 +5,7 @@ pub mod builtins;
 pub mod completion;
 pub mod highlight;
 pub mod hover;
+pub mod inlay_hints;
 pub mod navigation;
 mod scope;
 pub mod semantic;
@@ -19,6 +20,7 @@ pub use builtins::{
 pub use completion::{CompletionItem, CompletionKind, CompletionSymbol, TextEdit};
 pub use highlight::{HighlightKind, HighlightToken, highlight_range};
 pub use hover::{HoverInfo, extract_doc_comment, extract_module_doc, hover_in_tree};
+pub use inlay_hints::{InlayHint, InlayHintConfig, InlayHintKind};
 pub use navigation::NavigationLocation;
 pub use service::{
     DocumentHighlight, DocumentHighlightKind, DocumentKind, DocumentSnapshot, DocumentSymbol,
@@ -42,7 +44,20 @@ use std::io;
 
 struct Document {
     version: i64,
+    kind: DocumentKind,
     tree: SyntaxTree,
+}
+
+fn document_kind_for(uri: &str, language_id: Option<&str>) -> DocumentKind {
+    if language_id.is_some_and(|id| id.eq_ignore_ascii_case("hson")) {
+        return DocumentKind::Hson;
+    }
+    let path_part = uri.split(['?', '#']).next().unwrap_or(uri);
+    if path_part.len() >= 5 && path_part[path_part.len() - 5..].eq_ignore_ascii_case(".hson") {
+        DocumentKind::Hson
+    } else {
+        DocumentKind::Hks
+    }
 }
 #[derive(Default)]
 pub struct Server {
@@ -67,6 +82,35 @@ fn wire_position(index: &LineIndex<'_>, offset: usize) -> Value {
 fn range(source: &str, span: Span) -> Value {
     let index = LineIndex::new(source);
     json!({"start":wire_position(&index,span.start),"end":wire_position(&index,span.end)})
+}
+fn clamped_utf16_offset(
+    source: &str,
+    index: &LineIndex<'_>,
+    pos: TextPosition,
+) -> Option<usize> {
+    if let Some(exact) = index.offset(pos) {
+        return Some(exact);
+    }
+    // Allow viewport ranges whose line or character extends past EOL/EOF, while still
+    // rejecting invalid mid-surrogate UTF-16 positions.
+    let mut line_start = 0usize;
+    let mut cur_line = 0u32;
+    for (nl_idx, _) in source.match_indices('\n') {
+        if cur_line == pos.line {
+            let line_slice = source[line_start..nl_idx].trim_end_matches('\r');
+            let utf16_len = line_slice.encode_utf16().count() as u32;
+            return (pos.character > utf16_len).then_some(line_start + line_slice.len());
+        }
+        line_start = nl_idx + 1;
+        cur_line += 1;
+    }
+    if cur_line == pos.line {
+        let line_slice = source[line_start..].trim_end_matches('\r');
+        let utf16_len = line_slice.encode_utf16().count() as u32;
+        (pos.character > utf16_len).then_some(line_start + line_slice.len())
+    } else {
+        Some(source.len())
+    }
 }
 fn error(id: Value, code: i32, message: &str) -> Value {
     json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})
@@ -122,7 +166,7 @@ impl Server {
                 json!({"serverInfo":{"name":"hiraku-lsp","version":env!("CARGO_PKG_VERSION")},"capabilities":{
                     "positionEncoding":"utf-16", "textDocumentSync":{"openClose":true,"change":2},
                     "documentFormattingProvider":true,"documentSymbolProvider":true,"foldingRangeProvider":true,
-                    "hoverProvider":true,"renameProvider":true,
+                    "hoverProvider":true,"inlayHintProvider":true,"renameProvider":true,
                     "completionProvider":{"triggerCharacters":[".", "@"],"resolveProvider":false}
                 }}),
             );
@@ -144,6 +188,7 @@ impl Server {
                 | "textDocument/foldingRange"
                 | "textDocument/completion"
                 | "textDocument/hover"
+                | "textDocument/inlayHint"
                 | "textDocument/rename"
         ) {
             return Err((-32601, format!("method not supported: {method}")));
@@ -276,6 +321,9 @@ impl Server {
                 }).collect()))
             }
             "textDocument/rename" => {
+                if document.kind == DocumentKind::Hson {
+                    return Ok(Value::Null);
+                }
                 let uri = params["textDocument"]["uri"]
                     .as_str()
                     .ok_or((-32602, "missing document URI".into()))?;
@@ -288,7 +336,9 @@ impl Server {
                 let mut svc = LanguageService::new();
                 svc.set_host_symbols(self.completion_symbols.clone());
                 for (open_uri, open_doc) in &self.documents {
-                    svc.open_or_update(open_uri, DocumentKind::Hks, &open_doc.tree.source);
+                    if open_doc.kind == DocumentKind::Hks {
+                        svc.open_or_update(open_uri, DocumentKind::Hks, &open_doc.tree.source);
+                    }
                 }
                 let Some(edits_map) = svc.rename(uri, cursor, new_name) else {
                     return Ok(Value::Null);
@@ -311,6 +361,79 @@ impl Server {
                 }
                 Ok(json!({ "changes": changes }))
             }
+            "textDocument/inlayHint" => {
+                let uri = params["textDocument"]["uri"]
+                    .as_str()
+                    .ok_or((-32602, "missing document URI".into()))?;
+                let index = LineIndex::new(source);
+                let byte_range = if let Some(r) = params.get("range").filter(|v| !v.is_null()) {
+                    let start_pos = position(&r["start"])
+                        .ok_or((-32602, "invalid inlayHint range start".into()))?;
+                    let end_pos = position(&r["end"])
+                        .ok_or((-32602, "invalid inlayHint range end".into()))?;
+                    let start = clamped_utf16_offset(source, &index, start_pos)
+                        .ok_or((-32602, "invalid UTF-16 inlayHint range start".into()))?;
+                    let end = clamped_utf16_offset(source, &index, end_pos)
+                        .ok_or((-32602, "invalid UTF-16 inlayHint range end".into()))?;
+                    if start > end {
+                        return Err((-32602, "reversed inlayHint range".into()));
+                    }
+                    Some(Span { start, end })
+                } else {
+                    None
+                };
+
+                let doc_kind = document.kind;
+                let mut svc = LanguageService::new();
+                svc.set_host_symbols(self.completion_symbols.clone());
+                let root = uri
+                    .strip_prefix("file://")
+                    .and_then(|_| uri.rsplit_once('/').map(|(dir, _)| dir));
+                for (open_uri, open_doc) in &self.documents {
+                    if open_doc.kind != DocumentKind::Hks {
+                        continue;
+                    }
+                    let canonical = root.and_then(|r| {
+                        let rel = open_uri.strip_prefix(r)?.strip_prefix('/')?;
+                        hiraku_script::project::canonical_module_name(rel).ok()
+                    });
+                    svc.set_project_module_source(
+                        open_uri,
+                        canonical.as_deref(),
+                        &open_doc.tree.source,
+                    );
+                }
+                svc.open_or_update(uri, doc_kind, source);
+                let hints = svc.inlay_hints(uri, byte_range);
+                let wire: Vec<Value> = hints
+                    .into_iter()
+                    .map(|hint| {
+                        let pos = wire_position(&index, hint.offset);
+                        let kind = match hint.kind {
+                            InlayHintKind::Type => 1,
+                            InlayHintKind::Parameter => 2,
+                        };
+                        let mut entry = json!({
+                            "position": pos,
+                            "label": hint.label,
+                            "kind": kind,
+                            "paddingLeft": hint.padding_left,
+                            "paddingRight": hint.padding_right,
+                        });
+                        if let Some(tooltip) = hint.tooltip {
+                            entry["tooltip"] = Value::String(tooltip);
+                        }
+                        if let Some(insert_text) = hint.insert_text {
+                            entry["textEdits"] = json!([{
+                                "range": { "start": pos, "end": pos },
+                                "newText": insert_text,
+                            }]);
+                        }
+                        entry
+                    })
+                    .collect();
+                Ok(Value::Array(wire))
+            }
             _ => unreachable!("supported methods checked above"),
         }
     }
@@ -324,11 +447,17 @@ impl Server {
                 let uri = doc["uri"].as_str().ok_or("missing document URI")?;
                 let text = doc["text"].as_str().ok_or("missing document text")?;
                 let version = doc["version"].as_i64().ok_or("missing document version")?;
+                let kind = document_kind_for(uri, doc["languageId"].as_str());
+                let tree = match kind {
+                    DocumentKind::Hks => SyntaxTree::parse(text),
+                    DocumentKind::Hson => SyntaxTree::parse_literal(text),
+                };
                 self.documents.insert(
                     uri.into(),
                     Document {
                         version,
-                        tree: SyntaxTree::parse(text),
+                        kind,
+                        tree,
                     },
                 );
                 Ok(vec![self.diagnostics(uri)])
@@ -366,9 +495,15 @@ impl Server {
                         text = replacement.into();
                     }
                 }
+                let kind = doc.kind;
+                let tree = match kind {
+                    DocumentKind::Hks => SyntaxTree::parse(text),
+                    DocumentKind::Hson => SyntaxTree::parse_literal(text),
+                };
                 *doc = Document {
                     version,
-                    tree: SyntaxTree::parse(text),
+                    kind,
+                    tree,
                 };
                 Ok(vec![self.diagnostics(uri)])
             }
@@ -386,13 +521,21 @@ impl Server {
     }
     fn diagnostics(&self, uri: &str) -> Value {
         let doc = &self.documents[uri];
-        let modules = self.documents.iter().map(|(path, doc)| {
-            (path.as_str(), None, doc.tree.source.as_ref())
-        });
-        let diagnostics: Vec<_> = analysis::document_diagnostics(&doc.tree, uri, None, modules).into_iter().map(|diagnostic| {
+        let diagnostics: Vec<_> = match doc.kind {
+            DocumentKind::Hks => {
+                let modules = self.documents.iter().filter_map(|(path, d)| {
+                    (d.kind == DocumentKind::Hks).then_some((path.as_str(), None, d.tree.source.as_ref()))
+                });
+                analysis::document_diagnostics(&doc.tree, uri, None, modules)
+            }
+            DocumentKind::Hson => analysis::analyze_hson(&doc.tree.source, None).diagnostics,
+        }
+        .into_iter()
+        .map(|diagnostic| {
             let severity = match diagnostic.severity { analysis::Severity::Error => 1, analysis::Severity::Warning => 2 };
             json!({"range":range(&doc.tree.source,diagnostic.span),"severity":severity,"code":diagnostic.code,"source":"hiraku","message":diagnostic.message})
-        }).collect();
+        })
+        .collect();
         json!({"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":{"uri":uri,"version":doc.version,"diagnostics":diagnostics}})
     }
 }
@@ -549,5 +692,149 @@ mod tests {
             range(source, items[0].replacement)
         );
         assert_eq!(wire[0]["textEdit"]["newText"], items[0].insert_text);
+    }
+
+    #[test]
+    fn inlay_hint_protocol_supports_utf16_ranges_kinds_and_text_edits() {
+        let mut s = Server::default();
+        s.set_completion_symbols(vec![
+            CompletionSymbol {
+                name: "char".into(),
+                detail: "fn char(name: String) -> Actor".into(),
+                kind: CompletionKind::Function,
+                documentation: None,
+            },
+            CompletionSymbol {
+                name: "Actor.tint".into(),
+                detail: "fn Actor.tint(self, red: Int, green: Int, blue: Int, alpha: Int) -> ActorBuilder".into(),
+                kind: CompletionKind::Function,
+                documentation: None,
+            },
+        ]);
+        let init = s.handle(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}));
+        assert_eq!(init[0]["result"]["capabilities"]["inlayHintProvider"], true);
+
+        let uri = "file:///workspace/sample.hks";
+        // Emoji `😀` is 4 UTF-8 bytes and 2 UTF-16 code units; CJK `あ` is 3 UTF-8 bytes and 1 UTF-16 code unit.
+        let source = "let hero = char(\"あ😀\")\nhero.tint(255, 128, 64, 200)\n";
+        s.handle(json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": { "textDocument": { "uri": uri, "version": 1, "text": source } }
+        }));
+
+        // Full-viewport request (with `end.line` extending past EOF, as VS Code/Neovim send):
+        let full = s.handle(json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "textDocument/inlayHint",
+            "params": {
+                "textDocument": { "uri": uri },
+                "range": {
+                    "start": { "line": 0, "character": 0 },
+                    "end": { "line": 50, "character": 0 }
+                }
+            }
+        }));
+        let all_hints = full[0]["result"].as_array().expect("inlayHint array");
+        assert_eq!(all_hints.len(), 5);
+        assert_eq!(all_hints[0]["label"], ": Actor");
+        assert_eq!(all_hints[0]["kind"], 1);
+        assert_eq!(all_hints[0]["position"], json!({"line": 0, "character": 8}));
+        assert_eq!(
+            all_hints[0]["textEdits"][0]["newText"],
+            Value::String(": Actor".into())
+        );
+
+        assert_eq!(all_hints[1]["label"], "red: ");
+        assert_eq!(all_hints[1]["kind"], 2);
+        assert!(all_hints[1].get("textEdits").is_none());
+
+        assert_eq!(all_hints[4]["label"], "alpha: ");
+        assert_eq!(all_hints[4]["kind"], 2);
+        assert_eq!(
+            all_hints[4]["textEdits"][0]["newText"],
+            Value::String("alpha: ".into())
+        );
+
+        // Line-0-only UTF-16 range query returns only `: Actor`:
+        let line0 = s.handle(json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "textDocument/inlayHint",
+            "params": {
+                "textDocument": { "uri": uri },
+                "range": {
+                    "start": { "line": 0, "character": 0 },
+                    "end": { "line": 0, "character": 12 }
+                }
+            }
+        }));
+        let line0_hints = line0[0]["result"].as_array().expect("line0 array");
+        assert_eq!(line0_hints.len(), 1);
+        assert_eq!(line0_hints[0]["label"], ": Actor");
+
+        // Half-surrogate UTF-16 position inside `😀` (character 19 on line 0) is rejected cleanly:
+        let bad_surrogate = s.handle(json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "textDocument/inlayHint",
+            "params": {
+                "textDocument": { "uri": uri },
+                "range": {
+                    "start": { "line": 0, "character": 0 },
+                    "end": { "line": 0, "character": 19 }
+                }
+            }
+        }));
+        assert_eq!(bad_surrogate[0]["error"]["code"], -32602);
+
+        // `.hson` documents return `[]` for `textDocument/inlayHint` and are skipped as HKS modules:
+        let hson_uri = "file:///workspace/settings.hson";
+        s.handle(json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": {
+                "textDocument": {
+                    "uri": hson_uri,
+                    "version": 1,
+                    "text": ".{ title: \"Demo\", width: 1280 }\n"
+                }
+            }
+        }));
+        let hson_resp = s.handle(json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "textDocument/inlayHint",
+            "params": {
+                "textDocument": { "uri": hson_uri },
+                "range": {
+                    "start": { "line": 0, "character": 0 },
+                    "end": { "line": 5, "character": 0 }
+                }
+            }
+        }));
+        assert_eq!(hson_resp[0]["result"], json!([]));
+
+        // Sibling `.hks` document hints remain intact while `.hson` is open:
+        let hks_again = s.handle(json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "textDocument/inlayHint",
+            "params": {
+                "textDocument": { "uri": uri },
+                "range": {
+                    "start": { "line": 0, "character": 0 },
+                    "end": { "line": 50, "character": 0 }
+                }
+            }
+        }));
+        assert_eq!(
+            hks_again[0]["result"]
+                .as_array()
+                .expect("hks hints")
+                .len(),
+            5
+        );
     }
 }

@@ -162,6 +162,8 @@ pub struct EditorPalette {
     pub syn_operator: Color,
     pub syn_punctuation: Color,
     pub syn_error: Color,
+    pub inlay_type_fg: Color,
+    pub inlay_param_fg: Color,
 }
 
 impl EditorPalette {
@@ -250,6 +252,8 @@ impl EditorPalette {
             syn_operator: colors::SYN_OPERATOR,
             syn_punctuation: colors::SYN_PUNCTUATION,
             syn_error: colors::SYN_ERROR,
+            inlay_type_fg: colors::SYN_INLAY_TYPE,
+            inlay_param_fg: colors::SYN_INLAY_PARAM,
         }
     }
 
@@ -338,6 +342,8 @@ impl EditorPalette {
             syn_operator: Color::srgb(0.24, 0.29, 0.38),
             syn_punctuation: Color::srgb(0.34, 0.39, 0.48),
             syn_error: Color::srgb(0.82, 0.14, 0.14),
+            inlay_type_fg: Color::srgb(0.22, 0.48, 0.52),
+            inlay_param_fg: Color::srgb(0.42, 0.41, 0.55),
         }
     }
 
@@ -405,7 +411,7 @@ impl EditorPalette {
     }
 
     /// Typography and syntax-ink color slots in deterministic order.
-    fn text_slots(&self) -> [Color; 21] {
+    fn text_slots(&self) -> [Color; 23] {
         [
             self.text_primary,
             self.text_muted,
@@ -428,6 +434,8 @@ impl EditorPalette {
             self.syn_operator,
             self.syn_punctuation,
             self.syn_error,
+            self.inlay_type_fg,
+            self.inlay_param_fg,
         ]
     }
 
@@ -1148,6 +1156,8 @@ pub mod colors {
     pub const SYN_OPERATOR: Color = Color::srgb(0.74, 0.78, 0.84);
     pub const SYN_PUNCTUATION: Color = Color::srgb(0.62, 0.66, 0.72);
     pub const SYN_ERROR: Color = Color::srgb(0.96, 0.42, 0.42);
+    pub const SYN_INLAY_TYPE: Color = Color::srgb(0.40, 0.63, 0.66);
+    pub const SYN_INLAY_PARAM: Color = Color::srgb(0.58, 0.57, 0.70);
 }
 
 pub fn command_accent(kind: CommandKind) -> Color {
@@ -1296,6 +1306,67 @@ mod tests {
         assert!(
             mgr.palette(&ThemeId::Custom("solarized".to_string()))
                 .is_some()
+        );
+    }
+
+    #[test]
+    fn inlay_hint_tokens_are_distinct_legible_and_remap_without_collision() {
+        let dark = EditorPalette::dark();
+        let bright = EditorPalette::bright();
+        assert_eq!(dark.inlay_type_fg, colors::SYN_INLAY_TYPE);
+        assert_eq!(dark.inlay_param_fg, colors::SYN_INLAY_PARAM);
+
+        for palette in [&dark, &bright] {
+            let type_ratio = contrast_ratio(palette.inlay_type_fg, palette.code_bg);
+            let param_ratio = contrast_ratio(palette.inlay_param_fg, palette.code_bg);
+            let plain_ratio = contrast_ratio(palette.syn_plain, palette.code_bg);
+            assert!(
+                type_ratio >= 4.5 && type_ratio < plain_ratio,
+                "{} inlay_type_fg contrast ({type_ratio:.2}) must be legible (>=4.5) yet softer than syn_plain ({plain_ratio:.2})",
+                palette.name
+            );
+            assert!(
+                param_ratio >= 4.5 && param_ratio < plain_ratio,
+                "{} inlay_param_fg contrast ({param_ratio:.2}) must be legible (>=4.5) yet softer than syn_plain ({plain_ratio:.2})",
+                palette.name
+            );
+
+            // Ensure inlay tokens never collide (within CHANNEL_TOLERANCE = 0.009) with real syntax tokens.
+            let check_distinct = |a: Color, b: Color, label: &str| {
+                let sa = a.to_srgba();
+                let sb = b.to_srgba();
+                let max_channel_diff = (sa.red - sb.red)
+                    .abs()
+                    .max((sa.green - sb.green).abs())
+                    .max((sa.blue - sb.blue).abs());
+                assert!(
+                    max_channel_diff >= 0.03,
+                    "{} {label} too close in sRGB: {sa:?} vs {sb:?}",
+                    palette.name
+                );
+            };
+            check_distinct(palette.inlay_type_fg, palette.syn_type, "inlay_type vs syn_type");
+            check_distinct(palette.inlay_type_fg, palette.inlay_param_fg, "inlay_type vs inlay_param");
+            check_distinct(palette.inlay_param_fg, palette.syn_variable, "inlay_param vs syn_variable");
+            check_distinct(palette.inlay_param_fg, palette.syn_plain, "inlay_param vs syn_plain");
+        }
+
+        // Bidirectional Dark <-> Bright remapping must hit exact inlay slots without colliding.
+        assert_eq!(
+            remap_text_color(colors::SYN_INLAY_TYPE, &dark, &bright),
+            Some(bright.inlay_type_fg)
+        );
+        assert_eq!(
+            remap_text_color(bright.inlay_type_fg, &bright, &dark),
+            Some(colors::SYN_INLAY_TYPE)
+        );
+        assert_eq!(
+            remap_text_color(colors::SYN_INLAY_PARAM, &dark, &bright),
+            Some(bright.inlay_param_fg)
+        );
+        assert_eq!(
+            remap_text_color(bright.inlay_param_fg, &bright, &dark),
+            Some(colors::SYN_INLAY_PARAM)
         );
     }
 

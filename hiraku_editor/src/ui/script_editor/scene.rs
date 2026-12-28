@@ -7,16 +7,18 @@ use super::components::{
     CodeEditorReadOnlyBannerText, CodeEditorReferencesBackdrop, CodeEditorReferencesCloseBtn,
     CodeEditorReferencesHeader, CodeEditorReferencesList, CodeEditorReferencesPopup,
     CodeEditorReferencesScrollArea, CodeEditorReferencesTitle, CodeEditorRightRail,
-    CodeEditorScrollbarThumb, CodeEditorScrollbarTrack, CodeEditorStatusLeft,
-    CodeEditorStatusRight, CodeEditorSurface, CodeEditorTabsRow, CodeEditorTextViewport,
-    CodeEditorWideMetricProbe, FileContextMenuPopup, FileExplorerNewFileBtn,
-    FileExplorerNewFolderBtn, FileExplorerPane, FileExplorerRefreshBtn, FileExplorerScrollArea,
-    FileExplorerSearchInput, FileExplorerSplitter, FileExplorerTreeList, ScriptWorkspaceRoot,
+    CodeEditorScrollbarThumb, CodeEditorScrollbarTrack, CodeEditorStatusHintsText,
+    CodeEditorStatusHintsToggle, CodeEditorStatusLeft, CodeEditorStatusRight, CodeEditorSurface,
+    CodeEditorTabsRow, CodeEditorTextViewport, CodeEditorWideMetricProbe, FileContextMenuPopup,
+    FileExplorerNewFileBtn, FileExplorerNewFolderBtn, FileExplorerPane, FileExplorerRefreshBtn,
+    FileExplorerScrollArea, FileExplorerSearchInput, FileExplorerSplitter, FileExplorerTreeList,
+    ScriptWorkspaceRoot,
 };
 use super::explorer::{
     on_explorer_new_file_clicked, on_explorer_new_folder_clicked, on_explorer_refresh_clicked,
     on_explorer_search_changed, on_explorer_splitter_press,
 };
+use super::hover_status::on_code_status_hints_toggle_press;
 use super::lsp::on_code_surface_focused_key;
 use super::pointer_input::{
     on_code_hscroll_press, on_code_minimap_frame_out, on_code_minimap_frame_over,
@@ -603,15 +605,51 @@ pub fn script_workspace_scene() -> impl Scene {
                     TextColor({colors::TEXT_MUTED})
                     Pickable::IGNORE
                     --
-                    Text("Ln 1, Col 1   Spaces: 4   UTF-8")
-                    CodeEditorStatusRight
-                    TextLayout::no_wrap()
-                    TextFont {
-                        font: FontSourceTemplate::Handle(fonts::MONO),
-                        font_size: FontSize::Px(10.5),
+                    Node {
+                        display: Display::Flex,
+                        flex_direction: FlexDirection::Row,
+                        align_items: AlignItems::Center,
+                        column_gap: px(10),
+                        flex_shrink: 0.0,
                     }
-                    TextColor({colors::TEXT_MUTED})
-                    Pickable::IGNORE
+                    Children [
+                        Node {
+                            height: px(17),
+                            display: Display::Flex,
+                            flex_direction: FlexDirection::Row,
+                            align_items: AlignItems::Center,
+                            padding: UiRect::horizontal(px(6)),
+                            border: UiRect::all(px(1)),
+                            border_radius: BorderRadius::all(px(4)),
+                        }
+                        CodeEditorStatusHintsToggle
+                        BackgroundColor({colors::TAB_ACTIVE_BG})
+                        BorderColor::all(colors::TAB_ACTIVE_BORDER)
+                        EntityCursor::System(SystemCursorIcon::Pointer)
+                        Tooltip("Toggle Inlay Hints")
+                        on(on_code_status_hints_toggle_press)
+                        Children [
+                            Text("Hints: On")
+                            CodeEditorStatusHintsText
+                            TextLayout::no_wrap()
+                            TextFont {
+                                font: FontSourceTemplate::Handle(fonts::MONO),
+                                font_size: FontSize::Px(10.0),
+                            }
+                            TextColor({colors::SYN_INLAY_TYPE})
+                            Pickable::IGNORE
+                        ]
+                        --
+                        Text("Ln 1, Col 1   Spaces: 4   UTF-8")
+                        CodeEditorStatusRight
+                        TextLayout::no_wrap()
+                        TextFont {
+                            font: FontSourceTemplate::Handle(fonts::MONO),
+                            font_size: FontSize::Px(10.5),
+                        }
+                        TextColor({colors::TEXT_MUTED})
+                        Pickable::IGNORE
+                    ]
                 ]
             ]
             --

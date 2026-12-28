@@ -101,10 +101,8 @@ pub(super) fn on_folder_row_press(
     };
     if press.button == PointerButton::Primary {
         let path = row.folder_path.clone();
-        if state.collapsed_folders.contains(&path) {
-            state.collapsed_folders.remove(&path);
-        } else {
-            state.collapsed_folders.insert(path.clone());
+        if !state.expanded_folders.remove(&path) {
+            state.expanded_folders.insert(path.clone());
         }
         state.selected_folder = Some(path);
         state.context_menu = None;
@@ -254,11 +252,19 @@ pub(super) fn rebuild_file_explorer_tree(
     let mut diag_counts: HashMap<String, (usize, usize)> = HashMap::new();
     for d in &project.diagnostics {
         let entry = diag_counts.entry(d.path.clone()).or_default();
-        entry.0 += 1;
+        match d.severity {
+            crate::model::DiagnosticSeverity::Error => entry.0 += 1,
+            crate::model::DiagnosticSeverity::Warning => entry.1 += 1,
+            crate::model::DiagnosticSeverity::Info => {}
+        }
     }
     for w in &project.warnings {
         let entry = diag_counts.entry(w.path.clone()).or_default();
-        entry.1 += 1;
+        match w.severity {
+            crate::model::DiagnosticSeverity::Error => entry.0 += 1,
+            crate::model::DiagnosticSeverity::Warning => entry.1 += 1,
+            crate::model::DiagnosticSeverity::Info => {}
+        }
     }
     for (path, buf) in &state.buffers {
         if !buf.diagnostics.is_empty() {
@@ -337,7 +343,7 @@ pub(super) fn spawn_tree_node(
         } else {
             format!("{prefix}/{folder_name}")
         };
-        let collapsed = !force_expand && state.collapsed_folders.contains(&full_folder);
+        let collapsed = !force_expand && !state.expanded_folders.contains(&full_folder);
         let chevron = if collapsed {
             Icon::ChevronRight
         } else {

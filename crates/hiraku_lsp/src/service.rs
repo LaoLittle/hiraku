@@ -19,6 +19,7 @@ use crate::{
     completion::{self, CompletionItem, CompletionKind, CompletionSymbol, TextEdit},
     highlight::{self, HighlightToken},
     hover::{self, HoverInfo},
+    inlay_hints::{self, InlayHint, InlayHintConfig},
     navigation::{self, NavigationLocation, ProjectTreeProvider},
     strings::{self, InterpolationSpan, TextTemplateSpan},
 };
@@ -80,6 +81,7 @@ pub struct DocumentSnapshot {
     pub text_templates: Vec<TextTemplateSpan>,
     pub symbols: Vec<DocumentSymbol>,
     pub folding_ranges: Vec<FoldingRange>,
+    pub inlay_hints: Vec<InlayHint>,
 }
 
 struct OpenDocument {
@@ -368,10 +370,23 @@ impl LanguageService {
         kind: DocumentKind,
         source: &str,
     ) -> DocumentSnapshot {
+        let prev_mod = self
+            .documents
+            .get(uri)
+            .and_then(|d| d.canonical_module.clone());
         let (tree, snapshot) = match kind {
             DocumentKind::Hks => {
                 self.ensure_merged_symbols();
                 let tree = SyntaxTree::parse(source);
+                let inlay_hints = inlay_hints::compute_inlay_hints(
+                    &tree,
+                    uri,
+                    prev_mod.as_deref(),
+                    &self.merged_symbols,
+                    Some(self),
+                    None,
+                    InlayHintConfig::default(),
+                );
                 let snapshot = DocumentSnapshot {
                     diagnostics: self.document_diagnostics(uri, &tree),
                     highlights: highlight::highlight_tree(&tree),
@@ -381,6 +396,7 @@ impl LanguageService {
                     ),
                     symbols: extract_document_symbols(&tree),
                     folding_ranges: extract_folding_ranges(&tree),
+                    inlay_hints,
                 };
                 (tree, snapshot)
             }
@@ -393,15 +409,11 @@ impl LanguageService {
                     text_templates: Vec::new(),
                     symbols: Vec::new(),
                     folding_ranges: extract_folding_ranges(&tree),
+                    inlay_hints: Vec::new(),
                 };
                 (tree, snapshot)
             }
         };
-
-        let prev_mod = self
-            .documents
-            .get(uri)
-            .and_then(|d| d.canonical_module.clone());
         self.documents.insert(
             uri.to_string(),
             OpenDocument {
@@ -433,6 +445,15 @@ impl LanguageService {
                     self.record_module_source(uri, canonical_module, tree.source.clone());
                 }
                 self.ensure_merged_symbols();
+                let inlay_hints = inlay_hints::compute_inlay_hints(
+                    &tree,
+                    uri,
+                    canonical_module,
+                    &self.merged_symbols,
+                    Some(self),
+                    None,
+                    InlayHintConfig::default(),
+                );
                 let snapshot = DocumentSnapshot {
                     diagnostics: self.document_diagnostics(uri, &tree),
                     highlights: highlight::highlight_tree(&tree),
@@ -442,6 +463,7 @@ impl LanguageService {
                     ),
                     symbols: Vec::new(),
                     folding_ranges: Vec::new(),
+                    inlay_hints,
                 };
                 (tree, snapshot)
             }
@@ -454,6 +476,7 @@ impl LanguageService {
                     text_templates: Vec::new(),
                     symbols: Vec::new(),
                     folding_ranges: Vec::new(),
+                    inlay_hints: Vec::new(),
                 };
                 (tree, snapshot)
             }
@@ -570,6 +593,38 @@ impl LanguageService {
             &self.merged_symbols,
             doc.canonical_module.as_deref(),
         )
+    }
+
+    /// Returns inlay hints for an open `.hks` document, optionally filtered to a UTF-8 byte `range`.
+    pub fn inlay_hints(&mut self, uri: &str, range: Option<Span>) -> Vec<InlayHint> {
+        self.inlay_hints_with_config(uri, range, InlayHintConfig::default())
+    }
+
+    /// Returns inlay hints for an open `.hks` document filtered by `range` and `config`.
+    pub fn inlay_hints_with_config(
+        &mut self,
+        uri: &str,
+        range: Option<Span>,
+        config: InlayHintConfig,
+    ) -> Vec<InlayHint> {
+        if !config.enabled {
+            return Vec::new();
+        }
+        let Some(doc) = self.documents.get(uri) else {
+            return Vec::new();
+        };
+        if doc.kind != DocumentKind::Hks {
+            return Vec::new();
+        }
+        doc.snapshot
+            .inlay_hints
+            .iter()
+            .filter(|h| {
+                config.allows(h.kind)
+                    && range.is_none_or(|r| h.offset >= r.start && h.offset <= r.end)
+            })
+            .cloned()
+            .collect()
     }
 
     /// Returns diagnostics for an open document.

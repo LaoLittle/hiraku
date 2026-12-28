@@ -59,6 +59,7 @@ use text_layout::calibrate_code_cell_width;
 use viewport::rebuild_code_editor_viewport;
 
 pub(super) const CODE_FONT_SIZE: f32 = 13.0;
+pub(super) const CODE_INLAY_FONT_SIZE: f32 = 11.5;
 pub(super) const CODE_LINE_HEIGHT: f32 = 20.0;
 pub(super) const CODE_GUTTER_WIDTH: f32 = 54.0;
 pub(super) const CODE_PAD_X: f32 = 10.0;

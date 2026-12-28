@@ -416,6 +416,9 @@ pub struct HubConfig {
     pub show_call_wires: bool,
     pub expand_all_if_blocks: bool,
     pub code_word_wrap: bool,
+    pub code_inlay_hints: bool,
+    pub code_inlay_type_hints: bool,
+    pub code_inlay_parameter_hints: bool,
     pub projects: Vec<HubProjectEntry>,
 }
 
@@ -430,6 +433,9 @@ impl Default for HubConfig {
             show_call_wires: false,
             expand_all_if_blocks: false,
             code_word_wrap: true,
+            code_inlay_hints: true,
+            code_inlay_type_hints: true,
+            code_inlay_parameter_hints: true,
             projects: Vec::new(),
         }
     }
@@ -1066,6 +1072,15 @@ fn parse_hub_config(text: &str) -> Option<HubConfig> {
     if let Some(HsonValue::Bool(b)) = map.get("codeWordWrap") {
         cfg.code_word_wrap = *b;
     }
+    if let Some(HsonValue::Bool(b)) = map.get("codeInlayHints") {
+        cfg.code_inlay_hints = *b;
+    }
+    if let Some(HsonValue::Bool(b)) = map.get("codeInlayTypeHints") {
+        cfg.code_inlay_type_hints = *b;
+    }
+    if let Some(HsonValue::Bool(b)) = map.get("codeInlayParameterHints") {
+        cfg.code_inlay_parameter_hints = *b;
+    }
     if let Some(HsonValue::Array(arr)) = map.get("projects") {
         for item in arr {
             if let HsonValue::Map(pm) = item
@@ -1111,6 +1126,18 @@ fn format_hub_config(cfg: &HubConfig) -> String {
         cfg.expand_all_if_blocks
     ));
     out.push_str(&format!("    codeWordWrap: {},\n", cfg.code_word_wrap));
+    out.push_str(&format!(
+        "    codeInlayHints: {},\n",
+        cfg.code_inlay_hints
+    ));
+    out.push_str(&format!(
+        "    codeInlayTypeHints: {},\n",
+        cfg.code_inlay_type_hints
+    ));
+    out.push_str(&format!(
+        "    codeInlayParameterHints: {},\n",
+        cfg.code_inlay_parameter_hints
+    ));
     out.push_str("    projects: [\n");
     for p in &cfg.projects {
         out.push_str(&format!(
@@ -1386,6 +1413,48 @@ mod tests {
             template.contains("}.gap(20).centered()"),
             "UiScreenTemplate::Choice should center choiceOptions:\n{template}"
         );
+    }
+
+    #[test]
+    fn hub_config_inlay_hint_preferences_default_true_when_omitted_and_roundtrip() {
+        let legacy_hson = r#".{
+    defaultProjectsDir: "/tmp/projects",
+    language: "en",
+    theme: "dark",
+    defaultCanvasSize: (1920, 1080),
+    showLineNumbers: true,
+    showCallWires: false,
+    expandAllIfBlocks: false,
+    codeWordWrap: false,
+    projects: [],
+}
+"#;
+        let parsed_legacy = parse_hub_config(legacy_hson).expect("parse legacy hub.hson");
+        assert!(!parsed_legacy.code_word_wrap);
+        assert!(parsed_legacy.code_inlay_hints);
+        assert!(parsed_legacy.code_inlay_type_hints);
+        assert!(parsed_legacy.code_inlay_parameter_hints);
+
+        for (master, types, params) in [
+            (true, true, true),
+            (false, true, false),
+            (true, false, true),
+            (false, false, false),
+        ] {
+            let mut cfg = HubConfig::default();
+            cfg.code_inlay_hints = master;
+            cfg.code_inlay_type_hints = types;
+            cfg.code_inlay_parameter_hints = params;
+            let formatted = format_hub_config(&cfg);
+            assert!(formatted.contains(&format!("codeInlayHints: {master},")));
+            assert!(formatted.contains(&format!("codeInlayTypeHints: {types},")));
+            assert!(formatted.contains(&format!("codeInlayParameterHints: {params},")));
+
+            let roundtripped = parse_hub_config(&formatted).expect("roundtrip hub.hson");
+            assert_eq!(roundtripped.code_inlay_hints, master);
+            assert_eq!(roundtripped.code_inlay_type_hints, types);
+            assert_eq!(roundtripped.code_inlay_parameter_hints, params);
+        }
     }
 
     #[test]

@@ -171,7 +171,7 @@ fn find_preceding_modifier_or_attribute_start(
                 {
                     return Some(i);
                 }
-                // Skip optional attribute argument list `(...)`.
+                // Skip optional tight attribute argument list `@:name(...)`.
                 if tokens[i].kind == TokenKind::CloseParen {
                     let mut depth = 1usize;
                     while i > 0 && depth > 0 {
@@ -185,9 +185,11 @@ fn find_preceding_modifier_or_attribute_start(
                     if depth != 0 || i == 0 {
                         return None;
                     }
+                    let open_start = tokens[i].span.start;
                     i -= 1;
-                    while i > 0 && tokens[i].kind == TokenKind::Whitespace {
-                        i -= 1;
+                    // Attribute call syntax requires tight `(` with no whitespace after name.
+                    if tokens[i].span.end != open_start {
+                        return None;
                     }
                 }
                 if tokens[i].kind == TokenKind::Ident
@@ -800,10 +802,11 @@ fn lookup_local_in_stmts(
         }
         if let Some(param) = parameters.iter().find(|param| param.name == name) {
             let sig = if let Some(ty) = &param.ty {
+                let end = param.default.as_ref().map_or(ty.span.end, |d| d.span.end);
                 format!(
                     "(parameter) {}: {}",
                     param.name,
-                    format_decl_header(source, ty.span.start, ty.span.end)
+                    format_decl_header(source, ty.span.start, end)
                 )
             } else {
                 format!("(parameter) {}", param.name)
@@ -914,14 +917,194 @@ fn lookup_local_struct_field(
         {
             for field in fields {
                 if field.name == field_name {
-                    let ty_text = source
-                        .get(field.ty.span.start..field.ty.span.end)
-                        .unwrap_or("Any")
-                        .trim();
+                    let end = field
+                        .default
+                        .as_ref()
+                        .map_or(field.ty.span.end, |d| d.span.end);
+                    let ty_text = format_decl_header(source, field.ty.span.start, end);
+                    let ty_text = if ty_text.is_empty() {
+                        "Any"
+                    } else {
+                        ty_text.as_str()
+                    };
                     let doc = extract_doc_comment(source, &tree.tokens, field.span.start);
                     return Some((format!("{struct_name}.{field_name}: {ty_text}"), doc));
                 }
             }
+        }
+    }
+    None
+}
+
+fn lookup_call_argument_label_hover(
+    tree: &SyntaxTree,
+    source: &str,
+    nt: &[&SyntaxToken],
+    label_pos: usize,
+    label_name: &str,
+    bindings: &FileBindings,
+    implicit_receiver: Option<&str>,
+    symbols: &[CompletionSymbol],
+) -> Option<HoverInfo> {
+    // Walk backward from `label_pos` to find the enclosing call's `(`.
+    let mut paren_depth = 0usize;
+    let mut brace_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut open_paren_pos = None;
+    let mut i = label_pos;
+    while i > 0 {
+        i -= 1;
+        match nt[i].kind {
+            TokenKind::CloseParen => paren_depth += 1,
+            TokenKind::OpenParen => {
+                if paren_depth == 0 && brace_depth == 0 && bracket_depth == 0 {
+                    open_paren_pos = Some(i);
+                    break;
+                }
+                paren_depth = paren_depth.saturating_sub(1);
+            }
+            TokenKind::CloseBrace => brace_depth += 1,
+            TokenKind::OpenBrace => {
+                if brace_depth == 0 {
+                    return None;
+                }
+                brace_depth -= 1;
+            }
+            TokenKind::CloseBracket => bracket_depth += 1,
+            TokenKind::OpenBracket => bracket_depth = bracket_depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    let open_pos = open_paren_pos?;
+    // Skip optional generic `<...>` before `(`.
+    let mut callee_pos = open_pos.checked_sub(1)?;
+    if nt[callee_pos].kind == TokenKind::Gt {
+        let mut d = 1usize;
+        while callee_pos > 0 && d > 0 {
+            callee_pos -= 1;
+            match nt[callee_pos].kind {
+                TokenKind::Gt => d += 1,
+                TokenKind::Lt => d -= 1,
+                _ => {}
+            }
+        }
+        callee_pos = callee_pos.checked_sub(1)?;
+    }
+    if nt[callee_pos].kind != TokenKind::Ident {
+        return None;
+    }
+    // Check we are not on an `@:attr(label: ...)` attribute call (or if we are, skip to attr).
+    if callee_pos >= 2
+        && nt[callee_pos - 1].kind == TokenKind::Colon
+        && nt[callee_pos - 2].kind == TokenKind::At
+    {
+        return None;
+    }
+    let callee_name = &source[nt[callee_pos].span.start..nt[callee_pos].span.end];
+    let label_span = nt[label_pos].span;
+
+    // Check local AST functions & extend methods first.
+    if let Some(ast) = &tree.ast {
+        let is_member = callee_pos >= 1 && nt[callee_pos - 1].kind == TokenKind::Dot;
+        for stmt in &ast.statements {
+            match stmt {
+                Stmt::Function {
+                    name, parameters, ..
+                } if !is_member && name == callee_name => {
+                    if let Some(p) = parameters.iter().find(|p| p.name == label_name) {
+                        let sig = if let Some(ty) = &p.ty {
+                            let end = p.default.as_ref().map_or(ty.span.end, |d| d.span.end);
+                            format!("(parameter) {}: {}", p.name, format_decl_header(source, ty.span.start, end))
+                        } else {
+                            format!("(parameter) {}", p.name)
+                        };
+                        return Some(HoverInfo {
+                            span: label_span,
+                            signature: sig,
+                            documentation: None,
+                        });
+                    }
+                }
+                Stmt::Extend { methods, .. } if is_member => {
+                    for m in methods {
+                        if let Stmt::Function {
+                            name, parameters, ..
+                        } = m
+                            && name == callee_name
+                            && let Some(p) = parameters
+                                .iter()
+                                .find(|p| p.name != "self" && p.name == label_name)
+                        {
+                            let sig = if let Some(ty) = &p.ty {
+                                let end = p.default.as_ref().map_or(ty.span.end, |d| d.span.end);
+                                format!("(parameter) {}: {}", p.name, format_decl_header(source, ty.span.start, end))
+                            } else {
+                                format!("(parameter) {}", p.name)
+                            };
+                            return Some(HoverInfo {
+                                span: label_span,
+                                signature: sig,
+                                documentation: None,
+                            });
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // Fallback to `CompletionSymbol::detail` signature strings.
+    let mut candidate_details: Vec<&str> = Vec::new();
+    let is_member = callee_pos >= 1 && nt[callee_pos - 1].kind == TokenKind::Dot;
+    if is_member {
+        if callee_pos >= 2 && nt[callee_pos - 2].kind == TokenKind::Ident {
+            let recv = &source[nt[callee_pos - 2].span.start..nt[callee_pos - 2].span.end];
+            if let Some(mod_name) = bindings.module_aliases.get(recv) {
+                let q = format!("{mod_name}.{callee_name}");
+                if let Some(sym) = find_symbol(symbols, &q) {
+                    candidate_details.push(&sym.detail);
+                }
+            }
+            if let Some(hint) = bindings.receiver_hints.get(recv) {
+                let q = format!("{hint}.{callee_name}");
+                if let Some(sym) = find_symbol(symbols, &q) {
+                    candidate_details.push(&sym.detail);
+                }
+            }
+            let direct = format!("{recv}.{callee_name}");
+            if let Some(sym) = find_symbol(symbols, &direct) {
+                candidate_details.push(&sym.detail);
+            }
+        }
+        if let Some(sym) = find_any_member_symbol(symbols, callee_name) {
+            candidate_details.push(&sym.detail);
+        }
+    } else {
+        if let Some(target_mod) = bindings.imported_members.get(callee_name) {
+            let q = format!("{target_mod}.{callee_name}");
+            if let Some(sym) = find_symbol(symbols, &q) {
+                candidate_details.push(&sym.detail);
+            }
+        }
+        if let Some(recv_ty) = implicit_receiver {
+            let q = format!("{recv_ty}.{callee_name}");
+            if let Some(sym) = find_symbol(symbols, &q) {
+                candidate_details.push(&sym.detail);
+            }
+        }
+        if let Some(sym) = find_symbol(symbols, callee_name) {
+            candidate_details.push(&sym.detail);
+        }
+    }
+
+    for detail in candidate_details {
+        if let Some(param_desc) = crate::completion::extract_param_display_from_detail(detail, label_name) {
+            return Some(HoverInfo {
+                span: label_span,
+                signature: format!("(parameter) {param_desc}"),
+                documentation: None,
+            });
         }
     }
     None
@@ -1034,12 +1217,69 @@ pub fn hover_in_tree(
         if byte_offset < tok.span.start || byte_offset > tok.span.end {
             continue;
         }
-        if matches!(tok.kind, TokenKind::Ident | TokenKind::At) {
+        if matches!(tok.kind, TokenKind::Ident | TokenKind::At | TokenKind::Colon) {
             target_pos = Some(cand);
             break;
         }
     }
     let pos = target_pos?;
+
+    // 0. `@:attr` built-in attribute hover.
+    let attr_ident_pos = match nt[pos].kind {
+        TokenKind::At
+            if pos + 2 < nt.len()
+                && nt[pos + 1].kind == TokenKind::Colon
+                && nt[pos + 2].kind == TokenKind::Ident
+                && nt[pos].span.end == nt[pos + 1].span.start
+                && nt[pos + 1].span.end == nt[pos + 2].span.start =>
+        {
+            Some(pos + 2)
+        }
+        TokenKind::Colon
+            if pos >= 1
+                && pos + 1 < nt.len()
+                && nt[pos - 1].kind == TokenKind::At
+                && nt[pos + 1].kind == TokenKind::Ident
+                && nt[pos - 1].span.end == nt[pos].span.start
+                && nt[pos].span.end == nt[pos + 1].span.start =>
+        {
+            Some(pos + 1)
+        }
+        TokenKind::Ident
+            if pos >= 2
+                && nt[pos - 1].kind == TokenKind::Colon
+                && nt[pos - 2].kind == TokenKind::At
+                && nt[pos - 2].span.end == nt[pos - 1].span.start
+                && nt[pos - 1].span.end == nt[pos].span.start =>
+        {
+            Some(pos)
+        }
+        _ => None,
+    };
+    if let Some(ident_pos) = attr_ident_pos {
+        let attr_name = &source[nt[ident_pos].span.start..nt[ident_pos].span.end];
+        let attr_span = Span {
+            start: nt[ident_pos - 2].span.start,
+            end: nt[ident_pos].span.end,
+        };
+        if let Some(spec) = hiraku_script::BuiltinAttributeRegistry::lookup(attr_name) {
+            let class_desc = match spec.class {
+                hiraku_script::AttributeClass::LanguageSemantic => "language-semantic attribute",
+                hiraku_script::AttributeClass::Authoring => "authoring/UI metadata attribute",
+            };
+            let doc = format!(
+                "{}\n\nTargets: {} ({class_desc}).",
+                spec.summary,
+                spec.targets.describe()
+            );
+            return Some(HoverInfo {
+                span: attr_span,
+                signature: spec.signature.to_string(),
+                documentation: Some(doc),
+            });
+        }
+        return None;
+    }
 
     // 1. `@module.path` reference (stops before `.func()` calls).
     if let Some((_, _, span, raw_ref)) = at_module_chain_at(source, &nt, pos) {
@@ -1069,6 +1309,25 @@ pub fn hover_in_tree(
 
     let bindings = collect_file_bindings(source, &nt, tree, current_module, symbols, byte_offset);
     let implicit_receiver = enclosing_implicit_receiver_type(tree, &nt, byte_offset, symbols);
+
+    // 1b. Call argument label hover: `foo(label: expr)` or `obj.bar(a, label: expr)`.
+    if pos >= 1
+        && pos + 1 < nt.len()
+        && matches!(nt[pos - 1].kind, TokenKind::OpenParen | TokenKind::Comma)
+        && nt[pos + 1].kind == TokenKind::Colon
+        && let Some(info) = lookup_call_argument_label_hover(
+            tree,
+            source,
+            &nt,
+            pos,
+            name,
+            &bindings,
+            implicit_receiver.as_deref(),
+            symbols,
+        )
+    {
+        return Some(info);
+    }
 
     // 2. Destructuring import member: `let .{ name } = @mod` or `= alias`.
     if let Some(target_mod) =
@@ -1740,6 +1999,74 @@ localGreet(\"world\")
             h_after.signature.contains("Sword | Shield"),
             "expected reset union type after reassignment, got: {h_after:?}"
         );
+    }
+
+    #[test]
+    fn hovers_attributes_default_params_struct_field_defaults_call_labels_and_tight_parens() {
+        let src = "\
+/// Documented with tight attribute call.
+@:label(\"Card\")
+struct CardSpec {
+    /// Default opacity.
+    @:range(0.0, 1.0, step: 0.05)
+    opacity: Float = 0.85,
+}
+
+fn fade(@:range(0ms, 5s) duration: Duration = 250ms, alpha: Float = 1.0) -> Float {
+    let local = duration
+    alpha
+}
+
+let c = CardSpec.{}
+let op = c.opacity
+let res = fade(duration: 500ms, alpha: 0.5)
+";
+        let tree = SyntaxTree::parse(src);
+        assert!(tree.errors.is_empty(), "{:?}", tree.errors);
+
+        // 1. Doc extraction across tight `@:label("Card")` succeeds; spaced `@:label ("Card")` stops!
+        let struct_pos = src.find("struct CardSpec").unwrap();
+        assert_eq!(
+            extract_doc_comment(src, &tree.tokens, struct_pos).as_deref(),
+            Some("Documented with tight attribute call.")
+        );
+        let spaced_src = "/// Should not cross spaced paren.\n@:label (\"Card\")\nstruct Bad { x: Int }\n";
+        let spaced_tree = SyntaxTree::parse(spaced_src);
+        let bad_struct_pos = spaced_src.find("struct Bad").unwrap();
+        assert_eq!(
+            extract_doc_comment(spaced_src, &spaced_tree.tokens, bad_struct_pos),
+            None,
+            "extract_doc_comment must require tight `(` on `@:attr(...)`"
+        );
+
+        // 2. Hover on `@:range` built-in attribute
+        let range_off = src.find("@:range(0.0").unwrap() + 3;
+        let h_range = hover_in_tree(&tree, range_off, &[], None).expect("hover on @:range");
+        assert!(h_range.signature.starts_with("@:range("), "{h_range:?}");
+        assert!(
+            h_range
+                .documentation
+                .as_deref()
+                .is_some_and(|d| d.contains("parameters and struct fields")),
+            "{h_range:?}"
+        );
+
+        // 3. Hover on struct field `c.opacity` shows `= 0.85` and field doc across `@:range(...)`!
+        let field_off = src.find("c.opacity").unwrap() + 3;
+        let h_field = hover_in_tree(&tree, field_off, &[], None).expect("hover on c.opacity");
+        assert_eq!(h_field.signature, "CardSpec.opacity: Float = 0.85");
+        assert_eq!(h_field.documentation.as_deref(), Some("Default opacity."));
+
+        // 4. Hover on parameter inside body AND on call argument label `duration:` shows `= 250ms`!
+        let body_param_off = src.find("= duration").unwrap() + 3;
+        let h_param =
+            hover_in_tree(&tree, body_param_off, &[], None).expect("hover on parameter in body");
+        assert_eq!(h_param.signature, "(parameter) duration: Duration = 250ms");
+
+        let call_label_off = src.find("duration: 500ms").unwrap() + 2;
+        let h_label =
+            hover_in_tree(&tree, call_label_off, &[], None).expect("hover on call argument label");
+        assert_eq!(h_label.signature, "(parameter) duration: Duration = 250ms");
     }
 }
 

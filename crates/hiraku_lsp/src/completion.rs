@@ -382,6 +382,27 @@ pub fn complete_tree_in_module(
         .collect();
     let before = tokens.partition_point(|token| token.span.end <= replacement.start);
 
+    // 0. `@:` built-in attribute completion (`@:|` or `@:ra|`).
+    if before >= 2
+        && tokens[before - 2].kind == TokenKind::At
+        && tokens[before - 1].kind == TokenKind::Colon
+        && tokens[before - 2].span.end == tokens[before - 1].span.start
+        && tokens[before - 1].span.end == replacement.start
+    {
+        let mut candidates = BTreeMap::new();
+        for spec in hiraku_script::BuiltinAttributeRegistry::all() {
+            add(
+                &mut candidates,
+                spec.name,
+                CompletionKind::Keyword,
+                spec.signature,
+                prefix,
+                replacement,
+            );
+        }
+        return candidates.into_values().collect();
+    }
+
     // 1. `@module.path` completion (relative to `current_module`, plus `@root.` / `@super.`).
     if let Some(at_path) = at_module_prefix(tree, &tokens, before) {
         let mut candidates = BTreeMap::new();
@@ -755,6 +776,24 @@ pub fn complete_tree_in_module(
     }
 
     let mut out: Vec<CompletionItem> = candidates.into_values().collect();
+    if !has_leading_dot && !is_type_context {
+        let label_items = collect_call_argument_label_completions(
+            tree,
+            source,
+            &tokens,
+            before,
+            prefix,
+            replacement,
+            &bindings,
+            implicit_receiver.as_deref(),
+            symbols,
+        );
+        for item in label_items {
+            if !out.iter().any(|existing| existing.label == item.label) {
+                out.push(item);
+            }
+        }
+    }
     out.extend(auto_imports);
     out
 }
@@ -917,7 +956,7 @@ fn extract_receiver_type_from_detail(detail: &str) -> Option<String> {
             _ => {}
         }
     }
-    let last_param = params[last_start..].trim();
+    let last_param = strip_param_attrs_and_default(params[last_start..].trim());
     // Strip optional `paramName:` label.
     let ty_part = last_param
         .split_once(':')
@@ -3094,6 +3133,540 @@ fn binding_initialized(
     tree.source[previous_end..cursor].contains('\n')
 }
 
+fn strip_param_attrs_and_default(mut s: &str) -> &str {
+    loop {
+        s = s.trim_start();
+        let Some(after_at) = s.strip_prefix("@:") else {
+            break;
+        };
+        let ident_len = after_at
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .unwrap_or(after_at.len());
+        if ident_len == 0 {
+            break;
+        }
+        let rest = &after_at[ident_len..];
+        if let Some(after_open) = rest.strip_prefix('(') {
+            let mut depth = 1usize;
+            let mut end_idx = None;
+            for (idx, ch) in after_open.char_indices() {
+                match ch {
+                    '(' => depth += 1,
+                    ')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            end_idx = Some(idx);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(close) = end_idx {
+                s = &after_open[close + 1..];
+                continue;
+            }
+            break;
+        }
+        s = rest;
+    }
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut brace = 0usize;
+    let mut angle = 0usize;
+    let bytes = s.as_bytes();
+    for (idx, ch) in s.char_indices() {
+        match ch {
+            '(' => paren += 1,
+            ')' => paren = paren.saturating_sub(1),
+            '[' => bracket += 1,
+            ']' => bracket = bracket.saturating_sub(1),
+            '{' => brace += 1,
+            '}' => brace = brace.saturating_sub(1),
+            '<' => angle += 1,
+            '>' => {
+                if idx > 0 && bytes[idx - 1] == b'-' {
+                    continue;
+                }
+                angle = angle.saturating_sub(1);
+            }
+            '=' if paren == 0 && bracket == 0 && brace == 0 && angle == 0 => {
+                let prev = idx.checked_sub(1).map(|p| bytes[p]);
+                let next = bytes.get(idx + 1).copied();
+                if matches!(prev, Some(b'=' | b'!' | b'<' | b'>')) || next == Some(b'=') {
+                    continue;
+                }
+                return s[..idx].trim();
+            }
+            _ => {}
+        }
+    }
+    s.trim()
+}
+
+#[derive(Clone, Debug)]
+struct DetailParamInfo {
+    name: String,
+    display: String,
+    has_default: bool,
+    is_optional: bool,
+}
+
+fn parse_named_params_from_detail(detail: &str) -> Vec<DetailParamInfo> {
+    let Some(open) = detail.find('(') else {
+        return Vec::new();
+    };
+    let mut depth = 0usize;
+    let mut close = None;
+    for (rel, ch) in detail[open..].char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    close = Some(open + rel);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let Some(close) = close else {
+        return Vec::new();
+    };
+    let inner = &detail[open + 1..close];
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut brace = 0usize;
+    let mut angle = 0usize;
+    let bytes = inner.as_bytes();
+    for (idx, ch) in inner.char_indices() {
+        match ch {
+            '(' => paren += 1,
+            ')' => paren = paren.saturating_sub(1),
+            '[' => bracket += 1,
+            ']' => bracket = bracket.saturating_sub(1),
+            '{' => brace += 1,
+            '}' => brace = brace.saturating_sub(1),
+            '<' => angle += 1,
+            '>' => {
+                if idx > 0 && bytes[idx - 1] == b'-' {
+                    continue;
+                }
+                angle = angle.saturating_sub(1);
+            }
+            ',' if paren == 0 && bracket == 0 && brace == 0 && angle == 0 => {
+                parts.push(&inner[start..idx]);
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    if !inner.trim().is_empty() {
+        parts.push(&inner[start..]);
+    }
+
+    let mut out = Vec::new();
+    for raw in parts {
+        let mut s = raw.trim();
+        // Strip leading `@:attr(...)` prefixes while preserving `= default` for `display`.
+        loop {
+            s = s.trim_start();
+            let Some(after_at) = s.strip_prefix("@:") else {
+                break;
+            };
+            let ident_len = after_at
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .unwrap_or(after_at.len());
+            if ident_len == 0 {
+                break;
+            }
+            let rest = &after_at[ident_len..];
+            if let Some(after_open) = rest.strip_prefix('(') {
+                let mut d = 1usize;
+                let mut c_idx = None;
+                for (i, ch) in after_open.char_indices() {
+                    match ch {
+                        '(' => d += 1,
+                        ')' => {
+                            d -= 1;
+                            if d == 0 {
+                                c_idx = Some(i);
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some(c) = c_idx {
+                    s = &after_open[c + 1..];
+                    continue;
+                }
+                break;
+            }
+            s = rest;
+        }
+        let s = s.trim();
+        if s.is_empty() || s == "self" || s.starts_with("self:") || s.starts_with("...") {
+            continue;
+        }
+        let Some((lhs, rhs)) = s.split_once(':') else {
+            continue;
+        };
+        let name = lhs.trim();
+        if name.is_empty()
+            || !name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            continue;
+        }
+        let ty_without_default = strip_param_attrs_and_default(rhs);
+        let has_default = ty_without_default.len() < rhs.trim().len();
+        let is_optional = ty_without_default.ends_with('?');
+        out.push(DetailParamInfo {
+            name: name.to_string(),
+            display: format!("{name}: {}", rhs.trim()),
+            has_default,
+            is_optional,
+        });
+    }
+    out
+}
+
+pub(crate) fn extract_param_display_from_detail(detail: &str, param_name: &str) -> Option<String> {
+    parse_named_params_from_detail(detail)
+        .into_iter()
+        .find(|p| p.name == param_name)
+        .map(|p| p.display)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_call_argument_label_completions(
+    tree: &SyntaxTree,
+    source: &str,
+    tokens: &[&SyntaxToken],
+    before: usize,
+    prefix: &str,
+    replacement: Span,
+    bindings: &ModuleBindings,
+    implicit_receiver: Option<&str>,
+    symbols: &[CompletionSymbol],
+) -> Vec<CompletionItem> {
+    // Must be immediately at argument start: preceded by `(` or `,`!
+    if before == 0 || !matches!(tokens[before - 1].kind, TokenKind::OpenParen | TokenKind::Comma) {
+        return Vec::new();
+    }
+    // Find enclosing call's `(` and collect preceding top-level argument slices.
+    let mut paren_depth = 0usize;
+    let mut brace_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut open_pos = None;
+    let mut i = before;
+    while i > 0 {
+        i -= 1;
+        match tokens[i].kind {
+            TokenKind::CloseParen => paren_depth += 1,
+            TokenKind::OpenParen => {
+                if paren_depth == 0 && brace_depth == 0 && bracket_depth == 0 {
+                    open_pos = Some(i);
+                    break;
+                }
+                paren_depth = paren_depth.saturating_sub(1);
+            }
+            TokenKind::CloseBrace => brace_depth += 1,
+            TokenKind::OpenBrace => {
+                if brace_depth == 0 {
+                    return Vec::new();
+                }
+                brace_depth -= 1;
+            }
+            TokenKind::CloseBracket => bracket_depth += 1,
+            TokenKind::OpenBracket => bracket_depth = bracket_depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    let Some(open_pos) = open_pos else {
+        return Vec::new();
+    };
+    if open_pos == 0 {
+        return Vec::new();
+    }
+    let mut callee_pos = open_pos - 1;
+    if tokens[callee_pos].kind == TokenKind::Gt {
+        let mut d = 1usize;
+        while callee_pos > 0 && d > 0 {
+            callee_pos -= 1;
+            match tokens[callee_pos].kind {
+                TokenKind::Gt => d += 1,
+                TokenKind::Lt => d -= 1,
+                _ => {}
+            }
+        }
+        if callee_pos == 0 {
+            return Vec::new();
+        }
+        callee_pos -= 1;
+    }
+    if tokens[callee_pos].kind != TokenKind::Ident {
+        return Vec::new();
+    }
+    // Do not treat control-flow parens (`when (x)`, `if (x)`) or `@:attr(...)` as ordinary calls.
+    let callee_name = tree.token_text(tokens[callee_pos]);
+    if KEYWORDS.contains(&callee_name)
+        || (callee_pos >= 2
+            && tokens[callee_pos - 1].kind == TokenKind::Colon
+            && tokens[callee_pos - 2].kind == TokenKind::At)
+    {
+        return Vec::new();
+    }
+
+    // Collect preceding arguments before `before` as lightweight synthetic `Argument`s
+    // so `hiraku_script::bind_call_shape` itself decides which labels remain valid in
+    // strict declaration order!
+    let mut preceding_args: Vec<hiraku_script::Argument> = Vec::new();
+    let mut seg_start = open_pos + 1;
+    let mut pd = 0usize;
+    let mut bd = 0usize;
+    let mut kd = 0usize;
+    for idx in open_pos + 1..before {
+        match tokens[idx].kind {
+            TokenKind::OpenParen => pd += 1,
+            TokenKind::CloseParen => pd = pd.saturating_sub(1),
+            TokenKind::OpenBrace => bd += 1,
+            TokenKind::CloseBrace => bd = bd.saturating_sub(1),
+            TokenKind::OpenBracket => kd += 1,
+            TokenKind::CloseBracket => kd = kd.saturating_sub(1),
+            TokenKind::Comma if pd == 0 && bd == 0 && kd == 0 => {
+                if seg_start < idx {
+                    let lbl = (seg_start + 1 < idx
+                        && tokens[seg_start].kind == TokenKind::Ident
+                        && tokens[seg_start + 1].kind == TokenKind::Colon)
+                        .then(|| tree.token_text(tokens[seg_start]).to_string());
+                    let sp = Span {
+                        start: tokens[seg_start].span.start,
+                        end: tokens[idx - 1].span.end,
+                    };
+                    preceding_args.push(hiraku_script::Argument {
+                        label: lbl,
+                        value: hiraku_script::Expr {
+                            kind: hiraku_script::ExprKind::Unit,
+                            span: sp,
+                        },
+                        span: sp,
+                        trailing: false,
+                    });
+                }
+                seg_start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+
+    // Resolve formal parameter lists for `callee_name`.
+    let is_member = callee_pos >= 1 && tokens[callee_pos - 1].kind == TokenKind::Dot;
+    let mut param_lists: Vec<Vec<DetailParamInfo>> = Vec::new();
+    if let Some(ast) = &tree.ast {
+        for stmt in &ast.statements {
+            match stmt {
+                Stmt::Function {
+                    name, parameters, ..
+                } if !is_member && name == callee_name => {
+                    let list = parameters
+                        .iter()
+                        .filter(|p| p.name != "self")
+                        .map(|p| {
+                            let disp = if let Some(ty) = &p.ty {
+                                let end = p.default.as_ref().map_or(ty.span.end, |d| d.span.end);
+                                format!("{}: {}", p.name, format_header_detail(source, ty.span.start, end))
+                            } else {
+                                p.name.clone()
+                            };
+                            DetailParamInfo {
+                                name: p.name.clone(),
+                                display: disp,
+                                has_default: p.default.is_some(),
+                                is_optional: p
+                                    .ty
+                                    .as_ref()
+                                    .is_some_and(|t| matches!(t.kind, TypeExprKind::Nullable(_))),
+                            }
+                        })
+                        .collect();
+                    param_lists.push(list);
+                }
+                Stmt::Extend { methods, .. } if is_member => {
+                    for m in methods {
+                        if let Stmt::Function {
+                            name, parameters, ..
+                        } = m
+                            && name == callee_name
+                        {
+                            let list = parameters
+                                .iter()
+                                .filter(|p| p.name != "self")
+                                .map(|p| {
+                                    let disp = if let Some(ty) = &p.ty {
+                                        let end =
+                                            p.default.as_ref().map_or(ty.span.end, |d| d.span.end);
+                                        format!(
+                                            "{}: {}",
+                                            p.name,
+                                            format_header_detail(source, ty.span.start, end)
+                                        )
+                                    } else {
+                                        p.name.clone()
+                                    };
+                                    DetailParamInfo {
+                                        name: p.name.clone(),
+                                        display: disp,
+                                        has_default: p.default.is_some(),
+                                        is_optional: p.ty.as_ref().is_some_and(|t| {
+                                            matches!(t.kind, TypeExprKind::Nullable(_))
+                                        }),
+                                    }
+                                })
+                                .collect();
+                            param_lists.push(list);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let destructured_map: BTreeMap<String, String> = bindings.destructured.iter().cloned().collect();
+    if is_member {
+        if let Some(steps) = extract_access_chain(tree, tokens, callee_pos - 1)
+            && let Some(ResolvedReceiver::Type(owner) | ResolvedReceiver::Namespace(owner)) =
+                resolve_chain_receiver(
+                    tree,
+                    &steps,
+                    tokens[callee_pos - 1].span.start,
+                    &bindings.aliases,
+                    &destructured_map,
+                    implicit_receiver,
+                    symbols,
+                )
+        {
+            let q = format!("{owner}.{callee_name}");
+            for sym in symbols {
+                if sym.name == q {
+                    let parsed = parse_named_params_from_detail(&sym.detail);
+                    if !parsed.is_empty() {
+                        param_lists.push(parsed);
+                    }
+                }
+            }
+        }
+        let suffix = format!(".{callee_name}");
+        if param_lists.is_empty() {
+            for sym in symbols {
+                if sym.name.ends_with(&suffix) {
+                    let parsed = parse_named_params_from_detail(&sym.detail);
+                    if !parsed.is_empty() {
+                        param_lists.push(parsed);
+                    }
+                }
+            }
+        }
+    } else {
+        if let Some(target_mod) = destructured_map.get(callee_name) {
+            let q = format!("{target_mod}.{callee_name}");
+            for sym in symbols {
+                if sym.name == q {
+                    let parsed = parse_named_params_from_detail(&sym.detail);
+                    if !parsed.is_empty() {
+                        param_lists.push(parsed);
+                    }
+                }
+            }
+        }
+        if let Some(recv_ty) = implicit_receiver {
+            let q = format!("{recv_ty}.{callee_name}");
+            for sym in symbols {
+                if sym.name == q {
+                    let parsed = parse_named_params_from_detail(&sym.detail);
+                    if !parsed.is_empty() {
+                        param_lists.push(parsed);
+                    }
+                }
+            }
+        }
+        for sym in symbols {
+            if sym.name == callee_name {
+                let parsed = parse_named_params_from_detail(&sym.detail);
+                if !parsed.is_empty() {
+                    param_lists.push(parsed);
+                }
+            }
+        }
+    }
+
+    let next_is_colon = tokens
+        .get(before + usize::from(!prefix.is_empty()))
+        .is_some_and(|t| t.kind == TokenKind::Colon);
+
+    let mut out = Vec::new();
+    let mut seen_labels = BTreeSet::new();
+    for plist in &param_lists {
+        // Build a probe `CallShapeSignature` where all subsequent parameters are omittable
+        // so `bind_call_shape` validates exact positional-prefix + declaration-ordered-label
+        // rules on `(preceding_args + probe_arg)`!
+        let probe_shape = hiraku_script::CallShapeSignature {
+            params: plist
+                .iter()
+                .map(|p| hiraku_script::CallParamSpec {
+                    label: Some(p.name.clone()),
+                    omission: hiraku_script::ParameterOmission::DefaultConst(
+                        hiraku_script::ConstValue::Unit,
+                    ),
+                    accepts_trailing_callable: false,
+                })
+                .collect(),
+            is_variadic: false,
+            variadic_accepts_callable: false,
+            allow_labels: true,
+        };
+        for p in plist {
+            if !p.name.starts_with(prefix) || seen_labels.contains(&p.name) {
+                continue;
+            }
+            let mut trial = preceding_args.clone();
+            trial.push(hiraku_script::Argument {
+                label: Some(p.name.clone()),
+                value: hiraku_script::Expr {
+                    kind: hiraku_script::ExprKind::Unit,
+                    span: replacement,
+                },
+                span: replacement,
+                trailing: false,
+            });
+            if hiraku_script::bind_call_shape(&probe_shape, &trial, None).is_ok() {
+                seen_labels.insert(p.name.clone());
+                let insert_text = if next_is_colon {
+                    p.name.clone()
+                } else {
+                    format!("{}: ", p.name)
+                };
+                let _ = (p.has_default, p.is_optional);
+                out.push(CompletionItem {
+                    label: format!("{}:", p.name),
+                    insert_text,
+                    detail: format!("(parameter) {}", p.display),
+                    kind: CompletionKind::Field,
+                    replacement,
+                    additional_edits: Vec::new(),
+                });
+            }
+        }
+    }
+    out
+}
+
 fn parameters(
     tree: &SyntaxTree,
     tokens: &[&SyntaxToken],
@@ -3108,16 +3681,30 @@ fn parameters(
     while i <= end {
         let at_end = i == end;
         if at_end || tokens[i].kind == TokenKind::Comma && angles == 0 {
-            if segment < i && tokens[segment].kind == TokenKind::Ident {
-                let name = tree.token_text(tokens[segment]);
-                let has_type = segment + 1 < i && tokens[segment + 1].kind == TokenKind::Colon;
-                if !KEYWORDS.contains(&name) && (has_type || segment + 1 == i) {
+            let mut param_start = segment;
+            while param_start + 2 < i
+                && tokens[param_start].kind == TokenKind::At
+                && tokens[param_start + 1].kind == TokenKind::Colon
+                && tokens[param_start + 2].kind == TokenKind::Ident
+            {
+                param_start += 3;
+                if param_start < i
+                    && tokens[param_start].kind == TokenKind::OpenParen
+                    && let Some(&close) = pairs.get(&param_start)
+                {
+                    param_start = close + 1;
+                }
+            }
+            if param_start < i && tokens[param_start].kind == TokenKind::Ident {
+                let name = tree.token_text(tokens[param_start]);
+                let has_type = param_start + 1 < i && tokens[param_start + 1].kind == TokenKind::Colon;
+                if !KEYWORDS.contains(&name) && (has_type || param_start + 1 == i) {
                     result.push(CompletionSymbol {
                         name: name.into(),
                         kind: CompletionKind::Variable,
                         detail: format!(
                             "parameter {}",
-                            tree.source[tokens[segment].span.start..tokens[i - 1].span.end].trim()
+                            tree.source[tokens[param_start].span.start..tokens[i - 1].span.end].trim()
                         ),
                         documentation: None,
                     });
@@ -3600,5 +4187,47 @@ mod tests {
             &[],
             &["attack", "slash"],
         );
+    }
+
+    #[test]
+    fn completes_at_colon_attributes_and_declaration_ordered_call_labels() {
+        // 1. `@:` attribute completions
+        let attr_items = at_marker("@:ra|\nfn demo() {}");
+        let attr_names = names(&attr_items);
+        assert!(attr_names.contains(&"range"), "{attr_names:?}");
+        assert!(!attr_names.contains(&"root"), "{attr_names:?}");
+
+        let all_attrs = at_marker("@:|\nstruct S { x: Int }");
+        let all_attr_names = names(&all_attrs);
+        for expected in ["mustUse", "range", "asset", "fluent", "label", "group"] {
+            assert!(
+                all_attr_names.contains(&expected),
+                "missing @:{expected} in {all_attr_names:?}"
+            );
+        }
+
+        // 2. Declaration-ordered call argument label completions via `bind_call_shape`
+        let after_first_pos = at_marker(
+            "fn calc(alpha: Int, beta: Int = 2, gamma: Int = 3) -> Int { alpha + beta + gamma }\ncalc(1, |)",
+        );
+        let labels1 = names(&after_first_pos);
+        assert!(!labels1.contains(&"alpha:"), "alpha already bound positionally: {labels1:?}");
+        assert!(labels1.contains(&"beta:"), "expected beta: in {labels1:?}");
+        assert!(labels1.contains(&"gamma:"), "expected gamma: in {labels1:?}");
+
+        // After `gamma: 9`, earlier `beta:` is out of declaration order and must NOT be offered!
+        let after_gamma = at_marker(
+            "fn calc(alpha: Int, beta: Int = 2, gamma: Int = 3) -> Int { alpha + beta + gamma }\ncalc(1, gamma: 9, |)",
+        );
+        let labels2 = names(&after_gamma);
+        assert!(!labels2.contains(&"alpha:"), "{labels2:?}");
+        assert!(!labels2.contains(&"beta:"), "out-of-order beta: must not be offered: {labels2:?}");
+        assert!(!labels2.contains(&"gamma:"), "duplicate gamma: must not be offered: {labels2:?}");
+
+        // 3. Attributed parameters still complete inside function body
+        let body_items = at_marker(
+            "fn tune(@:range(0.0, 1.0) gainValue: Float = 0.5) -> Float {\n    gainV|\n}",
+        );
+        assert!(names(&body_items).contains(&"gainValue"), "{body_items:?}");
     }
 }

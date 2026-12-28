@@ -694,7 +694,7 @@ fn parse_detail_signature(detail: &str, receiver_type: Option<&str>) -> (String,
     }
 
     for (idx, part) in parts.iter().enumerate() {
-        let p = part.trim();
+        let p = strip_leading_param_attributes(part).trim();
         if p.is_empty() || p == "..." {
             continue;
         }
@@ -706,10 +706,10 @@ fn parse_detail_signature(detail: &str, receiver_type: Option<&str>) -> (String,
             continue;
         }
         if let Some((pname, pty)) = split_param_name_type(p) {
-            let clean_ty = sanitize_type_expr(pty);
+            let clean_ty = sanitize_type_expr(strip_param_default(pty));
             formatted.push(format!("{pname}: {clean_ty}"));
         } else if let Some(var_ty) = p.strip_prefix("...") {
-            let clean_ty = sanitize_type_expr(var_ty.trim());
+            let clean_ty = sanitize_type_expr(strip_param_default(var_ty.trim()));
             let pname = if arg_index == 0 {
                 "args".to_string()
             } else {
@@ -718,7 +718,7 @@ fn parse_detail_signature(detail: &str, receiver_type: Option<&str>) -> (String,
             formatted.push(format!("{pname}: [{clean_ty}]"));
             arg_index += 1;
         } else {
-            let clean_ty = sanitize_type_expr(p);
+            let clean_ty = sanitize_type_expr(strip_param_default(p));
             let pname = infer_param_name(&clean_ty, arg_index, parts.len());
             formatted.push(format!("{pname}: {clean_ty}"));
             arg_index += 1;
@@ -726,6 +726,65 @@ fn parse_detail_signature(detail: &str, receiver_type: Option<&str>) -> (String,
     }
 
     (formatted.join(", "), raw_ret)
+}
+
+fn strip_leading_param_attributes(mut s: &str) -> &str {
+    loop {
+        s = s.trim_start();
+        let Some(after_at) = s.strip_prefix("@:") else {
+            return s;
+        };
+        let ident_len = after_at
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .unwrap_or(after_at.len());
+        if ident_len == 0 {
+            return s;
+        }
+        let rest = &after_at[ident_len..];
+        if rest.starts_with('(') {
+            if let Some(close) = find_matching_paren(rest, 0) {
+                s = &rest[close + 1..];
+                continue;
+            }
+            return s;
+        }
+        s = rest;
+    }
+}
+
+fn strip_param_default(raw: &str) -> &str {
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut brace = 0usize;
+    let mut angle = 0usize;
+    let bytes = raw.as_bytes();
+    for (idx, ch) in raw.char_indices() {
+        match ch {
+            '(' => paren += 1,
+            ')' => paren = paren.saturating_sub(1),
+            '[' => bracket += 1,
+            ']' => bracket = bracket.saturating_sub(1),
+            '{' => brace += 1,
+            '}' => brace = brace.saturating_sub(1),
+            '<' => angle += 1,
+            '>' => {
+                if idx > 0 && bytes[idx - 1] == b'-' {
+                    continue;
+                }
+                angle = angle.saturating_sub(1);
+            }
+            '=' if paren == 0 && bracket == 0 && brace == 0 && angle == 0 => {
+                let prev = idx.checked_sub(1).map(|p| bytes[p]);
+                let next = bytes.get(idx + 1).copied();
+                if matches!(prev, Some(b'=' | b'!' | b'<' | b'>')) || next == Some(b'=') {
+                    continue;
+                }
+                return raw[..idx].trim();
+            }
+            _ => {}
+        }
+    }
+    raw.trim()
 }
 
 fn find_matching_paren(s: &str, open_idx: usize) -> Option<usize> {

@@ -11,7 +11,7 @@ use super::pointer_input::{compute_horizontal_scroll_metrics, compute_max_line_p
 use super::state::ScriptEditorState;
 use super::tabs::format_active_code_buffer;
 use super::template_support::overlay_template_highlights;
-use super::text_layout::{hit_test_line_xy, measure_line_byte_pos};
+use super::text_layout::{ByteAffinity, hit_test_line_xy, measure_line_byte_pos};
 use super::{
     CODE_LINE_HEIGHT, CODE_PAD_X, CODE_PAD_Y, LARGE_SCRIPT_FAST_PATH_BYTES, LSP_DEBOUNCE_SECS,
     PROJECT_SYNC_DEBOUNCE_SECS,
@@ -100,7 +100,7 @@ pub(super) fn handle_code_editor_keyboard_and_ime(
             let (caret_doc_x, caret_sub_row, _) = measure_line_byte_pos(
                 line,
                 cursor_rel,
-                true,
+                ByteAffinity::Caret,
                 entry,
                 &state.viewport_pool,
                 &q_line_layouts,
@@ -734,6 +734,7 @@ pub(super) fn after_buffer_mutated(
             .update_for_editor(&path, kind, mod_name.as_deref(), &text);
         let new_diags = snap.diagnostics.clone();
         let new_templates = snap.text_templates.clone();
+        let new_inlay_hints = snap.inlay_hints.clone();
         let new_highlights = if kind == DocumentKind::Hks {
             overlay_template_highlights(&text, snap.highlights.clone(), &new_templates)
         } else {
@@ -746,6 +747,7 @@ pub(super) fn after_buffer_mutated(
             entry.diagnostics = new_diags;
             entry.highlights = new_highlights;
             entry.text_templates = new_templates;
+            entry.set_synced_inlay_hints(new_inlay_hints);
             entry.lsp_synced = true;
             entry.diag_revision = entry.diag_revision.wrapping_add(1);
         }
@@ -753,6 +755,7 @@ pub(super) fn after_buffer_mutated(
     } else {
         if let Some(entry) = state.buffers.get_mut(&path) {
             entry.lsp_synced = false;
+            entry.adjust_inlay_hints_to_current_text();
         }
         state.pending_lsp_refresh = Some(LSP_DEBOUNCE_SECS);
     }
@@ -839,8 +842,15 @@ pub(super) fn move_caret_visual_vertical(
         let (cur_line, _) = entry.buffer.offset_to_line_col(entry.buffer.cursor);
         let line_r = entry.buffer.line_range(cur_line);
         let cursor_rel = entry.buffer.cursor.saturating_sub(line_r.start);
-        let (cur_x, cur_sub, _) =
-            measure_line_byte_pos(cur_line, cursor_rel, true, entry, pool, q_line_layouts, cell_w);
+        let (cur_x, cur_sub, _) = measure_line_byte_pos(
+            cur_line,
+            cursor_rel,
+            ByteAffinity::Caret,
+            entry,
+            pool,
+            q_line_layouts,
+            cell_w,
+        );
         let target_x = prev_pref_x.unwrap_or(cur_x);
         next_pref_x = Some(target_x);
 
@@ -923,8 +933,15 @@ pub(super) fn ensure_caret_in_view(
             let (line, _) = entry.buffer.offset_to_line_col(entry.buffer.cursor);
             let line_r = entry.buffer.line_range(line);
             let cursor_rel = entry.buffer.cursor.saturating_sub(line_r.start);
-            let (caret_doc_x, caret_sub_row, _) =
-                measure_line_byte_pos(line, cursor_rel, true, entry, pool, q_line_layouts, cell_w);
+            let (caret_doc_x, caret_sub_row, _) = measure_line_byte_pos(
+                line,
+                cursor_rel,
+                ByteAffinity::Caret,
+                entry,
+                pool,
+                q_line_layouts,
+                cell_w,
+            );
             let caret_y = entry.line_top_doc_y(line) + caret_sub_row as f32 * CODE_LINE_HEIGHT;
             let caret_x = CODE_PAD_X + caret_doc_x;
 

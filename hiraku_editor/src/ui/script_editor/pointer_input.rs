@@ -7,7 +7,7 @@ use super::state::{
     CodeContextMenuState, CodeViewportPool, MouseSelectMode, OpenCodeBuffer,
     ScriptContextMenuState, ScriptEditorState,
 };
-use super::text_layout::pointer_to_code_offset;
+use super::text_layout::{hit_test_inlay_hint_at_pointer, pointer_to_code_offset};
 use super::{
     CODE_LINE_HEIGHT, CODE_PAD_X, CODE_SCROLL_X_RIGHT_MARGIN, CODE_SCROLLBAR_CLEARANCE,
     MINIMAP_LINE_STEP, MINIMAP_PAD_Y,
@@ -141,6 +141,7 @@ pub(super) fn on_code_surface_press(
 
     let now = time.elapsed_secs_f64();
     let shift = keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]);
+    let alt = keys.any_pressed([KeyCode::AltLeft, KeyCode::AltRight]);
     let cmd_click = if cfg!(target_os = "macos") {
         keys.any_pressed([KeyCode::SuperLeft, KeyCode::SuperRight])
     } else {
@@ -157,6 +158,47 @@ pub(super) fn on_code_surface_press(
     state.last_click_pos = pos;
     let streak = state.click_streak;
     let cell_w = state.cell_width;
+
+    // Double-Click (or Alt+Click) directly on a rendered inlay hint materializes `insert_text`
+    // as 1 atomic Undo edit (strictly blocked on read-only `builtin://` buffers).
+    if !shift
+        && !cmd_click
+        && (streak == 2 || (alt && streak == 1))
+        && let Some(active_path) = state.active_file.clone()
+    {
+        let hit_hint = {
+            let state_ref = &*state;
+            state_ref.buffers.get(&active_path).and_then(|entry| {
+                hit_test_inlay_hint_at_pointer(
+                    pos,
+                    vp_computed,
+                    vp_tf,
+                    entry,
+                    &state_ref.viewport_pool,
+                    &q_line_layouts,
+                    cell_w,
+                )
+            })
+        };
+        if let Some(hit) = hit_hint {
+            if !state.materialize_inlay_hint(&mut project, hit.hint_index)
+                && let Some(entry) = state.buffers.get_mut(&active_path)
+            {
+                entry.buffer.set_cursor(hit.hint.offset, false);
+            }
+            state.mouse_selecting = false;
+            state.mouse_select_mode = MouseSelectMode::Char;
+            state.click_streak = 0;
+            state.completion.close();
+            state.hover.clear();
+            state.reset_caret_blink();
+            state.overlay_dirty = true;
+            state.completion_dirty = true;
+            redraw.write(RequestRedraw);
+            press.propagate(false);
+            return;
+        }
+    }
 
     // Cmd/Ctrl + Click performs quick Go to Definition on HKS symbols/modules.
     if cmd_click && !shift && streak == 1

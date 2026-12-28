@@ -1,18 +1,22 @@
 use super::components::{
     CodeEditorContentLayer, CodeEditorGutterLayer, CodeEditorLineText, CodeEditorTextViewport,
 };
+use super::explorer::active_palette;
 use super::overlays::selection_gutter_line_range;
 use super::pointer_input::compute_horizontal_scroll_metrics;
 use super::state::{OpenCodeBuffer, PooledCodeRow, ScriptEditorState};
+use super::text_layout::{
+    LineInlayHint, LineSpliceKind, build_line_virtual_splices, collect_line_inlay_hints,
+};
 use super::{
-    CODE_FONT_SIZE, CODE_GUTTER_WIDTH, CODE_LINE_HEIGHT, CODE_PAD_X, CODE_PAD_Y,
-    VISIBLE_OVERSCAN_LINES,
+    CODE_FONT_SIZE, CODE_GUTTER_WIDTH, CODE_INLAY_FONT_SIZE, CODE_LINE_HEIGHT, CODE_PAD_X,
+    CODE_PAD_Y, VISIBLE_OVERSCAN_LINES,
 };
 use crate::layout::WorkbenchWorkspaceTab;
 use crate::model::code_buffer::{
     LineHighlightSegment, clamp_to_char_boundary, slice_highlights_for_line,
 };
-use crate::theme::colors;
+use crate::theme::{ThemeManager, colors};
 use bevy::feathers::constants::fonts;
 use bevy::prelude::{
     AlignItems, AssetServer, BackgroundColor, BorderRadius, Children, Color, Commands,
@@ -22,7 +26,7 @@ use bevy::prelude::{
 };
 use bevy::text::{FontSource, FontSourceTemplate, LineHeight};
 use bevy::window::RequestRedraw;
-use hiraku_lsp::{HighlightKind, HighlightToken, Severity, highlight_range};
+use hiraku_lsp::{HighlightKind, HighlightToken, InlayHintKind, Severity, highlight_range};
 use std::collections::HashMap;
 
 // ---------------------------------------------------------------------------
@@ -65,10 +69,20 @@ pub(super) fn visible_line_window(entry: &OpenCodeBuffer, vp_height: f32) -> (us
     (first, end)
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct RenderedLineRun {
+    pub(super) text: String,
+    pub(super) color: Color,
+    pub(super) font_size: f32,
+}
+
 pub(super) fn hash_line_content(
     line_text: &str,
     segments: &[LineHighlightSegment],
     preedit_rel: Option<(usize, &str)>,
+    line_hints: &[LineInlayHint<'_>],
+    inlay_type_fg: Color,
+    inlay_param_fg: Color,
 ) -> u64 {
     use std::hash::{BuildHasher, Hash, Hasher};
     let mut hasher = foldhash::fast::FixedState::with_seed(0).build_hasher();
@@ -80,15 +94,151 @@ pub(super) fn hash_line_content(
         (seg.kind as u8).hash(&mut hasher);
     }
     preedit_rel.hash(&mut hasher);
+    line_hints.len().hash(&mut hasher);
+    for h in line_hints {
+        h.rel_off.hash(&mut hasher);
+        (h.kind as u8).hash(&mut hasher);
+        h.rendered.as_ref().hash(&mut hasher);
+    }
+    if !line_hints.is_empty() {
+        let t = inlay_type_fg.to_srgba();
+        let p = inlay_param_fg.to_srgba();
+        [
+            t.red.to_bits(),
+            t.green.to_bits(),
+            t.blue.to_bits(),
+            t.alpha.to_bits(),
+            p.red.to_bits(),
+            p.green.to_bits(),
+            p.blue.to_bits(),
+            p.alpha.to_bits(),
+        ]
+        .hash(&mut hasher);
+    }
     hasher.finish()
 }
 
+/// Builds the exact sequence of `TextSpan` runs for `line_text`, splicing visible inlay hints
+/// (`CODE_INLAY_FONT_SIZE`) and active IME `preedit` (`CODE_FONT_SIZE`) at their exact UTF-8
+/// offsets in lockstep with `expected_rendered_line_len`.
+pub(super) fn build_rendered_line_runs(
+    line_text: &str,
+    segments: &[LineHighlightSegment],
+    preedit_rel: Option<(usize, &str)>,
+    line_hints: &[LineInlayHint<'_>],
+    inlay_type_fg: Color,
+    inlay_param_fg: Color,
+) -> Vec<RenderedLineRun> {
+    let splices = build_line_virtual_splices(line_text, preedit_rel, line_hints);
+    let mut runs = Vec::with_capacity(segments.len() + splices.len() + 2);
+    let mut splice_idx = 0usize;
+    let mut raw_cursor = 0usize;
+
+    let push_splice = |sp: &super::text_layout::LineVirtualSplice<'_>, out: &mut Vec<RenderedLineRun>| {
+        let (color, font_size) = match sp.kind {
+            LineSpliceKind::InlayHint {
+                kind: InlayHintKind::Type,
+                ..
+            } => (inlay_type_fg, CODE_INLAY_FONT_SIZE),
+            LineSpliceKind::InlayHint {
+                kind: InlayHintKind::Parameter,
+                ..
+            } => (inlay_param_fg, CODE_INLAY_FONT_SIZE),
+            LineSpliceKind::Preedit => (colors::SYN_INTERPOLATION, CODE_FONT_SIZE),
+        };
+        out.push(RenderedLineRun {
+            text: sp.rendered.to_string(),
+            color,
+            font_size,
+        });
+    };
+
+    while splice_idx < splices.len() && splices[splice_idx].raw_off == 0 {
+        push_splice(&splices[splice_idx], &mut runs);
+        splice_idx += 1;
+    }
+
+    let advance_to = |target_end: usize,
+                      color: Color,
+                      raw_cursor: &mut usize,
+                      splice_idx: &mut usize,
+                      runs: &mut Vec<RenderedLineRun>| {
+        while *splice_idx < splices.len() && splices[*splice_idx].raw_off < target_end {
+            let sp = &splices[*splice_idx];
+            if sp.raw_off > *raw_cursor {
+                runs.push(RenderedLineRun {
+                    text: expand_tabs(&line_text[*raw_cursor..sp.raw_off]),
+                    color,
+                    font_size: CODE_FONT_SIZE,
+                });
+                *raw_cursor = sp.raw_off;
+            }
+            push_splice(sp, runs);
+            *splice_idx += 1;
+        }
+        if target_end > *raw_cursor {
+            runs.push(RenderedLineRun {
+                text: expand_tabs(&line_text[*raw_cursor..target_end]),
+                color,
+                font_size: CODE_FONT_SIZE,
+            });
+            *raw_cursor = target_end;
+        }
+        while *splice_idx < splices.len() && splices[*splice_idx].raw_off == *raw_cursor {
+            push_splice(&splices[*splice_idx], runs);
+            *splice_idx += 1;
+        }
+    };
+
+    for seg in segments {
+        let s = clamp_to_char_boundary(line_text, seg.start).max(raw_cursor);
+        let e = clamp_to_char_boundary(line_text, seg.end).max(s);
+        if s > raw_cursor {
+            advance_to(
+                s,
+                colors::SYN_PLAIN,
+                &mut raw_cursor,
+                &mut splice_idx,
+                &mut runs,
+            );
+        }
+        if e > raw_cursor {
+            advance_to(
+                e,
+                highlight_color(seg.kind),
+                &mut raw_cursor,
+                &mut splice_idx,
+                &mut runs,
+            );
+        }
+    }
+    if raw_cursor < line_text.len() {
+        advance_to(
+            line_text.len(),
+            colors::SYN_PLAIN,
+            &mut raw_cursor,
+            &mut splice_idx,
+            &mut runs,
+        );
+    }
+    while splice_idx < splices.len() {
+        push_splice(&splices[splice_idx], &mut runs);
+        splice_idx += 1;
+    }
+
+    runs
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn populate_line_spans(
     commands: &mut Commands,
     line_root: Entity,
     line_text: &str,
     segments: &[LineHighlightSegment],
     preedit_rel: Option<(usize, &str)>,
+    line_hints: &[LineInlayHint<'_>],
+    inlay_type_fg: Color,
+    inlay_param_fg: Color,
     code_font_source: &FontSource,
 ) {
     // Re-insert `Text::new("")` alongside `despawn_children()` so `Changed<Text>` always fires
@@ -99,52 +249,26 @@ pub(super) fn populate_line_spans(
         .despawn_children()
         .insert(Text::new(""));
 
-    let mut spans: Vec<(String, Color)> = Vec::with_capacity(segments.len() + 2);
-    if segments.is_empty() {
-        if let Some((_, pre)) = preedit_rel {
-            spans.push((pre.to_string(), colors::SYN_INTERPOLATION));
-        }
-    } else {
-        let mut inserted_preedit = false;
-        for seg in segments {
-            let raw = &line_text[seg.start..seg.end];
-            let color = highlight_color(seg.kind);
-            if let Some((pre_off, pre)) = preedit_rel
-                && !inserted_preedit
-                && pre_off >= seg.start
-                && pre_off <= seg.end
-            {
-                let split = clamp_to_char_boundary(raw, pre_off - seg.start);
-                if split > 0 {
-                    spans.push((expand_tabs(&raw[..split]), color));
-                }
-                spans.push((pre.to_string(), colors::SYN_INTERPOLATION));
-                if split < raw.len() {
-                    spans.push((expand_tabs(&raw[split..]), color));
-                }
-                inserted_preedit = true;
-            } else {
-                spans.push((expand_tabs(raw), color));
-            }
-        }
-        if let Some((_, pre)) = preedit_rel
-            && !inserted_preedit
-        {
-            spans.push((pre.to_string(), colors::SYN_INTERPOLATION));
-        }
-    }
+    let runs = build_rendered_line_runs(
+        line_text,
+        segments,
+        preedit_rel,
+        line_hints,
+        inlay_type_fg,
+        inlay_param_fg,
+    );
 
-    for (chunk, col) in spans {
+    for run in runs {
         let span_ent = commands
             .spawn((
-                TextSpan::new(chunk),
+                TextSpan::new(run.text),
                 LineHeight::Px(CODE_LINE_HEIGHT),
                 TextFont {
                     font: code_font_source.clone(),
-                    font_size: FontSize::Px(CODE_FONT_SIZE),
+                    font_size: FontSize::Px(run.font_size),
                     ..default()
                 },
-                TextColor(col),
+                TextColor(run.color),
                 Pickable::IGNORE,
             ))
             .id();
@@ -156,6 +280,7 @@ pub(super) fn populate_line_spans(
 pub(super) fn rebuild_code_editor_viewport(
     workspace_tab: Res<WorkbenchWorkspaceTab>,
     asset_server: Res<AssetServer>,
+    theme_mgr: Option<Res<ThemeManager>>,
     mut state: ResMut<ScriptEditorState>,
     q_vp: Query<&ComputedNode, With<CodeEditorTextViewport>>,
     q_gutter: Query<Entity, With<CodeEditorGutterLayer>>,
@@ -292,6 +417,9 @@ pub(super) fn rebuild_code_editor_viewport(
 
     // Cache FontSource handles once instead of calling `asset_server.load` every frame.
     let (code_font_source, mono_font_source) = state.viewport_pool.ensure_fonts(&asset_server);
+    let palette = active_palette(theme_mgr.as_deref());
+    let inlay_type_fg = palette.inlay_type_fg;
+    let inlay_param_fg = palette.inlay_param_fg;
 
     let (first_line, end_line) = range;
 
@@ -388,7 +516,15 @@ pub(super) fn rebuild_code_editor_viewport(
             (is_cursor_line && cursor_byte >= line_range.start && cursor_byte <= line_range.end)
                 .then_some((cursor_byte - line_range.start, p))
         });
-        let content_hash = hash_line_content(line_text, &segments, preedit_rel);
+        let line_hints = collect_line_inlay_hints(entry, line_idx);
+        let content_hash = hash_line_content(
+            line_text,
+            &segments,
+            preedit_rel,
+            &line_hints,
+            inlay_type_fg,
+            inlay_param_fg,
+        );
 
         if let Some(mut slot) = kept_map.remove(&line_idx) {
             // Existing visible row: mutate position/colors in-place, ONLY rebuild spans if line changed!
@@ -441,6 +577,9 @@ pub(super) fn rebuild_code_editor_viewport(
                     line_text,
                     &segments,
                     preedit_rel,
+                    &line_hints,
+                    inlay_type_fg,
+                    inlay_param_fg,
                     &code_font_source,
                 );
                 slot.content_hash = content_hash;
@@ -484,6 +623,9 @@ pub(super) fn rebuild_code_editor_viewport(
                     line_text,
                     &segments,
                     preedit_rel,
+                    &line_hints,
+                    inlay_type_fg,
+                    inlay_param_fg,
                     &code_font_source,
                 );
                 slot.content_hash = content_hash;
@@ -577,6 +719,9 @@ pub(super) fn rebuild_code_editor_viewport(
                 line_text,
                 &segments,
                 preedit_rel,
+                &line_hints,
+                inlay_type_fg,
+                inlay_param_fg,
                 &code_font_source,
             );
             commands.entity(content_ent).add_child(line_root);

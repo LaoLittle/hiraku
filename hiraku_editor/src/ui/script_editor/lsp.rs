@@ -210,19 +210,24 @@ pub(super) fn sync_lsp_and_project_files(
         state.rebind_to_project(&project);
     }
 
-    if let Some(hub) = hub.as_deref()
-        && state.word_wrap != hub.config.code_word_wrap
-    {
-        state.word_wrap = hub.config.code_word_wrap;
-        state.preferred_wrap_x = None;
-        if state.word_wrap {
-            for entry in state.buffers.values_mut() {
-                entry.scroll_x = 0.0;
+    if let Some(hub) = hub.as_deref() {
+        if state.word_wrap != hub.config.code_word_wrap {
+            state.word_wrap = hub.config.code_word_wrap;
+            state.preferred_wrap_x = None;
+            if state.word_wrap {
+                for entry in state.buffers.values_mut() {
+                    entry.scroll_x = 0.0;
+                }
             }
+            state.content_dirty = true;
+            state.overlay_dirty = true;
+            state.completion_dirty = true;
         }
-        state.content_dirty = true;
-        state.overlay_dirty = true;
-        state.completion_dirty = true;
+        state.apply_inlay_hint_preferences(
+            hub.config.code_inlay_hints,
+            hub.config.code_inlay_type_hints,
+            hub.config.code_inlay_parameter_hints,
+        );
     }
 
     if let Some(tm) = theme_mgr.as_deref()
@@ -339,6 +344,7 @@ pub(super) fn sync_lsp_and_project_files(
                 );
                 let new_diags = snap.diagnostics.clone();
                 let new_templates = snap.text_templates.clone();
+                let new_inlay_hints = snap.inlay_hints.clone();
                 let new_highlights =
                     overlay_template_highlights(&doc.source, snap.highlights.clone(), &new_templates);
                 if let Some(entry) = state.buffers.get_mut(&path) {
@@ -346,6 +352,7 @@ pub(super) fn sync_lsp_and_project_files(
                     entry.diagnostics = new_diags;
                     entry.highlights = new_highlights;
                     entry.text_templates = new_templates;
+                    entry.set_synced_inlay_hints(new_inlay_hints);
                     entry.lsp_synced = true;
                     entry.project_synced = true;
                     entry.diag_revision = entry.diag_revision.wrapping_add(1);

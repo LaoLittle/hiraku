@@ -457,12 +457,77 @@ pub fn extract_text_template_spans(
 }
 
 /// Maps callable names (e.g. `"say"`, `"narrate"`, `"text"`, `"option"`, `"choice"`)
-/// to the set of positional parameter indices whose declared type is `TextTemplate`
-/// (plus named parameter names whose type is `TextTemplate`).
+/// to their `CallShapeSignature`s and `TextTemplate` formal parameter indices, plus
+/// token-level positional/named lookup sets for incomplete documents.
 #[derive(Default)]
 struct TemplateParamTable {
+    shapes: HashMap<String, Vec<(hiraku_script::CallShapeSignature, HashSet<usize>)>>,
     positional: HashMap<String, HashSet<usize>>,
     named: HashMap<String, HashSet<String>>,
+}
+
+fn strip_leading_param_attributes(mut s: &str) -> &str {
+    loop {
+        s = s.trim_start();
+        let Some(after_at) = s.strip_prefix("@:") else {
+            return s;
+        };
+        let ident_len = after_at
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .unwrap_or(after_at.len());
+        if ident_len == 0 {
+            return s;
+        }
+        let rest = &after_at[ident_len..];
+        if rest.starts_with('(') {
+            if let Some(close) = find_matching_paren(rest, 0) {
+                s = &rest[close + 1..];
+                continue;
+            }
+            return s;
+        }
+        s = rest;
+    }
+}
+
+fn split_type_and_default(raw: &str) -> (&str, bool) {
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut brace = 0usize;
+    let mut angle = 0usize;
+    let bytes = raw.as_bytes();
+    for (idx, ch) in raw.char_indices() {
+        match ch {
+            '(' => paren += 1,
+            ')' => paren = paren.saturating_sub(1),
+            '[' => bracket += 1,
+            ']' => bracket = bracket.saturating_sub(1),
+            '{' => brace += 1,
+            '}' => brace = brace.saturating_sub(1),
+            '<' => angle += 1,
+            '>' => {
+                if idx > 0 && bytes[idx - 1] == b'-' {
+                    continue;
+                }
+                angle = angle.saturating_sub(1);
+            }
+            '=' if paren == 0 && bracket == 0 && brace == 0 && angle == 0 => {
+                let prev = idx.checked_sub(1).map(|p| bytes[p]);
+                let next = bytes.get(idx + 1).copied();
+                if matches!(prev, Some(b'=' | b'!' | b'<' | b'>')) || next == Some(b'=') {
+                    continue;
+                }
+                return (raw[..idx].trim(), true);
+            }
+            _ => {}
+        }
+    }
+    (raw.trim(), false)
+}
+
+fn type_str_accepts_callable(ty: &str) -> bool {
+    let t = ty.trim().trim_end_matches('?');
+    t == "Function" || t == "Any" || t.starts_with("Fn(") || t.contains("->")
 }
 
 impl TemplateParamTable {
@@ -475,19 +540,51 @@ impl TemplateParamTable {
         };
         let params_str = &signature[open + 1..close];
         let mut positional_idx = 0usize;
+        let mut call_params = Vec::new();
+        let mut template_indices = HashSet::new();
+        let mut is_variadic = false;
+        let mut variadic_accepts_callable = false;
+
         for param in split_top_level_commas(params_str) {
-            let trimmed = param.trim();
-            if trimmed.is_empty() {
+            let cleaned = strip_leading_param_attributes(param).trim();
+            if cleaned.is_empty() {
                 continue;
             }
-            if trimmed == "self" || trimmed.starts_with("self:") {
+            if cleaned == "self" || cleaned.starts_with("self:") {
                 continue;
             }
-            let (param_name, ty_str) = match trimmed.split_once(':') {
-                Some((n, t)) => (Some(n.trim()), t.trim()),
-                None => (None, trimmed),
+            if let Some(var_rest) = cleaned.strip_prefix("...") {
+                is_variadic = true;
+                variadic_accepts_callable = type_str_accepts_callable(var_rest);
+                continue;
+            }
+            let (param_name, raw_ty) = match cleaned.split_once(':') {
+                Some((n, t))
+                    if !n.trim().is_empty()
+                        && n.trim()
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || c == '_') =>
+                {
+                    (Some(n.trim()), t.trim())
+                }
+                _ => (None, cleaned),
             };
+            let (ty_str, has_default) = split_type_and_default(raw_ty);
+            let is_optional = ty_str.trim().ends_with('?');
+            let omission = if has_default {
+                hiraku_script::ParameterOmission::DefaultConst(hiraku_script::ConstValue::Unit)
+            } else if is_optional {
+                hiraku_script::ParameterOmission::ImplicitNone
+            } else {
+                hiraku_script::ParameterOmission::Required
+            };
+            call_params.push(hiraku_script::CallParamSpec {
+                label: param_name.map(str::to_owned),
+                omission,
+                accepts_trailing_callable: type_str_accepts_callable(ty_str),
+            });
             if is_text_template_type_str(ty_str) {
+                template_indices.insert(positional_idx);
                 self.positional
                     .entry(name.to_string())
                     .or_default()
@@ -501,20 +598,53 @@ impl TemplateParamTable {
             }
             positional_idx += 1;
         }
+        if !template_indices.is_empty() {
+            let shape = hiraku_script::CallShapeSignature {
+                params: call_params,
+                is_variadic,
+                variadic_accepts_callable,
+                allow_labels: true,
+            };
+            self.shapes
+                .entry(name.to_string())
+                .or_default()
+                .push((shape, template_indices));
+        }
     }
 
     fn is_template_arg(&self, callee: &str, index: usize, label: Option<&str>) -> bool {
-        if let Some(label) = label
-            && self
+        if let Some(label) = label {
+            return self
                 .named
                 .get(callee)
-                .is_some_and(|names| names.contains(label))
-        {
-            return true;
+                .is_some_and(|names| names.contains(label));
         }
         self.positional
             .get(callee)
             .is_some_and(|indices| indices.contains(&index))
+    }
+
+    fn resolve_bound_template_args(
+        &self,
+        callee: &str,
+        arguments: &[hiraku_script::Argument],
+        trailing_block: Option<&hiraku_script::Block>,
+    ) -> Option<Vec<bool>> {
+        let candidates = self.shapes.get(callee)?;
+        let (paren_args, trailing_syn) =
+            hiraku_script::split_call_arguments(arguments, trailing_block);
+        for (shape, template_indices) in candidates {
+            if let Ok(bound) = hiraku_script::bind_call_shape(shape, paren_args, trailing_syn) {
+                let mut flags = vec![false; arguments.len()];
+                for (src_idx, formal) in bound.source_to_param.iter().enumerate() {
+                    if src_idx < flags.len() {
+                        flags[src_idx] = template_indices.contains(&formal.0);
+                    }
+                }
+                return Some(flags);
+            }
+        }
+        None
     }
 }
 
@@ -553,32 +683,85 @@ fn collect_text_template_params(
         }
     }
 
-    // Also include local `fn` declarations in the current file.
+    // Also include local `fn` and `extend` method declarations in the current file.
     if let Some(program) = &tree.ast {
-        for stmt in &program.statements {
-            if let Stmt::Function {
-                name, parameters, ..
-            } = stmt
-            {
-                let mut idx = 0usize;
-                for p in parameters {
-                    if p.name == "self" {
-                        continue;
-                    }
-                    if p.ty.as_ref().is_some_and(is_text_template_type_expr) {
-                        table
-                            .positional
-                            .entry(name.clone())
-                            .or_default()
-                            .insert(idx);
-                        table
-                            .named
-                            .entry(name.clone())
-                            .or_default()
-                            .insert(p.name.clone());
-                    }
-                    idx += 1;
+        let mut register_fn = |fn_name: &str, parameters: &[hiraku_script::FunctionParameter]| {
+            let mut idx = 0usize;
+            let mut call_params = Vec::new();
+            let mut template_indices = HashSet::new();
+            for p in parameters {
+                if p.name == "self" {
+                    continue;
                 }
+                let is_opt = p
+                    .ty
+                    .as_ref()
+                    .is_some_and(|t| matches!(t.kind, TypeExprKind::Nullable(_)));
+                let accepts_callable = p.ty.as_ref().is_none_or(|t| {
+                    matches!(
+                        &t.kind,
+                        TypeExprKind::Function { .. }
+                            | TypeExprKind::Nullable(_)
+                            | TypeExprKind::Union(_)
+                    ) || matches!(&t.kind, TypeExprKind::Named(n) if matches!(n.as_str(), "Function" | "Any"))
+                });
+                let omission = if p.default.is_some() {
+                    hiraku_script::ParameterOmission::DefaultConst(hiraku_script::ConstValue::Unit)
+                } else if is_opt {
+                    hiraku_script::ParameterOmission::ImplicitNone
+                } else {
+                    hiraku_script::ParameterOmission::Required
+                };
+                call_params.push(hiraku_script::CallParamSpec {
+                    label: Some(p.name.clone()),
+                    omission,
+                    accepts_trailing_callable: accepts_callable,
+                });
+                if p.ty.as_ref().is_some_and(is_text_template_type_expr) {
+                    template_indices.insert(idx);
+                    table
+                        .positional
+                        .entry(fn_name.to_string())
+                        .or_default()
+                        .insert(idx);
+                    table
+                        .named
+                        .entry(fn_name.to_string())
+                        .or_default()
+                        .insert(p.name.clone());
+                }
+                idx += 1;
+            }
+            if !template_indices.is_empty() {
+                let shape = hiraku_script::CallShapeSignature {
+                    params: call_params,
+                    is_variadic: false,
+                    variadic_accepts_callable: false,
+                    allow_labels: true,
+                };
+                table
+                    .shapes
+                    .entry(fn_name.to_string())
+                    .or_default()
+                    .push((shape, template_indices));
+            }
+        };
+        for stmt in &program.statements {
+            match stmt {
+                Stmt::Function {
+                    name, parameters, ..
+                } => register_fn(name, parameters),
+                Stmt::Extend { methods, .. } => {
+                    for m in methods {
+                        if let Stmt::Function {
+                            name, parameters, ..
+                        } = m
+                        {
+                            register_fn(name, parameters);
+                        }
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -673,10 +856,22 @@ impl TemplateCollector<'_> {
             ExprKind::Call { callee, arguments, trailing_block, .. } => {
                 self.expr(callee, Value, returns_text);
                 let name = extract_callee_name(callee);
+                let bound_flags = name.as_deref().and_then(|callee_name| {
+                    self.params.resolve_bound_template_args(
+                        callee_name,
+                        arguments,
+                        trailing_block.as_ref(),
+                    )
+                });
                 for (index, arg) in arguments.iter().enumerate() {
-                    let template = name.as_deref().is_some_and(|name| {
-                        self.params.is_template_arg(name, index, arg.label.as_deref())
-                    });
+                    let template = if let Some(flags) = &bound_flags {
+                        flags.get(index).copied().unwrap_or(false)
+                    } else {
+                        name.as_deref().is_some_and(|name| {
+                            self.params
+                                .is_template_arg(name, index, arg.label.as_deref())
+                        })
+                    };
                     self.expr(&arg.value, TextPosition::value(template), returns_text);
                 }
                 if let Some(block) = trailing_block {
@@ -1377,6 +1572,31 @@ fn demo() {
         assert!(
             items.iter().any(|i| i.label == "damage"),
             "expected `damage` via return-type chain resolution, got: {items:?}"
+        );
+    }
+
+    #[test]
+    fn text_template_extraction_uses_bound_call_for_labeled_and_defaulted_parameters() {
+        let src = r#"
+fn banner(
+    @:label("Tag") tag: String = "info",
+    @:label("Title") title: TextTemplate = "Default",
+    subtitle: String = "",
+) {}
+
+fn run() {
+    banner(title: "Rich #env.hero")
+    banner("customTag", subtitle: "plainSubtitleNotTemplate")
+}
+"#;
+        let tree = SyntaxTree::parse(src);
+        assert!(tree.errors.is_empty(), "{:?}", tree.errors);
+        let spans = extract_text_template_spans(&tree, &[]);
+        let extracted: Vec<&str> = spans.iter().map(|s| &src[s.content.range()]).collect();
+        assert_eq!(
+            extracted,
+            vec!["Rich #env.hero"],
+            "labeled `title:` must be classified as TextTemplate while `subtitle:` at positional index 1 and `@:label(...)` strings must NOT be misclassified"
         );
     }
 }

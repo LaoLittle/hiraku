@@ -1,8 +1,83 @@
 use crate::model::authoring::{SignatureSpec, engine_catalog};
 use hiraku_engine::authoring::{ScriptDomain, script_api};
 use hiraku_lsp::{BuiltinLibraryFile, CompletionKind, CompletionSymbol, builtin_uri_for_name};
-use hiraku_script::{FunctionSignature, ScriptType, SymbolManifest};
+use hiraku_script::{
+    FunctionSignature, NativeAuthoringMeta, ScriptType, SymbolManifest, call_binding::ConstValue,
+};
 use std::collections::{BTreeMap, BTreeSet};
+
+fn is_safe_hks_param_ident(s: &str) -> bool {
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == '_') {
+        return false;
+    }
+    if !chars.all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return false;
+    }
+    !matches!(
+        s,
+        "_" | "fn"
+            | "let"
+            | "var"
+            | "global"
+            | "if"
+            | "else"
+            | "when"
+            | "is"
+            | "in"
+            | "for"
+            | "while"
+            | "loop"
+            | "break"
+            | "continue"
+            | "return"
+            | "struct"
+            | "enum"
+            | "type"
+            | "protocol"
+            | "extend"
+            | "true"
+            | "false"
+            | "null"
+            | "self"
+            | "Self"
+    )
+}
+
+fn format_const_default(val: &ConstValue) -> String {
+    match val {
+        ConstValue::Unit => "()".into(),
+        ConstValue::Null => "null".into(),
+        ConstValue::Bool(b) => b.to_string(),
+        ConstValue::Int(i) => i.to_string(),
+        ConstValue::UInt(u) => u.to_string(),
+        ConstValue::Float(f) => {
+            let v = f.get();
+            if v.fract() == 0.0 {
+                format!("{v:.1}")
+            } else {
+                v.to_string()
+            }
+        }
+        ConstValue::Percent(f) => format!("{}%", f.get()),
+        ConstValue::Duration(d) => format!("{}ms", d.as_nanos() / 1_000_000),
+        ConstValue::String(s) => format!("{s:?}"),
+        ConstValue::EnumUnit(v) => {
+            if v.starts_with('.') {
+                v.clone()
+            } else {
+                format!(".{v}")
+            }
+        }
+        ConstValue::Tuple(items) => {
+            let inner: Vec<String> = items.iter().map(format_const_default).collect();
+            format!("({})", inner.join(", "))
+        }
+    }
+}
 
 // ---------------------------------------------------------------------------
 // LSP Catalog & Project Sync
@@ -92,11 +167,35 @@ pub(super) fn format_native_signature(
     name: &str,
     sig: &FunctionSignature,
     syms: &SymbolManifest,
+    meta: Option<&NativeAuthoringMeta>,
 ) -> String {
     let mut params: Vec<String> = sig
         .parameters
         .iter()
-        .map(|p| format_script_type(p, syms))
+        .enumerate()
+        .map(|(idx, p)| {
+            let mut ty_str = format_script_type(p, syms);
+            if let Some(pm) = meta.and_then(|m| m.parameters.get(idx)) {
+                if pm.is_option && !ty_str.ends_with('?') {
+                    ty_str.push('?');
+                }
+                let raw_name = if !pm.names.external_label.trim().is_empty() {
+                    pm.names.external_label.trim()
+                } else {
+                    pm.names.rust_ident.trim()
+                };
+                if is_safe_hks_param_ident(raw_name) {
+                    if let Some(def) = &pm.default_value {
+                        return format!("{raw_name}: {ty_str} = {}", format_const_default(def));
+                    }
+                    if pm.is_option {
+                        return format!("{raw_name}: {ty_str} = null");
+                    }
+                    return format!("{raw_name}: {ty_str}");
+                }
+            }
+            ty_str
+        })
         .collect();
     if let Some(var) = &sig.variadic {
         params.push(format!("...{}", format_script_type(var, syms)));
@@ -132,10 +231,22 @@ fn format_catalog_signature(name: &str, sig: &SignatureSpec, trailing_block: boo
     let mut params: Vec<String> = sig
         .params
         .iter()
-        .map(|p| sanitize_catalog_type(p.ty.as_str(), p.optional && !p.nullable))
+        .map(|p| {
+            let ty_str = sanitize_catalog_type(p.ty.as_str(), p.optional && !p.nullable);
+            let pname = p.name.trim();
+            if is_safe_hks_param_ident(pname) {
+                if p.optional {
+                    format!("{pname}: {ty_str} = null")
+                } else {
+                    format!("{pname}: {ty_str}")
+                }
+            } else {
+                ty_str
+            }
+        })
         .collect();
     if trailing_block {
-        params.push("() -> ()".to_string());
+        params.push("content: () -> ()".to_string());
     }
     if let Some(var) = &sig.variadic {
         params.push(format!("...{}", sanitize_catalog_type(var.as_str(), false)));
@@ -227,22 +338,24 @@ pub(super) fn build_host_completion_symbols() -> Vec<CompletionSymbol> {
                 continue;
             }
             if let Some(sig) = api.manifest.signature(id) {
+                let meta = api.manifest.authoring_metadata(id);
+                let doc = meta.and_then(|m| m.doc.clone());
                 if matches!(sig.receiver, Some(ScriptType::String)) {
                     let qualified = format!("String.{name}");
-                    let detail = format_native_signature(&qualified, sig, syms);
+                    let detail = format_native_signature(&qualified, sig, syms, meta);
                     map.entry(qualified.clone()).or_insert(CompletionSymbol {
                         name: qualified,
                         detail,
                         kind: CompletionKind::Function,
-                        documentation: None,
+                        documentation: doc,
                     });
                 } else if sig.receiver.is_some() {
-                    let detail = format_native_signature(name, sig, syms);
+                    let detail = format_native_signature(name, sig, syms, meta);
                     map.entry(name.to_string()).or_insert(CompletionSymbol {
                         name: name.to_string(),
                         detail,
                         kind: CompletionKind::Function,
-                        documentation: None,
+                        documentation: doc,
                     });
                 }
             } else {
@@ -264,16 +377,18 @@ pub(super) fn build_host_completion_symbols() -> Vec<CompletionSymbol> {
                         continue;
                     }
                     let sig = api.manifest.signature(id);
+                    let meta = api.manifest.authoring_metadata(id);
                     if sig.is_none_or(|s| s.receiver.is_some()) {
                         let qualified = format!("{selector}.{method}");
                         let detail = sig
-                            .map(|s| format_native_signature(&qualified, s, syms))
+                            .map(|s| format_native_signature(&qualified, s, syms, meta))
                             .unwrap_or_else(|| format!("fn {qualified}(...)"));
+                        let doc = meta.and_then(|m| m.doc.clone());
                         map.entry(qualified.clone()).or_insert(CompletionSymbol {
                             name: qualified,
                             detail,
                             kind: CompletionKind::Function,
-                            documentation: None,
+                            documentation: doc,
                         });
                     }
                 }
@@ -283,8 +398,21 @@ pub(super) fn build_host_completion_symbols() -> Vec<CompletionSymbol> {
 
     // 2. Delegate all Story & UI domain operations, fluent constructors, and builder methods
     //    to the shared `model::authoring::engine_catalog()`, preserving extracted `.hks` signatures
-    //    and docs. Fluent chain completion resolves through each function/method's declared
-    //    return type (`-> Actor`, `-> ActorBuilder`, `-> BackgroundBuilder`, etc.) generically.
+    //    and docs. If a bare native signature lacked parameter labels, upgrade it from catalog specs.
+    let upgrade_if_unnamed = |existing: &mut CompletionSymbol, next_detail: &str| {
+        let existing_params = existing
+            .detail
+            .find('(')
+            .and_then(|open| existing.detail[open..].find(')').map(|c| &existing.detail[open..=open + c]))
+            .unwrap_or("");
+        let next_params = next_detail
+            .find('(')
+            .and_then(|open| next_detail[open..].find(')').map(|c| &next_detail[open..=open + c]))
+            .unwrap_or("");
+        if !existing_params.contains(':') && next_params.contains(':') {
+            existing.detail = next_detail.to_string();
+        }
+    };
     let catalog = engine_catalog();
     for domain in [ScriptDomain::Story, ScriptDomain::Ui] {
         for op in catalog.operations_for_domain(domain) {
@@ -296,17 +424,20 @@ pub(super) fn build_host_completion_symbols() -> Vec<CompletionSymbol> {
             if let Some(ctor_id) = op.constructor
                 && let Some(ctor) = catalog.constructor(ctor_id)
             {
-                map.entry(ctor.callee.clone()).or_insert(CompletionSymbol {
-                    name: ctor.callee.clone(),
-                    detail,
-                    kind: CompletionKind::Function,
-                    documentation: None,
-                });
+                map.entry(ctor.callee.clone())
+                    .and_modify(|e| upgrade_if_unnamed(e, &detail))
+                    .or_insert(CompletionSymbol {
+                        name: ctor.callee.clone(),
+                        detail,
+                        kind: CompletionKind::Function,
+                        documentation: None,
+                    });
                 if let Some(builder) = catalog.builder_by_name(&ctor.builder_type) {
                     for m in &builder.methods {
                         let m_detail = format_catalog_signature(&m.name, &m.signature, false);
                         let builder_qualified = format!("{}.{}", builder.type_name, m.name);
                         map.entry(builder_qualified.clone())
+                            .and_modify(|e| upgrade_if_unnamed(e, &m_detail))
                             .or_insert(CompletionSymbol {
                                 name: builder_qualified,
                                 detail: m_detail,
@@ -316,12 +447,14 @@ pub(super) fn build_host_completion_symbols() -> Vec<CompletionSymbol> {
                     }
                 }
             } else {
-                map.entry(op.callee.clone()).or_insert(CompletionSymbol {
-                    name: op.callee.clone(),
-                    detail,
-                    kind: CompletionKind::Function,
-                    documentation: None,
-                });
+                map.entry(op.callee.clone())
+                    .and_modify(|e| upgrade_if_unnamed(e, &detail))
+                    .or_insert(CompletionSymbol {
+                        name: op.callee.clone(),
+                        detail,
+                        kind: CompletionKind::Function,
+                        documentation: None,
+                    });
             }
         }
     }
