@@ -85,6 +85,8 @@ pub struct HirProgram<'hir> {
     pub function_call_specs: BTreeMap<SymbolId, Arc<crate::call_binding::FunctionCallSpec>>,
     /// Sidecar nominal `struct` field default construction specs visible in this module.
     pub struct_constructions: BTreeMap<SymbolId, Arc<crate::call_binding::StructConstructionSpec>>,
+    /// Resolved logical callable signatures for external functions referenced by this module.
+    pub external_callable_types: BTreeMap<SymbolId, ScriptType>,
 }
 
 /// A string literal lowered as translatable `TextTemplate` rich text.
@@ -389,6 +391,7 @@ pub struct HirFunction<'hir> {
     pub track_caller: bool,
     pub name: SymbolId,
     pub exported: bool,
+    pub context_count: u8,
     pub auto_bounds: &'hir [(SymbolId, &'hir str)],
     pub parameters: &'hir [HirLocalId],
     pub result: TypeId,
@@ -921,6 +924,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
         self.declare_globals(source);
         self.declare_functions(source);
         self.declare_external_methods();
+        self.check_duplicate_protocol_implementations();
         self.prepare_entry_closure_mutations(source);
         self.lower_functions(source);
         self.current_function = None;
@@ -1065,6 +1069,12 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
             .map(|decl| (decl.name, decl.call_spec.clone()))
             .collect();
         let struct_constructions = self.struct_constructions.clone();
+        let external_callable_types = self
+            .external_functions
+            .keys()
+            .copied()
+            .map(|sym| (sym, self.external_function_type(sym)))
+            .collect();
         let mut warnings = self.warnings.take().unwrap_or_default();
         warnings.sort_by_key(|warning| warning.span.map(|span| span.start));
         let program = HirProgram {
@@ -1081,6 +1091,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
             nominal_type_symbols,
             function_call_specs,
             struct_constructions,
+            external_callable_types,
         };
         let errors = lifecycle::validate(
             &program,
@@ -1522,10 +1533,20 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                     );
                 }
             }
+            let mut raw_parameter_resolved = Vec::with_capacity(parameters.len());
             let raw_parameter_types: Vec<ScriptType> = parameters
                 .iter()
                 .map(|parameter| match parameter.ty.as_ref() {
-                    Some(ty) => self.type_from_ast(ty).unwrap_or(ScriptType::Any),
+                    Some(ty) => match self.type_from_ast(ty) {
+                        Some(resolved) => {
+                            raw_parameter_resolved.push(true);
+                            resolved
+                        }
+                        None => {
+                            raw_parameter_resolved.push(false);
+                            ScriptType::Any
+                        }
+                    },
                     None => {
                         self.error(
                             format!(
@@ -1534,6 +1555,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                             ),
                             parameter.span,
                         );
+                        raw_parameter_resolved.push(false);
                         ScriptType::Any
                     }
                 })
@@ -1651,11 +1673,9 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                         {
                             if base_proto == "Callable"
                                 && raw_member == "call"
-                                && let Some(arg_ty) = parameter_types.get(1)
-                                && !matches!(
-                                    arg_ty,
-                                    ScriptType::Unit | ScriptType::TupleOf(_) | ScriptType::Never
-                                )
+                                && raw_parameter_resolved.get(1).copied().unwrap_or(false)
+                                && let Some(arg_ty) = raw_parameter_types.get(1)
+                                && !matches!(arg_ty, ScriptType::Unit | ScriptType::TupleOf(_))
                             {
                                 let arg_desc = format_type_for_diagnostic(self, arg_ty);
                                 self.error(
@@ -1735,20 +1755,28 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                 .map(|witness| {
                     let parameter = self.symbol(&witness.parameter);
                     let method = self.symbol(&witness.method);
+                    let mut witness_param_resolved = Vec::with_capacity(witness.parameters.len());
                     let parameters: Vec<ScriptType> = witness
                         .parameters
                         .iter()
-                        .map(|ty| self.type_from_ast(ty).unwrap_or(ScriptType::Any))
+                        .map(|ty| match self.type_from_ast(ty) {
+                            Some(resolved) => {
+                                witness_param_resolved.push(true);
+                                resolved
+                            }
+                            None => {
+                                witness_param_resolved.push(false);
+                                ScriptType::Any
+                            }
+                        })
                         .collect();
                     if witness.protocol == "Callable"
                         && witness.method == "call"
+                        && witness_param_resolved.get(1).copied().unwrap_or(false)
                         && let Some(arg_ty) = parameters.get(1)
                         && !matches!(
                             arg_ty,
-                            ScriptType::Unit
-                                | ScriptType::TupleOf(_)
-                                | ScriptType::TypeParameter(_)
-                                | ScriptType::Never
+                            ScriptType::Unit | ScriptType::TupleOf(_) | ScriptType::TypeParameter(_)
                         )
                     {
                         let arg_desc = format_type_for_diagnostic(self, arg_ty);
@@ -1788,6 +1816,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                         protocol: witness.protocol.clone(),
                         method,
                         signature: ScriptType::Callable {
+                            contexts: Vec::new(),
                             receiver: None,
                             parameters,
                             result: Box::new(result),
@@ -1847,6 +1876,110 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                 span: *span,
             });
             self.function_names.insert(symbol, id);
+        }
+    }
+
+    fn check_duplicate_protocol_implementations(&mut self) {
+        // Check local vs external protocol conformances (after external methods are populated).
+        let local_entries: Vec<((TypeId, SymbolId), Vec<HirFunctionId>)> = self
+            .protocol_methods
+            .iter()
+            .map(|(k, v)| (*k, v.clone()))
+            .collect();
+        for ((owner, member_sym), local_ids) in local_entries {
+            let Some(ext_syms) = self.external_protocol_methods.get(&(owner, member_sym)).cloned()
+            else {
+                continue;
+            };
+            let raw_member = self
+                .symbols
+                .resolve(member_sym)
+                .unwrap_or("<unknown>")
+                .to_owned();
+            for local_id in local_ids {
+                let local_fn = &self.functions[local_id.0 as usize];
+                let Some((base_proto, _)) = self
+                    .symbols
+                    .resolve(local_fn.name)
+                    .and_then(Self::protocol_base_and_method)
+                    .map(|(b, m)| (b.to_owned(), m.to_owned()))
+                else {
+                    continue;
+                };
+                let local_params = local_fn.parameters.clone();
+                let local_span = local_fn.span;
+                let dup_ext = ext_syms.iter().any(|&other_sym| {
+                    self.symbols
+                        .resolve(other_sym)
+                        .and_then(Self::protocol_base_and_method)
+                        .is_some_and(|(b, _)| b == base_proto)
+                        && self
+                            .external_functions
+                            .get(&other_sym)
+                            .is_some_and(|sig| sig.parameters == local_params)
+                });
+                if dup_ext {
+                    self.error(
+                        format!(
+                            "duplicate protocol implementation `{base_proto}.{raw_member}` for this type with equivalent signature"
+                        ),
+                        local_span,
+                    );
+                }
+            }
+        }
+        // Check external vs external duplicate protocol conformances from different imported modules.
+        let ext_entries: Vec<((TypeId, SymbolId), Vec<SymbolId>)> = self
+            .external_protocol_methods
+            .iter()
+            .map(|(k, v)| (*k, v.clone()))
+            .collect();
+        for ((_, member_sym), ext_syms) in ext_entries {
+            if ext_syms.len() < 2 {
+                continue;
+            }
+            let raw_member = self
+                .symbols
+                .resolve(member_sym)
+                .unwrap_or("<unknown>")
+                .to_owned();
+            let mut reported = BTreeSet::new();
+            for i in 0..ext_syms.len() {
+                let Some((base_i, _)) = self
+                    .symbols
+                    .resolve(ext_syms[i])
+                    .and_then(Self::protocol_base_and_method)
+                    .map(|(b, m)| (b.to_owned(), m.to_owned()))
+                else {
+                    continue;
+                };
+                let Some(params_i) = self
+                    .external_functions
+                    .get(&ext_syms[i])
+                    .map(|sig| sig.parameters.clone())
+                else {
+                    continue;
+                };
+                for &other_sym in &ext_syms[i + 1..] {
+                    let same_proto = self
+                        .symbols
+                        .resolve(other_sym)
+                        .and_then(Self::protocol_base_and_method)
+                        .is_some_and(|(b, _)| b == base_i);
+                    let same_params = self
+                        .external_functions
+                        .get(&other_sym)
+                        .is_some_and(|sig| sig.parameters == params_i);
+                    if same_proto && same_params && reported.insert(base_i.clone()) {
+                        self.error(
+                            format!(
+                                "duplicate imported protocol implementation `{base_i}.{raw_member}` for this type with equivalent signature"
+                            ),
+                            Span::new(0, 0),
+                        );
+                    }
+                }
+            }
         }
     }
 
@@ -1989,6 +2122,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                     .any(|attribute| attribute.name == "trackCaller"),
                 name: declaration.name,
                 exported: declaration.exported,
+                context_count: declaration.call_spec.context_count,
                 auto_bounds,
                 parameters,
                 result,
@@ -2879,7 +3013,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
             ExprKind::Unit => (HirExprKind::Literal(HirLiteral::Unit), ScriptType::Unit),
             ExprKind::Null => (
                 HirExprKind::Literal(HirLiteral::Null),
-                ScriptType::Optional(Box::new(ScriptType::Any)),
+                ScriptType::Optional(Box::new(ScriptType::Never)),
             ),
             ExprKind::Ellipsis => (
                 HirExprKind::Literal(HirLiteral::Ellipsis),
@@ -2947,7 +3081,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                 if name == "none" {
                     return self.alloc_expression(
                         HirExprKind::Literal(HirLiteral::Null),
-                        ScriptType::Optional(Box::new(ScriptType::Any)),
+                        ScriptType::Optional(Box::new(ScriptType::Never)),
                         expression.span,
                     );
                 }
@@ -3083,7 +3217,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                 }
                 if matches!(expression.kind, ExprKind::Member { .. })
                     && let Some(symbol) = self.external_selector(expression)
-                    && let Some(signature) = self.external_functions.get(&symbol)
+                    && self.external_functions.contains_key(&symbol)
                 {
                     if self
                         .symbols
@@ -3092,22 +3226,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                     {
                         return self.external_accessor_call(symbol, &[], expression.span);
                     }
-                    let ty = ScriptType::Callable {
-                        receiver: None,
-                        parameters: signature.parameters.clone(),
-                        result: Box::new(signature.result.clone()),
-                    };
-                    if !self.direct_callee
-                        && self
-                            .external_call_specs
-                            .get(&symbol)
-                            .is_some_and(|spec| spec.context_count > 0)
-                    {
-                        self.error(
-                            "a `@:context` function must be called directly; wrap it in a closure inside a matching context scope",
-                            expression.span,
-                        );
-                    }
+                    let ty = self.external_function_type(symbol);
                     return self.alloc_expression(
                         HirExprKind::Unresolved(symbol),
                         ty,
@@ -3122,14 +3241,6 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                             && !self.functions[method.0 as usize].witnesses.is_empty()
                         {
                             self.error("a constrained generic method must be called directly; use a typed closure before passing it as a value", expression.span);
-                        }
-                        if !self.direct_callee
-                            && self.functions[method.0 as usize].call_spec.context_count > 0
-                        {
-                            self.error(
-                                "a `@:context` function must be called directly; wrap it in a closure inside a matching context scope",
-                                expression.span,
-                            );
                         }
                         if self
                             .symbols
@@ -3575,7 +3686,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                         self.error("`.some` expects exactly one value", expression.span);
                         return self.alloc_expression(
                             HirExprKind::Literal(HirLiteral::Null),
-                            ScriptType::Optional(Box::new(ScriptType::Any)),
+                            ScriptType::Optional(Box::new(ScriptType::Never)),
                             expression.span,
                         );
                     }
@@ -3817,6 +3928,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                         callee = self.alloc_expression(
                             HirExprKind::Unresolved(symbol),
                             ScriptType::Callable {
+                                contexts: Vec::new(),
                                 receiver: None,
                                 parameters: signature.parameters.clone(),
                                 result: Box::new(signature.result.clone()),
@@ -3852,6 +3964,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                             callee = self.alloc_expression(
                                 HirExprKind::Unresolved(symbol),
                                 ScriptType::Callable {
+                                    contexts: Vec::new(),
                                     receiver: None,
                                     parameters: signature.parameters.clone(),
                                     result: Box::new(signature.result.clone()),
@@ -4227,7 +4340,11 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                     .map(|field| {
                         let name = self.symbol(&field.name);
                         let value = self.lower_expression(&field.value);
-                        record.insert(field.name.clone(), self.expression_type(value).clone());
+                        let mut field_ty = self.expression_type(value).clone();
+                        if type_name.is_some() && is_untyped_none(&field_ty) {
+                            field_ty = ScriptType::Optional(Box::new(ScriptType::Any));
+                        }
+                        record.insert(field.name.clone(), field_ty);
                         (name, value)
                     })
                     .collect::<Vec<_>>();
@@ -4289,6 +4406,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                 self.scopes.pop();
                 let result = self.checked_callable_result(body, None);
                 let signature = ScriptType::Callable {
+                    contexts: Vec::new(),
                     receiver: None,
                     parameters: parameters
                         .iter()
@@ -4329,6 +4447,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                 (
                     HirExprKind::Block(block),
                     ScriptType::Callable {
+                        contexts: Vec::new(),
                         receiver: None,
                         parameters: Vec::new(),
                         result: Box::new(result),
@@ -4436,6 +4555,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                                     let callee = self.alloc_expression(
                                         HirExprKind::Unresolved(symbol),
                                         ScriptType::Callable {
+                                            contexts: Vec::new(),
                                             receiver: None,
                                             parameters: signature.parameters.clone(),
                                             result: Box::new(signature.result.clone()),
@@ -4528,6 +4648,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                                         let callee = self.alloc_expression(
                                             HirExprKind::Unresolved(symbol),
                                             ScriptType::Callable {
+                                                contexts: Vec::new(),
                                                 receiver: None,
                                                 parameters: signature.parameters.clone(),
                                                 result: Box::new(signature.result.clone()),
@@ -5067,6 +5188,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                     let callee = self.alloc_expression(
                         HirExprKind::Unresolved(sym),
                         ScriptType::Callable {
+                            contexts: Vec::new(),
                             receiver: None,
                             parameters: sig.parameters.clone(),
                             result: Box::new(sig.result.clone()),
@@ -5356,6 +5478,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
         trailing_block: Option<&crate::Block>,
     ) -> &'hir HirExpr<'hir> {
         let ScriptType::Callable {
+            contexts: fn_contexts,
             receiver: fn_recv,
             parameters: fn_params,
             result: fn_result,
@@ -5363,6 +5486,17 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
         else {
             unreachable!("checked ScriptType::Callable");
         };
+        if !fn_contexts.is_empty() {
+            self.error(
+                "context-bearing callables do not implement `Callable.call`; call the function value directly inside a matching context scope",
+                call_span,
+            );
+            return self.alloc_expression(
+                HirExprKind::Literal(HirLiteral::Unit),
+                ScriptType::Never,
+                call_span,
+            );
+        }
         if arguments.len() != 1 || trailing_block.is_some() || arguments[0].label.is_some() {
             self.error(
                 "`Callable.call` expects exactly 1 packed tuple argument (or `()` for 0 parameters)",
@@ -5641,6 +5775,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
             span,
         });
         let adapter_sig = ScriptType::Callable {
+            contexts: Vec::new(),
             receiver: None,
             parameters: vec![callable_ty.clone(), args_ty.clone()],
             result: Box::new(result_ty.clone()),
@@ -5657,14 +5792,13 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
         )
     }
 
-    fn type_has_assoc_param(&self, ty: &ScriptType) -> bool {
+    fn type_references_any(ty: &ScriptType, targets: &BTreeSet<SymbolId>) -> bool {
+        if targets.is_empty() {
+            return false;
+        }
         let mut params = BTreeSet::new();
         collect_type_parameters(ty, &mut params);
-        params.into_iter().any(|sym| {
-            self.symbols
-                .resolve(sym)
-                .is_some_and(|name| name.starts_with("assoc#"))
-        })
+        params.into_iter().any(|sym| targets.contains(&sym))
     }
 
     fn resolve_witness_implementation(
@@ -5724,13 +5858,16 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
         }
 
         // Auto-conformance of closures & function pointers (`ScriptType::Callable`) to `Callable<Args>`.
+        // Context-bearing callables cannot drop their context requirements, so they do not conform.
         if witness.protocol == "Callable"
             && self.symbols.resolve(witness.method) == Some("call")
             && let ScriptType::Callable {
+                contexts: fn_contexts,
                 receiver: fn_recv,
                 parameters: fn_params,
                 result: fn_result,
             } = actual
+            && fn_contexts.is_empty()
         {
             let mut all_params = Vec::with_capacity(usize::from(fn_recv.is_some()) + fn_params.len());
             if let Some(r) = fn_recv {
@@ -5743,6 +5880,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                 ScriptType::TupleOf(all_params.clone())
             };
             let adapter_sig = ScriptType::Callable {
+                contexts: Vec::new(),
                 receiver: None,
                 parameters: vec![actual.clone(), args_ty.clone()],
                 result: fn_result.clone(),
@@ -5801,6 +5939,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                     continue;
                 };
                 let candidate_sig = ScriptType::Callable {
+                    contexts: Vec::new(),
                     receiver: None,
                     parameters: ext_sig.parameters.clone(),
                     result: Box::new(ext_sig.result.clone()),
@@ -6457,13 +6596,17 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
         else {
             return true;
         };
-        if let Some((_, ctx_names, _, _)) = self.call_context_info(function, has_receiver_arg) {
+        if let Some((_, ctx_names, _, _)) =
+            self.call_context_info(function, callee, has_receiver_arg)
+        {
             let filtered: Vec<crate::Argument> = paren_args
                 .iter()
                 .filter(|arg| {
-                    !arg.label
-                        .as_deref()
-                        .is_some_and(|label| ctx_names.iter().any(|name| name == label))
+                    !arg.label.as_deref().is_some_and(|label| {
+                        ctx_names
+                            .iter()
+                            .any(|name| name.as_deref() == Some(label))
+                    })
                 })
                 .cloned()
                 .collect();
@@ -6608,12 +6751,12 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
             let expected = match expected {
                 ScriptType::Union(arms) => {
                     let mut plain = arms.iter().filter(|arm| {
-                        !matches!(arm, ScriptType::Callable { receiver: None, parameters, .. } if parameters.is_empty())
+                        !matches!(arm, ScriptType::Callable { contexts, receiver: None, parameters, .. } if contexts.is_empty() && parameters.is_empty())
                     });
                     match (plain.next(), plain.next()) {
                         (Some(single), None)
                             if arms.iter().any(|arm| {
-                                matches!(arm, ScriptType::Callable { receiver: None, parameters, result } if parameters.is_empty() && result.as_ref() == single)
+                                matches!(arm, ScriptType::Callable { contexts, receiver: None, parameters, result } if contexts.is_empty() && parameters.is_empty() && result.as_ref() == single)
                             }) =>
                         {
                             single
@@ -6657,16 +6800,20 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                 } else {
                     match self.expression_type(callee) {
                         ScriptType::Callable {
+                            contexts,
                             receiver: expected_recv,
                             parameters,
                             ..
                         } => {
                             let mut full = Vec::with_capacity(
-                                usize::from(expected_recv.is_some()) + parameters.len(),
+                                usize::from(expected_recv.is_some())
+                                    + contexts.len()
+                                    + parameters.len(),
                             );
                             if let Some(recv) = expected_recv {
                                 full.push((**recv).clone());
                             }
+                            full.extend(contexts.iter().cloned());
                             full.extend(parameters.iter().cloned());
                             (Some(full), None)
                         }
@@ -6676,16 +6823,20 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
             }
             ResolvedFunction::Dynamic => match self.expression_type(callee) {
                 ScriptType::Callable {
+                    contexts,
                     receiver: expected_recv,
                     parameters,
                     ..
                 } => {
                     let mut full = Vec::with_capacity(
-                        usize::from(expected_recv.is_some()) + parameters.len(),
+                        usize::from(expected_recv.is_some())
+                            + contexts.len()
+                            + parameters.len(),
                     );
                     if let Some(recv) = expected_recv {
                         full.push((**recv).clone());
                     }
+                    full.extend(contexts.iter().cloned());
                     full.extend(parameters.iter().cloned());
                     (Some(full), None)
                 }
@@ -6740,99 +6891,188 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
             _ => usize::from(receiver.is_some()),
         };
 
-        let context_info = self.call_context_info(function, receiver.is_some());
-        let (ctx_count, ctx_names, ctx_overrides, effective_paren_args): (
+        enum SourceArgKind {
+            ContextOverride(usize),
+            Ordinary(usize),
+            DuplicateContext,
+        }
+        let context_info = self.call_context_info(function, callee, receiver.is_some());
+        let (
+            ctx_count,
+            ctx_names,
+            ctx_overrides,
+            ctx_override_src_pos,
+            effective_paren_args,
+            eff_paren_src_pos,
+            source_arg_kinds,
+        ): (
             usize,
-            Vec<String>,
+            Vec<Option<String>>,
             Vec<Option<&crate::Argument>>,
+            Vec<Option<usize>>,
             Vec<crate::Argument>,
+            Vec<usize>,
+            Vec<SourceArgKind>,
         ) = if let Some((count, names, _, _)) = &context_info {
             let mut overrides: Vec<Option<&crate::Argument>> = vec![None; *count];
+            let mut override_pos: Vec<Option<usize>> = vec![None; *count];
             let mut remaining = Vec::with_capacity(paren_args.len());
-            for arg in paren_args {
+            let mut remaining_pos = Vec::with_capacity(paren_args.len());
+            let mut kinds = Vec::with_capacity(paren_args.len());
+            for (src_pos, arg) in paren_args.iter().enumerate() {
                 if let Some(label) = arg.label.as_deref()
-                    && let Some(pos) = names.iter().position(|n| n == label)
+                    && let Some(pos) = names
+                        .iter()
+                        .position(|n| n.as_deref() == Some(label))
                 {
                     if overrides[pos].is_some() {
                         self.error(
                             format!("duplicate context argument `{label}`"),
                             arg.span,
                         );
+                        kinds.push(SourceArgKind::DuplicateContext);
                     } else {
                         overrides[pos] = Some(arg);
+                        override_pos[pos] = Some(src_pos);
+                        kinds.push(SourceArgKind::ContextOverride(pos));
                     }
                 } else {
+                    let eff_idx = remaining.len();
                     remaining.push(arg.clone());
+                    remaining_pos.push(src_pos);
+                    kinds.push(SourceArgKind::Ordinary(eff_idx));
                 }
             }
-            (*count, names.clone(), overrides, remaining)
+            (
+                *count,
+                names.clone(),
+                overrides,
+                override_pos,
+                remaining,
+                remaining_pos,
+                kinds,
+            )
         } else {
-            (0, Vec::new(), Vec::new(), paren_args.to_vec())
+            let pos: Vec<usize> = (0..paren_args.len()).collect();
+            let kinds: Vec<SourceArgKind> =
+                (0..paren_args.len()).map(SourceArgKind::Ordinary).collect();
+            (
+                0,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                paren_args.to_vec(),
+                pos,
+                kinds,
+            )
         };
+        let dynamic_explicit_recv = function == ResolvedFunction::Dynamic
+            && receiver.is_none()
+            && ctx_count > 0
+            && matches!(
+                self.expression_type(callee),
+                ScriptType::Callable {
+                    receiver: Some(_),
+                    ..
+                }
+            );
         let paren_args_slice: &[crate::Argument] = &effective_paren_args;
 
         let mut skip_post_arity_check = false;
-        let lowered_arguments_vec: Vec<HirArgument<'hir>> = if let Some(shape) = call_shape {
+        let mut ordered_src_pos: Vec<Option<usize>> = Vec::new();
+        let mut lowered_arguments_vec: Vec<HirArgument<'hir>> = if let Some(shape) = call_shape {
             match crate::call_binding::bind_call_shape(&shape, paren_args_slice, trailing_syntax) {
                 Ok(bound) => {
                     let non_recv_expected: &[ScriptType] = expected_parameters
                         .as_deref()
                         .and_then(|p| p.get(recv_offset..))
                         .unwrap_or(&[]);
-                    let ctx_expected: &[ScriptType] = non_recv_expected
-                        .get(..ctx_count)
-                        .unwrap_or(&[]);
-                    let normal_expected: &[ScriptType] = non_recv_expected
-                        .get(ctx_count..)
-                        .unwrap_or(&[]);
+                    let (ctx_expected, normal_expected_owned): (Vec<ScriptType>, Vec<ScriptType>) =
+                        if dynamic_explicit_recv {
+                            let recv_ty = non_recv_expected.first().cloned();
+                            let ctxs = non_recv_expected
+                                .get(1..1 + ctx_count)
+                                .unwrap_or(&[])
+                                .to_vec();
+                            let mut normals = Vec::with_capacity(
+                                usize::from(recv_ty.is_some())
+                                    + non_recv_expected.len().saturating_sub(1 + ctx_count),
+                            );
+                            if let Some(r) = recv_ty {
+                                normals.push(r);
+                            }
+                            if let Some(rest) = non_recv_expected.get(1 + ctx_count..) {
+                                normals.extend_from_slice(rest);
+                            }
+                            (ctxs, normals)
+                        } else {
+                            (
+                                non_recv_expected
+                                    .get(..ctx_count)
+                                    .unwrap_or(&[])
+                                    .to_vec(),
+                                non_recv_expected
+                                    .get(ctx_count..)
+                                    .unwrap_or(&[])
+                                    .to_vec(),
+                            )
+                        };
+                    let ctx_expected: &[ScriptType] = &ctx_expected;
+                    let normal_expected: &[ScriptType] = &normal_expected_owned;
 
-                    // Lower any explicit named context overrides first so they participate in generic inference.
+                    // Lower explicit arguments (context overrides and ordinary arguments) in exact source order.
                     let mut lowered_ctx_overrides: Vec<Option<&'hir HirExpr<'hir>>> =
                         vec![None; ctx_count];
-                    for (ctx_idx, override_arg) in ctx_overrides.iter().enumerate() {
-                        if let Some(arg) = override_arg {
-                            let param = ctx_expected.get(ctx_idx);
-                            let expected = param.map(|ty| {
-                                self.substituted_type(ty, &contextual_bindings, arg.span)
-                            });
-                            let direct = self.direct_callee;
-                            self.direct_callee = false;
-                            let val = self.lower_expression_expected(&arg.value, expected.as_ref());
-                            self.direct_callee = direct;
-                            let val = self.committed_value(val);
-                            if let Some(param) = param {
-                                infer_type_argument(
-                                    param,
-                                    self.expression_type(val),
-                                    &mut contextual_bindings,
-                                );
+                    let mut lowered_paren: Vec<Option<&'hir HirExpr<'hir>>> =
+                        vec![None; paren_args_slice.len()];
+                    for (src_pos, kind) in source_arg_kinds.iter().enumerate() {
+                        match *kind {
+                            SourceArgKind::ContextOverride(ctx_idx) => {
+                                let arg = &paren_args[src_pos];
+                                let param = ctx_expected.get(ctx_idx);
+                                let expected = param.map(|ty| {
+                                    self.substituted_type(ty, &contextual_bindings, arg.span)
+                                });
+                                let direct = self.direct_callee;
+                                self.direct_callee = false;
+                                let val =
+                                    self.lower_expression_expected(&arg.value, expected.as_ref());
+                                self.direct_callee = direct;
+                                let val = self.committed_value(val);
+                                if let Some(param) = param {
+                                    infer_type_argument(
+                                        param,
+                                        self.expression_type(val),
+                                        &mut contextual_bindings,
+                                    );
+                                }
+                                lowered_ctx_overrides[ctx_idx] = Some(val);
                             }
-                            lowered_ctx_overrides[ctx_idx] = Some(val);
+                            SourceArgKind::Ordinary(eff_idx) => {
+                                let argument = &paren_args_slice[eff_idx];
+                                let formal_idx = bound.source_to_param[eff_idx].0;
+                                let parameter = normal_expected
+                                    .get(formal_idx)
+                                    .or(expected_variadic.as_ref());
+                                let expected = parameter.map(|ty| {
+                                    self.substituted_type(ty, &contextual_bindings, argument.span)
+                                });
+                                let direct = self.direct_callee;
+                                self.direct_callee = false;
+                                let value = self
+                                    .lower_expression_expected(&argument.value, expected.as_ref());
+                                self.direct_callee = direct;
+                                if let Some(parameter) = parameter {
+                                    infer_type_argument(
+                                        parameter,
+                                        self.expression_type(value),
+                                        &mut contextual_bindings,
+                                    );
+                                }
+                                lowered_paren[eff_idx] = Some(value);
+                            }
+                            SourceArgKind::DuplicateContext => {}
                         }
-                    }
-
-                    let mut lowered_paren = Vec::with_capacity(paren_args_slice.len());
-                    for (src_idx, argument) in paren_args_slice.iter().enumerate() {
-                        let formal_idx = bound.source_to_param[src_idx].0;
-                        let parameter = normal_expected
-                            .get(formal_idx)
-                            .or(expected_variadic.as_ref());
-                        let expected = parameter.map(|ty| {
-                            self.substituted_type(ty, &contextual_bindings, argument.span)
-                        });
-                        let direct = self.direct_callee;
-                        self.direct_callee = false;
-                        let value =
-                            self.lower_expression_expected(&argument.value, expected.as_ref());
-                        self.direct_callee = direct;
-                        if let Some(parameter) = parameter {
-                            infer_type_argument(
-                                parameter,
-                                self.expression_type(value),
-                                &mut contextual_bindings,
-                            );
-                        }
-                        lowered_paren.push(value);
                     }
                     let lowered_trailing = if let Some(tsyn) = trailing_syntax {
                         let ts_span = tsyn.span();
@@ -6885,18 +7125,24 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                             value: recv,
                             span: recv.span,
                         });
+                        ordered_src_pos.push(None);
                     }
-                    // Splice leading `@:context(...)` arguments (explicit override or lexical scope resolution).
+                    // Build resolved `@:context(...)` arguments (explicit override or lexical scope resolution).
+                    let mut resolved_ctx_args: Vec<(HirArgument<'hir>, Option<usize>)> =
+                        Vec::with_capacity(ctx_count);
                     if let Some((_, _, _, ref fn_name)) = context_info {
                         for ctx_idx in 0..ctx_count {
                             if let Some(val) = lowered_ctx_overrides[ctx_idx] {
                                 let arg_span = ctx_overrides[ctx_idx]
                                     .map_or(call_span, |a| a.span);
-                                ordered.push(HirArgument {
-                                    label: None,
-                                    value: val,
-                                    span: arg_span,
-                                });
+                                resolved_ctx_args.push((
+                                    HirArgument {
+                                        label: None,
+                                        value: val,
+                                        span: arg_span,
+                                    },
+                                    ctx_override_src_pos[ctx_idx],
+                                ));
                             } else {
                                 let raw_ty = ctx_expected
                                     .get(ctx_idx)
@@ -6904,17 +7150,26 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                                     .unwrap_or(ScriptType::Any);
                                 let resolved_expr = self.resolve_implicit_context(
                                     &raw_ty,
-                                    &ctx_names[ctx_idx],
+                                    ctx_names[ctx_idx].as_deref().unwrap_or(""),
                                     fn_name,
                                     &mut contextual_bindings,
                                     call_span,
                                 );
-                                ordered.push(HirArgument {
-                                    label: None,
-                                    value: resolved_expr,
-                                    span: call_span,
-                                });
+                                resolved_ctx_args.push((
+                                    HirArgument {
+                                        label: None,
+                                        value: resolved_expr,
+                                        span: call_span,
+                                    },
+                                    None,
+                                ));
                             }
+                        }
+                    }
+                    if !dynamic_explicit_recv {
+                        for (arg, pos) in resolved_ctx_args.drain(..) {
+                            ordered.push(arg);
+                            ordered_src_pos.push(pos);
                         }
                     }
                     let last_non_omitted = bound
@@ -6922,6 +7177,12 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                         .iter()
                         .rposition(|s| !matches!(s, crate::call_binding::BoundSlot::OmittedNative));
                     for (slot_idx, slot) in bound.slots.iter().enumerate() {
+                        if dynamic_explicit_recv && slot_idx == 1 {
+                            for (arg, pos) in resolved_ctx_args.drain(..) {
+                                ordered.push(arg);
+                                ordered_src_pos.push(pos);
+                            }
+                        }
                         let target_ty = normal_expected
                             .get(slot_idx)
                             .map(|ty| self.substituted_type(ty, &contextual_bindings, call_span))
@@ -6934,9 +7195,11 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                             } => {
                                 ordered.push(HirArgument {
                                     label: None,
-                                    value: lowered_paren[*source_arg_index],
+                                    value: lowered_paren[*source_arg_index]
+                                        .expect("ordinary argument was lowered"),
                                     span: *argument_span,
                                 });
+                                ordered_src_pos.push(Some(eff_paren_src_pos[*source_arg_index]));
                             }
                             crate::call_binding::BoundSlot::TrailingCallable { span, .. } => {
                                 if let Some(closure) = lowered_trailing {
@@ -6945,6 +7208,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                                         value: closure,
                                         span: *span,
                                     });
+                                    ordered_src_pos.push(Some(paren_args.len()));
                                 }
                             }
                             crate::call_binding::BoundSlot::Defaulted { value } => {
@@ -6955,6 +7219,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                                     value: val,
                                     span: call_span,
                                 });
+                                ordered_src_pos.push(None);
                             }
                             crate::call_binding::BoundSlot::ImplicitNone => {
                                 let val = self.alloc_expression(
@@ -6967,6 +7232,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                                     value: val,
                                     span: call_span,
                                 });
+                                ordered_src_pos.push(None);
                             }
                             crate::call_binding::BoundSlot::OmittedNative => {
                                 if last_non_omitted.is_some_and(|last| slot_idx < last) {
@@ -6980,6 +7246,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                                         value: val,
                                         span: call_span,
                                     });
+                                    ordered_src_pos.push(None);
                                 }
                             }
                         }
@@ -6992,13 +7259,22 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                                     value: closure,
                                     span: varg.argument_span,
                                 });
+                                ordered_src_pos.push(Some(paren_args.len()));
                             }
                         } else if let Some(src_idx) = varg.source_arg_index {
                             ordered.push(HirArgument {
                                 label: None,
-                                value: lowered_paren[src_idx],
+                                value: lowered_paren[src_idx]
+                                    .expect("variadic argument was lowered"),
                                 span: varg.argument_span,
                             });
+                            ordered_src_pos.push(Some(eff_paren_src_pos[src_idx]));
+                        }
+                    }
+                    if !resolved_ctx_args.is_empty() {
+                        for (arg, pos) in resolved_ctx_args {
+                            ordered.push(arg);
+                            ordered_src_pos.push(pos);
                         }
                     }
                     ordered
@@ -7143,6 +7419,151 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
             untyped
         };
 
+        if !skip_post_arity_check
+            && let Some(ref params) = expected_parameters
+        {
+            let mut preview_bindings = contextual_bindings.clone();
+            if literal_signature.is_none()
+                && let Some((type_parameters, _, _)) = self.generic_signature(function)
+                && !type_parameters.is_empty()
+            {
+                if explicit_types.is_empty() {
+                    for (k, v) in self.infer_call_types(function, callee, &lowered_arguments_vec) {
+                        preview_bindings.entry(k).or_insert(v);
+                    }
+                } else {
+                    for (param, ty) in type_parameters
+                        .iter()
+                        .copied()
+                        .filter(|param| {
+                            !self
+                                .symbols
+                                .resolve(*param)
+                                .is_some_and(|name| name.starts_with("assoc#"))
+                        })
+                        .zip(explicit_types.iter().cloned())
+                    {
+                        preview_bindings.insert(param, ty);
+                    }
+                }
+            }
+            for (arg, expected_param) in lowered_arguments_vec.iter_mut().zip(params.iter()) {
+                let expected_ty = self.substituted_type(expected_param, &preview_bindings, arg.span);
+                arg.value = self.coerce_context_callable_order(arg.value, &expected_ty);
+            }
+        }
+
+        let mut callee = callee;
+        let mut eval_preamble: Vec<&'hir HirStmt<'hir>> = Vec::new();
+        let needs_source_order_hoist = {
+            let mut prev = None;
+            ordered_src_pos.iter().flatten().any(|&pos| {
+                let inverted = prev.is_some_and(|last| pos < last);
+                prev = Some(pos);
+                inverted
+            })
+        };
+        if needs_source_order_hoist {
+            if function == ResolvedFunction::Dynamic {
+                let callee_ty = self.expression_type(callee).clone();
+                let callee_local = self.declare_hidden_local(callee_ty, callee.span);
+                let callee_ty_id = self.locals[callee_local.0 as usize].ty;
+                eval_preamble.push(self.arena.alloc(HirStmt {
+                    kind: HirStmtKind::Let {
+                        local: callee_local,
+                        value: callee,
+                        commit: None,
+                    },
+                    span: callee.span,
+                }));
+                callee = self.alloc_typed_expression(
+                    HirExprKind::Local(callee_local),
+                    callee_ty_id,
+                    callee.span,
+                );
+            } else if let HirExprKind::Member {
+                object,
+                member,
+                safe,
+                optional_field,
+            } = callee.kind
+                && matches!(
+                    function,
+                    ResolvedFunction::Builtin(_) | ResolvedFunction::External(_)
+                )
+            {
+                let obj_ty = self.expression_type(object).clone();
+                let obj_local = self.declare_hidden_local(obj_ty, object.span);
+                let obj_ty_id = self.locals[obj_local.0 as usize].ty;
+                eval_preamble.push(self.arena.alloc(HirStmt {
+                    kind: HirStmtKind::Let {
+                        local: obj_local,
+                        value: object,
+                        commit: None,
+                    },
+                    span: object.span,
+                }));
+                let obj_ref = self.alloc_typed_expression(
+                    HirExprKind::Local(obj_local),
+                    obj_ty_id,
+                    object.span,
+                );
+                callee = self.alloc_typed_expression(
+                    HirExprKind::Member {
+                        object: obj_ref,
+                        member,
+                        safe,
+                        optional_field,
+                    },
+                    callee.ty,
+                    callee.span,
+                );
+            } else if receiver.is_some() && !lowered_arguments_vec.is_empty() {
+                let recv_expr = lowered_arguments_vec[0].value;
+                let recv_ty = self.expression_type(recv_expr).clone();
+                let recv_local = self.declare_hidden_local(recv_ty, recv_expr.span);
+                let recv_ty_id = self.locals[recv_local.0 as usize].ty;
+                eval_preamble.push(self.arena.alloc(HirStmt {
+                    kind: HirStmtKind::Let {
+                        local: recv_local,
+                        value: recv_expr,
+                        commit: None,
+                    },
+                    span: recv_expr.span,
+                }));
+                lowered_arguments_vec[0].value = self.alloc_typed_expression(
+                    HirExprKind::Local(recv_local),
+                    recv_ty_id,
+                    recv_expr.span,
+                );
+            }
+            let mut explicit_order: Vec<(usize, usize)> = ordered_src_pos
+                .iter()
+                .enumerate()
+                .filter_map(|(ordered_idx, src_pos)| src_pos.map(|pos| (pos, ordered_idx)))
+                .collect();
+            explicit_order.sort_by_key(|&(src_pos, _)| src_pos);
+            for (_, ordered_idx) in explicit_order {
+                let expr = lowered_arguments_vec[ordered_idx].value;
+                let expr_ty = self.expression_type(expr).clone();
+                let tmp_local = self.declare_hidden_local(expr_ty, expr.span);
+                let tmp_ty_id = self.locals[tmp_local.0 as usize].ty;
+                eval_preamble.push(self.arena.alloc(HirStmt {
+                    kind: HirStmtKind::Let {
+                        local: tmp_local,
+                        value: expr,
+                        commit: None,
+                    },
+                    span: expr.span,
+                }));
+                lowered_arguments_vec[ordered_idx].value = self.alloc_typed_expression(
+                    HirExprKind::Local(tmp_local),
+                    tmp_ty_id,
+                    expr.span,
+                );
+            }
+        }
+
         let arguments = self.arena.alloc_slice_copy(&lowered_arguments_vec);
         let user_has_witnesses = matches!(
             function,
@@ -7251,12 +7672,14 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
             _ => Vec::new(),
         };
         let mut actual_arguments = arguments.to_vec();
+        let mut witness_failed = false;
         for witness in witnesses {
             let Some(actual) = bindings.get(&witness.parameter).cloned() else {
                 self.error(
                     "cannot infer the constrained generic argument; specify a type argument",
                     call_span,
                 );
+                witness_failed = true;
                 continue;
             };
             let mut rigid_params = BTreeSet::new();
@@ -7297,6 +7720,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                         ),
                         call_span,
                     );
+                    witness_failed = true;
                 }
                 Err(()) => {
                     self.error(
@@ -7307,9 +7731,20 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                         ),
                         call_span,
                     );
+                    witness_failed = true;
                 }
             }
         }
+        let unresolved_callee_assocs: BTreeSet<SymbolId> = callee_type_params
+            .iter()
+            .copied()
+            .filter(|param| {
+                self.symbols
+                    .resolve(*param)
+                    .is_some_and(|name| name.starts_with("assoc#"))
+                    && !bindings.contains_key(param)
+            })
+            .collect();
         let auto_bounds: Vec<(SymbolId, String)> = match function {
             ResolvedFunction::User(id) => self.functions[id.0 as usize].auto_bounds.clone(),
             ResolvedFunction::External(symbol) => self
@@ -7353,11 +7788,17 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                     call_span,
                 );
             }
-            for (parameter, argument) in signature.parameters.iter().zip(arguments) {
-                let parameter = self.substituted_type(parameter, &bindings, argument.span);
-                if self.type_has_assoc_param(&parameter) {
+            for (raw_parameter, argument) in signature.parameters.iter().zip(arguments) {
+                if Self::type_references_any(raw_parameter, &unresolved_callee_assocs) {
+                    if !witness_failed {
+                        self.error(
+                            "cannot resolve associated type for call argument",
+                            argument.span,
+                        );
+                    }
                     continue;
                 }
+                let parameter = self.substituted_type(raw_parameter, &bindings, argument.span);
                 self.check_assignment(
                     &parameter,
                     &self.expression_type(argument.value).clone(),
@@ -7427,11 +7868,17 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                         );
                     }
                 }
-                for (expected, actual) in parameters.iter().zip(arguments) {
-                    let expected = self.substituted_type(expected, &bindings, actual.span);
-                    if self.type_has_assoc_param(&expected) {
+                for (raw_expected, actual) in parameters.iter().zip(arguments) {
+                    if Self::type_references_any(raw_expected, &unresolved_callee_assocs) {
+                        if !witness_failed {
+                            self.error(
+                                "cannot resolve associated type for call argument",
+                                actual.span,
+                            );
+                        }
                         continue;
                     }
+                    let expected = self.substituted_type(raw_expected, &bindings, actual.span);
                     if !expected.accepts(self.expression_type(actual.value)) {
                         self.error(
                             format!(
@@ -7467,12 +7914,52 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
             .into_iter()
             .map(|(name, ty)| (name, self.types.intern(ty)))
             .collect::<Vec<_>>();
-        self.alloc_expression(
+        let call_expr = self.alloc_expression(
             HirExprKind::Call {
                 type_bindings: self.arena.alloc_slice_copy(&bindings),
                 callee,
                 arguments,
                 function,
+            },
+            ty.clone(),
+            call_span,
+        );
+        if eval_preamble.is_empty() {
+            return call_expr;
+        }
+        eval_preamble.push(self.arena.alloc(HirStmt {
+            kind: HirStmtKind::Expr(call_expr),
+            span: call_span,
+        }));
+        let then_block = self.arena.alloc(HirBlock {
+            statements: self.arena.alloc_slice_copy(&eval_preamble),
+            span: call_span,
+        });
+        let cond = self.alloc_expression(
+            HirExprKind::Literal(HirLiteral::Bool(true)),
+            ScriptType::Bool,
+            call_span,
+        );
+        let unit = self.alloc_expression(
+            HirExprKind::Literal(HirLiteral::Unit),
+            ScriptType::Unit,
+            call_span,
+        );
+        let guard =
+            self.alloc_expression(HirExprKind::GuardNever(unit), ScriptType::Never, call_span);
+        let guard_stmt = self.arena.alloc(HirStmt {
+            kind: HirStmtKind::Expr(guard),
+            span: call_span,
+        });
+        let else_block = self.arena.alloc(HirBlock {
+            statements: self.arena.alloc_slice_copy(&[guard_stmt]),
+            span: call_span,
+        });
+        self.alloc_expression(
+            HirExprKind::If {
+                condition: cond,
+                then_block,
+                else_block,
             },
             ty,
             call_span,
@@ -7531,6 +8018,11 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
             );
         }
         let result = self.lower_expression_expected_inner(expression, expected);
+        let result = if let Some(expected) = expected {
+            self.coerce_context_callable_order(result, expected)
+        } else {
+            result
+        };
         self.lower_depth -= 1;
         result
     }
@@ -7711,6 +8203,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
             );
         }
         if let Some(ScriptType::Callable {
+            contexts: expected_contexts,
             receiver: expected_receiver,
             parameters: expected_parameters,
             result,
@@ -7732,13 +8225,28 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                 );
             }
             self.scopes.push(BTreeMap::new());
-            let mut locals =
-                Vec::with_capacity(usize::from(expected_receiver.is_some()) + parameters.len());
+            let mut locals = Vec::with_capacity(
+                usize::from(expected_receiver.is_some())
+                    + expected_contexts.len()
+                    + parameters.len(),
+            );
             let next_implicit_receiver = expected_receiver.as_deref().map(|recv_ty| {
                 let local = self.declare_local("self", recv_ty.clone(), false, expression.span);
                 locals.push(local);
                 (local, self.locals[local.0 as usize].ty)
             });
+            let pushed_ctx_frame = if !expected_contexts.is_empty() {
+                let mut frame = Vec::with_capacity(expected_contexts.len());
+                for ctx_ty in expected_contexts {
+                    let local = self.declare_hidden_local(ctx_ty.clone(), expression.span);
+                    locals.push(local);
+                    frame.push((ctx_ty.clone(), local));
+                }
+                self.context_scope.push(frame);
+                true
+            } else {
+                false
+            };
             for (index, parameter) in parameters.iter().enumerate() {
                 let expected = expected_parameters
                     .get(index)
@@ -7766,6 +8274,9 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
             let saved_mutable = self.enter_closure();
             let body = self.lower_statements(body.statements.iter(), body.span, false, tail);
             self.leave_closure(saved_mutable);
+            if pushed_ctx_frame {
+                self.context_scope.pop();
+            }
             self.implicit_receiver = saved_implicit_receiver;
             self.loop_depth = saved_loop_depth;
             self.return_context.pop();
@@ -7786,6 +8297,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                     return_value: !matches!(actual_result, ScriptType::Unit | ScriptType::Never),
                 },
                 ScriptType::Callable {
+                    contexts: expected_contexts.clone(),
                     receiver: expected_receiver.clone(),
                     parameters: expected_parameters.clone(),
                     result: Box::new(actual_result),
@@ -8021,7 +8533,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                             .cloned()
                             .unwrap_or_else(|| {
                                 if matches!(const_val, crate::call_binding::ConstValue::Null) {
-                                    ScriptType::Optional(Box::new(ScriptType::Any))
+                                    ScriptType::Optional(Box::new(ScriptType::Never))
                                 } else {
                                     ScriptType::Any
                                 }
@@ -8067,7 +8579,8 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
             );
         }
         if let Some(ScriptType::Optional(inner)) = expected
-            && matches!(expression.kind, ExprKind::Null)
+            && (matches!(expression.kind, ExprKind::Null)
+                || matches!(&expression.kind, ExprKind::Symbol(name) if name == "none"))
         {
             return self.alloc_expression(
                 HirExprKind::Literal(HirLiteral::Null),
@@ -8327,16 +8840,41 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                 }
             }
         }
+        if let ResolvedFunction::External(symbol) = function
+            && let Some(signature) = self.external_functions.get(&symbol).cloned()
+        {
+            let expected_len = signature.parameters.len();
+            if expected_len != arguments.len() {
+                self.error(
+                    format!(
+                        "function expects {} arguments, got {}",
+                        expected_len,
+                        arguments.len()
+                    ),
+                    span,
+                );
+            }
+            for (expected, actual) in signature.parameters.iter().zip(arguments) {
+                self.check_assignment(
+                    expected,
+                    &self.expression_type(actual.value).clone(),
+                    actual.span,
+                );
+            }
+            return;
+        }
         if matches!(
             function,
             ResolvedFunction::Dynamic | ResolvedFunction::External(_)
         ) && let ScriptType::Callable {
+            contexts,
             receiver,
             parameters,
             ..
         } = self.expression_type(callee).clone()
         {
-            let expected_len = usize::from(receiver.is_some()) + parameters.len();
+            let expected_len =
+                usize::from(receiver.is_some()) + contexts.len() + parameters.len();
             if expected_len != arguments.len() {
                 self.error(
                     format!(
@@ -8350,6 +8888,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
             for (expected, actual) in receiver
                 .as_deref()
                 .into_iter()
+                .chain(contexts.iter())
                 .chain(parameters.iter())
                 .zip(arguments)
             {
@@ -8743,6 +9282,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
         self.manifest
             .and_then(|manifest| manifest.signature(builtin))
             .map_or(ScriptType::Any, |signature| ScriptType::Callable {
+                contexts: Vec::new(),
                 receiver: None,
                 parameters: signature
                     .receiver
@@ -8800,8 +9340,9 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
     fn call_context_info(
         &self,
         function: ResolvedFunction,
+        callee: &'hir HirExpr<'hir>,
         has_receiver_arg: bool,
-    ) -> Option<(usize, Vec<String>, Vec<ScriptType>, String)> {
+    ) -> Option<(usize, Vec<Option<String>>, Vec<ScriptType>, String)> {
         match function {
             ResolvedFunction::User(id) => {
                 let decl = self.functions.get(id.0 as usize)?;
@@ -8815,7 +9356,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                     .parameters
                     .get(..count)?
                     .iter()
-                    .map(|p| p.name.clone())
+                    .map(|p| Some(p.name.clone()))
                     .collect();
                 let types = decl.parameters.get(skip..skip + count)?.to_vec();
                 let fn_name = self.symbols.resolve(decl.name).unwrap_or("<fn>").to_owned();
@@ -8834,11 +9375,33 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                     .parameters
                     .get(..count)?
                     .iter()
-                    .map(|p| p.name.clone())
+                    .map(|p| Some(p.name.clone()))
                     .collect();
                 let types = sig.parameters.get(skip..skip + count)?.to_vec();
                 let fn_name = self.symbols.resolve(symbol).unwrap_or("<fn>").to_owned();
                 Some((count, names, types, fn_name))
+            }
+            ResolvedFunction::Dynamic => {
+                if let ScriptType::Callable { contexts, .. } = self.expression_type(callee)
+                    && !contexts.is_empty()
+                {
+                    let fn_name = match callee.kind {
+                        HirExprKind::Local(local) => self
+                            .symbols
+                            .resolve(self.locals[local.0 as usize].name)
+                            .unwrap_or("<callable>")
+                            .to_owned(),
+                        _ => "<callable>".to_owned(),
+                    };
+                    Some((
+                        contexts.len(),
+                        vec![None; contexts.len()],
+                        contexts.clone(),
+                        fn_name,
+                    ))
+                } else {
+                    None
+                }
             }
             _ => None,
         }
@@ -9054,9 +9617,6 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
             if !self.direct_callee && !self.functions[function.0 as usize].witnesses.is_empty() {
                 self.error("a constrained generic function must be called directly; use a typed closure to bind its type arguments before passing it as a value", span);
             }
-            if !self.direct_callee && self.functions[function.0 as usize].call_spec.context_count > 0 {
-                self.error("a `@:context` function must be called directly; wrap it in a closure inside a matching context scope", span);
-            }
             return self.alloc_expression(
                 HirExprKind::Function(function),
                 self.function_type(function),
@@ -9094,25 +9654,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
             );
             return self.alloc_expression(HirExprKind::Unresolved(symbol), ScriptType::Never, span);
         }
-        if !self.direct_callee
-            && self
-                .external_call_specs
-                .get(&symbol)
-                .is_some_and(|spec| spec.context_count > 0)
-        {
-            self.error(
-                "a `@:context` function must be called directly; wrap it in a closure inside a matching context scope",
-                span,
-            );
-        }
-        let ty = self
-            .external_functions
-            .get(&symbol)
-            .map_or(ScriptType::Any, |signature| ScriptType::Callable {
-                receiver: None,
-                parameters: signature.parameters.clone(),
-                result: Box::new(signature.result.clone()),
-            });
+        let ty = self.external_function_type(symbol);
         self.alloc_expression(HirExprKind::Unresolved(symbol), ty, span)
     }
 
@@ -10164,17 +10706,22 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                         target: self.arena.alloc(shape_ty.clone()),
                         mode: CastMode::Forced,
                     },
-                    shape_ty,
+                    shape_ty.clone(),
                     *pat_span,
                 );
+                let checked_local = self.declare_hidden_local(shape_ty, *pat_span);
                 out.push(self.arena.alloc(HirStmt {
-                    kind: HirStmtKind::Expr(check),
+                    kind: HirStmtKind::Let {
+                        local: checked_local,
+                        value: check,
+                        commit: None,
+                    },
                     span: *pat_span,
                 }));
                 for (index, sub_pattern) in elements.iter().enumerate() {
                     self.bind_tuple_element(
                         sub_pattern,
-                        source_local,
+                        checked_local,
                         index as u32,
                         &ScriptType::Any,
                         stmt_mutable,
@@ -10456,20 +11003,50 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                 })
             }
             TypeExprKind::Function {
+                contexts,
                 receiver,
                 parameters,
                 result,
-            } => Some(ScriptType::Callable {
-                receiver: match receiver {
-                    Some(receiver) => Some(Box::new(self.type_from_ast(receiver)?)),
-                    None => None,
-                },
-                parameters: parameters
-                    .iter()
-                    .map(|ty| self.type_from_ast(ty))
-                    .collect::<Option<_>>()?,
-                result: Box::new(self.type_from_ast(result)?),
-            }),
+            } => {
+                let checked_contexts: Vec<ScriptType> = if contexts.len() > u8::MAX as usize {
+                    self.error("too many `@:context` types (maximum 255)", ty.span);
+                    Vec::new()
+                } else {
+                    contexts
+                        .iter()
+                        .map(|ctx_ty| self.type_from_ast(ctx_ty))
+                        .collect::<Option<_>>()?
+                };
+                for j in 1..checked_contexts.len() {
+                    if (0..j).any(|i| {
+                        checked_contexts[i] == checked_contexts[j]
+                            || (checked_contexts[i] != ScriptType::Any
+                                && checked_contexts[j] != ScriptType::Any
+                                && checked_contexts[i].accepts(&checked_contexts[j])
+                                && checked_contexts[j].accepts(&checked_contexts[i]))
+                    }) {
+                        self.error(
+                            format!(
+                                "duplicate context type `{}` in `@:context(...)` function type",
+                                format_type_for_diagnostic(self, &checked_contexts[j])
+                            ),
+                            contexts[j].span,
+                        );
+                    }
+                }
+                Some(ScriptType::Callable {
+                    contexts: checked_contexts,
+                    receiver: match receiver {
+                        Some(receiver) => Some(Box::new(self.type_from_ast(receiver)?)),
+                        None => None,
+                    },
+                    parameters: parameters
+                        .iter()
+                        .map(|ty| self.type_from_ast(ty))
+                        .collect::<Option<_>>()?,
+                    result: Box::new(self.type_from_ast(result)?),
+                })
+            }
             TypeExprKind::Named(name) => {
                 if let Some(parameter) = self
                     .type_parameters
@@ -10842,10 +11419,239 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
 
     fn function_type(&self, function: HirFunctionId) -> ScriptType {
         let declaration = &self.functions[function.0 as usize];
-        ScriptType::Callable {
-            receiver: None,
-            parameters: declaration.parameters.clone(),
-            result: Box::new(declaration.result.clone()),
+        let ctx_count = declaration.call_spec.context_count as usize;
+        if ctx_count > 0 {
+            let skip = usize::from(declaration.has_self);
+            let ctx_end = (skip + ctx_count).min(declaration.parameters.len());
+            let contexts = declaration.parameters[skip..ctx_end].to_vec();
+            let mut parameters = Vec::with_capacity(declaration.parameters.len() - contexts.len());
+            if skip > 0 && !declaration.parameters.is_empty() {
+                parameters.push(declaration.parameters[0].clone());
+            }
+            parameters.extend_from_slice(&declaration.parameters[ctx_end..]);
+            ScriptType::Callable {
+                contexts,
+                receiver: None,
+                parameters,
+                result: Box::new(declaration.result.clone()),
+            }
+        } else {
+            ScriptType::Callable {
+                contexts: Vec::new(),
+                receiver: None,
+                parameters: declaration.parameters.clone(),
+                result: Box::new(declaration.result.clone()),
+            }
+        }
+    }
+
+    fn external_function_type(&self, symbol: SymbolId) -> ScriptType {
+        let Some(signature) = self.external_functions.get(&symbol) else {
+            return ScriptType::Any;
+        };
+        let ctx_count = self
+            .external_call_specs
+            .get(&symbol)
+            .map_or(0, |spec| spec.context_count as usize);
+        if ctx_count > 0 {
+            let is_recv = self.external_receiver_functions.contains(&symbol);
+            let skip = usize::from(is_recv);
+            let ctx_end = (skip + ctx_count).min(signature.parameters.len());
+            let contexts = signature.parameters[skip..ctx_end].to_vec();
+            let mut parameters = Vec::with_capacity(signature.parameters.len() - contexts.len());
+            if skip > 0 && !signature.parameters.is_empty() {
+                parameters.push(signature.parameters[0].clone());
+            }
+            parameters.extend_from_slice(&signature.parameters[ctx_end..]);
+            ScriptType::Callable {
+                contexts,
+                receiver: None,
+                parameters,
+                result: Box::new(signature.result.clone()),
+            }
+        } else {
+            ScriptType::Callable {
+                contexts: Vec::new(),
+                receiver: None,
+                parameters: signature.parameters.clone(),
+                result: Box::new(signature.result.clone()),
+            }
+        }
+    }
+
+    /// Synthesizes a tiny reordering wrapper lambda when a context-bearing callable value
+    /// has the exact same set of context types as `expected`, but in a different order
+    /// (e.g., `@:context(B, A) (P) -> R` passed to `@:context(A, B) (P) -> R`).
+    fn coerce_context_callable_order(
+        &mut self,
+        expr: &'hir HirExpr<'hir>,
+        expected: &ScriptType,
+    ) -> &'hir HirExpr<'hir> {
+        let expected_callable = match expected {
+            ScriptType::Callable { .. } => expected,
+            ScriptType::Optional(inner) if matches!(inner.as_ref(), ScriptType::Callable { .. }) => {
+                inner.as_ref()
+            }
+            _ => return expr,
+        };
+        let ScriptType::Callable {
+            contexts: exp_ctx,
+            receiver: exp_recv,
+            parameters: exp_params,
+            result: exp_res,
+        } = expected_callable
+        else {
+            return expr;
+        };
+        let ScriptType::Callable {
+            contexts: act_ctx,
+            receiver: act_recv,
+            parameters: act_params,
+            result: act_res,
+        } = self.expression_type(expr).clone()
+        else {
+            return expr;
+        };
+        let Some(perm) = find_context_reorder_permutation(exp_ctx, &act_ctx) else {
+            return expr;
+        };
+        let recv_ok = match (exp_recv, &act_recv) {
+            (None, None) => true,
+            (Some(e), Some(a)) => a.accepts(e),
+            _ => false,
+        };
+        let params_ok = exp_params.len() == act_params.len()
+            && exp_params
+                .iter()
+                .zip(&act_params)
+                .all(|(e, a)| a.accepts(e));
+        if !recv_ok || !params_ok || !exp_res.accepts(&act_res) {
+            return expr;
+        }
+        let span = expr.span;
+        let is_stateless_fn_ref = matches!(
+            expr.kind,
+            HirExprKind::Function(_) | HirExprKind::Unresolved(_)
+        );
+        let (fn_binding_stmt, inner_callee, call_function) = if is_stateless_fn_ref {
+            let call_fn = match expr.kind {
+                HirExprKind::Function(id) => ResolvedFunction::User(id),
+                HirExprKind::Unresolved(sym) => ResolvedFunction::External(sym),
+                _ => unreachable!(),
+            };
+            (None, expr, call_fn)
+        } else {
+            let fn_ty = self.expression_type(expr).clone();
+            let fn_local = self.declare_hidden_local(fn_ty, span);
+            let fn_ty_id = self.locals[fn_local.0 as usize].ty;
+            let let_stmt = self.arena.alloc(HirStmt {
+                kind: HirStmtKind::Let {
+                    local: fn_local,
+                    value: expr,
+                    commit: None,
+                },
+                span,
+            });
+            let fn_ref = self.alloc_typed_expression(HirExprKind::Local(fn_local), fn_ty_id, span);
+            (Some(let_stmt), fn_ref, ResolvedFunction::Dynamic)
+        };
+
+        let mut lambda_params =
+            Vec::with_capacity(usize::from(exp_recv.is_some()) + exp_ctx.len() + exp_params.len());
+        let recv_local = exp_recv.as_deref().map(|r| {
+            let local = self.declare_hidden_local(r.clone(), span);
+            lambda_params.push(local);
+            local
+        });
+        let ctx_locals: Vec<HirLocalId> = exp_ctx
+            .iter()
+            .map(|c| {
+                let local = self.declare_hidden_local(c.clone(), span);
+                lambda_params.push(local);
+                local
+            })
+            .collect();
+        let param_locals: Vec<HirLocalId> = exp_params
+            .iter()
+            .map(|p| {
+                let local = self.declare_hidden_local(p.clone(), span);
+                lambda_params.push(local);
+                local
+            })
+            .collect();
+
+        let mut call_args = Vec::with_capacity(lambda_params.len());
+        if let Some(r_local) = recv_local {
+            let ty_id = self.locals[r_local.0 as usize].ty;
+            call_args.push(HirArgument {
+                label: None,
+                value: self.alloc_typed_expression(HirExprKind::Local(r_local), ty_id, span),
+                span,
+            });
+        }
+        for exp_idx in perm {
+            let c_local = ctx_locals[exp_idx];
+            let ty_id = self.locals[c_local.0 as usize].ty;
+            call_args.push(HirArgument {
+                label: None,
+                value: self.alloc_typed_expression(HirExprKind::Local(c_local), ty_id, span),
+                span,
+            });
+        }
+        for p_local in param_locals {
+            let ty_id = self.locals[p_local.0 as usize].ty;
+            call_args.push(HirArgument {
+                label: None,
+                value: self.alloc_typed_expression(HirExprKind::Local(p_local), ty_id, span),
+                span,
+            });
+        }
+
+        let call = self.alloc_expression(
+            HirExprKind::Call {
+                type_bindings: &[],
+                callee: inner_callee,
+                arguments: self.arena.alloc_slice_copy(&call_args),
+                function: call_function,
+            },
+            (*act_res).clone(),
+            span,
+        );
+        let body_stmt = self.arena.alloc(HirStmt {
+            kind: HirStmtKind::Expr(call),
+            span,
+        });
+        let body = self.arena.alloc(HirBlock {
+            statements: self.arena.alloc_slice_copy(&[body_stmt]),
+            span,
+        });
+        let wrapper_ty = ScriptType::Callable {
+            contexts: exp_ctx.clone(),
+            receiver: exp_recv.clone(),
+            parameters: exp_params.clone(),
+            result: act_res.clone(),
+        };
+        let wrapper = self.alloc_expression(
+            HirExprKind::Lambda {
+                parameters: self.arena.alloc_slice_copy(&lambda_params),
+                body,
+                return_value: !matches!(act_res.as_ref(), ScriptType::Unit | ScriptType::Never),
+            },
+            wrapper_ty.clone(),
+            span,
+        );
+        if let Some(let_stmt) = fn_binding_stmt {
+            let tail_stmt = self.arena.alloc(HirStmt {
+                kind: HirStmtKind::Expr(wrapper),
+                span,
+            });
+            let block = self.arena.alloc(HirBlock {
+                statements: self.arena.alloc_slice_copy(&[let_stmt, tail_stmt]),
+                span,
+            });
+            self.alloc_inline_block(block, wrapper_ty, span)
+        } else {
+            wrapper
         }
     }
 
@@ -11079,7 +11885,7 @@ fn cast_certainty(source: &ScriptType, target: &ScriptType) -> CastCertainty {
 }
 
 fn is_untyped_none(ty: &ScriptType) -> bool {
-    matches!(ty, ScriptType::Optional(inner) if inner.as_ref() == &ScriptType::Any)
+    matches!(ty, ScriptType::Optional(inner) if inner.as_ref() == &ScriptType::Never)
 }
 
 fn place_root_local(place: &HirPlace<'_>) -> Option<HirLocalId> {
@@ -11149,10 +11955,14 @@ fn collect_type_parameters(ty: &ScriptType, out: &mut BTreeSet<SymbolId>) {
             }
         }
         ScriptType::Callable {
+            contexts,
             receiver,
             parameters,
             result,
         } => {
+            for c in contexts {
+                collect_type_parameters(c, out);
+            }
             if let Some(recv) = receiver {
                 collect_type_parameters(recv, out);
             }
@@ -11162,6 +11972,292 @@ fn collect_type_parameters(ty: &ScriptType, out: &mut BTreeSet<SymbolId>) {
             collect_type_parameters(result, out);
         }
         _ => {}
+    }
+}
+
+fn bipartite_augment(
+    u: usize,
+    adj: &[Vec<usize>],
+    visited: &mut [bool],
+    match_right: &mut [Option<usize>],
+) -> bool {
+    for &v in &adj[u] {
+        if visited[v] {
+            continue;
+        }
+        visited[v] = true;
+        if match_right[v].is_none()
+            || bipartite_augment(match_right[v].unwrap(), adj, visited, match_right)
+        {
+            match_right[v] = Some(u);
+            return true;
+        }
+    }
+    false
+}
+
+fn bipartite_reaches_target_right(
+    u: usize,
+    target_v: usize,
+    forbidden_v: usize,
+    adj: &[Vec<usize>],
+    match_right: &[Option<usize>],
+    visited_left: &mut [bool],
+) -> bool {
+    if visited_left[u] {
+        return false;
+    }
+    visited_left[u] = true;
+    for &v in &adj[u] {
+        if v == forbidden_v && u == match_right[forbidden_v].unwrap() {
+            continue;
+        }
+        if v == target_v {
+            return true;
+        }
+        if let Some(next_u) = match_right[v]
+            && bipartite_reaches_target_right(
+                next_u,
+                target_v,
+                forbidden_v,
+                adj,
+                match_right,
+                visited_left,
+            )
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn find_unique_bipartite_matching(adj: &[Vec<usize>], right_count: usize) -> Option<Vec<usize>> {
+    let left_count = adj.len();
+    if left_count != right_count {
+        return None;
+    }
+    let mut match_right = vec![None; right_count];
+    for u in 0..left_count {
+        let mut visited = vec![false; right_count];
+        if !bipartite_augment(u, adj, &mut visited, &mut match_right) {
+            return None;
+        }
+    }
+    let mut match_left = vec![0usize; left_count];
+    for (v, u) in match_right.iter().enumerate() {
+        match_left[u.expect("complete matching")] = v;
+    }
+    // Reject ambiguous reorderings where an alternating cycle produces a second
+    // distinct valid permutation.
+    for (u, &v) in match_left.iter().enumerate() {
+        let mut visited_left = vec![false; left_count];
+        if bipartite_reaches_target_right(u, v, v, adj, &match_right, &mut visited_left) {
+            return None;
+        }
+    }
+    Some(match_left)
+}
+
+fn find_context_reorder_permutation(
+    expected_contexts: &[ScriptType],
+    actual_contexts: &[ScriptType],
+) -> Option<Vec<usize>> {
+    let n = expected_contexts.len();
+    if n != actual_contexts.len() || n < 2 {
+        return None;
+    }
+    if expected_contexts
+        .iter()
+        .zip(actual_contexts)
+        .all(|(expected, actual)| actual.accepts(expected))
+    {
+        return None;
+    }
+    // Pass 1: reserve exact matches first so concrete contexts claim their exact counterparts.
+    let mut perm: Vec<Option<usize>> = vec![None; n];
+    let mut used_expected = vec![false; n];
+    for (ai, actual) in actual_contexts.iter().enumerate() {
+        if let Some((ei, _)) = expected_contexts
+            .iter()
+            .enumerate()
+            .find(|(ei, expected)| !used_expected[*ei] && *actual == **expected)
+        {
+            perm[ai] = Some(ei);
+            used_expected[ei] = true;
+        }
+    }
+    // Pass 2: bounded complete bipartite matching on the remaining compatible slots.
+    let rem_actual: Vec<usize> = (0..n).filter(|&ai| perm[ai].is_none()).collect();
+    let rem_expected: Vec<usize> = (0..n).filter(|&ei| !used_expected[ei]).collect();
+    if !rem_actual.is_empty() {
+        let adj: Vec<Vec<usize>> = rem_actual
+            .iter()
+            .map(|&ai| {
+                rem_expected
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(v, &ei)| {
+                        actual_contexts[ai]
+                            .accepts(&expected_contexts[ei])
+                            .then_some(v)
+                    })
+                    .collect()
+            })
+            .collect();
+        let matched = find_unique_bipartite_matching(&adj, rem_expected.len())?;
+        for (u, v) in matched.into_iter().enumerate() {
+            perm[rem_actual[u]] = Some(rem_expected[v]);
+        }
+    }
+    perm.into_iter().collect()
+}
+
+fn context_pair_compatible(
+    expected: &ScriptType,
+    actual: &ScriptType,
+    substitutions: &BTreeMap<SymbolId, ScriptType>,
+    flexible: Option<&BTreeSet<SymbolId>>,
+) -> bool {
+    if actual.accepts(expected) {
+        return true;
+    }
+    if !expected.has_type_parameters() {
+        return false;
+    }
+    let mut trial = substitutions.clone();
+    infer_type_argument_flexible(expected, actual, &mut trial, flexible);
+    substitute_type(expected, &trial)
+        .ok()
+        .is_some_and(|resolved| actual.accepts(&resolved) || resolved.accepts(actual))
+}
+
+fn infer_context_list_flexible(
+    expected_contexts: &[ScriptType],
+    actual_contexts: &[ScriptType],
+    substitutions: &mut BTreeMap<SymbolId, ScriptType>,
+    flexible: Option<&BTreeSet<SymbolId>>,
+) {
+    if expected_contexts.is_empty() {
+        return;
+    }
+    if expected_contexts.len() == 1 {
+        infer_type_argument_flexible(
+            &expected_contexts[0],
+            &actual_contexts[0],
+            substitutions,
+            flexible,
+        );
+        return;
+    }
+    let n = expected_contexts.len();
+    let mut used = vec![false; n];
+    let mut matched_expected = vec![false; n];
+    // Pass 1: exact matches first so concrete contexts claim their counterparts even when
+    // another expected slot is generic or broader (e.g. `@:context(T, Int)` vs `(Int, String)`).
+    for (ei, exp) in expected_contexts.iter().enumerate() {
+        if let Some(ai) = actual_contexts
+            .iter()
+            .enumerate()
+            .find(|(ai, act)| !used[*ai] && *act == exp)
+            .map(|(ai, _)| ai)
+        {
+            used[ai] = true;
+            matched_expected[ei] = true;
+        }
+    }
+    // Pass 2: concrete (non-generic) compatible matches before generic slots.
+    let concrete_exp: Vec<usize> = (0..n)
+        .filter(|&ei| !matched_expected[ei] && !expected_contexts[ei].has_type_parameters())
+        .collect();
+    if !concrete_exp.is_empty() {
+        let rem_act: Vec<usize> = (0..n).filter(|&ai| !used[ai]).collect();
+        let adj: Vec<Vec<usize>> = concrete_exp
+            .iter()
+            .map(|&ei| {
+                rem_act
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(v, &ai)| {
+                        actual_contexts[ai]
+                            .accepts(&expected_contexts[ei])
+                            .then_some(v)
+                    })
+                    .collect()
+            })
+            .collect();
+        let mut match_right = vec![None; rem_act.len()];
+        for u in 0..concrete_exp.len() {
+            let mut visited = vec![false; rem_act.len()];
+            let _ = bipartite_augment(u, &adj, &mut visited, &mut match_right);
+        }
+        for (v, matched_u) in match_right.into_iter().enumerate() {
+            if let Some(u) = matched_u {
+                let ei = concrete_exp[u];
+                let ai = rem_act[v];
+                used[ai] = true;
+                matched_expected[ei] = true;
+            }
+        }
+    }
+    // Pass 3: remaining generic / structural unification matches.
+    let rem_exp: Vec<usize> = (0..n).filter(|&ei| !matched_expected[ei]).collect();
+    let rem_act: Vec<usize> = (0..n).filter(|&ai| !used[ai]).collect();
+    if !rem_exp.is_empty() {
+        if rem_exp.len() == rem_act.len()
+            && rem_exp.iter().zip(&rem_act).all(|(&ei, &ai)| {
+                context_pair_compatible(
+                    &expected_contexts[ei],
+                    &actual_contexts[ai],
+                    substitutions,
+                    flexible,
+                )
+            })
+        {
+            for (&ei, &ai) in rem_exp.iter().zip(&rem_act) {
+                infer_type_argument_flexible(
+                    &expected_contexts[ei],
+                    &actual_contexts[ai],
+                    substitutions,
+                    flexible,
+                );
+            }
+        } else {
+            let adj: Vec<Vec<usize>> = rem_exp
+                .iter()
+                .map(|&ei| {
+                    rem_act
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(v, &ai)| {
+                            context_pair_compatible(
+                                &expected_contexts[ei],
+                                &actual_contexts[ai],
+                                substitutions,
+                                flexible,
+                            )
+                            .then_some(v)
+                        })
+                        .collect()
+                })
+                .collect();
+            let mut match_right = vec![None; rem_act.len()];
+            for u in 0..rem_exp.len() {
+                let mut visited = vec![false; rem_act.len()];
+                let _ = bipartite_augment(u, &adj, &mut visited, &mut match_right);
+            }
+            for (v, matched_u) in match_right.into_iter().enumerate() {
+                if let Some(u) = matched_u {
+                    let ei = rem_exp[u];
+                    let ai = rem_act[v];
+                    infer_type_argument_flexible(
+                        &expected_contexts[ei],
+                        &actual_contexts[ai],
+                        substitutions,
+                        flexible,
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -11182,16 +12278,21 @@ fn infer_type_argument_flexible(
     match (parameter, actual) {
         (
             ScriptType::Callable {
+                contexts,
                 receiver,
                 parameters,
                 result,
             },
             ScriptType::Callable {
+                contexts: actual_contexts,
                 receiver: actual_receiver,
                 parameters: actuals,
                 result: actual_result,
             },
         ) => {
+            if contexts.len() == actual_contexts.len() {
+                infer_context_list_flexible(contexts, actual_contexts, substitutions, flexible);
+            }
             if let (Some(receiver), Some(actual_receiver)) = (receiver, actual_receiver) {
                 infer_type_argument_flexible(receiver, actual_receiver, substitutions, flexible);
             }
@@ -11296,10 +12397,12 @@ pub(crate) fn discard_script_type(ty: ScriptType) {
     while let Some(ty) = pending.pop() {
         match ty {
             ScriptType::Callable {
+                contexts,
                 receiver,
                 parameters,
                 result,
             } => {
+                pending.extend(contexts);
                 if let Some(receiver) = receiver {
                     pending.push(*receiver);
                 }
@@ -11359,10 +12462,15 @@ fn substitute_admitted_type(
 ) -> ScriptType {
     match ty {
         ScriptType::Callable {
+            contexts,
             receiver,
             parameters,
             result,
         } => ScriptType::Callable {
+            contexts: contexts
+                .iter()
+                .map(|ty| substitute_admitted_type(ty, substitutions))
+                .collect(),
             receiver: receiver
                 .as_deref()
                 .map(|ty| Box::new(substitute_admitted_type(ty, substitutions))),
@@ -11678,7 +12786,7 @@ pub(super) fn assemble_type(arms: Vec<ScriptType>, nullable: bool) -> ScriptType
     }
     let base = match flat.len() {
         0 => return if is_null {
-            ScriptType::Optional(Box::new(ScriptType::Any))
+            ScriptType::Optional(Box::new(ScriptType::Never))
         } else {
             ScriptType::Never
         },
@@ -11795,7 +12903,24 @@ pub(super) fn types_can_overlap_at_runtime(source: &ScriptType, target: &ScriptT
         (Union(arms), t) => arms.iter().any(|arm| types_can_overlap_at_runtime(arm, t)),
         (s, Union(arms)) => arms.iter().any(|arm| types_can_overlap_at_runtime(s, arm)),
         (TextTemplate, String) | (String, TextTemplate) => true,
-        (Function | Callable { .. }, Function | Callable { .. }) => true,
+        (Function, Function) => true,
+        (Function, Callable { contexts, .. }) | (Callable { contexts, .. }, Function) => {
+            contexts.is_empty()
+        }
+        (
+            Callable {
+                contexts: c1,
+                receiver: r1,
+                parameters: p1,
+                ..
+            },
+            Callable {
+                contexts: c2,
+                receiver: r2,
+                parameters: p2,
+                ..
+            },
+        ) => c1.len() == c2.len() && r1.is_some() == r2.is_some() && p1.len() == p2.len(),
         (Tuple, TupleOf(_)) | (TupleOf(_), Tuple) => true,
         (TupleOf(a), TupleOf(b)) => {
             a.len() == b.len()
@@ -12049,14 +13174,32 @@ fn format_type_for_diagnostic(
         },
         ScriptType::Union(arms) => arms
             .iter()
-            .map(|a| format_type_for_diagnostic(lowerer, a))
+            .map(|a| {
+                let rendered = format_type_for_diagnostic(lowerer, a);
+                if matches!(a, ScriptType::Callable { .. }) {
+                    format!("({rendered})")
+                } else {
+                    rendered
+                }
+            })
             .collect::<Vec<_>>()
             .join(" | "),
         ScriptType::Callable {
+            contexts,
             receiver,
             parameters,
             result,
         } => {
+            let ctx_prefix = if contexts.is_empty() {
+                String::new()
+            } else {
+                let ctxs = contexts
+                    .iter()
+                    .map(|c| format_type_for_diagnostic(lowerer, c))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("@:context({ctxs}) ")
+            };
             let params = parameters
                 .iter()
                 .map(|p| format_type_for_diagnostic(lowerer, p))
@@ -12064,9 +13207,12 @@ fn format_type_for_diagnostic(
                 .join(", ");
             let res = format_type_for_diagnostic(lowerer, result);
             if let Some(recv) = receiver {
-                format!("{}.({params}) -> {res}", format_type_for_diagnostic(lowerer, recv))
+                format!(
+                    "{ctx_prefix}{}.({params}) -> {res}",
+                    format_type_for_diagnostic(lowerer, recv)
+                )
             } else {
-                format!("({params}) -> {res}")
+                format!("{ctx_prefix}({params}) -> {res}")
             }
         }
         ScriptType::Record(fields) | ScriptType::PartialRecord(fields) => {

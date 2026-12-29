@@ -247,7 +247,7 @@ struct Facts {
     symbols: BTreeSet<String>,
     dynamic: BTreeSet<String>,
     values: BTreeMap<String, ValueSet>,
-    calls: Vec<(String, Vec<ValueSet>)>,
+    calls: Vec<(String, Vec<(Option<String>, ValueSet)>)>,
     returns: ValueSet,
 }
 impl Facts {
@@ -992,7 +992,7 @@ fn value_flow(
     mod_by_path: &BTreeMap<String, String>,
 ) -> BTreeMap<String, ValueSet> {
     let mut values = BTreeMap::<String, ValueSet>::new();
-    let mut functions = BTreeMap::<String, Vec<String>>::new();
+    let mut functions = BTreeMap::<String, (Vec<String>, Vec<String>)>::new();
     let mut calls = Vec::new();
     let empty_ctx = ModuleContext::default();
     for (path, program) in programs {
@@ -1004,14 +1004,17 @@ fn value_flow(
             if let Stmt::Function {
                 name,
                 exported,
+                context_parameters,
                 parameters,
                 return_type,
                 body,
                 ..
             } = stmt
             {
+                let ctx_names: Vec<String> =
+                    context_parameters.iter().map(|p| p.name.clone()).collect();
                 let param_names: Vec<String> = parameters.iter().map(|p| p.name.clone()).collect();
-                functions.insert(name.clone(), param_names.clone());
+                functions.insert(name.clone(), (ctx_names.clone(), param_names.clone()));
                 if let Some(tail) = body.tail_expression()
                     && (return_type.is_some() || !matches!(tail.kind, ExprKind::If { .. }))
                 {
@@ -1025,7 +1028,7 @@ fn value_flow(
                     && let Some(m) = mod_name
                 {
                     let qual = format!("{m}::{name}");
-                    functions.insert(qual.clone(), param_names);
+                    functions.insert(qual.clone(), (ctx_names, param_names));
                     values
                         .entry(format!("return:{qual}"))
                         .or_default()
@@ -1045,9 +1048,19 @@ fn value_flow(
         }
     }
     for (name, arguments) in calls {
-        if let Some(parameters) = functions.get(&name) {
-            for (parameter, value) in parameters.iter().zip(arguments) {
-                values.entry(parameter.clone()).or_default().merge(&value);
+        if let Some((ctx_params, parameters)) = functions.get(&name) {
+            let mut pos_idx = 0usize;
+            for (label, value) in arguments {
+                if let Some(label) = label {
+                    if ctx_params.iter().any(|p| p == &label)
+                        || parameters.iter().any(|p| p == &label)
+                    {
+                        values.entry(label).or_default().merge(&value);
+                    }
+                } else if let Some(parameter) = parameters.get(pos_idx) {
+                    values.entry(parameter.clone()).or_default().merge(&value);
+                    pos_idx += 1;
+                }
             }
         }
     }
@@ -1263,7 +1276,9 @@ fn expr_with_receiver(value: &Expr, ctx: &ModuleContext, out: &mut Facts, deferr
                 for (method, call_name, args, trailing) in methods {
                     out.calls.push((
                         call_name,
-                        args.iter().map(|a| value_set(&a.value, ctx)).collect(),
+                        args.iter()
+                            .map(|a| (a.label.clone(), value_set(&a.value, ctx)))
+                            .collect(),
                     ));
                     match method {
                         "pose" => {
@@ -1341,7 +1356,10 @@ fn expr_with_receiver(value: &Expr, ctx: &ModuleContext, out: &mut Facts, deferr
             }
             out.calls.push((
                 name.clone(),
-                arguments.iter().map(|a| value_set(&a.value, ctx)).collect(),
+                arguments
+                    .iter()
+                    .map(|a| (a.label.clone(), value_set(&a.value, ctx)))
+                    .collect(),
             ));
             let member = match &callee.kind {
                 ExprKind::Member { name, .. } | ExprKind::SafeMember { name, .. } => Some(name.as_str()),
@@ -1829,6 +1847,39 @@ mod tests {
         assert!(
             !conservative.contains("texture:known") && !conservative.contains("texture:mixed.0"),
             "known sibling should not be poisoned: {conservative:?}"
+        );
+    }
+
+    #[test]
+    fn r2_p2_08_explicit_context_override_propagates_static_asset_bindings() {
+        let mut docs = BTreeMap::new();
+        docs.insert(
+            "alice.texture.hson".into(),
+            ".{ name: \"alice\", image: \"alice.png\" }".into(),
+        );
+        docs.insert(
+            "scripts/ctx_asset.hks".into(),
+            r#"
+            @:context(pic: String)
+            fn draw() {
+                image(pic)
+            }
+            draw(pic: "alice")
+            "#
+            .into(),
+        );
+        let manifest = analyze(&docs).expect("analyze explicit context override");
+        assert!(
+            manifest
+                .scripts
+                .get("scripts/ctx_asset.hks")
+                .is_some_and(|assets| assets.contains("alice.png")),
+            "expected alice.png in scripts/ctx_asset.hks from explicit context override, got: {manifest:?}"
+        );
+        assert!(
+            manifest.conservative.is_empty(),
+            "expected no conservative fallback for resolved context override, got: {:?}",
+            manifest.conservative
         );
     }
 }

@@ -202,11 +202,11 @@ let n: Int = bad(false)
 
 #[test]
 fn p0_03_bytecode_version_bumped_and_rejects_v31() {
-    assert_eq!(BYTECODE_VERSION, 32);
+    assert_eq!(BYTECODE_VERSION, 33);
     let manifest = BuiltinManifest::new(Vec::<(String, BuiltinId)>::new());
     let mut code = compile_with_manifest(&parse_program("let s = \"hello\"").unwrap(), 1, &manifest)
         .expect("compile");
-    assert_eq!(code.version, 32);
+    assert_eq!(code.version, 33);
     code.version = 31;
     let err = Vm::new(code).expect_err("v31 bytecode must be rejected");
     let msg = format!("{err:?}");
@@ -402,7 +402,7 @@ observe(answer)
 }
 
 #[test]
-fn p1_05_imported_and_static_context_functions_cannot_escape_as_values() {
+fn p1_05_imported_and_static_context_functions_preserve_context_types_as_values() {
     let manifest = base_registry().manifest();
     let lib_src = r#"
 @:context(n: Int)
@@ -415,7 +415,7 @@ extend S {
 }
 "#;
 
-    // Imported bare identifier.
+    // Imported and static `@:context` functions cannot drop their context requirement to plain `() -> Int` or `Function`.
     let errs1 = project_errors(
         vec![
             ScriptSource {
@@ -427,7 +427,7 @@ extend S {
                 path: "main.hks".into(),
                 source: r#"
 let .{ current } = @lib
-let p = current
+let p: () -> Int = current
 "#
                 .into(),
                 namespace: None,
@@ -436,13 +436,10 @@ let p = current
         &manifest,
     );
     assert!(
-        errs1
-            .iter()
-            .any(|e| e.contains("a `@:context` function must be called directly")),
-        "expected direct-call error for imported @:context fn, got: {errs1:?}"
+        errs1.iter().any(|e| e.contains("expected")),
+        "expected type mismatch when dropping context from imported @:context fn, got: {errs1:?}"
     );
 
-    // Local static @:context method.
     let errs2 = errors(
         r#"
 struct S {}
@@ -450,15 +447,57 @@ extend S {
     @:context(n: Int)
     fn stat() -> Int { n }
 }
-let p = S.stat
+let p: () -> Int = S.stat
 "#,
     );
     assert!(
-        errs2
-            .iter()
-            .any(|e| e.contains("a `@:context` function must be called directly")),
-        "expected direct-call error for static @:context method, got: {errs2:?}"
+        errs2.iter().any(|e| e.contains("expected")),
+        "expected type mismatch when dropping context from static @:context method, got: {errs2:?}"
     );
+
+    // Calling a first-class imported or static `@:context` value outside `withContext` is still rejected.
+    let errs3 = errors(
+        r#"
+struct S {}
+extend S {
+    @:context(n: Int)
+    fn stat() -> Int { n }
+}
+let p = S.stat
+p()
+"#,
+    );
+    assert!(
+        errs3.iter().any(|e| e.contains("missing required context")),
+        "expected missing context when invoking first-class static @:context method, got: {errs3:?}"
+    );
+
+    // Inside a matching `withContext`, first-class imported & static `@:context` callables execute soundly.
+    let out = run_project(
+        vec![
+            ScriptSource {
+                path: "lib.hks".into(),
+                source: lib_src.into(),
+                namespace: Some("lib".into()),
+            },
+            ScriptSource {
+                path: "main.hks".into(),
+                source: r#"
+let .{ current, S } = @lib
+let p: @:context(Int) () -> Int = current
+let q = S.stat
+withContext(42) {
+    observe(p())
+    observe(q())
+}
+"#
+                .into(),
+                namespace: None,
+            },
+        ],
+        &base_registry(),
+    );
+    assert_eq!(out, vec![Value::Int(42), Value::Int(42)]);
 }
 
 #[test]
@@ -831,4 +870,949 @@ fn bad<F: Callable<(Int,)>>(f: F) {
         errs.iter().any(|e| e.contains("(Int,)")),
         "expected `(Int,)` in diagnostic, got: {errs:?}"
     );
+}
+
+// ============================================================================
+// Round 2 Astra High Remediation Regressions (R2-P0-01..03, R2-P1-01..07, R2-P2)
+// ============================================================================
+
+#[test]
+fn r2_p0_01_populated_optional_any_cannot_forge_callable_or_other_optionals() {
+    // Reproducer: populated Any? must NEVER implicitly coerce to arbitrary T? or callable T?.
+    let errs = errors(
+        r#"
+@:context(n: Int)
+fn current() -> Int { n }
+
+let box: Any? = current
+let p: ((Int) -> String)? = box
+let wrong: String = p!(7)
+"#,
+    );
+    assert!(
+        !errs.is_empty(),
+        "populated Any? must not coerce to ((Int) -> String)?"
+    );
+
+    // Populated Any? must not coerce to unrelated scalar optional either.
+    let scalar_errs = errors(
+        r#"
+let box: Any? = 42
+let s: String? = box
+"#,
+    );
+    assert!(
+        !scalar_errs.is_empty(),
+        "populated Any? must not coerce to String?"
+    );
+
+    // Nested container: List<Any?> must not coerce to List<((Int) -> String)?>.
+    let list_errs = errors(
+        r#"
+@:context(n: Int)
+fn current() -> Int { n }
+
+let xs: List<Any?> = [current]
+let ys: List<((Int) -> String)?> = xs
+"#,
+    );
+    assert!(
+        !list_errs.is_empty(),
+        "List<Any?> must not coerce to List<((Int) -> String)?>"
+    );
+
+    // Positive cases: untyped null, .none, Never?, and explicit checked runtime cast all work safely.
+    let out = run(
+        r#"
+@:context(n: Int)
+fn current() -> Int { n }
+
+let p: ((Int) -> String)? = null
+let q: Int? = .none
+let empty: Never? = null
+let fromNever: Int? = empty
+let joined = if false { null } else { 7 }
+let box: Any? = current
+let narrowed = box as? (Int) -> String
+observe(p == null)
+observe(q == null)
+observe(fromNever == null)
+observe(joined ?: 0)
+observe(narrowed == null)
+"#,
+    );
+    assert_eq!(
+        out,
+        vec![
+            Value::Bool(true),
+            Value::Bool(true),
+            Value::Bool(true),
+            Value::Int(7),
+            Value::Bool(true),
+        ]
+    );
+}
+
+#[test]
+fn r2_p0_02_runtime_casts_and_type_tests_cannot_erase_context_requirements() {
+    // 1. Direct forced cast to Function must fail at runtime.
+    let err = run_project_result(
+        vec![ScriptSource {
+            path: "main.hks".into(),
+            namespace: None,
+            source: r#"
+@:context(n: Int)
+fn current() -> Int { n }
+let f = current as! Function
+let _ = f(7)
+"#
+            .into(),
+        }],
+        &base_registry(),
+    )
+    .expect_err("context-bearing function must not cast to Function");
+    assert!(err.contains("CastFailed"), "expected CastFailed, got: {err}");
+
+    // 2. Through Any -> Function / (Int) -> Int / wrong context / wrong return / container / optional.
+    let out = run(
+        r#"
+@:context(n: Int)
+fn current() -> Int { n }
+
+struct S {}
+extend S {
+    @:context(n: Int)
+    fn staticCurrent() -> Int { n }
+}
+
+fn plain(x: Int) -> Int { x + 1 }
+
+let lam: @:context(Int) () -> Int = { current() * 2 }
+
+let a1: Any = current
+let a2: Any = S.staticCurrent
+let a3: Any = lam
+let aPlain: Any = plain
+
+observe(a1 is Function)
+observe((a1 as? Function) == null)
+observe((a1 as? (Int) -> Int) == null)
+observe((a1 as? @:context(String) () -> Int) == null)
+observe((a1 as? @:context(Int) () -> String) == null)
+
+let restored = a1 as! @:context(Int) () -> Int
+observe(withContext(11) { restored() })
+
+observe(a2 is Function)
+observe((a2 as? Function) == null)
+observe((a2 as? (Int) -> Int) == null)
+
+observe(a3 is Function)
+observe((a3 as? Function) == null)
+observe((a3 as? (Int) -> Int) == null)
+let restoredLam = a3 as! @:context(Int) () -> Int
+observe(withContext(9) { restoredLam() })
+
+let xs: List<Any> = [current]
+observe((xs as? List<Function>) == null)
+
+let optBox: Any? = current
+observe((optBox as? Function) == null)
+
+// Context-free functions still pass Function and exact callable casts.
+observe(aPlain is Function)
+let pFn = aPlain as! (Int) -> Int
+observe(pFn(41))
+observe((aPlain as? (String) -> Int) == null)
+"#,
+    );
+    assert_eq!(
+        out,
+        vec![
+            Value::Bool(false),
+            Value::Bool(true),
+            Value::Bool(true),
+            Value::Bool(true),
+            Value::Bool(true),
+            Value::Int(11),
+            Value::Bool(false),
+            Value::Bool(true),
+            Value::Bool(true),
+            Value::Bool(false),
+            Value::Bool(true),
+            Value::Bool(true),
+            Value::Int(18),
+            Value::Bool(true),
+            Value::Bool(true),
+            Value::Bool(true),
+            Value::Int(42),
+            Value::Bool(true),
+        ]
+    );
+
+    // 3. Cross-module imported, qualified, static, and Any-erased contextual callables.
+    let lib = r#"
+@:context(n: Int)
+global fn current() -> Int { n }
+
+global struct S {}
+extend S {
+    @:context(n: Int)
+    global fn stat() -> Int { n }
+}
+
+global fn erased() -> Any { current }
+global fn erasedLam() -> Any {
+    let f: @:context(Int) () -> Int = { current() + 5 }
+    f
+}
+"#;
+    let main = r#"
+let .{ current, S, erased, erasedLam } = @lib
+let m = @lib
+
+let aImp: Any = current
+let aQual: Any = m.current
+let aStat: Any = S.stat
+let aErased = erased()
+let aLam = erasedLam()
+
+observe((aImp as? Function) == null)
+observe((aQual as? Function) == null)
+observe((aStat as? Function) == null)
+observe((aErased as? Function) == null)
+observe((aLam as? Function) == null)
+observe((aErased as? (Int) -> Int) == null)
+observe((aLam as? (Int) -> Int) == null)
+observe(aErased is Function)
+observe(aLam is Function)
+
+let ok1 = aErased as! @:context(Int) () -> Int
+let ok2 = aLam as! @:context(Int) () -> Int
+observe(withContext(20) { ok1() + ok2() })
+"#;
+    let cross_out = run_project(
+        vec![
+            ScriptSource {
+                path: "lib.hks".into(),
+                namespace: Some("lib".into()),
+                source: lib.into(),
+            },
+            ScriptSource {
+                path: "main.hks".into(),
+                namespace: None,
+                source: main.into(),
+            },
+        ],
+        &base_registry(),
+    );
+    assert_eq!(
+        cross_out,
+        vec![
+            Value::Bool(true),
+            Value::Bool(true),
+            Value::Bool(true),
+            Value::Bool(true),
+            Value::Bool(true),
+            Value::Bool(true),
+            Value::Bool(true),
+            Value::Bool(false),
+            Value::Bool(false),
+            Value::Int(45),
+        ]
+    );
+}
+
+#[test]
+fn r2_p0_03_forwarded_associated_types_still_validate_arguments() {
+    // Explicit forwarding with bad scalar argument.
+    let explicit_errs = errors(
+        r#"
+fn useIt<F: Callable<()>>(f: F, x: F.Output) -> F.Output { x }
+fn bad<G: Callable<()>>(g: G) -> G.Output {
+    useIt<G>(g, "oops")
+}
+"#,
+    );
+    assert!(
+        !explicit_errs.is_empty(),
+        "forwarded associated type must not skip argument validation (explicit)"
+    );
+
+    // Inferred forwarding with bad scalar argument.
+    let inferred_errs = errors(
+        r#"
+fn useIt<F: Callable<()>>(f: F, x: F.Output) -> F.Output { x }
+fn bad<G: Callable<()>>(g: G) -> G.Output {
+    useIt(g, "oops")
+}
+"#,
+    );
+    assert!(
+        !inferred_errs.is_empty(),
+        "forwarded associated type must not skip argument validation (inferred)"
+    );
+
+    // Same-name generic parameter forwarding with bad argument.
+    let same_name_errs = errors(
+        r#"
+fn useIt<F: Callable<()>>(f: F, x: F.Output) -> F.Output { x }
+fn bad<F: Callable<()>>(f: F) -> F.Output {
+    useIt<F>(f, "oops")
+}
+"#,
+    );
+    assert!(
+        !same_name_errs.is_empty(),
+        "same-name forwarded associated type must still validate arguments"
+    );
+
+    // Composite tuple & callable arguments containing forwarded associated types.
+    let composite_errs = errors(
+        r#"
+fn usePair<F: Callable<()>>(f: F, pair: (F.Output, Int)) -> F.Output { pair.0 }
+fn badPair<G: Callable<()>>(g: G) -> G.Output {
+    usePair<G>(g, ("oops", 1))
+}
+"#,
+    );
+    assert!(
+        !composite_errs.is_empty(),
+        "composite tuple with forwarded associated type must be validated"
+    );
+
+    let callable_errs = errors(
+        r#"
+fn useCb<F: Callable<()>>(f: F, cb: () -> F.Output) -> F.Output { cb() }
+fn badCb<G: Callable<()>>(g: G) -> G.Output {
+    useCb<G>(g, { "oops" })
+}
+"#,
+    );
+    assert!(
+        !callable_errs.is_empty(),
+        "callable argument with forwarded associated type must be validated"
+    );
+
+    // Valid explicit and inferred forwarding continue to compile and run cleanly.
+    let out = run(
+        r#"
+fn useIt<F: Callable<()>>(f: F, x: F.Output) -> F.Output { x }
+fn goodExplicit<G: Callable<()>>(g: G, x: G.Output) -> G.Output { useIt<G>(g, x) }
+fn goodInferred<G: Callable<()>>(g: G, x: G.Output) -> G.Output { useIt(g, x) }
+fn goodSameName<F: Callable<()>>(f: F, x: F.Output) -> F.Output { useIt(f, x) }
+fn one() -> Int { 1 }
+observe(goodExplicit(one, 10))
+observe(goodInferred(one, 20))
+observe(goodSameName(one, 30))
+"#,
+    );
+    assert_eq!(out, vec![Value::Int(10), Value::Int(20), Value::Int(30)]);
+}
+
+#[test]
+fn r2_p1_01_mir_terminating_inline_with_context_in_short_circuit_while_and_dynamic_callee() {
+    let out = run(
+        r#"
+fn scAnd(flag: Bool) -> Bool {
+    flag && (withContext(0) { return true })
+}
+
+fn scOr(flag: Bool) -> Bool {
+    flag || (withContext(0) { return false })
+}
+
+fn whileCond() -> Int {
+    while (withContext(0) { return 42 }) {
+        observe(999)
+    }
+    0
+}
+
+fn dynCallee() -> Int {
+    let f: () -> Int = withContext(0) { return 77 }
+    f()
+}
+
+fn dynCalleeInline() -> Int {
+    (withContext(0) { return 88 } as () -> Int)()
+}
+
+observe(scAnd(false))
+observe(scAnd(true))
+observe(scOr(true))
+observe(scOr(false))
+observe(whileCond())
+observe(dynCallee())
+observe(dynCalleeInline())
+"#,
+    );
+    assert_eq!(
+        out,
+        vec![
+            Value::Bool(false),
+            Value::Bool(true),
+            Value::Bool(true),
+            Value::Bool(false),
+            Value::Int(42),
+            Value::Int(77),
+            Value::Int(88),
+        ]
+    );
+}
+
+#[test]
+fn r2_p1_02_explicit_context_overrides_preserve_source_evaluation_order() {
+    let out = run(
+        r#"
+fn mark(x: Int) -> Int {
+    observe(x)
+    x
+}
+
+fn markStr(s: String) -> String {
+    observe(s)
+    s
+}
+
+@:context(n: Int)
+fn f(x: Int) -> Int { n * 10 + x }
+
+@:context(a: Int, b: String)
+fn g(x: Int) -> String { f"{a}:{b}:{x}" }
+
+struct R { tag: Int }
+extend R {
+    @:context(n: Int)
+    fn m(self, x: Int) -> Int { self.tag * 100 + n * 10 + x }
+}
+fn makeR() -> R {
+    observe(10)
+    R.{ tag: 1 }
+}
+
+let r1 = f(mark(1), n: mark(2))
+let r2 = g(mark(3), b: markStr("b"), a: mark(5))
+let r3 = makeR().m(mark(20), n: mark(30))
+observe(r1)
+observe(r2)
+observe(r3)
+"#,
+    );
+    assert_eq!(
+        out,
+        vec![
+            Value::Int(1),
+            Value::Int(2),
+            Value::Int(3),
+            Value::String("b".into()),
+            Value::Int(5),
+            Value::Int(10),
+            Value::Int(20),
+            Value::Int(30),
+            Value::Int(21),
+            Value::String("5:b:3".into()),
+            Value::Int(420),
+        ]
+    );
+}
+
+#[test]
+fn r2_p1_03_context_permutation_uses_exact_first_bipartite_and_rejects_ambiguity() {
+    let out = run(
+        r#"
+@:context(a: Any, i: Int)
+fn f() -> Int { i }
+
+let g: @:context(Int, Any) () -> Int = f
+let anyVal: Any = "hi"
+observe(withContext(42, anyVal) { g() })
+
+@:context(i: Int, s: String)
+fn show() -> Int { i }
+
+fn pick<T>(cb: @:context(T, Int) () -> Int) -> T? { null }
+let picked: String? = pick(show)
+observe(picked == null)
+"#,
+    );
+    assert_eq!(out, vec![Value::Int(42), Value::Bool(true)]);
+
+    // Ambiguous overlapping context REORDERING (identity does not match; after exact Bool,
+    // remaining {Any, Int | String} vs {Int, String} admits two distinct valid permutations)
+    // must be rejected rather than silently picking an arbitrary swap.
+    let amb_errs = errors(
+        r#"
+@:context(flag: Bool, a: Any, b: Int | String)
+fn amb() -> Int { 1 }
+let g: @:context(Int, String, Bool) () -> Int = amb
+"#,
+    );
+    assert!(
+        !amb_errs.is_empty(),
+        "ambiguous overlapping context permutation must be rejected"
+    );
+}
+
+#[test]
+fn r2_p1_04_receiver_and_ordinary_callable_signatures_invalidate_incremental_cache() {
+    let manifest = BuiltinManifest::new(Vec::<(String, BuiltinId)>::new());
+    let mut cache = hiraku_script::project::IncrementalProjectCache::new();
+
+    let v1 = vec![
+        ScriptSource {
+            path: "lib.hks".into(),
+            namespace: Some("lib".into()),
+            source: "global fn take(f: @:context(String) Int.() -> Int) {}".into(),
+        },
+        ScriptSource {
+            path: "main.hks".into(),
+            namespace: None,
+            source: r#"
+let .{ take } = @lib
+let f: @:context(String) Int.() -> Int = { self + 1 }
+take(f)
+"#
+            .into(),
+        },
+    ];
+    hiraku_script::project::compile_project_incremental(v1, &manifest, &mut cache)
+        .expect("v1 compiles cleanly");
+
+    // Change exported signature from receiver callable to ordinary callable with same types.
+    let v2 = vec![
+        ScriptSource {
+            path: "lib.hks".into(),
+            namespace: Some("lib".into()),
+            source: "global fn take(f: @:context(String) (Int) -> Int) {}".into(),
+        },
+        ScriptSource {
+            path: "main.hks".into(),
+            namespace: None,
+            source: r#"
+let .{ take } = @lib
+let f: @:context(String) Int.() -> Int = { self + 1 }
+take(f)
+"#
+            .into(),
+        },
+    ];
+    let err = hiraku_script::project::compile_project_incremental(v2, &manifest, &mut cache)
+        .expect_err("changing receiver callable to ordinary callable must invalidate main.hks and fail typecheck");
+    assert!(
+        err.iter().any(|e| e.path == "main.hks"),
+        "expected main.hks to be recompiled and fail, got: {err:?}"
+    );
+}
+
+#[test]
+fn r2_p1_05_callable_positional_binary_serde_and_const_value_legacy_ordinals() {
+    use hiraku_script::call_binding::ConstValue;
+    use hiraku_script::SymbolId;
+    use serde::{Deserialize, Serialize};
+
+    // All 4 combinations of (contexts empty/non-empty) x (receiver None/Some) must round-trip
+    // through BOTH BHSON (non-human-readable binary) and HSON (human-readable).
+    let combos = [
+        ScriptType::Callable {
+            contexts: vec![],
+            receiver: None,
+            parameters: vec![ScriptType::Int],
+            result: Box::new(ScriptType::String),
+        },
+        ScriptType::Callable {
+            contexts: vec![ScriptType::Bool],
+            receiver: None,
+            parameters: vec![ScriptType::Int],
+            result: Box::new(ScriptType::String),
+        },
+        ScriptType::Callable {
+            contexts: vec![],
+            receiver: Some(Box::new(ScriptType::Float)),
+            parameters: vec![ScriptType::Int],
+            result: Box::new(ScriptType::String),
+        },
+        ScriptType::Callable {
+            contexts: vec![ScriptType::Bool, ScriptType::Named(SymbolId(2))],
+            receiver: Some(Box::new(ScriptType::Float)),
+            parameters: vec![ScriptType::Int],
+            result: Box::new(ScriptType::String),
+        },
+    ];
+    for ty in &combos {
+        let bin = hiraku_script::bhson::to_vec(ty).expect("bhson encode");
+        let decoded_bin: ScriptType = hiraku_script::bhson::from_slice(&bin).expect("bhson decode");
+        assert_eq!(&decoded_bin, ty);
+
+        let text = hiraku_script::hson::to_value(ty).expect("hson encode");
+        let decoded_text: ScriptType =
+            hiraku_script::hson::from_value(text).expect("hson decode");
+        assert_eq!(&decoded_text, ty);
+    }
+
+    // Minimal positional-only serde check: serialize_struct_variant must emit all 4 fields in order
+    // (contexts, Option<receiver>, parameters, result) when is_human_readable() == false.
+    struct FieldCountProbe {
+        fields: Vec<(&'static str, bool)>,
+    }
+    impl serde::ser::SerializeStructVariant for &mut FieldCountProbe {
+        type Ok = ();
+        type Error = serde::de::value::Error;
+        fn serialize_field<T: ?Sized + Serialize>(
+            &mut self,
+            key: &'static str,
+            _value: &T,
+        ) -> Result<(), Self::Error> {
+            self.fields.push((key, true));
+            Ok(())
+        }
+        fn end(self) -> Result<Self::Ok, Self::Error> {
+            Ok(())
+        }
+    }
+    struct BinaryProbe<'a>(&'a mut FieldCountProbe);
+    impl<'a> serde::Serializer for BinaryProbe<'a> {
+        type Ok = ();
+        type Error = serde::de::value::Error;
+        type SerializeSeq = serde::ser::Impossible<(), Self::Error>;
+        type SerializeTuple = serde::ser::Impossible<(), Self::Error>;
+        type SerializeTupleStruct = serde::ser::Impossible<(), Self::Error>;
+        type SerializeTupleVariant = serde::ser::Impossible<(), Self::Error>;
+        type SerializeMap = serde::ser::Impossible<(), Self::Error>;
+        type SerializeStruct = serde::ser::Impossible<(), Self::Error>;
+        type SerializeStructVariant = &'a mut FieldCountProbe;
+        fn is_human_readable(&self) -> bool {
+            false
+        }
+        fn serialize_struct_variant(
+            self,
+            _name: &'static str,
+            _variant_index: u32,
+            _variant: &'static str,
+            len: usize,
+        ) -> Result<Self::SerializeStructVariant, Self::Error> {
+            assert_eq!(len, 4, "non-human-readable Callable must always emit 4 positional fields");
+            Ok(self.0)
+        }
+        fn serialize_bool(self, _: bool) -> Result<(), Self::Error> { unreachable!() }
+        fn serialize_i8(self, _: i8) -> Result<(), Self::Error> { unreachable!() }
+        fn serialize_i16(self, _: i16) -> Result<(), Self::Error> { unreachable!() }
+        fn serialize_i32(self, _: i32) -> Result<(), Self::Error> { unreachable!() }
+        fn serialize_i64(self, _: i64) -> Result<(), Self::Error> { unreachable!() }
+        fn serialize_u8(self, _: u8) -> Result<(), Self::Error> { unreachable!() }
+        fn serialize_u16(self, _: u16) -> Result<(), Self::Error> { unreachable!() }
+        fn serialize_u32(self, _: u32) -> Result<(), Self::Error> { unreachable!() }
+        fn serialize_u64(self, _: u64) -> Result<(), Self::Error> { unreachable!() }
+        fn serialize_f32(self, _: f32) -> Result<(), Self::Error> { unreachable!() }
+        fn serialize_f64(self, _: f64) -> Result<(), Self::Error> { unreachable!() }
+        fn serialize_char(self, _: char) -> Result<(), Self::Error> { unreachable!() }
+        fn serialize_str(self, _: &str) -> Result<(), Self::Error> { unreachable!() }
+        fn serialize_bytes(self, _: &[u8]) -> Result<(), Self::Error> { unreachable!() }
+        fn serialize_none(self) -> Result<(), Self::Error> { unreachable!() }
+        fn serialize_some<T: ?Sized + Serialize>(self, _: &T) -> Result<(), Self::Error> { unreachable!() }
+        fn serialize_unit(self) -> Result<(), Self::Error> { unreachable!() }
+        fn serialize_unit_struct(self, _: &'static str) -> Result<(), Self::Error> { unreachable!() }
+        fn serialize_unit_variant(self, _: &'static str, _: u32, _: &'static str) -> Result<(), Self::Error> { unreachable!() }
+        fn serialize_newtype_struct<T: ?Sized + Serialize>(self, _: &'static str, _: &T) -> Result<(), Self::Error> { unreachable!() }
+        fn serialize_newtype_variant<T: ?Sized + Serialize>(self, _: &'static str, _: u32, _: &'static str, _: &T) -> Result<(), Self::Error> { unreachable!() }
+        fn serialize_seq(self, _: Option<usize>) -> Result<Self::SerializeSeq, Self::Error> { unreachable!() }
+        fn serialize_tuple(self, _: usize) -> Result<Self::SerializeTuple, Self::Error> { unreachable!() }
+        fn serialize_tuple_struct(self, _: &'static str, _: usize) -> Result<Self::SerializeTupleStruct, Self::Error> { unreachable!() }
+        fn serialize_tuple_variant(self, _: &'static str, _: u32, _: &'static str, _: usize) -> Result<Self::SerializeTupleVariant, Self::Error> { unreachable!() }
+        fn serialize_map(self, _: Option<usize>) -> Result<Self::SerializeMap, Self::Error> { unreachable!() }
+        fn serialize_struct(self, _: &'static str, _: usize) -> Result<Self::SerializeStruct, Self::Error> { unreachable!() }
+    }
+    for ty in &combos {
+        let mut probe = FieldCountProbe { fields: Vec::new() };
+        ty.serialize(BinaryProbe(&mut probe)).expect("probe serialize");
+        let names: Vec<&str> = probe.fields.iter().map(|(k, _)| *k).collect();
+        assert_eq!(names, vec!["contexts", "receiver", "parameters", "result"]);
+    }
+
+    // ConstValue legacy ordinal preservation: String MUST remain ordinal 8, EnumUnit ordinal 9,
+    // and retired Percent ordinal 6 MUST be rejected cleanly!
+    struct OrdinalCheck(u32);
+    impl serde::de::EnumAccess<'static> for OrdinalCheck {
+        type Error = serde::de::value::Error;
+        type Variant = Self;
+        fn variant_seed<V: serde::de::DeserializeSeed<'static>>(
+            self,
+            seed: V,
+        ) -> Result<(V::Value, Self::Variant), Self::Error> {
+            let v = seed.deserialize(serde::de::value::U32Deserializer::new(self.0))?;
+            Ok((v, self))
+        }
+    }
+    impl serde::de::VariantAccess<'static> for OrdinalCheck {
+        type Error = serde::de::value::Error;
+        fn unit_variant(self) -> Result<(), Self::Error> { Ok(()) }
+        fn newtype_variant_seed<T: serde::de::DeserializeSeed<'static>>(
+            self,
+            seed: T,
+        ) -> Result<T::Value, Self::Error> {
+            seed.deserialize(serde::de::value::BorrowedStrDeserializer::new("hello"))
+        }
+        fn tuple_variant<V: serde::de::Visitor<'static>>(self, _: usize, _: V) -> Result<V::Value, Self::Error> { unreachable!() }
+        fn struct_variant<V: serde::de::Visitor<'static>>(self, _: &'static [&'static str], _: V) -> Result<V::Value, Self::Error> { unreachable!() }
+    }
+
+    let decoded_str =
+        ConstValue::deserialize(serde::de::value::EnumAccessDeserializer::new(OrdinalCheck(8)))
+            .expect("legacy ordinal 8 must decode as ConstValue::String");
+    assert_eq!(decoded_str, ConstValue::String("hello".into()));
+
+    let decoded_enum =
+        ConstValue::deserialize(serde::de::value::EnumAccessDeserializer::new(OrdinalCheck(9)))
+            .expect("ordinal 9 must decode as ConstValue::EnumUnit");
+    assert_eq!(decoded_enum, ConstValue::EnumUnit("hello".into()));
+
+    let err_percent =
+        ConstValue::deserialize(serde::de::value::EnumAccessDeserializer::new(OrdinalCheck(6)))
+            .expect_err("retired ordinal 6 (Percent) must be rejected");
+    assert!(
+        err_percent.to_string().contains("Percent"),
+        "expected Percent error, got: {err_percent}"
+    );
+}
+
+#[test]
+fn r2_p1_06_and_p2_07_module_effects_tuple_commit_native_with_context_and_override_arity() {
+    let mut registry = base_registry();
+    let pause = registry
+        .register_raw_fn("pause", NativeEffect::Control, |_, _| Ok(Value::Unit))
+        .unwrap();
+    registry
+        .set_signature(
+            pause,
+            FunctionSignature {
+                receiver: None,
+                parameters: vec![],
+                variadic: None,
+                result: ScriptType::Unit,
+                auto_bounds: Vec::new(),
+            },
+        )
+        .unwrap();
+    let fake_with_ctx = registry
+        .register_raw_fn("withContext", NativeEffect::Pure, |_, _| Ok(Value::Unit))
+        .unwrap();
+    registry
+        .set_signature(
+            fake_with_ctx,
+            FunctionSignature {
+                receiver: None,
+                parameters: vec![ScriptType::Int, ScriptType::Function],
+                variadic: None,
+                result: ScriptType::Unit,
+                auto_bounds: Vec::new(),
+            },
+        )
+        .unwrap();
+
+    // R2-P1-06 case 1: @:statementCommit on LetTuple with control effect MUST be rejected in library!
+    let tuple_commit_err = compile_project(
+        vec![ScriptSource {
+            path: "lib.hks".into(),
+            namespace: Some("lib".into()),
+            source: r#"
+@:statementCommit
+fn onPair(p: (Int, Int)) {
+    pause()
+}
+
+let (_, _) = (1, 2)
+"#
+            .into(),
+        }],
+        &registry.manifest(),
+    );
+    assert!(
+        tuple_commit_err.is_err(),
+        "library LetTuple firing a control @:statementCommit hook must be rejected"
+    );
+
+    // R2-P1-06 case 2: native named `withContext` must not blind effect analysis to eager body!
+    let native_wc_err = compile_project(
+        vec![ScriptSource {
+            path: "lib.hks".into(),
+            namespace: Some("lib".into()),
+            source: r#"
+withContext(1) {
+    pause()
+}
+"#
+            .into(),
+        }],
+        &registry.manifest(),
+    );
+    assert!(
+        native_wc_err.is_err(),
+        "eager withContext body calling pause() must be rejected even when a pure native named withContext exists"
+    );
+
+    // R2-P2-07: context override on trailing-callable pure initializer must NOT be rejected as unknown indirect call!
+    let override_ok = compile_project(
+        vec![ScriptSource {
+            path: "lib.hks".into(),
+            namespace: Some("lib".into()),
+            source: r#"
+@:context(n: Int)
+fn ignore(cb: () -> Unit) {}
+
+ignore(n: 1) {}
+"#
+            .into(),
+        }],
+        &registry.manifest(),
+    );
+    assert!(
+        override_ok.is_ok(),
+        "pure library initializer with context override and trailing callable must succeed: {:?}",
+        override_ok.err()
+    );
+}
+
+#[test]
+fn r2_p1_07_duplicate_alias_equivalent_imported_and_local_protocol_conformances_rejected() {
+    let manifest = BuiltinManifest::new(Vec::<(String, BuiltinId)>::new());
+
+    // Local + imported duplicate via type alias (unused!).
+    let res = compile_project(
+        vec![
+            ScriptSource {
+                path: "lib.hks".into(),
+                namespace: Some("lib".into()),
+                source: r#"
+global struct D {}
+
+extend D: Callable<(Int,)> {
+    type Output = Int
+    global fn call(self, args: (Int,)) -> Int { 1 }
+}
+"#
+                .into(),
+            },
+            ScriptSource {
+                path: "main.hks".into(),
+                namespace: None,
+                source: r#"
+let .{ D } = @lib
+type N = Int
+
+extend D: Callable<(N,)> {
+    type Output = Int
+    fn call(self, args: (N,)) -> Int { 2 }
+}
+"#
+                .into(),
+            },
+        ],
+        &manifest,
+    );
+    assert!(
+        res.is_err(),
+        "duplicate alias-equivalent local + imported protocol conformance must be rejected"
+    );
+
+    // Two different imported libraries providing alias-equivalent conformances for the same type.
+    let two_libs = compile_project(
+        vec![
+            ScriptSource {
+                path: "types.hks".into(),
+                namespace: Some("types".into()),
+                source: "global struct D {}".into(),
+            },
+            ScriptSource {
+                path: "impl_a.hks".into(),
+                namespace: Some("impl_a".into()),
+                source: r#"
+let .{ D } = @types
+global fn markA() -> Int { 1 }
+extend D: Callable<(Int,)> {
+    type Output = Int
+    global fn call(self, args: (Int,)) -> Int { 1 }
+}
+"#
+                .into(),
+            },
+            ScriptSource {
+                path: "impl_b.hks".into(),
+                namespace: Some("impl_b".into()),
+                source: r#"
+let .{ D } = @types
+type N = Int
+global fn markB() -> Int { 2 }
+extend D: Callable<(N,)> {
+    type Output = Int
+    global fn call(self, args: (N,)) -> Int { 2 }
+}
+"#
+                .into(),
+            },
+            ScriptSource {
+                path: "main.hks".into(),
+                namespace: None,
+                source: r#"
+let .{ D } = @types
+let .{ markA } = @impl_a
+let .{ markB } = @impl_b
+let _ = markA() + markB()
+let _d = D.{}
+"#
+                .into(),
+            },
+        ],
+        &manifest,
+    );
+    assert!(
+        two_libs.is_err(),
+        "duplicate alias-equivalent conformances from two imported libraries must be rejected"
+    );
+}
+
+#[test]
+fn r2_p2_01_nested_parenthesized_context_attribute_is_rejected() {
+    let parsed = parse_program(
+        r#"
+let f: @:context(Int) (@:context(String) () -> Int) = { 1 }
+"#,
+    );
+    assert!(
+        parsed.is_err(),
+        "nested parenthesized @:context(...) must be rejected instead of overwriting"
+    );
+}
+
+#[test]
+fn r2_p2_02_callable_never_is_rejected() {
+    let errs = errors(
+        r#"
+struct D {}
+extend D: Callable<Never> {
+    type Output = Int
+    fn call(self, args: Never) -> Int { 1 }
+}
+"#,
+    );
+    assert!(
+        !errs.is_empty(),
+        "extend D: Callable<Never> must be rejected"
+    );
+}
+
+#[test]
+fn r2_p2_03_any_tuple_destructuring_consistent_between_wildcards_and_bindings() {
+    let out = run(
+        r#"
+fn testWildcardAndBinding(v: Any) -> Int {
+    let (_, _) = v
+    let (a, b) = v
+    (a as! Int) + (b as! Int)
+}
+
+let x: (Int, Int)? = (10, 32)
+observe(testWildcardAndBinding(x))
+"#,
+    );
+    assert_eq!(out, vec![Value::Int(42)]);
 }

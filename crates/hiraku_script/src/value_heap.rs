@@ -427,14 +427,22 @@ mod tests {
         let alloc_work_before = heap.total_allocated_work();
         let alloc_bytes_before = heap.total_allocated_bytes();
 
-        assert!(slot_matches_type(int_slot, &heap, &T::Int, &objects).unwrap());
-        assert!(!slot_matches_type(int_slot, &heap, &T::Float, &objects).unwrap());
-        assert!(slot_matches_type(float_slot, &heap, &T::Float, &objects).unwrap());
-        assert!(!slot_matches_type(float_slot, &heap, &T::Int, &objects).unwrap());
-        assert!(slot_matches_type(opt_int_slot, &heap, &T::Int, &objects).unwrap());
-        assert!(!slot_matches_type(opt_int_slot, &heap, &T::String, &objects).unwrap());
+        let resolver = crate::vm::CallableResolver::none();
+        assert!(slot_matches_type(int_slot, &heap, &T::Int, &objects, &resolver).unwrap());
+        assert!(!slot_matches_type(int_slot, &heap, &T::Float, &objects, &resolver).unwrap());
+        assert!(slot_matches_type(float_slot, &heap, &T::Float, &objects, &resolver).unwrap());
+        assert!(!slot_matches_type(float_slot, &heap, &T::Int, &objects, &resolver).unwrap());
+        assert!(slot_matches_type(opt_int_slot, &heap, &T::Int, &objects, &resolver).unwrap());
+        assert!(!slot_matches_type(opt_int_slot, &heap, &T::String, &objects, &resolver).unwrap());
         assert!(
-            slot_matches_type(list_slot, &heap, &T::List(Box::new(T::String)), &objects).unwrap()
+            slot_matches_type(
+                list_slot,
+                &heap,
+                &T::List(Box::new(T::String)),
+                &objects,
+                &resolver,
+            )
+            .unwrap()
         );
         assert!(
             slot_matches_type(
@@ -445,6 +453,7 @@ mod tests {
                     ("b".into(), T::String),
                 ])),
                 &objects,
+                &resolver,
             )
             .unwrap()
         );
@@ -460,7 +469,7 @@ mod tests {
         objects.replace(cyclic_id, cyclic.clone()).unwrap();
         let cyclic_slot = Slot::immediate(&cyclic).unwrap();
         assert_eq!(
-            slot_matches_type(cyclic_slot, &heap, &T::Int, &objects),
+            slot_matches_type(cyclic_slot, &heap, &T::Int, &objects, &resolver),
             Err(crate::VmError::CyclicHostValue)
         );
     }
@@ -990,6 +999,7 @@ pub(crate) fn slot_matches_type(
     heap: &ValueHeap,
     target: &crate::ScriptType,
     objects: &crate::ObjectHeap,
+    resolver: &crate::vm::CallableResolver<'_>,
 ) -> Result<bool, crate::VmError> {
     use crate::ScriptType as T;
     use crate::limits::{MAX_TYPE_WORK, MAX_VALUE_DEPTH};
@@ -1119,10 +1129,24 @@ pub(crate) fn slot_matches_type(
                         cur_slot.tag() == Some(MODULE)
                             || matches!(live_node(cur_heap, cur_slot), Some(Node::Module(_))),
                     ),
-                    T::Function | T::Callable { .. } => results.push(matches!(
-                        live_node(cur_heap, cur_slot),
-                        Some(Node::Function { .. } | Node::Closure(_))
-                    )),
+                    T::Function | T::Callable { .. } => {
+                        let ok = match live_node(cur_heap, cur_slot) {
+                            Some(Node::Function { module, symbol }) => resolver
+                                .resolve(*module, crate::vm::CallableTarget::Function(*symbol))
+                                .is_some_and(|actual| ty.accepts(&actual)),
+                            Some(Node::Closure(closure)) => resolver
+                                .resolve(
+                                    closure.module,
+                                    crate::vm::CallableTarget::Closure {
+                                        region: closure.region,
+                                        type_bindings: &closure.type_bindings,
+                                    },
+                                )
+                                .is_some_and(|actual| ty.accepts(&actual)),
+                            _ => false,
+                        };
+                        results.push(ok);
+                    }
                     T::Tuple => results.push(matches!(
                         live_node(cur_heap, cur_slot),
                         Some(Node::Tuple(_))

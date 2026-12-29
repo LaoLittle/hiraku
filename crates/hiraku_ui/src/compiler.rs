@@ -145,10 +145,11 @@ fn is_property(ty: &ScriptType) -> bool {
             matches!(
                 member,
                 ScriptType::Callable {
+                    contexts,
                     receiver: None,
                     parameters,
                     ..
-                } if parameters.is_empty()
+                } if contexts.is_empty() && parameters.is_empty()
             ) || is_property(member)
         }),
         _ => false,
@@ -162,7 +163,7 @@ fn type_accepts(expected: &ScriptType, actual: &ScriptType) -> bool {
         || matches!(actual, ScriptType::Union(types) if types.iter().all(|actual| type_accepts(expected, actual)))
         || matches!(
             (expected, actual),
-            (ScriptType::Function, ScriptType::Callable { .. })
+            (ScriptType::Function, ScriptType::Callable { contexts, .. }) if contexts.is_empty()
         )
         || matches!(
             (expected, actual),
@@ -187,20 +188,27 @@ fn type_accepts(expected: &ScriptType, actual: &ScriptType) -> bool {
             (expected, actual),
             (
                 ScriptType::Callable {
+                    contexts: expected_contexts,
                     receiver: expected_receiver,
                     parameters: expected,
                     result,
                 },
                 ScriptType::Callable {
+                    contexts: actual_contexts,
                     receiver: actual_receiver,
                     parameters: actual,
                     result: actual_result,
                 },
-            ) if match (expected_receiver, actual_receiver) {
-                (None, None) => true,
-                (Some(expected), Some(actual)) => type_accepts(actual, expected),
-                _ => false,
-            } && expected.len() == actual.len()
+            ) if expected_contexts.len() == actual_contexts.len()
+                && expected_contexts
+                    .iter()
+                    .zip(actual_contexts)
+                    .all(|(expected, actual)| type_accepts(actual, expected))
+                && match (expected_receiver, actual_receiver) {
+                    (None, None) => true,
+                    (Some(expected), Some(actual)) => type_accepts(actual, expected),
+                    _ => false,
+                } && expected.len() == actual.len()
                 && expected
                     .iter()
                     .zip(actual)
@@ -262,14 +270,122 @@ fn type_accepts(expected: &ScriptType, actual: &ScriptType) -> bool {
 fn direct_property_callable_accepts(param_ty: &ScriptType, actual: &ScriptType) -> bool {
     match param_ty {
         ScriptType::Callable {
+            contexts,
             receiver: None,
             parameters,
             result,
-        } if parameters.is_empty() => type_accepts(result, actual),
+        } if contexts.is_empty() && parameters.is_empty() => type_accepts(result, actual),
         ScriptType::Union(types) => types
             .iter()
             .any(|member| direct_property_callable_accepts(member, actual)),
         _ => false,
+    }
+}
+
+fn block_has_escaping_control_flow(block: &HirBlock<'_>, loop_depth: usize) -> bool {
+    block
+        .statements
+        .iter()
+        .any(|stmt| stmt_has_escaping_control_flow(stmt, loop_depth))
+}
+
+fn stmt_has_escaping_control_flow(stmt: &HirStmt<'_>, loop_depth: usize) -> bool {
+    match stmt.kind {
+        S::Return(_) => true,
+        S::Break | S::Continue => loop_depth == 0,
+        S::Expr(expr) => expr_has_escaping_control_flow_at(expr, loop_depth),
+        S::Let { value, commit, .. } => {
+            expr_has_escaping_control_flow_at(value, loop_depth)
+                || commit.is_some_and(|c| expr_has_escaping_control_flow_at(c, loop_depth))
+        }
+        S::Global { value, commit, .. } => {
+            value.is_some_and(|v| expr_has_escaping_control_flow_at(v, loop_depth))
+                || commit.is_some_and(|c| expr_has_escaping_control_flow_at(c, loop_depth))
+        }
+        S::Assign { value, .. } => expr_has_escaping_control_flow_at(value, loop_depth),
+        S::If {
+            condition,
+            then_block,
+            else_block,
+        } => {
+            expr_has_escaping_control_flow_at(condition, loop_depth)
+                || block_has_escaping_control_flow(then_block, loop_depth)
+                || else_block.is_some_and(|b| block_has_escaping_control_flow(b, loop_depth))
+        }
+        S::While { condition, body } => {
+            expr_has_escaping_control_flow_at(condition, loop_depth)
+                || block_has_escaping_control_flow(body, loop_depth + 1)
+        }
+    }
+}
+
+fn expr_has_escaping_control_flow_at(expr: &HirExpr<'_>, loop_depth: usize) -> bool {
+    match expr.kind {
+        // Nested closures establish their own return target and cannot break/continue outer loops.
+        E::Lambda { .. } | E::Block(_) => false,
+        E::Literal(_)
+        | E::Local(_)
+        | E::Global(_)
+        | E::Function(_)
+        | E::Builtin(_)
+        | E::Selector(_)
+        | E::Symbol(_)
+        | E::Unresolved(_) => false,
+        E::If {
+            condition,
+            then_block,
+            else_block,
+        } => {
+            expr_has_escaping_control_flow_at(condition, loop_depth)
+                || block_has_escaping_control_flow(then_block, loop_depth)
+                || block_has_escaping_control_flow(else_block, loop_depth)
+        }
+        E::When { value, arms, .. } => {
+            expr_has_escaping_control_flow_at(value, loop_depth)
+                || arms
+                    .iter()
+                    .any(|arm| block_has_escaping_control_flow(arm.body, loop_depth))
+        }
+        E::Intrinsic { argument, .. }
+        | E::GuardNever(argument)
+        | E::UnaryMinus(argument)
+        | E::NonNull(argument)
+        | E::OptionalSome(argument)
+        | E::Member {
+            object: argument, ..
+        }
+        | E::TupleIndex {
+            object: argument, ..
+        }
+        | E::Cast {
+            value: argument, ..
+        } => expr_has_escaping_control_flow_at(argument, loop_depth),
+        E::AutoOp { value, .. } => {
+            value.is_some_and(|v| expr_has_escaping_control_flow_at(v, loop_depth))
+        }
+        E::Call {
+            callee, arguments, ..
+        } => {
+            expr_has_escaping_control_flow_at(callee, loop_depth)
+                || arguments
+                    .iter()
+                    .any(|arg| expr_has_escaping_control_flow_at(arg.value, loop_depth))
+        }
+        E::TextTemplate { captures, .. } => captures
+            .iter()
+            .any(|(_, v)| expr_has_escaping_control_flow_at(v, loop_depth)),
+        E::Tuple(items) | E::List(items) | E::JoinStrings(items) | E::Variant { values: items, .. } => {
+            items
+                .iter()
+                .any(|item| expr_has_escaping_control_flow_at(item, loop_depth))
+        }
+        E::Map { fields, .. } => fields
+            .iter()
+            .any(|(_, v)| expr_has_escaping_control_flow_at(v, loop_depth)),
+        E::Binary { left, right, .. } => {
+            expr_has_escaping_control_flow_at(left, loop_depth)
+                || expr_has_escaping_control_flow_at(right, loop_depth)
+        }
     }
 }
 
@@ -283,6 +399,7 @@ fn should_lift_property_expr<'h>(
         ty,
         ScriptType::Callable { .. } | ScriptType::Function | ScriptType::Never
     ) && !matches!(expr.kind, E::Literal(_) | E::TextTemplate { .. })
+        && !expr_has_escaping_control_flow_at(expr, 0)
         && direct_property_callable_accepts(param_ty, ty)
 }
 
@@ -455,6 +572,7 @@ impl<'h> Lower<'_, 'h> {
                 .expect("property result")
                 .clone();
             let ty = self.program.types.intern(ScriptType::Callable {
+                contexts: Vec::new(),
                 receiver: None,
                 parameters: vec![],
                 result: Box::new(result),
@@ -883,5 +1001,43 @@ impl<'h> Lower<'_, 'h> {
             self.handler_depth -= 1;
         }
         self.arena.alloc(HirExpr { kind, ..*expr })
+    }
+}
+
+#[cfg(test)]
+mod context_callable_tests {
+    use super::*;
+
+    #[test]
+    fn context_bearing_callables_are_never_properties_or_plain_functions() {
+        let ctx_fn = ScriptType::Callable {
+            contexts: vec![ScriptType::String],
+            receiver: None,
+            parameters: Vec::new(),
+            result: Box::new(ScriptType::Int),
+        };
+        let plain_fn = ScriptType::Callable {
+            contexts: Vec::new(),
+            receiver: None,
+            parameters: Vec::new(),
+            result: Box::new(ScriptType::Int),
+        };
+        let ctx_union = ScriptType::Union(vec![ScriptType::Int, ctx_fn.clone()]);
+        let plain_union = ScriptType::Union(vec![ScriptType::Int, plain_fn.clone()]);
+
+        assert!(is_property(&plain_union));
+        assert!(!is_property(&ctx_union));
+        assert!(!is_property(&ctx_fn));
+
+        assert!(direct_property_callable_accepts(&plain_fn, &ScriptType::Int));
+        assert!(direct_property_callable_accepts(&plain_union, &ScriptType::Int));
+        assert!(!direct_property_callable_accepts(&ctx_fn, &ScriptType::Int));
+        assert!(!direct_property_callable_accepts(&ctx_union, &ScriptType::Int));
+
+        assert!(type_accepts(&ScriptType::Function, &plain_fn));
+        assert!(!type_accepts(&ScriptType::Function, &ctx_fn));
+        assert!(!type_accepts(&plain_fn, &ctx_fn));
+        assert!(!type_accepts(&ctx_fn, &plain_fn));
+        assert!(type_accepts(&ctx_fn, &ctx_fn));
     }
 }

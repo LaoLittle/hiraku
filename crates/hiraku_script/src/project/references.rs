@@ -210,10 +210,12 @@ impl Walker<'_> {
             TypeExprKind::List(ty) | TypeExprKind::Nullable(ty) => self.ty(ty),
             TypeExprKind::Tuple(items) | TypeExprKind::Union(items) => for item in items { self.ty(item); },
             TypeExprKind::Function {
+                contexts,
                 receiver,
                 parameters,
                 result,
             } => {
+                for ty in contexts { self.ty(ty); }
                 if let Some(receiver) = receiver {
                     self.ty(receiver);
                 }

@@ -2371,6 +2371,145 @@ impl Parser {
     }
 
     fn parse_type_atom_budgeted(&mut self) -> TypeExpr {
+        if self.at_attribute() {
+            return self.parse_context_function_type();
+        }
+        self.parse_type_atom_core()
+    }
+
+    fn parse_context_function_type(&mut self) -> TypeExpr {
+        let start = self.advance().span;
+        let colon = self.advance().span;
+        let token = self.advance();
+        let name_span = token.span;
+        let name = match token.kind {
+            TokenKind::Ident(name) => {
+                if name_span.start != colon.end {
+                    self.errors.push(ParseError {
+                        kind: ParseErrorKind::Syntax,
+                        message: "whitespace is not allowed between `@:` and attribute name"
+                            .to_string(),
+                        span: Span::join(&start, &name_span),
+                    });
+                }
+                name
+            }
+            _ => {
+                self.errors.push(ParseError {
+                    kind: ParseErrorKind::Syntax,
+                    message: "expected `context` after `@:` in function type".to_string(),
+                    span: name_span,
+                });
+                return TypeExpr {
+                    kind: TypeExprKind::Named("<error>".into()),
+                    span: Span::join(&start, &name_span),
+                };
+            }
+        };
+        if name != "context" {
+            self.errors.push(ParseError {
+                kind: ParseErrorKind::Syntax,
+                message: format!(
+                    "only `@:context(...)` is supported on function types, found `@:{name}`"
+                ),
+                span: Span::join(&start, &name_span),
+            });
+            return TypeExpr {
+                kind: TypeExprKind::Named("<error>".into()),
+                span: Span::join(&start, &name_span),
+            };
+        }
+        if self.at(TokenKind::LParen) {
+            let lparen_span = self.current().span;
+            if lparen_span.start != name_span.end {
+                self.errors.push(ParseError {
+                    kind: ParseErrorKind::Syntax,
+                    message: "attribute arguments require tight parentheses `@:context(...)` without whitespace before `(`"
+                        .to_string(),
+                    span: lparen_span,
+                });
+            }
+        }
+        self.expect(TokenKind::LParen, "expected `(` after `@:context`");
+        if let Some(depth) = &mut self.when_pattern_paren_depth {
+            *depth += 1;
+        }
+        let mut contexts = Vec::new();
+        self.skip_newlines();
+        while !self.at(TokenKind::RParen) && !self.at(TokenKind::Eof) && self.budget_error.is_none()
+        {
+            self.charge_syntax(1);
+            contexts.push(self.parse_type());
+            self.skip_newlines();
+            if self.at(TokenKind::Comma) {
+                self.advance();
+                self.skip_newlines();
+            } else {
+                break;
+            }
+        }
+        let rparen_span = self
+            .expect(TokenKind::RParen, "expected `)` after `@:context` types")
+            .span;
+        if let Some(depth) = &mut self.when_pattern_paren_depth {
+            *depth = depth.saturating_sub(1);
+        }
+        let attr_span = Span::join(&start, &rparen_span);
+        if contexts.is_empty() {
+            self.errors.push(ParseError {
+                kind: ParseErrorKind::Syntax,
+                message: "@:context(...) in function type requires at least one context type"
+                    .to_string(),
+                span: attr_span,
+            });
+        } else if contexts.len() > u8::MAX as usize {
+            self.errors.push(ParseError {
+                kind: ParseErrorKind::Syntax,
+                message: "too many `@:context` types (maximum 255)".to_string(),
+                span: attr_span,
+            });
+        }
+        if self.at_attribute() {
+            self.errors.push(ParseError {
+                kind: ParseErrorKind::Syntax,
+                message: "duplicate `@:context(...)` on function type; combine context types into a single `@:context(...)` list".to_string(),
+                span: self.current().span,
+            });
+            return self.parse_type_atom();
+        }
+        let mut ty = self.parse_type_atom_core();
+        match &mut ty.kind {
+            TypeExprKind::Function {
+                contexts: fn_contexts,
+                ..
+            } => {
+                if !fn_contexts.is_empty() {
+                    self.errors.push(ParseError {
+                        kind: ParseErrorKind::Syntax,
+                        message: "duplicate `@:context(...)` on function type; combine context types into a single `@:context(...)` list".to_string(),
+                        span: Span::join(&start, &ty.span),
+                    });
+                } else {
+                    *fn_contexts = contexts;
+                }
+                ty.span = Span::join(&start, &ty.span);
+                ty
+            }
+            _ => {
+                self.errors.push(ParseError {
+                    kind: ParseErrorKind::Syntax,
+                    message: "`@:context(...)` in a type annotation must be followed by a function type such as `(Args) -> Return`".to_string(),
+                    span: Span::join(&start, &ty.span),
+                });
+                TypeExpr {
+                    kind: TypeExprKind::Named("<error>".into()),
+                    span: Span::join(&start, &ty.span),
+                }
+            }
+        }
+    }
+
+    fn parse_type_atom_core(&mut self) -> TypeExpr {
         let errors = self.errors.len();
         let mut ty = self.parse_type_base();
         // An invalid atom cannot become a type application. In speculative
@@ -2505,6 +2644,7 @@ impl Parser {
                     let span = Span::join(&start, &result.span);
                     return TypeExpr {
                         kind: TypeExprKind::Function {
+                            contexts: Vec::new(),
                             receiver: None,
                             parameters,
                             result: Box::new(result),
@@ -2522,6 +2662,7 @@ impl Parser {
                 let span = Span::join(&start, &result.span);
                 return TypeExpr {
                     kind: TypeExprKind::Function {
+                        contexts: Vec::new(),
                         receiver: None,
                         parameters,
                         result: Box::new(result),

@@ -81,11 +81,13 @@ pub(super) fn admit(
                     TypeExprKind::Named(_) => 1,
                     TypeExprKind::Tuple(types) | TypeExprKind::Union(types) => types.len(),
                     TypeExprKind::Function {
+                        contexts,
                         receiver,
                         parameters,
                         ..
-                    } => parameters
+                    } => contexts
                         .len()
+                        .saturating_add(parameters.len())
                         .saturating_add(1)
                         .saturating_add(usize::from(receiver.is_some())),
                     TypeExprKind::Nullable(_)
@@ -181,11 +183,13 @@ pub(super) fn admit(
                         pending.extend(types.iter().map(|ty| Work::Type(ty, next)))
                     }
                     TypeExprKind::Function {
+                        contexts,
                         receiver,
                         parameters,
                         result,
                     } => {
                         pending.push(Work::Type(result, next));
+                        pending.extend(contexts.iter().map(|ty| Work::Type(ty, next)));
                         if let Some(receiver) = receiver {
                             pending.push(Work::Type(receiver, next));
                         }

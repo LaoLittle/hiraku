@@ -81,10 +81,14 @@ impl FunctionSignature {
                     }
                 }
                 Callable {
+                    contexts,
                     receiver,
                     parameters,
                     result,
                 } => {
+                    for ty in contexts {
+                        collect(ty, out);
+                    }
                     if let Some(receiver) = receiver {
                         collect(receiver, out);
                     }
@@ -927,10 +931,14 @@ impl BuiltinManifest {
                     }
                 }
                 T::Callable {
+                    contexts,
                     receiver,
                     parameters,
                     result,
                 } => {
+                    for ty in contexts {
+                        walk(ty, visit);
+                    }
                     if let Some(receiver) = receiver {
                         walk(receiver, visit);
                     }

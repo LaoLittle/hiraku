@@ -100,10 +100,13 @@ fn compile_program(
     let mut regions = Vec::new();
     let mut strings = StringPoolBuilder::default();
     let mut debug = crate::debug::DebugInfo::default();
+    let mut callable_signatures = BTreeMap::new();
     let (entry, entry_debug) = compile_register_code(
         &mir.entry,
         manifest,
         &function_symbols,
+        &hir.external_callable_types,
+        &mut callable_signatures,
         &mut symbols,
         &mut regions,
         &mut strings,
@@ -116,6 +119,8 @@ fn compile_program(
             mir_function,
             manifest,
             &function_symbols,
+            &hir.external_callable_types,
+            &mut callable_signatures,
             &mut symbols,
             &mut regions,
             &mut strings,
@@ -127,6 +132,7 @@ fn compile_program(
             name: hir_function.name,
             exported: hir_function.exported,
             signature: code.signature,
+            context_count: hir_function.context_count,
             parameters: code.parameters,
             register_count: code.register_count,
             instructions: code.instructions,
@@ -231,6 +237,8 @@ fn compile_program(
         instructions: entry.instructions,
         functions,
         regions,
+        callable_signatures,
+        linked_callables: Default::default(),
         prepared_functions: PreparedFunctions::default(),
     })
 }
@@ -239,6 +247,8 @@ fn compile_register_code(
     function: &crate::MirFunction,
     manifest: &BuiltinManifest,
     function_symbols: &[SymbolId],
+    external_callable_types: &BTreeMap<SymbolId, crate::ScriptType>,
+    callable_signatures: &mut BTreeMap<SymbolId, crate::ScriptType>,
     symbols: &mut crate::SymbolInterner,
     regions: &mut Vec<BytecodeRegion>,
     strings: &mut StringPoolBuilder,
@@ -250,6 +260,8 @@ fn compile_register_code(
             region,
             manifest,
             function_symbols,
+            external_callable_types,
+            callable_signatures,
             symbols,
             regions,
             strings,
@@ -271,6 +283,8 @@ fn compile_register_code(
         &allocation,
         manifest,
         function_symbols,
+        external_callable_types,
+        callable_signatures,
         &region_ids,
         symbols,
         strings,
@@ -279,6 +293,7 @@ fn compile_register_code(
         BytecodeRegion {
             captures: Vec::new(),
             signature: function.signature.clone(),
+            context_count: function.context_count,
             parameters: function
                 .parameters
                 .iter()
@@ -296,6 +311,8 @@ fn emit_function(
     allocation: &crate::RegisterAllocation,
     manifest: &BuiltinManifest,
     function_symbols: &[SymbolId],
+    external_callable_types: &BTreeMap<SymbolId, crate::ScriptType>,
+    callable_signatures: &mut BTreeMap<SymbolId, crate::ScriptType>,
     region_ids: &[u32],
     symbols: &mut crate::SymbolInterner,
     strings: &mut StringPoolBuilder,
@@ -336,7 +353,25 @@ fn emit_function(
                                     span: None,
                                 }]
                             })?;
-                            Constant::Function(symbols.intern(name))
+                            let sym = symbols.intern(name);
+                            callable_signatures.entry(sym).or_insert_with(|| {
+                                manifest.signature(*builtin).map_or(
+                                    crate::ScriptType::Function,
+                                    |sig| {
+                                        if sig.variadic.is_some() {
+                                            crate::ScriptType::Function
+                                        } else {
+                                            crate::ScriptType::Callable {
+                                                contexts: Vec::new(),
+                                                receiver: sig.receiver.clone().map(Box::new),
+                                                parameters: sig.parameters.clone(),
+                                                result: Box::new(sig.result.clone()),
+                                            }
+                                        }
+                                    },
+                                )
+                            });
+                            Constant::Function(sym)
                         }
                         MirConstant::Function(ResolvedFunction::User(function)) => {
                             Constant::Function(
@@ -349,6 +384,11 @@ fn emit_function(
                             )
                         }
                         MirConstant::Function(ResolvedFunction::External(symbol)) => {
+                            if let Some(ty) = external_callable_types.get(symbol) {
+                                callable_signatures
+                                    .entry(*symbol)
+                                    .or_insert_with(|| ty.clone());
+                            }
                             Constant::Function(*symbol)
                         }
                         MirConstant::Function(ResolvedFunction::Dynamic) => {

@@ -1715,6 +1715,7 @@ fn compute_declared_module_call_interface_fp(
     interface: &ProjectInterface,
 ) -> [u8; 32] {
     let mut hasher = blake3::Hasher::new();
+    hasher.update(b"hiraku/interface-fp/v2\0");
     hasher.update(b"mod_ns:");
     if let Some(ns) = &source.namespace {
         hasher.update(ns.as_bytes());
@@ -1941,19 +1942,35 @@ fn hash_type_expr_without_authoring_attrs(ty: &crate::TypeExpr, hasher: &mut bla
             hasher.update(b"}");
         }
         Function {
+            contexts,
             receiver,
             parameters,
             result,
         } => {
             hasher.update(b"Fn(");
-            if let Some(rx) = receiver {
-                hash_type_expr_without_authoring_attrs(rx, hasher);
+            hasher.update(&(contexts.len() as u64).to_le_bytes());
+            hasher.update(b":");
+            for c in contexts {
+                hash_type_expr_without_authoring_attrs(c, hasher);
+                hasher.update(b",");
             }
+            hasher.update(b"|rx=");
+            if let Some(rx) = receiver {
+                hasher.update(b"1:");
+                hash_type_expr_without_authoring_attrs(rx, hasher);
+            } else {
+                hasher.update(b"0");
+            }
+            hasher.update(b"|p=");
+            hasher.update(&(parameters.len() as u64).to_le_bytes());
+            hasher.update(b":");
             for p in parameters {
                 hash_type_expr_without_authoring_attrs(p, hasher);
+                hasher.update(b",");
             }
             hasher.update(b")->");
             hash_type_expr_without_authoring_attrs(result, hasher);
+            hasher.update(b")");
         }
         Union(arms) => {
             hasher.update(b"U(");
@@ -1971,6 +1988,7 @@ fn hash_inferred_module_exports(
     symbols: &SymbolManifest,
 ) -> [u8; 32] {
     let mut hasher = blake3::Hasher::new();
+    hasher.update(b"hiraku/inferred-exports-fp/v2\0");
     for (gname, gval) in globals {
         hasher.update(b"ig:");
         hasher.update(gname.as_bytes());
@@ -2085,17 +2103,33 @@ fn hash_canonical_script_type(
             }
         }
         Callable {
+            contexts,
             receiver,
             parameters,
             result,
         } => {
             hasher.update(b"Call(");
-            if let Some(rx) = receiver {
-                hash_canonical_script_type(rx, symbols, hasher);
+            hasher.update(&(contexts.len() as u64).to_le_bytes());
+            hasher.update(b":");
+            for c in contexts {
+                hash_canonical_script_type(c, symbols, hasher);
+                hasher.update(b",");
             }
+            hasher.update(b"|rx=");
+            if let Some(rx) = receiver {
+                hasher.update(b"1:");
+                hash_canonical_script_type(rx, symbols, hasher);
+            } else {
+                hasher.update(b"0");
+            }
+            hasher.update(b"|p=");
+            hasher.update(&(parameters.len() as u64).to_le_bytes());
+            hasher.update(b":");
             for p in parameters {
                 hash_canonical_script_type(p, symbols, hasher);
+                hasher.update(b",");
             }
+            hasher.update(b")->");
             hash_canonical_script_type(result, symbols, hasher);
             hasher.update(b")");
         }
@@ -2228,10 +2262,15 @@ fn remap_script_type_symbols(
         TypeParameter(sym) => TypeParameter(map_sym(*sym, to)),
         Named(sym) => Named(map_sym(*sym, to)),
         Callable {
+            contexts,
             receiver,
             parameters,
             result,
         } => Callable {
+            contexts: contexts
+                .iter()
+                .map(|c| remap_script_type_symbols(c, from, to))
+                .collect(),
             receiver: receiver
                 .as_deref()
                 .map(|r| Box::new(remap_script_type_symbols(r, from, to))),

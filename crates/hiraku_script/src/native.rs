@@ -1056,13 +1056,17 @@ fn contains_commit_type(ty: &crate::ScriptType, builder: &crate::ScriptType) -> 
     match ty {
         Optional(ty) | List(ty) => contains_commit_type(ty, builder),
         Callable {
+            contexts,
             receiver,
             parameters,
             result,
         } => {
-            receiver
-                .as_deref()
-                .is_some_and(|ty| contains_commit_type(ty, builder))
+            contexts
+                .iter()
+                .any(|ty| contains_commit_type(ty, builder))
+                || receiver
+                    .as_deref()
+                    .is_some_and(|ty| contains_commit_type(ty, builder))
                 || parameters
                     .iter()
                     .any(|ty| contains_commit_type(ty, builder))
@@ -1099,11 +1103,13 @@ fn concrete_commit_type(ty: &crate::ScriptType) -> bool {
         Any | Ellipsis | TypeParameter(_) | Function | Tuple => false,
         Optional(ty) | List(ty) => concrete_commit_type(ty),
         Callable {
+            contexts,
             receiver,
             parameters,
             result,
         } => {
-            receiver.as_deref().is_none_or(concrete_commit_type)
+            contexts.iter().all(concrete_commit_type)
+                && receiver.as_deref().is_none_or(concrete_commit_type)
                 && parameters.iter().all(concrete_commit_type)
                 && concrete_commit_type(result)
         }
@@ -1304,6 +1310,7 @@ impl<T: HksScriptType> HksScriptType for HksBindable<T> {
         crate::ScriptType::Union(vec![
             value.clone(),
             crate::ScriptType::Callable {
+                contexts: Vec::new(),
                 receiver: None,
                 parameters: Vec::new(),
                 result: Box::new(value),
@@ -1345,6 +1352,7 @@ impl<T> FromHksValue for HksBinding<T> {
 impl<T: HksScriptType> HksScriptType for HksBinding<T> {
     fn hks_script_type<C>(registry: &mut NativeRegistry<C>) -> crate::ScriptType {
         crate::ScriptType::Callable {
+            contexts: Vec::new(),
             receiver: None,
             parameters: Vec::new(),
             result: Box::new(T::hks_script_type(registry)),
@@ -1885,6 +1893,7 @@ mod integer_tests {
         let element = T::TypeParameter(registry.define_type("Element"));
         let list = T::List(Box::new(element.clone()));
         let callback = T::Callable {
+            contexts: Vec::new(),
             receiver: None,
             parameters: vec![element],
             result: Box::new(T::Unit),

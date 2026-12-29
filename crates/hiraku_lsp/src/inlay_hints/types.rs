@@ -64,6 +64,7 @@ pub(super) enum InferredType {
     Tuple(Vec<InferredType>),
     Union(Vec<InferredType>),
     Function {
+        contexts: Vec<InferredType>,
         receiver: Option<Box<InferredType>>,
         params: Vec<InferredType>,
         ret: Box<InferredType>,
@@ -242,23 +243,41 @@ impl InferredType {
             }
             Self::Union(arms) => arms
                 .iter()
-                .map(Self::display)
+                .map(|arm| {
+                    let rendered = arm.display();
+                    if matches!(arm, Self::Function { .. }) {
+                        format!("({rendered})")
+                    } else {
+                        rendered
+                    }
+                })
                 .collect::<Vec<_>>()
                 .join(" | "),
             Self::Function {
+                contexts,
                 receiver,
                 params,
                 ret,
             } => {
+                let ctx_prefix = if contexts.is_empty() {
+                    String::new()
+                } else {
+                    let cs: Vec<String> = contexts.iter().map(Self::display).collect();
+                    format!("@:context({}) ", cs.join(", "))
+                };
                 let ps: Vec<String> = params.iter().map(Self::display).collect();
                 let ret_str = match ret.as_ref() {
                     Self::Unit => "Unit".to_string(),
                     other => other.display(),
                 };
                 if let Some(recv) = receiver {
-                    format!("{}.({}) -> {ret_str}", recv.display(), ps.join(", "))
+                    let recv_str = match recv.as_ref() {
+                        Self::Union(_) | Self::Function { .. } => format!("({})", recv.display()),
+                        other => other.display(),
+                    };
+                    format!("{ctx_prefix}{recv_str}.({}) -> {ret_str}", ps.join(", "))
                 } else {
-                    format!("({}) -> {ret_str}", ps.join(", "))
+                    format!("{ctx_prefix}({}) -> {ret_str}", ps.join(", "))
                 }
             }
             Self::AnonymousRecord(fields) => {
@@ -305,13 +324,15 @@ impl InferredType {
                 arms.is_empty() || arms.iter().any(Self::contains_unspellable_or_unknown)
             }
             Self::Function {
+                contexts,
                 receiver,
                 params,
                 ret,
             } => {
-                receiver
-                    .as_ref()
-                    .is_some_and(|r| r.contains_unspellable_or_unknown())
+                contexts.iter().any(Self::contains_unspellable_or_unknown)
+                    || receiver
+                        .as_ref()
+                        .is_some_and(|r| r.contains_unspellable_or_unknown())
                     || params.iter().any(Self::contains_unspellable_or_unknown)
                     || (!matches!(ret.as_ref(), Self::Unit | Self::Never)
                         && ret.contains_unspellable_or_unknown())
@@ -342,13 +363,15 @@ impl InferredType {
                 items.iter().any(Self::contains_unspellable_or_unknown)
             }
             Self::Function {
+                contexts,
                 receiver,
                 params,
                 ret,
             } => {
-                receiver
-                    .as_ref()
-                    .is_some_and(|r| r.contains_unspellable_or_unknown())
+                contexts.iter().any(Self::contains_unspellable_or_unknown)
+                    || receiver
+                        .as_ref()
+                        .is_some_and(|r| r.contains_unspellable_or_unknown())
                     || params.iter().any(Self::contains_unspellable_or_unknown)
                     || (!matches!(ret.as_ref(), Self::Unit | Self::Never)
                         && ret.contains_unspellable_or_unknown())
@@ -390,10 +413,12 @@ impl InferredType {
             }
             Self::Union(arms) => Self::union(arms.iter().map(|a| a.substitute(subst))),
             Self::Function {
+                contexts,
                 receiver,
                 params,
                 ret,
             } => Self::Function {
+                contexts: contexts.iter().map(|c| c.substitute(subst)).collect(),
                 receiver: receiver.as_ref().map(|r| Box::new(r.substitute(subst))),
                 params: params.iter().map(|p| p.substitute(subst)).collect(),
                 ret: Box::new(ret.substitute(subst)),
@@ -479,10 +504,15 @@ pub(super) fn from_type_expr(
                 .map(|p| from_type_expr(p, self_type, aliases, depth + 1)),
         ),
         TypeExprKind::Function {
+            contexts,
             receiver,
             parameters,
             result,
         } => InferredType::Function {
+            contexts: contexts
+                .iter()
+                .map(|c| from_type_expr(c, self_type, aliases, depth + 1))
+                .collect(),
             receiver: receiver
                 .as_ref()
                 .map(|r| Box::new(from_type_expr(r, self_type, aliases, depth + 1))),
@@ -684,16 +714,76 @@ pub(super) fn unify_generic(
             }
         }
         InferredType::Function {
+            contexts: p_contexts,
             receiver: p_recv,
             params: p_params,
             ret: p_ret,
         } => {
             if let InferredType::Function {
+                contexts: a_contexts,
                 receiver: a_recv,
                 params: a_params,
                 ret: a_ret,
             } = actual
             {
+                if p_contexts.len() == a_contexts.len() {
+                    if p_contexts.len() == 1 {
+                        unify_generic(&p_contexts[0], &a_contexts[0], type_params, subst);
+                    } else {
+                        let n = p_contexts.len();
+                        let mut used = vec![false; n];
+                        let mut matched_param = vec![false; n];
+                        // Pass 1: exact matches first so concrete contexts claim their exact
+                        // counterparts before generic type variables bind.
+                        for (pi, pc) in p_contexts.iter().enumerate() {
+                            if let Some((ai, _)) = a_contexts
+                                .iter()
+                                .enumerate()
+                                .find(|(ai, ac)| !used[*ai] && *ac == pc)
+                            {
+                                used[ai] = true;
+                                matched_param[pi] = true;
+                            }
+                        }
+                        // Pass 2: concrete compatible head matches before generic slots.
+                        for (pi, pc) in p_contexts.iter().enumerate() {
+                            if matched_param[pi]
+                                || matches!(pc, InferredType::Named { name, args } if args.is_empty() && type_params.contains(name))
+                            {
+                                continue;
+                            }
+                            if let Some((ai, ac)) = a_contexts
+                                .iter()
+                                .enumerate()
+                                .find(|(ai, ac)| {
+                                    !used[*ai]
+                                        && (type_accepts(ac, pc, type_params)
+                                            || (pc.head_name(false).is_some()
+                                                && pc.head_name(false) == ac.head_name(false)))
+                                })
+                            {
+                                used[ai] = true;
+                                matched_param[pi] = true;
+                                unify_generic(pc, ac, type_params, subst);
+                            }
+                        }
+                        // Pass 3: remaining generic slots bind to remaining actual contexts.
+                        for (pi, pc) in p_contexts.iter().enumerate() {
+                            if matched_param[pi] {
+                                continue;
+                            }
+                            if let Some((ai, ac)) = a_contexts
+                                .iter()
+                                .enumerate()
+                                .find(|(ai, _)| !used[*ai])
+                            {
+                                used[ai] = true;
+                                matched_param[pi] = true;
+                                unify_generic(pc, ac, type_params, subst);
+                            }
+                        }
+                    }
+                }
                 if let (Some(pr), Some(ar)) = (p_recv, a_recv) {
                     unify_generic(pr, ar, type_params, subst);
                 }
@@ -759,7 +849,7 @@ pub(super) fn type_accepts(
         && (type_params.contains(name) || matches!(name.as_str(), "Fn" | "Function"))
     {
         if matches!(name.as_str(), "Fn" | "Function") {
-            return matches!(actual, InferredType::Function { .. });
+            return matches!(actual, InferredType::Function { contexts, .. } if contexts.is_empty());
         }
         return true;
     }
@@ -825,14 +915,18 @@ pub(super) fn type_accepts(
         }
         (
             InferredType::Function {
+                contexts: fc,
+                receiver: fr,
                 params: fp,
                 ..
             },
             InferredType::Function {
+                contexts: ac,
+                receiver: ar,
                 params: ap,
                 ..
             },
-        ) => fp.len() == ap.len(),
+        ) => fc.len() == ac.len() && fr.is_some() == ar.is_some() && fp.len() == ap.len(),
         _ => false,
     }
 }
@@ -888,13 +982,17 @@ fn all_nominals_accessible(ty: &InferredType, in_scope_types: &BTreeSet<String>)
             items.iter().all(|i| all_nominals_accessible(i, in_scope_types))
         }
         InferredType::Function {
+            contexts,
             receiver,
             params,
             ret,
         } => {
-            receiver
-                .as_ref()
-                .is_none_or(|r| all_nominals_accessible(r, in_scope_types))
+            contexts
+                .iter()
+                .all(|c| all_nominals_accessible(c, in_scope_types))
+                && receiver
+                    .as_ref()
+                    .is_none_or(|r| all_nominals_accessible(r, in_scope_types))
                 && params
                     .iter()
                     .all(|p| all_nominals_accessible(p, in_scope_types))

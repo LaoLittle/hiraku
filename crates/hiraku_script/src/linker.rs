@@ -221,11 +221,55 @@ impl LinkedProgram {
                 calls: module.calls.into_iter().collect(),
             });
         }
+        install_linked_callable_table(&mut modules);
         Ok(Self {
             modules: modules.into(),
             globals: Arc::new(data.globals),
             native_manifest,
         })
+    }
+}
+
+fn install_linked_callable_table(modules: &mut [LinkedModule]) {
+    let entries = modules
+        .iter()
+        .map(|module| {
+            let bc = module.execution_bytecode();
+            let mut function_indices = BTreeMap::new();
+            let mut functions = Vec::with_capacity(bc.functions.len());
+            for (idx, func) in bc.functions.iter().enumerate() {
+                function_indices.entry(func.name).or_insert(idx);
+                functions.push(crate::vm::CallableResolver::function_callable_type(func));
+            }
+            let regions = bc
+                .regions
+                .iter()
+                .map(crate::vm::CallableResolver::region_callable_type)
+                .collect();
+            let calls = module
+                .execution_calls
+                .as_ref()
+                .unwrap_or(&module.calls)
+                .clone();
+            crate::vm::LinkedCallableModule {
+                functions,
+                function_indices,
+                regions,
+                callable_signatures: bc.callable_signatures.clone(),
+                calls,
+            }
+        })
+        .collect();
+    let table = Arc::new(crate::vm::LinkedCallableTable { modules: entries });
+    for module in modules {
+        let same_exec = Arc::ptr_eq(&module.bytecode, &module.execution_bytecode);
+        let mut exec = (*module.execution_bytecode).clone();
+        exec.linked_callables = crate::vm::LinkedCallablesRef(Some(Arc::clone(&table)));
+        let exec = Arc::new(exec);
+        module.execution_bytecode = Arc::clone(&exec);
+        if same_exec {
+            module.bytecode = exec;
+        }
     }
 }
 
@@ -677,6 +721,7 @@ pub fn link_named_modules_with_policy(
     }
     if errors.is_empty() {
         relocate_execution_symbols(&mut linked_modules, natives)?;
+        install_linked_callable_table(&mut linked_modules);
         Ok(LinkedProgram {
             modules: linked_modules.into(),
             globals,
@@ -757,10 +802,15 @@ fn canonical_type(
             field_order: field_order.clone(),
         },
         T::Callable {
+            contexts,
             receiver,
             parameters,
             result,
         } => T::Callable {
+            contexts: contexts
+                .iter()
+                .map(|ty| canonical_type(ty, manifest, module, symbols, global_types))
+                .collect(),
             receiver: receiver.as_deref().map(|ty| {
                 Box::new(canonical_type(
                     ty,
@@ -919,17 +969,54 @@ fn parameter_accepts(
                 })
         }
         (
+            T::Struct {
+                name,
+                arguments,
+                fields,
+                ..
+            },
+            T::Struct {
+                name: actual_name,
+                arguments: actuals,
+                fields: actual_fields,
+                ..
+            },
+        ) => {
+            name == actual_name
+                && arguments.len() == actuals.len()
+                && arguments
+                    .iter()
+                    .zip(actuals)
+                    .all(|(e, a)| parameter_accepts(e, a, substitutions))
+                && fields.len() == actual_fields.len()
+                && fields.iter().all(|(field_name, field_ty)| {
+                    actual_fields
+                        .get(field_name)
+                        .is_some_and(|actual_ty| parameter_accepts(field_ty, actual_ty, substitutions))
+                })
+        }
+        (
             T::Callable {
+                contexts: expected_contexts,
                 receiver: expected_receiver,
                 parameters: expected_params,
                 result: expected_result,
             },
             T::Callable {
+                contexts: actual_contexts,
                 receiver: actual_receiver,
                 parameters: actual_params,
                 result: actual_result,
             },
         ) => {
+            let contexts_ok = expected_contexts.len() == actual_contexts.len()
+                && expected_contexts.iter().zip(actual_contexts).all(|(e, a)| {
+                    if e.has_type_parameters() && a != &T::Any {
+                        parameter_accepts(e, a, substitutions)
+                    } else {
+                        a.accepts(e)
+                    }
+                });
             let receiver_ok = match (expected_receiver, actual_receiver) {
                 (None, None) => true,
                 (Some(expected), Some(actual)) => {
@@ -938,18 +1025,23 @@ fn parameter_accepts(
                     {
                         substitutions.insert(*id, actual.as_ref().clone());
                         true
+                    } else if expected.has_type_parameters() && actual.as_ref() != &T::Any {
+                        parameter_accepts(expected, actual, substitutions)
                     } else {
                         actual.accepts(expected)
                     }
                 }
                 _ => false,
             };
-            receiver_ok
+            contexts_ok
+                && receiver_ok
                 && expected_params.len() == actual_params.len()
                 && expected_params.iter().zip(actual_params).all(|(e, a)| {
                     if let T::TypeParameter(id) = e && !substitutions.contains_key(id) {
                         substitutions.insert(*id, a.clone());
                         true
+                    } else if e.has_type_parameters() && a != &T::Any {
+                        parameter_accepts(e, a, substitutions)
                     } else {
                         a.accepts(e)
                     }
@@ -978,11 +1070,13 @@ mod tests {
         use crate::ScriptType as T;
         let parameter = SymbolId(0);
         let expected = T::Callable {
+            contexts: Vec::new(),
             receiver: None,
             parameters: vec![T::TypeParameter(parameter)],
             result: Box::new(T::List(Box::new(T::TypeParameter(parameter)))),
         };
         let callback = |parameters, result| T::Callable {
+            contexts: Vec::new(),
             receiver: None,
             parameters,
             result: Box::new(result),
@@ -1012,6 +1106,7 @@ mod tests {
             );
         }
         let optional = T::Callable {
+            contexts: Vec::new(),
             receiver: None,
             parameters: vec![T::Optional(Box::new(T::TypeParameter(parameter)))],
             result: Box::new(T::Unit),

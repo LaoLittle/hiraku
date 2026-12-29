@@ -116,7 +116,7 @@ pub fn prepare_invocation(
         .into_iter()
         .map(|argument| argument.value)
         .collect();
-    let (module, vm) = match target {
+    let (module, mut vm) = match target {
         Some(LinkedFunction::Script { module, function }) => {
             let code = program
                 .modules
@@ -135,6 +135,8 @@ pub fn prepare_invocation(
         }
         Some(LinkedFunction::Native(_)) => unreachable!("native call returned above"),
     };
+    vm.set_module(module);
+    vm.set_linked_modules(std::sync::Arc::clone(&program.modules));
     Ok(PreparedInvocation::Script { module, vm })
 }
 
@@ -146,7 +148,9 @@ impl LinkedVm {
             .modules
             .get(entry.0 as usize)
             .ok_or(LinkedVmError::UnknownModule(entry))?;
-        let vm = Vm::new(module.execution_bytecode().clone())?;
+        let mut vm = Vm::new(module.execution_bytecode().clone())?;
+        vm.set_module(entry);
+        vm.set_linked_modules(std::sync::Arc::clone(&program.modules));
         if vm.frame_slots().saturating_add(program.globals.len()) > crate::limits::MAX_GRAPH_VALUES {
             return Err(VmError::ResourceLimit("execution slot budget exhausted").into());
         }
@@ -293,7 +297,10 @@ impl LinkedVm {
             }
             let code = module.execution_bytecode();
             self.admit_entry(code.register_count, code.local_count, 0)?;
-            self.frames.push((*id, Vm::new(code.clone())?));
+            let mut init_vm = Vm::new(code.clone())?;
+            init_vm.set_module(*id);
+            init_vm.set_linked_modules(std::sync::Arc::clone(&self.program.modules));
+            self.frames.push((*id, init_vm));
             self.initializing = true;
             break;
         }
@@ -335,7 +342,9 @@ impl LinkedVm {
 
     /// Check entry arguments before any script statement or host effect executes.
     pub fn validate_invocation(&mut self) -> Result<(), LinkedVmError> {
-        let (_, vm) = self.frames.first_mut().ok_or(LinkedVmError::NoFrame)?;
+        let (module_id, vm) = self.frames.first_mut().ok_or(LinkedVmError::NoFrame)?;
+        vm.set_module(*module_id);
+        vm.set_linked_modules(std::sync::Arc::clone(&self.program.modules));
         vm.swap_objects(&mut self.objects);
         vm.swap_globals(&mut self.globals);
         let result = vm.validate_function_arguments();
@@ -390,6 +399,7 @@ impl LinkedVm {
             let is_initializer = self.initializing && self.frames.len() == 2;
             let (module_id, vm) = self.frames.last_mut().ok_or(LinkedVmError::NoFrame)?;
             vm.set_module(*module_id);
+            vm.set_linked_modules(std::sync::Arc::clone(&self.program.modules));
             vm.swap_objects(&mut self.objects);
             vm.swap_globals(&mut self.globals);
             let event = vm.set_outer_frame_budget(depth - vm.frame_depth(), slots - vm.frame_slots(), bytes - vm.value_bytes())

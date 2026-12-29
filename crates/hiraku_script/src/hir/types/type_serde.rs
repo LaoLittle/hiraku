@@ -162,10 +162,11 @@ impl Serialize for ScriptType {
             Self::Module => serialize_unit(serializer, 30, "Module"),
             Self::Function => serialize_unit(serializer, 14, "Function"),
             Self::Callable {
+                contexts,
                 receiver,
                 parameters,
                 result,
-            } => serialize_callable(serializer, receiver.as_deref(), parameters, result),
+            } => serialize_callable(serializer, contexts, receiver.as_deref(), parameters, result),
             Self::TupleOf(value) => serialize_tuple_of(serializer, value),
             Self::Task => serialize_unit(serializer, 18, "Task"),
             Self::TypeParameter(value) => serialize_type_parameter(serializer, value),
@@ -277,19 +278,32 @@ newtype_serializers! {
 #[inline(never)]
 fn serialize_callable<S: Serializer>(
     serializer: S,
+    contexts: &Vec<ScriptType>,
     receiver: Option<&ScriptType>,
     parameters: &Vec<ScriptType>,
     result: &ScriptType,
 ) -> Result<S::Ok, S::Error> {
-    let field_count = 2 + usize::from(receiver.is_some());
-    let mut variant =
-        serializer.serialize_struct_variant("ScriptType", 15, "Callable", field_count)?;
-    if let Some(receiver) = receiver {
-        variant.serialize_field("receiver", receiver)?;
+    if serializer.is_human_readable() {
+        let field_count = 2 + usize::from(!contexts.is_empty()) + usize::from(receiver.is_some());
+        let mut variant =
+            serializer.serialize_struct_variant("ScriptType", 15, "Callable", field_count)?;
+        if !contexts.is_empty() {
+            variant.serialize_field("contexts", contexts)?;
+        }
+        if let Some(receiver) = receiver {
+            variant.serialize_field("receiver", receiver)?;
+        }
+        variant.serialize_field("parameters", parameters)?;
+        variant.serialize_field("result", result)?;
+        variant.end()
+    } else {
+        let mut variant = serializer.serialize_struct_variant("ScriptType", 15, "Callable", 4)?;
+        variant.serialize_field("contexts", contexts)?;
+        variant.serialize_field("receiver", &receiver)?;
+        variant.serialize_field("parameters", parameters)?;
+        variant.serialize_field("result", result)?;
+        variant.end()
     }
-    variant.serialize_field("parameters", parameters)?;
-    variant.serialize_field("result", result)?;
-    variant.end()
 }
 
 #[inline(never)]
@@ -597,6 +611,8 @@ macro_rules! struct_deserializers {
 
 struct_deserializers! {
     deserialize_callable => Callable {
+        #[serde(default, deserialize_with = "deserialize_types")]
+        contexts: Vec<ScriptType>,
         #[serde(default)]
         receiver: Option<Box<ScriptType>>,
         #[serde(deserialize_with = "deserialize_types")]
@@ -1183,12 +1199,14 @@ mod tests {
         );
         let values = [
             ScriptType::Callable {
+                contexts: Vec::new(),
                 receiver: None,
                 parameters: vec![ScriptType::Bool],
                 result: Box::new(ScriptType::String),
             },
             ScriptType::TupleOf(vec![ScriptType::Int]),
             ScriptType::Callable {
+                contexts: vec![ScriptType::Named(SymbolId(4))],
                 receiver: Some(Box::new(ScriptType::Named(SymbolId(3)))),
                 parameters: Vec::new(),
                 result: Box::new(ScriptType::Bool),

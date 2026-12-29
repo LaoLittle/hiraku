@@ -222,24 +222,46 @@ pub fn type_name(ty: &T, symbols: &SymbolManifest) -> String {
             _ => format!("({})", list(types)),
         },
         T::Callable {
+            contexts,
             receiver,
             parameters,
             result,
         } => {
+            let ctx_prefix = if contexts.is_empty() {
+                String::new()
+            } else {
+                format!("@:context({}) ", list(contexts))
+            };
             if let Some(receiver) = receiver {
+                let recv_str = type_name(receiver, symbols);
+                let recv_str = if matches!(receiver.as_ref(), T::Union(_) | T::Callable { .. }) {
+                    format!("({recv_str})")
+                } else {
+                    recv_str
+                };
                 format!(
-                    "{}.({}) -> {}",
-                    type_name(receiver, symbols),
+                    "{ctx_prefix}{recv_str}.({}) -> {}",
                     list(parameters),
                     type_name(result, symbols)
                 )
             } else {
-                format!("({}) -> {}", list(parameters), type_name(result, symbols))
+                format!(
+                    "{ctx_prefix}({}) -> {}",
+                    list(parameters),
+                    type_name(result, symbols)
+                )
             }
         }
         T::Union(types) => types
             .iter()
-            .map(|ty| type_name(ty, symbols))
+            .map(|ty| {
+                let rendered = type_name(ty, symbols);
+                if matches!(ty, T::Callable { .. }) {
+                    format!("({rendered})")
+                } else {
+                    rendered
+                }
+            })
             .collect::<Vec<_>>()
             .join(" | "),
         T::Record(_) => "record".into(),
@@ -340,6 +362,7 @@ mod tests {
     fn optional_callable_and_nested_optional_type_names_are_unambiguous() {
         let symbols = SymbolManifest::default();
         let callable = T::Callable {
+            contexts: Vec::new(),
             receiver: None,
             parameters: vec![T::Int],
             result: Box::new(T::Unit),
@@ -347,6 +370,31 @@ mod tests {
         assert_eq!(
             type_name(&T::Optional(Box::new(callable)), &symbols),
             "((Int) -> Unit)?"
+        );
+        let ctx_callable = T::Callable {
+            contexts: vec![T::String],
+            receiver: None,
+            parameters: vec![T::Int],
+            result: Box::new(T::Bool),
+        };
+        assert_eq!(
+            type_name(&ctx_callable, &symbols),
+            "@:context(String) (Int) -> Bool"
+        );
+        assert_eq!(
+            type_name(
+                &T::Union(vec![
+                    T::Callable {
+                        contexts: vec![T::Int],
+                        receiver: None,
+                        parameters: vec![],
+                        result: Box::new(T::String),
+                    },
+                    T::Bool,
+                ]),
+                &symbols
+            ),
+            "(@:context(Int) () -> String) | Bool"
         );
         assert_eq!(
             type_name(

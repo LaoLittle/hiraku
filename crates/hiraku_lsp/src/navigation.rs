@@ -1023,41 +1023,224 @@ fn visit_all_calls_in_stmts<'a>(
     }
 }
 
-fn infer_receiver_hint_from_expr(tree: &SyntaxTree, object: &Expr, byte_offset: usize) -> Option<String> {
-    if let ExprKind::Ident(root) = &object.kind {
-        let mut hint = None;
-        if let Some(ast) = &tree.ast {
-            crate::scope::visible_bindings(&ast.statements, byte_offset, &mut |name, ty, value| {
-                if name == root {
-                    hint = ty
-                        .and_then(type_expr_head_name)
-                        .or_else(|| value.and_then(infer_expr_receiver_hint));
+fn find_fn_return_type_head_in_ast(ast: &hiraku_script::Program, fn_name: &str) -> Option<String> {
+    for stmt in &ast.statements {
+        match stmt {
+            Stmt::Function {
+                name,
+                return_type: Some(ret),
+                ..
+            } if name == fn_name => return type_expr_head_name(ret),
+            Stmt::Struct { name, .. } | Stmt::Enum { name, .. } if name == fn_name => {
+                return Some(name.clone());
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn find_method_return_type_head_in_ast(
+    ast: &hiraku_script::Program,
+    owner_head: &str,
+    method_name: &str,
+) -> Option<String> {
+    for stmt in &ast.statements {
+        if let Stmt::Extend {
+            target, methods, ..
+        } = stmt
+            && type_expr_head_name(target).as_deref() == Some(owner_head)
+        {
+            for m in methods {
+                if let Stmt::Function {
+                    name,
+                    return_type: Some(ret),
+                    ..
+                } = m
+                    && name == method_name
+                {
+                    return type_expr_head_name(ret);
                 }
-            });
-            let smart_casts = crate::scope::smart_casts_at(
-                &ast.statements,
-                tree.source.as_ref(),
-                byte_offset,
-                &|_| None,
-            );
-            if let Some(sc) = smart_casts.get(root)
-                && let Some(narrowed_head) = &sc.head
-            {
-                hint = Some(narrowed_head.clone());
             }
         }
-        return Some(hint.unwrap_or_else(|| root.clone()));
     }
-    infer_expr_receiver_hint(object)
+    None
+}
+
+fn infer_receiver_hint_with_context(
+    ast: Option<&hiraku_script::Program>,
+    source: &str,
+    current_module: Option<&str>,
+    bindings: &ModuleBindings,
+    provider: Option<&dyn ProjectTreeProvider>,
+    object: &Expr,
+    byte_offset: usize,
+) -> Option<String> {
+    match &object.kind {
+        ExprKind::Ident(root) => {
+            let mut hint = None;
+            if let Some(ast) = ast {
+                crate::scope::visible_bindings(&ast.statements, byte_offset, &mut |name, ty, value| {
+                    if name == root {
+                        hint = ty.and_then(type_expr_head_name).or_else(|| {
+                            value.and_then(|v| {
+                                infer_receiver_hint_with_context(
+                                    Some(ast),
+                                    source,
+                                    current_module,
+                                    bindings,
+                                    provider,
+                                    v,
+                                    v.span.start,
+                                )
+                            })
+                        });
+                    }
+                });
+                let smart_casts = crate::scope::smart_casts_at(
+                    &ast.statements,
+                    source,
+                    byte_offset,
+                    &|_| None,
+                );
+                if let Some(sc) = smart_casts.get(root)
+                    && let Some(narrowed_head) = &sc.head
+                {
+                    hint = Some(narrowed_head.clone());
+                }
+            }
+            Some(hint.unwrap_or_else(|| root.clone()))
+        }
+        ExprKind::Call { callee, .. } => match &callee.kind {
+            ExprKind::Ident(name) => {
+                if let Some(builder) = fluent_constructor_builder_type(name) {
+                    return Some(builder.to_string());
+                }
+                if let Some(ast) = ast
+                    && let Some(ret) = find_fn_return_type_head_in_ast(ast, name)
+                {
+                    return Some(ret);
+                }
+                if let Some(canon_mod) = bindings.imported_members.get(name)
+                    && let Some(prov) = provider
+                    && let Some(target_path) = prov.resolve_module_path(canon_mod)
+                {
+                    if let Some(ret) = with_tree_dyn(prov, &target_path, |t| {
+                        t.ast
+                            .as_ref()
+                            .and_then(|a| find_fn_return_type_head_in_ast(a, name))
+                    })
+                    .flatten()
+                    {
+                        return Some(ret);
+                    }
+                }
+                None
+            }
+            ExprKind::Member {
+                object: inner_obj,
+                name,
+            } => {
+                if let Some(raw) = raw_module_chain_expr(inner_obj) {
+                    let canon_mod = resolve_module_ref(current_module, &raw);
+                    if let Some(prov) = provider
+                        && let Some(target_path) = prov.resolve_module_path(&canon_mod)
+                    {
+                        return with_tree_dyn(prov, &target_path, |t| {
+                            t.ast
+                                .as_ref()
+                                .and_then(|a| find_fn_return_type_head_in_ast(a, name))
+                        })
+                        .flatten();
+                    }
+                    return None;
+                }
+                if let ExprKind::Ident(alias) = &inner_obj.kind
+                    && let Some(canon_mod) = bindings.aliases.get(alias)
+                    && let Some(prov) = provider
+                    && let Some(target_path) = prov.resolve_module_path(canon_mod)
+                {
+                    return with_tree_dyn(prov, &target_path, |t| {
+                        t.ast
+                            .as_ref()
+                            .and_then(|a| find_fn_return_type_head_in_ast(a, name))
+                    })
+                    .flatten();
+                }
+                let inner_head = infer_receiver_hint_with_context(
+                    ast,
+                    source,
+                    current_module,
+                    bindings,
+                    provider,
+                    inner_obj,
+                    inner_obj.span.start,
+                );
+                if let Some(ref owner) = inner_head
+                    && let Some(ast) = ast
+                    && let Some(ret) = find_method_return_type_head_in_ast(ast, owner, name)
+                {
+                    return Some(ret);
+                }
+                inner_head
+            }
+            _ => None,
+        },
+        ExprKind::If {
+            then_block,
+            else_block: Some(other),
+            ..
+        } => crate::scope::branch_hint(then_block, other, |tail| {
+            infer_receiver_hint_with_context(
+                ast,
+                source,
+                current_module,
+                bindings,
+                provider,
+                tail,
+                tail.span.start,
+            )
+        }),
+        ExprKind::When { arms, .. } => {
+            crate::scope::blocks_hint(arms.iter().map(|arm| &arm.body), |tail| {
+                infer_receiver_hint_with_context(
+                    ast,
+                    source,
+                    current_module,
+                    bindings,
+                    provider,
+                    tail,
+                    tail.span.start,
+                )
+            })
+        }
+        _ => infer_expr_receiver_hint(object),
+    }
+}
+
+fn with_tree_dyn<R>(
+    provider: &dyn ProjectTreeProvider,
+    path: &str,
+    f: impl FnOnce(&SyntaxTree) -> R,
+) -> Option<R> {
+    if let Some((_, open)) = provider.open_tree(path) {
+        return Some(f(open));
+    }
+    let (_, src) = provider.module_source(path)?;
+    let parsed = SyntaxTree::parse(src);
+    Some(f(&parsed))
 }
 
 fn infer_call_target(
     tree: &SyntaxTree,
+    enclosing_ast: Option<&hiraku_script::Program>,
+    provider: Option<&dyn ProjectTreeProvider>,
     current_module: Option<&str>,
     bindings: &ModuleBindings,
     callee: &Expr,
     byte_offset: usize,
 ) -> Option<CallTarget> {
+    let ast = enclosing_ast.or(tree.ast.as_ref());
     match &callee.kind {
         ExprKind::Ident(name) => Some(CallTarget::LocalOrImported {
             imported_module: bindings.imported_members.get(name).cloned(),
@@ -1079,12 +1262,28 @@ fn infer_call_target(
                 });
             }
             Some(CallTarget::MemberMethod {
-                receiver: infer_receiver_hint_from_expr(tree, object, byte_offset),
+                receiver: infer_receiver_hint_with_context(
+                    ast,
+                    tree.source.as_ref(),
+                    current_module,
+                    bindings,
+                    provider,
+                    object,
+                    byte_offset,
+                ),
                 method: name.clone(),
             })
         }
         ExprKind::SafeMember { object, name } => Some(CallTarget::MemberMethod {
-            receiver: infer_receiver_hint_from_expr(tree, object, byte_offset),
+            receiver: infer_receiver_hint_with_context(
+                ast,
+                tree.source.as_ref(),
+                current_module,
+                bindings,
+                provider,
+                object,
+                byte_offset,
+            ),
             method: name.clone(),
         }),
         _ => None,
@@ -1117,8 +1316,15 @@ fn find_call_arg_label_at(
                 && arg.span.start <= tok_span.start
                 && tok_span.end <= arg.value.span.start
                 && argument_label_span(tree, arg) == Some(tok_span)
-                && let Some(target) =
-                    infer_call_target(tree, current_module, bindings, callee, callee.span.start)
+                && let Some(target) = infer_call_target(
+                    tree,
+                    None,
+                    None,
+                    current_module,
+                    bindings,
+                    callee,
+                    callee.span.start,
+                )
             {
                 matched = Some((target, label.to_string()));
                 return;
@@ -1501,6 +1707,7 @@ fn call_matches_context_param(
 }
 
 fn collect_context_override_labels_in_tree(
+    provider: &impl ProjectTreeProvider,
     path: &str,
     tree: &SyntaxTree,
     current_module: Option<&str>,
@@ -1526,9 +1733,15 @@ fn collect_context_override_labels_in_tree(
             if matched_spans.is_empty() {
                 return;
             }
-            if let Some(target) =
-                infer_call_target(tree, current_module, &bindings, callee, callee.span.start)
-                && call_matches_context_param(path, &target, resolved)
+            if let Some(target) = infer_call_target(
+                tree,
+                None,
+                Some(provider),
+                current_module,
+                &bindings,
+                callee,
+                callee.span.start,
+            ) && call_matches_context_param(path, &target, resolved)
             {
                 for span in matched_spans {
                     out.push(location_from_span(path, source, span));
@@ -1569,6 +1782,8 @@ fn collect_context_override_labels_in_tree(
                     }
                     if let Some(target) = infer_call_target(
                         &frag_tree,
+                        tree.ast.as_ref(),
+                        Some(provider),
                         current_module,
                         &bindings,
                         callee,
@@ -2475,7 +2690,14 @@ pub(crate) fn find_references(
                 decl_span: *decl_span,
             };
             collect_context_param_body_refs(path, tree, &resolved, &mut out);
-            collect_context_override_labels_in_tree(path, tree, current_module, &resolved, &mut out);
+            collect_context_override_labels_in_tree(
+                provider,
+                path,
+                tree,
+                current_module,
+                &resolved,
+                &mut out,
+            );
             if resolved.exported {
                 for p in provider.all_project_paths() {
                     if p == path {
@@ -2489,7 +2711,14 @@ pub(crate) fn find_references(
                         continue;
                     }
                     with_tree(provider, &p, |cmod, t| {
-                        collect_context_override_labels_in_tree(&p, t, cmod, &resolved, &mut out);
+                        collect_context_override_labels_in_tree(
+                            provider,
+                            &p,
+                            t,
+                            cmod,
+                            &resolved,
+                            &mut out,
+                        );
                     });
                 }
             }
@@ -2509,6 +2738,7 @@ pub(crate) fn find_references(
             if resolved.def_path == path {
                 collect_context_param_body_refs(path, tree, &resolved, &mut out);
                 collect_context_override_labels_in_tree(
+                    provider,
                     path,
                     tree,
                     current_module,
@@ -2519,6 +2749,7 @@ pub(crate) fn find_references(
                 with_tree(provider, &resolved.def_path, |cmod, def_tree| {
                     collect_context_param_body_refs(&resolved.def_path, def_tree, &resolved, &mut out);
                     collect_context_override_labels_in_tree(
+                        provider,
                         &resolved.def_path,
                         def_tree,
                         cmod,
@@ -2527,6 +2758,7 @@ pub(crate) fn find_references(
                     );
                 });
                 collect_context_override_labels_in_tree(
+                    provider,
                     path,
                     tree,
                     current_module,
@@ -2547,7 +2779,14 @@ pub(crate) fn find_references(
                         continue;
                     }
                     with_tree(provider, &p, |cmod, t| {
-                        collect_context_override_labels_in_tree(&p, t, cmod, &resolved, &mut out);
+                        collect_context_override_labels_in_tree(
+                            provider,
+                            &p,
+                            t,
+                            cmod,
+                            &resolved,
+                            &mut out,
+                        );
                     });
                 }
             }

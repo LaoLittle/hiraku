@@ -420,16 +420,16 @@ impl UiDocument {
             })
             .transpose()?;
 
-        // Determine calling convention from the compiled entry signature and enforce
-        // modal `close` parameter usage safety.
+        // Determine calling convention from the compiled entry signature (using only ordinary
+        // parameters after any `@:context(...)` slots) and enforce modal `close` usage safety.
         let entry_mode = if let Some(symbol) = entry_symbol {
-            let sig = bytecode
+            let func = bytecode
                 .function_index(symbol)
-                .map(|index| &bytecode.functions()[index].signature)
+                .map(|index| &bytecode.functions()[index])
                 .ok_or_else(|| {
                     entry_error("UI component function signature missing".into(), None)
                 })?;
-            let mode = classify_entry_signature(sig);
+            let mode = classify_entry_signature(&func.signature, func.context_count);
             if mode.is_modal()
                 && let Some((fn_name, params, body, span)) = entry_fn_ast
                 && let Some(close_param) = params.last()
@@ -537,6 +537,7 @@ impl UiDocument {
 
 fn classify_close_param(ty: &ScriptType) -> Option<(bool, bool, bool)> {
     let ScriptType::Callable {
+        contexts,
         receiver: None,
         parameters,
         result,
@@ -544,6 +545,9 @@ fn classify_close_param(ty: &ScriptType) -> Option<(bool, bool, bool)> {
     else {
         return None;
     };
+    if !contexts.is_empty() {
+        return None;
+    }
     if !matches!(result.as_ref(), ScriptType::Unit | ScriptType::Any) {
         return None;
     }
@@ -558,8 +562,12 @@ fn classify_close_param(ty: &ScriptType) -> Option<(bool, bool, bool)> {
     }
 }
 
-fn classify_entry_signature(sig: &hiraku_script::FunctionSignature) -> UiEntryMode {
-    match sig.parameters.as_slice() {
+fn classify_entry_signature(
+    sig: &hiraku_script::FunctionSignature,
+    context_count: u8,
+) -> UiEntryMode {
+    let ctx_count = usize::from(context_count).min(sig.parameters.len());
+    match &sig.parameters[ctx_count..] {
         [] => UiEntryMode::NoArgs,
         [single] => {
             if let Some((close_takes_value, result_is_unit, result_is_optional)) =

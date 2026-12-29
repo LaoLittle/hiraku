@@ -502,12 +502,14 @@ pub(super) fn check_type_with<'a>(
         }
         let (children, bytes, overhead) = match ty {
             ScriptType::Callable {
+                contexts,
                 receiver,
                 parameters,
                 ..
             } => (
-                parameters
+                contexts
                     .len()
+                    .saturating_add(parameters.len())
                     .saturating_add(1)
                     .saturating_add(usize::from(receiver.is_some())),
                 0,
@@ -590,10 +592,12 @@ pub(super) fn check_type_with<'a>(
         let next = depth + 1;
         match ty {
             ScriptType::Callable {
+                contexts,
                 receiver,
                 parameters,
                 result,
             } => {
+                pending.extend(contexts.iter().map(|ty| (ty, next, replace)));
                 if let Some(receiver) = receiver {
                     pending.push((receiver, next, replace));
                 }

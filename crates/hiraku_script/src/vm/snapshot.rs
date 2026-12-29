@@ -214,6 +214,7 @@ impl Vm {
         let registers = RegisterFrame::from_values(snapshot.registers, Default::default())?;
         Ok(Self {
             module: None,
+            linked_modules: Default::default(),
             outer_frame_depth: 0,
             outer_frame_slots: 0,
             suspended_slots,

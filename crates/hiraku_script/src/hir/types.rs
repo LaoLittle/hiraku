@@ -29,6 +29,7 @@ pub enum ScriptType {
     Module,
     Function,
     Callable {
+        contexts: Vec<ScriptType>,
         receiver: Option<Box<ScriptType>>,
         parameters: Vec<ScriptType>,
         result: Box<ScriptType>,
@@ -92,13 +93,15 @@ impl ScriptType {
             TypeParameter(_) => true,
             Optional(t) | List(t) => t.has_type_parameters(),
             Callable {
+                contexts,
                 receiver,
                 parameters,
                 result,
             } => {
-                receiver
-                    .as_deref()
-                    .is_some_and(Self::has_type_parameters)
+                contexts.iter().any(Self::has_type_parameters)
+                    || receiver
+                        .as_deref()
+                        .is_some_and(Self::has_type_parameters)
                     || parameters.iter().any(Self::has_type_parameters)
                     || result.has_type_parameters()
             }
@@ -135,15 +138,17 @@ impl ScriptType {
             || actual == &Self::Never
             || self == actual
             || matches!(actual, Self::Union(types) if types.iter().all(|actual| self.accepts(actual)))
-            || matches!((self, actual), (Self::Function, Self::Callable { .. }))
+            || matches!((self, actual), (Self::Function, Self::Callable { contexts, .. }) if contexts.is_empty())
             || matches!((self, actual), (Self::Tuple, Self::TupleOf(_) | Self::Unit))
             || matches!((self, actual), (Self::Unit, Self::TupleOf(empty)) | (Self::TupleOf(empty), Self::Unit) if empty.is_empty())
             || matches!((self, actual), (Self::TupleOf(expected), Self::TupleOf(actual))
                 if expected.len() == actual.len() && expected.iter().zip(actual).all(|(expected, actual)| expected.accepts(actual)))
             || matches!((self, actual), (
-                Self::Callable { receiver: expected_receiver, parameters: expected, result },
-                Self::Callable { receiver: actual_receiver, parameters: actual, result: actual_result },
-            ) if match (expected_receiver, actual_receiver) {
+                Self::Callable { contexts: expected_contexts, receiver: expected_receiver, parameters: expected, result },
+                Self::Callable { contexts: actual_contexts, receiver: actual_receiver, parameters: actual, result: actual_result },
+            ) if expected_contexts.len() == actual_contexts.len()
+                && expected_contexts.iter().zip(actual_contexts).all(|(expected, actual)| actual.accepts(expected))
+                && match (expected_receiver, actual_receiver) {
                     (None, None) => true,
                     (Some(expected), Some(actual)) => actual.accepts(expected),
                     _ => false,
@@ -152,8 +157,6 @@ impl ScriptType {
                 && expected.iter().zip(actual).all(|(expected, actual)| actual.accepts(expected))
                 && result.accepts(actual_result))
             || matches!(self, Self::Union(types) if types.iter().any(|expected| expected.accepts(actual)))
-            || matches!((self, actual),
-                (Self::Optional(_), Self::Optional(actual)) if actual.as_ref() == &Self::Any)
             || matches!((self, actual),
                 (Self::Optional(expected), Self::Optional(actual)) if expected.accepts(actual))
             || matches!(self, Self::Optional(inner) if inner.accepts(actual))

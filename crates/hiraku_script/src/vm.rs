@@ -21,7 +21,7 @@ use crate::{
     runtime::{CallArgument, Value},
 };
 
-pub const BYTECODE_VERSION: u16 = 32;
+pub const BYTECODE_VERSION: u16 = 33;
 
 /// Compiler-emitted declaration metadata for one module-local global entry.
 /// Aligned with [`Bytecode::globals`] by index.
@@ -74,8 +74,37 @@ pub struct Bytecode {
     pub instructions: Vec<Instruction>,
     pub(crate) functions: Vec<BytecodeFunction>,
     pub regions: Vec<BytecodeRegion>,
+    /// Logical callable signatures for non-local functions (imports/builtins)
+    /// referenced as function values in this module.
+    #[serde(default)]
+    pub callable_signatures: BTreeMap<SymbolId, crate::ScriptType>,
+    #[serde(skip)]
+    pub(crate) linked_callables: LinkedCallablesRef,
     #[serde(skip)]
     pub(crate) prepared_functions: PreparedFunctions,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct LinkedCallableModule {
+    pub(crate) functions: Vec<crate::ScriptType>,
+    pub(crate) function_indices: BTreeMap<SymbolId, usize>,
+    pub(crate) regions: Vec<crate::ScriptType>,
+    pub(crate) callable_signatures: BTreeMap<SymbolId, crate::ScriptType>,
+    pub(crate) calls: BTreeMap<SymbolId, crate::LinkedFunction>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct LinkedCallableTable {
+    pub(crate) modules: Vec<LinkedCallableModule>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct LinkedCallablesRef(pub(crate) Option<Arc<LinkedCallableTable>>);
+
+impl PartialEq for LinkedCallablesRef {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
 }
 
 /// Derived execution metadata is neither persisted nor part of code identity.
@@ -137,6 +166,9 @@ pub struct BytecodeFunction {
     pub exported: bool,
     /// Receiver, parameter and return types refer to this module's symbol manifest.
     pub signature: crate::FunctionSignature,
+    /// Number of leading entries in `signature.parameters` that are `@:context(...)` parameters.
+    #[serde(default)]
+    pub context_count: u8,
     pub parameters: Vec<u32>,
     pub register_count: u16,
     pub instructions: Vec<Instruction>,
@@ -146,6 +178,9 @@ pub struct BytecodeFunction {
 pub struct BytecodeRegion {
     pub captures: Vec<u32>,
     pub signature: crate::FunctionSignature,
+    /// Number of leading entries in `signature.parameters` that are `@:context(...)` parameters.
+    #[serde(default)]
+    pub context_count: u8,
     pub parameters: Vec<u32>,
     pub register_count: u16,
     pub instructions: Vec<Instruction>,
@@ -490,10 +525,211 @@ impl CallFrame {
     }
 }
 
+#[derive(Clone, Debug, Default)]
+pub(crate) struct LinkedModulesRef(pub(crate) Option<Arc<[crate::LinkedModule]>>);
+
+impl PartialEq for LinkedModulesRef {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+pub(crate) enum CallableTarget<'a> {
+    Function(SymbolId),
+    Closure {
+        region: u32,
+        type_bindings: &'a [(SymbolId, crate::ScriptType)],
+    },
+}
+
+pub(crate) struct CallableResolver<'a> {
+    module: Option<u32>,
+    bytecode: Option<&'a Bytecode>,
+    linked_modules: Option<&'a [crate::LinkedModule]>,
+}
+
+impl<'a> CallableResolver<'a> {
+    pub(crate) fn new(
+        module: Option<u32>,
+        bytecode: &'a Bytecode,
+        linked_modules: Option<&'a [crate::LinkedModule]>,
+    ) -> Self {
+        Self {
+            module,
+            bytecode: Some(bytecode),
+            linked_modules,
+        }
+    }
+
+    pub(crate) fn none() -> Self {
+        Self {
+            module: None,
+            bytecode: None,
+            linked_modules: None,
+        }
+    }
+
+    pub(crate) fn has_context(&self) -> bool {
+        self.bytecode.is_some()
+    }
+
+    pub(crate) fn function_callable_type(func: &BytecodeFunction) -> crate::ScriptType {
+        let ctx_count = usize::from(func.context_count).min(func.signature.parameters.len());
+        let contexts = func.signature.parameters[..ctx_count].to_vec();
+        let mut parameters = Vec::with_capacity(
+            usize::from(func.signature.receiver.is_some()) + func.signature.parameters.len()
+                - ctx_count,
+        );
+        if let Some(receiver) = &func.signature.receiver {
+            parameters.push(receiver.clone());
+        }
+        parameters.extend_from_slice(&func.signature.parameters[ctx_count..]);
+        crate::ScriptType::Callable {
+            contexts,
+            receiver: None,
+            parameters,
+            result: Box::new(func.signature.result.clone()),
+        }
+    }
+
+    pub(crate) fn region_callable_type(region: &BytecodeRegion) -> crate::ScriptType {
+        let ctx_count = usize::from(region.context_count).min(region.signature.parameters.len());
+        crate::ScriptType::Callable {
+            contexts: region.signature.parameters[..ctx_count].to_vec(),
+            receiver: region.signature.receiver.clone().map(Box::new),
+            parameters: region.signature.parameters[ctx_count..].to_vec(),
+            result: Box::new(region.signature.result.clone()),
+        }
+    }
+
+    fn resolve_in_table(
+        table: &LinkedCallableTable,
+        owner_id: u32,
+        target: CallableTarget<'_>,
+    ) -> Option<crate::ScriptType> {
+        let entry = table.modules.get(owner_id as usize)?;
+        match target {
+            CallableTarget::Function(symbol) => {
+                if let Some(&index) = entry.function_indices.get(&symbol) {
+                    return entry.functions.get(index).cloned();
+                }
+                if let Some(&linked_fn) = entry.calls.get(&symbol) {
+                    match linked_fn {
+                        crate::LinkedFunction::Script { module, function } => {
+                            return table
+                                .modules
+                                .get(module.0 as usize)?
+                                .functions
+                                .get(function as usize)
+                                .cloned();
+                        }
+                        crate::LinkedFunction::Native(_) => {
+                            return entry
+                                .callable_signatures
+                                .get(&symbol)
+                                .cloned()
+                                .or(Some(crate::ScriptType::Function));
+                        }
+                    }
+                }
+                entry.callable_signatures.get(&symbol).cloned()
+            }
+            CallableTarget::Closure {
+                region,
+                type_bindings,
+            } => {
+                let raw = entry.regions.get(region as usize)?.clone();
+                if type_bindings.is_empty() {
+                    Some(raw)
+                } else {
+                    let bindings: BTreeMap<SymbolId, crate::ScriptType> =
+                        type_bindings.iter().cloned().collect();
+                    crate::hir::substitute_type(&raw, &bindings).ok()
+                }
+            }
+        }
+    }
+
+    pub(crate) fn resolve(
+        &self,
+        owner: Option<u32>,
+        target: CallableTarget<'_>,
+    ) -> Option<crate::ScriptType> {
+        let linked_table = self
+            .bytecode
+            .and_then(|bc| bc.linked_callables.0.as_deref());
+        let (owner_bytecode, owner_linked) = match owner {
+            Some(owner_id) if Some(owner_id) != self.module => {
+                if let Some(table) = linked_table {
+                    return Self::resolve_in_table(table, owner_id, target);
+                }
+                let lm = self.linked_modules?.get(owner_id as usize)?;
+                (lm.execution_bytecode().as_ref(), Some(lm))
+            }
+            _ => {
+                let bc = self.bytecode?;
+                let lm = self
+                    .module
+                    .and_then(|id| self.linked_modules.and_then(|ms| ms.get(id as usize)));
+                (bc, lm)
+            }
+        };
+        match target {
+            CallableTarget::Function(symbol) => {
+                if let Some(index) = owner_bytecode.function_index(symbol) {
+                    return Some(Self::function_callable_type(&owner_bytecode.functions[index]));
+                }
+                if let Some(lm) = owner_linked
+                    && let Some(linked_fn) = lm.resolve_execution(symbol)
+                {
+                    match linked_fn {
+                        crate::LinkedFunction::Script { module, function } => {
+                            let target_bc = self
+                                .linked_modules?
+                                .get(module.0 as usize)?
+                                .execution_bytecode();
+                            let func = target_bc.functions.get(function as usize)?;
+                            return Some(Self::function_callable_type(func));
+                        }
+                        crate::LinkedFunction::Native(_) => {
+                            return owner_bytecode
+                                .callable_signatures
+                                .get(&symbol)
+                                .cloned()
+                                .or(Some(crate::ScriptType::Function));
+                        }
+                    }
+                }
+                if let Some(owner_id) = owner.or(self.module)
+                    && let Some(table) = linked_table
+                {
+                    return Self::resolve_in_table(table, owner_id, CallableTarget::Function(symbol));
+                }
+                owner_bytecode.callable_signatures.get(&symbol).cloned()
+            }
+            CallableTarget::Closure {
+                region,
+                type_bindings,
+            } => {
+                let code = owner_bytecode.regions.get(region as usize)?;
+                let raw = Self::region_callable_type(code);
+                if type_bindings.is_empty() {
+                    Some(raw)
+                } else {
+                    let bindings: BTreeMap<SymbolId, crate::ScriptType> =
+                        type_bindings.iter().cloned().collect();
+                    crate::hir::substitute_type(&raw, &bindings).ok()
+                }
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Vm {
     // Supplied by the linked executor, never inferred from a serialized value.
     module: Option<u32>,
+    linked_modules: LinkedModulesRef,
     outer_frame_depth: usize,
     outer_frame_slots: usize,
     suspended_slots: usize,
@@ -740,7 +976,12 @@ fn duration_binary(op: crate::BinaryOp, left: &Value, right: &Value) -> Result<V
 /// Non-coercing validation of already-exported boundary data. Values and types
 /// must use the same symbol space. Does not import, clone, or mutate the value.
 pub fn exported_value_matches(value: &Value, ty: &crate::ScriptType) -> Result<bool, VmError> {
-    argument_matches(value, ty, &crate::ObjectHeap::default())
+    argument_matches(
+        value,
+        ty,
+        &crate::ObjectHeap::default(),
+        &CallableResolver::none(),
+    )
 }
 
 
@@ -748,45 +989,52 @@ fn cast_value_with_heap(
     value: &Value,
     target: &crate::ScriptType,
     heap: &crate::objects::ObjectHeap,
+    resolver: &CallableResolver<'_>,
 ) -> Result<Value, VmError> {
     use crate::ScriptType as T;
     match (value, target) {
         (_, T::Any) => Ok(value.clone()),
         (Value::List(values), T::List(element)) => values
             .iter()
-            .map(|value| cast_value_with_heap(value, element, heap))
+            .map(|value| cast_value_with_heap(value, element, heap, resolver))
             .collect::<Result<Vec<_>, _>>()
             .map(Value::List),
         (Value::Tuple(values), T::TupleOf(types)) if values.len() == types.len() => values
             .iter()
             .zip(types)
-            .map(|(value, ty)| cast_value_with_heap(value, ty, heap))
+            .map(|(value, ty)| cast_value_with_heap(value, ty, heap, resolver))
             .collect::<Result<Vec<_>, _>>()
             .map(Value::Tuple),
         (Value::Null | Value::Optional(None), T::Optional(_)) => Ok(Value::Optional(None)),
         (Value::Optional(Some(value)), T::Optional(inner)) => {
-            cast_value_with_heap(value, inner, heap).map(|v| Value::Optional(Some(Box::new(v))))
+            cast_value_with_heap(value, inner, heap, resolver)
+                .map(|v| Value::Optional(Some(Box::new(v))))
         }
-        (Value::Optional(Some(value)), target) => cast_value_with_heap(value, target, heap),
-        (value, T::Optional(inner)) => {
-            cast_value_with_heap(value, inner, heap).map(|v| Value::Optional(Some(Box::new(v))))
+        (Value::Optional(Some(value)), target) => {
+            cast_value_with_heap(value, target, heap, resolver)
         }
+        (value, T::Optional(inner)) => cast_value_with_heap(value, inner, heap, resolver)
+            .map(|v| Value::Optional(Some(Box::new(v)))),
         (Value::Object(_), _) => heap
             .export(value)
-            .and_then(|exported| cast_value(&exported, target))
+            .and_then(|exported| cast_value(&exported, target, resolver))
             .map(|_| value.clone()),
-        _ => cast_value(value, target),
+        _ => cast_value(value, target, resolver),
     }
 }
 
-fn cast_value(value: &Value, target: &crate::ScriptType) -> Result<Value, VmError> {
+fn cast_value(
+    value: &Value,
+    target: &crate::ScriptType,
+    resolver: &CallableResolver<'_>,
+) -> Result<Value, VmError> {
     use crate::ScriptType;
 
     let mismatch = || VmError::CastFailed(format!("value cannot be cast to {target:?}"));
     if !matches!(target, ScriptType::Any | ScriptType::Optional(_))
         && let Value::Optional(Some(inner)) = value
     {
-        return cast_value(inner, target);
+        return cast_value(inner, target, resolver);
     }
     match target {
         ScriptType::Any => Ok(value.clone()),
@@ -832,8 +1080,29 @@ fn cast_value(value: &Value, target: &crate::ScriptType) -> Result<Value, VmErro
         ScriptType::Symbol if matches!(value, Value::Symbol(_)) => Ok(value.clone()),
         ScriptType::Selector if matches!(value, Value::Selector(_)) => Ok(value.clone()),
         ScriptType::Module if matches!(value, Value::Module(_)) => Ok(value.clone()),
-        ScriptType::Function if matches!(value, Value::Function { .. } | Value::Closure { .. }) => {
-            Ok(value.clone())
+        ScriptType::Function | ScriptType::Callable { .. } => {
+            let actual = match value {
+                Value::Function { module, symbol } => {
+                    resolver.resolve(*module, CallableTarget::Function(*symbol))
+                }
+                Value::Closure {
+                    module,
+                    region,
+                    type_bindings,
+                    ..
+                } => resolver.resolve(
+                    *module,
+                    CallableTarget::Closure {
+                        region: *region,
+                        type_bindings,
+                    },
+                ),
+                _ => None,
+            };
+            match actual {
+                Some(actual) if target.accepts(&actual) => Ok(value.clone()),
+                _ => Err(mismatch()),
+            }
         }
         ScriptType::Task if matches!(value, Value::Task(_)) => Ok(value.clone()),
         ScriptType::Named(expected) => match value {
@@ -860,7 +1129,7 @@ fn cast_value(value: &Value, target: &crate::ScriptType) -> Result<Value, VmErro
                 }
                 let mut values = vec![Value::Symbol(tag.clone())];
                 for (value, ty) in fields[1..].iter().zip(types) {
-                    values.push(cast_value(value, ty)?);
+                    values.push(cast_value(value, ty, resolver)?);
                 }
                 Ok(Value::Typed {
                     type_id: *name,
@@ -880,7 +1149,7 @@ fn cast_value(value: &Value, target: &crate::ScriptType) -> Result<Value, VmErro
                     .into_iter()
                     .map(|(field, ty)| {
                         let value = values.get(field).ok_or_else(mismatch)?;
-                        Ok((field.to_owned(), cast_value(value, ty)?))
+                        Ok((field.to_owned(), cast_value(value, ty, resolver)?))
                     })
                     .collect::<Result<crate::IndexMap<_, _>, _>>()
                     .map(|value| Value::Typed {
@@ -896,14 +1165,14 @@ fn cast_value(value: &Value, target: &crate::ScriptType) -> Result<Value, VmErro
         )),
         ScriptType::Optional(inner) => match value {
             Value::Optional(None) | Value::Null => Ok(Value::Optional(None)),
-            Value::Optional(Some(value)) => {
-                cast_value(value, inner).map(|value| Value::Optional(Some(Box::new(value))))
-            }
-            value => cast_value(value, inner).map(|value| Value::Optional(Some(Box::new(value)))),
+            Value::Optional(Some(value)) => cast_value(value, inner, resolver)
+                .map(|value| Value::Optional(Some(Box::new(value)))),
+            value => cast_value(value, inner, resolver)
+                .map(|value| Value::Optional(Some(Box::new(value)))),
         },
         ScriptType::Union(types) => types
             .iter()
-            .find_map(|candidate| cast_value(value, candidate).ok())
+            .find_map(|candidate| cast_value(value, candidate, resolver).ok())
             .ok_or_else(mismatch),
         ScriptType::TupleOf(types) => {
             let Value::Tuple(values) = value else {
@@ -916,7 +1185,7 @@ fn cast_value(value: &Value, target: &crate::ScriptType) -> Result<Value, VmErro
                 values
                     .iter()
                     .zip(types)
-                    .map(|(value, ty)| cast_value(value, ty))
+                    .map(|(value, ty)| cast_value(value, ty, resolver))
                     .collect::<Result<_, _>>()?,
             ))
         }
@@ -924,7 +1193,7 @@ fn cast_value(value: &Value, target: &crate::ScriptType) -> Result<Value, VmErro
         ScriptType::List(element) => match value {
             Value::List(values) => values
                 .iter()
-                .map(|value| cast_value(value, element))
+                .map(|value| cast_value(value, element, resolver))
                 .collect::<Result<Vec<_>, _>>()
                 .map(Value::List),
             _ => Err(mismatch()),
@@ -939,7 +1208,7 @@ fn cast_value(value: &Value, target: &crate::ScriptType) -> Result<Value, VmErro
                     .filter_map(|(name, value)| {
                         fields
                             .get(name)
-                            .map(|ty| Ok((name.clone(), cast_value(value, ty)?)))
+                            .map(|ty| Ok((name.clone(), cast_value(value, ty, resolver)?)))
                     })
                     .collect::<Result<crate::IndexMap<_, _>, _>>()
                     .map(Value::Map)
@@ -951,7 +1220,7 @@ fn cast_value(value: &Value, target: &crate::ScriptType) -> Result<Value, VmErro
                 .iter()
                 .map(|(name, value)| {
                     let ty = fields.get(name).ok_or_else(mismatch)?;
-                    Ok((name.clone(), cast_value(value, ty)?))
+                    Ok((name.clone(), cast_value(value, ty, resolver)?))
                 })
                 .collect::<Result<crate::IndexMap<_, _>, _>>()
                 .map(Value::Map),
@@ -960,7 +1229,7 @@ fn cast_value(value: &Value, target: &crate::ScriptType) -> Result<Value, VmErro
         ScriptType::Map(key, element) if key.as_ref() == &ScriptType::String => match value {
             Value::Map(values) => values
                 .iter()
-                .map(|(name, value)| Ok((name.clone(), cast_value(value, element)?)))
+                .map(|(name, value)| Ok((name.clone(), cast_value(value, element, resolver)?)))
                 .collect::<Result<crate::IndexMap<_, _>, _>>()
                 .map(Value::Map),
             _ => Err(mismatch()),

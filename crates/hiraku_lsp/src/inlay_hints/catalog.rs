@@ -33,6 +33,7 @@ pub(super) struct CallableSig {
     pub type_params: Vec<String>,
     pub params: Vec<ParamInfo>,
     pub context_params: BTreeMap<String, InferredType>,
+    pub context_types: Vec<InferredType>,
     pub return_type: InferredType,
     pub shape: CallShapeSignature,
     pub doc: Option<String>,
@@ -555,12 +556,14 @@ impl TypeCatalog {
         let mut shape_params = Vec::new();
         let mut has_real_param_names = false;
         let mut context_params = BTreeMap::new();
+        let mut context_types = Vec::with_capacity(context_parameters.len());
 
         for cp in context_parameters {
             let pty = cp
                 .ty
                 .as_ref()
                 .map_or(InferredType::Any, |t| from_type_expr(t, self_type, &self.aliases, 0));
+            context_types.push(pty.clone());
             context_params.insert(cp.name.clone(), pty);
         }
 
@@ -608,6 +611,7 @@ impl TypeCatalog {
             type_params: type_parameters.to_vec(),
             params,
             context_params,
+            context_types,
             return_type: ret,
             shape: CallShapeSignature {
                 params: shape_params,
@@ -937,6 +941,7 @@ fn parse_callable_from_detail(
         type_params,
         params,
         context_params: BTreeMap::new(),
+        context_types: Vec::new(),
         return_type,
         shape: CallShapeSignature {
             params: shape_params,
@@ -1121,6 +1126,7 @@ fn synthetic_single_arg_ctor(name: &str, return_type_name: &str) -> CallableSig 
             ty_display,
         }],
         context_params: BTreeMap::new(),
+        context_types: Vec::new(),
         return_type: InferredType::named(return_type_name, Vec::new()),
         shape: CallShapeSignature {
             params: vec![CallParamSpec {
@@ -1170,6 +1176,7 @@ fn make_intrinsic_sig(
         type_params: type_params.into_iter().map(str::to_string).collect(),
         params: p_infos,
         context_params: BTreeMap::new(),
+        context_types: Vec::new(),
         return_type: ret,
         shape: CallShapeSignature {
             params: s_params,
@@ -1259,6 +1266,7 @@ fn builtin_intrinsic_methods(owner: &str, method: &str) -> Vec<CallableSig> {
             vec![(
                 "transform",
                 InferredType::Function {
+                    contexts: Vec::new(),
                     receiver: None,
                     params: vec![t_param()],
                     ret: Box::new(u_param()),
@@ -1273,6 +1281,7 @@ fn builtin_intrinsic_methods(owner: &str, method: &str) -> Vec<CallableSig> {
             vec![(
                 "predicate",
                 InferredType::Function {
+                    contexts: Vec::new(),
                     receiver: None,
                     params: vec![t_param()],
                     ret: Box::new(InferredType::Primitive(PrimitiveTy::Bool)),
@@ -1287,6 +1296,7 @@ fn builtin_intrinsic_methods(owner: &str, method: &str) -> Vec<CallableSig> {
             vec![(
                 "action",
                 InferredType::Function {
+                    contexts: Vec::new(),
                     receiver: None,
                     params: vec![t_param()],
                     ret: Box::new(InferredType::Unit),

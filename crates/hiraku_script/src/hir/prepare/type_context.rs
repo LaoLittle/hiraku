@@ -144,12 +144,14 @@ impl<'budget> TypeContext<'budget> {
                 TypeExprKind::Qualified { .. } => (2, 0),
                 TypeExprKind::Tuple(types) | TypeExprKind::Union(types) => (types.len(), 0),
                 TypeExprKind::Function {
+                    contexts,
                     receiver,
                     parameters,
                     ..
                 } => (
-                    parameters
+                    contexts
                         .len()
+                        .saturating_add(parameters.len())
                         .saturating_add(1)
                         .saturating_add(usize::from(receiver.is_some())),
                     0,
@@ -167,10 +169,12 @@ impl<'budget> TypeContext<'budget> {
                 TypeExprKind::Qualified { owner, protocol } => { pending.push((owner, next)); pending.push((protocol, next)); }
                 TypeExprKind::Tuple(types) | TypeExprKind::Union(types) | TypeExprKind::Applied { arguments: types, .. } => pending.extend(types.iter().map(|ty| (ty, next))),
                 TypeExprKind::Function {
+                    contexts,
                     receiver,
                     parameters,
                     result,
                 } => {
+                    pending.extend(contexts.iter().map(|ty| (ty, next)));
                     if let Some(receiver) = receiver {
                         pending.push((receiver, next));
                     }
@@ -320,10 +324,14 @@ impl<'budget> TypeContext<'budget> {
                 }
             }
             TypeExprKind::Function {
+                contexts,
                 receiver,
                 parameters,
                 result,
             } => {
+                for ty in contexts {
+                    *ty = self.normalize(ty, active, errors, false, substitute_protocol_params);
+                }
                 if let Some(receiver) = receiver {
                     **receiver = self.normalize(receiver, active, errors, false, substitute_protocol_params);
                 }

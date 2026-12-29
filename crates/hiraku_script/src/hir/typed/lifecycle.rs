@@ -166,13 +166,15 @@ impl<'a, 'hir> Validator<'a, 'hir> {
     fn children_contain_builder(&self, ty: &ScriptType) -> bool {
         match ty {
             ScriptType::Callable {
+                contexts,
                 receiver,
                 parameters,
                 result,
             } => {
-                receiver
-                    .as_deref()
-                    .is_some_and(|ty| self.contains_builder(ty))
+                contexts.iter().any(|ty| self.contains_builder(ty))
+                    || receiver
+                        .as_deref()
+                        .is_some_and(|ty| self.contains_builder(ty))
                     || parameters.iter().any(|ty| self.contains_builder(ty))
                     || self.contains_builder(result)
             }
@@ -491,18 +493,22 @@ impl<'a, 'hir> Validator<'a, 'hir> {
             }
             ResolvedFunction::Dynamic => match self.ty(callee.ty) {
                 ScriptType::Callable {
+                    contexts,
                     receiver,
                     parameters,
                     ..
                 } => {
+                    let mut idx = index;
                     if let Some(receiver) = receiver {
-                        if index == 0 {
-                            Some(receiver)
-                        } else {
-                            parameters.get(index - 1)
+                        if idx == 0 {
+                            return Some(receiver);
                         }
+                        idx -= 1;
+                    }
+                    if idx < contexts.len() {
+                        Some(&contexts[idx])
                     } else {
-                        parameters.get(index)
+                        parameters.get(idx - contexts.len())
                     }
                 }
                 _ => None,

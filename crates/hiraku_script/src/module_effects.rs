@@ -402,7 +402,6 @@ impl<'a, 'b> Scanner<'a, 'b> {
             && self.local("withContext").is_none()
             && !self.index.globals.contains_key("withContext")
             && self.function("withContext").is_none()
-            && !self.index.native_names.contains_key("withContext")
     }
 
     fn direct_name(&self, expression: &Expr) -> Option<String> {
@@ -506,14 +505,18 @@ impl<'a, 'b> Scanner<'a, 'b> {
             if visible && function.hook && function.parameters.first()
                 .and_then(|parameter| parameter.ty.as_ref()).and_then(type_name)
                 .is_some_and(|parameter| owner == Some(parameter.as_str())
-                    || string_literal && parameter == "TextTemplate" && owner == Some("String")) {
+                    || string_literal && parameter == "TextTemplate" && owner == Some("String")
+                    || parameter == "Tuple" && owner.is_some_and(|o| o.starts_with('('))) {
                 self.call(id);
             }
         }
         for &builtin in self.index.natives.statement_commits() {
             let signature = self.index.natives.signature(builtin).expect("registered hook signature");
-            if signature.receiver.as_ref().or_else(|| signature.parameters.first())
-                .and_then(|ty| native_type_name(ty, self.index.natives)).as_deref() == owner {
+            if let Some(expected) = signature.receiver.as_ref().or_else(|| signature.parameters.first())
+                .and_then(|ty| native_type_name(ty, self.index.natives))
+                && (owner == Some(expected.as_str())
+                    || expected == "Tuple" && owner.is_some_and(|o| o.starts_with('(')))
+            {
                 self.native(builtin);
             }
         }
@@ -715,6 +718,8 @@ impl<'a, 'b> Scanner<'a, 'b> {
                 {
                     for argument in arguments {
                         self.expression(&argument.value);
+                        let owner = self.binding(&argument.value).owner;
+                        self.commit(owner.as_deref(), false);
                     }
                     self.value_block(block);
                     return;
@@ -733,6 +738,18 @@ impl<'a, 'b> Scanner<'a, 'b> {
                     // definitions, never from a public callable-name whitelist.
                 } else if let Some(id) = function {
                     self.call(id);
+                    let ctx_params = self.index.functions[id].context_parameters;
+                    let mut override_count = 0usize;
+                    for argument in arguments {
+                        if let Some(label) = argument.label.as_deref()
+                            && ctx_params.iter().any(|p| p.name == label)
+                        {
+                            override_count += 1;
+                            let owner = self.binding(&argument.value).owner;
+                            self.commit(owner.as_deref(), false);
+                        }
+                    }
+                    let ordinary_args = total_args.saturating_sub(override_count);
                     let non_self_params: Vec<_> = self.index.functions[id]
                         .parameters
                         .iter()
@@ -743,7 +760,7 @@ impl<'a, 'b> Scanner<'a, 'b> {
                         .last()
                         .is_some_and(|p| p.ty.as_ref().is_none_or(ast_type_can_accept_callable));
                     if has_trailing_callable
-                        && (total_args > direct_params || !last_accepts_callable)
+                        && (ordinary_args > direct_params || !last_accepts_callable)
                     {
                         if let Some(owner) = self.binding(expression).owner
                             && let Ok(Some(call_id)) = self.member(&self.index.methods, &owner, "call")
@@ -792,6 +809,14 @@ impl<'a, 'b> Scanner<'a, 'b> {
             }
             ExprKind::Member { object, name } | ExprKind::SafeMember { object, name } => {
                 self.expression(object);
+                if let Some(qname) = self.direct_name(expression) {
+                    if let Some(id) = self.function(&qname) {
+                        self.summary.calls.push((id, false));
+                    } else if let Some(&id) = self.index.native_names.get(&qname) {
+                        self.summary.effects.nonneutral |=
+                            self.index.natives.effect(id) != Some(NativeEffect::Pure);
+                    }
+                }
                 if let Some(owner) = self.binding(object).owner {
                     match self.member(&self.index.getters, &owner, name) {
                         Ok(Some(id)) => self.call(id),
@@ -917,6 +942,16 @@ impl<'a, 'b> Scanner<'a, 'b> {
                 let right = self.binding(right).owner;
                 duration_result_owner(*op, left.as_deref(), right.as_deref()).or(left)
             }
+            ExprKind::Tuple(values) => {
+                let items: Option<Vec<String>> = values
+                    .iter()
+                    .map(|value| self.binding(value).owner)
+                    .collect();
+                match items {
+                    Some(items) => Some(format_tuple_owner(&items)),
+                    None => Some("Tuple".into()),
+                }
+            }
             _ => literal_owner(expression),
         };
         let owned = match &expression.kind {
@@ -937,11 +972,24 @@ impl<'a, 'b> Scanner<'a, 'b> {
     }
 }
 
+fn format_tuple_owner(items: &[String]) -> String {
+    match items {
+        [] => "Unit".into(),
+        [only] => format!("({only},)"),
+        many => format!("({})", many.join(", ")),
+    }
+}
+
 fn type_name(ty: &TypeExpr) -> Option<String> {
     match &ty.kind {
         TypeExprKind::Named(name) | TypeExprKind::Applied { name, .. } => Some(name.clone()),
         TypeExprKind::Member { object, name } => Some(format!("{}.{name}", type_name(object)?)),
         TypeExprKind::Nullable(inner) => type_name(inner),
+        TypeExprKind::Unit => Some("Unit".into()),
+        TypeExprKind::Tuple(items) => {
+            let names: Option<Vec<String>> = items.iter().map(type_name).collect();
+            Some(names.map_or_else(|| "Tuple".into(), |ns| format_tuple_owner(&ns)))
+        }
         _ => None,
     }
 }
@@ -997,6 +1045,14 @@ fn native_type_name(ty: &ScriptType, natives: &BuiltinManifest) -> Option<String
         ScriptType::TextTemplate => Some("TextTemplate".into()),
         ScriptType::Module => Some("Module".into()),
         ScriptType::Unit => Some("Unit".into()),
+        ScriptType::Tuple => Some("Tuple".into()),
+        ScriptType::TupleOf(items) => {
+            let names: Option<Vec<String>> = items
+                .iter()
+                .map(|item| native_type_name(item, natives))
+                .collect();
+            Some(names.map_or_else(|| "Tuple".into(), |ns| format_tuple_owner(&ns)))
+        }
         _ => None,
     }
 }

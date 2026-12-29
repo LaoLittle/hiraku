@@ -32,10 +32,14 @@ pub(super) fn relocate_execution_symbols(
                 }
             }
             T::Callable {
+                contexts,
                 receiver,
                 parameters,
                 result,
             } => {
+                for ty in contexts {
+                    nominal_ids(ty, ids);
+                }
                 if let Some(receiver) = receiver {
                     nominal_ids(receiver, ids);
                 }
@@ -122,6 +126,9 @@ pub(super) fn relocate_execution_symbols(
             {
                 nominal_ids(ty, &mut ids);
             }
+        }
+        for ty in code.callable_signatures.values() {
+            nominal_ids(ty, &mut ids);
         }
         for instruction in code
             .instructions
@@ -342,6 +349,15 @@ fn relocate_bytecode_symbols(
     for region in &mut code.regions {
         signature(&mut region.signature, map);
     }
+    code.callable_signatures = std::mem::take(&mut code.callable_signatures)
+        .into_iter()
+        .map(|(sym, ty)| {
+            (
+                map(sym, false),
+                crate::contract::map_type_symbols_with(&ty, map),
+            )
+        })
+        .collect();
     for instruction in code
         .instructions
         .iter_mut()

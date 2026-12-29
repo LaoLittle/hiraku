@@ -330,10 +330,12 @@ impl<'a> Admission<'a> {
                         many!(Type, values);
                     }
                     TypeExprKind::Function {
+                        contexts,
                         receiver,
                         parameters,
                         result,
                     } => {
+                        many!(Type, contexts);
                         if let Some(receiver) = receiver {
                             push!(Type, receiver);
                         }

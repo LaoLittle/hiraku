@@ -937,3 +937,134 @@ fn optional_expressions_preserve_absence_and_lift_only_valid_payloads() {
         Some(TestDim::Int(777))
     );
 }
+
+#[test]
+fn r2_p1_08_context_bearing_ui_entry_does_not_masquerade_as_legacy_modal_callback() {
+    let mut registry = NativeRegistry::<()>::new();
+    api::register_hks(&mut registry).unwrap();
+
+    // `@:context(done: () -> Unit) global fn main() {}` has zero ordinary parameters;
+    // its context slot must NEVER be misclassified as a legacy positional modal close callback.
+    let doc = UiDocument::compile_function(
+        "ctx_entry.hks",
+        Some("main"),
+        vec![ScriptSource {
+            path: "ctx_entry.hks".into(),
+            namespace: None,
+            source: r#"
+@:context(done: () -> Unit)
+global fn main() {}
+"#
+            .into(),
+        }],
+        &registry.manifest(),
+        RenderOptions::plain(),
+    )
+    .expect("context-bearing UI entry compiles");
+    assert_eq!(doc.entry_mode, UiEntryMode::NoArgs);
+    assert!(!doc.entry_mode.is_modal());
+
+    // Even with a props parameter alongside a context callback, only ordinary parameters classify entry mode.
+    let doc_props = UiDocument::compile_function(
+        "ctx_props.hks",
+        Some("main"),
+        vec![ScriptSource {
+            path: "ctx_props.hks".into(),
+            namespace: None,
+            source: r#"
+@:context(done: () -> Unit)
+global fn main(count: Int) {}
+"#
+            .into(),
+        }],
+        &registry.manifest(),
+        RenderOptions::plain(),
+    )
+    .expect("context-bearing props UI entry compiles");
+    assert_eq!(doc_props.entry_mode, UiEntryMode::PropsOnly);
+    assert!(!doc_props.entry_mode.is_modal());
+}
+
+#[test]
+fn r2_p1_09_reactive_lifting_preserves_escaping_return_inside_with_context() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let displayed: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+    let mut registry = NativeRegistry::<Rc<RefCell<Vec<String>>>>::new();
+    registry
+        .register_fn(
+            "display",
+            hiraku_script::NativeEffect::Effect,
+            |out: &mut Rc<RefCell<Vec<String>>>, value: HksBindable<String>| {
+                match value {
+                    HksBindable::Value(s) => out.borrow_mut().push(s),
+                    HksBindable::Binding(_) => {
+                        return Err(NativeError::message(
+                            "escaping return expression must not be lifted into a binding",
+                        ));
+                    }
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+
+    let document = UiDocument::compile_function(
+        "early_return.hks",
+        Some("main"),
+        vec![ScriptSource {
+            path: "early_return.hks".into(),
+            namespace: None,
+            source: r#"
+global fn main(stop: Bool) {
+    display(withContext(0) {
+        if stop { return }
+        "ok"
+    })
+}
+"#
+            .into(),
+        }],
+        &registry.manifest(),
+        RenderOptions::plain(),
+    )
+    .expect("UI document with escaping return in withContext compiles");
+
+    // stop = true must return from `main` BEFORE calling `display`.
+    let mut vm = document
+        .invocation(vec![Value::Bool(true)])
+        .expect("invocation(true)");
+    let mut ctx = displayed.clone();
+    loop {
+        match vm.step().expect("step") {
+            Some(hiraku_script::LinkedVmEvent::Call(call)) => {
+                let res = registry.call(&mut ctx, &call).expect("native call");
+                vm.resume(res).expect("resume");
+            }
+            Some(hiraku_script::LinkedVmEvent::Completed(_)) => break,
+            _ => {}
+        }
+    }
+    assert!(
+        displayed.borrow().is_empty(),
+        "stop=true must return early without calling display, got: {:?}",
+        displayed.borrow()
+    );
+
+    // stop = false must evaluate to static "ok" and call display("ok").
+    let mut vm = document
+        .invocation(vec![Value::Bool(false)])
+        .expect("invocation(false)");
+    loop {
+        match vm.step().expect("step") {
+            Some(hiraku_script::LinkedVmEvent::Call(call)) => {
+                let res = registry.call(&mut ctx, &call).expect("native call");
+                vm.resume(res).expect("resume");
+            }
+            Some(hiraku_script::LinkedVmEvent::Completed(_)) => break,
+            _ => {}
+        }
+    }
+    assert_eq!(*displayed.borrow(), vec!["ok".to_string()]);
+}

@@ -78,13 +78,15 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                             .any(|v| v.iter().any(|f| mentions_param(f, param)))
                 }
                 ScriptType::Callable {
+                    contexts,
                     receiver,
                     parameters,
                     result,
                 } => {
-                    receiver
-                        .as_deref()
-                        .is_some_and(|r| mentions_param(r, param))
+                    contexts.iter().any(|c| mentions_param(c, param))
+                        || receiver
+                            .as_deref()
+                            .is_some_and(|r| mentions_param(r, param))
                         || parameters.iter().any(|p| mentions_param(p, param))
                         || mentions_param(result, param)
                 }
@@ -169,12 +171,12 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
             .map(|ty| match ty {
                 ScriptType::Union(arms) => {
                     let mut plain = arms.iter().filter(|arm| {
-                        !matches!(arm, ScriptType::Callable { receiver: None, parameters, .. } if parameters.is_empty())
+                        !matches!(arm, ScriptType::Callable { contexts, receiver: None, parameters, .. } if contexts.is_empty() && parameters.is_empty())
                     });
                     match (plain.next(), plain.next()) {
                         (Some(single), None)
                             if arms.iter().any(|arm| {
-                                matches!(arm, ScriptType::Callable { receiver: None, parameters, result } if parameters.is_empty() && result.as_ref() == single)
+                                matches!(arm, ScriptType::Callable { contexts, receiver: None, parameters, result } if contexts.is_empty() && parameters.is_empty() && result.as_ref() == single)
                             }) =>
                         {
                             single

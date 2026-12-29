@@ -1034,10 +1034,14 @@ fn collect_nominal_types(ty: &ScriptType, out: &mut BTreeMap<SymbolId, ScriptTyp
             }
         }
         ScriptType::Callable {
+            contexts,
             receiver,
             parameters,
             result,
         } => {
+            for ctx in contexts {
+                collect_nominal_types(ctx, out);
+            }
             if let Some(receiver) = receiver {
                 collect_nominal_types(receiver, out);
             }
@@ -1506,16 +1510,34 @@ fn check_declared_type_compatible(
 
         (
             T::Callable {
+                contexts: old_ctxs,
                 receiver: old_recv,
                 parameters: old_params,
                 result: old_res,
             },
             T::Callable {
+                contexts: new_ctxs,
                 receiver: new_recv,
                 parameters: new_params,
                 result: new_res,
             },
         ) => {
+            if old_ctxs.len() != new_ctxs.len() {
+                return Err(EntryGlobalsError::IncompatibleType {
+                    name: global_name.to_owned(),
+                    detail: "callable context parameter count changed".into(),
+                });
+            }
+            for (old_c, new_c) in old_ctxs.iter().zip(new_ctxs) {
+                check_declared_type_compatible(
+                    global_name,
+                    old_c,
+                    new_c,
+                    coordinates,
+                    destination,
+                    depth + 1,
+                )?;
+            }
             match (old_recv, new_recv) {
                 (None, None) => {}
                 (Some(old_r), Some(new_r)) => check_declared_type_compatible(
@@ -2139,11 +2161,19 @@ fn hash_type(h: &mut blake3::Hasher, ty: &ScriptType, code: &crate::Bytecode) {
             hash_sym(h, *id, code);
         }
         T::Callable {
+            contexts,
             receiver,
             parameters,
             result,
         } => {
             hash_tag(h, 20);
+            if !contexts.is_empty() {
+                hash_tag(h, 2);
+                hash_u64(h, contexts.len() as u64);
+                for c in contexts {
+                    hash_type(h, c, code);
+                }
+            }
             match receiver {
                 Some(r) => {
                     hash_tag(h, 1);

@@ -150,15 +150,18 @@ impl Budget {
                     pending.extend(types);
                 }
                 TypeExprKind::Function {
+                    contexts,
                     receiver,
                     parameters,
                     result,
                 } => {
-                    let children = parameters
+                    let children = contexts
                         .len()
+                        .saturating_add(parameters.len())
                         .saturating_add(1)
                         .saturating_add(usize::from(receiver.is_some()));
                     admitted.charge(children, slice_bytes::<TypeExpr>(children))?;
+                    pending.extend(contexts);
                     if let Some(receiver) = receiver {
                         pending.push(receiver);
                     }

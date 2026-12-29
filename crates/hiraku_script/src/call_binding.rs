@@ -67,7 +67,7 @@ impl std::hash::Hash for AuthoringFloat {
 ///
 /// Materialized directly at call / struct construction sites before MIR and VM
 /// bytecode generation so zero runtime opcodes or hidden closures are needed.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum ConstValue {
     Unit,
     Null,
@@ -81,6 +81,147 @@ pub enum ConstValue {
     /// stored without interning into any runtime [`crate::SymbolManifest`].
     EnumUnit(String),
     Tuple(Vec<ConstValue>),
+}
+
+// Preserve historical wire discriminants after retiring `Percent` (ordinal 6)
+// so legacy ordinal payloads never silently reinterpret `String` (8) as `EnumUnit` (9).
+impl Serialize for ConstValue {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Unit => serializer.serialize_unit_variant("ConstValue", 0, "Unit"),
+            Self::Null => serializer.serialize_unit_variant("ConstValue", 1, "Null"),
+            Self::Bool(v) => serializer.serialize_newtype_variant("ConstValue", 2, "Bool", v),
+            Self::Int(v) => serializer.serialize_newtype_variant("ConstValue", 3, "Int", v),
+            Self::UInt(v) => serializer.serialize_newtype_variant("ConstValue", 4, "UInt", v),
+            Self::Float(v) => serializer.serialize_newtype_variant("ConstValue", 5, "Float", v),
+            // Ordinal 6 is permanently reserved for retired `Percent`.
+            Self::Duration(v) => {
+                serializer.serialize_newtype_variant("ConstValue", 7, "Duration", v)
+            }
+            Self::String(v) => serializer.serialize_newtype_variant("ConstValue", 8, "String", v),
+            Self::EnumUnit(v) => {
+                serializer.serialize_newtype_variant("ConstValue", 9, "EnumUnit", v)
+            }
+            Self::Tuple(v) => serializer.serialize_newtype_variant("ConstValue", 10, "Tuple", v),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ConstValue {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        enum Tag {
+            Unit,
+            Null,
+            Bool,
+            Int,
+            UInt,
+            Float,
+            RetiredPercent,
+            Duration,
+            String,
+            EnumUnit,
+            Tuple,
+        }
+
+        struct TagVisitor;
+        impl<'de> serde::de::Visitor<'de> for TagVisitor {
+            type Value = Tag;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a ConstValue variant identifier")
+            }
+            fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                match v {
+                    0 => Ok(Tag::Unit),
+                    1 => Ok(Tag::Null),
+                    2 => Ok(Tag::Bool),
+                    3 => Ok(Tag::Int),
+                    4 => Ok(Tag::UInt),
+                    5 => Ok(Tag::Float),
+                    6 => Ok(Tag::RetiredPercent),
+                    7 => Ok(Tag::Duration),
+                    8 => Ok(Tag::String),
+                    9 => Ok(Tag::EnumUnit),
+                    10 => Ok(Tag::Tuple),
+                    _ => Err(E::invalid_value(serde::de::Unexpected::Unsigned(v), &self)),
+                }
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                match v {
+                    "Unit" => Ok(Tag::Unit),
+                    "Null" => Ok(Tag::Null),
+                    "Bool" => Ok(Tag::Bool),
+                    "Int" => Ok(Tag::Int),
+                    "UInt" => Ok(Tag::UInt),
+                    "Float" => Ok(Tag::Float),
+                    "Percent" => Ok(Tag::RetiredPercent),
+                    "Duration" => Ok(Tag::Duration),
+                    "String" => Ok(Tag::String),
+                    "EnumUnit" => Ok(Tag::EnumUnit),
+                    "Tuple" => Ok(Tag::Tuple),
+                    _ => Err(E::unknown_variant(
+                        v,
+                        &[
+                            "Unit", "Null", "Bool", "Int", "UInt", "Float", "Duration", "String",
+                            "EnumUnit", "Tuple",
+                        ],
+                    )),
+                }
+            }
+            fn visit_bytes<E: serde::de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
+                std::str::from_utf8(v)
+                    .map_err(|_| E::invalid_value(serde::de::Unexpected::Bytes(v), &self))
+                    .and_then(|s| self.visit_str(s))
+            }
+        }
+
+        impl<'de> Deserialize<'de> for Tag {
+            fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                deserializer.deserialize_identifier(TagVisitor)
+            }
+        }
+
+        struct ConstValueVisitor;
+        impl<'de> serde::de::Visitor<'de> for ConstValueVisitor {
+            type Value = ConstValue;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("enum ConstValue")
+            }
+            fn visit_enum<A: serde::de::EnumAccess<'de>>(
+                self,
+                data: A,
+            ) -> Result<Self::Value, A::Error> {
+                use serde::de::{Error, VariantAccess};
+                let (tag, variant) = data.variant::<Tag>()?;
+                match tag {
+                    Tag::Unit => {
+                        variant.unit_variant()?;
+                        Ok(ConstValue::Unit)
+                    }
+                    Tag::Null => {
+                        variant.unit_variant()?;
+                        Ok(ConstValue::Null)
+                    }
+                    Tag::Bool => Ok(ConstValue::Bool(variant.newtype_variant()?)),
+                    Tag::Int => Ok(ConstValue::Int(variant.newtype_variant()?)),
+                    Tag::UInt => Ok(ConstValue::UInt(variant.newtype_variant()?)),
+                    Tag::Float => Ok(ConstValue::Float(variant.newtype_variant()?)),
+                    Tag::RetiredPercent => Err(Error::custom(
+                        "legacy ConstValue::Percent (ordinal 6) is retired and unsupported",
+                    )),
+                    Tag::Duration => Ok(ConstValue::Duration(variant.newtype_variant()?)),
+                    Tag::String => Ok(ConstValue::String(variant.newtype_variant()?)),
+                    Tag::EnumUnit => Ok(ConstValue::EnumUnit(variant.newtype_variant()?)),
+                    Tag::Tuple => Ok(ConstValue::Tuple(variant.newtype_variant()?)),
+                }
+            }
+        }
+
+        const VARIANTS: &[&str] = &[
+            "Unit", "Null", "Bool", "Int", "UInt", "Float", "Percent", "Duration", "String",
+            "EnumUnit", "Tuple",
+        ];
+        deserializer.deserialize_enum("ConstValue", VARIANTS, ConstValueVisitor)
+    }
 }
 
 impl ConstValue {

@@ -1,4 +1,4 @@
-use super::{Value, VmError};
+use super::{CallableResolver, CallableTarget, Value, VmError};
 use crate::{ScriptType as T, limits::{MAX_TYPE_WORK, MAX_VALUE_DEPTH}};
 use std::collections::BTreeSet;
 
@@ -11,7 +11,12 @@ enum Work<'a> {
     Leave(crate::ObjectId),
 }
 
-pub(super) fn argument_matches(value: &Value, ty: &T, heap: &crate::ObjectHeap) -> Result<bool, VmError> {
+pub(super) fn argument_matches(
+    value: &Value,
+    ty: &T,
+    heap: &crate::ObjectHeap,
+    resolver: &CallableResolver<'_>,
+) -> Result<bool, VmError> {
     crate::objects::graph::admit(value)?;
     let mut pending = vec![Work::Check(value.clone(), ty, 0)];
     let mut results = Vec::new();
@@ -60,8 +65,45 @@ pub(super) fn argument_matches(value: &Value, ty: &T, heap: &crate::ObjectHeap) 
                     | (T::Symbol, Value::Symbol(_)) | (T::Selector, Value::Selector(_)) | (T::Module, Value::Module(_)) | (T::Task, Value::Task(_))
                     | (T::Tuple, Value::Tuple(_)) | (T::Int, Value::Int(_)) | (T::UInt, Value::UInt(_))
                     | (T::Optional(_), Value::Optional(None) | Value::Null)
-                    | (T::Function | T::Callable { .. }, Value::Function { .. } | Value::Closure { .. })
                     | (T::Named(_), Value::Handle { .. } | Value::Typed { .. }) => { results.push(true); continue; }
+                    (T::Function | T::Callable { .. }, Value::Function { module, symbol }) => {
+                        let ok = if resolver.has_context() {
+                            resolver
+                                .resolve(module, CallableTarget::Function(symbol))
+                                .is_some_and(|actual| ty.accepts(&actual))
+                        } else {
+                            matches!(ty, T::Function)
+                                || matches!(ty, T::Callable { contexts, .. } if contexts.is_empty())
+                        };
+                        results.push(ok);
+                        continue;
+                    }
+                    (
+                        T::Function | T::Callable { .. },
+                        Value::Closure {
+                            module,
+                            region,
+                            type_bindings,
+                            ..
+                        },
+                    ) => {
+                        let ok = if resolver.has_context() {
+                            resolver
+                                .resolve(
+                                    module,
+                                    CallableTarget::Closure {
+                                        region,
+                                        type_bindings: &type_bindings,
+                                    },
+                                )
+                                .is_some_and(|actual| ty.accepts(&actual))
+                        } else {
+                            matches!(ty, T::Function)
+                                || matches!(ty, T::Callable { contexts, .. } if contexts.is_empty())
+                        };
+                        results.push(ok);
+                        continue;
+                    }
                     (T::Optional(inner), Value::Optional(Some(value))) => vec![(*value, inner)],
                     (T::Optional(inner), value) => vec![(value, inner)],
                     (T::TupleOf(types), Value::Tuple(values)) if types.len() == values.len() => values.into_iter().zip(types).collect(),
@@ -137,24 +179,26 @@ mod tests {
     #[test]
     fn computed_string_is_a_template_but_lazy_templates_are_not_strings() {
         let heap = crate::ObjectHeap::default();
+        let resolver = CallableResolver::none();
         let computed = Value::String("#text(\"　森\")".into());
-        assert!(argument_matches(&computed, &T::TextTemplate, &heap).unwrap());
+        assert!(argument_matches(&computed, &T::TextTemplate, &heap, &resolver).unwrap());
         let lazy = Value::TextTemplate("${name}".into());
-        assert!(!argument_matches(&lazy, &T::String, &heap).unwrap());
+        assert!(!argument_matches(&lazy, &T::String, &heap, &resolver).unwrap());
     }
 
     #[test]
     fn object_chasing_is_bounded_without_rejecting_long_acyclic_arguments() {
         let mut heap = crate::ObjectHeap::default();
+        let resolver = CallableResolver::none();
         let first = heap.allocate(Value::Int(7)).unwrap();
         let mut tail = first.clone();
         for _ in 0..4096 { tail = heap.allocate(tail).unwrap(); }
-        assert!(argument_matches(&tail, &T::Int, &heap).unwrap());
+        assert!(argument_matches(&tail, &T::Int, &heap, &resolver).unwrap());
         let Value::Object(id) = first else { panic!("object") };
         heap.replace(id, tail.clone()).unwrap();
-        assert_eq!(argument_matches(&tail, &T::Int, &heap), Err(VmError::CyclicHostValue));
-        assert!(argument_matches(&tail, &T::Any, &heap).unwrap());
+        assert_eq!(argument_matches(&tail, &T::Int, &heap, &resolver), Err(VmError::CyclicHostValue));
+        assert!(argument_matches(&tail, &T::Any, &heap, &resolver).unwrap());
         heap.replace(id, Value::String("recovered".into())).unwrap();
-        assert!(argument_matches(&tail, &T::String, &heap).unwrap());
+        assert!(argument_matches(&tail, &T::String, &heap, &resolver).unwrap());
     }
 }

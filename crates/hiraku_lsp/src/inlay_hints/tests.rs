@@ -767,3 +767,77 @@ fn safe_tuple_projection_preserves_nested_optional_layer() {
         ]
     );
 }
+
+#[test]
+fn context_bearing_callable_types_render_and_infer_generics_in_inlay_hints() {
+    let src = concat!(
+        "struct Modal<P, R> { props: P }\n",
+        "struct UiNode { text: String }\n",
+        "@:context(modal: Modal<String, Int>)\n",
+        "fn confirmView() -> UiNode { UiNode.{ text: modal.props } }\n",
+        "fn openModal<P, R>(component: @:context(Modal<P, R>) () -> UiNode, props: P) -> R { panic(\"host\") }\n",
+        "let viewRef = confirmView\n",
+        "let answer = openModal(confirmView, \"Delete?\")\n",
+    );
+    let hints = hints_for(src);
+    let type_hints: Vec<(String, String)> = hints
+        .iter()
+        .filter(|h| h.kind == InlayHintKind::Type)
+        .map(|h| {
+            let ident = src[..h.offset]
+                .rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .next()
+                .unwrap()
+                .to_string();
+            (ident, h.label.clone())
+        })
+        .collect();
+    assert_eq!(
+        type_hints,
+        vec![
+            (
+                "viewRef".into(),
+                ": @:context(Modal<String, Int>) () -> UiNode".into(),
+            ),
+            ("answer".into(), ": Int".into()),
+        ]
+    );
+}
+
+#[test]
+fn r2_p2_05_and_06_exact_first_context_unification_and_parenthesized_callable_union() {
+    let src = concat!(
+        "@:context(i: Int, s: String)\n",
+        "fn show() {}\n",
+        "fn pick<T>(f: @:context(T, Int) () -> Unit) -> T? { null }\n",
+        "let picked = pick(show)\n",
+        "fn choose(flag: Bool) -> (@:context(Int) () -> String) | Bool {\n",
+        "    if flag { true } else { { @:context(n: Int) in \"ok\" } }\n",
+        "}\n",
+        "let unionVal = choose(true)\n",
+    );
+    let hints = hints_for(src);
+    let type_hints: Vec<(String, String)> = hints
+        .iter()
+        .filter(|h| h.kind == InlayHintKind::Type)
+        .map(|h| {
+            let ident = src[..h.offset]
+                .rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .next()
+                .unwrap()
+                .to_string();
+            (ident, h.label.clone())
+        })
+        .collect();
+    assert!(
+        type_hints.contains(&("picked".into(), ": String?".into())),
+        "expected exact-first context match to infer String?, got: {type_hints:?}"
+    );
+    assert!(
+        type_hints.contains(&(
+            "unionVal".into(),
+            ": (@:context(Int) () -> String) | Bool".into()
+        )),
+        "expected parenthesized callable arm in union hint, got: {type_hints:?}"
+    );
+}

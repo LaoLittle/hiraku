@@ -1028,10 +1028,14 @@ impl<'a> Scope<'a> {
                 }
             }
             TypeExprKind::Function {
+                contexts,
                 receiver,
                 parameters,
                 result,
             } => {
+                for context in contexts {
+                    self.ty(context);
+                }
                 if let Some(receiver) = receiver {
                     self.ty(receiver);
                 }

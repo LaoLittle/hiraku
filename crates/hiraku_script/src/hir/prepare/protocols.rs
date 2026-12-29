@@ -605,10 +605,23 @@ fn canonical_type_key(ty: &TypeExpr) -> String {
                 .join("|")
         ),
         TypeExprKind::Function {
+            contexts,
             receiver,
             parameters,
             result,
         } => {
+            let ctx = if contexts.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "@:context({})",
+                    contexts
+                        .iter()
+                        .map(canonical_type_key)
+                        .collect::<Vec<_>>()
+                        .join(",")
+                )
+            };
             let recv = receiver
                 .as_ref()
                 .map_or(String::new(), |r| format!("{}.", canonical_type_key(r)));
@@ -617,7 +630,7 @@ fn canonical_type_key(ty: &TypeExpr) -> String {
                 .map(canonical_type_key)
                 .collect::<Vec<_>>()
                 .join(",");
-            format!("({recv}({params})->{})", canonical_type_key(result))
+            format!("({ctx}{recv}({params})->{})", canonical_type_key(result))
         }
         TypeExprKind::Member { object, name } => {
             format!("{}.{name}", canonical_type_key(object))
@@ -692,10 +705,14 @@ fn rewrite_assoc_type(
             }
         }
         TypeExprKind::Function {
+            contexts,
             receiver,
             parameters,
             result,
         } => {
+            for ctx in contexts {
+                rewrite_assoc_type(ctx, rewrites, errors);
+            }
             if let Some(receiver) = receiver {
                 rewrite_assoc_type(receiver, rewrites, errors);
             }
@@ -894,10 +911,12 @@ pub(crate) fn canonical(ty: &TypeExpr) -> TypeExpr {
                 arguments: types, ..
             } => types.iter_mut().for_each(clear),
             TypeExprKind::Function {
+                contexts,
                 receiver,
                 parameters,
                 result,
             } => {
+                contexts.iter_mut().for_each(clear);
                 if let Some(receiver) = receiver {
                     clear(receiver);
                 }
@@ -1038,10 +1057,21 @@ fn validate_protocol_type_expr(
             }
         }
         TypeExprKind::Function {
+            contexts,
             receiver,
             parameters,
             result,
         } => {
+            for ctx in contexts {
+                validate_protocol_type_expr(
+                    ctx,
+                    proto_name,
+                    type_parameters,
+                    associated_types,
+                    is_known_outer_type,
+                    errors,
+                );
+            }
             if let Some(recv) = receiver {
                 validate_protocol_type_expr(
                     recv,
@@ -1136,12 +1166,20 @@ fn find_bare_associated_type<'a>(
             .iter()
             .find_map(|inner| find_bare_associated_type(inner, type_parameters, associated_types)),
         TypeExprKind::Function {
+            contexts,
             receiver,
             parameters,
             result,
-        } => receiver
-            .as_deref()
-            .and_then(|recv| find_bare_associated_type(recv, type_parameters, associated_types))
+        } => contexts
+            .iter()
+            .find_map(|ctx| {
+                find_bare_associated_type(ctx, type_parameters, associated_types)
+            })
+            .or_else(|| {
+                receiver
+                    .as_deref()
+                    .and_then(|recv| find_bare_associated_type(recv, type_parameters, associated_types))
+            })
             .or_else(|| {
                 parameters.iter().find_map(|param| {
                     find_bare_associated_type(param, type_parameters, associated_types)

@@ -312,6 +312,7 @@ pub enum TypeExprKind {
     Tuple(Vec<TypeExpr>),
     Union(Vec<TypeExpr>),
     Function {
+        contexts: Vec<TypeExpr>,
         receiver: Option<Box<TypeExpr>>,
         parameters: Vec<TypeExpr>,
         result: Box<TypeExpr>,

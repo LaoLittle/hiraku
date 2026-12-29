@@ -373,10 +373,15 @@ pub(crate) fn map_type_symbols_with(
                 .collect(),
         },
         T::Callable {
+            contexts,
             receiver,
             parameters,
             result,
         } => T::Callable {
+            contexts: contexts
+                .iter()
+                .map(|ty| map_type_symbols_with(ty, map))
+                .collect(),
             receiver: receiver
                 .as_deref()
                 .map(|ty| Box::new(map_type_symbols_with(ty, map))),
@@ -501,12 +506,14 @@ mod tests {
             ScriptType::Function,
             ScriptType::Task,
             ScriptType::Callable {
+                contexts: Vec::new(),
                 receiver: None,
                 parameters: vec![],
                 result: Box::new(ScriptType::Unit),
             },
             ScriptType::Any,
             ScriptType::Callable {
+                contexts: Vec::new(),
                 receiver: None,
                 parameters: Vec::new(),
                 result: Box::new(ScriptType::Int),

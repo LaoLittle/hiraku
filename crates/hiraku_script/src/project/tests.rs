@@ -510,10 +510,12 @@ fn generic_native_callable_infers_ui_open_props_and_return_types() {
                 receiver: None,
                 parameters: vec![
                     ScriptType::Callable {
+                        contexts: Vec::new(),
                         receiver: None,
                         parameters: vec![
                             p.clone(),
                             ScriptType::Callable {
+                                contexts: Vec::new(),
                                 receiver: None,
                                 parameters: vec![r.clone()],
                                 result: Box::new(ScriptType::Unit),

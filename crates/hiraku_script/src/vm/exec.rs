@@ -48,6 +48,7 @@ impl Vm {
         strings.prepare(&bytecode.strings, &bytecode.symbols);
         Ok(Self {
             module: None,
+            linked_modules: Default::default(),
             outer_frame_depth: 0,
             outer_frame_slots: 0,
             suspended_slots: 0,
@@ -100,6 +101,7 @@ impl Vm {
         Self::admit_initial_frame(&bytecode, code.register_count)?;
         Ok(Self {
             module: None,
+            linked_modules: Default::default(),
             outer_frame_depth: 0,
             outer_frame_slots: 0,
             suspended_slots: 0,
@@ -185,6 +187,7 @@ impl Vm {
         Self::admit_initial_frame(&bytecode, register_count)?;
         let mut vm = Self {
             module: None,
+            linked_modules: Default::default(),
             outer_frame_depth: 0,
             outer_frame_slots: 0,
             suspended_slots: 0,
@@ -626,12 +629,14 @@ impl Vm {
                     let super::CastInstruction { dst, value, ref target, mode } = *cast.as_ref();
                     let target = crate::hir::substitute_type(&target, &self.type_bindings)?;
                     if mode.is_type_test() {
+                        let resolver = self.callable_resolver();
                         let (slot, heap) = self.registers.slot_and_heap(value)?;
                         let mut matched = crate::value_heap::slot_matches_type(
                             slot,
                             heap,
                             &target,
                             &self.objects,
+                            &resolver,
                         )?;
                         if mode == crate::CastMode::IsNot {
                             matched = !matched;
@@ -640,7 +645,10 @@ impl Vm {
                         continue;
                     }
                     let source = self.read(value)?;
-                    let value = cast_value_with_heap(&source, &target, &self.objects);
+                    let value = {
+                        let resolver = self.callable_resolver();
+                        cast_value_with_heap(&source, &target, &self.objects, &resolver)
+                    };
                     let value = match (mode, value) {
                         (crate::CastMode::Optional, Ok(value)) => {
                             Value::Optional(Some(Box::new(value)))
@@ -959,6 +967,18 @@ impl Vm {
     /// callable ownership, not capability grants or access to native intrinsics.
     pub fn set_module(&mut self, module: crate::ModuleId) {
         self.module = Some(module.0);
+    }
+
+    pub(crate) fn set_linked_modules(&mut self, modules: Arc<[crate::LinkedModule]>) {
+        self.linked_modules = super::LinkedModulesRef(Some(modules));
+    }
+
+    fn callable_resolver(&self) -> super::CallableResolver<'_> {
+        super::CallableResolver::new(
+            self.module,
+            &self.bytecode,
+            self.linked_modules.0.as_deref(),
+        )
     }
 
     pub fn bytecode(&self) -> &Bytecode {
@@ -1346,6 +1366,7 @@ impl Vm {
                 (&region.parameters, &region.signature)
             }
         };
+        let resolver = self.callable_resolver();
         let types = signature.receiver.iter().chain(&signature.parameters);
         for (index, (local, ty)) in parameters.iter().zip(types).enumerate() {
             let ty = crate::hir::substitute_type(ty, &self.type_bindings)?;
@@ -1356,6 +1377,7 @@ impl Vm {
                     .ok_or(VmError::InvalidLocal(*local))?,
                 &ty,
                 &self.objects,
+                &resolver,
             )? {
                 return Err(VmError::ArgumentTypeMismatch {
                     argument: index + 1,

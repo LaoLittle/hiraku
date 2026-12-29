@@ -2619,4 +2619,36 @@ helper()
             assert_eq!(spans, vec![(decl_ident_start, ident), (use_start, ident)]);
         }
     }
+
+    #[test]
+    fn r2_p2_04_rename_context_param_updates_factory_receiver_explicit_override() {
+        let mut svc = LanguageService::new();
+        let src = concat!(
+            "struct D {}\n",
+            "fn make() -> D { D.{} }\n",
+            "extend D {\n",
+            "    @:context(n: Int)\n",
+            "    fn read(self) -> Int { n }\n",
+            "}\n",
+            "let _ = make().read(n: 1)\n",
+        );
+        svc.open_or_update("scripts/factory_ctx.hks", DocumentKind::Hks, src);
+        let decl_offset = src.find("n: Int").unwrap();
+        let label_offset = src.find("n: 1").unwrap();
+        let edits = svc
+            .rename("scripts/factory_ctx.hks", decl_offset, "count")
+            .expect("rename context param");
+        let starts: Vec<usize> = edits["scripts/factory_ctx.hks"]
+            .iter()
+            .map(|e| e.span.start)
+            .collect();
+        assert!(
+            starts.contains(&decl_offset),
+            "expected decl edit in {starts:?}"
+        );
+        assert!(
+            starts.contains(&label_offset),
+            "expected factory-receiver override label edit at {label_offset} in {starts:?}"
+        );
+    }
 }

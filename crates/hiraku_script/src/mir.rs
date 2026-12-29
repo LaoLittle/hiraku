@@ -22,6 +22,7 @@ pub struct MirProgram {
 #[derive(Clone, Debug, PartialEq)]
 pub struct MirFunction {
     pub signature: crate::FunctionSignature,
+    pub context_count: u8,
     pub blocks: Vec<MirBasicBlock>,
     pub regions: Vec<MirFunction>,
     pub parameters: Vec<crate::HirLocalId>,
@@ -381,6 +382,7 @@ pub fn lower_hir_to_mir(hir: &HirProgram<'_>) -> Result<MirProgram, Vec<MirLower
             } else {
                 None
             };
+            lowered.context_count = function.context_count;
             lowered.signature = crate::FunctionSignature {
                 receiver,
                 parameters,
@@ -496,6 +498,7 @@ impl<'types> MirBuilder<'types> {
                 result: crate::ScriptType::Any,
                 auto_bounds: Vec::new(),
             },
+            context_count: 0,
             blocks: builder.blocks,
             regions: builder.regions,
             parameters,
@@ -503,33 +506,39 @@ impl<'types> MirBuilder<'types> {
         }
     }
 
-    fn closure_signature(&self, expression: &HirExpr<'_>) -> crate::FunctionSignature {
-        let (parameters, result) = match self.types.get(expression.ty) {
+    fn closure_signature(&self, expression: &HirExpr<'_>) -> (crate::FunctionSignature, u8) {
+        let (receiver, parameters, result, context_count) = match self.types.get(expression.ty) {
             Some(crate::ScriptType::Callable {
+                contexts,
                 receiver,
                 parameters,
                 result,
             }) => {
-                let mut full_parameters =
-                    Vec::with_capacity(usize::from(receiver.is_some()) + parameters.len());
-                if let Some(receiver) = receiver {
-                    full_parameters.push(receiver.as_ref().clone());
-                }
+                let mut full_parameters = Vec::with_capacity(contexts.len() + parameters.len());
+                full_parameters.extend(contexts.iter().cloned());
                 full_parameters.extend(parameters.iter().cloned());
-                (full_parameters, result.as_ref().clone())
+                (
+                    receiver.as_deref().cloned(),
+                    full_parameters,
+                    result.as_ref().clone(),
+                    contexts.len().min(u8::MAX as usize) as u8,
+                )
             }
             // Native trailing blocks currently have an erased Function type,
             // but always have zero parameters.
-            Some(crate::ScriptType::Function) => (Vec::new(), crate::ScriptType::Any),
+            Some(crate::ScriptType::Function) => (None, Vec::new(), crate::ScriptType::Any, 0),
             _ => unreachable!("typed HIR closures must have a callable or binding type"),
         };
-        crate::FunctionSignature {
-            receiver: None,
-            parameters,
-            variadic: None,
-            result,
-            auto_bounds: Vec::new(),
-        }
+        (
+            crate::FunctionSignature {
+                receiver,
+                parameters,
+                variadic: None,
+                result,
+                auto_bounds: Vec::new(),
+            },
+            context_count,
+        )
     }
 
     fn lower_block(
@@ -664,11 +673,11 @@ impl<'types> MirBuilder<'types> {
             }
             HirStmtKind::While { condition, body } => {
                 let condition_id = self.new_block();
-                let body_id = self.new_block();
-                let exit_id = self.new_block();
                 self.jump_if_unset(condition_id);
                 self.current = condition_id;
                 let condition = self.lower_expression(condition, errors)?;
+                let body_id = self.new_block();
+                let exit_id = self.new_block();
                 self.current_block_mut().terminator = MirTerminator::Branch {
                     condition,
                     then_block: body_id,
@@ -1063,9 +1072,11 @@ impl<'types> MirBuilder<'types> {
                         },
                     }
                 }));
-                let dynamic_callee = matches!(function, ResolvedFunction::Dynamic)
-                    .then(|| self.lower_expression(callee, errors))
-                    .flatten();
+                let dynamic_callee = if matches!(function, ResolvedFunction::Dynamic) {
+                    Some(self.lower_expression(callee, errors)?)
+                } else {
+                    None
+                };
                 let receiver = match callee.kind {
                     HirExprKind::Member { object, .. }
                         if matches!(
@@ -1073,7 +1084,7 @@ impl<'types> MirBuilder<'types> {
                             ResolvedFunction::Builtin(_) | ResolvedFunction::External(_)
                         ) =>
                     {
-                        self.lower_expression(object, errors)
+                        Some(self.lower_expression(object, errors)?)
                     }
                     _ => None,
                 };
@@ -1216,15 +1227,16 @@ impl<'types> MirBuilder<'types> {
                         },
                     };
                     self.current = evaluate_right;
-                    let right = self.lower_expression(right, errors)?;
-                    let truth = self.constant(MirConstant::Bool(true));
-                    self.push(MirInstruction::Binary {
-                        dst,
-                        op: BinaryOp::Equal,
-                        left: right,
-                        right: truth,
-                    });
-                    self.jump_if_unset(join);
+                    if let Some(right) = self.lower_expression(right, errors) {
+                        let truth = self.constant(MirConstant::Bool(true));
+                        self.push(MirInstruction::Binary {
+                            dst,
+                            op: BinaryOp::Equal,
+                            left: right,
+                            right: truth,
+                        });
+                        self.jump_if_unset(join);
+                    }
                     self.current = join;
                     return Some(dst);
                 }
@@ -1239,7 +1251,7 @@ impl<'types> MirBuilder<'types> {
                 Some(dst)
             }
             HirExprKind::Block(block) => {
-                let signature = self.closure_signature(expression);
+                let (signature, context_count) = self.closure_signature(expression);
                 let tail = if matches!(
                     signature.result,
                     crate::ScriptType::Unit | crate::ScriptType::Never
@@ -1258,6 +1270,7 @@ impl<'types> MirBuilder<'types> {
                     errors,
                 );
                 region.signature = signature;
+                region.context_count = context_count;
                 let region_id = self.regions.len() as u32;
                 self.regions.push(region);
                 let dst = self.register();
@@ -1281,7 +1294,9 @@ impl<'types> MirBuilder<'types> {
                     self.symbols,
                     errors,
                 );
-                region.signature = self.closure_signature(expression);
+                let (signature, context_count) = self.closure_signature(expression);
+                region.signature = signature;
+                region.context_count = context_count;
                 let region_id = self.regions.len() as u32;
                 self.regions.push(region);
                 let dst = self.register();

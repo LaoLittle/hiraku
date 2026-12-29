@@ -26,7 +26,7 @@ impl Serialize for StandaloneCodeIdentity<'_> {
             global_types, strings, globals, global_declarations: _, nominal_types: _,
             nominal_type_symbols: _, global_layout, global_slots, locals,
             local_count, shared_locals, register_count, instructions, functions,
-            regions, prepared_functions: _,
+            regions, callable_signatures: _, linked_callables: _, prepared_functions: _,
         } = self.0;
         let mut state = serializer.serialize_struct("Bytecode", 17)?;
         state.serialize_field("debug", debug)?;
@@ -466,7 +466,7 @@ impl Serialize for LinkedCodeIdentity<'_> {
             global_types, strings, globals, global_declarations: _, nominal_types: _,
             nominal_type_symbols: _, global_layout, global_slots, locals,
             local_count, shared_locals, register_count, instructions, functions,
-            regions, prepared_functions: _,
+            regions, callable_signatures: _, linked_callables: _, prepared_functions: _,
         } = self.code;
         let crate::debug::DebugInfo {
             source, entry, functions: debug_functions, regions: debug_regions,
@@ -533,7 +533,7 @@ mod tests {
 
     #[test]
     fn bytecode_version_and_program_fingerprint_preserve_v51_compatibility() {
-        assert_eq!(crate::BYTECODE_VERSION, 32);
+        assert_eq!(crate::BYTECODE_VERSION, 33);
         let manifest = crate::BuiltinManifest::new(Vec::<(String, crate::BuiltinId)>::new());
         let code = crate::compile_with_manifest(
             &crate::parse_program("global var answer = 42").unwrap(),
@@ -541,7 +541,7 @@ mod tests {
             &manifest,
         )
         .unwrap();
-        assert_eq!(code.version, 32);
+        assert_eq!(code.version, 33);
         assert!(!code.global_declarations.is_empty());
 
         let calls = std::collections::BTreeMap::new();

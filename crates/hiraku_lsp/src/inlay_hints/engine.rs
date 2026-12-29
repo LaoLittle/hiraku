@@ -585,6 +585,7 @@ impl<'a> HintEngine<'a> {
                     && first.type_params.is_empty()
                 {
                     return InferredType::Function {
+                        contexts: first.context_types.clone(),
                         receiver: None,
                         params: first.params.iter().map(|p| p.ty.clone()).collect(),
                         ret: Box::new(first.return_type.clone()),
@@ -925,17 +926,19 @@ impl<'a> HintEngine<'a> {
             Some(InferredType::Optional(inner)) => Some(inner.as_ref()),
             other => other,
         };
-        let (exp_recv, exp_params, exp_ret) = match unwrapped_expected {
+        let (exp_contexts, exp_recv, exp_params, exp_ret) = match unwrapped_expected {
             Some(InferredType::Function {
+                contexts,
                 receiver,
                 params,
                 ret,
             }) => (
+                contexts.clone(),
                 receiver.as_deref(),
                 Some(params.as_slice()),
                 Some(ret.as_ref()),
             ),
-            _ => (None, None, None),
+            _ => (Vec::new(), None, None, None),
         };
 
         let mut lambda_env = env.clone();
@@ -982,6 +985,7 @@ impl<'a> HintEngine<'a> {
         };
 
         InferredType::Function {
+            contexts: exp_contexts,
             receiver: exp_recv.map(|r| Box::new(r.clone())),
             params: resolved_param_types,
             ret: Box::new(final_ret),
@@ -1181,28 +1185,39 @@ impl<'a> HintEngine<'a> {
     }
 
     fn resolve_module_global(&self, mod_name: &str, member: &str) -> Option<InferredType> {
-        if let Some(ty) = self
-            .catalog
-            .module_globals
-            .get(&(mod_name.to_string(), member.to_string()))
-        {
-            return Some(ty.clone());
-        }
-        if let Some(stripped) = mod_name.strip_prefix("scripts.") {
+        let lookup = |m: &str| -> Option<InferredType> {
             if let Some(ty) = self
                 .catalog
                 .module_globals
-                .get(&(stripped.to_string(), member.to_string()))
+                .get(&(m.to_string(), member.to_string()))
             {
                 return Some(ty.clone());
             }
+            if let Some(cands) = self
+                .catalog
+                .module_functions
+                .get(&(m.to_string(), member.to_string()))
+                && let Some(first) = cands.first()
+                && first.type_params.is_empty()
+            {
+                return Some(InferredType::Function {
+                    contexts: first.context_types.clone(),
+                    receiver: None,
+                    params: first.params.iter().map(|p| p.ty.clone()).collect(),
+                    ret: Box::new(first.return_type.clone()),
+                });
+            }
+            None
+        };
+        if let Some(ty) = lookup(mod_name) {
+            return Some(ty);
+        }
+        if let Some(stripped) = mod_name.strip_prefix("scripts.") {
+            lookup(stripped)
         } else {
             let prefixed = format!("scripts.{mod_name}");
-            if let Some(ty) = self.catalog.module_globals.get(&(prefixed, member.to_string())) {
-                return Some(ty.clone());
-            }
+            lookup(&prefixed)
         }
-        None
     }
 
     fn lookup_member_field_type(&self, owner_ty: &InferredType, field: &str) -> Option<InferredType> {
@@ -1739,6 +1754,7 @@ impl<'a> HintEngine<'a> {
                     ty_display: "T".into(),
                 }],
                 context_params: BTreeMap::new(),
+            context_types: Vec::new(),
                 return_type: InferredType::optional(t),
                 shape: hiraku_script::CallShapeSignature {
                     params: vec![hiraku_script::CallParamSpec {
@@ -1811,6 +1827,7 @@ impl<'a> HintEngine<'a> {
             type_params: ed.type_params.clone(),
             params,
             context_params: BTreeMap::new(),
+            context_types: Vec::new(),
             return_type: InferredType::named(enum_name, ret_args),
             shape: hiraku_script::CallShapeSignature {
                 params: shape_params,
