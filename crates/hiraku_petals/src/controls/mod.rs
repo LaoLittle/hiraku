@@ -6,6 +6,7 @@ pub mod checkbox;
 pub mod collapsible_section;
 pub mod color_panel;
 pub mod context_menu;
+pub mod dimension_input;
 pub mod disclosure;
 pub mod dropdown;
 pub mod form_row;
@@ -52,6 +53,12 @@ pub use context_menu::{
     CONTEXT_MENU_SEPARATOR_MARGIN_Y, CONTEXT_MENU_SHORTCUT_MIN_WIDTH, CONTEXT_MENU_SHORTCUT_SIZE,
     ContextMenuActionSelected, ContextMenuItem, ContextMenuRow, ContextMenuSeparator,
     measure_context_menu_size, spawn_context_menu, spawn_context_menu_with_palette,
+};
+pub use dimension_input::{
+    DimensionDraftChanged, DimensionEditCancelled, DimensionInputState, DimensionUnitSelectorMode,
+    DimensionValueChange, PetalsDimensionInput, PetalsDimensionInputProps, PetalsDimensionParts,
+    PetalsDimensionUnit, cycle_dimension_unit, is_dimension_input_active, set_dimension_unit,
+    spawn_dimension_input, sync_dimension_input,
 };
 pub use disclosure::{
     PetalsCollapsible, PetalsCollapsibleProps, PetalsCollapsibleState, PetalsCollapsibleToggled,

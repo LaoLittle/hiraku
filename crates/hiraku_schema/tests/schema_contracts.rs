@@ -925,3 +925,459 @@ fn full_plugin_schema_bundle_validates_and_roundtrips_json_hson_bhson() {
     assert!(external_ref_bundle.validate().is_ok());
     assert!(external_ref_bundle.validate_self_contained().is_err());
 }
+
+#[test]
+fn dimension_units_values_canonical_spelling_and_parsing_contracts() {
+    use hiraku_schema::{
+        DimensionConstraints, DimensionEnumQualifier, DimensionPxSpelling, DimensionSpelling,
+        DimensionUnit, DimensionValue,
+    };
+
+    assert_eq!(
+        DimensionUnit::ALL,
+        [
+            DimensionUnit::Fit,
+            DimensionUnit::Fill,
+            DimensionUnit::Px,
+            DimensionUnit::Pct,
+            DimensionUnit::Vw,
+            DimensionUnit::Vh,
+        ]
+    );
+    assert_eq!(
+        DimensionUnit::NUMERIC_ONLY,
+        [
+            DimensionUnit::Px,
+            DimensionUnit::Pct,
+            DimensionUnit::Vw,
+            DimensionUnit::Vh,
+        ]
+    );
+    assert!(DimensionUnit::Fit.is_keyword());
+    assert!(DimensionUnit::Fill.is_keyword());
+    assert!(DimensionUnit::Px.takes_number());
+    assert!(DimensionUnit::Pct.takes_number());
+    assert!(DimensionUnit::Vw.takes_number());
+    assert!(DimensionUnit::Vh.takes_number());
+
+    assert_eq!(DimensionUnit::from_variant_name(".fit"), Some(DimensionUnit::Fit));
+    assert_eq!(DimensionUnit::from_variant_name("Length.fill"), Some(DimensionUnit::Fill));
+    assert_eq!(DimensionUnit::from_variant_name("pct"), Some(DimensionUnit::Pct));
+    assert_eq!(DimensionUnit::from_short_label("%"), Some(DimensionUnit::Pct));
+    assert_eq!(DimensionUnit::from_short_label("% Parent"), Some(DimensionUnit::Pct));
+    assert_eq!(DimensionUnit::from_variant_name("unknown"), None);
+
+    // Canonical HKS spelling for every unit.
+    assert_eq!(DimensionValue::fit().to_hks_canonical(), ".fit");
+    assert_eq!(DimensionValue::fill().to_hks_canonical(), ".fill");
+    assert_eq!(DimensionValue::px(320.0).to_hks_canonical(), "320");
+    assert_eq!(DimensionValue::px(12.5).to_hks_canonical(), "12.5");
+    assert_eq!(DimensionValue::px(-0.0).to_hks_canonical(), "0");
+    assert_eq!(DimensionValue::pct(80.0).to_hks_canonical(), ".pct(80)");
+    assert_eq!(DimensionValue::pct(33.333333).to_hks_canonical(), ".pct(33.333333)");
+    assert_eq!(DimensionValue::vw(85.0).to_hks_canonical(), ".vw(85)");
+    assert_eq!(DimensionValue::vh(24.0).to_hks_canonical(), ".vh(24)");
+
+    // Exact round-trip formatting vs explicit tolerance noise cleaning (P1-15).
+    assert_eq!(
+        DimensionValue::px(0.0000004).to_hks_canonical(),
+        "0.0000004"
+    );
+    assert_eq!(
+        DimensionValue::pct(1.23456789).to_hks_canonical(),
+        ".pct(1.23456789)"
+    );
+    assert_eq!(
+        DimensionValue::px(1e308).to_hks_canonical(),
+        "1e308"
+    );
+    assert_eq!(
+        DimensionValue::parse_hks(&DimensionValue::px(1e308).to_hks_canonical()),
+        Some(DimensionValue::px(1e308))
+    );
+    assert_eq!(
+        hiraku_schema::format_dimension_number_with_tolerance(1.0 + 0.1 + 0.1, 6),
+        "1.2"
+    );
+    assert_eq!(
+        hiraku_schema::format_dimension_number_with_tolerance(1e308, 6),
+        "1e308"
+    );
+
+    // Spelling preservation: bare number vs `.px(...)` vs `Length.px(...)` and `Length.*`.
+    assert_eq!(
+        DimensionValue::px(400.0).to_hks_preserving_raw(Some("320")),
+        "400"
+    );
+    assert_eq!(
+        DimensionValue::px(400.0).to_hks_preserving_raw(Some(".px(320)")),
+        ".px(400)"
+    );
+    assert_eq!(
+        DimensionValue::px(400.0).to_hks_preserving_raw(Some("Length.px(320)")),
+        "Length.px(400)"
+    );
+    assert_eq!(
+        DimensionValue::pct(60.0).to_hks_preserving_raw(Some("Length.pct(80)")),
+        "Length.pct(60)"
+    );
+    assert_eq!(
+        DimensionValue::fit().to_hks_preserving_raw(Some("Length.fill")),
+        "Length.fit"
+    );
+
+    // Parsing all valid forms + spelling detection.
+    assert_eq!(
+        DimensionValue::parse_hks_with_spelling("320"),
+        Some((
+            DimensionValue::Px(320.0),
+            DimensionSpelling {
+                px: DimensionPxSpelling::BareNumber,
+                qualifier: DimensionEnumQualifier::DotShorthand,
+            }
+        ))
+    );
+    assert_eq!(
+        DimensionValue::parse_hks_with_spelling("-16.5"),
+        Some((DimensionValue::Px(-16.5), DimensionSpelling::canonical()))
+    );
+    assert_eq!(
+        DimensionValue::parse_hks_with_spelling(".px(240)"),
+        Some((
+            DimensionValue::Px(240.0),
+            DimensionSpelling {
+                px: DimensionPxSpelling::DotPx,
+                qualifier: DimensionEnumQualifier::DotShorthand,
+            }
+        ))
+    );
+    assert_eq!(
+        DimensionValue::parse_hks_with_spelling("Length.vw(85)"),
+        Some((
+            DimensionValue::Vw(85.0),
+            DimensionSpelling {
+                px: DimensionPxSpelling::BareNumber,
+                qualifier: DimensionEnumQualifier::TypeQualified,
+            }
+        ))
+    );
+    assert_eq!(DimensionValue::parse_hks(".vh(24)"), Some(DimensionValue::Vh(24.0)));
+    assert_eq!(DimensionValue::parse_hks(".fit"), Some(DimensionValue::Fit));
+    assert_eq!(DimensionValue::parse_hks("Length.fill"), Some(DimensionValue::Fill));
+
+    // Reject invalid / non-finite / malformed inputs.
+    for bad in ["", "NaN", "inf", ".px()", ".px(NaN)", ".fit(10)", ".unknown(5)", "Other.fit"] {
+        assert_eq!(DimensionValue::parse_hks(bad), None, "must reject `{bad}`");
+    }
+    assert!(DimensionValue::px(f64::NAN).validate().is_err());
+    assert!(DimensionValue::pct(f64::INFINITY).validate().is_err());
+
+    // Constraints: size vs bounds vs position (RFC §3.3 & §3.5.2).
+    let size_c = DimensionConstraints::size();
+    assert_eq!(size_c.allowed_units(), DimensionUnit::ALL.to_vec());
+    assert!(size_c.validate_value(DimensionValue::Fit).is_ok());
+    assert!(size_c.validate_value(DimensionValue::Fill).is_ok());
+    assert!(size_c.validate_value(DimensionValue::Pct(120.0)).is_ok());
+    assert!(size_c.validate_value(DimensionValue::Px(-1.0)).is_err());
+
+    let bounds_c = DimensionConstraints::bounds();
+    assert_eq!(bounds_c.allowed_units(), DimensionUnit::NUMERIC_ONLY.to_vec());
+    assert!(bounds_c.validate_value(DimensionValue::Fit).is_err());
+    assert!(bounds_c.validate_value(DimensionValue::Fill).is_err());
+    assert!(bounds_c.validate_value(DimensionValue::Px(0.0)).is_ok());
+    assert!(bounds_c.validate_value(DimensionValue::Px(-10.0)).is_err());
+
+    let pos_c = DimensionConstraints::position();
+    assert_eq!(pos_c.allowed_units(), DimensionUnit::NUMERIC_ONLY.to_vec());
+    assert!(pos_c.validate_value(DimensionValue::Fit).is_err());
+    assert!(pos_c.validate_value(DimensionValue::Fill).is_err());
+    assert!(pos_c.validate_value(DimensionValue::Px(-32.0)).is_ok());
+    assert!(pos_c.validate_value(DimensionValue::Pct(-50.0)).is_ok());
+}
+
+#[test]
+fn dimension_property_schema_literal_conditions_and_bundle_roundtrip() {
+    use hiraku_schema::{DimensionConstraints, DimensionValue};
+
+    // Bridge conversions between `PropertyLiteral::{Dimension, Number, Enum}` and `DimensionValue`.
+    assert_eq!(PropertyLiteral::dim_fit().as_dimension(), Some(DimensionValue::Fit));
+    assert_eq!(PropertyLiteral::dim_fill().as_dimension(), Some(DimensionValue::Fill));
+    assert_eq!(PropertyLiteral::dim_px(320.0).as_dimension(), Some(DimensionValue::Px(320.0)));
+    assert_eq!(PropertyLiteral::int(320).as_dimension(), Some(DimensionValue::Px(320.0)));
+    assert_eq!(PropertyLiteral::float(12.5).as_dimension(), Some(DimensionValue::Px(12.5)));
+    assert_eq!(
+        PropertyLiteral::Enum {
+            type_name: Some("Length".into()),
+            variant: "pct".into(),
+            payload: vec![PropertyLiteral::int(80)],
+        }
+        .as_dimension(),
+        Some(DimensionValue::Pct(80.0))
+    );
+    assert_eq!(
+        DimensionValue::vw(85.0).to_enum_literal().as_dimension(),
+        Some(DimensionValue::Vw(85.0))
+    );
+    assert_eq!(PropertyLiteral::duration_ms(300.0).as_dimension(), None);
+
+    // Condition evaluation (`VariantIs`, `Eq`, `Gt`) against `PropertyLiteral::Dimension`.
+    let is_fit = ConditionExpr::VariantIs("../width".into(), "fit".into());
+    let eq_px_320 = ConditionExpr::Eq("../width".into(), PropertyLiteral::dim_px(320.0));
+    let gt_100 = ConditionExpr::gt_f64("../width", 100.0);
+
+    let fit_env = |_: &RelativePropPath| ConditionValue::Known(PropertyLiteral::dim_fit());
+    assert_eq!(eval_condition(&is_fit, &fit_env), TruthValue::True);
+    assert_eq!(eval_condition(&eq_px_320, &fit_env), TruthValue::False);
+    assert_eq!(eval_condition(&gt_100, &fit_env), TruthValue::False);
+
+    let px_env = |_: &RelativePropPath| ConditionValue::Known(PropertyLiteral::dim_px(320.0));
+    assert_eq!(eval_condition(&is_fit, &px_env), TruthValue::False);
+    assert_eq!(eval_condition(&eq_px_320, &px_env), TruthValue::True);
+    assert_eq!(eval_condition(&gt_100, &px_env), TruthValue::True);
+
+    // Cross-literal equality (`Dimension(Px(320.0))` == `Int(320)`).
+    let bare_int_env = |_: &RelativePropPath| ConditionValue::Known(PropertyLiteral::int(320));
+    assert_eq!(eval_condition(&eq_px_320, &bare_int_env), TruthValue::True);
+
+    // Full `PluginSchemaBundle` with dedicated `ValueDomain::Dimension` properties roundtrips
+    // cleanly across JSON, HSON, and BHSON.
+    let mut bundle = PluginSchemaBundle::new("hiraku.ui.layout05", "0.5.0");
+    let mut width_prop = PropertySchema::dimension_size("width");
+    width_prop.meta.label = "Width".into();
+    width_prop.meta.suggested_value = Some(PropertyLiteral::dim_pct(80.0));
+    width_prop.meta.quick_picks = vec![
+        QuickPickSpec {
+            label: "Fit".into(),
+            value: PropertyLiteral::dim_fit(),
+            badge: None,
+        },
+        QuickPickSpec {
+            label: "Fill".into(),
+            value: PropertyLiteral::dim_fill(),
+            badge: None,
+        },
+    ];
+
+    let mut pos_x_prop = PropertySchema::dimension_position("x");
+    pos_x_prop.meta.suggested_value = Some(PropertyLiteral::dim_px(0.0));
+    assert_eq!(pos_x_prop.domain, ValueDomain::Dimension);
+    assert_eq!(
+        pos_x_prop.subtype,
+        PropertySubType::Dimension(DimensionConstraints::position())
+    );
+
+    let size_mod = FluentModifierSchema {
+        method_name: "size".into(),
+        receiver_type: "UiNode".into(),
+        return_type: "UiNode".into(),
+        label: "Size".into(),
+        group: Some("Layout".into()),
+        doc: Some("Sets explicit width and/or height.".into()),
+        pinned: true,
+        cardinality: FluentCardinality::Singleton,
+        order: 10,
+        is_terminal: false,
+        is_statement_commit: false,
+        preview: PreviewCapability::LiveOverride,
+        visible_when: None,
+        enabled_when: None,
+        active_when: None,
+        overloads: vec![InvocationVariantSchema {
+            signature: SignatureKey::from("UiNode::size(LiveDim?,LiveDim?)"),
+            params: vec![
+                make_param(
+                    0,
+                    "width",
+                    "width",
+                    "Width",
+                    "LiveDim?",
+                    ValueDomain::Optional(Box::new(width_prop.clone())),
+                    ParameterOmission::ImplicitNone,
+                ),
+                make_param(
+                    1,
+                    "height",
+                    "height",
+                    "Height",
+                    "LiveDim?",
+                    ValueDomain::Optional(Box::new(PropertySchema::dimension_size("height"))),
+                    ParameterOmission::ImplicitNone,
+                ),
+            ],
+            projections: vec![
+                ProjectedProperty::new(ArgProjection::single(ParamId(0)), width_prop),
+                ProjectedProperty::new(
+                    ArgProjection::single(ParamId(1)),
+                    PropertySchema::dimension_size("height"),
+                ),
+            ],
+            return_type: "UiNode".into(),
+            doc: None,
+        }],
+    };
+
+    let box_inv = InvocationSchema {
+        callable: CallableKey::global(ScriptDomain::Ui, "box"),
+        display_name: "Box".into(),
+        category: Some("Layout".into()),
+        icon: Some("box".into()),
+        doc: None,
+        role: CallableRole::ContentBuilder,
+        is_awaitable: false,
+        is_statement_commit: false,
+        preview: PreviewCapability::LiveOverride,
+        overloads: vec![InvocationVariantSchema {
+            signature: SignatureKey::from("box()"),
+            params: vec![make_param(
+                0,
+                "x",
+                "x",
+                "X",
+                "Dim",
+                ValueDomain::Dimension,
+                ParameterOmission::DefaultConst(PropertyLiteral::dim_px(0.0)),
+            )],
+            projections: vec![ProjectedProperty::new(
+                ArgProjection::single(ParamId(0)),
+                pos_x_prop,
+            )],
+            return_type: "UiNode".into(),
+            doc: None,
+        }],
+        fluent_modifiers: vec![size_mod],
+    };
+    bundle.invocations.push(box_inv);
+    bundle
+        .validate_self_contained()
+        .expect("dimension bundle must validate");
+
+    let json = serde_json::to_string(&bundle).expect("json encode");
+    assert_eq!(serde_json::from_str::<PluginSchemaBundle>(&json).unwrap(), bundle);
+
+    let hson = bundle.to_hson_string().expect("hson encode");
+    assert_eq!(PluginSchemaBundle::from_hson_str(&hson).unwrap(), bundle);
+
+    let bhson = bundle.to_bhson_vec().expect("bhson encode");
+    assert_eq!(PluginSchemaBundle::from_bhson_slice(&bhson).unwrap(), bundle);
+}
+
+#[test]
+fn regression_p0_08_dimension_ordering_at_neg_2_pow_127() {
+    let condition = ConditionExpr::lt_i64("../x", 0);
+    let neg_2_127 = -2.0_f64.powi(127);
+    let resolve =
+        |_: &RelativePropPath| ConditionValue::Known(PropertyLiteral::dim_px(neg_2_127));
+    assert_eq!(eval_condition(&condition, &resolve), TruthValue::True);
+
+    let eq_min = NumericLiteral::Float(neg_2_127).partial_cmp_numeric(NumericLiteral::Int(i64::MIN));
+    assert_eq!(eq_min, Some(std::cmp::Ordering::Less));
+    let eq_gt = ConditionExpr::gt_i64("../x", i64::MIN);
+    assert_eq!(eval_condition(&eq_gt, &resolve), TruthValue::False);
+}
+
+#[test]
+fn regression_p1_15_dimension_formatting_roundtrips_extreme_and_precise_floats() {
+    use hiraku_schema::DimensionValue;
+
+    for v in [
+        0.0000004,
+        1.23456789,
+        1e308,
+        -1e308,
+        f64::MAX,
+        f64::MIN_POSITIVE,
+        1.0 + 0.1 + 0.1,
+    ] {
+        let dim = DimensionValue::px(v);
+        let text = dim.to_hks_canonical();
+        assert!(!text.contains("inf") && !text.contains("NaN"), "bad format for {v}: {text}");
+        assert_eq!(
+            DimensionValue::parse_hks(&text),
+            Some(dim),
+            "roundtrip failed for {v} -> {text}"
+        );
+    }
+}
+
+#[test]
+fn regression_p1_16_dimension_equality_exact_vs_large_integers() {
+    let eq = ConditionExpr::Eq(
+        "../width".into(),
+        PropertyLiteral::int(9_007_199_254_740_993),
+    );
+    let lt = ConditionExpr::lt_i64("../width", 9_007_199_254_740_993);
+    let resolve = |_: &RelativePropPath| {
+        ConditionValue::Known(PropertyLiteral::dim_px(9_007_199_254_740_992.0))
+    };
+    assert_eq!(eval_condition(&eq, &resolve), TruthValue::False);
+    assert_eq!(eval_condition(&lt, &resolve), TruthValue::True);
+
+    // Lossy int cannot be converted via exact `as_dimension()`.
+    assert_eq!(PropertyLiteral::int(9_007_199_254_740_993).as_dimension(), None);
+    assert_eq!(
+        PropertyLiteral::int(9_007_199_254_740_992).as_dimension(),
+        Some(hiraku_schema::DimensionValue::px(9_007_199_254_740_992.0))
+    );
+}
+
+#[test]
+fn regression_p1_17_property_validation_enforces_dimension_constraints() {
+    // Disallowed unit (`fit`) in bounds suggested_value.
+    let mut bounds_prop = PropertySchema::dimension_bounds("minWidth");
+    bounds_prop.meta.suggested_value = Some(PropertyLiteral::dim_fit());
+    assert!(bounds_prop.validate().is_err());
+
+    // Negative size in suggested_value.
+    let mut size_prop = PropertySchema::dimension_size("width");
+    size_prop.meta.suggested_value = Some(PropertyLiteral::dim_px(-10.0));
+    assert!(size_prop.validate().is_err());
+
+    // Disallowed unit in quick_picks.
+    let mut qp_prop = PropertySchema::dimension_bounds("maxWidth");
+    qp_prop.meta.quick_picks.push(QuickPickSpec {
+        label: "Fill".into(),
+        value: PropertyLiteral::dim_fill(),
+        badge: None,
+    });
+    assert!(qp_prop.validate().is_err());
+
+    // Disallowed unit in StructFieldSchema default_const.
+    let bad_field = StructFieldSchema {
+        name: "minWidth".into(),
+        property: PropertySchema::dimension_bounds("minWidth"),
+        required: false,
+        default_const: Some(PropertyLiteral::dim_fit()),
+    };
+    assert!(bad_field.validate().is_err());
+
+    // Negative position IS allowed.
+    let mut pos_prop = PropertySchema::dimension_position("x");
+    pos_prop.meta.suggested_value = Some(PropertyLiteral::dim_px(-24.0));
+    assert!(pos_prop.validate().is_ok());
+}
+
+#[test]
+fn regression_p2_07_dimension_parse_accepts_digit_separators() {
+    use hiraku_schema::{
+        DimensionEnumQualifier, DimensionPxSpelling, DimensionSpelling, DimensionValue,
+    };
+
+    assert_eq!(DimensionValue::parse_hks("1_024"), Some(DimensionValue::Px(1024.0)));
+    assert_eq!(
+        DimensionValue::parse_hks_with_spelling("Length.px(1_024)"),
+        Some((
+            DimensionValue::Px(1024.0),
+            DimensionSpelling {
+                px: DimensionPxSpelling::QualifiedPx,
+                qualifier: DimensionEnumQualifier::TypeQualified,
+            }
+        ))
+    );
+    assert_eq!(
+        DimensionValue::parse_hks(".pct(1_000.5_0)"),
+        Some(DimensionValue::Pct(1000.5))
+    );
+    assert_eq!(DimensionValue::parse_hks("_100"), None);
+    assert_eq!(DimensionValue::parse_hks("._5"), None);
+    assert_eq!(DimensionValue::parse_hks("1e_"), None);
+}

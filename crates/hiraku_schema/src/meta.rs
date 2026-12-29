@@ -4,6 +4,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    dimension::{DimensionUnit, DimensionValue},
     domain::{ExpressionMode, RelativePropPath},
     literal::{NumericLiteral, PropertyLiteral},
     numeric::SchemaValidationError,
@@ -259,6 +260,9 @@ where
                 PropertyLiteral::Enum { variant, .. } => {
                     TruthValue::from(variant.trim_start_matches('.') == target)
                 }
+                PropertyLiteral::Dimension(dim) => {
+                    TruthValue::from(dim.unit().variant_name() == target)
+                }
                 PropertyLiteral::String(raw) => {
                     TruthValue::from(raw.trim_start_matches('.') == target)
                 }
@@ -306,6 +310,84 @@ fn literals_equal(actual: &PropertyLiteral, expected: &PropertyLiteral) -> Truth
                 Some(ord) => TruthValue::from(ord == std::cmp::Ordering::Equal),
                 None => TruthValue::Unknown,
             }
+        }
+        (PropertyLiteral::Dimension(a), PropertyLiteral::Dimension(b)) => match (a, b) {
+            (DimensionValue::Fit, DimensionValue::Fit)
+            | (DimensionValue::Fill, DimensionValue::Fill) => TruthValue::True,
+            (DimensionValue::Px(x), DimensionValue::Px(y))
+            | (DimensionValue::Pct(x), DimensionValue::Pct(y))
+            | (DimensionValue::Vw(x), DimensionValue::Vw(y))
+            | (DimensionValue::Vh(x), DimensionValue::Vh(y)) => {
+                match NumericLiteral::Float(*x).partial_cmp_numeric(NumericLiteral::Float(*y)) {
+                    Some(ord) => TruthValue::from(ord == std::cmp::Ordering::Equal),
+                    None => TruthValue::Unknown,
+                }
+            }
+            _ => TruthValue::False,
+        },
+        (PropertyLiteral::Dimension(dim), PropertyLiteral::Number(num))
+        | (PropertyLiteral::Number(num), PropertyLiteral::Dimension(dim)) => {
+            if matches!(num, NumericLiteral::DurationMs(_)) {
+                return TruthValue::False;
+            }
+            match dim {
+                DimensionValue::Px(v) => match NumericLiteral::Float(*v).partial_cmp_numeric(*num) {
+                    Some(ord) => TruthValue::from(ord == std::cmp::Ordering::Equal),
+                    None => TruthValue::Unknown,
+                },
+                _ => TruthValue::False,
+            }
+        }
+        (
+            PropertyLiteral::Dimension(dim),
+            PropertyLiteral::Enum {
+                type_name,
+                variant,
+                payload,
+            },
+        )
+        | (
+            PropertyLiteral::Enum {
+                type_name,
+                variant,
+                payload,
+            },
+            PropertyLiteral::Dimension(dim),
+        ) => {
+            if let Some(ty) = type_name
+                && !ty.is_empty()
+                && ty != "Length"
+            {
+                return TruthValue::False;
+            }
+            let Some(unit) = DimensionUnit::from_variant_name(variant) else {
+                return TruthValue::False;
+            };
+            if dim.unit() != unit {
+                return TruthValue::False;
+            }
+            if unit.is_keyword() {
+                TruthValue::from(payload.is_empty())
+            } else if payload.len() == 1 {
+                let Some(num) = payload[0].as_number() else {
+                    return TruthValue::False;
+                };
+                if matches!(num, NumericLiteral::DurationMs(_)) {
+                    return TruthValue::False;
+                }
+                let Some(v) = dim.numeric_value() else {
+                    return TruthValue::False;
+                };
+                match NumericLiteral::Float(v).partial_cmp_numeric(num) {
+                    Some(ord) => TruthValue::from(ord == std::cmp::Ordering::Equal),
+                    None => TruthValue::Unknown,
+                }
+            } else {
+                TruthValue::False
+            }
+        }
+        (PropertyLiteral::Dimension(_), _) | (_, PropertyLiteral::Dimension(_)) => {
+            TruthValue::False
         }
         (
             PropertyLiteral::Enum {
@@ -367,8 +449,13 @@ where
     let Ok(maybe_lit) = observed.effective_literal() else {
         return TruthValue::Unknown;
     };
-    let Some(PropertyLiteral::Number(actual)) = maybe_lit else {
-        return TruthValue::False;
+    let actual = match maybe_lit {
+        Some(PropertyLiteral::Number(actual)) => *actual,
+        Some(PropertyLiteral::Dimension(dim)) => match dim.numeric_value() {
+            Some(v) => NumericLiteral::Float(v),
+            None => return TruthValue::False,
+        },
+        _ => return TruthValue::False,
     };
     match actual.partial_cmp_numeric(threshold) {
         Some(ord) => TruthValue::from(predicate(ord)),

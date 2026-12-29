@@ -5,8 +5,9 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    dimension::{DimensionConstraints, DimensionValue},
     identity::{EnumSchemaRef, StructSchemaRef},
-    literal::DurationSyntax,
+    literal::{DurationSyntax, PropertyLiteral},
     meta::{EmptyContainerPolicy, UiMeta},
     numeric::{NumericPolicy, SchemaValidationError},
 };
@@ -195,6 +196,9 @@ pub enum PropertySubType {
     },
     /// Pixel length or offset (`px`).
     Pixel,
+    /// Single-axis UI layout dimension (`Dim = Int | Float | Length`: `fit`/`fill`/`px`/`pct`/`vw`/`vh`)
+    /// with property-role constraints (e.g. `.position` / `.minSize` disallow `fit`/`fill`).
+    Dimension(DimensionConstraints),
     /// Dimensionless multiplier (`×`, e.g. audio gain, text speed).
     Multiplier,
     /// Gamma-encoded sRGB color (`PROP_COLOR_GAMMA`).
@@ -281,6 +285,8 @@ pub enum ValueDomain {
     Int,
     Float,
     String,
+    /// Single-axis UI layout dimension (`Dim = Int | Float | Length`: `fit`, `fill`, `px`, `pct`, `vw`, `vh`).
+    Dimension,
     /// Nominal enum type (unit or payload constructors) referenced by [`EnumSchemaRef`].
     Enum(EnumSchemaRef),
     /// Structural untagged union of two or more distinct member types (e.g. `Point | ActorSlot`).
@@ -325,7 +331,12 @@ impl ValueDomain {
 
     pub fn validate(&self) -> Result<(), SchemaValidationError> {
         match self {
-            Self::Bool | Self::Int | Self::Float | Self::String | Self::Color => Ok(()),
+            Self::Bool
+            | Self::Int
+            | Self::Float
+            | Self::String
+            | Self::Dimension
+            | Self::Color => Ok(()),
             Self::Enum(schema_ref) => {
                 if schema_ref.0.trim().is_empty() {
                     return Err(SchemaValidationError::new(
@@ -423,6 +434,55 @@ impl PropertySchema {
         }
     }
 
+    /// Creates a first-class [`ValueDomain::Dimension`] property with explicit [`DimensionConstraints`].
+    pub fn dimension(id: impl Into<String>, constraints: DimensionConstraints) -> Self {
+        let mut prop = Self::new(id, ValueDomain::Dimension);
+        prop.subtype = PropertySubType::Dimension(constraints);
+        prop
+    }
+
+    /// Creates a dimension property for `.size` / `.width` / `.height` (`fit`/`fill`/`px`/`pct`/`vw`/`vh`, `>= 0`).
+    pub fn dimension_size(id: impl Into<String>) -> Self {
+        Self::dimension(id, DimensionConstraints::size())
+    }
+
+    /// Creates a dimension property for `.minSize` / `.maxSize` (`px`/`pct`/`vw`/`vh`, `>= 0`).
+    pub fn dimension_bounds(id: impl Into<String>) -> Self {
+        Self::dimension(id, DimensionConstraints::bounds())
+    }
+
+    /// Creates a dimension property for `.position(x:, y:)` (`px`/`pct`/`vw`/`vh`, negative allowed).
+    pub fn dimension_position(id: impl Into<String>) -> Self {
+        Self::dimension(id, DimensionConstraints::position())
+    }
+
+    /// Validates that `literal` satisfies this property's value constraints (including
+    /// [`DimensionConstraints`] for dimension properties and optional unwrapping).
+    pub fn validate_literal(&self, literal: &PropertyLiteral) -> Result<(), SchemaValidationError> {
+        literal.validate()?;
+        if let ValueDomain::Optional(inner) = &self.domain {
+            if matches!(literal, PropertyLiteral::Null) {
+                return Ok(());
+            }
+            return inner.validate_literal(literal);
+        }
+        let dim_constraints = match (&self.domain, &self.subtype) {
+            (_, PropertySubType::Dimension(constraints)) => Some(*constraints),
+            (ValueDomain::Dimension, _) => Some(DimensionConstraints::default()),
+            _ => None,
+        };
+        if let Some(constraints) = dim_constraints {
+            let Some(dim) = DimensionValue::from_property_literal(literal) else {
+                return Err(SchemaValidationError::new(format!(
+                    "PropertySchema `{}` expects a valid Dimension literal",
+                    self.id
+                )));
+            };
+            constraints.validate_value(dim)?;
+        }
+        Ok(())
+    }
+
     pub fn validate(&self) -> Result<(), SchemaValidationError> {
         if self.id.trim().is_empty() {
             return Err(SchemaValidationError::new(
@@ -437,6 +497,13 @@ impl PropertySchema {
                 policy.authoring.validate_for_integer_domain()?;
             }
         }
-        self.meta.validate()
+        self.meta.validate()?;
+        if let Some(seed) = &self.meta.suggested_value {
+            self.validate_literal(seed)?;
+        }
+        for pick in &self.meta.quick_picks {
+            self.validate_literal(&pick.value)?;
+        }
+        Ok(())
     }
 }

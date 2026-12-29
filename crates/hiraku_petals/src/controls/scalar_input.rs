@@ -1426,6 +1426,138 @@ pub fn is_scalar_input_active(world: &World, scalar_root: Entity) -> bool {
     false
 }
 
+/// Resolves any active edit or scrub session on `scalar_root` before an enclosing composite
+/// control (such as [`super::dimension_input::PetalsDimensionInput`]) switches units.
+///
+/// - If the scalar is idle, returns `Ok(None)`.
+/// - If an active keyboard edit has an unchanged draft, exits editing cleanly and returns `Ok(None)`.
+/// - If an active keyboard edit has a valid modified draft, commits it into the scalar's state,
+///   exits editing cleanly, and returns `Ok(Some((value, trimmed_text)))`.
+/// - If an active keyboard edit has an invalid/incomplete modified draft, updates validation state
+///   and returns `Err(validation)` without tearing down the user's edit session.
+pub(super) fn finish_scalar_edit_session(
+    world: &mut World,
+    scalar_root: Entity,
+) -> Result<Option<(f64, String)>, ValidationState> {
+    if !is_scalar_input_active(world, scalar_root) {
+        return Ok(None);
+    }
+    let Some(parts) = world.get::<PetalsScalarParts>(scalar_root).copied() else {
+        return Ok(None);
+    };
+    let disabled = world.get::<InteractionDisabled>(scalar_root).is_some();
+    let (mode, pre_edit_text) = world
+        .get::<ScalarDragState>(scalar_root)
+        .map(|d| (d.mode, d.pre_edit_text.clone()))
+        .unwrap_or((ScalarEditMode::Idle, String::new()));
+    let focused = world
+        .get_resource::<InputFocus>()
+        .and_then(InputFocus::get)
+        == Some(parts.text_input);
+
+    let exit_edit_world = |world: &mut World| {
+        if let Some(mut drag) = world.get_mut::<ScalarDragState>(scalar_root) {
+            drag.mode = ScalarEditMode::Idle;
+        }
+        let cursor = EntityCursor::System(if disabled {
+            SystemCursorIcon::NotAllowed
+        } else {
+            SystemCursorIcon::EwResize
+        });
+        world
+            .entity_mut(parts.scrubber)
+            .insert((Pickable::default(), cursor.clone()));
+        world.entity_mut(parts.text_input).insert((
+            if disabled {
+                TextReadWriteMode::ReadOnly
+            } else {
+                TextReadWriteMode::Static
+            },
+            cursor,
+        ));
+        if let Some(mut focus) = world.get_resource_mut::<InputFocus>()
+            && focus.get() == Some(parts.text_input)
+        {
+            focus.clear();
+        }
+    };
+
+    if mode != ScalarEditMode::Editing && !focused {
+        exit_edit_world(world);
+        return Ok(None);
+    }
+
+    let raw = world
+        .get::<EditableText>(parts.text_input)
+        .map(|e| e.value().to_string())
+        .unwrap_or_default();
+    if raw == pre_edit_text {
+        exit_edit_world(world);
+        return Ok(None);
+    }
+
+    let (allow_float, hard_min, hard_max) = world
+        .get::<ScalarInputConfig>(scalar_root)
+        .map(|cfg| {
+            (
+                cfg.effective_allow_float(),
+                cfg.effective_hard_min(),
+                cfg.effective_hard_max(),
+            )
+        })
+        .unwrap_or((true, None, None));
+
+    let trimmed = raw.trim().to_string();
+    let validation = validate_scalar_text(&trimmed, allow_float, hard_min, hard_max);
+    if validation != ValidationState::Valid {
+        if let Some(mut cfg) = world.get_mut::<ScalarInputConfig>(scalar_root) {
+            cfg.validation = validation.clone();
+        }
+        return Err(validation);
+    }
+
+    let Some(mut parsed) = parse_scalar_text(&trimmed, allow_float) else {
+        let err = ValidationState::Error("Invalid number".into());
+        if let Some(mut cfg) = world.get_mut::<ScalarInputConfig>(scalar_root) {
+            cfg.validation = err.clone();
+        }
+        return Err(err);
+    };
+    if let Some(lo) = hard_min {
+        parsed = parsed.max(lo);
+    }
+    if let Some(hi) = hard_max {
+        parsed = parsed.min(hi);
+    }
+    if !allow_float {
+        parsed = parsed.round();
+    }
+
+    if let Some(mut cfg) = world.get_mut::<ScalarInputConfig>(scalar_root) {
+        cfg.raw_display_text = None;
+        cfg.fallback_value = parsed;
+        cfg.validation = ValidationState::Valid;
+        cfg.assigned = !trimmed.is_empty();
+    }
+    if let Ok((mut editable, mut sync)) = world
+        .entity_mut(parts.text_input)
+        .get_components_mut::<(&mut EditableText, &mut FieldSync)>()
+    {
+        if raw != trimmed {
+            seed_text_field(&mut editable, &mut sync, trimmed.clone());
+        } else {
+            sync.last_committed.clone_from(&trimmed);
+        }
+    }
+    if let Some(mut drag) = world.get_mut::<ScalarDragState>(scalar_root) {
+        drag.pre_edit_text.clone_from(&trimmed);
+        drag.pre_edit_raw_display_text = None;
+        drag.pre_edit_validation = ValidationState::Valid;
+    }
+    exit_edit_world(world);
+    Ok(Some((parsed, trimmed)))
+}
+
 /// Updates a mounted [`PetalsScalarInput`] in-place (constraints, prefix, axis accent, suffix,
 /// validation state, disabled state) while preserving live user text whenever active/focused.
 pub fn sync_scalar_input(

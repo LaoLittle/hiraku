@@ -156,6 +156,12 @@ impl InvocationVariantSchema {
                 }
                 claimed_params.push(param_id);
             }
+            if let ArgProjection::Single { param: param_id } = &projected.projection
+                && let Some(param) = self.params.get(param_id.index())
+                && let Some(default_const) = param.omission.default_const()
+            {
+                projected.property.validate_literal(default_const)?;
+            }
         }
         Ok(())
     }
@@ -336,7 +342,7 @@ impl StructFieldSchema {
         }
         self.property.validate()?;
         if let Some(default_const) = &self.default_const {
-            default_const.validate()?;
+            self.property.validate_literal(default_const)?;
         }
         Ok(())
     }
@@ -661,6 +667,7 @@ impl PluginSchemaBundle {
             | ValueDomain::Int
             | ValueDomain::Float
             | ValueDomain::String
+            | ValueDomain::Dimension
             | ValueDomain::VecN { .. }
             | ValueDomain::Color => Ok(()),
         }

@@ -9,6 +9,7 @@
 #![cfg_attr(not(test), warn(clippy::expect_used))]
 
 pub mod containers;
+pub mod dimension;
 pub mod domain;
 pub mod identity;
 pub mod literal;
@@ -20,6 +21,10 @@ pub use containers::{
     CURRENT_SCHEMA_VERSION, EnumSchema, EnumVariantSchema, FluentCardinality,
     FluentModifierSchema, InvocationSchema, InvocationVariantSchema, PluginSchemaBundle,
     StructFieldSchema, StructSchema,
+};
+pub use dimension::{
+    DimensionConstraints, DimensionEnumQualifier, DimensionPxSpelling, DimensionSpelling,
+    DimensionUnit, DimensionValue, format_dimension_number, format_dimension_number_with_tolerance,
 };
 pub use domain::{
     AssetKind, CatalogDomain, ColorEncoding, ExpressionMode, PropertySchema, PropertySubType,

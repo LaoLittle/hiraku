@@ -3,7 +3,7 @@
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 
-use crate::numeric::SchemaValidationError;
+use crate::{dimension::DimensionValue, numeric::SchemaValidationError};
 
 /// Source syntax convention for duration literals.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -150,7 +150,7 @@ fn cmp_i128_f64(int_val: i128, float_val: f64) -> Option<std::cmp::Ordering> {
     }
 }
 
-/// Converts a finite integral `f64` whose magnitude is `< 2^127` into its exact `i128` value.
+/// Converts a finite integral `f64` in `[-2^127, 2^127)` into its exact `i128` value.
 fn exact_f64_int_to_i128(integral: f64) -> i128 {
     if integral == 0.0 {
         return 0;
@@ -158,14 +158,22 @@ fn exact_f64_int_to_i128(integral: f64) -> i128 {
     let bits = integral.to_bits();
     let negative = (bits >> 63) != 0;
     let biased_exp = ((bits >> 52) & 0x7ff) as i32;
-    let mantissa = ((bits & ((1_u64 << 52) - 1)) | (1_u64 << 52)) as i128;
+    let mantissa = ((bits & ((1_u64 << 52) - 1)) | (1_u64 << 52)) as u128;
     let exp = biased_exp - 1023 - 52;
-    let magnitude = if exp >= 0 {
+    let magnitude: u128 = if exp >= 0 {
         mantissa << exp
     } else {
         mantissa >> (-exp)
     };
-    if negative { -magnitude } else { magnitude }
+    if negative {
+        if magnitude == (1_u128 << 127) {
+            i128::MIN
+        } else {
+            -(magnitude as i128)
+        }
+    } else {
+        magnitude as i128
+    }
 }
 
 /// Pure-data constant property literal used across semantic defaults, UI suggestions, quick-picks,
@@ -176,6 +184,8 @@ pub enum PropertyLiteral {
     Bool(bool),
     Number(NumericLiteral),
     String(String),
+    /// Single-axis UI layout dimension literal (`fit`, `fill`, `px`, `pct`, `vw`, `vh`).
+    Dimension(DimensionValue),
     /// Enum / symbol literal (e.g. `.linear`, `BlendSpace.srgb`, or payload `.abs(120, 340)`).
     Enum {
         type_name: Option<String>,
@@ -215,6 +225,38 @@ impl PropertyLiteral {
         Self::String(value.into())
     }
 
+    pub const fn dimension(value: DimensionValue) -> Self {
+        Self::Dimension(value)
+    }
+
+    pub const fn dim_fit() -> Self {
+        Self::Dimension(DimensionValue::Fit)
+    }
+
+    pub const fn dim_fill() -> Self {
+        Self::Dimension(DimensionValue::Fill)
+    }
+
+    pub const fn dim_px(value: f64) -> Self {
+        Self::Dimension(DimensionValue::Px(value))
+    }
+
+    pub const fn dim_pct(value: f64) -> Self {
+        Self::Dimension(DimensionValue::Pct(value))
+    }
+
+    pub const fn dim_vw(value: f64) -> Self {
+        Self::Dimension(DimensionValue::Vw(value))
+    }
+
+    pub const fn dim_vh(value: f64) -> Self {
+        Self::Dimension(DimensionValue::Vh(value))
+    }
+
+    pub fn as_dimension(&self) -> Option<DimensionValue> {
+        DimensionValue::from_property_literal(self)
+    }
+
     pub fn unit_enum(variant: impl Into<String>) -> Self {
         Self::Enum {
             type_name: None,
@@ -242,6 +284,7 @@ impl PropertyLiteral {
         match self {
             Self::Null | Self::Bool(_) | Self::String(_) => Ok(()),
             Self::Number(num) => num.validate(),
+            Self::Dimension(dim) => dim.validate(),
             Self::Enum {
                 variant, payload, ..
             } => {
