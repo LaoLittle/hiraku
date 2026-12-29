@@ -545,7 +545,7 @@ fn format_expression_bounds(
     let mut depth = 0usize;
     let mut offset = start;
     let mut previous: Option<(TokenKind, usize)> = None;
-    for token in tokenize(&content[start..]) {
+    for token in tokenize_with_template_expressions(&content[start..], false) {
         let token_start = offset;
         offset += token.len as usize;
         match token.kind {
@@ -608,13 +608,21 @@ fn format_expression_bounds(
 // Fixed storage keeps nested template strings off the native call stack.
 #[derive(Clone, Copy)]
 enum StringFrame {
-    Quoted(char),
-    Raw,
+    Quoted {
+        delimiter: char,
+        template_expressions: bool,
+    },
+    Raw {
+        template_expressions: bool,
+    },
     /// `f"..."` / `f'...'` body.
     Format(char),
     /// `f"""..."""` body.
     RawFormat,
-    Expression(usize),
+    Expression {
+        braces: usize,
+        template_expressions: bool,
+    },
 }
 
 impl Cursor<'_> {
@@ -648,8 +656,10 @@ impl Cursor<'_> {
             c if is_whitespace(c) => self.whitespace(),
 
             // Format string: `f` immediately followed by a quote.
+            // Format strings always use `{...}` interpolation and treat `${...}` in nested
+            // ordinary strings as inert text (matching `format_string_parts`, P1-05).
             'f' if matches!(self.first(), '"' | '\'') => {
-                let (raw, terminated) = self.format_string(template_expressions);
+                let (raw, terminated) = self.format_string(false);
                 let suffix_start = self.pos_within_token();
                 if terminated {
                     self.eat_literal_suffix();
@@ -920,21 +930,21 @@ impl Cursor<'_> {
     }
 
     fn quoted_string(&mut self, delimiter: char, template_expressions: bool) -> bool {
-        self.scan_string(StringFrame::Quoted(delimiter), template_expressions)
+        self.scan_string(StringFrame::Quoted {
+            delimiter,
+            template_expressions,
+        })
     }
 
     /// Scans a format string after its `f` prefix; returns `(raw, terminated)`.
-    fn format_string(&mut self, template_expressions: bool) -> (bool, bool) {
+    fn format_string(&mut self, _template_expressions: bool) -> (bool, bool) {
         let quote = self.bump().unwrap_or('"');
         if quote == '"' && self.first() == '"' && self.second() == '"' {
             self.bump();
             self.bump();
-            (true, self.scan_string(StringFrame::RawFormat, template_expressions))
+            (true, self.scan_string(StringFrame::RawFormat))
         } else {
-            (
-                false,
-                self.scan_string(StringFrame::Format(quote), template_expressions),
-            )
+            (false, self.scan_string(StringFrame::Format(quote)))
         }
     }
 
@@ -952,8 +962,10 @@ impl Cursor<'_> {
     }
 
     /// Scans nested strings and interpolation braces without recursive calls.
-    fn scan_string(&mut self, initial: StringFrame, template_expressions: bool) -> bool {
-        let mut frames = [StringFrame::Raw; crate::limits::MAX_SYNTAX_DEPTH];
+    fn scan_string(&mut self, initial: StringFrame) -> bool {
+        let mut frames = [StringFrame::Raw {
+            template_expressions: false,
+        }; crate::limits::MAX_SYNTAX_DEPTH];
         frames[0] = initial;
         let mut len = 1;
         // Whether the previous character inside an expression frame continued an
@@ -971,7 +983,12 @@ impl Cursor<'_> {
                     Some('{') if self.first() == '{' => {
                         self.bump();
                     }
-                    Some('{') => push = Some(StringFrame::Expression(1)),
+                    Some('{') => {
+                        push = Some(StringFrame::Expression {
+                            braces: 1,
+                            template_expressions: false,
+                        })
+                    }
                     Some('}') if self.first() == '}' => {
                         self.bump();
                     }
@@ -988,7 +1005,12 @@ impl Cursor<'_> {
                             Some('{') if self.first() == '{' => {
                                 self.bump();
                             }
-                            Some('{') => push = Some(StringFrame::Expression(1)),
+                            Some('{') => {
+                                push = Some(StringFrame::Expression {
+                                    braces: 1,
+                                    template_expressions: false,
+                                })
+                            }
                             Some('}') if self.first() == '}' => {
                                 self.bump();
                             }
@@ -996,18 +1018,26 @@ impl Cursor<'_> {
                         }
                     }
                 }
-                StringFrame::Quoted(delimiter) => match self.bump() {
+                StringFrame::Quoted {
+                    delimiter,
+                    template_expressions,
+                } => match self.bump() {
                     Some(c) if c == delimiter => close = true,
                     Some('\\') => {
                         self.bump();
                     }
                     Some('$') if template_expressions && self.first() == '{' => {
                         self.bump();
-                        push = Some(StringFrame::Expression(1));
+                        push = Some(StringFrame::Expression {
+                            braces: 1,
+                            template_expressions,
+                        });
                     }
                     _ => {}
                 },
-                StringFrame::Raw => {
+                StringFrame::Raw {
+                    template_expressions,
+                } => {
                     if self.first() == '"' && self.second() == '"' && self.third() == '"' {
                         self.bump();
                         self.bump();
@@ -1018,46 +1048,67 @@ impl Cursor<'_> {
                         && self.first() == '{'
                     {
                         self.bump();
-                        push = Some(StringFrame::Expression(1));
+                        push = Some(StringFrame::Expression {
+                            braces: 1,
+                            template_expressions,
+                        });
                     }
                 }
-                StringFrame::Expression(braces) => {
+                StringFrame::Expression {
+                    braces,
+                    template_expressions,
+                } => {
                     let c = self.bump();
                     let was_ident = after_ident;
                     after_ident = c.is_some_and(is_id_continue);
                     match c {
-                    Some('f') if !was_ident && matches!(self.first(), '"' | '\'') => {
-                        push = Some(self.nested_format_frame());
-                    }
-                    Some('/') if self.first() == '/' => {
-                        self.line_comment();
-                    }
-                    Some('/') if self.first() == '*' => {
-                        if matches!(
-                            self.block_comment(),
-                            BlockComment {
-                                terminated: false,
-                                ..
+                        Some('f') if !was_ident && matches!(self.first(), '"' | '\'') => {
+                            push = Some(self.nested_format_frame());
+                        }
+                        Some('/') if self.first() == '/' => {
+                            self.line_comment();
+                        }
+                        Some('/') if self.first() == '*' => {
+                            if matches!(
+                                self.block_comment(),
+                                BlockComment {
+                                    terminated: false,
+                                    ..
+                                }
+                            ) {
+                                return false;
                             }
-                        ) {
-                            return false;
                         }
-                    }
-                    Some('"') if self.first() == '"' && self.second() == '"' => {
-                        self.bump();
-                        self.bump();
-                        push = Some(StringFrame::Raw);
-                    }
-                    Some(delimiter @ ('"' | '\'')) => push = Some(StringFrame::Quoted(delimiter)),
-                    Some('{') => {
-                        if braces + len >= crate::limits::MAX_SYNTAX_DEPTH {
-                            return false;
+                        Some('"') if self.first() == '"' && self.second() == '"' => {
+                            self.bump();
+                            self.bump();
+                            push = Some(StringFrame::Raw {
+                                template_expressions,
+                            });
                         }
-                        frames[len - 1] = StringFrame::Expression(braces + 1);
-                    }
-                    Some('}') if braces == 1 => close = true,
-                    Some('}') => frames[len - 1] = StringFrame::Expression(braces - 1),
-                    _ => {}
+                        Some(delimiter @ ('"' | '\'')) => {
+                            push = Some(StringFrame::Quoted {
+                                delimiter,
+                                template_expressions,
+                            })
+                        }
+                        Some('{') => {
+                            if braces + len >= crate::limits::MAX_SYNTAX_DEPTH {
+                                return false;
+                            }
+                            frames[len - 1] = StringFrame::Expression {
+                                braces: braces + 1,
+                                template_expressions,
+                            };
+                        }
+                        Some('}') if braces == 1 => close = true,
+                        Some('}') => {
+                            frames[len - 1] = StringFrame::Expression {
+                                braces: braces - 1,
+                                template_expressions,
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -1085,7 +1136,9 @@ impl Cursor<'_> {
         debug_assert!(self.prev() == '"' && self.first() == '"' && self.second() == '"');
         self.bump();
         self.bump();
-        self.scan_string(StringFrame::Raw, template_expressions)
+        self.scan_string(StringFrame::Raw {
+            template_expressions,
+        })
     }
 
     fn eat_decimal_digits(&mut self) -> bool {

@@ -2,18 +2,21 @@
 //!
 //! Version 1: `BHSON\0`, followed by a little-endian u16 version (1), then one
 //! tagged value. Tags: 0=null, 1=false, 2=true, 3=zigzag i64, 4=u64, 5=f64 LE,
-//! 6=UTF-8 string, 7=array, 8=map. Integers, lengths and element counts use
-//! canonical unsigned LEB128. Map keys are untagged length-prefixed unique
-//! strings, preserving insertion order. Arrays represent both serde lists
-//! and tuples, just as in HSON. No executable code or platform addresses occur
-//! in the wire format. Trailing bytes, unknown versions/tags, non-finite floats
-//! and non-canonical encodings are errors.
+//! 6=UTF-8 string, 7=array, 8=map, 9=enum (`has_type_name: 0|1`, optional
+//! type_name string, variant string, payload count, payload values). Integers,
+//! lengths and element counts use canonical unsigned LEB128. Map keys are
+//! untagged length-prefixed unique strings, preserving insertion order. Arrays
+//! represent both serde lists and tuples, just as in HSON. All existing v1
+//! blobs using tags 0..=8 decode identically. No executable code or platform
+//! addresses occur in the wire format. Trailing bytes, unknown versions/tags,
+//! non-finite floats and non-canonical encodings are errors.
 use crate::hson::{self, HsonMap, HsonValue};
 use serde::{Serialize, de::DeserializeOwned};
 use std::fmt;
 
 pub const MAGIC: &[u8; 6] = b"BHSON\0";
 pub const VERSION: u16 = 1;
+pub const VERSION_V2: u16 = 2;
 const HEADER_LEN: usize = 8;
 
 /// Budgets are checked before allocating from untrusted length/count fields.
@@ -97,10 +100,14 @@ pub fn encode_with_limits(value: &HsonValue, limits: Limits) -> Result<Vec<u8>, 
         bytes: Vec::new(),
         limits,
         values: 0,
+        uses_v2: false,
     };
     encoder.put(MAGIC)?;
     encoder.put(&VERSION.to_le_bytes())?;
     encoder.value(value, 0)?;
+    if encoder.uses_v2 {
+        encoder.bytes[MAGIC.len()..HEADER_LEN].copy_from_slice(&VERSION_V2.to_le_bytes());
+    }
     Ok(encoder.bytes)
 }
 
@@ -117,14 +124,17 @@ pub fn parse_with_limits(bytes: &[u8], limits: Limits) -> Result<HsonValue, Bhso
         offset: 0,
         limits,
         values: 0,
+        version: VERSION,
     };
     if decoder.take(MAGIC.len())? != MAGIC {
         return Err(error(0, "incorrect magic"));
     }
-    let version = decoder.take(2)?;
-    if u16::from_le_bytes([version[0], version[1]]) != VERSION {
+    let version_bytes = decoder.take(2)?;
+    let version = u16::from_le_bytes([version_bytes[0], version_bytes[1]]);
+    if version != VERSION && version != VERSION_V2 {
         return Err(error(MAGIC.len(), "unsupported format version"));
     }
+    decoder.version = version;
     let value = decoder.value(0)?;
     if decoder.offset != bytes.len() {
         return Err(error(decoder.offset, "trailing data"));
@@ -136,6 +146,7 @@ struct Encoder {
     bytes: Vec<u8>,
     limits: Limits,
     values: usize,
+    uses_v2: bool,
 }
 impl Encoder {
     fn put(&mut self, bytes: &[u8]) -> Result<(), BhsonError> {
@@ -198,6 +209,25 @@ impl Encoder {
                         self.put(&[6])?;
                         self.string(value)?;
                     }
+                    HsonValue::Enum {
+                        type_name,
+                        variant,
+                        payload,
+                    } => {
+                        self.uses_v2 = true;
+                        self.put(&[9])?;
+                        if let Some(ty) = type_name {
+                            self.put(&[1])?;
+                            self.string(ty)?;
+                        } else {
+                            self.put(&[0])?;
+                        }
+                        self.string(variant)?;
+                        self.uint(payload.len() as u64)?;
+                        if !payload.is_empty() {
+                            frames.push(Frame::Array(payload.iter(), depth + 1));
+                        }
+                    }
                     HsonValue::Array(values) => {
                         self.put(&[7])?;
                         self.uint(values.len() as u64)?;
@@ -238,6 +268,7 @@ struct Decoder<'a> {
     offset: usize,
     limits: Limits,
     values: usize,
+    version: u16,
 }
 impl<'a> Decoder<'a> {
     fn take(&mut self, count: usize) -> Result<&'a [u8], BhsonError> {
@@ -303,6 +334,12 @@ impl<'a> Decoder<'a> {
                 values: HsonMap,
                 key: String,
             },
+            Enum {
+                type_name: Option<String>,
+                variant: String,
+                remaining: usize,
+                payload: Vec<HsonValue>,
+            },
         }
         let mut frames = Vec::new();
         'read: loop {
@@ -360,6 +397,31 @@ impl<'a> Decoder<'a> {
                     }
                     HsonValue::Map(HsonMap::new())
                 }
+                9 if self.version >= VERSION_V2 => {
+                    let flags_offset = self.offset;
+                    let flags = self.take(1)?[0];
+                    let type_name = match flags {
+                        0 => None,
+                        1 => Some(self.string()?),
+                        _ => return Err(error(flags_offset, "invalid enum flags")),
+                    };
+                    let variant = self.string()?;
+                    let count = self.count(1)?;
+                    if count != 0 {
+                        frames.push(Frame::Enum {
+                            type_name,
+                            variant,
+                            remaining: count,
+                            payload: Vec::new(),
+                        });
+                        continue;
+                    }
+                    HsonValue::Enum {
+                        type_name,
+                        variant,
+                        payload: Vec::new(),
+                    }
+                }
                 _ => return Err(error(tag_offset, "unknown value tag")),
             };
             loop {
@@ -381,6 +443,13 @@ impl<'a> Decoder<'a> {
                         *remaining -= 1;
                         *remaining == 0
                     }
+                    Frame::Enum {
+                        remaining, payload, ..
+                    } => {
+                        payload.push(value);
+                        *remaining -= 1;
+                        *remaining == 0
+                    }
                 };
                 if !complete {
                     if let Some(Frame::Map { values, key, .. }) = frames.last_mut() {
@@ -395,6 +464,16 @@ impl<'a> Decoder<'a> {
                 value = match frames.pop() {
                     Some(Frame::Array { values, .. }) => HsonValue::Array(values),
                     Some(Frame::Map { values, .. }) => HsonValue::Map(values),
+                    Some(Frame::Enum {
+                        type_name,
+                        variant,
+                        payload,
+                        ..
+                    }) => HsonValue::Enum {
+                        type_name,
+                        variant,
+                        payload,
+                    },
                     None => unreachable!("completed decoder frame was just borrowed"),
                 };
             }
@@ -410,6 +489,10 @@ mod tests {
 
     fn document(body: &[u8]) -> Vec<u8> {
         [MAGIC.as_slice(), &VERSION.to_le_bytes(), body].concat()
+    }
+
+    fn document_v2(body: &[u8]) -> Vec<u8> {
+        [MAGIC.as_slice(), &VERSION_V2.to_le_bytes(), body].concat()
     }
 
     #[test]
@@ -520,6 +603,104 @@ mod tests {
         assert_eq!(
             parse(&bytes).expect("decode after budget rejection"),
             healthy
+        );
+    }
+
+    #[test]
+    fn enum_tag_round_trips_and_preserves_bhson_v1_backward_compatibility() {
+        // Legacy BHSON v1 blobs (tags 0..=8) decode identically.
+        let legacy_blob = document(b"\x06\x04srgb");
+        assert_eq!(parse(&legacy_blob).unwrap(), HsonValue::String("srgb".into()));
+
+        // First-class HsonValue::Enum uses BHSON v2 header + tag 9 and round-trips losslessly.
+        let unit = HsonValue::unit_enum("srgb");
+        let unit_bytes = encode(&unit).expect("encode unit enum");
+        assert_eq!(unit_bytes, document_v2(b"\x09\x00\x04srgb\x00"));
+        assert_eq!(parse(&unit_bytes).expect("decode unit enum"), unit);
+
+        // Forged v1 header with tag 9 must be rejected (P0-07).
+        assert!(parse(&document(b"\x09\x00\x04srgb\x00")).is_err());
+
+        let qualified = HsonValue::qualified_enum("BlendSpace", "linear", vec![]);
+        let qual_bytes = encode(&qualified).expect("encode qualified enum");
+        assert_eq!(
+            qual_bytes,
+            document_v2(b"\x09\x01\x0aBlendSpace\x06linear\x00")
+        );
+        assert_eq!(parse(&qual_bytes).expect("decode qualified enum"), qualified);
+
+        let nested = HsonValue::qualified_enum(
+            "Position",
+            "rel",
+            vec![
+                HsonValue::Integer(50),
+                HsonValue::Enum {
+                    type_name: None,
+                    variant: "abs".into(),
+                    payload: vec![HsonValue::Float(12.5)],
+                },
+            ],
+        );
+        let nested_bytes = encode(&nested).expect("encode nested enum");
+        assert_eq!(parse(&nested_bytes).expect("decode nested enum"), nested);
+
+        // Serde deserialization directly from BHSON enum bytes works seamlessly!
+        #[derive(Debug, PartialEq, Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        enum Dim {
+            Srgb,
+            Abs(f64),
+            Rel(i32, i32),
+        }
+        assert_eq!(from_slice::<Dim>(&unit_bytes).unwrap(), Dim::Srgb);
+        let abs_bytes = encode(&HsonValue::Enum {
+            type_name: None,
+            variant: "abs".into(),
+            payload: vec![HsonValue::Float(100.0)],
+        })
+        .unwrap();
+        assert_eq!(from_slice::<Dim>(&abs_bytes).unwrap(), Dim::Abs(100.0));
+        let rel_bytes = encode(&HsonValue::qualified_enum(
+            "Dim",
+            "rel",
+            vec![HsonValue::Integer(10), HsonValue::Integer(20)],
+        ))
+        .unwrap();
+        assert_eq!(from_slice::<Dim>(&rel_bytes).unwrap(), Dim::Rel(10, 20));
+
+        // Invalid enum flags byte (> 1) is rejected cleanly.
+        assert!(parse(&document_v2(b"\x09\x02\x01a\x00")).is_err());
+
+        // Budgets apply symmetrically to enum payloads.
+        let deep_enum = HsonValue::Enum {
+            type_name: None,
+            variant: "outer".into(),
+            payload: vec![HsonValue::Enum {
+                type_name: None,
+                variant: "inner".into(),
+                payload: vec![HsonValue::Null],
+            }],
+        };
+        let deep_bytes = encode(&deep_enum).unwrap();
+        assert!(
+            encode_with_limits(
+                &deep_enum,
+                Limits {
+                    max_depth: 1,
+                    ..Limits::default()
+                }
+            )
+            .is_err()
+        );
+        assert!(
+            parse_with_limits(
+                &deep_bytes,
+                Limits {
+                    max_depth: 1,
+                    ..Limits::default()
+                }
+            )
+            .is_err()
         );
     }
 

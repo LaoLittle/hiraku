@@ -260,6 +260,37 @@ fn format_string_parts_split_text_escapes_expressions_and_specs() {
     let parts = format_string_parts(raw, true).unwrap();
     assert!(matches!(parts[1], FormatPart::Expr { .. }));
 
+    // Ordinary string literals inside `f"{...}"` interpolations treat `"${"` as plain static text.
+    let unclosed_dollar = r#"{"${"}"#;
+    let parts = format_string_parts(unclosed_dollar, false)
+        .expect("ordinary string containing unclosed `${` inside format expr must parse");
+    assert_eq!(
+        parts,
+        vec![FormatPart::Expr {
+            range: 0..unclosed_dollar.len(),
+            expr: 1..unclosed_dollar.len() - 1,
+            spec: None,
+        }]
+    );
+    assert_eq!(
+        single_literal(r#"f"{"${"}""#, false),
+        LiteralKind::FormatStr { terminated: true }
+    );
+    // P1-05: default `tokenize` must agree with `format_string_parts` on nested `"${"`.
+    assert_eq!(
+        single_literal(r#"f"{"${"}""#, true),
+        LiteralKind::FormatStr { terminated: true }
+    );
+    let default_tokens: Vec<_> = tokenize(r#"f"{"${"}""#).collect();
+    assert_eq!(default_tokens.len(), 1);
+    assert!(matches!(
+        default_tokens[0].kind,
+        TokenKind::Literal {
+            kind: LiteralKind::FormatStr { terminated: true },
+            ..
+        }
+    ));
+
     for (bad, message) in [
         ("oops }", "unmatched `}`"),
         ("{}", "empty expression"),

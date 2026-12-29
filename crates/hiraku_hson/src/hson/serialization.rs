@@ -1,4 +1,7 @@
-use super::{HsonError, HsonMap, HsonValue};
+use super::{
+    HSON_ENUM_PAYLOAD_FIELD, HSON_ENUM_TOKEN, HSON_ENUM_TYPE_FIELD, HSON_ENUM_VARIANT_FIELD,
+    HsonError, HsonMap, HsonValue,
+};
 use serde::{
     Serialize,
     ser::{
@@ -96,7 +99,7 @@ impl<'a> ser::Serializer for HsonSerializer<'a> {
     type SerializeTupleStruct = ArraySerializer<'a>;
     type SerializeTupleVariant = VariantArraySerializer<'a>;
     type SerializeMap = MapSerializer<'a>;
-    type SerializeStruct = MapSerializer<'a>;
+    type SerializeStruct = StructOrEnumSerializer<'a>;
     type SerializeStructVariant = VariantMapSerializer<'a>;
 
     fn serialize_bool(mut self, value: bool) -> Result<Self::Ok, Self::Error> {
@@ -286,11 +289,21 @@ impl<'a> ser::Serializer for HsonSerializer<'a> {
         Ok(HsonValue::Map(map.map))
     }
     fn serialize_struct(
-        self,
-        _name: &'static str,
+        mut self,
+        name: &'static str,
         length: usize,
     ) -> Result<Self::SerializeStruct, Self::Error> {
-        self.serialize_map(Some(length))
+        if name == HSON_ENUM_TOKEN {
+            self.container(0)?;
+            return Ok(StructOrEnumSerializer::Enum(EnumValueSerializer {
+                type_name: None,
+                variant: None,
+                payload: None,
+                budget: self.budget,
+                depth: self.depth + 1,
+            }));
+        }
+        Ok(StructOrEnumSerializer::Map(self.serialize_map(Some(length))?))
     }
     fn serialize_struct_variant(
         mut self,
@@ -409,6 +422,91 @@ impl SerializeMap for MapSerializer<'_> {
         Ok(HsonValue::Map(self.map))
     }
 }
+enum StructOrEnumSerializer<'a> {
+    Map(MapSerializer<'a>),
+    Enum(EnumValueSerializer<'a>),
+}
+
+struct EnumValueSerializer<'a> {
+    type_name: Option<Option<String>>,
+    variant: Option<String>,
+    payload: Option<Vec<HsonValue>>,
+    budget: &'a mut Budget,
+    depth: usize,
+}
+
+impl SerializeStruct for StructOrEnumSerializer<'_> {
+    type Ok = HsonValue;
+    type Error = HsonError;
+
+    fn serialize_field<T: Serialize + ?Sized>(
+        &mut self,
+        key: &'static str,
+        value: &T,
+    ) -> Result<(), Self::Error> {
+        match self {
+            Self::Map(map) => SerializeStruct::serialize_field(map, key, value),
+            Self::Enum(ev) => match key {
+                HSON_ENUM_TYPE_FIELD => {
+                    let v = value.serialize(HsonSerializer {
+                        budget: ev.budget,
+                        depth: ev.depth,
+                        key: false,
+                    })?;
+                    ev.type_name = Some(match v {
+                        HsonValue::Null => None,
+                        HsonValue::String(s) => Some(s),
+                        _ => return Err(HsonError::new("invalid HsonValue::Enum type_name")),
+                    });
+                    Ok(())
+                }
+                HSON_ENUM_VARIANT_FIELD => {
+                    let v = value.serialize(HsonSerializer {
+                        budget: ev.budget,
+                        depth: ev.depth,
+                        key: false,
+                    })?;
+                    match v {
+                        HsonValue::String(s) => {
+                            ev.variant = Some(s);
+                            Ok(())
+                        }
+                        _ => Err(HsonError::new("invalid HsonValue::Enum variant")),
+                    }
+                }
+                HSON_ENUM_PAYLOAD_FIELD => {
+                    let v = value.serialize(HsonSerializer {
+                        budget: ev.budget,
+                        depth: ev.depth,
+                        key: false,
+                    })?;
+                    match v {
+                        HsonValue::Array(items) => {
+                            ev.payload = Some(items);
+                            Ok(())
+                        }
+                        _ => Err(HsonError::new("invalid HsonValue::Enum payload")),
+                    }
+                }
+                _ => Err(HsonError::new("unexpected HsonValue::Enum field")),
+            },
+        }
+    }
+
+    fn end(self) -> Result<Self::Ok, Self::Error> {
+        match self {
+            Self::Map(map) => SerializeStruct::end(map),
+            Self::Enum(ev) => Ok(HsonValue::Enum {
+                type_name: ev.type_name.flatten(),
+                variant: ev
+                    .variant
+                    .ok_or_else(|| HsonError::new("missing HsonValue::Enum variant"))?,
+                payload: ev.payload.unwrap_or_default(),
+            }),
+        }
+    }
+}
+
 impl SerializeStruct for MapSerializer<'_> {
     type Ok = HsonValue;
     type Error = HsonError;

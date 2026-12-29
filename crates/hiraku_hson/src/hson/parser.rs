@@ -52,6 +52,10 @@ pub(super) fn parse_spanned_str(source: &str) -> Result<SpannedHsonDocument, Hso
     parse_internal(source, true)
 }
 
+pub(super) fn parse_spanned_for_de(source: &str) -> Result<SpannedHsonDocument, HsonError> {
+    parse_internal(source, false)
+}
+
 fn parse_internal(source: &str, collect_comments: bool) -> Result<SpannedHsonDocument, HsonError> {
     if let Err(budget_issue) = admit_source(source, collect_comments) {
         return Err(HsonError {
@@ -392,7 +396,7 @@ fn tokenize_hson(
     (tokens, comments, issues)
 }
 
-fn is_hks_keyword(ident: &str) -> bool {
+pub(crate) fn is_hks_keyword(ident: &str) -> bool {
     matches!(
         ident,
         "as" | "auto"
@@ -605,11 +609,20 @@ impl<'a> HsonParser<'a> {
                     HsonTokenKind::LBrace => self.parse_map(dot.span),
                     HsonTokenKind::Ident(variant) => {
                         let ident_tok = self.advance();
-                        let full_span = Span::join(&dot.span, &ident_tok.span);
+                        let base_span = Span::join(&dot.span, &ident_tok.span);
+                        let (payload, full_span) =
+                            if matches!(self.current().kind, HsonTokenKind::LParen) {
+                                let open = self.advance();
+                                let seq = self.parse_enum_payload(open.span, variant);
+                                let span = Span::join(&base_span, &seq.span);
+                                (Some(seq), span)
+                            } else {
+                                (None, base_span)
+                            };
                         if let Some(bad_end) = self.consume_invalid_postfix() {
                             let bad_span = Span::join(&full_span, &bad_end);
                             self.push_value(
-                                "HSON enum literals cannot have member chains or arguments",
+                                "HSON enum literals cannot have member chains or trailing calls",
                                 bad_span,
                                 None,
                             );
@@ -622,6 +635,7 @@ impl<'a> HsonParser<'a> {
                                     dot_span: dot.span,
                                     variant: variant.to_owned(),
                                     variant_span: ident_tok.span,
+                                    payload,
                                 })),
                                 full_span,
                             )
@@ -706,10 +720,19 @@ impl<'a> HsonParser<'a> {
                                 let variant_tok = self.advance();
                                 let qualified_span =
                                     Span::join(&ident_tok.span, &variant_tok.span);
+                                let (payload, full_span) =
+                                    if matches!(self.current().kind, HsonTokenKind::LParen) {
+                                        let open = self.advance();
+                                        let seq = self.parse_enum_payload(open.span, variant);
+                                        let span = Span::join(&qualified_span, &seq.span);
+                                        (Some(seq), span)
+                                    } else {
+                                        (None, qualified_span)
+                                    };
                                 if let Some(bad_end) = self.consume_invalid_postfix() {
-                                    let bad_span = Span::join(&qualified_span, &bad_end);
+                                    let bad_span = Span::join(&full_span, &bad_end);
                                     self.push_value(
-                                        "HSON only allows single-level `Type.variant` enum literals, not member chains or calls",
+                                        "HSON only allows single-level `Type.variant` enum literals, not member chains or trailing calls",
                                         bad_span,
                                         None,
                                     );
@@ -722,8 +745,9 @@ impl<'a> HsonParser<'a> {
                                             dot_span: dot_tok.span,
                                             variant: variant.to_owned(),
                                             variant_span: variant_tok.span,
+                                            payload,
                                         })),
-                                        qualified_span,
+                                        full_span,
                                     )
                                 }
                             }
@@ -844,6 +868,107 @@ impl<'a> HsonParser<'a> {
                 self.push_value("HSON numbers must be finite", span, None);
                 SpannedHsonValue::null(span)
             }
+        }
+    }
+
+    fn parse_enum_payload(&mut self, open_span: Span, variant: &str) -> SpannedHsonSeq {
+        let mut elements = Vec::new();
+        self.skip_newlines();
+        if matches!(self.current().kind, HsonTokenKind::RParen) {
+            let close_span = self.advance().span;
+            let span = Span::join(&open_span, &close_span);
+            self.push_value(
+                format!(
+                    "unit enum variant `.{variant}` cannot have empty parentheses `()`"
+                ),
+                span,
+                Some("omit `()` for unit enum variants, or supply at least one payload value"),
+            );
+            return SpannedHsonSeq {
+                style: HsonSeqStyle::Tuple,
+                span,
+                open_span,
+                close_span,
+                inner_span: Span {
+                    start: open_span.end,
+                    end: close_span.start.max(open_span.end),
+                },
+                elements,
+            };
+        }
+
+        while !matches!(self.current().kind, HsonTokenKind::RParen)
+            && !self.at_eof()
+            && self.budget_exceeded.is_none()
+        {
+            if matches!(
+                self.current().kind,
+                HsonTokenKind::RBrace | HsonTokenKind::RBracket
+            ) {
+                break;
+            }
+            let value = self.parse_value();
+            let value_span = value.span;
+            self.skip_newlines();
+            let trailing_comma_span = if matches!(self.current().kind, HsonTokenKind::Comma) {
+                let comma = self.advance();
+                self.skip_newlines();
+                Some(comma.span)
+            } else {
+                if !matches!(self.current().kind, HsonTokenKind::RParen) && !self.at_eof() {
+                    if matches!(
+                        self.current().kind,
+                        HsonTokenKind::RBrace | HsonTokenKind::RBracket
+                    ) {
+                        elements.push(SpannedHsonElement {
+                            value,
+                            value_span,
+                            trailing_comma_span: None,
+                            element_span: value_span,
+                        });
+                        break;
+                    }
+                    self.push_parse(
+                        "expected `,` or `)` after enum payload value",
+                        self.current().span,
+                    );
+                }
+                None
+            };
+            let element_span = match trailing_comma_span {
+                Some(comma_span) => Span::join(&value_span, &comma_span),
+                None => value_span,
+            };
+            elements.push(SpannedHsonElement {
+                value,
+                value_span,
+                trailing_comma_span,
+                element_span,
+            });
+        }
+
+        let close_span = if matches!(self.current().kind, HsonTokenKind::RParen) {
+            self.advance().span
+        } else {
+            let err_span = self.current().span;
+            self.push_parse("expected `)` after enum payload", err_span);
+            err_span
+        };
+        let span = Span {
+            start: open_span.start,
+            end: close_span.end,
+        };
+        let inner_span = Span {
+            start: open_span.end,
+            end: close_span.start.max(open_span.end),
+        };
+        SpannedHsonSeq {
+            style: HsonSeqStyle::Tuple,
+            span,
+            open_span,
+            close_span,
+            inner_span,
+            elements,
         }
     }
 

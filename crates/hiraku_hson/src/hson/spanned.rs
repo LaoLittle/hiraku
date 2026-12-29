@@ -73,8 +73,8 @@ pub enum HsonSeqStyle {
     Tuple,
 }
 
-/// Enum symbol literal (e.g. `.linear` or `BlendSpace.linear`).
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Enum symbol literal (e.g. `.linear`, `BlendSpace.linear`, `.abs(100)`, or `Position.rel(50, 50)`).
+#[derive(Clone, Debug, PartialEq)]
 pub struct SpannedHsonSymbol {
     /// Optional leading type qualifier (`Some("BlendSpace")` for `BlendSpace.linear`, `None` for `.linear`).
     pub qualifier: Option<String>,
@@ -83,6 +83,9 @@ pub struct SpannedHsonSymbol {
     /// Variant identifier after `.` (`"linear"`).
     pub variant: String,
     pub variant_span: Span,
+    /// Optional parenthesized constructor payload (e.g. `(100)` in `.abs(100)` or
+    /// `(50, 50)` in `Position.rel(50, 50)`). `None` for unit variants.
+    pub payload: Option<SpannedHsonSeq>,
 }
 
 /// One element inside a list `[...]` or tuple `(...)`, with element and comma spans.
@@ -269,6 +272,21 @@ impl SpannedHsonValue {
     pub fn as_str(&self) -> Option<&str> {
         match &self.kind {
             SpannedHsonKind::String { value, .. } => Some(value.as_str()),
+            _ => None,
+        }
+    }
+
+    /// Returns the string text for a string literal or the variant name for a unit enum symbol.
+    pub fn as_str_or_unit_symbol(&self) -> Option<&str> {
+        match &self.kind {
+            SpannedHsonKind::String { value, .. } => Some(value.as_str()),
+            SpannedHsonKind::Symbol(sym) if sym.payload.is_none() => Some(sym.variant.as_str()),
+            _ => None,
+        }
+    }
+
+    pub fn as_enum_variant(&self) -> Option<&str> {
+        match &self.kind {
             SpannedHsonKind::Symbol(sym) => Some(sym.variant.as_str()),
             _ => None,
         }
@@ -285,6 +303,7 @@ impl SpannedHsonValue {
         match &self.kind {
             SpannedHsonKind::Integer { value, .. } => Some(*value),
             SpannedHsonKind::Unsigned { value, .. } => i64::try_from(*value).ok(),
+            SpannedHsonKind::Float { value, .. } => super::exact_f64_to_i64(*value),
             _ => None,
         }
     }
@@ -293,6 +312,7 @@ impl SpannedHsonValue {
         match &self.kind {
             SpannedHsonKind::Unsigned { value, .. } => Some(*value),
             SpannedHsonKind::Integer { value, .. } => u64::try_from(*value).ok(),
+            SpannedHsonKind::Float { value, .. } => super::exact_f64_to_u64(*value),
             _ => None,
         }
     }
@@ -327,7 +347,15 @@ impl SpannedHsonValue {
             SpannedHsonKind::Unsigned { value, .. } => HsonValue::Unsigned(*value),
             SpannedHsonKind::Float { value, .. } => HsonValue::Float(*value),
             SpannedHsonKind::String { value, .. } => HsonValue::String(value.clone()),
-            SpannedHsonKind::Symbol(sym) => HsonValue::String(sym.variant.clone()),
+            SpannedHsonKind::Symbol(sym) => HsonValue::Enum {
+                type_name: sym.qualifier.clone(),
+                variant: sym.variant.clone(),
+                payload: sym
+                    .payload
+                    .as_ref()
+                    .map(|seq| seq.elements.iter().map(|el| el.value.to_value()).collect())
+                    .unwrap_or_default(),
+            },
             SpannedHsonKind::List(seq) | SpannedHsonKind::Tuple(seq) => HsonValue::Array(
                 seq.elements
                     .iter()
@@ -352,7 +380,19 @@ impl SpannedHsonValue {
             SpannedHsonKind::Unsigned { value, .. } => HsonValue::Unsigned(value),
             SpannedHsonKind::Float { value, .. } => HsonValue::Float(value),
             SpannedHsonKind::String { value, .. } => HsonValue::String(value),
-            SpannedHsonKind::Symbol(sym) => HsonValue::String(sym.variant),
+            SpannedHsonKind::Symbol(sym) => HsonValue::Enum {
+                type_name: sym.qualifier,
+                variant: sym.variant,
+                payload: sym
+                    .payload
+                    .map(|seq| {
+                        seq.elements
+                            .into_iter()
+                            .map(|el| el.value.into_value())
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+            },
             SpannedHsonKind::List(seq) | SpannedHsonKind::Tuple(seq) => HsonValue::Array(
                 seq.elements
                     .into_iter()
@@ -374,6 +414,18 @@ impl SpannedHsonValue {
 pub enum HsonPathSegment<'a> {
     Field(&'a str),
     Index(usize),
+}
+
+impl<'a> From<&'a str> for HsonPathSegment<'a> {
+    fn from(field: &'a str) -> Self {
+        Self::Field(field)
+    }
+}
+
+impl From<usize> for HsonPathSegment<'_> {
+    fn from(index: usize) -> Self {
+        Self::Index(index)
+    }
 }
 
 /// Authoritative spanned HSON document AST and span index returned by [`super::parse_spanned`].
@@ -574,13 +626,13 @@ mod tests {
             &empty[empty_map.inner_span.end..]
         );
         assert_eq!(inserted, ".{ blendSpace: .linear }");
-        assert_eq!(
-            parse_spanned(&inserted)
-                .expect("inserted")
-                .lookup(&[HsonPathSegment::Field("blendSpace")])
-                .and_then(SpannedHsonValue::as_str),
-            Some("linear")
-        );
+        let inserted_doc = parse_spanned(&inserted).expect("inserted");
+        let blend_val = inserted_doc
+            .lookup(&[HsonPathSegment::Field("blendSpace")])
+            .expect("blendSpace");
+        assert_eq!(blend_val.as_str(), None);
+        assert_eq!(blend_val.as_enum_variant(), Some("linear"));
+        assert_eq!(blend_val.as_str_or_unit_symbol(), Some("linear"));
 
         let commented = concat!(
             ".{\r\n",
@@ -713,6 +765,41 @@ mod tests {
 
         assert_eq!(doc.into_value(), expected);
         assert!(parse_spanned("(42)").is_err());
+    }
+
+    #[test]
+    fn spanned_enum_payload_preserves_qualifier_variant_and_argument_spans() {
+        let src = ".{ dim: .abs(100), pos: Position.rel(50, 75,) }";
+        let doc = parse_spanned(src).expect("spanned enum payloads");
+        assert_eq!(doc.to_value(), parse(src).expect("plain parse"));
+
+        let dim = doc
+            .lookup(&[HsonPathSegment::Field("dim")])
+            .unwrap()
+            .as_symbol()
+            .expect("dim symbol");
+        assert_eq!(dim.qualifier, None);
+        assert_eq!(dim.variant, "abs");
+        assert_eq!(dim.variant_span.str_slice(src), "abs");
+        let dim_payload = dim.payload.as_ref().expect("abs payload");
+        assert_eq!(dim_payload.len(), 1);
+        assert_eq!(dim_payload.open_span.str_slice(src), "(");
+        assert_eq!(dim_payload.close_span.str_slice(src), ")");
+        assert_eq!(dim_payload.elements[0].value_span.str_slice(src), "100");
+
+        let pos = doc
+            .lookup(&[HsonPathSegment::Field("pos")])
+            .unwrap()
+            .as_symbol()
+            .expect("pos symbol");
+        assert_eq!(pos.qualifier.as_deref(), Some("Position"));
+        assert_eq!(pos.qualifier_span.unwrap().str_slice(src), "Position");
+        assert_eq!(pos.variant, "rel");
+        let pos_payload = pos.payload.as_ref().expect("rel payload");
+        assert_eq!(pos_payload.len(), 2);
+        assert_eq!(pos_payload.elements[0].value_span.str_slice(src), "50");
+        assert_eq!(pos_payload.elements[1].value_span.str_slice(src), "75");
+        assert!(pos_payload.elements[1].trailing_comma_span.is_some());
     }
 
     #[test]
