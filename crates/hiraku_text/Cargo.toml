@@ -6,7 +6,6 @@ authors.workspace = true
 license.workspace = true
 
 [dependencies]
-typst-syntax = "0.15.1"
 codex = { version = "0.3.0", default-features = false }
 serde = { workspace = true, features = ["rc"] }
 thiserror.workspace = true

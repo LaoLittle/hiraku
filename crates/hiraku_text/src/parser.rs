@@ -1,42 +1,37 @@
 use std::{collections::BTreeMap, ops::Range};
-use typst_syntax::{
-    Source, SyntaxKind, SyntaxNode,
-    ast::{self, AstNode, Expr},
-};
 
 use crate::{
     Document, TextError,
-    library::{self, CallArgs, ContentNode, EvalValue, EvaluatedArg},
+    library::{self, CallArgs, ContentHandle, ContentNode, EvalValue, EvaluatedArg},
+    syntax::{self, Expr, Markup, MarkupItem, Parsed, UnaryOp},
     template::{TextSnapshot, TextValue},
 };
 
 const MAX_BYTES: usize = 64 * 1024;
+const MAX_EVAL_BYTES: usize = 4 * MAX_BYTES;
 const MAX_DEPTH: usize = 64;
 const MAX_NODES: usize = 16 * 1024;
+const MAX_EVAL_NODES: usize = 4 * MAX_NODES;
 
 pub fn parse(text: &str) -> Result<Document, TextError> {
     evaluate(text, Data::Plain)
 }
 
-fn source(text: &str) -> Result<Source, TextError> {
+fn parse_checked(text: &str) -> Result<Parsed, TextError> {
     if text.len() > MAX_BYTES {
         return Err(TextError::new(
             "rich text exceeds the 64 KiB limit",
             0..text.len(),
         ));
     }
-    let source = Source::detached(text);
-    if let Some(error) = source.root().errors_and_warnings().0.first() {
-        let range = match error.span.get() {
-            typst_syntax::DiagSpanKind::Number { num, sub_range, .. } => {
-                source.range(num, sub_range)
-            }
-            _ => None,
-        }
-        .unwrap_or(0..0);
-        return Err(TextError::new(error.message.to_string(), range));
+    let parsed = syntax::parse(text);
+    if let Some(error) = parsed.errors.into_iter().next() {
+        return Err(error);
     }
-    Ok(source)
+    Ok(Parsed {
+        markup: parsed.markup,
+        errors: Vec::new(),
+    })
 }
 
 pub fn parse_with_snapshot(text: &str, snapshot: &TextSnapshot) -> Result<Document, TextError> {
@@ -44,10 +39,10 @@ pub fn parse_with_snapshot(text: &str, snapshot: &TextSnapshot) -> Result<Docume
 }
 
 fn evaluate(text: &str, data: Data<'_>) -> Result<Document, TextError> {
-    let source = source(text)?;
-    let mut evaluator = Evaluator::new(&source, data);
-    let content = evaluator.eval_markup(source.root().cast().expect("markup"), 0)?;
-    crate::runtime::render_document(&content)
+    let parsed = parse_checked(text)?;
+    let mut evaluator = Evaluator::new(text, data);
+    let content = evaluator.eval_markup(&parsed.markup, 0)?;
+    crate::runtime::render_document(&content.node)
 }
 
 /// Returns `true` if `key` is a valid non-empty localization key (`[A-Za-z0-9._:-]`).
@@ -77,152 +72,247 @@ fn validate_text_id(key: &str, range: Range<usize>) -> Result<(), TextError> {
     Ok(())
 }
 
+#[derive(Clone, Debug)]
+struct SourceChunk {
+    clean_start: usize,
+    clean_end: usize,
+    orig_start: usize,
+    orig_end: usize,
+    synthetic: bool,
+}
+
+/// Maps byte ranges in the `#id`-stripped template source back to valid UTF-8 byte ranges
+/// in the original source string (P1-02).
+#[derive(Clone, Debug)]
+pub(crate) struct SourceMap {
+    chunks: Vec<SourceChunk>,
+    orig_len: usize,
+}
+
+impl SourceMap {
+    fn identity(len: usize) -> Self {
+        Self {
+            chunks: vec![SourceChunk {
+                clean_start: 0,
+                clean_end: len,
+                orig_start: 0,
+                orig_end: len,
+                synthetic: false,
+            }],
+            orig_len: len,
+        }
+    }
+
+    pub(crate) fn map_range(&self, range: Range<usize>) -> Range<usize> {
+        let start = self.map_pos(range.start, false);
+        let end = self.map_pos(range.end, true).max(start).min(self.orig_len);
+        start..end
+    }
+
+    fn map_pos(&self, pos: usize, is_end: bool) -> usize {
+        for chunk in &self.chunks {
+            if pos >= chunk.clean_start && pos <= chunk.clean_end {
+                // At the exact boundary between two chunks, prefer the previous chunk for `end`
+                // and the next chunk for `start` when non-empty.
+                if !is_end && pos == chunk.clean_end && chunk.clean_start < chunk.clean_end {
+                    continue;
+                }
+                if chunk.synthetic {
+                    return if is_end {
+                        chunk.orig_end
+                    } else {
+                        chunk.orig_start
+                    };
+                }
+                return (chunk.orig_start + (pos - chunk.clean_start)).min(chunk.orig_end);
+            }
+        }
+        self.chunks
+            .last()
+            .map_or(0, |c| c.orig_end)
+            .min(self.orig_len)
+    }
+}
+
+fn needs_boundary_semicolon(prev: Option<&MarkupItem>, next: Option<&MarkupItem>, text: &str) -> bool {
+    let Some(MarkupItem::HashExpr {
+        semi_range: None,
+        expr,
+        ..
+    }) = prev
+    else {
+        return false;
+    };
+    let Some(next_item) = next else {
+        return false;
+    };
+    let next_slice = &text[next_item.range()];
+    let Some(&first) = next_slice.as_bytes().first() else {
+        return false;
+    };
+    match expr {
+        Expr::Ident(_) | Expr::FieldAccess { .. } => {
+            syntax::is_ident_continue(first)
+                || matches!(first, b'(' | b'[' | b';')
+                || (first == b'.' && next_slice.as_bytes().get(1).copied().is_some_and(syntax::is_ident_start))
+        }
+        Expr::Bool { .. } | Expr::None { .. } | Expr::Auto { .. } => {
+            syntax::is_ident_continue(first)
+                || first == b';'
+                || (first == b'.' && next_slice.as_bytes().get(1).copied().is_some_and(syntax::is_ident_start))
+        }
+        Expr::Int { .. } | Expr::Float { .. } | Expr::Numeric { .. } | Expr::Unary { .. } => {
+            first.is_ascii_alphanumeric()
+                || matches!(first, b'_' | b'%' | b'.' | b';')
+        }
+        Expr::FuncCall { .. } => {
+            matches!(first, b'[' | b';')
+                || (first == b'.' && next_slice.as_bytes().get(1).copied().is_some_and(syntax::is_ident_start))
+        }
+        Expr::Parenthesized { .. } | Expr::ContentBlock { .. } | Expr::Str { .. } => {
+            first == b';'
+                || (first == b'.' && next_slice.as_bytes().get(1).copied().is_some_and(syntax::is_ident_start))
+        }
+        Expr::LetBinding { .. } | Expr::Error { .. } => first == b';',
+    }
+}
+
 /// Extract and strip an optional top-level `#id[key]` (or legacy `#id("key")`)
-/// directive from rich text, including when the line begins with a literal
-/// `- `, `+ `, `01. `, or `/ term: ` prefix (`ListItem` / `EnumItem` / `TermItem`).
+/// directive from rich text, preserving lexical boundaries (P1-01) and returning a
+/// cleaned-to-original UTF-8 byte-offset map (P1-02).
 pub(crate) fn extract_text_id(
     text: &str,
-) -> Result<(String, Option<crate::template::TextIdSpec>), TextError> {
+) -> Result<(String, Option<crate::template::TextIdSpec>, SourceMap), TextError> {
     if !text.contains("#id") {
-        return Ok((text.to_owned(), None));
+        return Ok((text.to_owned(), None, SourceMap::identity(text.len())));
     }
-    let source = source(text)?;
+    let parsed = parse_checked(text)?;
     let mut clean = String::with_capacity(text.len());
+    let mut chunks: Vec<SourceChunk> = Vec::with_capacity(parsed.markup.items.len());
     let mut found: Option<crate::template::TextIdSpec> = None;
-    let mut cursor = 0usize;
-    extract_id_from_top_node(
-        source.root(),
-        text,
-        &source,
-        &mut cursor,
-        &mut clean,
-        &mut found,
-    )?;
+
+    let items = &parsed.markup.items;
+    let mut last_kept: Option<&MarkupItem> = None;
+
+    for (idx, item) in items.iter().enumerate() {
+        if let MarkupItem::HashExpr {
+            hash_range,
+            expr:
+                Expr::FuncCall {
+                    callee,
+                    args,
+                    range,
+                },
+            ..
+        } = item
+            && matches!(callee.as_ref(), Expr::Ident(ident) if ident.name == "id")
+        {
+            let full_range = hash_range.start..range.end;
+            let (key, _) = parse_id_call(args, text, full_range.clone())?;
+            if found.is_some() {
+                return Err(TextError::new(
+                    "a translatable text literal may contain at most one `#id[key]`",
+                    full_range,
+                ));
+            }
+            found = Some(crate::template::TextIdSpec::Explicit(key));
+            let next_item = items.get(idx + 1);
+            if needs_boundary_semicolon(last_kept, next_item, text) {
+                let clean_start = clean.len();
+                clean.push(';');
+                chunks.push(SourceChunk {
+                    clean_start,
+                    clean_end: clean.len(),
+                    orig_start: hash_range.start,
+                    orig_end: item.range().end,
+                    synthetic: true,
+                });
+            }
+            continue;
+        }
+        let item_range = item.range();
+        let clean_start = clean.len();
+        clean.push_str(&text[item_range.clone()]);
+        chunks.push(SourceChunk {
+            clean_start,
+            clean_end: clean.len(),
+            orig_start: item_range.start,
+            orig_end: item_range.end,
+            synthetic: false,
+        });
+        last_kept = Some(item);
+    }
+
     if found.is_some() && clean.is_empty() {
         return Err(TextError::new(
             "`#id[key]` cannot mark empty text",
             0..text.len(),
         ));
     }
-    Ok((clean, found))
-}
-
-fn extract_id_from_top_node(
-    parent: &SyntaxNode,
-    text: &str,
-    source: &Source,
-    cursor: &mut usize,
-    clean: &mut String,
-    found: &mut Option<crate::template::TextIdSpec>,
-) -> Result<(), TextError> {
-    let children: Vec<_> = parent.children().collect();
-    let mut index = 0usize;
-    while index < children.len() {
-        let node = children[index];
-        let len = node.len();
-        if node.kind() == SyntaxKind::Hash
-            && index + 1 < children.len()
-            && let Some(Expr::FuncCall(call)) = children[index + 1].cast::<Expr>()
-            && matches!(call.callee(), Expr::Ident(ident) if ident.get() == "id")
-        {
-            let call_node = children[index + 1];
-            let call_end = *cursor + len + call_node.len();
-            let (key, _) = parse_id_call(call, source, *cursor..call_end)?;
-            if found.is_some() {
-                return Err(TextError::new(
-                    "a translatable text literal may contain at most one `#id[key]`",
-                    *cursor..call_end,
-                ));
-            }
-            *found = Some(crate::template::TextIdSpec::Explicit(key));
-            *cursor = call_end;
-            index += 2;
-            if index < children.len() && children[index].kind() == SyntaxKind::Semicolon {
-                *cursor += children[index].len();
-                index += 1;
-            }
-            continue;
-        }
-        if matches!(
-            node.kind(),
-            SyntaxKind::Markup
-                | SyntaxKind::ListItem
-                | SyntaxKind::EnumItem
-                | SyntaxKind::TermItem
-        ) {
-            extract_id_from_top_node(node, text, source, cursor, clean, found)?;
-            index += 1;
-            continue;
-        }
-        clean.push_str(&text[*cursor..*cursor + len]);
-        *cursor += len;
-        index += 1;
-    }
-    Ok(())
+    Ok((
+        clean,
+        found,
+        SourceMap {
+            chunks,
+            orig_len: text.len(),
+        },
+    ))
 }
 
 fn parse_id_call(
-    call: ast::FuncCall<'_>,
-    source: &Source,
+    args: &syntax::CallArgs,
+    source: &str,
     range: Range<usize>,
 ) -> Result<(String, IdArgKind), TextError> {
-    let mut items = call.args().items();
-    let Some(ast::Arg::Pos(arg)) = items.next() else {
+    let Some(first) = args.items.first() else {
         return Err(TextError::new(
             "`#id[key]` expects a single key in brackets (e.g. `#id[speaker.hero]`)",
             range,
         ));
     };
-    if items.next().is_some() {
+    if first.name.is_some() {
+        return Err(TextError::new(
+            "`#id[key]` expects a single key in brackets (e.g. `#id[speaker.hero]`)",
+            range,
+        ));
+    }
+    if args.items.len() > 1 {
         return Err(TextError::new(
             "`#id[key]` expects exactly one argument",
             range,
         ));
     }
-    match arg {
-        Expr::ContentBlock(block) => {
-            let block_range = source
-                .find(block.span())
-                .map(|node| node.range())
-                .ok_or_else(|| {
-                    TextError::new(
-                        "`#id[key]` content block span could not be resolved",
-                        range.clone(),
-                    )
-                })?;
-            let raw = source.text().get(block_range).ok_or_else(|| {
+    match &first.value {
+        Expr::ContentBlock {
+            open_range,
+            close_range: Some(close_range),
+            ..
+        } => {
+            let key = source.get(open_range.end..close_range.start).ok_or_else(|| {
                 TextError::new(
                     "`#id[key]` content block range is out of bounds",
                     range.clone(),
                 )
             })?;
-            let key = raw
-                .strip_prefix('[')
-                .and_then(|s| s.strip_suffix(']'))
-                .ok_or_else(|| {
-                    TextError::new("`#id[key]` expects a key enclosed in `[...]`", range.clone())
-                })?;
             validate_text_id(key, range)?;
             Ok((key.to_owned(), IdArgKind::Content))
         }
-        Expr::Str(value) => {
-            let key = value.get();
-            validate_text_id(key.as_str(), range)?;
-            Ok((key.to_string(), IdArgKind::Str))
+        Expr::Str { value, .. } => {
+            validate_text_id(value.as_str(), range)?;
+            Ok((value.clone(), IdArgKind::Str))
         }
-        Expr::Int(_) => Err(TextError::new(
+        Expr::Int { .. } => Err(TextError::new(
             "integer `#id(n)` salt has been removed; use an explicit key like `#id[key]`",
             range,
         )),
-        Expr::Unary(unary)
-            if matches!(unary.op(), ast::UnOp::Neg | ast::UnOp::Pos)
-                && matches!(unary.expr(), Expr::Int(_)) =>
-        {
-            Err(TextError::new(
-                "integer `#id(n)` salt has been removed; use an explicit key like `#id[key]`",
-                range,
-            ))
-        }
+        Expr::Unary {
+            op: UnaryOp::Neg | UnaryOp::Pos,
+            expr,
+            ..
+        } if matches!(expr.as_ref(), Expr::Int { .. }) => Err(TextError::new(
+            "integer `#id(n)` salt has been removed; use an explicit key like `#id[key]`",
+            range,
+        )),
         _ => Err(TextError::new(
             "`#id[key]` expects a key in brackets (e.g. `#id[speaker.hero]`) or a string key",
             range,
@@ -232,11 +322,11 @@ fn parse_id_call(
 
 /// Statically validate `text` and collect its distinct `#env` field paths.
 pub(crate) fn env_paths(text: &str) -> Result<Vec<String>, TextError> {
-    let source = source(text)?;
-    let mut evaluator = Evaluator::new(&source, Data::Collect(Vec::new()));
-    let content = evaluator.eval_markup(source.root().cast().expect("markup"), 0)?;
+    let parsed = parse_checked(text)?;
+    let mut evaluator = Evaluator::new(text, Data::Collect(Vec::new()));
+    let content = evaluator.eval_markup(&parsed.markup, 0)?;
     // Validate static constraints (such as non-empty ruby base when literal) too.
-    validate_collected_ruby(&content)?;
+    validate_collected_ruby(&content.node)?;
     let Data::Collect(paths) = evaluator.data else {
         unreachable!("collecting evaluator keeps its mode")
     };
@@ -309,23 +399,26 @@ enum Data<'a> {
 }
 
 struct Evaluator<'a> {
-    source: &'a Source,
+    source: &'a str,
     data: Data<'a>,
     bindings: BTreeMap<String, EvalValue>,
+    scope_undo: Vec<Vec<(String, Option<EvalValue>)>>,
     nodes: usize,
+    expanded_bytes: usize,
+    expanded_nodes: usize,
 }
 
 /// `env.a.b` as `a.b`; `None` when `expr` is not a field chain rooted at `env`.
-fn env_path(expr: Expr<'_>) -> Option<String> {
+fn env_path(expr: &Expr) -> Option<String> {
     let mut fields = Vec::new();
     let mut current = expr;
     loop {
         match current {
-            Expr::FieldAccess(access) => {
-                fields.push(access.field().get().to_string());
-                current = access.target();
+            Expr::FieldAccess { target, field, .. } => {
+                fields.push(field.name.as_str());
+                current = target;
             }
-            Expr::Ident(name) if name.get() == "env" => break,
+            Expr::Ident(ident) if ident.name == "env" => break,
             _ => return None,
         }
     }
@@ -334,50 +427,61 @@ fn env_path(expr: Expr<'_>) -> Option<String> {
 }
 
 impl<'a> Evaluator<'a> {
-    fn new(source: &'a Source, data: Data<'a>) -> Self {
+    fn new(source: &'a str, data: Data<'a>) -> Self {
         Self {
             source,
             data,
             bindings: library::builtin_bindings(),
+            scope_undo: Vec::new(),
             nodes: 0,
+            expanded_bytes: 0,
+            expanded_nodes: 0,
         }
     }
 
-    fn range(&self, expr: Expr<'_>) -> Range<usize> {
-        self.source
-            .find(expr.span())
-            .map(|node| node.range())
-            .unwrap_or(0..0)
-    }
-
-    fn node_range(&self, node: &SyntaxNode) -> Range<usize> {
-        self.source
-            .find(node.span())
-            .map(|linked| linked.range())
-            .unwrap_or(0..0)
-    }
-
-    fn error(&self, expr: Expr<'_>, message: impl Into<String>) -> TextError {
-        TextError::new(message, self.range(expr))
-    }
-
-    fn check(&mut self, expr: Expr<'_>, depth: usize) -> Result<(), TextError> {
+    fn check(&mut self, range: Range<usize>, depth: usize) -> Result<(), TextError> {
         self.nodes += 1;
         if depth > MAX_DEPTH || self.nodes > MAX_NODES {
-            return Err(self.error(expr, "rich text evaluation limit exceeded"));
+            return Err(TextError::new("rich text evaluation limit exceeded", range));
         }
         Ok(())
     }
 
-    fn check_node(&mut self, node: &SyntaxNode, depth: usize) -> Result<(), TextError> {
-        self.nodes += 1;
-        if depth > MAX_DEPTH || self.nodes > MAX_NODES {
+    fn charge_expansion(
+        &mut self,
+        bytes: usize,
+        nodes: usize,
+        range: Range<usize>,
+    ) -> Result<(), TextError> {
+        self.expanded_bytes = self.expanded_bytes.saturating_add(bytes);
+        self.expanded_nodes = self.expanded_nodes.saturating_add(nodes);
+        if self.expanded_bytes > MAX_EVAL_BYTES {
             return Err(TextError::new(
-                "rich text evaluation limit exceeded",
-                self.node_range(node),
+                "expanded rich text exceeds the 64 KiB limit",
+                range,
             ));
         }
+        if self.expanded_nodes > MAX_EVAL_NODES {
+            return Err(TextError::new("rich text evaluation limit exceeded", range));
+        }
         Ok(())
+    }
+
+    fn charge_value(&mut self, val: &EvalValue, range: Range<usize>) -> Result<(), TextError> {
+        match val {
+            EvalValue::Content(handle) => {
+                self.charge_expansion(handle.bytes, handle.nodes, range)
+            }
+            EvalValue::Str(s) => self.charge_expansion(s.len(), 1, range),
+            _ => Ok(()),
+        }
+    }
+
+    fn insert_scoped_binding(&mut self, name: String, value: EvalValue) {
+        let prev = self.bindings.insert(name.clone(), value);
+        if let Some(frame) = self.scope_undo.last_mut() {
+            frame.push((name, prev));
+        }
     }
 
     fn scalar(&self, value: &TextValue, range: Range<usize>) -> Result<EvalValue, TextError> {
@@ -408,8 +512,7 @@ impl<'a> Evaluator<'a> {
         })
     }
 
-    fn eval_env(&mut self, expr: Expr<'_>, path: String) -> Result<EvalValue, TextError> {
-        let range = self.range(expr);
+    fn eval_env(&mut self, range: Range<usize>, path: String) -> Result<EvalValue, TextError> {
         if path.is_empty() {
             return Err(TextError::new(
                 "`env` must be followed by a field path such as `env.name`",
@@ -432,309 +535,291 @@ impl<'a> Evaluator<'a> {
         self.scalar(value, range)
     }
 
-    fn eval_markup(&mut self, markup: ast::Markup<'_>, depth: usize) -> Result<ContentNode, TextError> {
-        let saved = self.bindings.clone();
-        let mut items = Vec::new();
-        for expr in markup.exprs() {
-            if matches!(expr, Expr::LetBinding(_)) {
-                self.eval_expr(expr, depth + 1)?;
-            } else if matches!(expr, Expr::Text(_)) {
-                self.check(expr, depth)?;
-                let range = self.range(expr);
-                items.push(ContentNode::Text(self.source.text()[range].to_owned()));
-            } else {
-                let range = self.range(expr);
-                let val = self.eval_expr(expr, depth + 1)?;
-                let node = library::value_to_content(val, range)?;
-                if !matches!(node, ContentNode::Empty) {
-                    items.push(node);
-                }
-            }
-        }
-        self.bindings = saved;
-        Ok(match items.len() {
-            0 => ContentNode::Empty,
-            1 => items.into_iter().next().expect("single item"),
-            _ => ContentNode::Sequence(items),
-        })
-    }
-
-    /// Walk a `ListItem`, `EnumItem`, or `TermItem` CST node in exact source order:
-    /// emit non-markup marker/delimiter/space leaves verbatim and recursively evaluate
-    /// any `Markup` (or nested item) children.
-    fn eval_list_like_node(&mut self, node: &SyntaxNode, depth: usize) -> Result<ContentNode, TextError> {
-        self.check_node(node, depth)?;
-        let mut parts = Vec::new();
-        for child in node.children() {
-            match child.kind() {
-                SyntaxKind::LineComment | SyntaxKind::BlockComment => {}
-                SyntaxKind::Markup => {
-                    if let Some(markup) = child.cast::<ast::Markup>() {
-                        let inner = self.eval_markup(markup, depth + 1)?;
-                        if !matches!(inner, ContentNode::Empty) {
-                            parts.push(inner);
+    fn eval_markup(&mut self, markup: &Markup, depth: usize) -> Result<ContentHandle, TextError> {
+        self.scope_undo.push(Vec::new());
+        let result = (|| {
+            let mut items = Vec::new();
+            let mut seq_bytes = 0usize;
+            let mut seq_nodes = 1usize;
+            for item in &markup.items {
+                match item {
+                    MarkupItem::Text(range) => {
+                        self.check(range.clone(), depth)?;
+                        let slice = &self.source[range.clone()];
+                        self.charge_expansion(slice.len(), 1, range.clone())?;
+                        let handle = ContentHandle::text(slice.to_owned(), range.clone())?;
+                        seq_bytes = seq_bytes.saturating_add(handle.bytes);
+                        seq_nodes = seq_nodes.saturating_add(handle.nodes);
+                        if seq_bytes > MAX_BYTES {
+                            return Err(TextError::new(
+                                "expanded rich text exceeds the 64 KiB limit",
+                                range.clone(),
+                            ));
+                        }
+                        if seq_nodes > MAX_NODES {
+                            return Err(TextError::new(
+                                "rich text evaluation limit exceeded",
+                                range.clone(),
+                            ));
+                        }
+                        items.push(handle);
+                    }
+                    MarkupItem::Escape { ch, range } => {
+                        self.check(range.clone(), depth)?;
+                        let s = ch.to_string();
+                        self.charge_expansion(s.len(), 1, range.clone())?;
+                        let handle = ContentHandle::text(s, range.clone())?;
+                        seq_bytes = seq_bytes.saturating_add(handle.bytes);
+                        seq_nodes = seq_nodes.saturating_add(handle.nodes);
+                        if seq_bytes > MAX_BYTES {
+                            return Err(TextError::new(
+                                "expanded rich text exceeds the 64 KiB limit",
+                                range.clone(),
+                            ));
+                        }
+                        if seq_nodes > MAX_NODES {
+                            return Err(TextError::new(
+                                "rich text evaluation limit exceeded",
+                                range.clone(),
+                            ));
+                        }
+                        items.push(handle);
+                    }
+                    MarkupItem::HashExpr { expr, .. } => {
+                        if matches!(expr, Expr::LetBinding { .. }) {
+                            self.eval_expr(expr, depth + 1)?;
+                        } else {
+                            let range = expr.range();
+                            let val = self.eval_expr(expr, depth + 1)?;
+                            let handle = library::value_to_content(val, range.clone())?;
+                            if !matches!(handle.node.as_ref(), ContentNode::Empty) {
+                                seq_bytes = seq_bytes.saturating_add(handle.bytes);
+                                seq_nodes = seq_nodes.saturating_add(handle.nodes);
+                                if seq_bytes > MAX_BYTES {
+                                    return Err(TextError::new(
+                                        "expanded rich text exceeds the 64 KiB limit",
+                                        range,
+                                    ));
+                                }
+                                if seq_nodes > MAX_NODES {
+                                    return Err(TextError::new(
+                                        "rich text evaluation limit exceeded",
+                                        range,
+                                    ));
+                                }
+                                items.push(handle);
+                            }
                         }
                     }
                 }
-                SyntaxKind::ListItem | SyntaxKind::EnumItem | SyntaxKind::TermItem => {
-                    let inner = self.eval_list_like_node(child, depth + 1)?;
-                    if !matches!(inner, ContentNode::Empty) {
-                        parts.push(inner);
+            }
+            ContentHandle::sequence(items, 0..0)
+        })();
+        if let Some(undo) = self.scope_undo.pop() {
+            for (name, prev) in undo.into_iter().rev() {
+                match prev {
+                    Some(v) => {
+                        self.bindings.insert(name, v);
                     }
-                }
-                _ => {
-                    let leaf = child.leaf_text();
-                    if !leaf.is_empty() {
-                        parts.push(ContentNode::Text(leaf.to_string()));
+                    None => {
+                        self.bindings.remove(&name);
                     }
                 }
             }
         }
-        Ok(match parts.len() {
-            0 => ContentNode::Empty,
-            1 => parts.into_iter().next().expect("single part"),
-            _ => ContentNode::Sequence(parts),
-        })
+        result
     }
 
-    fn eval_expr(&mut self, expr: Expr<'_>, depth: usize) -> Result<EvalValue, TextError> {
-        self.check(expr, depth)?;
+    fn eval_expr(&mut self, expr: &Expr, depth: usize) -> Result<EvalValue, TextError> {
+        let range = expr.range();
+        self.check(range.clone(), depth)?;
         Ok(match expr {
-            Expr::Text(value) => EvalValue::Str(value.get().to_string()),
-            Expr::Space(value) => EvalValue::Str(value.to_untyped().leaf_text().to_string()),
-            Expr::Shorthand(value) => EvalValue::Str(value.to_untyped().leaf_text().to_string()),
-            Expr::SmartQuote(value) => EvalValue::Str(value.to_untyped().leaf_text().to_string()),
-            Expr::Parbreak(value) => EvalValue::Str(value.to_untyped().leaf_text().to_string()),
-            Expr::ListItem(_) | Expr::EnumItem(_) | Expr::TermItem(_) => {
-                EvalValue::Content(self.eval_list_like_node(expr.to_untyped(), depth)?)
-            }
-            Expr::Linebreak(_) => EvalValue::Content(ContentNode::Linebreak),
-            Expr::Escape(value) => EvalValue::Str(value.get().to_string()),
-            Expr::Raw(raw) => {
-                let mut text = String::new();
-                for (index, line) in raw.lines().enumerate() {
-                    if index > 0 {
-                        text.push('\n');
-                    }
-                    text.push_str(line.get().as_str());
-                }
-                EvalValue::Str(text)
-            }
-            Expr::Str(value) => EvalValue::Str(value.get().to_string()),
-            Expr::Int(value) => EvalValue::Int(value.get()),
-            Expr::Float(value) => EvalValue::Float(value.get()),
-            Expr::Numeric(value) => {
-                let (num, unit) = value.get();
-                EvalValue::from_numeric(num, unit, self.range(expr))?
-            }
-            Expr::Bool(value) => EvalValue::Bool(value.get()),
-            Expr::None(_) => EvalValue::None,
-            Expr::Auto(_) => EvalValue::Auto,
-            Expr::Unary(unary)
-                if matches!(unary.op(), ast::UnOp::Neg | ast::UnOp::Pos)
-                    && matches!(
-                        unary.expr(),
-                        Expr::Int(_) | Expr::Float(_) | Expr::Numeric(_)
-                    ) =>
-            {
-                let sign = if unary.op() == ast::UnOp::Neg { -1.0 } else { 1.0 };
-                match unary.expr() {
-                    Expr::Int(v) => {
-                        let n = if unary.op() == ast::UnOp::Neg {
-                            v.get()
+            Expr::Str { value, .. } => EvalValue::Str(value.clone()),
+            Expr::Int { value, .. } => EvalValue::Int(*value),
+            Expr::Float { value, .. } => EvalValue::Float(*value),
+            Expr::Numeric { value, unit, .. } => EvalValue::from_numeric(*value, *unit, range)?,
+            Expr::Bool { value, .. } => EvalValue::Bool(*value),
+            Expr::None { .. } => EvalValue::None,
+            Expr::Auto { .. } => EvalValue::Auto,
+            Expr::Unary { op, expr: inner, .. } => {
+                let sign = if *op == UnaryOp::Neg { -1.0 } else { 1.0 };
+                match inner.as_ref() {
+                    Expr::Int { value, .. } => {
+                        let n = if *op == UnaryOp::Neg {
+                            value
                                 .checked_neg()
-                                .ok_or_else(|| self.error(expr, "integer literal overflow"))?
+                                .ok_or_else(|| TextError::new("integer literal overflow", range))?
                         } else {
-                            v.get()
+                            *value
                         };
                         EvalValue::Int(n)
                     }
-                    Expr::Float(v) => EvalValue::Float(sign * v.get()),
-                    Expr::Numeric(v) => {
-                        let (num, unit) = v.get();
-                        EvalValue::from_numeric(sign * num, unit, self.range(expr))?
+                    Expr::Float { value, .. } => EvalValue::Float(sign * *value),
+                    Expr::Numeric { value, unit, .. } => {
+                        EvalValue::from_numeric(sign * *value, *unit, range)?
                     }
-                    _ => unreachable!(),
+                    _ => {
+                        return Err(TextError::new(
+                            "unary `+`/`-` is only allowed on numeric literals",
+                            range,
+                        ));
+                    }
                 }
             }
-            Expr::FieldAccess(access) => {
+            Expr::FieldAccess { target, field, .. } => {
                 if let Some(path) = env_path(expr) {
-                    return self.eval_env(expr, path);
+                    return self.eval_env(range, path);
                 }
-                // Check `sym.<name>(.<modifier>)*` (or a `#let`-bound symbol variable with `.modifier`)
-                let target = match access.target() {
-                    Expr::Ident(ident) if ident.get() == "sym" => {
+                let target_val = match target.as_ref() {
+                    Expr::Ident(ident) if ident.name == "sym" => {
                         EvalValue::SymModule(codex::SYM, true)
                     }
-                    Expr::FieldAccess(_) | Expr::Ident(_) => {
-                        let inner = self.eval_expr(access.target(), depth + 1)?;
+                    Expr::FieldAccess { .. } | Expr::Ident(_) => {
+                        let inner = self.eval_expr(target, depth + 1)?;
                         if !matches!(
                             inner,
                             EvalValue::SymModule(_, _)
                                 | EvalValue::Symbol(_)
                                 | EvalValue::Placeholder
                         ) {
-                            return Err(self.error(
-                                expr,
+                            return Err(TextError::new(
                                 "text may read data only as `env.path.to.field` or `sym.name`; calls, operators and indices are forbidden",
+                                range,
                             ));
                         }
                         if matches!(inner, EvalValue::Placeholder) {
-                            return Err(self.error(
-                                expr,
+                            return Err(TextError::new(
                                 "text may read data only as `env.path.to.field`; calls, operators and indices are forbidden",
+                                range,
                             ));
                         }
                         inner
                     }
                     _ => {
-                        return Err(self.error(
-                            expr,
+                        return Err(TextError::new(
                             "text may read data only as `env.path.to.field` or `sym.name`; calls, operators and indices are forbidden",
+                            range,
                         ));
                     }
                 };
-                let field = access.field();
-                let field_range = self
-                    .source
-                    .find(field.span())
-                    .map(|n| n.range())
-                    .unwrap_or_else(|| self.range(expr));
-                library::step_sym_value(target, field.get().as_str(), field_range)?
+                library::step_sym_value(target_val, field.name.as_str(), field.range.clone())?
             }
-            Expr::Parenthesized(inner) => self.eval_expr(inner.expr(), depth + 1)?,
-            Expr::ContentBlock(value) => {
-                EvalValue::Content(self.eval_markup(value.body(), depth + 1)?)
+            Expr::Parenthesized { expr: inner, .. } => self.eval_expr(inner, depth + 1)?,
+            Expr::ContentBlock { body, .. } => {
+                EvalValue::Content(self.eval_markup(body, depth + 1)?)
             }
-            Expr::Strong(value) => EvalValue::Content(ContentNode::Strong(Box::new(
-                self.eval_markup(value.body(), depth + 1)?,
-            ))),
-            Expr::Emph(value) => EvalValue::Content(ContentNode::Emph(Box::new(
-                self.eval_markup(value.body(), depth + 1)?,
-            ))),
-            Expr::Ident(value) => {
-                let name = value.get();
-                if name == "env" {
-                    return self.eval_env(expr, String::new());
+            Expr::Ident(ident) => {
+                if ident.name == "env" {
+                    return self.eval_env(range, String::new());
                 }
-                if name == "sym" {
-                    return Err(self.error(
-                        expr,
+                if ident.name == "sym" {
+                    return Err(TextError::new(
                         "`sym` must be followed by a symbol name such as `sym.heart`",
+                        range,
                     ));
                 }
-                self.bindings
-                    .get(name.as_str())
+                let val = self
+                    .bindings
+                    .get(ident.name.as_str())
                     .cloned()
-                    .ok_or_else(|| self.error(expr, format!("unknown text constant `{name}`")))?
+                    .ok_or_else(|| {
+                        TextError::new(
+                            format!("unknown text constant `{}`", ident.name),
+                            range.clone(),
+                        )
+                    })?;
+                self.charge_value(&val, range)?;
+                val
             }
-            Expr::LetBinding(value) => {
-                let ast::LetBindingKind::Normal(ast::Pattern::Normal(Expr::Ident(name))) =
-                    value.kind()
-                else {
-                    return Err(self.error(
-                        expr,
+            Expr::LetBinding { name, init, .. } => {
+                let Some(name) = name else {
+                    return Err(TextError::new(
                         "only simple text constants are allowed; functions and destructuring are disabled",
+                        range,
                     ));
                 };
-                let name = name.get().to_string();
-                if name == "env" {
-                    return Err(self.error(expr, "`env` is reserved for captured text values"));
+                if syntax::is_reserved_keyword(&name.name) {
+                    return Err(TextError::new(
+                        format!("cannot bind reserved keyword `{}`", name.name),
+                        name.range.clone(),
+                    ));
                 }
-                if name == "sym" || library::is_func(&name) {
-                    return Err(self.error(expr, "text library functions cannot be shadowed"));
+                if name.name == "env" {
+                    return Err(TextError::new(
+                        "`env` is reserved for captured text values",
+                        range,
+                    ));
                 }
-                let init = value
-                    .init()
-                    .ok_or_else(|| self.error(expr, "text constants require an initializer"))?;
+                if name.name == "sym" || library::is_func(&name.name) {
+                    return Err(TextError::new(
+                        "text library functions cannot be shadowed",
+                        range,
+                    ));
+                }
+                let Some(init) = init else {
+                    return Err(TextError::new(
+                        "text constants require an initializer",
+                        range,
+                    ));
+                };
                 let evaluated = self.eval_expr(init, depth + 1)?;
-                self.bindings.insert(name, evaluated);
+                self.insert_scoped_binding(name.name.clone(), evaluated);
                 EvalValue::None
             }
-            Expr::FuncCall(call) => {
-                let Expr::Ident(name) = call.callee() else {
-                    return Err(
-                        self.error(expr, "only calls to the Hiraku text library are allowed")
-                    );
+            Expr::FuncCall { callee, args, .. } => {
+                let Expr::Ident(ident) = callee.as_ref() else {
+                    return Err(TextError::new(
+                        "only calls to the Hiraku text library are allowed",
+                        range,
+                    ));
                 };
-                let name = name.get();
-                let call_range = self.range(expr);
+                let name = ident.name.as_str();
                 if name == "id" {
                     if matches!(self.data, Data::Collect(_)) {
-                        return Err(self.error(
-                            expr,
+                        return Err(TextError::new(
                             "`#id[key]` must appear at the top level of a translatable string literal",
+                            range,
                         ));
                     }
-                    parse_id_call(call, self.source, call_range)?;
-                    return Ok(EvalValue::Content(ContentNode::Empty));
+                    parse_id_call(args, self.source, range)?;
+                    return Ok(EvalValue::Content(ContentHandle::empty()));
                 }
-                if !library::is_func(name.as_str()) {
-                    return Err(self.error(
-                        expr,
+                if !library::is_func(name) {
+                    return Err(TextError::new(
                         format!(
                             "unknown Hiraku text function `{name}`; the Typst standard library is disabled"
                         ),
+                        range,
                     ));
                 }
-                let mut evaluated_args = Vec::new();
-                for arg in call.args().items() {
-                    match arg {
-                        ast::Arg::Pos(pos_expr) => {
-                            let arg_range = self.range(pos_expr);
-                            let val = self.eval_expr(pos_expr, depth + 1)?;
-                            evaluated_args.push(EvaluatedArg {
-                                name: None,
-                                value: val,
-                                range: arg_range,
-                            });
-                        }
-                        ast::Arg::Named(named) => {
-                            let ident = named.name();
-                            let ident_str = ident.get().as_str();
-                            let ident_range = self
-                                .source
-                                .find(ident.span())
-                                .map(|n| n.range())
-                                .unwrap_or_else(|| call_range.clone());
-                            if ident_str.is_empty() || !typst_syntax::is_ident(ident_str) {
+                let mut evaluated_args = Vec::with_capacity(args.items.len());
+                for arg in &args.items {
+                    let val_range = arg.value.range();
+                    let val = self.eval_expr(&arg.value, depth + 1)?;
+                    let named = match &arg.name {
+                        Some(arg_ident) => {
+                            if !syntax::is_ident(&arg_ident.name) {
                                 return Err(TextError::new(
-                                    format!("invalid argument name `{ident_str}`"),
-                                    ident_range,
+                                    format!("invalid argument name `{}`", arg_ident.name),
+                                    arg_ident.range.clone(),
                                 ));
                             }
-                            let val_expr = named.expr();
-                            let val_range = self.range(val_expr);
-                            let val = self.eval_expr(val_expr, depth + 1)?;
-                            evaluated_args.push(EvaluatedArg {
-                                name: Some((ident_str.to_owned(), ident_range)),
-                                value: val,
-                                range: val_range,
-                            });
+                            Some((arg_ident.name.clone(), arg_ident.range.clone()))
                         }
-                        ast::Arg::Spread(spread) => {
-                            let spread_range = self
-                                .source
-                                .find(spread.span())
-                                .map(|n| n.range())
-                                .unwrap_or_else(|| call_range.clone());
-                            return Err(TextError::new(
-                                "spread text arguments are disabled",
-                                spread_range,
-                            ));
-                        }
-                    }
+                        None => None,
+                    };
+                    evaluated_args.push(EvaluatedArg {
+                        name: named,
+                        value: val,
+                        range: val_range,
+                    });
                 }
-                library::call_builtin(name.as_str(), CallArgs::new(call_range, evaluated_args))?
+                let result = library::call_builtin(name, CallArgs::new(range.clone(), evaluated_args))?;
+                self.charge_value(&result, range)?;
+                result
             }
-            _ => {
-                return Err(self.error(
-                    expr,
-                    format!(
-                        "Typst {:?} is not allowed in VN inline text",
-                        expr.to_untyped().kind()
-                    ),
-                ));
+            Expr::Error { .. } => {
+                return Err(TextError::new("invalid rich text expression", range));
             }
         })
     }
@@ -744,6 +829,7 @@ impl<'a> Evaluator<'a> {
 mod tests {
     use std::num::NonZeroU16;
 
+    use crate::TextStyle;
     use super::*;
 
     #[test]
@@ -798,6 +884,74 @@ mod tests {
     }
 
     #[test]
+    fn disabled_implicit_punctuation_stays_plain_literal_text() {
+        for literal_case in [
+            "$50",
+            "$50 to $100",
+            "$a + b$",
+            "*sigh*",
+            "20**年",
+            "***",
+            "T_T",
+            "___",
+            "snake_case_name",
+            "- item",
+            "+ item",
+            "01. item",
+            "1. item",
+            "/ term: definition",
+            "= heading",
+            "= 100",
+            "== subheading",
+            "@Alice",
+            "contact@example.com",
+            "<Player>",
+            "`raw`",
+            "Code: `*not bold*`!",
+            "http://example.com",
+            "https://hiraku.dev/docs//v0.5",
+            "a // not a comment",
+            "a /* not a comment */ b",
+            "a--b --- c... d~e",
+            "\"straight\" 'quotes'",
+            "[System] Game saved.",
+            "C:\\Users\\Alice",
+        ] {
+            let doc = parse(literal_case).unwrap_or_else(|e| {
+                panic!("expected plain literal parse for {literal_case:?}, got error: {e}")
+            });
+            assert_eq!(doc.text, literal_case, "text mismatch for {literal_case:?}");
+            assert!(
+                doc.styles.iter().all(|s| *s == TextStyle::default()),
+                "unexpected styles for {literal_case:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn markup_escapes_and_nested_brackets_work() {
+        assert_eq!(parse(r"\#not_a_call").unwrap().text, "#not_a_call");
+        assert_eq!(parse(r"\\").unwrap().text, "\\");
+        assert_eq!(parse(r"\[ok\]").unwrap().text, "[ok]");
+        assert_eq!(parse(r"\u{2665}\u{1F600}").unwrap().text, "♥😀");
+        assert_eq!(parse(r"\*literal\* \_ok\_").unwrap().text, "*literal* _ok_");
+
+        // Nested literal `[...]` and escaped `\]` inside a content block:
+        let nested = parse("#strong[[System] Ready]").unwrap();
+        assert_eq!(nested.text, "[System] Ready");
+        assert!(nested.styles.iter().all(|s| s.bold));
+
+        let escaped_close = parse(r"#b[a\]b]").unwrap();
+        assert_eq!(escaped_close.text, "a]b");
+        assert!(escaped_close.styles.iter().all(|s| s.bold));
+
+        // Invalid unicode escapes must fail with an error.
+        for bad in [r"\u{}", r"\u{zzzz}", r"\u{110000}", r"\u{2665"] {
+            assert!(parse(bad).is_err(), "expected error for {bad:?}");
+        }
+    }
+
+    #[test]
     fn implicit_list_enum_and_term_items_preserve_exact_prefixes_and_rich_bodies() {
         let hp = parse(r##"- 10 #color("#ff0000")[HP]"##).expect("list item with color");
         assert_eq!(hp.text, "- 10 HP");
@@ -808,7 +962,7 @@ mod tests {
         let plus = parse("+ 50 Gold").expect("plus enum item");
         assert_eq!(plus.text, "+ 50 Gold");
 
-        let zero_padded = parse("01. *夏日重现*").expect("zero-padded enum item");
+        let zero_padded = parse("01. #strong[夏日重现]").expect("zero-padded enum item");
         assert_eq!(zero_padded.text, "01. 夏日重现");
         assert!(!zero_padded.styles[0].bold);
         assert!(!zero_padded.styles[3].bold);
@@ -819,7 +973,7 @@ mod tests {
         assert_eq!(nested_strong.text, "- nested");
         assert!(nested_strong.styles.iter().all(|s| s.bold));
 
-        let term = parse("/ *HP*: #color(green)[100] / 100").expect("term item");
+        let term = parse("/ #b[HP]: #color(green)[100] / 100").expect("term item");
         assert_eq!(term.text, "/ HP: 100 / 100");
         assert!(!term.styles[0].bold);
         assert!(term.styles[2].bold);
@@ -829,9 +983,30 @@ mod tests {
     }
 
     #[test]
+    fn bold_and_italic_short_aliases_and_code_comments_work() {
+        let doc = parse("#b[Bold] #i[Italic] #strong[S] #emph[E]").expect("b/i aliases");
+        assert_eq!(doc.text, "Bold Italic S E");
+        assert!(doc.styles[0].bold && !doc.styles[0].italic);
+        assert!(doc.styles[5].italic && !doc.styles[5].bold);
+        assert!(doc.styles[12].bold);
+        assert!(doc.styles[14].italic);
+
+        let with_comments = parse(
+            "#text(/* accent */ fill: red, // size\n size: 1.5em)[Alert]",
+        )
+        .expect("code comments inside arg list");
+        assert_eq!(with_comments.text, "Alert");
+        assert_eq!(with_comments.styles[0].color, Some([0xff, 0x41, 0x36, 0xff]));
+        assert_eq!(
+            with_comments.styles[0].size_scale_permille,
+            NonZeroU16::new(1500)
+        );
+    }
+
+    #[test]
     fn explicit_list_and_enum_functions_render_items_with_styles_and_ruby() {
         let list_doc = parse(
-            r#"#list([*Sword*], [#ruby("ぽーしょん")[Potion]], marker: "▸ ", indent: "  ")"#,
+            r#"#list([#strong[Sword]], [#ruby("ぽーしょん")[Potion]], marker: "▸ ", indent: "  ")"#,
         )
         .expect("explicit list");
         assert_eq!(list_doc.text, "  ▸ Sword\n  ▸ Potion");
@@ -848,7 +1023,7 @@ mod tests {
         assert_eq!(ruby_slice, "Potion");
 
         let enum_doc = parse(
-            r#"#enum([第一章], [*第二章*], start: 9, numbering: "01.", indent: "> ")"#,
+            r#"#enum([第一章], [#b[第二章]], start: 9, numbering: "01.", indent: "> ")"#,
         )
         .expect("explicit zero-padded enum");
         assert_eq!(enum_doc.text, "> 09. 第一章\n> 10. 第二章");
@@ -856,7 +1031,7 @@ mod tests {
     }
 
     #[test]
-    fn curated_typst_tier1_symbols_colors_case_and_raw_work() {
+    fn curated_typst_tier1_symbols_colors_and_case_work() {
         let sym_doc = parse(
             "#sym.dash.em #sym.heart #sym.music #sym.dots #sym.suit.heart.stroked #sym.note.eighth.alt #sym.arrow.r",
         )
@@ -874,15 +1049,15 @@ mod tests {
         assert!(colors_doc.styles[3].color.is_some());
         assert!(colors_doc.styles[4].color.is_some());
 
-        let case_doc = parse(r#"#upper[*hello* #ruby("わーるど")[world]] #lower("LOUD")"#)
+        let case_doc = parse(r#"#upper[#strong[hello] #ruby("わーるど")[world]] #lower("LOUD")"#)
             .expect("case transforms");
         assert_eq!(case_doc.text, "HELLO WORLD loud");
         assert!(case_doc.styles[0].bold);
         assert_eq!(case_doc.ruby[0].reading, "わーるど");
 
-        let raw_doc = parse("Code: `*not bold* #not_a_call`!").expect("inline raw");
-        assert_eq!(raw_doc.text, "Code: *not bold* #not_a_call!");
-        assert!(raw_doc.styles.iter().all(|s| !s.bold));
+        // `#let` constants + `#sym.*` modifiers + trailing sentence punctuation:
+        let let_doc = parse("#let s = sym.heart;#s.stroked.").expect("let sym modifier");
+        assert_eq!(let_doc.text, "♡.");
     }
 
     #[test]
@@ -931,10 +1106,96 @@ mod tests {
     }
 
     #[test]
-    fn errors_report_original_utf8_byte_offsets() {
+    fn env_paths_with_trailing_sentence_punctuation_parse_cleanly() {
+        let mut snap = TextSnapshot::default();
+        snap.values.insert(
+            "player.name".into(),
+            std::sync::Arc::new(TextValue::String("Alice".into())),
+        );
+        let doc = parse_with_snapshot("Hello #env.player.name. Welcome!", &snap)
+            .expect("trailing period");
+        assert_eq!(doc.text, "Hello Alice. Welcome!");
+
+        let cjk = parse_with_snapshot("こんにちは#env.player.nameさん", &snap)
+            .expect("adjacent cjk");
+        assert_eq!(cjk.text, "こんにちはAliceさん");
+    }
+
+    #[test]
+    fn errors_report_original_utf8_byte_offsets_and_syntax_recovery_is_safe() {
         let source = "漢字 #image(\"x\")";
         let error = parse(source).expect_err("disabled function");
         assert!(source.is_char_boundary(error.range.start));
         assert_eq!(&source[error.range], "image(\"x\")");
+
+        for invalid in [
+            "#",
+            "# ",
+            "#strong[unclosed",
+            "#color(\"#ff0000\"",
+            "#ruby(\"unterminated",
+            "#let x",
+            "#let f(a) = a",
+            "#let (a, b) = 1",
+            "#()",
+            "#(1 + 2)",
+            "#{a}",
+            "#list(..items)",
+            "#text(size: 12px)[x]",
+            "#text(/* unclosed comment",
+            "#text([a][b])",
+            "#text(a + b)",
+            "#text(size: 1.2em, @@@)",
+            "#-",
+        ] {
+            let err = parse(invalid).expect_err(invalid);
+            assert!(invalid.is_char_boundary(err.range.start), "{invalid:?}");
+            assert!(invalid.is_char_boundary(err.range.end), "{invalid:?}");
+            // Syntax layer must never panic and must produce recoverable trees.
+            let recovered = syntax::parse(invalid);
+            assert!(!recovered.errors.is_empty(), "{invalid:?}");
+        }
+
+        // Deeply nested malformed inputs must terminate cleanly via depth limit without hanging.
+        for deep in [
+            "#strong[".repeat(100),
+            "#(".repeat(100),
+            "#text(".repeat(100),
+        ] {
+            assert!(parse(&deep).is_err());
+            let _ = crate::editor::highlight_template(&deep);
+        }
+    }
+
+    #[test]
+    fn regression_p0_02_let_exponential_content_expansion_is_bounded() {
+        let mut source = String::from("#let x=h(65536);");
+        source.push_str(&"#let x=[#x#x];".repeat(16));
+        source.push_str("#x");
+        assert!(parse(&source).is_err());
+        assert!(crate::template::Template::parse(&source).is_err());
+
+        // Small text doubled exponentially also hits node/byte limit cleanly.
+        let mut small = String::from("#let x=[a];");
+        small.push_str(&"#let x=[#x#x];".repeat(20));
+        small.push_str("#x");
+        assert!(parse(&small).is_err());
+    }
+
+    #[test]
+    fn regression_p1_03_reserved_keywords_rejected_in_let() {
+        for bad in [
+            "#let true=7;#true",
+            "#let false=0;#false",
+            "#let none=\"visible\";#none",
+            "#let auto=1;#auto",
+            "#let let=1;",
+        ] {
+            assert!(parse(bad).is_err(), "must reject reserved binding in {bad:?}");
+            assert!(
+                crate::template::Template::parse(bad).is_err(),
+                "template must reject reserved binding in {bad:?}"
+            );
+        }
     }
 }

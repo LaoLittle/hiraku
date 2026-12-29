@@ -8,6 +8,7 @@ pub mod editor;
 mod library;
 mod parser;
 mod runtime;
+mod syntax;
 pub mod template;
 
 pub use document::{Document, Ruby, TextStyle, literal, with_family};

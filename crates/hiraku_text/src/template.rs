@@ -58,8 +58,11 @@ impl Template {
     /// Validate the text, extract any top-level `#id[key]` directive, and
     /// collect its `#env` field paths without data.
     pub fn parse(source: &str) -> Result<Self, TextError> {
-        let (clean, id) = crate::parser::extract_text_id(source)?;
-        let env_paths = crate::parser::env_paths(&clean)?;
+        let (clean, id, source_map) = crate::parser::extract_text_id(source)?;
+        let env_paths = crate::parser::env_paths(&clean).map_err(|mut err| {
+            err.range = source_map.map_range(err.range);
+            err
+        })?;
         Ok(Self {
             source: clean,
             id,
@@ -411,9 +414,9 @@ mod tests {
             "- Attack Slime (42 DMG)"
         );
 
-        let ep = Template::parse("01. *#env.chapter.title*#id[ep.01]")
+        let ep = Template::parse("01. #strong[#env.chapter.title]#id[ep.01]")
             .expect("zero-padded enum template with id and env");
-        assert_eq!(ep.source(), "01. *#env.chapter.title*");
+        assert_eq!(ep.source(), "01. #strong[#env.chapter.title]");
         assert_eq!(ep.id(), Some(&TextIdSpec::Explicit("ep.01".into())));
         assert_eq!(ep.env_paths().collect::<Vec<_>>(), ["chapter.title"]);
         let ep_snap = snapshot([("chapter.title", TextValue::String("夏日重现".into()))]);
@@ -421,6 +424,13 @@ mod tests {
         assert_eq!(ep_doc.text, "01. 夏日重现");
         assert!(!ep_doc.styles[0].bold);
         assert!(ep_doc.styles[4].bold);
+
+        // Stars around `#env.*` are plain literal text under `#`-only control prefix.
+        let lit_stars = Template::parse("01. *#env.chapter.title*#id[ep.01.lit]")
+            .expect("literal stars with env and id");
+        let lit_doc = lit_stars.render(&ep_snap).expect("render literal stars");
+        assert_eq!(lit_doc.text, "01. *夏日重现*");
+        assert!(lit_doc.styles.iter().all(|s| !s.bold));
 
         let term = Template::parse("/ HP: #color(red)[#env.hp] / #env.max_hp#id[hud.hp]")
             .expect("term-item template");
@@ -431,7 +441,52 @@ mod tests {
         assert_eq!(term_doc.text, "/ HP: 10 / 100");
         assert_eq!(term_doc.styles[6].color, Some([0xff, 0x41, 0x36, 0xff]));
 
-        // Nested `#id[...]` inside styled spans within a list item must still be rejected!
-        assert!(Template::parse("- *你好#id[k]*").is_err());
+        // Nested `#id[...]` inside styled spans must still be rejected!
+        assert!(Template::parse("- #strong[你好#id[k]]").is_err());
+    }
+
+    #[test]
+    fn regression_p1_01_stripping_id_preserves_lexical_boundaries() {
+        let snap = snapshot([("name", TextValue::String("Alice".into()))]);
+
+        let t = Template::parse("#env.name#id[greeting]Suffix").expect("env + id + suffix");
+        assert_eq!(t.env_paths().collect::<Vec<_>>(), ["name"]);
+        assert_eq!(t.render(&snap).unwrap().text, "AliceSuffix");
+        assert_eq!(
+            crate::parse_with_snapshot("#env.name#id[greeting]Suffix", &snap)
+                .unwrap()
+                .text,
+            "AliceSuffix"
+        );
+
+        let br = Template::parse("#br#id[k]Hello").expect("br + id + hello");
+        assert_eq!(br.render(&snap).unwrap().text, "\nHello");
+        assert_eq!(crate::parse("#br#id[k]Hello").unwrap().text, "\nHello");
+
+        let block = Template::parse("#strong[a]#id[k];[b]").expect("strong + id; + bracket");
+        assert_eq!(block.render(&snap).unwrap().text, "a[b]");
+        assert_eq!(crate::parse("#strong[a]#id[k];[b]").unwrap().text, "a[b]");
+    }
+
+    #[test]
+    fn regression_p1_02_template_errors_after_stripped_id_map_to_valid_utf8_spans() {
+        let src = "#id[k]漢#bad";
+        let err = Template::parse(src).expect_err("unknown constant must error");
+        assert!(
+            src.is_char_boundary(err.range.start) && src.is_char_boundary(err.range.end),
+            "invalid UTF-8 boundary in range {:?}",
+            err.range
+        );
+        assert_eq!(&src[err.range], "bad");
+
+        // Also with synthetic semicolon inserted before CJK and error:
+        let src2 = "#br#id[k]Hello漢#bad";
+        let err2 = Template::parse(src2).expect_err("unknown constant after synthetic semi");
+        assert!(
+            src2.is_char_boundary(err2.range.start) && src2.is_char_boundary(err2.range.end),
+            "invalid UTF-8 boundary in range {:?}",
+            err2.range
+        );
+        assert_eq!(&src2[err2.range], "bad");
     }
 }

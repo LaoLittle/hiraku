@@ -1,9 +1,8 @@
-use std::{collections::BTreeMap, ops::Range};
-use typst_syntax::ast::Unit;
-
-use crate::TextError;
+use std::{collections::BTreeMap, ops::Range, sync::Arc};
+use crate::{TextError, syntax::Unit};
 
 const MAX_BYTES: usize = 64 * 1024;
+pub(crate) const MAX_CONTENT_NODES: usize = 16 * 1024;
 
 /// Default `#highlight[...]` fill color matching Typst's soft yellow (`#fffd11a0`).
 pub(crate) const DEFAULT_HIGHLIGHT_RGBA: [u8; 4] = [0xff, 0xfd, 0x11, 0xa0];
@@ -37,7 +36,9 @@ pub(crate) const BUILTIN_FUNCTIONS: &[&str] = &[
     "color",
     "family",
     "strong",
+    "b",
     "emph",
+    "i",
     "strike",
     "underline",
     "overline",
@@ -66,7 +67,10 @@ pub(crate) fn is_func(name: &str) -> bool {
 
 pub(crate) fn builtin_bindings() -> BTreeMap<String, EvalValue> {
     let mut map = BTreeMap::new();
-    map.insert("br".to_owned(), EvalValue::Content(ContentNode::Linebreak));
+    map.insert(
+        "br".to_owned(),
+        EvalValue::Content(ContentHandle::linebreak()),
+    );
     for &(name, rgba) in NAMED_COLORS {
         map.insert(name.to_owned(), EvalValue::Color(rgba));
     }
@@ -226,7 +230,118 @@ pub(crate) enum EvalValue {
     Color([u8; 4]),
     Symbol(SymVal),
     SymModule(codex::Module, bool),
-    Content(ContentNode),
+    Content(ContentHandle),
+}
+
+/// Shared, immutable content handle tracking exact expanded byte and node counts in O(1)
+/// so `#let` rebindings cannot amplify allocations exponentially (P0-02).
+#[derive(Clone, Debug)]
+pub(crate) struct ContentHandle {
+    pub node: Arc<ContentNode>,
+    pub bytes: usize,
+    pub nodes: usize,
+}
+
+impl ContentHandle {
+    pub(crate) fn empty() -> Self {
+        Self {
+            node: Arc::new(ContentNode::Empty),
+            bytes: 0,
+            nodes: 1,
+        }
+    }
+
+    pub(crate) fn placeholder() -> Self {
+        Self {
+            node: Arc::new(ContentNode::Placeholder),
+            bytes: 0,
+            nodes: 1,
+        }
+    }
+
+    pub(crate) fn linebreak() -> Self {
+        Self {
+            node: Arc::new(ContentNode::Linebreak),
+            bytes: 1,
+            nodes: 1,
+        }
+    }
+
+    pub(crate) fn layout_break(count: u32) -> Self {
+        Self {
+            node: Arc::new(ContentNode::LayoutBreak(count)),
+            bytes: count as usize,
+            nodes: 1,
+        }
+    }
+
+    pub(crate) fn text(text: String, range: Range<usize>) -> Result<Self, TextError> {
+        let bytes = text.len();
+        if bytes > MAX_BYTES {
+            return Err(TextError::new("text exceeds the 64 KiB limit", range));
+        }
+        Ok(Self {
+            node: Arc::new(ContentNode::Text(text)),
+            bytes,
+            nodes: 1,
+        })
+    }
+
+    pub(crate) fn wrap(
+        body: ContentHandle,
+        build: impl FnOnce(Arc<ContentNode>) -> ContentNode,
+        range: Range<usize>,
+    ) -> Result<Self, TextError> {
+        let nodes = body.nodes.saturating_add(1);
+        if body.bytes > MAX_BYTES {
+            return Err(TextError::new(
+                "expanded rich text exceeds the 64 KiB limit",
+                range,
+            ));
+        }
+        if nodes > MAX_CONTENT_NODES {
+            return Err(TextError::new("rich text evaluation limit exceeded", range));
+        }
+        Ok(Self {
+            node: Arc::new(build(body.node)),
+            bytes: body.bytes,
+            nodes,
+        })
+    }
+
+    pub(crate) fn sequence(
+        items: Vec<ContentHandle>,
+        range: Range<usize>,
+    ) -> Result<Self, TextError> {
+        if items.is_empty() {
+            return Ok(Self::empty());
+        }
+        if items.len() == 1 {
+            return Ok(items.into_iter().next().expect("single item"));
+        }
+        let mut total_bytes = 0usize;
+        let mut total_nodes = 1usize;
+        let mut children = Vec::with_capacity(items.len());
+        for item in items {
+            total_bytes = total_bytes.saturating_add(item.bytes);
+            total_nodes = total_nodes.saturating_add(item.nodes);
+            if total_bytes > MAX_BYTES {
+                return Err(TextError::new(
+                    "expanded rich text exceeds the 64 KiB limit",
+                    range,
+                ));
+            }
+            if total_nodes > MAX_CONTENT_NODES {
+                return Err(TextError::new("rich text evaluation limit exceeded", range));
+            }
+            children.push(item.node);
+        }
+        Ok(Self {
+            node: Arc::new(ContentNode::Sequence(children)),
+            bytes: total_bytes,
+            nodes: total_nodes,
+        })
+    }
 }
 
 impl EvalValue {
@@ -257,28 +372,28 @@ pub(crate) enum ContentNode {
     Text(String),
     Linebreak,
     LayoutBreak(u32),
-    Sequence(Vec<ContentNode>),
-    Strong(Box<ContentNode>),
-    Emph(Box<ContentNode>),
-    Strike(Box<ContentNode>),
-    Underline(Box<ContentNode>),
-    Overline(Box<ContentNode>),
-    Smallcaps(Box<ContentNode>),
+    Sequence(Vec<Arc<ContentNode>>),
+    Strong(Arc<ContentNode>),
+    Emph(Arc<ContentNode>),
+    Strike(Arc<ContentNode>),
+    Underline(Arc<ContentNode>),
+    Overline(Arc<ContentNode>),
+    Smallcaps(Arc<ContentNode>),
     Highlight {
         rgba: Option<[u8; 4]>,
-        body: Box<ContentNode>,
+        body: Arc<ContentNode>,
     },
     Color {
         rgba: [u8; 4],
-        body: Box<ContentNode>,
+        body: Arc<ContentNode>,
     },
     Family {
         name: String,
-        body: Box<ContentNode>,
+        body: Arc<ContentNode>,
     },
     Ruby {
         reading: String,
-        body: Box<ContentNode>,
+        body: Arc<ContentNode>,
         range: Range<usize>,
     },
     StyledText {
@@ -288,14 +403,14 @@ pub(crate) enum ContentNode {
         italic: Option<bool>,
         size_factor: Option<f64>,
         baseline_em: Option<f64>,
-        body: Box<ContentNode>,
+        body: Arc<ContentNode>,
     },
     Case {
         upper: bool,
-        body: Box<ContentNode>,
+        body: Arc<ContentNode>,
     },
-    Compact(Box<ContentNode>),
-    SingleLine(Box<ContentNode>),
+    Compact(Arc<ContentNode>),
+    SingleLine(Arc<ContentNode>),
 }
 
 pub(crate) struct EvaluatedArg {
@@ -385,11 +500,19 @@ impl CallArgs {
 pub(crate) fn value_to_content(
     value: EvalValue,
     range: Range<usize>,
-) -> Result<ContentNode, TextError> {
+) -> Result<ContentHandle, TextError> {
     let text = match value {
-        EvalValue::Placeholder => return Ok(ContentNode::Placeholder),
-        EvalValue::Content(content) => return Ok(content),
-        EvalValue::None => return Ok(ContentNode::Empty),
+        EvalValue::Placeholder => return Ok(ContentHandle::placeholder()),
+        EvalValue::Content(content) => {
+            if content.bytes > MAX_BYTES {
+                return Err(TextError::new("text exceeds the 64 KiB limit", range));
+            }
+            if content.nodes > MAX_CONTENT_NODES {
+                return Err(TextError::new("rich text evaluation limit exceeded", range));
+            }
+            return Ok(content);
+        }
+        EvalValue::None => return Ok(ContentHandle::empty()),
         EvalValue::Str(text) => text,
         EvalValue::Symbol(sym) => sym.get().to_owned(),
         EvalValue::Int(v) => v.to_string(),
@@ -408,10 +531,7 @@ pub(crate) fn value_to_content(
             ));
         }
     };
-    if text.len() > MAX_BYTES {
-        return Err(TextError::new("text exceeds the 64 KiB limit", range));
-    }
-    Ok(ContentNode::Text(text))
+    ContentHandle::text(text, range)
 }
 
 fn format_typst_float(v: f64) -> String {
@@ -656,10 +776,10 @@ pub(crate) fn call_builtin(name: &str, mut args: CallArgs) -> Result<EvalValue, 
             let (val, range) = args.expect_pos("key")?;
             args.finish()?;
             match val {
-                EvalValue::Placeholder => Ok(EvalValue::Content(ContentNode::Empty)),
-                EvalValue::Content(_) => Ok(EvalValue::Content(ContentNode::Empty)),
+                EvalValue::Placeholder => Ok(EvalValue::Content(ContentHandle::empty())),
+                EvalValue::Content(_) => Ok(EvalValue::Content(ContentHandle::empty())),
                 EvalValue::Str(s) if crate::parser::is_valid_text_id(&s) => {
-                    Ok(EvalValue::Content(ContentNode::Empty))
+                    Ok(EvalValue::Content(ContentHandle::empty()))
                 }
                 EvalValue::Int(_) => Err(TextError::new(
                     "integer `#id(n)` salt has been removed; use an explicit key like `#id[key]`",
@@ -677,7 +797,7 @@ pub(crate) fn call_builtin(name: &str, mut args: CallArgs) -> Result<EvalValue, 
             args.finish()?;
             let body = value_to_content(body_val, body_range)?;
             let Some(reading) = expect_str(reading_val, reading_range.clone(), "ruby reading")? else {
-                return Ok(EvalValue::Content(ContentNode::Placeholder));
+                return Ok(EvalValue::Content(ContentHandle::placeholder()));
             };
             if reading.is_empty() || reading.contains(['\n', '\r']) {
                 return Err(TextError::new(
@@ -685,11 +805,16 @@ pub(crate) fn call_builtin(name: &str, mut args: CallArgs) -> Result<EvalValue, 
                     reading_range,
                 ));
             }
-            Ok(EvalValue::Content(ContentNode::Ruby {
-                reading,
-                body: Box::new(body),
-                range: call_range,
-            }))
+            let r = call_range.clone();
+            Ok(EvalValue::Content(ContentHandle::wrap(
+                body,
+                |b| ContentNode::Ruby {
+                    reading,
+                    body: b,
+                    range: r,
+                },
+                call_range,
+            )?))
         }
         "color" => {
             let (c_val, c_range) = args.expect_pos("color")?;
@@ -698,10 +823,11 @@ pub(crate) fn call_builtin(name: &str, mut args: CallArgs) -> Result<EvalValue, 
             let rgba = parse_strict_color_or_value(c_val, c_range)?;
             let body = value_to_content(body_val, body_range)?;
             Ok(EvalValue::Content(match rgba {
-                Some(rgba) => ContentNode::Color {
-                    rgba,
-                    body: Box::new(body),
-                },
+                Some(rgba) => ContentHandle::wrap(
+                    body,
+                    |b| ContentNode::Color { rgba, body: b },
+                    call_range,
+                )?,
                 None => body,
             }))
         }
@@ -714,53 +840,69 @@ pub(crate) fn call_builtin(name: &str, mut args: CallArgs) -> Result<EvalValue, 
                 return Ok(EvalValue::Content(body));
             };
             validate_font_family(&family_name, name_range)?;
-            Ok(EvalValue::Content(ContentNode::Family {
-                name: family_name,
-                body: Box::new(body),
-            }))
+            Ok(EvalValue::Content(ContentHandle::wrap(
+                body,
+                |b| ContentNode::Family {
+                    name: family_name,
+                    body: b,
+                },
+                call_range,
+            )?))
         }
-        "strong" => {
+        "strong" | "b" => {
             let (body, range) = args.expect_pos("body")?;
             args.finish()?;
-            Ok(EvalValue::Content(ContentNode::Strong(Box::new(
+            Ok(EvalValue::Content(ContentHandle::wrap(
                 value_to_content(body, range)?,
-            ))))
+                ContentNode::Strong,
+                call_range,
+            )?))
         }
-        "emph" => {
+        "emph" | "i" => {
             let (body, range) = args.expect_pos("body")?;
             args.finish()?;
-            Ok(EvalValue::Content(ContentNode::Emph(Box::new(
+            Ok(EvalValue::Content(ContentHandle::wrap(
                 value_to_content(body, range)?,
-            ))))
+                ContentNode::Emph,
+                call_range,
+            )?))
         }
         "strike" => {
             let (body, range) = args.expect_pos("body")?;
             args.finish()?;
-            Ok(EvalValue::Content(ContentNode::Strike(Box::new(
+            Ok(EvalValue::Content(ContentHandle::wrap(
                 value_to_content(body, range)?,
-            ))))
+                ContentNode::Strike,
+                call_range,
+            )?))
         }
         "underline" => {
             let (body, range) = args.expect_pos("body")?;
             args.finish()?;
-            Ok(EvalValue::Content(ContentNode::Underline(Box::new(
+            Ok(EvalValue::Content(ContentHandle::wrap(
                 value_to_content(body, range)?,
-            ))))
+                ContentNode::Underline,
+                call_range,
+            )?))
         }
         "overline" => {
             let (body, range) = args.expect_pos("body")?;
             args.finish()?;
-            Ok(EvalValue::Content(ContentNode::Overline(Box::new(
+            Ok(EvalValue::Content(ContentHandle::wrap(
                 value_to_content(body, range)?,
-            ))))
+                ContentNode::Overline,
+                call_range,
+            )?))
         }
         "smallcaps" => {
             let _all = args.take_named("all");
             let (body, range) = args.expect_pos("body")?;
             args.finish()?;
-            Ok(EvalValue::Content(ContentNode::Smallcaps(Box::new(
+            Ok(EvalValue::Content(ContentHandle::wrap(
                 value_to_content(body, range)?,
-            ))))
+                ContentNode::Smallcaps,
+                call_range,
+            )?))
         }
         "highlight" => {
             let fill_arg = args.take_named("fill");
@@ -773,10 +915,11 @@ pub(crate) fn call_builtin(name: &str, mut args: CallArgs) -> Result<EvalValue, 
                 Some((EvalValue::Placeholder, _)) => Some(DEFAULT_HIGHLIGHT_RGBA),
                 Some((val, range)) => parse_strict_color_or_value(val, range)?,
             };
-            Ok(EvalValue::Content(ContentNode::Highlight {
-                rgba,
-                body: Box::new(body),
-            }))
+            Ok(EvalValue::Content(ContentHandle::wrap(
+                body,
+                |b| ContentNode::Highlight { rgba, body: b },
+                call_range,
+            )?))
         }
         "sub" => eval_script_shift(args, 0.7, 0.20, "sub"),
         "super" => eval_script_shift(args, 0.7, -0.35, "super"),
@@ -791,13 +934,13 @@ pub(crate) fn call_builtin(name: &str, mut args: CallArgs) -> Result<EvalValue, 
         "oklch" => eval_oklch_fn(args),
         "linebreak" => {
             args.finish()?;
-            Ok(EvalValue::Content(ContentNode::Linebreak))
+            Ok(EvalValue::Content(ContentHandle::linebreak()))
         }
         "layoutbreak" => {
             let (count_val, count_range) = args.expect_pos("count")?;
             args.finish()?;
             let Some(count) = expect_int(count_val, count_range.clone(), "layoutbreak count")? else {
-                return Ok(EvalValue::Content(ContentNode::Placeholder));
+                return Ok(EvalValue::Content(ContentHandle::placeholder()));
             };
             if !(1..=65536).contains(&count) {
                 return Err(TextError::new(
@@ -805,21 +948,27 @@ pub(crate) fn call_builtin(name: &str, mut args: CallArgs) -> Result<EvalValue, 
                     count_range,
                 ));
             }
-            Ok(EvalValue::Content(ContentNode::LayoutBreak(count as u32)))
+            Ok(EvalValue::Content(ContentHandle::layout_break(
+                count as u32,
+            )))
         }
         "compact" => {
             let (body, range) = args.expect_pos("body")?;
             args.finish()?;
-            Ok(EvalValue::Content(ContentNode::Compact(Box::new(
+            Ok(EvalValue::Content(ContentHandle::wrap(
                 value_to_content(body, range)?,
-            ))))
+                ContentNode::Compact,
+                call_range,
+            )?))
         }
         "singleline" => {
             let (body, range) = args.expect_pos("body")?;
             args.finish()?;
-            Ok(EvalValue::Content(ContentNode::SingleLine(Box::new(
+            Ok(EvalValue::Content(ContentHandle::wrap(
                 value_to_content(body, range)?,
-            ))))
+                ContentNode::SingleLine,
+                call_range,
+            )?))
         }
         _ => Err(TextError::new(
             format!("unknown Hiraku text function `{name}`; the Typst standard library is disabled"),
@@ -839,6 +988,7 @@ fn validate_font_family(name: &str, range: Range<usize>) -> Result<(), TextError
 }
 
 fn eval_text_fn(mut args: CallArgs) -> Result<EvalValue, TextError> {
+    let call_range = args.call_range.clone();
     if !args.has_named() && args.pos_count() == 1 {
         let (val, range) = args.expect_pos("value")?;
         args.finish()?;
@@ -951,15 +1101,19 @@ fn eval_text_fn(mut args: CallArgs) -> Result<EvalValue, TextError> {
         Some((val, range)) => parse_em_scale(val, range, "text `baseline`")?,
     };
 
-    Ok(EvalValue::Content(ContentNode::StyledText {
-        fill,
-        font,
-        bold,
-        italic,
-        size_factor,
-        baseline_em,
-        body: Box::new(body),
-    }))
+    Ok(EvalValue::Content(ContentHandle::wrap(
+        body,
+        |b| ContentNode::StyledText {
+            fill,
+            font,
+            bold,
+            italic,
+            size_factor,
+            baseline_em,
+            body: b,
+        },
+        call_range,
+    )?))
 }
 
 fn eval_script_shift(
@@ -968,6 +1122,7 @@ fn eval_script_shift(
     default_baseline: f64,
     fn_name: &str,
 ) -> Result<EvalValue, TextError> {
+    let call_range = args.call_range.clone();
     let size_arg = args.take_named("size");
     let baseline_arg = args.take_named("baseline");
     let _typographic = args.take_named("typographic");
@@ -995,38 +1150,51 @@ fn eval_script_shift(
         ),
     };
 
-    Ok(EvalValue::Content(ContentNode::StyledText {
-        fill: None,
-        font: None,
-        bold: None,
-        italic: None,
-        size_factor,
-        baseline_em,
-        body: Box::new(body),
-    }))
+    Ok(EvalValue::Content(ContentHandle::wrap(
+        body,
+        |b| ContentNode::StyledText {
+            fill: None,
+            font: None,
+            bold: None,
+            italic: None,
+            size_factor,
+            baseline_em,
+            body: b,
+        },
+        call_range,
+    )?))
 }
 
 fn eval_case_fn(mut args: CallArgs, upper: bool) -> Result<EvalValue, TextError> {
+    let call_range = args.call_range.clone();
     let (val, range) = args.expect_pos("body")?;
     args.finish()?;
     match val {
         EvalValue::Placeholder => Ok(EvalValue::Placeholder),
-        EvalValue::Str(s) => Ok(EvalValue::Str(if upper {
-            s.to_uppercase()
-        } else {
-            s.to_lowercase()
-        })),
+        EvalValue::Str(s) => {
+            let transformed = if upper {
+                s.to_uppercase()
+            } else {
+                s.to_lowercase()
+            };
+            if transformed.len() > MAX_BYTES {
+                return Err(TextError::new("text exceeds the 64 KiB limit", range));
+            }
+            Ok(EvalValue::Str(transformed))
+        }
         other => {
             let body = value_to_content(other, range)?;
-            Ok(EvalValue::Content(ContentNode::Case {
-                upper,
-                body: Box::new(body),
-            }))
+            Ok(EvalValue::Content(ContentHandle::wrap(
+                body,
+                |b| ContentNode::Case { upper, body: b },
+                call_range,
+            )?))
         }
     }
 }
 
 fn eval_list_fn(mut args: CallArgs) -> Result<EvalValue, TextError> {
+    let call_range = args.call_range.clone();
     let marker = match args.take_named("marker") {
         None => "• ".to_owned(),
         Some((val, range)) => expect_str_or_symbol(val, range, "list `marker`")?
@@ -1039,29 +1207,32 @@ fn eval_list_fn(mut args: CallArgs) -> Result<EvalValue, TextError> {
     let items = args.take_all_pos();
     args.finish()?;
     if items.is_empty() {
-        return Ok(EvalValue::Content(ContentNode::Empty));
+        return Ok(EvalValue::Content(ContentHandle::empty()));
     }
     let prefix = format!("{indent}{marker}");
     if prefix.len() > MAX_BYTES {
         return Err(TextError::new(
             "list prefix exceeds the 64 KiB limit",
-            0..0,
+            call_range,
         ));
     }
     let mut seq = Vec::with_capacity(items.len() * 3);
     for (idx, (item, range)) in items.into_iter().enumerate() {
         if idx > 0 {
-            seq.push(ContentNode::Linebreak);
+            seq.push(ContentHandle::linebreak());
         }
         if !prefix.is_empty() {
-            seq.push(ContentNode::Text(prefix.clone()));
+            seq.push(ContentHandle::text(prefix.clone(), range.clone())?);
         }
         seq.push(value_to_content(item, range)?);
     }
-    Ok(EvalValue::Content(ContentNode::Sequence(seq)))
+    Ok(EvalValue::Content(ContentHandle::sequence(
+        seq, call_range,
+    )?))
 }
 
 fn eval_enum_fn(mut args: CallArgs) -> Result<EvalValue, TextError> {
+    let call_range = args.call_range.clone();
     let start = match args.take_named("start") {
         None => 1i64,
         Some((val, range)) => {
@@ -1092,13 +1263,13 @@ fn eval_enum_fn(mut args: CallArgs) -> Result<EvalValue, TextError> {
     let items = args.take_all_pos();
     args.finish()?;
     if items.is_empty() {
-        return Ok(EvalValue::Content(ContentNode::Empty));
+        return Ok(EvalValue::Content(ContentHandle::empty()));
     }
 
     let mut seq = Vec::with_capacity(items.len() * 3);
     for (idx, (item, range)) in items.into_iter().enumerate() {
         if idx > 0 {
-            seq.push(ContentNode::Linebreak);
+            seq.push(ContentHandle::linebreak());
         }
         let num = start.saturating_add(idx as i64) as u64;
         let formatted = format_enum_number(&numbering, num);
@@ -1111,10 +1282,12 @@ fn eval_enum_fn(mut args: CallArgs) -> Result<EvalValue, TextError> {
         if prefix.len() > MAX_BYTES {
             return Err(TextError::new("enum prefix exceeds the 64 KiB limit", range));
         }
-        seq.push(ContentNode::Text(prefix));
+        seq.push(ContentHandle::text(prefix, range.clone())?);
         seq.push(value_to_content(item, range)?);
     }
-    Ok(EvalValue::Content(ContentNode::Sequence(seq)))
+    Ok(EvalValue::Content(ContentHandle::sequence(
+        seq, call_range,
+    )?))
 }
 
 fn format_enum_number(pattern: &str, num: u64) -> String {
@@ -1217,7 +1390,7 @@ fn eval_h_fn(mut args: CallArgs) -> Result<EvalValue, TextError> {
     let (amount, range) = args.expect_pos("amount")?;
     args.finish()?;
     match amount {
-        EvalValue::Placeholder => Ok(EvalValue::Content(ContentNode::Placeholder)),
+        EvalValue::Placeholder => Ok(EvalValue::Content(ContentHandle::placeholder())),
         EvalValue::Int(count) => {
             if count < 0 {
                 return Err(TextError::new(
@@ -1232,16 +1405,17 @@ fn eval_h_fn(mut args: CallArgs) -> Result<EvalValue, TextError> {
                 ));
             }
             if count == 0 {
-                Ok(EvalValue::Content(ContentNode::Empty))
+                Ok(EvalValue::Content(ContentHandle::empty()))
             } else {
-                Ok(EvalValue::Content(ContentNode::Text(
+                Ok(EvalValue::Content(ContentHandle::text(
                     " ".repeat(count as usize),
-                )))
+                    range,
+                )?))
             }
         }
         other => {
             let Some(em) = parse_em_scale(other, range.clone(), "`#h` spacing")? else {
-                return Ok(EvalValue::Content(ContentNode::Placeholder));
+                return Ok(EvalValue::Content(ContentHandle::placeholder()));
             };
             if em < 0.0 {
                 return Err(TextError::new(
@@ -1257,7 +1431,7 @@ fn eval_h_fn(mut args: CallArgs) -> Result<EvalValue, TextError> {
             }
             let mut rem = (em * 1000.0).round() as i64;
             if rem == 0 {
-                return Ok(EvalValue::Content(ContentNode::Empty));
+                return Ok(EvalValue::Content(ContentHandle::empty()));
             }
             let mut spaces = String::new();
             while rem >= 1000 {
@@ -1283,7 +1457,7 @@ fn eval_h_fn(mut args: CallArgs) -> Result<EvalValue, TextError> {
             if rem >= 40 || spaces.is_empty() {
                 spaces.push('\u{200a}'); // HAIR SPACE
             }
-            Ok(EvalValue::Content(ContentNode::Text(spaces)))
+            Ok(EvalValue::Content(ContentHandle::text(spaces, range)?))
         }
     }
 }

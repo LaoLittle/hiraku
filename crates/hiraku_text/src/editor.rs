@@ -1,11 +1,12 @@
-//! Pure, LSP-independent editor analysis for Hiraku's Typst-based `TextTemplate` markup.
+//! Pure, LSP-independent editor analysis for Hiraku's `hiraku_typst` `TextTemplate` markup.
 //!
 //! Provides syntax highlighting spans, built-in command metadata, cursor completion context,
-//! and hover target extraction directly from `typst-syntax` and [`crate::library`].
+//! and hover target extraction directly from [`crate::syntax`] and [`crate::library`].
 
-use typst_syntax::{SyntaxKind, SyntaxNode};
-
-use crate::library;
+use crate::{
+    library,
+    syntax::{self, Expr, Markup, MarkupItem},
+};
 
 /// Semantic highlight category for a byte range inside a `TextTemplate` string.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -20,9 +21,9 @@ pub enum TemplateHighlightKind {
     ArgString,
     /// Numeric argument inside a command call (e.g. `2` in `#layoutbreak(2)`).
     ArgNumber,
-    /// Structural markup delimiter (`*`, `_`, `[`, `]`, `(`, `)`, `,`, `;`).
+    /// Structural markup delimiter (`[`, `]`, `(`, `)`, `,`, `:`, `;`).
     MarkupDelimiter,
-    /// Backslash escape sequence (`\#`, `\*`, `\_`, `\\`, etc.).
+    /// Backslash escape sequence (`\#`, `\\`, `\[`, `\]`, `\u{...}`, etc.).
     Escape,
 }
 
@@ -131,14 +132,28 @@ const TEMPLATE_COMMANDS: &[TemplateCommandDoc] = &[
         signature: "#strong[body]",
         insert_text: "strong[]",
         detail: "Bold emphasis",
-        doc: "Renders `body` with bold font weight (equivalent to `*body*`).",
+        doc: "Renders `body` with bold font weight (alias: `#b[body]`).",
+    },
+    TemplateCommandDoc {
+        name: "b",
+        signature: "#b[body]",
+        insert_text: "b[]",
+        detail: "Bold emphasis (shorthand)",
+        doc: "Shorthand alias for `#strong[body]`; renders `body` with bold font weight.",
     },
     TemplateCommandDoc {
         name: "emph",
         signature: "#emph[body]",
         insert_text: "emph[]",
         detail: "Italic emphasis",
-        doc: "Renders `body` in italic style (equivalent to `_body_`).",
+        doc: "Renders `body` in italic style (alias: `#i[body]`).",
+    },
+    TemplateCommandDoc {
+        name: "i",
+        signature: "#i[body]",
+        insert_text: "i[]",
+        detail: "Italic emphasis (shorthand)",
+        doc: "Shorthand alias for `#emph[body]`; renders `body` in italic style.",
     },
     TemplateCommandDoc {
         name: "underline",
@@ -301,6 +316,13 @@ const TEMPLATE_COMMANDS: &[TemplateCommandDoc] = &[
         detail: "Typst Unicode symbol module",
         doc: "Inserts a named Typst Unicode symbol such as `#sym.dash.em`, `#sym.heart`, `#sym.music`, or `#sym.dots`.",
     },
+    TemplateCommandDoc {
+        name: "let",
+        signature: "#let name = value;",
+        insert_text: "let ",
+        detail: "Local text constant binding",
+        doc: "Binds a scoped constant (color, symbol, content block, or `#env` field) for reuse within the current rich-text block.",
+    },
 ];
 
 /// Returns metadata for all built-in directives supported in Hiraku text templates.
@@ -320,9 +342,9 @@ pub fn highlight_template(source: &str) -> Vec<TemplateHighlightSpan> {
     if source.is_empty() || source.len() > 64 * 1024 {
         return Vec::new();
     }
-    let root = typst_syntax::parse(source);
+    let parsed = syntax::parse(source);
     let mut out = Vec::new();
-    walk_markup(&root, 0, source, &mut out);
+    walk_markup(&parsed.markup, &mut out);
     normalize_spans(&mut out, source.len());
     out
 }
@@ -332,23 +354,54 @@ pub fn template_cursor_context(source: &str, byte_offset: usize) -> TemplateCurs
     if byte_offset > source.len() || !source.is_char_boundary(byte_offset) {
         return TemplateCursorContext::None;
     }
-
-    // 1. Check `#family("...")` argument first so typing inside quotes suggests fonts.
-    if let Some(ctx) = detect_family_arg_context(source, byte_offset) {
-        return ctx;
+    if source.len() > 64 * 1024 {
+        return TemplateCursorContext::None;
     }
 
-    // 2. Check `#env.` / `#(env.` / `env.` path completion.
-    if let Some(ctx) = detect_env_path_context(source, byte_offset) {
-        return ctx;
+    let lex_state = scan_cursor_lexical_state(source, byte_offset);
+    match lex_state {
+        CursorLexState::Comment => TemplateCursorContext::None,
+        CursorLexState::CodeString {
+            content_start,
+            is_family_arg,
+        } => {
+            if is_family_arg && content_start <= byte_offset {
+                let replace_end = source[byte_offset..]
+                    .find(['"', ')', '\n'])
+                    .map_or(byte_offset, |rel| byte_offset + rel);
+                TemplateCursorContext::FamilyArg {
+                    replace_start: content_start,
+                    replace_end,
+                    prefix: source[content_start..byte_offset].to_string(),
+                }
+            } else {
+                TemplateCursorContext::None
+            }
+        }
+        CursorLexState::Code { hash_command_start } => {
+            // 1. Check `env.` path completion inside genuine code mode.
+            if let Some(ctx) = detect_env_path_in_code(source, byte_offset) {
+                return ctx;
+            }
+            // 2. Check `#` or `#prefix` command completion when directly after `#` in markup.
+            if let Some(ident_start) = hash_command_start {
+                let prefix = &source[ident_start..byte_offset];
+                if prefix.chars().all(is_ident_char) {
+                    let replace_end = byte_offset
+                        + source[byte_offset..]
+                            .find(|ch: char| !is_ident_char(ch))
+                            .unwrap_or(source.len() - byte_offset);
+                    return TemplateCursorContext::CommandPrefix {
+                        replace_start: ident_start,
+                        replace_end,
+                        prefix: prefix.to_string(),
+                    };
+                }
+            }
+            TemplateCursorContext::None
+        }
+        CursorLexState::Markup => TemplateCursorContext::None,
     }
-
-    // 3. Check `#` or `#prefix` command completion (skipping escaped `\#`).
-    if let Some(ctx) = detect_command_prefix_context(source, byte_offset) {
-        return ctx;
-    }
-
-    TemplateCursorContext::None
 }
 
 /// Finds the hoverable command or `#env.path` reference covering `byte_offset`.
@@ -356,453 +409,532 @@ pub fn template_hover_target(source: &str, byte_offset: usize) -> Option<Templat
     if byte_offset > source.len() || !source.is_char_boundary(byte_offset) {
         return None;
     }
-    let spans = highlight_template(source);
-    let span = spans
+    if source.is_empty() || source.len() > 64 * 1024 {
+        return None;
+    }
+    let parsed = syntax::parse(source);
+    let mut targets = Vec::new();
+    collect_hover_markup(&parsed.markup, &mut targets);
+    targets
         .iter()
-        .find(|s| byte_offset >= s.start && byte_offset < s.end)
+        .find(|t| {
+            let (s, e) = hover_range(t);
+            byte_offset >= s && byte_offset < e
+        })
         .or_else(|| {
-            spans
-                .iter()
-                .find(|s| byte_offset > 0 && byte_offset == s.end && s.start < s.end)
-        })?;
-    let text = source.get(span.start..span.end)?;
-    match span.kind {
-        TemplateHighlightKind::IdTag => Some(TemplateHoverTarget::Command {
-            name: "id".to_string(),
-            start: span.start,
-            end: span.end,
-        }),
-        TemplateHighlightKind::Command => {
-            let inner = text
-                .strip_prefix("#(")
-                .and_then(|s| s.strip_suffix(')'))
-                .or_else(|| text.strip_prefix('#'))
-                .unwrap_or(text)
-                .trim();
-            let name = if inner == "sym" || inner.starts_with("sym.") {
-                "sym"
-            } else {
-                inner
-            };
-            if template_command_doc(name).is_some() {
-                Some(TemplateHoverTarget::Command {
-                    name: name.to_string(),
-                    start: span.start,
-                    end: span.end,
-                })
-            } else {
-                None
-            }
-        }
-        TemplateHighlightKind::EnvRef => {
-            let path = extract_env_path_from_slice(text)?;
-            Some(TemplateHoverTarget::EnvPath {
-                path,
-                start: span.start,
-                end: span.end,
+            targets.iter().find(|t| {
+                let (s, e) = hover_range(t);
+                byte_offset > 0 && byte_offset == e && s < e
             })
-        }
-        _ => None,
+        })
+        .cloned()
+}
+
+fn hover_range(target: &TemplateHoverTarget) -> (usize, usize) {
+    match target {
+        TemplateHoverTarget::Command { start, end, .. }
+        | TemplateHoverTarget::EnvPath { start, end, .. } => (*start, *end),
     }
 }
 
-fn walk_markup(
-    node: &SyntaxNode,
-    base: usize,
-    source: &str,
-    out: &mut Vec<TemplateHighlightSpan>,
-) {
-    let children: Vec<&SyntaxNode> = node.children().collect();
-    let mut offsets = Vec::with_capacity(children.len());
-    let mut cursor = base;
-    for child in &children {
-        offsets.push(cursor);
-        cursor += child.len();
+fn collect_hover_markup(markup: &Markup, out: &mut Vec<TemplateHoverTarget>) {
+    for item in &markup.items {
+        if let MarkupItem::HashExpr {
+            hash_range, expr, ..
+        } = item
+        {
+            collect_hover_hash_expr(hash_range.start, expr, out);
+        }
     }
+}
 
-    let mut i = 0;
-    while i < children.len() {
-        let child = children[i];
-        let start = offsets[i];
-        let end = start + child.len();
-        match child.kind() {
-            SyntaxKind::Escape => {
+fn collect_hover_hash_expr(hash_start: usize, expr: &Expr, out: &mut Vec<TemplateHoverTarget>) {
+    match expr {
+        Expr::Ident(ident) => {
+            if (library::is_func(&ident.name) || ident.name == "br" || ident.name == "sym")
+                && template_command_doc(&ident.name).is_some()
+            {
+                out.push(TemplateHoverTarget::Command {
+                    name: ident.name.clone(),
+                    start: hash_start,
+                    end: ident.range.end,
+                });
+            }
+        }
+        Expr::FieldAccess { range, .. } => {
+            if let Some(path) = extract_ast_field_path(expr, "env") {
+                if !path.is_empty() {
+                    out.push(TemplateHoverTarget::EnvPath {
+                        path,
+                        start: hash_start,
+                        end: range.end,
+                    });
+                }
+            } else if is_rooted_field_chain(expr, "sym") {
+                out.push(TemplateHoverTarget::Command {
+                    name: "sym".to_string(),
+                    start: hash_start,
+                    end: range.end,
+                });
+            } else {
+                collect_hover_code(expr, out);
+            }
+        }
+        Expr::Parenthesized { expr: inner, .. } => {
+            if let Some(path) = extract_ast_field_path(inner, "env") {
+                if !path.is_empty() {
+                    let r = inner.range();
+                    out.push(TemplateHoverTarget::EnvPath {
+                        path,
+                        start: r.start,
+                        end: r.end,
+                    });
+                }
+            } else if is_rooted_field_chain(inner, "sym") {
+                let r = inner.range();
+                out.push(TemplateHoverTarget::Command {
+                    name: "sym".to_string(),
+                    start: r.start,
+                    end: r.end,
+                });
+            } else {
+                collect_hover_code(inner, out);
+            }
+        }
+        Expr::FuncCall {
+            callee,
+            args,
+            range,
+        } => {
+            if let Expr::Ident(ident) = callee.as_ref() {
+                if ident.name == "id" {
+                    out.push(TemplateHoverTarget::Command {
+                        name: "id".to_string(),
+                        start: hash_start,
+                        end: range.end,
+                    });
+                    return;
+                }
+                if library::is_func(&ident.name) && template_command_doc(&ident.name).is_some() {
+                    out.push(TemplateHoverTarget::Command {
+                        name: ident.name.clone(),
+                        start: hash_start,
+                        end: ident.range.end,
+                    });
+                }
+                for arg in &args.items {
+                    collect_hover_code(&arg.value, out);
+                }
+            } else {
+                collect_hover_code(callee, out);
+                for arg in &args.items {
+                    collect_hover_code(&arg.value, out);
+                }
+            }
+        }
+        Expr::LetBinding {
+            let_range, init, ..
+        } => {
+            if template_command_doc("let").is_some() {
+                out.push(TemplateHoverTarget::Command {
+                    name: "let".to_string(),
+                    start: hash_start,
+                    end: let_range.end,
+                });
+            }
+            if let Some(init) = init {
+                collect_hover_code(init, out);
+            }
+        }
+        _ => collect_hover_code(expr, out),
+    }
+}
+
+fn collect_hover_code(expr: &Expr, out: &mut Vec<TemplateHoverTarget>) {
+    match expr {
+        Expr::ContentBlock { body, .. } => collect_hover_markup(body, out),
+        Expr::FieldAccess { range, .. } => {
+            if let Some(path) = extract_ast_field_path(expr, "env") {
+                if !path.is_empty() {
+                    out.push(TemplateHoverTarget::EnvPath {
+                        path,
+                        start: range.start,
+                        end: range.end,
+                    });
+                }
+            } else if is_rooted_field_chain(expr, "sym") {
+                out.push(TemplateHoverTarget::Command {
+                    name: "sym".to_string(),
+                    start: range.start,
+                    end: range.end,
+                });
+            }
+        }
+        Expr::FuncCall { callee, args, .. } => {
+            if let Expr::Ident(ident) = callee.as_ref() {
+                if library::is_func(&ident.name) && template_command_doc(&ident.name).is_some() {
+                    out.push(TemplateHoverTarget::Command {
+                        name: ident.name.clone(),
+                        start: ident.range.start,
+                        end: ident.range.end,
+                    });
+                }
+            } else {
+                collect_hover_code(callee, out);
+            }
+            for arg in &args.items {
+                collect_hover_code(&arg.value, out);
+            }
+        }
+        Expr::Unary { expr: inner, .. } | Expr::Parenthesized { expr: inner, .. } => {
+            collect_hover_code(inner, out);
+        }
+        Expr::LetBinding {
+            init: Some(init), ..
+        } => collect_hover_code(init, out),
+        Expr::Ident(_)
+        | Expr::Bool { .. }
+        | Expr::None { .. }
+        | Expr::Auto { .. }
+        | Expr::Int { .. }
+        | Expr::Float { .. }
+        | Expr::Numeric { .. }
+        | Expr::Str { .. }
+        | Expr::LetBinding { init: None, .. }
+        | Expr::Error { .. } => {}
+    }
+}
+
+fn extract_ast_field_path(expr: &Expr, root: &str) -> Option<String> {
+    let mut fields = Vec::new();
+    let mut current = expr;
+    loop {
+        match current {
+            Expr::FieldAccess { target, field, .. } => {
+                fields.push(field.name.as_str());
+                current = target;
+            }
+            Expr::Ident(ident) if ident.name == root => break,
+            _ => return None,
+        }
+    }
+    fields.reverse();
+    Some(fields.join("."))
+}
+
+fn walk_markup(markup: &Markup, out: &mut Vec<TemplateHighlightSpan>) {
+    for item in &markup.items {
+        match item {
+            MarkupItem::Text(_) => {}
+            MarkupItem::Escape { range, .. } => {
                 out.push(TemplateHighlightSpan {
-                    start,
-                    end,
+                    start: range.start,
+                    end: range.end,
                     kind: TemplateHighlightKind::Escape,
                 });
             }
-            SyntaxKind::Strong | SyntaxKind::Emph | SyntaxKind::Raw => {
-                walk_delimited_markup(child, start, source, out);
-            }
-            SyntaxKind::Hash => {
-                if let Some(next) = children.get(i + 1) {
-                    let next_start = offsets[i + 1];
-                    let next_end = next_start + next.len();
-                    if handle_hash_expr(start, next, next_start, next_end, source, out) {
-                        i += 2;
-                        continue;
-                    }
-                }
-                // Bare trailing `#` while user is mid-typing a command.
-                out.push(TemplateHighlightSpan {
-                    start,
-                    end,
-                    kind: TemplateHighlightKind::Command,
-                });
-            }
-            SyntaxKind::Markup | SyntaxKind::ContentBlock => {
-                walk_delimited_or_markup(child, start, source, out);
-            }
-            _ => {
-                if child.children().next().is_some() {
-                    walk_markup(child, start, source, out);
+            MarkupItem::HashExpr {
+                hash_range,
+                expr,
+                semi_range,
+            } => {
+                handle_hash_expr(hash_range.start, hash_range.end, expr, out);
+                if let Some(semi) = semi_range {
+                    out.push(TemplateHighlightSpan {
+                        start: semi.start,
+                        end: semi.end,
+                        kind: TemplateHighlightKind::MarkupDelimiter,
+                    });
                 }
             }
         }
-        i += 1;
-    }
-}
-
-fn walk_delimited_markup(
-    node: &SyntaxNode,
-    base: usize,
-    source: &str,
-    out: &mut Vec<TemplateHighlightSpan>,
-) {
-    let mut offset = base;
-    for child in node.children() {
-        let start = offset;
-        let end = start + child.len();
-        match child.kind() {
-            SyntaxKind::Star | SyntaxKind::Underscore | SyntaxKind::RawDelim => {
-                out.push(TemplateHighlightSpan {
-                    start,
-                    end,
-                    kind: TemplateHighlightKind::MarkupDelimiter,
-                });
-            }
-            _ => walk_markup(child, start, source, out),
-        }
-        offset = end;
-    }
-}
-
-fn walk_delimited_or_markup(
-    node: &SyntaxNode,
-    base: usize,
-    source: &str,
-    out: &mut Vec<TemplateHighlightSpan>,
-) {
-    let mut offset = base;
-    for child in node.children() {
-        let start = offset;
-        let end = start + child.len();
-        match child.kind() {
-            SyntaxKind::LeftBracket | SyntaxKind::RightBracket => {
-                out.push(TemplateHighlightSpan {
-                    start,
-                    end,
-                    kind: TemplateHighlightKind::MarkupDelimiter,
-                });
-            }
-            _ => walk_markup(child, start, source, out),
-        }
-        offset = end;
     }
 }
 
 fn handle_hash_expr(
     hash_start: usize,
-    expr: &SyntaxNode,
-    expr_start: usize,
-    expr_end: usize,
-    source: &str,
+    hash_end: usize,
+    expr: &Expr,
     out: &mut Vec<TemplateHighlightSpan>,
-) -> bool {
-    match expr.kind() {
-        SyntaxKind::Ident => {
-            let name = &source[expr_start..expr_end];
-            if name == "env" {
-                out.push(TemplateHighlightSpan {
-                    start: hash_start,
-                    end: expr_end,
-                    kind: TemplateHighlightKind::EnvRef,
-                });
-                return true;
-            }
-            if library::is_func(name) || name == "br" || name == "sym" {
-                out.push(TemplateHighlightSpan {
-                    start: hash_start,
-                    end: expr_end,
-                    kind: TemplateHighlightKind::Command,
-                });
-                return true;
-            }
-            false
-        }
-        SyntaxKind::FieldAccess => {
-            if is_env_field_chain(expr, expr_start, source) {
-                out.push(TemplateHighlightSpan {
-                    start: hash_start,
-                    end: expr_end,
-                    kind: TemplateHighlightKind::EnvRef,
-                });
-                return true;
-            }
-            if is_sym_field_chain(expr, expr_start, source) {
-                out.push(TemplateHighlightSpan {
-                    start: hash_start,
-                    end: expr_end,
-                    kind: TemplateHighlightKind::Command,
-                });
-                return true;
-            }
-            false
-        }
-        SyntaxKind::Parenthesized => {
-            if contains_env_field_chain(expr, expr_start, source) {
-                out.push(TemplateHighlightSpan {
-                    start: hash_start,
-                    end: expr_end,
-                    kind: TemplateHighlightKind::EnvRef,
-                });
-                return true;
-            }
-            if contains_sym_field_chain(expr, expr_start, source) {
-                out.push(TemplateHighlightSpan {
-                    start: hash_start,
-                    end: expr_end,
-                    kind: TemplateHighlightKind::Command,
-                });
-                return true;
-            }
+) {
+    match expr {
+        Expr::Error { .. } => {
+            // Bare trailing `#` while user is mid-typing a command.
             out.push(TemplateHighlightSpan {
                 start: hash_start,
-                end: hash_start + 1,
-                kind: TemplateHighlightKind::MarkupDelimiter,
+                end: hash_end,
+                kind: TemplateHighlightKind::Command,
             });
-            walk_code(expr, expr_start, source, out);
-            true
         }
-        SyntaxKind::FuncCall => {
-            let Some(callee) = expr.children().next() else {
-                return false;
-            };
-            if callee.kind() == SyntaxKind::Ident {
-                let callee_end = expr_start + callee.len();
-                let name = &source[expr_start..callee_end];
-                if name == "id" {
+        Expr::Ident(ident) => {
+            if ident.name == "env" {
+                out.push(TemplateHighlightSpan {
+                    start: hash_start,
+                    end: ident.range.end,
+                    kind: TemplateHighlightKind::EnvRef,
+                });
+            } else if library::is_func(&ident.name) || ident.name == "br" || ident.name == "sym" {
+                out.push(TemplateHighlightSpan {
+                    start: hash_start,
+                    end: ident.range.end,
+                    kind: TemplateHighlightKind::Command,
+                });
+            } else {
+                out.push(TemplateHighlightSpan {
+                    start: hash_start,
+                    end: hash_end,
+                    kind: TemplateHighlightKind::MarkupDelimiter,
+                });
+            }
+        }
+        Expr::FieldAccess { range, .. } => {
+            if is_rooted_field_chain(expr, "env") {
+                out.push(TemplateHighlightSpan {
+                    start: hash_start,
+                    end: range.end,
+                    kind: TemplateHighlightKind::EnvRef,
+                });
+            } else if is_rooted_field_chain(expr, "sym") {
+                out.push(TemplateHighlightSpan {
+                    start: hash_start,
+                    end: range.end,
+                    kind: TemplateHighlightKind::Command,
+                });
+            } else {
+                out.push(TemplateHighlightSpan {
+                    start: hash_start,
+                    end: hash_end,
+                    kind: TemplateHighlightKind::MarkupDelimiter,
+                });
+                walk_code(expr, out);
+            }
+        }
+        Expr::Parenthesized {
+            expr: inner,
+            range,
+            ..
+        } => {
+            if is_rooted_field_chain(inner, "env") {
+                out.push(TemplateHighlightSpan {
+                    start: hash_start,
+                    end: range.end,
+                    kind: TemplateHighlightKind::EnvRef,
+                });
+            } else if is_rooted_field_chain(inner, "sym") {
+                out.push(TemplateHighlightSpan {
+                    start: hash_start,
+                    end: range.end,
+                    kind: TemplateHighlightKind::Command,
+                });
+            } else {
+                out.push(TemplateHighlightSpan {
+                    start: hash_start,
+                    end: hash_end,
+                    kind: TemplateHighlightKind::MarkupDelimiter,
+                });
+                walk_code(expr, out);
+            }
+        }
+        Expr::FuncCall {
+            callee,
+            args,
+            range,
+        } => {
+            if let Expr::Ident(ident) = callee.as_ref() {
+                if ident.name == "id" {
                     out.push(TemplateHighlightSpan {
                         start: hash_start,
-                        end: expr_end,
+                        end: range.end,
                         kind: TemplateHighlightKind::IdTag,
                     });
-                    return true;
+                    return;
                 }
-                if library::is_func(name) {
+                if library::is_func(&ident.name) {
                     out.push(TemplateHighlightSpan {
                         start: hash_start,
-                        end: callee_end,
+                        end: ident.range.end,
                         kind: TemplateHighlightKind::Command,
                     });
                 } else {
                     out.push(TemplateHighlightSpan {
                         start: hash_start,
-                        end: hash_start + 1,
+                        end: hash_end,
                         kind: TemplateHighlightKind::MarkupDelimiter,
                     });
                 }
-                let mut offset = expr_start;
-                for (idx, child) in expr.children().enumerate() {
-                    let c_start = offset;
-                    let c_end = c_start + child.len();
-                    if idx > 0 {
-                        walk_code(child, c_start, source, out);
-                    }
-                    offset = c_end;
-                }
-                return true;
+                walk_call_args(args, out);
+            } else {
+                out.push(TemplateHighlightSpan {
+                    start: hash_start,
+                    end: hash_end,
+                    kind: TemplateHighlightKind::MarkupDelimiter,
+                });
+                walk_code(callee, out);
+                walk_call_args(args, out);
             }
-            false
         }
-        SyntaxKind::LetBinding => {
-            let mut offset = expr_start;
-            for child in expr.children() {
-                let c_start = offset;
-                let c_end = c_start + child.len();
-                if child.kind() == SyntaxKind::Let {
-                    out.push(TemplateHighlightSpan {
-                        start: hash_start,
-                        end: c_end,
-                        kind: TemplateHighlightKind::Command,
-                    });
-                } else {
-                    walk_code(child, c_start, source, out);
-                }
-                offset = c_end;
-            }
-            true
-        }
-        _ => false,
-    }
-}
-
-fn walk_code(
-    node: &SyntaxNode,
-    base: usize,
-    source: &str,
-    out: &mut Vec<TemplateHighlightSpan>,
-) {
-    match node.kind() {
-        SyntaxKind::ContentBlock => {
-            walk_delimited_or_markup(node, base, source, out);
-            return;
-        }
-        SyntaxKind::FieldAccess if is_env_field_chain(node, base, source) => {
+        Expr::LetBinding {
+            let_range, init, ..
+        } => {
             out.push(TemplateHighlightSpan {
-                start: base,
-                end: base + node.len(),
-                kind: TemplateHighlightKind::EnvRef,
-            });
-            return;
-        }
-        SyntaxKind::FieldAccess if is_sym_field_chain(node, base, source) => {
-            out.push(TemplateHighlightSpan {
-                start: base,
-                end: base + node.len(),
+                start: hash_start,
+                end: let_range.end,
                 kind: TemplateHighlightKind::Command,
             });
-            return;
-        }
-        SyntaxKind::FuncCall => {
-            let mut offset = base;
-            for (idx, child) in node.children().enumerate() {
-                let c_start = offset;
-                let c_end = c_start + child.len();
-                if idx == 0 && child.kind() == SyntaxKind::Ident {
-                    let name = &source[c_start..c_end];
-                    if library::is_func(name) {
-                        out.push(TemplateHighlightSpan {
-                            start: c_start,
-                            end: c_end,
-                            kind: TemplateHighlightKind::Command,
-                        });
-                    }
-                } else {
-                    walk_code(child, c_start, source, out);
-                }
-                offset = c_end;
+            if let Some(init) = init {
+                walk_code(init, out);
             }
-            return;
         }
-        SyntaxKind::Str => {
+        _ => {
             out.push(TemplateHighlightSpan {
-                start: base,
-                end: base + node.len(),
-                kind: TemplateHighlightKind::ArgString,
-            });
-            return;
-        }
-        SyntaxKind::Int | SyntaxKind::Float | SyntaxKind::Numeric => {
-            out.push(TemplateHighlightSpan {
-                start: base,
-                end: base + node.len(),
-                kind: TemplateHighlightKind::ArgNumber,
-            });
-            return;
-        }
-        SyntaxKind::LeftParen
-        | SyntaxKind::RightParen
-        | SyntaxKind::LeftBracket
-        | SyntaxKind::RightBracket
-        | SyntaxKind::Comma
-        | SyntaxKind::Colon
-        | SyntaxKind::Semicolon => {
-            out.push(TemplateHighlightSpan {
-                start: base,
-                end: base + node.len(),
+                start: hash_start,
+                end: hash_end,
                 kind: TemplateHighlightKind::MarkupDelimiter,
             });
-            return;
+            walk_code(expr, out);
         }
-        _ => {}
-    }
-
-    let mut offset = base;
-    for child in node.children() {
-        let start = offset;
-        let end = start + child.len();
-        walk_code(child, start, source, out);
-        offset = end;
     }
 }
 
-fn is_env_field_chain(node: &SyntaxNode, base: usize, source: &str) -> bool {
-    is_rooted_field_chain(node, base, source, "env")
-}
-
-fn is_sym_field_chain(node: &SyntaxNode, base: usize, source: &str) -> bool {
-    is_rooted_field_chain(node, base, source, "sym")
-}
-
-fn is_rooted_field_chain(node: &SyntaxNode, base: usize, source: &str, root: &str) -> bool {
-    match node.kind() {
-        SyntaxKind::Ident => &source[base..base + node.len()] == root,
-        SyntaxKind::FieldAccess => node
-            .children()
-            .next()
-            .is_some_and(|first| is_rooted_field_chain(first, base, source, root)),
-        _ => false,
+fn walk_call_args(args: &syntax::CallArgs, out: &mut Vec<TemplateHighlightSpan>) {
+    for delim in &args.delim_ranges {
+        out.push(TemplateHighlightSpan {
+            start: delim.start,
+            end: delim.end,
+            kind: TemplateHighlightKind::MarkupDelimiter,
+        });
+    }
+    for arg in &args.items {
+        if let Some(colon) = &arg.colon_range {
+            out.push(TemplateHighlightSpan {
+                start: colon.start,
+                end: colon.end,
+                kind: TemplateHighlightKind::MarkupDelimiter,
+            });
+        }
+        walk_code(&arg.value, out);
     }
 }
 
-fn contains_env_field_chain(paren: &SyntaxNode, base: usize, source: &str) -> bool {
-    contains_rooted_field_chain(paren, base, source, "env")
-}
-
-fn contains_sym_field_chain(paren: &SyntaxNode, base: usize, source: &str) -> bool {
-    contains_rooted_field_chain(paren, base, source, "sym")
-}
-
-fn contains_rooted_field_chain(
-    paren: &SyntaxNode,
-    base: usize,
-    source: &str,
-    root: &str,
-) -> bool {
-    let mut found = false;
-    let mut offset = base;
-    for child in paren.children() {
-        let start = offset;
-        let end = start + child.len();
-        match child.kind() {
-            SyntaxKind::LeftParen | SyntaxKind::RightParen | SyntaxKind::Space => {}
-            SyntaxKind::FieldAccess if is_rooted_field_chain(child, start, source, root) => {
-                found = true
+fn walk_code(expr: &Expr, out: &mut Vec<TemplateHighlightSpan>) {
+    match expr {
+        Expr::ContentBlock {
+            open_range,
+            body,
+            close_range,
+            ..
+        } => {
+            out.push(TemplateHighlightSpan {
+                start: open_range.start,
+                end: open_range.end,
+                kind: TemplateHighlightKind::MarkupDelimiter,
+            });
+            walk_markup(body, out);
+            if let Some(close) = close_range {
+                out.push(TemplateHighlightSpan {
+                    start: close.start,
+                    end: close.end,
+                    kind: TemplateHighlightKind::MarkupDelimiter,
+                });
             }
-            SyntaxKind::Ident if &source[start..end] == root => found = true,
-            _ => return false,
         }
-        offset = end;
+        Expr::FieldAccess { range, .. } if is_rooted_field_chain(expr, "env") => {
+            out.push(TemplateHighlightSpan {
+                start: range.start,
+                end: range.end,
+                kind: TemplateHighlightKind::EnvRef,
+            });
+        }
+        Expr::FieldAccess { range, .. } if is_rooted_field_chain(expr, "sym") => {
+            out.push(TemplateHighlightSpan {
+                start: range.start,
+                end: range.end,
+                kind: TemplateHighlightKind::Command,
+            });
+        }
+        Expr::FieldAccess { target, .. } => {
+            walk_code(target, out);
+        }
+        Expr::FuncCall { callee, args, .. } => {
+            if let Expr::Ident(ident) = callee.as_ref() {
+                if library::is_func(&ident.name) {
+                    out.push(TemplateHighlightSpan {
+                        start: ident.range.start,
+                        end: ident.range.end,
+                        kind: TemplateHighlightKind::Command,
+                    });
+                }
+            } else {
+                walk_code(callee, out);
+            }
+            walk_call_args(args, out);
+        }
+        Expr::Str { range, .. } => {
+            out.push(TemplateHighlightSpan {
+                start: range.start,
+                end: range.end,
+                kind: TemplateHighlightKind::ArgString,
+            });
+        }
+        Expr::Int { range, .. } | Expr::Float { range, .. } | Expr::Numeric { range, .. } => {
+            out.push(TemplateHighlightSpan {
+                start: range.start,
+                end: range.end,
+                kind: TemplateHighlightKind::ArgNumber,
+            });
+        }
+        Expr::Unary {
+            expr: inner, range, ..
+        } => {
+            if matches!(
+                inner.as_ref(),
+                Expr::Int { .. } | Expr::Float { .. } | Expr::Numeric { .. }
+            ) {
+                out.push(TemplateHighlightSpan {
+                    start: range.start,
+                    end: range.end,
+                    kind: TemplateHighlightKind::ArgNumber,
+                });
+            } else {
+                walk_code(inner, out);
+            }
+        }
+        Expr::Parenthesized {
+            open_range,
+            expr: inner,
+            close_range,
+            ..
+        } => {
+            out.push(TemplateHighlightSpan {
+                start: open_range.start,
+                end: open_range.end,
+                kind: TemplateHighlightKind::MarkupDelimiter,
+            });
+            walk_code(inner, out);
+            if let Some(close) = close_range {
+                out.push(TemplateHighlightSpan {
+                    start: close.start,
+                    end: close.end,
+                    kind: TemplateHighlightKind::MarkupDelimiter,
+                });
+            }
+        }
+        Expr::LetBinding { init: Some(init), .. } => walk_code(init, out),
+        Expr::Ident(_)
+        | Expr::Bool { .. }
+        | Expr::None { .. }
+        | Expr::Auto { .. }
+        | Expr::LetBinding { init: None, .. }
+        | Expr::Error { .. } => {}
     }
-    found
 }
 
-fn extract_env_path_from_slice(text: &str) -> Option<String> {
-    let inner = text
-        .strip_prefix("#(")
-        .and_then(|s| s.strip_suffix(')'))
-        .or_else(|| text.strip_prefix('#'))
-        .unwrap_or(text)
-        .trim();
-    let path = inner.strip_prefix("env.")?;
-    if path.is_empty() {
-        None
-    } else {
-        Some(path.to_string())
+fn is_rooted_field_chain(expr: &Expr, root: &str) -> bool {
+    let mut current = expr;
+    while let Expr::FieldAccess { target, .. } = current {
+        current = target;
     }
+    matches!(current, Expr::Ident(ident) if ident.name == root)
 }
 
 fn normalize_spans(spans: &mut Vec<TemplateHighlightSpan>, len: usize) {
@@ -824,92 +956,472 @@ fn is_ident_char(ch: char) -> bool {
     ch == '_' || ch.is_ascii_alphanumeric()
 }
 
-fn is_escaped_at(source: &str, idx: usize) -> bool {
-    let bytes = source.as_bytes();
-    let mut backslashes = 0usize;
-    let mut pos = idx;
-    while pos > 0 && bytes[pos - 1] == b'\\' {
-        backslashes += 1;
-        pos -= 1;
-    }
-    backslashes % 2 == 1
+#[derive(Debug, PartialEq, Eq)]
+enum CursorLexState {
+    Markup,
+    Code {
+        /// Byte offset immediately after `#` if the cursor is still on the top-level command
+        /// identifier following `#` (e.g. `#` or `#ru`).
+        hash_command_start: Option<usize>,
+    },
+    CodeString {
+        content_start: usize,
+        is_family_arg: bool,
+    },
+    Comment,
 }
 
-fn detect_family_arg_context(source: &str, cursor: usize) -> Option<TemplateCursorContext> {
-    let before = &source[..cursor];
-    // Support both `#family("...")` and `#text(..., font: "...")`
-    if let Some(ctx) = detect_quoted_arg_after(source, before, cursor, "#family(") {
-        return Some(ctx);
-    }
-    if let Some(call_pos) = before.rfind("#text(")
-        && !is_escaped_at(source, call_pos)
-    {
-        let after_text = &before[call_pos + "#text(".len()..];
-        if !after_text.contains(')')
-            && let Some(font_rel) = after_text.rfind("font:")
-        {
-            let prefix_end = call_pos + "#text(".len() + font_rel + "font:".len();
-            let after_font = &before[prefix_end..];
-            let trimmed = after_font.trim_start();
-            let quote_rel = after_font.len() - trimmed.len();
-            if trimmed.starts_with('"') {
-                let arg_start = prefix_end + quote_rel + 1;
-                if arg_start <= cursor && !source[arg_start..cursor].contains('"') {
-                    let replace_end = source[cursor..]
-                        .find(['"', ')', '\n'])
-                        .map_or(cursor, |rel| cursor + rel);
-                    return Some(TemplateCursorContext::FamilyArg {
-                        replace_start: arg_start,
-                        replace_end,
-                        prefix: source[arg_start..cursor].to_string(),
+#[derive(Clone, Debug)]
+enum ScanFrame {
+    Markup {
+        in_content_block: bool,
+        literal_brackets: usize,
+    },
+    /// Top-level `#...` code expression (ends when leaving code expression into markup).
+    HashCode {
+        ident_start: Option<usize>,
+        /// True after `#let name =` while parsing the initializer expression.
+        in_let_header: bool,
+        saw_let_eq: bool,
+        last_ident: Option<String>,
+        expecting_postfix: bool,
+    },
+    /// Inside `(...)` in code mode.
+    CodeParen {
+        callee: Option<String>,
+        arg_index: usize,
+        pending_named_arg: Option<String>,
+        last_ident: Option<String>,
+    },
+}
+
+/// Mode-aware lexical scanner matching [`crate::syntax`] grammar rules to determine the exact
+/// lexical context at `cursor` (P2-01).
+fn scan_cursor_lexical_state(source: &str, cursor: usize) -> CursorLexState {
+    let bytes = source.as_bytes();
+    let mut stack = vec![ScanFrame::Markup {
+        in_content_block: false,
+        literal_brackets: 0,
+    }];
+    let mut pos = 0usize;
+
+    while pos < cursor {
+        let top_is_markup = matches!(stack.last(), Some(ScanFrame::Markup { .. }));
+        if top_is_markup {
+            let b = bytes[pos];
+            match b {
+                b'\\' => {
+                    // Markup escape (`\u{...}` or `\punct`).
+                    if pos + 1 < cursor {
+                        let next = bytes[pos + 1];
+                        if next == b'u' && pos + 2 < cursor && bytes[pos + 2] == b'{' {
+                            pos += 3;
+                            while pos < cursor && bytes[pos] != b'}' && bytes[pos] != b'\n' {
+                                pos += 1;
+                            }
+                            if pos < cursor && bytes[pos] == b'}' {
+                                pos += 1;
+                            }
+                        } else if next.is_ascii_punctuation() {
+                            pos += 2;
+                        } else {
+                            pos += 1;
+                        }
+                    } else {
+                        pos += 1;
+                    }
+                }
+                b'[' => {
+                    if let Some(ScanFrame::Markup {
+                        in_content_block: true,
+                        literal_brackets,
+                    }) = stack.last_mut()
+                    {
+                        *literal_brackets += 1;
+                    }
+                    pos += 1;
+                }
+                b']' => {
+                    let close_block = match stack.last_mut() {
+                        Some(ScanFrame::Markup {
+                            in_content_block: true,
+                            literal_brackets,
+                        }) => {
+                            if *literal_brackets == 0 {
+                                true
+                            } else {
+                                *literal_brackets -= 1;
+                                false
+                            }
+                        }
+                        _ => false,
+                    };
+                    pos += 1;
+                    if close_block {
+                        stack.pop();
+                        if let Some(ScanFrame::HashCode {
+                            ident_start,
+                            expecting_postfix,
+                            ..
+                        }) = stack.last_mut()
+                        {
+                            *ident_start = None;
+                            *expecting_postfix = true;
+                        }
+                    }
+                }
+                b'#' => {
+                    pos += 1;
+                    stack.push(ScanFrame::HashCode {
+                        ident_start: Some(pos),
+                        in_let_header: false,
+                        saw_let_eq: false,
+                        last_ident: None,
+                        expecting_postfix: false,
                     });
+                }
+                _ => {
+                    let ch = source[pos..].chars().next().expect("valid utf8");
+                    pos += ch.len_utf8();
+                }
+            }
+            continue;
+        }
+
+        // Code mode (`HashCode` or `CodeParen`).
+        let b = bytes[pos];
+        // Handle `//` and `/* ... */` comments in code mode (allowed inside `CodeParen` and `#let` headers).
+        let allow_ws_comments = match stack.last() {
+            Some(ScanFrame::CodeParen { .. }) => true,
+            Some(ScanFrame::HashCode {
+                in_let_header,
+                saw_let_eq,
+                ..
+            }) => *in_let_header || *saw_let_eq,
+            _ => false,
+        };
+
+        if allow_ws_comments {
+            if matches!(b, b' ' | b'\t' | b'\n' | b'\r') {
+                pos += 1;
+                continue;
+            }
+            if b == b'/' && pos + 1 < cursor && bytes[pos + 1] == b'/' {
+                pos += 2;
+                while pos < cursor && bytes[pos] != b'\n' {
+                    pos += 1;
+                }
+                if pos == cursor {
+                    return CursorLexState::Comment;
+                }
+                continue;
+            }
+            if b == b'/' && pos + 1 < cursor && bytes[pos + 1] == b'*' {
+                pos += 2;
+                let mut depth = 1usize;
+                while depth > 0 && pos < cursor {
+                    if pos + 1 < cursor && bytes[pos] == b'/' && bytes[pos + 1] == b'*' {
+                        pos += 2;
+                        depth += 1;
+                    } else if pos + 1 < cursor && bytes[pos] == b'*' && bytes[pos + 1] == b'/' {
+                        pos += 2;
+                        depth -= 1;
+                    } else {
+                        pos += 1;
+                    }
+                }
+                if depth > 0 {
+                    return CursorLexState::Comment;
+                }
+                continue;
+            }
+        }
+
+        // If we are in `HashCode` after finishing an expression (`expecting_postfix`) and the next
+        // byte cannot continue a postfix chain (`.ident`, `(`, `[`, `;`), pop back to Markup.
+        if let Some(ScanFrame::HashCode {
+            expecting_postfix: true,
+            ..
+        }) = stack.last()
+        {
+            let continues = match b {
+                b'(' | b'[' => true,
+                b'.' => {
+                    pos + 1 == cursor
+                        || (pos + 1 < source.len() && syntax::is_ident_start(bytes[pos + 1]))
+                }
+                b';' => {
+                    pos += 1;
+                    stack.pop();
+                    continue;
+                }
+                _ => false,
+            };
+            if !continues {
+                stack.pop();
+                continue;
+            }
+        }
+
+        match b {
+            b'"' => {
+                let content_start = pos + 1;
+                let is_family_arg = match stack.last() {
+                    Some(ScanFrame::CodeParen {
+                        callee: Some(name),
+                        arg_index,
+                        pending_named_arg,
+                        ..
+                    }) => {
+                        (name == "family" && *arg_index == 0 && pending_named_arg.is_none())
+                            || (name == "text" && pending_named_arg.as_deref() == Some("font"))
+                    }
+                    _ => false,
+                };
+                pos += 1;
+                let mut closed = false;
+                while pos < cursor {
+                    if bytes[pos] == b'\\' {
+                        pos += 1;
+                        if pos < cursor {
+                            let ch = source[pos..].chars().next().expect("valid utf8");
+                            pos += ch.len_utf8();
+                        }
+                    } else if bytes[pos] == b'"' {
+                        pos += 1;
+                        closed = true;
+                        break;
+                    } else {
+                        let ch = source[pos..].chars().next().expect("valid utf8");
+                        pos += ch.len_utf8();
+                    }
+                }
+                if !closed {
+                    return CursorLexState::CodeString {
+                        content_start,
+                        is_family_arg,
+                    };
+                }
+                if let Some(ScanFrame::HashCode {
+                    ident_start,
+                    saw_let_eq,
+                    expecting_postfix,
+                    ..
+                }) = stack.last_mut()
+                {
+                    *ident_start = None;
+                    *saw_let_eq = false;
+                    *expecting_postfix = true;
+                }
+            }
+            b'(' => {
+                let callee = match stack.last_mut() {
+                    Some(ScanFrame::HashCode {
+                        ident_start,
+                        last_ident,
+                        saw_let_eq,
+                        ..
+                    }) => {
+                        *ident_start = None;
+                        *saw_let_eq = false;
+                        last_ident.take()
+                    }
+                    Some(ScanFrame::CodeParen { last_ident, .. }) => last_ident.take(),
+                    _ => None,
+                };
+                pos += 1;
+                stack.push(ScanFrame::CodeParen {
+                    callee,
+                    arg_index: 0,
+                    pending_named_arg: None,
+                    last_ident: None,
+                });
+            }
+            b')' => {
+                pos += 1;
+                if matches!(stack.last(), Some(ScanFrame::CodeParen { .. })) {
+                    stack.pop();
+                    if let Some(ScanFrame::HashCode {
+                        ident_start,
+                        expecting_postfix,
+                        ..
+                    }) = stack.last_mut()
+                    {
+                        *ident_start = None;
+                        *expecting_postfix = true;
+                    }
+                } else {
+                    stack.pop();
+                }
+            }
+            b'[' => {
+                if let Some(ScanFrame::HashCode {
+                    ident_start,
+                    saw_let_eq,
+                    ..
+                }) = stack.last_mut()
+                {
+                    *ident_start = None;
+                    *saw_let_eq = false;
+                }
+                pos += 1;
+                stack.push(ScanFrame::Markup {
+                    in_content_block: true,
+                    literal_brackets: 0,
+                });
+            }
+            b',' => {
+                pos += 1;
+                if let Some(ScanFrame::CodeParen {
+                    arg_index,
+                    pending_named_arg,
+                    last_ident,
+                    ..
+                }) = stack.last_mut()
+                {
+                    if pending_named_arg.is_none() {
+                        *arg_index += 1;
+                    }
+                    *pending_named_arg = None;
+                    *last_ident = None;
+                } else {
+                    stack.pop();
+                }
+            }
+            b':' => {
+                pos += 1;
+                if let Some(ScanFrame::CodeParen {
+                    pending_named_arg,
+                    last_ident,
+                    ..
+                }) = stack.last_mut()
+                {
+                    *pending_named_arg = last_ident.take();
+                } else {
+                    stack.pop();
+                }
+            }
+            b'=' => {
+                if let Some(ScanFrame::HashCode {
+                    in_let_header,
+                    saw_let_eq,
+                    ident_start,
+                    expecting_postfix,
+                    ..
+                }) = stack.last_mut()
+                    && *in_let_header
+                {
+                    pos += 1;
+                    *in_let_header = false;
+                    *saw_let_eq = true;
+                    *ident_start = None;
+                    *expecting_postfix = false;
+                    continue;
+                }
+                pos += 1;
+                if matches!(stack.last(), Some(ScanFrame::HashCode { .. })) {
+                    stack.pop();
+                }
+            }
+            b'.' => {
+                pos += 1;
+                if let Some(ScanFrame::HashCode {
+                    ident_start,
+                    expecting_postfix,
+                    ..
+                }) = stack.last_mut()
+                {
+                    *ident_start = None;
+                    *expecting_postfix = false;
+                }
+            }
+            b';' => {
+                pos += 1;
+                if matches!(stack.last(), Some(ScanFrame::HashCode { .. })) {
+                    stack.pop();
+                }
+            }
+            b if syntax::is_ident_start(b) => {
+                let start = pos;
+                pos += 1;
+                while pos < cursor && syntax::is_ident_continue(bytes[pos]) {
+                    pos += 1;
+                }
+                let word = &source[start..pos];
+                match stack.last_mut() {
+                    Some(ScanFrame::HashCode {
+                        ident_start,
+                        in_let_header,
+                        saw_let_eq,
+                        last_ident,
+                        expecting_postfix,
+                    }) => {
+                        if ident_start.is_some() && word == "let" && pos < cursor {
+                            *ident_start = None;
+                            *in_let_header = true;
+                            *last_ident = None;
+                            *expecting_postfix = false;
+                        } else if *in_let_header {
+                            *last_ident = Some(word.to_owned());
+                        } else {
+                            *last_ident = Some(word.to_owned());
+                            *saw_let_eq = false;
+                            // Keep `ident_start` if this is the command ident right after `#` and cursor is at its end.
+                            if pos < cursor {
+                                *expecting_postfix = true;
+                            }
+                        }
+                    }
+                    Some(ScanFrame::CodeParen { last_ident, .. }) => {
+                        *last_ident = Some(word.to_owned());
+                    }
+                    _ => {}
+                }
+            }
+            b if b.is_ascii_digit() || matches!(b, b'+' | b'-') => {
+                pos += 1;
+                while pos < cursor
+                    && (bytes[pos].is_ascii_alphanumeric() || matches!(bytes[pos], b'.' | b'%'))
+                {
+                    pos += 1;
+                }
+                if let Some(ScanFrame::HashCode {
+                    ident_start,
+                    saw_let_eq,
+                    expecting_postfix,
+                    ..
+                }) = stack.last_mut()
+                {
+                    *ident_start = None;
+                    *saw_let_eq = false;
+                    *expecting_postfix = true;
+                }
+            }
+            _ => {
+                // Unexpected token in HashCode exits back to Markup; inside CodeParen just advance.
+                if matches!(stack.last(), Some(ScanFrame::HashCode { .. })) {
+                    stack.pop();
+                } else {
+                    let ch = source[pos..].chars().next().expect("valid utf8");
+                    pos += ch.len_utf8();
                 }
             }
         }
     }
-    None
+
+    match stack.last() {
+        Some(ScanFrame::HashCode { ident_start, .. }) => CursorLexState::Code {
+            hash_command_start: *ident_start,
+        },
+        Some(ScanFrame::CodeParen { .. }) => CursorLexState::Code {
+            hash_command_start: None,
+        },
+        _ => CursorLexState::Markup,
+    }
 }
 
-fn detect_quoted_arg_after(
-    source: &str,
-    before: &str,
-    cursor: usize,
-    needle: &str,
-) -> Option<TemplateCursorContext> {
-    let call_pos = before.rfind(needle)?;
-    if is_escaped_at(source, call_pos) {
-        return None;
-    }
-    let after_open = &before[call_pos + needle.len()..];
-    if after_open.contains(')') {
-        return None;
-    }
-    let trimmed = after_open.trim_start();
-    let quote_rel = after_open.len() - trimmed.len();
-    if !trimmed.starts_with('"') {
-        return None;
-    }
-    let arg_start = call_pos + needle.len() + quote_rel + 1;
-    if arg_start > cursor {
-        return None;
-    }
-    let inside = &source[arg_start..cursor];
-    if inside.contains('"') {
-        return None;
-    }
-    let replace_end = source[cursor..]
-        .find(['"', ')', '\n'])
-        .map_or(cursor, |rel| cursor + rel);
-    Some(TemplateCursorContext::FamilyArg {
-        replace_start: arg_start,
-        replace_end,
-        prefix: inside.to_string(),
-    })
-}
-
-fn detect_env_path_context(source: &str, cursor: usize) -> Option<TemplateCursorContext> {
+fn detect_env_path_in_code(source: &str, cursor: usize) -> Option<TemplateCursorContext> {
     let before = &source[..cursor];
-    // Walk backwards over `[A-Za-z0-9_.]` forming a dotted path.
     let path_start = before
         .char_indices()
         .rev()
@@ -918,26 +1430,6 @@ fn detect_env_path_context(source: &str, cursor: usize) -> Option<TemplateCursor
     let chain = &before[path_start..];
     let after_env = chain.strip_prefix("env.")?;
 
-    // Must be introduced by `#env.`, `#(env.`, or inside Typst code expression (`#ruby(env.`).
-    let prefix_before = &before[..path_start];
-    let valid_intro = if let Some(rest) = prefix_before.strip_suffix('#') {
-        !is_escaped_at(source, rest.len())
-    } else if let Some(rest) = prefix_before.trim_end().strip_suffix('(') {
-        rest.ends_with('#') && !is_escaped_at(source, rest.len() - 1)
-            || rest.contains('#')
-    } else {
-        // Inside code args like `#ruby(a, env.` or `#let x = env.`
-        prefix_before
-            .chars()
-            .next_back()
-            .is_some_and(|ch| matches!(ch, ' ' | '\t' | ',' | '=' | '('))
-            && prefix_before.contains('#')
-    };
-    if !valid_intro {
-        return None;
-    }
-
-    // Split `after_env` at the last `.` into qualifier + current segment prefix.
     if let Some(dot_rel) = after_env.rfind('.') {
         let qualifier = &after_env[..dot_rel];
         if qualifier.is_empty() || qualifier.contains("..") {
@@ -971,53 +1463,27 @@ fn detect_env_path_context(source: &str, cursor: usize) -> Option<TemplateCursor
     }
 }
 
-fn detect_command_prefix_context(source: &str, cursor: usize) -> Option<TemplateCursorContext> {
-    let before = &source[..cursor];
-    let ident_start = before
-        .char_indices()
-        .rev()
-        .find(|&(_, ch)| !is_ident_char(ch))
-        .map_or(0, |(idx, ch)| idx + ch.len_utf8());
-    if ident_start == 0 || !before[..ident_start].ends_with('#') {
-        return None;
-    }
-    let hash_pos = ident_start - 1;
-    if is_escaped_at(source, hash_pos) {
-        return None;
-    }
-    // Reject hex colors inside quotes like `#color("#ff` where `#` is right after `"`.
-    if hash_pos > 0 && before.as_bytes()[hash_pos - 1] == b'"' {
-        return None;
-    }
-    let prefix = &source[ident_start..cursor];
-    let replace_end = cursor
-        + source[cursor..]
-            .find(|ch: char| !is_ident_char(ch))
-            .unwrap_or(source.len() - cursor);
-    Some(TemplateCursorContext::CommandPrefix {
-        replace_start: ident_start,
-        replace_end,
-        prefix: prefix.to_string(),
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn highlights_id_env_commands_markup_and_escapes() {
-        let src = r##"#id[ch01.01]你好 *#ruby("アリス")[Alice]* 和 #(env.player.name) \#br _斜体_"##;
+        let src = r##"#id[ch01.01]你好 #strong[#ruby("アリス")[Alice]] 和 #(env.player.name) \#br #i[斜体] *sigh* T_T $50"##;
         let spans = highlight_template(src);
         let slice = |s: &TemplateHighlightSpan| &src[s.start..s.end];
 
         assert!(spans.iter().any(|s| s.kind == TemplateHighlightKind::IdTag && slice(s) == "#id[ch01.01]"));
+        assert!(spans.iter().any(|s| s.kind == TemplateHighlightKind::Command && slice(s) == "#strong"));
         assert!(spans.iter().any(|s| s.kind == TemplateHighlightKind::Command && slice(s) == "#ruby"));
+        assert!(spans.iter().any(|s| s.kind == TemplateHighlightKind::Command && slice(s) == "#i"));
         assert!(spans.iter().any(|s| s.kind == TemplateHighlightKind::ArgString && slice(s) == "\"アリス\""));
         assert!(spans.iter().any(|s| s.kind == TemplateHighlightKind::EnvRef && slice(s) == "#(env.player.name)"));
         assert!(spans.iter().any(|s| s.kind == TemplateHighlightKind::Escape && slice(s) == "\\#"));
-        assert!(spans.iter().any(|s| s.kind == TemplateHighlightKind::MarkupDelimiter && slice(s) == "*"));
-        assert!(spans.iter().any(|s| s.kind == TemplateHighlightKind::MarkupDelimiter && slice(s) == "_"));
+        assert!(spans.iter().any(|s| s.kind == TemplateHighlightKind::MarkupDelimiter && slice(s) == "["));
+        assert!(spans.iter().any(|s| s.kind == TemplateHighlightKind::MarkupDelimiter && slice(s) == "]"));
+        // Disabled implicit punctuation (`*`, `_`, `$`) must NOT be highlighted as markup delimiters.
+        assert!(!spans.iter().any(|s| slice(s) == "*" || slice(s) == "_" || slice(s) == "$"));
 
         // Verify strictly sorted and non-overlapping.
         for pair in spans.windows(2) {
@@ -1101,7 +1567,7 @@ mod tests {
     fn all_library_commands_have_docs() {
         for &name in crate::library::BUILTIN_FUNCTIONS
             .iter()
-            .chain(["env", "br", "sym"].iter())
+            .chain(["env", "br", "sym", "let"].iter())
         {
             assert!(
                 template_command_doc(name).is_some(),
@@ -1112,7 +1578,7 @@ mod tests {
 
     #[test]
     fn highlights_and_hovers_new_stdlib_commands_sym_and_named_args() {
-        let src = r##"#sym.dash.em #color(rgb("#ff0000"))[HP] #text(size: 1.25em, font: "Noto")[Hi] `*raw*`"##;
+        let src = r##"#sym.dash.em #color(rgb("#ff0000"))[HP] #text(size: 1.25em, baseline: -0.15em, font: "Noto")[Hi] `*raw*` http://example.com @Alice <Player>"##;
         let spans = highlight_template(src);
         let slice = |s: &TemplateHighlightSpan| &src[s.start..s.end];
 
@@ -1134,8 +1600,10 @@ mod tests {
         assert!(
             spans
                 .iter()
-                .any(|s| s.kind == TemplateHighlightKind::MarkupDelimiter && slice(s) == "`")
+                .any(|s| s.kind == TemplateHighlightKind::ArgNumber && slice(s) == "-0.15em")
         );
+        // Backticks, URLs, `@Alice`, `<Player>` are plain literal text (no highlight spans).
+        assert!(!spans.iter().any(|s| slice(s) == "`"));
 
         let sym_hover = template_hover_target(src, 6).expect("hover #sym.dash.em");
         assert!(matches!(sym_hover, TemplateHoverTarget::Command { ref name, .. } if name == "sym"));
@@ -1154,6 +1622,139 @@ mod tests {
                 replace_end: r#"#text(size: 1.2em, font: "Noto"#.len(),
                 prefix: "No".into(),
             }
+        );
+
+        // Incomplete input while typing recovers gracefully with accurate spans.
+        let incomplete = r##"你好 #ruby("a")[unclosed #"##;
+        let inc_spans = highlight_template(incomplete);
+        assert!(inc_spans.iter().any(|s| s.kind == TemplateHighlightKind::Command && &incomplete[s.start..s.end] == "#ruby"));
+        assert!(inc_spans.iter().any(|s| s.kind == TemplateHighlightKind::Command && &incomplete[s.start..s.end] == "#"));
+    }
+
+    #[test]
+    fn regression_p0_01_deep_field_chain_enforces_nesting_limit() {
+        let source = format!("#env{}", ".a".repeat(30_000));
+        let spans = highlight_template(&source);
+        // Must terminate safely without stack overflow on walk or drop.
+        assert!(spans.len() <= 16_384);
+        assert!(crate::parse(&source).is_err());
+    }
+
+    #[test]
+    fn regression_p0_03_depth_limit_recovery_is_linear() {
+        let source = format!(
+            "#{}{}{}",
+            "f(".repeat(21),
+            "a".repeat(65_000),
+            ")".repeat(21),
+        );
+        let start = std::time::Instant::now();
+        let _ = highlight_template(&source);
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(2),
+            "depth-limit recovery took too long: {:?}",
+            start.elapsed()
+        );
+        assert!(crate::parse(&source).is_err());
+    }
+
+    #[test]
+    fn regression_p1_04_parenthesized_env_and_sym_hover_ignore_comments() {
+        let trailing = "#(env.player.name /* note */)";
+        let pos = trailing.find("player").unwrap() + 1;
+        assert_eq!(
+            template_hover_target(trailing, pos),
+            Some(TemplateHoverTarget::EnvPath {
+                path: "player.name".into(),
+                start: trailing.find("env").unwrap(),
+                end: trailing.find(" /*").unwrap(),
+            })
+        );
+        // Hovering inside the comment itself returns None.
+        let comment_pos = trailing.find("note").unwrap() + 1;
+        assert_eq!(template_hover_target(trailing, comment_pos), None);
+
+        let leading = "#(/* note */ env.player.name)";
+        let pos2 = leading.find("player").unwrap() + 1;
+        assert_eq!(
+            template_hover_target(leading, pos2),
+            Some(TemplateHoverTarget::EnvPath {
+                path: "player.name".into(),
+                start: leading.find("env").unwrap(),
+                end: leading.len() - 1,
+            })
+        );
+
+        let sym_commented = "#(/* note */ sym.heart /* end */)";
+        let sym_pos = sym_commented.find("heart").unwrap() + 1;
+        assert_eq!(
+            template_hover_target(sym_commented, sym_pos),
+            Some(TemplateHoverTarget::Command {
+                name: "sym".into(),
+                start: sym_commented.find("sym").unwrap(),
+                end: sym_commented.find(" /* end").unwrap(),
+            })
+        );
+    }
+
+    #[test]
+    fn regression_p2_01_completion_respects_markup_code_comments_and_escapes() {
+        // Ordinary prose after `#b[Hello]` must NOT trigger env completion.
+        let prose = "#b[Hello] ordinary env.pl";
+        assert_eq!(
+            template_cursor_context(prose, prose.len()),
+            TemplateCursorContext::None
+        );
+
+        // Inside a code comment must NOT trigger command completion.
+        let in_comment = "#text(/* #ru";
+        assert_eq!(
+            template_cursor_context(in_comment, in_comment.len()),
+            TemplateCursorContext::None
+        );
+
+        // Ordinary markup quotation mark must NOT suppress command completion.
+        let quoted_markup = "\"#ru";
+        assert_eq!(
+            template_cursor_context(quoted_markup, quoted_markup.len()),
+            TemplateCursorContext::CommandPrefix {
+                replace_start: 2,
+                replace_end: 4,
+                prefix: "ru".into(),
+            }
+        );
+
+        // Escaped `\#(env.pl` must NOT trigger env completion.
+        let escaped = r"\#(env.pl";
+        assert_eq!(
+            template_cursor_context(escaped, escaped.len()),
+            TemplateCursorContext::None
+        );
+
+        // Legitimate code positions still work.
+        let in_let = "#let x = env.pl";
+        assert_eq!(
+            template_cursor_context(in_let, in_let.len()),
+            TemplateCursorContext::EnvPath {
+                replace_start: "#let x = env.".len(),
+                replace_end: in_let.len(),
+                qualifier: None,
+                prefix: "pl".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn regression_p2_02_let_has_hover_and_command_doc() {
+        let src = "#let x=1;#x";
+        assert!(template_command_doc("let").is_some());
+        assert_eq!(
+            template_hover_target(src, 2),
+            Some(TemplateHoverTarget::Command {
+                name: "let".into(),
+                start: 0,
+                end: 4,
+            })
         );
     }
 }
