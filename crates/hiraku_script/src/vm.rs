@@ -21,7 +21,7 @@ use crate::{
     runtime::{CallArgument, Value},
 };
 
-pub const BYTECODE_VERSION: u16 = 31;
+pub const BYTECODE_VERSION: u16 = 32;
 
 /// Compiler-emitted declaration metadata for one module-local global entry.
 /// Aligned with [`Bytecode::globals`] by index.
@@ -335,6 +335,14 @@ pub enum Instruction {
     /// `f"{value:spec}"` interpolation with a format specifier. Appended last
     /// so existing serialized variant indices are unchanged.
     FormatValue(Box<FormatValueInstruction>),
+    /// Tuple element projection (`t.0`, `t?.1`). Appended last so existing
+    /// serialized variant indices are unchanged.
+    TupleIndex {
+        dst: Register,
+        object: Register,
+        index: u32,
+        safe: bool,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -354,7 +362,6 @@ pub enum Constant {
     Ellipsis,
     Bool(bool),
     Number(f64),
-    Percent(f64),
     String(StringId),
     Module(StringId),
     Symbol(SymbolId),
@@ -819,7 +826,6 @@ fn cast_value(value: &Value, target: &crate::ScriptType) -> Result<Value, VmErro
             Value::UInt(number) => Ok(Value::Number(*number as f64)),
             _ => Err(mismatch()),
         },
-        ScriptType::Percent if matches!(value, Value::Percent(_)) => Ok(value.clone()),
         ScriptType::Duration if matches!(value, Value::Duration(_)) => Ok(value.clone()),
         ScriptType::String if matches!(value, Value::String(_)) => Ok(value.clone()),
         ScriptType::TextTemplate if matches!(value, Value::TextTemplate(_)) => Ok(value.clone()),
@@ -975,7 +981,6 @@ fn default_value(target: &crate::ScriptType) -> Result<Value, VmError> {
             ScriptType::Int => Value::Int(0),
             ScriptType::UInt => Value::UInt(0),
             ScriptType::Float => Value::Number(0.0),
-            ScriptType::Percent => Value::Percent(0.0),
             ScriptType::Duration => Value::Duration(crate::ScriptDuration::ZERO),
             ScriptType::String => Value::String(String::new()),
             ScriptType::TextTemplate => Value::TextTemplate(crate::runtime::TemplateValue {
@@ -1049,10 +1054,6 @@ fn deserialize_value(
             Value::Number(n) if n.is_finite() => Ok(Value::Number(*n)),
             Value::Int(n) => Ok(Value::Number(*n as f64)),
             Value::UInt(n) => Ok(Value::Number(*n as f64)),
-            _ => Err(mismatch()),
-        },
-        ScriptType::Percent => match value {
-            Value::Percent(n) if n.is_finite() => Ok(Value::Percent(*n)),
             _ => Err(mismatch()),
         },
         ScriptType::Duration if matches!(value, Value::Duration(_)) => Ok(value.clone()),

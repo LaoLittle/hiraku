@@ -790,7 +790,7 @@ fn lookup_local_in_stmts(
     in_extend: bool,
 ) -> Option<(String, Option<String>)> {
     // 1. Check enclosing function parameters & nested statements first (innermost scope wins).
-    if let Some((stmt, (inner, parameters))) = stmts
+    if let Some((stmt, (inner, parameters, context_parameters))) = stmts
         .iter()
         .find_map(|stmt| crate::scope::nested_at(stmt, cursor_offset).map(|n| (stmt, n)))
     {
@@ -810,6 +810,18 @@ fn lookup_local_in_stmts(
                 )
             } else {
                 format!("(parameter) {}", param.name)
+            };
+            return Some((sig, None));
+        }
+        if let Some(param) = context_parameters.iter().find(|param| param.name == name) {
+            let sig = if let Some(ty) = &param.ty {
+                format!(
+                    "(context parameter) {}: {}",
+                    param.name,
+                    format_decl_header(source, ty.span.start, ty.span.end)
+                )
+            } else {
+                format!("(context parameter) {}", param.name)
             };
             return Some((sig, None));
         }
@@ -851,6 +863,27 @@ fn lookup_local_in_stmts(
                 let sig = format_decl_header(source, span.start, line_end);
                 let doc = extract_doc_comment(source, tokens, span.start);
                 return Some((sig, doc));
+            }
+            Stmt::LetTuple {
+                pattern,
+                span,
+                value,
+                ..
+            } if span.start <= cursor_offset && !value.span.range().contains(&cursor_offset) => {
+                let mut matched = false;
+                pattern.for_each_binding(|bname, _, _| {
+                    if bname == name {
+                        matched = true;
+                    }
+                });
+                if matched {
+                    let line_end = source[span.start..]
+                        .find('\n')
+                        .map_or(span.end, |rel| (span.start + rel).min(span.end));
+                    let sig = format_decl_header(source, span.start, line_end);
+                    let doc = extract_doc_comment(source, tokens, span.start);
+                    return Some((sig, doc));
+                }
             }
             Stmt::Struct {
                 name: s_name,
@@ -1009,7 +1042,10 @@ fn lookup_call_argument_label_hover(
         for stmt in &ast.statements {
             match stmt {
                 Stmt::Function {
-                    name, parameters, ..
+                    name,
+                    context_parameters,
+                    parameters,
+                    ..
                 } if !is_member && name == callee_name => {
                     if let Some(p) = parameters.iter().find(|p| p.name == label_name) {
                         let sig = if let Some(ty) = &p.ty {
@@ -1024,28 +1060,67 @@ fn lookup_call_argument_label_hover(
                             documentation: None,
                         });
                     }
+                    if let Some(p) = context_parameters.iter().find(|p| p.name == label_name) {
+                        let sig = if let Some(ty) = &p.ty {
+                            format!(
+                                "(context parameter) {}: {}",
+                                p.name,
+                                format_decl_header(source, ty.span.start, ty.span.end)
+                            )
+                        } else {
+                            format!("(context parameter) {}", p.name)
+                        };
+                        return Some(HoverInfo {
+                            span: label_span,
+                            signature: sig,
+                            documentation: None,
+                        });
+                    }
                 }
                 Stmt::Extend { methods, .. } if is_member => {
                     for m in methods {
                         if let Stmt::Function {
-                            name, parameters, ..
+                            name,
+                            context_parameters,
+                            parameters,
+                            ..
                         } = m
                             && name == callee_name
-                            && let Some(p) = parameters
+                        {
+                            if let Some(p) = parameters
                                 .iter()
                                 .find(|p| p.name != "self" && p.name == label_name)
-                        {
-                            let sig = if let Some(ty) = &p.ty {
-                                let end = p.default.as_ref().map_or(ty.span.end, |d| d.span.end);
-                                format!("(parameter) {}: {}", p.name, format_decl_header(source, ty.span.start, end))
-                            } else {
-                                format!("(parameter) {}", p.name)
-                            };
-                            return Some(HoverInfo {
-                                span: label_span,
-                                signature: sig,
-                                documentation: None,
-                            });
+                            {
+                                let sig = if let Some(ty) = &p.ty {
+                                    let end = p.default.as_ref().map_or(ty.span.end, |d| d.span.end);
+                                    format!("(parameter) {}: {}", p.name, format_decl_header(source, ty.span.start, end))
+                                } else {
+                                    format!("(parameter) {}", p.name)
+                                };
+                                return Some(HoverInfo {
+                                    span: label_span,
+                                    signature: sig,
+                                    documentation: None,
+                                });
+                            }
+                            if let Some(p) =
+                                context_parameters.iter().find(|p| p.name == label_name)
+                            {
+                                let sig = if let Some(ty) = &p.ty {
+                                    format!(
+                                        "(context parameter) {}: {}",
+                                        p.name,
+                                        format_decl_header(source, ty.span.start, ty.span.end)
+                                    )
+                                } else {
+                                    format!("(context parameter) {}", p.name)
+                                };
+                                return Some(HoverInfo {
+                                    span: label_span,
+                                    signature: sig,
+                                    documentation: None,
+                                });
+                            }
                         }
                     }
                 }

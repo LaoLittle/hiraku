@@ -17,7 +17,6 @@ const SYMBOL: u16 = 11;
 const SELECTOR: u16 = 12;
 const INT64: u16 = 13;
 const UINT64: u16 = 14;
-const PERCENT: u16 = 15;
 const TASK: u16 = 16;
 const DURATION64: u16 = 18;
 const MODULE: u16 = 19;
@@ -67,7 +66,7 @@ enum Node {
 
 
 pub(crate) fn has_payload(slot: Slot) -> bool {
-    matches!(slot.tag(), Some(NODE | INT64 | UINT64 | PERCENT | TASK | DURATION64))
+    matches!(slot.tag(), Some(NODE | INT64 | UINT64 | TASK | DURATION64))
 }
 
 impl Node {
@@ -124,7 +123,6 @@ mod tests {
         let values = Value::List(vec![
             Value::Int(i64::MIN),
             Value::UInt(u64::MAX),
-            Value::Percent(12.5),
             Value::Task(u64::MAX),
             Value::Duration(crate::ScriptDuration::from_nanos(i64::MIN)),
             Value::Duration(crate::ScriptDuration::from_nanos(i64::MAX)),
@@ -487,7 +485,7 @@ impl ValueHeap {
     /// Heap indices are local; only immediates and shared interner keys may be copied verbatim.
     pub(crate) fn copy_from(&mut self, source: &Self, slot: Slot) -> Result<Slot, crate::VmError> {
         Ok(match slot.tag() {
-            Some(INT64 | UINT64 | PERCENT | TASK | DURATION64) => {
+            Some(INT64 | UINT64 | TASK | DURATION64) => {
                 self.reserve(1, 0)?;
                 self.number(slot.tag().expect("numeric tag"), source.numbers[slot.payload() as usize])
             }
@@ -503,7 +501,7 @@ impl ValueHeap {
 
     pub(crate) fn duplicate(&mut self, slot: Slot) -> Result<Slot, crate::VmError> {
         Ok(match slot.tag() {
-            Some(INT64 | UINT64 | PERCENT | TASK | DURATION64) => {
+            Some(INT64 | UINT64 | TASK | DURATION64) => {
                 self.reserve(1, 0)?;
                 self.number(slot.tag().expect("numeric tag"), self.numbers[slot.payload() as usize])
             }
@@ -557,7 +555,6 @@ impl ValueHeap {
         let node = match value {
             Value::Int(n) => return self.number(INT64, n as u64),
             Value::UInt(n) => return self.number(UINT64, n),
-            Value::Percent(n) => return self.number(PERCENT, n.to_bits()),
             Value::Task(n) => return self.number(TASK, n),
             Value::Duration(n) => return self.number(DURATION64, n.as_nanos() as u64),
             Value::String(s) => {
@@ -684,7 +681,6 @@ impl ValueHeap {
             }
             Some(INT64) => Value::Int(self.numbers[index] as i64),
             Some(UINT64) => Value::UInt(self.numbers[index]),
-            Some(PERCENT) => Value::Percent(f64::from_bits(self.numbers[index])),
             Some(TASK) => Value::Task(self.numbers[index]),
             Some(DURATION64) => Value::Duration(crate::ScriptDuration::from_nanos(self.numbers[index] as i64)),
             Some(NODE) => match self.nodes[index].as_ref().expect("live heap node") {
@@ -803,7 +799,7 @@ impl ValueHeap {
         let mut pending = vec![slot];
         while let Some(slot) = pending.pop() {
             match slot.tag() {
-                Some(INT64 | UINT64 | PERCENT | TASK | DURATION64) => work += 1,
+                Some(INT64 | UINT64 | TASK | DURATION64) => work += 1,
                 Some(NODE) => {
                     let node = self.nodes[slot.payload() as usize].as_ref().expect("live node");
                     work += node.work();
@@ -917,11 +913,11 @@ impl ValueHeap {
 
     pub(crate) fn release(&mut self, slot: Slot) {
         if !has_payload(slot) { return; }
-        if matches!(slot.tag(), Some(INT64 | UINT64 | PERCENT | TASK | DURATION64)) { self.live_work -= 1; self.free_numbers.push(slot.payload()); return; }
+        if matches!(slot.tag(), Some(INT64 | UINT64 | TASK | DURATION64)) { self.live_work -= 1; self.free_numbers.push(slot.payload()); return; }
         let mut pending = vec![slot];
         while let Some(slot) = pending.pop() {
             match slot.tag() {
-                Some(INT64 | UINT64 | PERCENT | TASK | DURATION64) => { self.live_work -= 1; self.free_numbers.push(slot.payload()); }
+                Some(INT64 | UINT64 | TASK | DURATION64) => { self.live_work -= 1; self.free_numbers.push(slot.payload()); }
                 Some(NODE) => {
                     let node = self.nodes[slot.payload() as usize].take().expect("uniquely owned heap node");
                     let bytes = node.bytes(self);
@@ -1107,7 +1103,6 @@ pub(crate) fn slot_matches_type(
                     T::Bool => results.push(cur_slot.tag() == Some(4)),
                     T::Int => results.push(matches!(cur_slot.tag(), Some(8 | INT64))),
                     T::UInt => results.push(matches!(cur_slot.tag(), Some(9 | UINT64))),
-                    T::Percent => results.push(cur_slot.tag() == Some(PERCENT)),
                     T::Task => results.push(cur_slot.tag() == Some(TASK)),
                     T::Duration => results.push(matches!(cur_slot.tag(), Some(17 | DURATION64))),
                     T::String => results.push(cur_heap.string(cur_slot).is_some()),

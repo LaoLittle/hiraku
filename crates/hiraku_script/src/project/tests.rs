@@ -491,16 +491,10 @@ fn first_class_modules_and_at_resolution_rules() {
 }
 
 #[test]
-fn overloaded_native_callables_infer_ui_open_props_and_return_types() {
+fn generic_native_callable_infers_ui_open_props_and_return_types() {
     use crate::{FunctionSignature, NativeEffect, ScriptType};
     let mut registry = crate::native::NativeRegistry::<()>::new();
     let ui_node = ScriptType::Named(registry.define_type("UiNode"));
-    let role_sym = registry.define_type("UiRole");
-    let role = ScriptType::Enum {
-        name: role_sym,
-        arguments: vec![],
-        variants: BTreeMap::from([("settings".into(), vec![]), ("title".into(), vec![])]),
-    };
     let r_sym = registry.define_type("__ui_open_R");
     let p_sym = registry.define_type("__ui_open_P");
     let r = ScriptType::TypeParameter(r_sym);
@@ -508,51 +502,9 @@ fn overloaded_native_callables_infer_ui_open_props_and_return_types() {
     let open = registry
         .register_raw_fn("openUi", NativeEffect::Control, |_, _| Ok(crate::Value::Unit))
         .expect("register openUi");
-    // Overload 1: (Fn(Fn(R) -> Unit) -> UiNode) -> R
+    // Single canonical generic signature: <P: Serialize + Deserialize, R>(Fn(P, Fn(R) -> Unit) -> UiNode, P) -> R
     registry
         .set_signature(
-            open,
-            FunctionSignature {
-                receiver: None,
-                parameters: vec![ScriptType::Callable {
-                    receiver: None,
-                    parameters: vec![ScriptType::Callable {
-                        receiver: None,
-                        parameters: vec![r.clone()],
-                        result: Box::new(ScriptType::Unit),
-                    }],
-                    result: Box::new(ui_node.clone()),
-                }],
-                variadic: None,
-                result: r.clone(),
-                auto_bounds: vec![],
-            },
-        )
-        .unwrap();
-    // Overload 2: (Fn(Fn() -> Unit) -> UiNode) -> Unit
-    registry
-        .add_overload(
-            open,
-            FunctionSignature {
-                receiver: None,
-                parameters: vec![ScriptType::Callable {
-                    receiver: None,
-                    parameters: vec![ScriptType::Callable {
-                        receiver: None,
-                        parameters: vec![],
-                        result: Box::new(ScriptType::Unit),
-                    }],
-                    result: Box::new(ui_node.clone()),
-                }],
-                variadic: None,
-                result: ScriptType::Unit,
-                auto_bounds: vec![],
-            },
-        )
-        .unwrap();
-    // Overload 3: <P: Serialize + Deserialize, R>(Fn(P, Fn(R) -> Unit) -> UiNode, P) -> R
-    registry
-        .add_overload(
             open,
             FunctionSignature {
                 receiver: None,
@@ -580,55 +532,41 @@ fn overloaded_native_callables_infer_ui_open_props_and_return_types() {
             },
         )
         .unwrap();
-    // Overload 4: (UiRole) -> Unit
-    registry
-        .add_overload(
-            open,
-            FunctionSignature {
-                receiver: None,
-                parameters: vec![role],
-                variadic: None,
-                result: ScriptType::Unit,
-                auto_bounds: vec![],
-            },
-        )
-        .unwrap();
     let manifest = registry.manifest();
 
-    // Valid calls: R=String, R=Unit (0-arg close), P=ConfirmProps+R=Bool (with struct literal!), and UiRole!
+    // Valid calls: P=Unit+R=String, P=Unit+R=Unit, and P=ConfirmProps+R=Bool (with contextual struct literal!).
     compile_project(
         vec![
             source(
                 "ui/screens.hks",
                 r#"
                 global struct ConfirmProps { title: String, danger: Bool }
-                global fn title(close: Fn(String) -> Unit) -> UiNode { unreachable() }
-                global fn about(close: Fn() -> Unit) -> UiNode { unreachable() }
+                global fn title(props: Unit, close: Fn(String) -> Unit) -> UiNode { unreachable() }
+                global fn about(props: Unit, close: Fn(Unit) -> Unit) -> UiNode { unreachable() }
                 global fn confirm(props: ConfirmProps, close: Fn(Bool) -> Unit) -> UiNode { unreachable() }
                 "#,
             ),
             source(
                 "entry.hks",
                 r#"
-                let action: String = openUi(@ui.screens.title)
-                let _: Unit = openUi(@ui.screens.about)
+                let action: String = openUi(@ui.screens.title, ())
+                let _: Unit = openUi(@ui.screens.about, ())
                 let ok: Bool = openUi(@ui.screens.confirm, .{ title: "Exit?", danger: true })
-                let _: Unit = openUi(.settings)
                 "#,
             ),
         ],
         &manifest,
     )
-    .expect("overloaded UI open infers R and contextual P");
+    .expect("generic UI open infers R and contextual P");
 
     // Wrong return type annotation must fail!
     compile_project(
         vec![
             source(
                 "ui/screens.hks",
-                "global fn title(close: Fn(String) -> Unit) -> UiNode { unreachable() }",
+                "global fn title(props: Unit, close: Fn(String) -> Unit) -> UiNode { unreachable() }",
             ),
-            source("entry.hks", "let action: Int = openUi(@ui.screens.title)"),
+            source("entry.hks", "let action: Int = openUi(@ui.screens.title, ())"),
         ],
         &manifest,
     )
@@ -826,9 +764,10 @@ fn associated_types_coexist_with_same_module_outer_types_without_false_cycles() 
                         local
                     }
                 }
-                extend Worker: Callable<() -> Unit> {
+                extend Worker: Callable<(() -> Unit,)> {
                     type Output = String
-                    global fn call(self, body: () -> Unit) -> Self.Output {
+                    global fn call(self, args: (() -> Unit,)) -> Self.Output {
+                        let (body,) = args
                         let wrapped: Output = Output.{ text: self.label }
                         let err = self.check(.failed("unused"))
                         let tag = when err { .failed(msg) -> msg }
@@ -914,10 +853,10 @@ fn cross_module_protocol_methods_support_dot_calls_and_detect_ambiguity() {
                 global fn step(prefix: String) -> Step {
                     Step.{ prefix: prefix }
                 }
-                extend Step: Callable<() -> String> {
+                extend Step: Callable<(() -> String,)> {
                     type Output = String
-                    global fn call(self, f: () -> String) -> Self.Output {
-                        self.prefix + "=" + f()
+                    global fn call(self, args: (() -> String,)) -> Self.Output {
+                        self.prefix + "=" + args.0()
                     }
                 }
                 "#
@@ -932,7 +871,7 @@ fn cross_module_protocol_methods_support_dot_calls_and_detect_ambiguity() {
                 emit((alice: "hello"))
                 emit(alice.colon("dot-call"))
                 let s = step("task")
-                emit(s.call({ "done" }))
+                emit(s.call(({ "done" },)))
                 "#
                 .into(),
             },

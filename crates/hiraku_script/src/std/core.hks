@@ -79,10 +79,10 @@ protocol Colon<Rhs> {
     fn colon(self, rhs: Rhs) -> Self.Output
 }
 
-/// Operator protocol for calling a value `lhs(arg)` or `lhs { ... }` (e.g. builder trailing blocks).
-protocol Callable<Arg> {
+/// Operator protocol for calling a value `lhs(...)` or `lhs { ... }` (e.g. builder trailing blocks).
+protocol Callable<Args> {
     type Output
-    fn call(self, arg: Arg) -> Self.Output
+    fn call(self, args: Args) -> Self.Output
 }
 
 /// Unary negation operator protocol (`-x`).

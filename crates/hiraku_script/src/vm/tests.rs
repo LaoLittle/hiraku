@@ -60,7 +60,7 @@ fn compile(source: &str, manifest: &BuiltinManifest) -> Bytecode {
 #[test]
 fn bare_interpolated_if_yields_only_the_completed_string() {
     let code = compile(
-        r#"'${if true { "abc" } else { "cd" }}'"#,
+        r#"f'{if true { "abc" } else { "cd" }}'"#,
         &BuiltinManifest::new(Vec::<(String, BuiltinId)>::new()),
     );
     let mut vm = Vm::new(code).unwrap();
@@ -81,8 +81,8 @@ fn if_values_in_interpolation_chains_calls_and_operators_execute_only_the_select
             if flag { "one" } else if ready() { "two" } else { "three" }
         }
         fn echo(text: String) -> String { return if true { text } else { unreachable() } }
-        global let simple = '${if true { "abc" } else { "cd" }}'
-        global let nested = 'pre ${if false { "x" } else if true { if ready() { "y" } else { "z" } } else { "w" }} post'
+        global let simple = f'{if true { "abc" } else { "cd" }}'
+        global let nested = f'pre {if false { "x" } else if true { if ready() { "y" } else { "z" } } else { "w" }} post'
         let x = if false { "a" } else if ready() { choose(false) } else { "b" }
         global let called = echo(if true { x } else { choose(false) })
         global let postfix = (if true { 7 } else if false { 8 } else { 9 }).toString()

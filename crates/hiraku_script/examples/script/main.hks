@@ -7,7 +7,7 @@ enum Foo {
 
 fn test(value: Foo) -> String? {
     when value {
-        .foo(name) -> "foo, ${name}"
+        .foo(name) -> f"foo, {name}"
         .bar -> null
     }
 }
@@ -36,7 +36,7 @@ when result {
 
 var index = 0
 while index < 3 {
-    print("Iteration ${index}")
+    print(f"Iteration {index}")
     index += 1
 }
 
@@ -47,7 +47,7 @@ struct TestFoo {
 protocol Test { fn test(self) -> Unit }
 
 extend TestFoo: Test {
-    fn test(self) { print("name: ${self.name ?: "no way"}") }
+    fn test(self) { print(f"name: {self.name ?: "no way"}") }
 }
 
 extend TestFoo: Colon<String> {
@@ -55,7 +55,7 @@ extend TestFoo: Colon<String> {
 
     fn colon(self, rhs: String) {
         self.test()
-        print("rhs: ${rhs}")
+        print(f"rhs: {rhs}")
     }
 }
 

@@ -786,11 +786,26 @@ impl<'a> Scope<'a> {
                 self.expr(value);
                 self.bind_runtime(name);
             }
+            Stmt::LetTuple {
+                pattern,
+                type_annotation,
+                value,
+                ..
+            } => {
+                if let Some(ty) = type_annotation {
+                    self.ty(ty);
+                }
+                self.expr(value);
+                pattern.for_each_binding(|name, _, _| {
+                    self.bind_runtime(name);
+                });
+            }
             Stmt::Function {
                 name,
                 type_parameters,
                 bounds,
                 witnesses,
+                context_parameters,
                 parameters,
                 return_type,
                 body,
@@ -812,6 +827,12 @@ impl<'a> Scope<'a> {
                         self.ty(ty);
                     }
                     self.ty(&mut witness.result);
+                }
+                for param in context_parameters {
+                    if let Some(ty) = &mut param.ty {
+                        self.ty(ty);
+                    }
+                    self.bind_runtime(&param.name);
                 }
                 self.parameters(parameters);
                 if let Some(ty) = return_type {
@@ -1170,6 +1191,7 @@ impl<'a> Scope<'a> {
             }
             ExprKind::Member { object, .. }
             | ExprKind::SafeMember { object, .. }
+            | ExprKind::TupleIndex { object, .. }
             | ExprKind::UnaryMinus(object)
             | ExprKind::Not(object)
             | ExprKind::NonNull(object) => self.expr(object),

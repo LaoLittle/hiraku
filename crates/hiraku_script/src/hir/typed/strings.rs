@@ -28,7 +28,9 @@ pub fn auto_text_id(source: &str) -> String {
 /// only the result expressions, never a string statement earlier in the arm.
 pub(super) fn has_speaker_literal(expr: &Expr) -> bool {
     match &expr.kind {
-        ExprKind::String { value, .. } => !value.is_empty() && !value.contains("${"),
+        ExprKind::String { value, interpolations, .. } => {
+            !value.is_empty() && interpolations.is_empty()
+        }
         ExprKind::If { then_block, else_block, .. } => std::iter::once(then_block)
             .chain(else_block)
             .filter_map(|block| block.tail_expression())
@@ -62,8 +64,8 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
         self.alloc_expression(HirExprKind::Literal(HirLiteral::Unit), ScriptType::Never, span)
     }
 
-    /// A string literal where a `TextTemplate` is expected. A `${...}` literal
-    /// stays an eagerly interpolated String and is not translatable.
+    /// A string literal where a `TextTemplate` is expected. Format strings
+    /// (`f"..."`) stay eagerly interpolated Strings and are not translatable.
     pub(super) fn lower_text_literal(
         &mut self,
         text: &str,
@@ -71,10 +73,10 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
         interpolations: &[Expr],
         span: Span,
     ) -> &'hir HirExpr<'hir> {
-        if text.contains("${") {
+        if !interpolations.is_empty() {
             if self.require_text_ids {
                 self.error(
-                    "translatable text cannot use `${...}` interpolation; read values with `#env.path` instead",
+                    "translatable text cannot use format string interpolation; read values with `#env.path` instead",
                     span,
                 );
             }
@@ -538,6 +540,21 @@ fn patch_expr<'hir>(
                 member,
                 safe,
                 optional_field,
+            }
+        }
+        HirExprKind::TupleIndex {
+            object,
+            index,
+            safe,
+        } => {
+            let next = patch_expr(arena, object, resolved);
+            if std::ptr::eq(next, object) {
+                return expr;
+            }
+            HirExprKind::TupleIndex {
+                object: next,
+                index,
+                safe,
             }
         }
         HirExprKind::NonNull(inner) => {

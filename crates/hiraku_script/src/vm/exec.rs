@@ -462,6 +462,41 @@ impl Vm {
                     )?;
                     self.write(dst, value)?;
                 }
+                Instruction::TupleIndex {
+                    dst,
+                    object,
+                    index,
+                    safe,
+                } => {
+                    let source = self.read(object)?;
+                    let value = match source {
+                        Value::Null if safe => Value::Optional(None),
+                        Value::Optional(None) if safe => Value::Optional(None),
+                        Value::Optional(Some(inner)) if safe => {
+                            let Value::Tuple(fields) = inner.as_ref() else {
+                                return Err(VmError::TypeMismatch("expected tuple value"));
+                            };
+                            let item = fields
+                                .get(index as usize)
+                                .ok_or(VmError::TypeMismatch("tuple index out of bounds"))?
+                                .clone();
+                            Value::Optional(Some(Box::new(item)))
+                        }
+                        Value::Tuple(fields) => {
+                            let item = fields
+                                .get(index as usize)
+                                .ok_or(VmError::TypeMismatch("tuple index out of bounds"))?
+                                .clone();
+                            if safe {
+                                Value::Optional(Some(Box::new(item)))
+                            } else {
+                                item
+                            }
+                        }
+                        _ => return Err(VmError::TypeMismatch("expected tuple value")),
+                    };
+                    self.write(dst, value)?;
+                }
                 Instruction::SetMember {
                     dst,
                     object,
@@ -1145,7 +1180,6 @@ impl Vm {
             Constant::Int(value) => Value::Int(value),
             Constant::UInt(value) => Value::UInt(value),
             Constant::Duration(value) => Value::Duration(value),
-            Constant::Percent(value) => Value::Percent(value),
             Constant::String(id) => Value::String(self.string(id)?.to_owned()),
             Constant::Module(id) => Value::Module(self.string(id)?.to_owned()),
             Constant::Symbol(symbol) => Value::Symbol(self.symbol(symbol)?.to_string()),

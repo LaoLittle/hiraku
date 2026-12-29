@@ -158,9 +158,14 @@ pub(super) fn resolve(
         }
     }) {
         let Stmt::Function {
+            type_parameters: fn_type_parameters,
             bounds,
             auto_bounds,
             witnesses,
+            context_parameters: fn_context_parameters,
+            parameters: fn_parameters,
+            return_type: fn_return_type,
+            body: fn_body,
             span,
             ..
         } = statement
@@ -170,6 +175,7 @@ pub(super) fn resolve(
         auto_bounds.clear();
         witnesses.clear();
         let mut seen_bounds = BTreeSet::new();
+        let mut assoc_rewrites: BTreeMap<(String, String), Option<String>> = BTreeMap::new();
         for bound in bounds {
             let (name, arguments) = match &bound.protocol.kind {
                 TypeExprKind::Named(name) => (name, &[][..]),
@@ -196,8 +202,12 @@ pub(super) fn resolve(
                 });
                 continue;
             };
-            if !seen_bounds.insert((bound.parameter.clone(), name.clone())) {
-                errors.push(LoweringError { message: "duplicate protocol bound; multiple argument specializations of one bound are not supported yet".into(), span: bound.protocol.span });
+            let protocol_key = canonical_protocol_key(name, arguments);
+            if !seen_bounds.insert((bound.parameter.clone(), protocol_key.clone())) {
+                errors.push(LoweringError {
+                    message: format!("duplicate protocol bound `{protocol_key}` on `{}`", bound.parameter),
+                    span: bound.protocol.span,
+                });
                 continue;
             }
             if type_parameters.len() != arguments.len() {
@@ -217,8 +227,11 @@ pub(super) fn resolve(
                 });
                 continue;
             }
-            if !associated_types.is_empty() || methods.is_empty() {
-                errors.push(LoweringError { message: "associated-type constraints and marker-only protocol bounds are not supported yet".into(), span: bound.protocol.span });
+            if methods.is_empty() {
+                errors.push(LoweringError {
+                    message: "marker-only protocol bounds are not supported yet".into(),
+                    span: bound.protocol.span,
+                });
                 continue;
             }
             let substitutions: BTreeMap<String, TypeExpr> = type_parameters
@@ -237,7 +250,22 @@ pub(super) fn resolve(
                 Ok(context) => context,
                 Err(error) => return Err(vec![error]),
             };
-            context.aliases.extend(substitutions);
+            context.protocol_params.extend(substitutions);
+            for assoc in associated_types {
+                let synth_name = format!("assoc#{}#{}#{}", bound.parameter, protocol_key, assoc);
+                fn_type_parameters.push(synth_name.clone());
+                context.associated.insert(
+                    assoc.clone(),
+                    TypeExpr {
+                        kind: TypeExprKind::Named(synth_name.clone()),
+                        span: bound.protocol.span,
+                    },
+                );
+                assoc_rewrites
+                    .entry((bound.parameter.clone(), assoc.clone()))
+                    .and_modify(|existing| *existing = None)
+                    .or_insert(Some(synth_name));
+            }
             for method in methods {
                 let Stmt::Function {
                     name: method,
@@ -273,6 +301,26 @@ pub(super) fn resolve(
                         .collect(),
                     result: context.resolve(return_type, &mut errors),
                 });
+            }
+        }
+        if !assoc_rewrites.is_empty() {
+            for parameter in fn_context_parameters.iter_mut().chain(fn_parameters.iter_mut()) {
+                if let Some(ty) = &mut parameter.ty {
+                    rewrite_assoc_type(ty, &assoc_rewrites, &mut errors);
+                }
+                if let Some(default) = &mut parameter.default {
+                    rewrite_assoc_expr(default, &assoc_rewrites, &mut errors);
+                }
+            }
+            if let Some(ty) = fn_return_type.as_mut() {
+                rewrite_assoc_type(ty, &assoc_rewrites, &mut errors);
+            }
+            rewrite_assoc_block(fn_body, &assoc_rewrites, &mut errors);
+            for witness in witnesses.iter_mut() {
+                for ty in &mut witness.parameters {
+                    rewrite_assoc_type(ty, &assoc_rewrites, &mut errors);
+                }
+                rewrite_assoc_type(&mut witness.result, &assoc_rewrites, &mut errors);
             }
         }
     }
@@ -357,7 +405,7 @@ pub(super) fn resolve(
             Ok(context) => context,
             Err(error) => return Err(vec![error]),
         };
-        context.aliases.extend(substitutions);
+        context.protocol_params.extend(substitutions);
         let mut associated = BTreeSet::new();
         for member in methods.iter() {
             if let Stmt::TypeAlias {
@@ -497,7 +545,8 @@ pub(super) fn resolve(
                 }
             }
             *return_type = expected;
-            *method_name = format!("protocol#{name}#{method_name}");
+            let protocol_key = canonical_protocol_key(name, arguments);
+            *method_name = format!("protocol#{protocol_key}#{method_name}");
             context.statement(method, &mut errors);
         }
         for requirement in requirements {
@@ -515,6 +564,314 @@ pub(super) fn resolve(
         Ok(result)
     } else {
         Err(errors)
+    }
+}
+
+pub(crate) fn canonical_protocol_key(name: &str, arguments: &[TypeExpr]) -> String {
+    if arguments.is_empty() {
+        return name.to_owned();
+    }
+    let args = arguments
+        .iter()
+        .map(|arg| canonical_type_key(&canonical(arg)))
+        .collect::<Vec<_>>()
+        .join(",");
+    format!("{name}<{args}>")
+}
+
+fn canonical_type_key(ty: &TypeExpr) -> String {
+    match &ty.kind {
+        TypeExprKind::Unit => "()".into(),
+        TypeExprKind::Named(name) if name == "Unit" => "()".into(),
+        TypeExprKind::Named(name) => name.clone(),
+        TypeExprKind::Tuple(items) if items.is_empty() => "()".into(),
+        TypeExprKind::Tuple(items) if items.len() == 1 => {
+            format!("({},)", canonical_type_key(&items[0]))
+        }
+        TypeExprKind::Tuple(items) => {
+            let inner = items
+                .iter()
+                .map(canonical_type_key)
+                .collect::<Vec<_>>()
+                .join(",");
+            format!("({inner})")
+        }
+        TypeExprKind::Union(items) => format!(
+            "({})",
+            items
+                .iter()
+                .map(canonical_type_key)
+                .collect::<Vec<_>>()
+                .join("|")
+        ),
+        TypeExprKind::Function {
+            receiver,
+            parameters,
+            result,
+        } => {
+            let recv = receiver
+                .as_ref()
+                .map_or(String::new(), |r| format!("{}.", canonical_type_key(r)));
+            let params = parameters
+                .iter()
+                .map(canonical_type_key)
+                .collect::<Vec<_>>()
+                .join(",");
+            format!("({recv}({params})->{})", canonical_type_key(result))
+        }
+        TypeExprKind::Member { object, name } => {
+            format!("{}.{name}", canonical_type_key(object))
+        }
+        TypeExprKind::Qualified { owner, protocol } => {
+            format!(
+                "<{} as {}>",
+                canonical_type_key(owner),
+                canonical_type_key(protocol)
+            )
+        }
+        TypeExprKind::Applied { name, arguments } => {
+            let args = arguments
+                .iter()
+                .map(canonical_type_key)
+                .collect::<Vec<_>>()
+                .join(",");
+            format!("{name}<{args}>")
+        }
+        TypeExprKind::Nullable(inner) => format!("{}?", canonical_type_key(inner)),
+        TypeExprKind::List(inner) => format!("[{}]", canonical_type_key(inner)),
+        TypeExprKind::Record(fields) => {
+            let body = fields
+                .iter()
+                .map(|field| format!("{}:{}", field.name, canonical_type_key(&field.ty)))
+                .collect::<Vec<_>>()
+                .join(",");
+            format!("{{{body}}}")
+        }
+    }
+}
+
+fn rewrite_assoc_type(
+    ty: &mut TypeExpr,
+    rewrites: &BTreeMap<(String, String), Option<String>>,
+    errors: &mut Vec<LoweringError>,
+) {
+    if let TypeExprKind::Member { object, name } = &ty.kind
+        && let TypeExprKind::Named(param) = &object.kind
+        && let Some(target) = rewrites.get(&(param.clone(), name.clone()))
+    {
+        match target {
+            Some(synth) => {
+                ty.kind = TypeExprKind::Named(synth.clone());
+            }
+            None => {
+                errors.push(LoweringError {
+                    message: format!(
+                        "ambiguous associated type `{param}.{name}`; multiple protocol bounds on `{param}` declare `{name}`"
+                    ),
+                    span: ty.span,
+                });
+            }
+        }
+        return;
+    }
+    match &mut ty.kind {
+        TypeExprKind::Member { object, .. }
+        | TypeExprKind::Nullable(object)
+        | TypeExprKind::List(object) => rewrite_assoc_type(object, rewrites, errors),
+        TypeExprKind::Qualified { owner, protocol } => {
+            rewrite_assoc_type(owner, rewrites, errors);
+            rewrite_assoc_type(protocol, rewrites, errors);
+        }
+        TypeExprKind::Tuple(items)
+        | TypeExprKind::Union(items)
+        | TypeExprKind::Applied {
+            arguments: items, ..
+        } => {
+            for item in items {
+                rewrite_assoc_type(item, rewrites, errors);
+            }
+        }
+        TypeExprKind::Function {
+            receiver,
+            parameters,
+            result,
+        } => {
+            if let Some(receiver) = receiver {
+                rewrite_assoc_type(receiver, rewrites, errors);
+            }
+            for param in parameters {
+                rewrite_assoc_type(param, rewrites, errors);
+            }
+            rewrite_assoc_type(result, rewrites, errors);
+        }
+        TypeExprKind::Record(fields) => {
+            for field in fields {
+                rewrite_assoc_type(&mut field.ty, rewrites, errors);
+                if let Some(default) = &mut field.default {
+                    rewrite_assoc_expr(default, rewrites, errors);
+                }
+            }
+        }
+        TypeExprKind::Unit | TypeExprKind::Named(_) => {}
+    }
+}
+
+fn rewrite_assoc_block(
+    block: &mut crate::Block,
+    rewrites: &BTreeMap<(String, String), Option<String>>,
+    errors: &mut Vec<LoweringError>,
+) {
+    for stmt in &mut block.statements {
+        rewrite_assoc_stmt(stmt, rewrites, errors);
+    }
+}
+
+fn rewrite_assoc_stmt(
+    stmt: &mut Stmt,
+    rewrites: &BTreeMap<(String, String), Option<String>>,
+    errors: &mut Vec<LoweringError>,
+) {
+    match stmt {
+        Stmt::Let {
+            type_annotation,
+            value,
+            ..
+        }
+        | Stmt::LetTuple {
+            type_annotation,
+            value,
+            ..
+        } => {
+            if let Some(ty) = type_annotation {
+                rewrite_assoc_type(ty, rewrites, errors);
+            }
+            rewrite_assoc_expr(value, rewrites, errors);
+        }
+        Stmt::Global {
+            type_annotation,
+            value,
+            ..
+        } => {
+            if let Some(ty) = type_annotation {
+                rewrite_assoc_type(ty, rewrites, errors);
+            }
+            if let Some(value) = value {
+                rewrite_assoc_expr(value, rewrites, errors);
+            }
+        }
+        Stmt::Assign { target, value, .. } => {
+            rewrite_assoc_expr(target, rewrites, errors);
+            rewrite_assoc_expr(value, rewrites, errors);
+        }
+        Stmt::Return { value: Some(v), .. } | Stmt::Expr(v) => {
+            rewrite_assoc_expr(v, rewrites, errors);
+        }
+        Stmt::While {
+            condition, body, ..
+        } => {
+            rewrite_assoc_expr(condition, rewrites, errors);
+            rewrite_assoc_block(body, rewrites, errors);
+        }
+        _ => {}
+    }
+}
+
+fn rewrite_assoc_expr(
+    expr: &mut crate::Expr,
+    rewrites: &BTreeMap<(String, String), Option<String>>,
+    errors: &mut Vec<LoweringError>,
+) {
+    match &mut expr.kind {
+        crate::ExprKind::Cast { value, ty, .. } => {
+            rewrite_assoc_expr(value, rewrites, errors);
+            rewrite_assoc_type(ty, rewrites, errors);
+        }
+        crate::ExprKind::Call {
+            callee,
+            type_arguments,
+            arguments,
+            trailing_block,
+        } => {
+            rewrite_assoc_expr(callee, rewrites, errors);
+            for ty in type_arguments {
+                rewrite_assoc_type(ty, rewrites, errors);
+            }
+            for arg in arguments {
+                rewrite_assoc_expr(&mut arg.value, rewrites, errors);
+            }
+            if let Some(block) = trailing_block {
+                rewrite_assoc_block(block, rewrites, errors);
+            }
+        }
+        crate::ExprKind::If {
+            condition,
+            then_block,
+            else_block,
+        } => {
+            rewrite_assoc_expr(condition, rewrites, errors);
+            rewrite_assoc_block(then_block, rewrites, errors);
+            if let Some(block) = else_block {
+                rewrite_assoc_block(block, rewrites, errors);
+            }
+        }
+        crate::ExprKind::When { value, arms } => {
+            rewrite_assoc_expr(value, rewrites, errors);
+            for arm in arms {
+                if let crate::WhenPattern::Is { ty } = &mut arm.pattern {
+                    rewrite_assoc_type(ty, rewrites, errors);
+                }
+                rewrite_assoc_block(&mut arm.body, rewrites, errors);
+            }
+        }
+        crate::ExprKind::Lambda { parameters, body } => {
+            for param in parameters {
+                if let Some(ty) = &mut param.ty {
+                    rewrite_assoc_type(ty, rewrites, errors);
+                }
+                if let Some(default) = &mut param.default {
+                    rewrite_assoc_expr(default, rewrites, errors);
+                }
+            }
+            rewrite_assoc_block(body, rewrites, errors);
+        }
+        crate::ExprKind::Block(block) => rewrite_assoc_block(block, rewrites, errors),
+        crate::ExprKind::Tuple(items) | crate::ExprKind::List(items) => {
+            for item in items {
+                rewrite_assoc_expr(item, rewrites, errors);
+            }
+        }
+        crate::ExprKind::StructLiteral(fields) | crate::ExprKind::TypedStructLiteral { fields, .. } => {
+            for field in fields {
+                rewrite_assoc_expr(&mut field.value, rewrites, errors);
+            }
+        }
+        crate::ExprKind::String {
+            interpolations,
+            env,
+            ..
+        } => {
+            for item in interpolations {
+                rewrite_assoc_expr(item, rewrites, errors);
+            }
+            for r in env {
+                rewrite_assoc_expr(&mut r.value, rewrites, errors);
+            }
+        }
+        crate::ExprKind::Member { object, .. }
+        | crate::ExprKind::SafeMember { object, .. }
+        | crate::ExprKind::TupleIndex { object, .. }
+        | crate::ExprKind::UnaryMinus(object)
+        | crate::ExprKind::Not(object)
+        | crate::ExprKind::NonNull(object) => rewrite_assoc_expr(object, rewrites, errors),
+        crate::ExprKind::Elvis {
+            value: left,
+            fallback: right,
+        }
+        | crate::ExprKind::Binary { left, right, .. } => {
+            rewrite_assoc_expr(left, rewrites, errors);
+            rewrite_assoc_expr(right, rewrites, errors);
+        }
+        _ => {}
     }
 }
 

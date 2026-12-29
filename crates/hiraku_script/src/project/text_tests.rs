@@ -158,7 +158,7 @@ fn env_paths_must_name_visible_scalar_fields() {
 fn interpolated_literals_are_strings_and_legacy_at_id_is_rejected() {
     let registry = registry();
     let project = compile_project(
-        vec![source("story.hks", "let n = 1\nnarrate(\"count ${n}\")")],
+        vec![source("story.hks", "let n = 1\nnarrate(f\"count {n}\")")],
         &registry.manifest(),
     )
     .expect("interpolated text compiles");
@@ -177,7 +177,7 @@ fn interpolated_literals_are_strings_and_legacy_at_id_is_rejected() {
 
 #[test]
 fn required_ids_auto_hash_plain_text_and_reject_interpolated_text() {
-    let errors = errors(vec![source("story.hks", "let n = 1\nnarrate(\"count ${n}\")")], true);
+    let errors = errors(vec![source("story.hks", "let n = 1\nnarrate(f\"count {n}\")")], true);
     assert!(errors.iter().any(|error| error.contains("read values with `#env.path`")), "{errors:?}");
     let mut policy = ProjectLinkPolicy::default();
     policy.require_text_ids(true);
@@ -249,7 +249,7 @@ extend String: Colon<TextTemplate> {
 "": "Narration"
 let dyn_speaker: String = "Bob"
 dyn_speaker: "VarLine"
-"${dyn_speaker}": "InterpLine"
+f"{dyn_speaker}": "InterpLine"
 if true { "A" } else { "B" }: "line"
 if false { "C" } else if true { "D" } else { "E" }: if false { "F" } else { "G" }
 "##;
@@ -355,7 +355,7 @@ if false { "C" } else if true { "D" } else { "E" }: if false { "F" } else { "G" 
 }
 
 #[test]
-fn brace_only_string_interpolation_treats_bare_dollar_ident_as_literal_and_respects_escapes() {
+fn ordinary_strings_are_pure_static_literals_and_f_strings_interpolate() {
     let source_code = r###"
 global var out1: String = ""
 global var out2: String = ""
@@ -366,25 +366,27 @@ global var out6: String = ""
 global var out7: String = ""
 global var out8: String = ""
 global var out9: String = ""
+global var out10: String = ""
 let name = "Alice"
 let count = 5
 out1 = "Hello ${name} and $name!"
 out2 = 'Count: ${count} ($count)'
 out3 = """Raw $name ${count + 1}"""
-out4 = "一共${count}个苹果"
+out4 = f"一共{count}个苹果"
 out5 = "$USD.txt"
 out6 = "Price $100"
 out7 = "Escaped \$name and \${count}"
-out8 = "Path \\${name} and ${"inner ${name} $USD"}"
+out8 = f"Path \\{name} and {f"inner {name} $USD"}"
 out9 = "你好$a你好"
+out10 = f"Hello {name} and ${name} and ${{name}}!"
 "###;
-    let program = crate::parse_program(source_code).expect("parse ${expr} interpolations");
+    let program = crate::parse_program(source_code).expect("parse static and format strings");
     let bytecode = crate::compile_with_manifest(
         &program,
         0,
         &crate::BuiltinManifest::new(Vec::<(String, crate::BuiltinId)>::new()),
     )
-    .expect("compile ${expr} interpolations with literal bare $ident");
+    .expect("compile static strings and f-strings");
     let mut vm = crate::Vm::new(bytecode).expect("vm");
     while !matches!(vm.step().expect("step"), Some(crate::VmEvent::Completed(_))) {}
 
@@ -395,28 +397,30 @@ out9 = "你好$a你好"
             "mismatch for {key}"
         );
     };
-    expect_str("out1", "Hello Alice and $name!");
-    expect_str("out2", "Count: 5 ($count)");
-    expect_str("out3", "Raw $name 6");
+    expect_str("out1", "Hello ${name} and $name!");
+    expect_str("out2", "Count: ${count} ($count)");
+    expect_str("out3", "Raw $name ${count + 1}");
     expect_str("out4", "一共5个苹果");
     expect_str("out5", "$USD.txt");
     expect_str("out6", "Price $100");
     expect_str("out7", "Escaped $name and ${count}");
     expect_str("out8", "Path \\Alice and inner Alice $USD");
     expect_str("out9", "你好$a你好");
+    expect_str("out10", "Hello Alice and $Alice and ${name}!");
 
     // HSON literal mode keeps `$name` and `${count}` inert.
-    let hson = crate::hson::parse(r####".{ a: "$name", b: """$count""" }"####).expect("hson");
+    let hson = crate::hson::parse(r####".{ a: "$name", b: """$count""", c: "${count}" }"####).expect("hson");
     let map = hson.as_map().expect("expected map");
     assert_eq!(map.get("a").and_then(|v| v.as_str()), Some("$name"));
     assert_eq!(map.get("b").and_then(|v| v.as_str()), Some("$count"));
+    assert_eq!(map.get("c").and_then(|v| v.as_str()), Some("${count}"));
 
-    // Translatable text policy rejects `${expr}` interpolation while allowing bare
+    // Translatable text policy rejects `f"{expr}"` interpolation while allowing bare
     // `$name` / `$USD` (escaped as `\$` for Typst math delimiter) without needing `\\\$`.
-    let errs = errors(vec![source("story.hks", "let n = 1\nnarrate(\"count ${n}\")")], true);
+    let errs = errors(vec![source("story.hks", "let n = 1\nnarrate(f\"count {n}\")")], true);
     assert!(
         errs.iter().any(|e| e.contains("read values with `#env.path`")),
-        "expected policy error for ${{n}} in TextTemplate: {errs:?}"
+        "expected policy error for f\"count {{n}}\" in TextTemplate: {errs:?}"
     );
     let mut policy = ProjectLinkPolicy::default();
     policy.require_text_ids(true);
@@ -438,12 +442,12 @@ fn conditional_interpolation_resolves_imports_and_branch_locals_in_project_scope
         let .{ label } = @labels
         global let x = "outside"
         fn message(flag: Bool) -> String {
-            '${if flag { let x = label(); x } else { x }}'
+            f'{if flag { let x = label(); x } else { x }}'
         }
         narrate(message(true))
         narrate(message(false))
-        narrate('${if true { "nested ${label()}" } else { x }}')
-        narrate('${if true { /* } ' " */ @labels.label() } // } "
+        narrate(f'{if true { f"nested {label()}" } else { x }}')
+        narrate(f'{if true { /* } ' " */ @labels.label() } // } "
                    else { "unused" }}')
     "#;
     let project = compile_project(

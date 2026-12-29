@@ -137,13 +137,13 @@ fn end_to_end_base_csv_sync_workflow_with_dedup_pinned_edit_unpinned_edit_and_de
     project.write(
         "ui/hud.hks",
         r##"
-            global fn main(close: Fn() -> Unit) -> UiNode {
-                canvas {
+            global fn main(modal: Modal<Unit, Unit>) -> UiNode {
+                box {
                     column {
                         text("你好")
-                        button { text("#id[ui.ok]确定") }.onClick { close() }
+                        button { text("#id[ui.ok]确定") }.onClick { modal.close(()) }
                     }
-                }
+                }.fill()
             }
         "##,
     );
@@ -258,8 +258,8 @@ fn end_to_end_story_and_ui_cross_boundary_conflict_fails_extraction() {
     project.write(
         "ui/panel.hks",
         r##"
-            global fn main(close: Fn() -> Unit) -> UiNode {
-                canvas { button { text("#id[cross.id]界面文本") }.onClick { close() } }
+            global fn main(modal: Modal<Unit, Unit>) -> UiNode {
+                box { button { text("#id[cross.id]界面文本") }.onClick { modal.close(()) } }.fill()
             }
         "##,
     );

@@ -356,6 +356,17 @@ fn find_top_level_decl_span(tree: &SyntaxTree, name: &str, exported_only: bool) 
             Stmt::Let { name: n, span, .. } if n == name && !exported_only => {
                 return Some(ident_span_in_range(tree, *span, name));
             }
+            Stmt::LetTuple { pattern, .. } if !exported_only => {
+                let mut found = None;
+                pattern.for_each_binding(|n, _, bspan| {
+                    if n == name {
+                        found = Some(ident_span_in_range(tree, bspan, name));
+                    }
+                });
+                if let Some(bspan) = found {
+                    return Some(bspan);
+                }
+            }
             Stmt::Struct {
                 name: n,
                 exported,
@@ -586,7 +597,7 @@ fn find_local_decl_span_in_stmts(
     in_extend: bool,
 ) -> Option<Span> {
     // 1. Check enclosing compound statements first (innermost scope wins).
-    if let Some((stmt, (inner, parameters))) = stmts
+    if let Some((stmt, (inner, parameters, context_parameters))) = stmts
         .iter()
         .find_map(|stmt| crate::scope::nested_at(stmt, cursor_offset).map(|n| (stmt, n)))
     {
@@ -596,7 +607,11 @@ fn find_local_decl_span_in_stmts(
         {
             return Some(found);
         }
-        if let Some(param) = parameters.iter().find(|param| param.name == name) {
+        if let Some(param) = parameters
+            .iter()
+            .chain(context_parameters.iter())
+            .find(|param| param.name == name)
+        {
             return Some(ident_span_in_range(tree, param.span, name));
         }
     }
@@ -609,6 +624,15 @@ fn find_local_decl_span_in_stmts(
                 if n == name && span.start <= cursor_offset && !value.span.range().contains(&cursor_offset) =>
             {
                 best_let = Some(ident_span_in_range(tree, *span, name));
+            }
+            Stmt::LetTuple { pattern, span, value, .. }
+                if span.start <= cursor_offset && !value.span.range().contains(&cursor_offset) =>
+            {
+                pattern.for_each_binding(|n, _, bspan| {
+                    if n == name {
+                        best_let = Some(ident_span_in_range(tree, bspan, name));
+                    }
+                });
             }
             Stmt::TypeAlias { name: n, span, .. } if n == name && !in_extend => {
                 return Some(ident_span_in_range(tree, *span, name));
@@ -780,6 +804,36 @@ fn classify_associated_type_target(
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+enum CallTarget {
+    /// Unqualified free function call `foo(...)` (local or destructured import).
+    LocalOrImported {
+        imported_module: Option<String>,
+        name: String,
+    },
+    /// Module-qualified call `@mod.foo(...)` or `alias.foo(...)`.
+    ModuleMember {
+        canonical_module: String,
+        member: String,
+    },
+    /// Method call `obj.foo(...)` with optional inferred receiver type head.
+    MemberMethod {
+        receiver: Option<String>,
+        method: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ResolvedContextParam {
+    def_path: String,
+    def_module: Option<String>,
+    owner_type: Option<String>,
+    callable_name: String,
+    exported: bool,
+    param_name: String,
+    decl_span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum NavTarget {
     /// A canonical module (e.g. `"ch01.adv01"` or `"common.helpers"`).
     Module(String),
@@ -800,8 +854,788 @@ enum NavTarget {
         on_extend_binding_decl: bool,
         assoc_name: String,
     },
+    /// A `@:context(...)` parameter declaration or unshadowed body reference.
+    ContextParam {
+        defining_module: Option<String>,
+        owner_type: Option<String>,
+        callable_name: String,
+        exported: bool,
+        param_name: String,
+        decl_span: Span,
+    },
+    /// A labeled call argument (`callee(label: value)`), used to resolve explicit context overrides.
+    CallArgLabel {
+        callee: CallTarget,
+        label: String,
+    },
     /// A file-local or built-in global symbol (local variable, param, fn/struct/enum/type).
     LocalSymbol(String),
+}
+
+fn raw_module_chain_expr(expr: &Expr) -> Option<String> {
+    match &expr.kind {
+        ExprKind::ModuleRef { anchor, name } => Some(match anchor {
+            hiraku_script::ast::ModuleAnchor::Root => "root".to_string(),
+            hiraku_script::ast::ModuleAnchor::Super => "super".to_string(),
+            hiraku_script::ast::ModuleAnchor::Local => name.clone().unwrap_or_default(),
+        }),
+        ExprKind::ModuleValue(raw) => Some(raw.clone()),
+        ExprKind::Member { object, name } => {
+            let prefix = raw_module_chain_expr(object)?;
+            if prefix.is_empty() {
+                Some(name.clone())
+            } else {
+                Some(format!("{prefix}.{name}"))
+            }
+        }
+        _ => None,
+    }
+}
+
+fn visit_all_calls_in_expr<'a>(
+    expr: &'a Expr,
+    visit: &mut impl FnMut(&'a Expr, &'a [hiraku_script::Argument]),
+) {
+    match &expr.kind {
+        ExprKind::String { .. } => {}
+        ExprKind::Call {
+            callee,
+            arguments,
+            trailing_block,
+            ..
+        } => {
+            visit(callee, arguments);
+            visit_all_calls_in_expr(callee, visit);
+            for arg in arguments {
+                visit_all_calls_in_expr(&arg.value, visit);
+            }
+            if let Some(block) = trailing_block {
+                visit_all_calls_in_stmts(&block.statements, visit);
+            }
+        }
+        ExprKind::If {
+            condition,
+            then_block,
+            else_block,
+        } => {
+            visit_all_calls_in_expr(condition, visit);
+            visit_all_calls_in_stmts(&then_block.statements, visit);
+            if let Some(block) = else_block {
+                visit_all_calls_in_stmts(&block.statements, visit);
+            }
+        }
+        ExprKind::When { value, arms } => {
+            visit_all_calls_in_expr(value, visit);
+            for arm in arms {
+                visit_all_calls_in_stmts(&arm.body.statements, visit);
+            }
+        }
+        ExprKind::Lambda { body, .. } | ExprKind::Block(body) => {
+            visit_all_calls_in_stmts(&body.statements, visit);
+        }
+        ExprKind::Member { object, .. }
+        | ExprKind::SafeMember { object, .. }
+        | ExprKind::TupleIndex { object, .. }
+        | ExprKind::UnaryMinus(object)
+        | ExprKind::Not(object)
+        | ExprKind::NonNull(object)
+        | ExprKind::Cast { value: object, .. } => {
+            visit_all_calls_in_expr(object, visit);
+        }
+        ExprKind::Elvis {
+            value: left,
+            fallback: right,
+        }
+        | ExprKind::Binary { left, right, .. } => {
+            visit_all_calls_in_expr(left, visit);
+            visit_all_calls_in_expr(right, visit);
+        }
+        ExprKind::Tuple(items) | ExprKind::List(items) => {
+            for item in items {
+                visit_all_calls_in_expr(item, visit);
+            }
+        }
+        ExprKind::StructLiteral(fields) | ExprKind::TypedStructLiteral { fields, .. } => {
+            for field in fields {
+                visit_all_calls_in_expr(&field.value, visit);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn visit_all_calls_in_stmts<'a>(
+    stmts: &'a [Stmt],
+    visit: &mut impl FnMut(&'a Expr, &'a [hiraku_script::Argument]),
+) {
+    for stmt in stmts {
+        match stmt {
+            Stmt::Expr(expr)
+            | Stmt::Let { value: expr, .. }
+            | Stmt::LetTuple { value: expr, .. }
+            | Stmt::LetDestructure { value: expr, .. }
+            | Stmt::Return {
+                value: Some(expr), ..
+            }
+            | Stmt::Global {
+                value: Some(expr), ..
+            } => visit_all_calls_in_expr(expr, visit),
+            Stmt::Assign { target, value, .. } => {
+                visit_all_calls_in_expr(target, visit);
+                visit_all_calls_in_expr(value, visit);
+            }
+            Stmt::While {
+                condition, body, ..
+            } => {
+                visit_all_calls_in_expr(condition, visit);
+                visit_all_calls_in_stmts(&body.statements, visit);
+            }
+            Stmt::Function {
+                parameters, body, ..
+            } => {
+                for p in parameters {
+                    if let Some(def) = &p.default {
+                        visit_all_calls_in_expr(def, visit);
+                    }
+                }
+                visit_all_calls_in_stmts(&body.statements, visit);
+            }
+            Stmt::Extend { methods, .. } => {
+                visit_all_calls_in_stmts(methods, visit);
+            }
+            Stmt::Property { getter, setter, .. } => {
+                visit_all_calls_in_stmts(&getter.statements, visit);
+                if let Some((_, setter_body)) = setter {
+                    visit_all_calls_in_stmts(&setter_body.statements, visit);
+                }
+            }
+            Stmt::Struct { ty, .. } => {
+                if let TypeExprKind::Record(fields) = &ty.kind {
+                    for field in fields {
+                        if let Some(def) = &field.default {
+                            visit_all_calls_in_expr(def, visit);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn infer_receiver_hint_from_expr(tree: &SyntaxTree, object: &Expr, byte_offset: usize) -> Option<String> {
+    if let ExprKind::Ident(root) = &object.kind {
+        let mut hint = None;
+        if let Some(ast) = &tree.ast {
+            crate::scope::visible_bindings(&ast.statements, byte_offset, &mut |name, ty, value| {
+                if name == root {
+                    hint = ty
+                        .and_then(type_expr_head_name)
+                        .or_else(|| value.and_then(infer_expr_receiver_hint));
+                }
+            });
+            let smart_casts = crate::scope::smart_casts_at(
+                &ast.statements,
+                tree.source.as_ref(),
+                byte_offset,
+                &|_| None,
+            );
+            if let Some(sc) = smart_casts.get(root)
+                && let Some(narrowed_head) = &sc.head
+            {
+                hint = Some(narrowed_head.clone());
+            }
+        }
+        return Some(hint.unwrap_or_else(|| root.clone()));
+    }
+    infer_expr_receiver_hint(object)
+}
+
+fn infer_call_target(
+    tree: &SyntaxTree,
+    current_module: Option<&str>,
+    bindings: &ModuleBindings,
+    callee: &Expr,
+    byte_offset: usize,
+) -> Option<CallTarget> {
+    match &callee.kind {
+        ExprKind::Ident(name) => Some(CallTarget::LocalOrImported {
+            imported_module: bindings.imported_members.get(name).cloned(),
+            name: name.clone(),
+        }),
+        ExprKind::Member { object, name } => {
+            if let Some(raw) = raw_module_chain_expr(object) {
+                return Some(CallTarget::ModuleMember {
+                    canonical_module: resolve_module_ref(current_module, &raw),
+                    member: name.clone(),
+                });
+            }
+            if let ExprKind::Ident(alias) = &object.kind
+                && let Some(target_mod) = bindings.aliases.get(alias)
+            {
+                return Some(CallTarget::ModuleMember {
+                    canonical_module: target_mod.clone(),
+                    member: name.clone(),
+                });
+            }
+            Some(CallTarget::MemberMethod {
+                receiver: infer_receiver_hint_from_expr(tree, object, byte_offset),
+                method: name.clone(),
+            })
+        }
+        ExprKind::SafeMember { object, name } => Some(CallTarget::MemberMethod {
+            receiver: infer_receiver_hint_from_expr(tree, object, byte_offset),
+            method: name.clone(),
+        }),
+        _ => None,
+    }
+}
+
+fn argument_label_span(tree: &SyntaxTree, arg: &hiraku_script::Argument) -> Option<Span> {
+    let label = arg.label.as_deref()?;
+    let range = Span {
+        start: arg.span.start,
+        end: arg.value.span.start,
+    };
+    Some(ident_span_in_range(tree, range, label))
+}
+
+fn find_call_arg_label_at(
+    tree: &SyntaxTree,
+    current_module: Option<&str>,
+    bindings: &ModuleBindings,
+    tok_span: Span,
+) -> Option<(CallTarget, String)> {
+    let ast = tree.ast.as_ref()?;
+    let mut matched = None;
+    visit_all_calls_in_stmts(&ast.statements, &mut |callee, arguments| {
+        if matched.is_some() {
+            return;
+        }
+        for arg in arguments {
+            if let Some(label) = arg.label.as_deref()
+                && arg.span.start <= tok_span.start
+                && tok_span.end <= arg.value.span.start
+                && argument_label_span(tree, arg) == Some(tok_span)
+                && let Some(target) =
+                    infer_call_target(tree, current_module, bindings, callee, callee.span.start)
+            {
+                matched = Some((target, label.to_string()));
+                return;
+            }
+        }
+    });
+    matched
+}
+
+fn is_call_arg_label_span(tree: &SyntaxTree, tok_span: Span) -> bool {
+    let Some(ast) = tree.ast.as_ref() else {
+        return false;
+    };
+    let mut found = false;
+    visit_all_calls_in_stmts(&ast.statements, &mut |_, arguments| {
+        if found {
+            return;
+        }
+        for arg in arguments {
+            if arg.label.is_some()
+                && arg.span.start <= tok_span.start
+                && tok_span.end <= arg.value.span.start
+                && argument_label_span(tree, arg) == Some(tok_span)
+            {
+                found = true;
+                return;
+            }
+        }
+    });
+    found
+}
+
+fn find_context_param_owner_for_decl(
+    tree: &SyntaxTree,
+    stmts: &[Stmt],
+    owner_type: Option<String>,
+    name: &str,
+    decl_span: Span,
+    cursor_offset: usize,
+) -> Option<(Option<String>, String, bool, bool)> {
+    for stmt in stmts {
+        match stmt {
+            Stmt::Function {
+                name: fn_name,
+                exported,
+                context_parameters,
+                ..
+            } => {
+                for p in context_parameters {
+                    if p.name == name && ident_span_in_range(tree, p.span, name) == decl_span {
+                        let in_type_annotation = p
+                            .ty
+                            .as_ref()
+                            .is_some_and(|ty| ty.span.start <= cursor_offset && cursor_offset <= ty.span.end);
+                        return Some((owner_type, fn_name.clone(), *exported, in_type_annotation));
+                    }
+                }
+            }
+            Stmt::Extend {
+                target, methods, ..
+            } => {
+                if let Some(found) = find_context_param_owner_for_decl(
+                    tree,
+                    methods,
+                    type_expr_head_name(target),
+                    name,
+                    decl_span,
+                    cursor_offset,
+                ) {
+                    return Some(found);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn classify_context_param_target(
+    tree: &SyntaxTree,
+    current_module: Option<&str>,
+    name: &str,
+    tok_span: Span,
+    byte_offset: usize,
+) -> Option<(NavTarget, Span)> {
+    let ast = tree.ast.as_ref()?;
+    let decl_span = local_declaration(tree, name, byte_offset)?;
+    let (owner_type, callable_name, exported, in_type_annotation) =
+        find_context_param_owner_for_decl(tree, &ast.statements, None, name, decl_span, byte_offset)?;
+    if in_type_annotation {
+        return None;
+    }
+    Some((
+        NavTarget::ContextParam {
+            defining_module: current_module.map(str::to_string),
+            owner_type,
+            callable_name,
+            exported,
+            param_name: name.to_string(),
+            decl_span,
+        },
+        tok_span,
+    ))
+}
+
+fn find_context_param_decl_in_tree(
+    tree: &SyntaxTree,
+    owner_type: Option<&str>,
+    callable_name: &str,
+    exported_only: bool,
+    param_name: &str,
+    match_extend: bool,
+) -> Option<(Option<String>, bool, Span)> {
+    let ast = tree.ast.as_ref()?;
+    for stmt in &ast.statements {
+        match stmt {
+            Stmt::Function {
+                name,
+                exported,
+                context_parameters,
+                ..
+            } if !match_extend
+                && owner_type.is_none()
+                && name == callable_name
+                && (!exported_only || *exported) =>
+            {
+                if let Some(p) = context_parameters.iter().find(|p| p.name == param_name) {
+                    return Some((None, *exported, ident_span_in_range(tree, p.span, param_name)));
+                }
+            }
+            Stmt::Extend {
+                target, methods, ..
+            } if match_extend => {
+                let target_head = type_expr_head_name(target);
+                if let Some(wanted_owner) = owner_type
+                    && target_head.as_deref() != Some(wanted_owner)
+                {
+                    continue;
+                }
+                for method in methods {
+                    if let Stmt::Function {
+                        name,
+                        exported,
+                        context_parameters,
+                        ..
+                    } = method
+                        && name == callable_name
+                        && (!exported_only || *exported)
+                        && let Some(p) = context_parameters.iter().find(|p| p.name == param_name)
+                    {
+                        return Some((
+                            target_head,
+                            *exported,
+                            ident_span_in_range(tree, p.span, param_name),
+                        ));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn resolve_context_param_from_call_label(
+    provider: &impl ProjectTreeProvider,
+    current_path: &str,
+    current_tree: &SyntaxTree,
+    current_module: Option<&str>,
+    callee: &CallTarget,
+    label: &str,
+) -> Option<ResolvedContextParam> {
+    match callee {
+        CallTarget::LocalOrImported {
+            imported_module: None,
+            name,
+        } => {
+            let (owner_type, exported, decl_span) =
+                find_context_param_decl_in_tree(current_tree, None, name, false, label, false)?;
+            Some(ResolvedContextParam {
+                def_path: current_path.to_string(),
+                def_module: current_module.map(str::to_string),
+                owner_type,
+                callable_name: name.clone(),
+                exported,
+                param_name: label.to_string(),
+                decl_span,
+            })
+        }
+        CallTarget::LocalOrImported {
+            imported_module: Some(canon_mod),
+            name,
+        }
+        | CallTarget::ModuleMember {
+            canonical_module: canon_mod,
+            member: name,
+        } => {
+            if let Some(target_path) = provider.resolve_module_path(canon_mod) {
+                return with_tree(provider, &target_path, |cmod, target_tree| {
+                    find_context_param_decl_in_tree(target_tree, None, name, false, label, false)
+                        .map(|(owner_type, exported, decl_span)| ResolvedContextParam {
+                            def_path: target_path.clone(),
+                            def_module: cmod
+                                .map(str::to_string)
+                                .or_else(|| Some(canon_mod.clone())),
+                            owner_type,
+                            callable_name: name.clone(),
+                            exported,
+                            param_name: label.to_string(),
+                            decl_span,
+                        })
+                })
+                .flatten();
+            }
+            for bp in provider.resolve_builtin_module_paths(canon_mod) {
+                if let Some((cmod, btree)) = provider.builtin_tree(&bp)
+                    && let Some((owner_type, exported, decl_span)) =
+                        find_context_param_decl_in_tree(btree, None, name, false, label, false)
+                {
+                    return Some(ResolvedContextParam {
+                        def_path: bp,
+                        def_module: cmod.map(str::to_string).or_else(|| Some(canon_mod.clone())),
+                        owner_type,
+                        callable_name: name.clone(),
+                        exported,
+                        param_name: label.to_string(),
+                        decl_span,
+                    });
+                }
+            }
+            None
+        }
+        CallTarget::MemberMethod { receiver, method } => {
+            if let Some(recv) = receiver.as_deref() {
+                if let Some((owner_type, exported, decl_span)) = find_context_param_decl_in_tree(
+                    current_tree,
+                    Some(recv),
+                    method,
+                    false,
+                    label,
+                    true,
+                ) {
+                    return Some(ResolvedContextParam {
+                        def_path: current_path.to_string(),
+                        def_module: current_module.map(str::to_string),
+                        owner_type,
+                        callable_name: method.clone(),
+                        exported,
+                        param_name: label.to_string(),
+                        decl_span,
+                    });
+                }
+                for other_path in provider.all_project_paths() {
+                    if other_path == current_path {
+                        continue;
+                    }
+                    if let Some((_, src)) = provider.module_source(&other_path)
+                        && (!src.contains(method) || !src.contains(label) || !src.contains(recv))
+                    {
+                        continue;
+                    }
+                    if let Some(Some(resolved)) = with_tree(provider, &other_path, |cmod, t| {
+                        find_context_param_decl_in_tree(t, Some(recv), method, true, label, true)
+                            .map(|(owner_type, exported, decl_span)| ResolvedContextParam {
+                                def_path: other_path.clone(),
+                                def_module: cmod.map(str::to_string),
+                                owner_type,
+                                callable_name: method.clone(),
+                                exported,
+                                param_name: label.to_string(),
+                                decl_span,
+                            })
+                    }) {
+                        return Some(resolved);
+                    }
+                }
+            }
+            if let Some((owner_type, exported, decl_span)) =
+                find_context_param_decl_in_tree(current_tree, None, method, false, label, true)
+            {
+                return Some(ResolvedContextParam {
+                    def_path: current_path.to_string(),
+                    def_module: current_module.map(str::to_string),
+                    owner_type,
+                    callable_name: method.clone(),
+                    exported,
+                    param_name: label.to_string(),
+                    decl_span,
+                });
+            }
+            for other_path in provider.all_project_paths() {
+                if other_path == current_path {
+                    continue;
+                }
+                if let Some((_, src)) = provider.module_source(&other_path)
+                    && (!src.contains(method) || !src.contains(label))
+                {
+                    continue;
+                }
+                if let Some(Some(resolved)) = with_tree(provider, &other_path, |cmod, t| {
+                    find_context_param_decl_in_tree(t, None, method, true, label, true).map(
+                        |(owner_type, exported, decl_span)| ResolvedContextParam {
+                            def_path: other_path.clone(),
+                            def_module: cmod.map(str::to_string),
+                            owner_type,
+                            callable_name: method.clone(),
+                            exported,
+                            param_name: label.to_string(),
+                            decl_span,
+                        },
+                    )
+                }) {
+                    return Some(resolved);
+                }
+            }
+            for bp in provider.builtin_paths() {
+                if let Some((cmod, btree)) = provider.builtin_tree(&bp)
+                    && let Some((owner_type, exported, decl_span)) = find_context_param_decl_in_tree(
+                        btree,
+                        receiver.as_deref(),
+                        method,
+                        false,
+                        label,
+                        true,
+                    )
+                {
+                    return Some(ResolvedContextParam {
+                        def_path: bp,
+                        def_module: cmod.map(str::to_string),
+                        owner_type,
+                        callable_name: method.clone(),
+                        exported,
+                        param_name: label.to_string(),
+                        decl_span,
+                    });
+                }
+            }
+            None
+        }
+    }
+}
+
+fn call_matches_context_param(
+    path: &str,
+    target: &CallTarget,
+    resolved: &ResolvedContextParam,
+) -> bool {
+    if resolved.owner_type.is_none() {
+        match target {
+            CallTarget::LocalOrImported {
+                imported_module: None,
+                name,
+            } => name == &resolved.callable_name && path == resolved.def_path,
+            CallTarget::LocalOrImported {
+                imported_module: Some(canon_mod),
+                name,
+            }
+            | CallTarget::ModuleMember {
+                canonical_module: canon_mod,
+                member: name,
+            } => {
+                name == &resolved.callable_name
+                    && resolved
+                        .def_module
+                        .as_deref()
+                        .is_some_and(|dm| same_module_name(canon_mod, dm))
+            }
+            CallTarget::MemberMethod { .. } => false,
+        }
+    } else {
+        match target {
+            CallTarget::MemberMethod { receiver, method } => {
+                method == &resolved.callable_name
+                    && (path == resolved.def_path || resolved.exported)
+                    && (receiver.is_none() || receiver.as_deref() == resolved.owner_type.as_deref())
+            }
+            _ => false,
+        }
+    }
+}
+
+fn collect_context_override_labels_in_tree(
+    path: &str,
+    tree: &SyntaxTree,
+    current_module: Option<&str>,
+    resolved: &ResolvedContextParam,
+    out: &mut Vec<NavigationLocation>,
+) {
+    let source = tree.source.as_ref();
+    if !source.contains(&resolved.param_name) || !source.contains(&resolved.callable_name) {
+        return;
+    }
+    let nt = non_trivia_tokens(tree);
+    let bindings = collect_module_bindings(source, &nt, current_module);
+    if let Some(ast) = tree.ast.as_ref() {
+        visit_all_calls_in_stmts(&ast.statements, &mut |callee, arguments| {
+            let mut matched_spans = Vec::new();
+            for arg in arguments {
+                if arg.label.as_deref() == Some(resolved.param_name.as_str())
+                    && let Some(label_span) = argument_label_span(tree, arg)
+                {
+                    matched_spans.push(label_span);
+                }
+            }
+            if matched_spans.is_empty() {
+                return;
+            }
+            if let Some(target) =
+                infer_call_target(tree, current_module, &bindings, callee, callee.span.start)
+                && call_matches_context_param(path, &target, resolved)
+            {
+                for span in matched_spans {
+                    out.push(location_from_span(path, source, span));
+                }
+            }
+        });
+    }
+
+    // Also inspect calls inside `f"{...}"` interpolations.
+    let mut pending: Vec<Span> = tree
+        .tokens
+        .iter()
+        .filter(|t| matches!(t.kind, TokenKind::Literal { .. }))
+        .map(|t| t.span)
+        .collect();
+    while let Some(lit_span) = pending.pop() {
+        for interp in crate::strings::scan_string_interpolations(source, lit_span) {
+            let frag_src = &source[interp.inner_start..interp.inner_end];
+            if !frag_src.contains(&resolved.param_name) || !frag_src.contains(&resolved.callable_name) {
+                continue;
+            }
+            let frag_tree = SyntaxTree::parse(frag_src);
+            if let Some(frag_ast) = frag_tree.ast.as_ref() {
+                visit_all_calls_in_stmts(&frag_ast.statements, &mut |callee, arguments| {
+                    let mut matched_spans = Vec::new();
+                    for arg in arguments {
+                        if arg.label.as_deref() == Some(resolved.param_name.as_str())
+                            && let Some(label_span) = argument_label_span(&frag_tree, arg)
+                        {
+                            matched_spans.push(Span {
+                                start: interp.inner_start + label_span.start,
+                                end: interp.inner_start + label_span.end,
+                            });
+                        }
+                    }
+                    if matched_spans.is_empty() {
+                        return;
+                    }
+                    if let Some(target) = infer_call_target(
+                        &frag_tree,
+                        current_module,
+                        &bindings,
+                        callee,
+                        callee.span.start,
+                    ) && call_matches_context_param(path, &target, resolved)
+                    {
+                        for span in matched_spans {
+                            out.push(location_from_span(path, source, span));
+                        }
+                    }
+                });
+            }
+        }
+    }
+}
+
+fn collect_context_param_body_refs(
+    def_path: &str,
+    def_tree: &SyntaxTree,
+    resolved: &ResolvedContextParam,
+    out: &mut Vec<NavigationLocation>,
+) {
+    let source = def_tree.source.as_ref();
+    let interpolations = interpolation_tokens(def_tree);
+    let mut nt = non_trivia_tokens(def_tree);
+    if !interpolations.is_empty() {
+        nt.extend(&interpolations);
+        nt.sort_by_key(|token| token.span.start);
+    }
+    let Some(ast) = def_tree.ast.as_ref() else {
+        return;
+    };
+    for (i, tok) in nt.iter().enumerate() {
+        if tok.kind != TokenKind::Ident
+            || &source[tok.span.start..tok.span.end] != resolved.param_name
+        {
+            continue;
+        }
+        if at_module_chain_at(source, &nt, i).is_some() {
+            continue;
+        }
+        let prev_is_dot = i
+            .checked_sub(1)
+            .is_some_and(|p| nt[p].kind == TokenKind::Dot);
+        if prev_is_dot {
+            continue;
+        }
+        if is_call_arg_label_span(def_tree, tok.span) {
+            continue;
+        }
+        if local_declaration(def_tree, &resolved.param_name, tok.span.start)
+            == Some(resolved.decl_span)
+        {
+            if let Some((_, _, _, in_type_annotation)) = find_context_param_owner_for_decl(
+                def_tree,
+                &ast.statements,
+                None,
+                &resolved.param_name,
+                resolved.decl_span,
+                tok.span.start,
+            ) && in_type_annotation
+            {
+                continue;
+            }
+            out.push(location_from_span(def_path, source, tok.span));
+        }
+    }
 }
 
 fn classify_target(
@@ -921,6 +1755,19 @@ fn classify_target(
         return Some(assoc_target);
     }
 
+    // 3b. Explicit call argument label (`current(theme: 1)`).
+    if let Some((callee, label)) = find_call_arg_label_at(tree, current_module, &bindings, tok.span)
+    {
+        return Some((NavTarget::CallArgLabel { callee, label }, tok.span));
+    }
+
+    // 3c. `@:context(...)` parameter declaration or unshadowed body reference.
+    if let Some(ctx_target) =
+        classify_context_param_target(tree, current_module, name, tok.span, byte_offset)
+    {
+        return Some(ctx_target);
+    }
+
     // 4. Module alias identifier (`let alias = @mod` or `alias.foo()`)
     if let Some(target_mod) = bindings.aliases.get(name) {
         return Some((NavTarget::Module(target_mod.clone()), tok.span));
@@ -1002,6 +1849,8 @@ pub(crate) fn symbol_name_at(
         NavTarget::ModuleMember { member, .. } => member,
         NavTarget::MemberMethod { method, .. } => method,
         NavTarget::AssociatedType { assoc_name, .. } => assoc_name,
+        NavTarget::ContextParam { param_name, .. } => param_name,
+        NavTarget::CallArgLabel { label, .. } => label,
         NavTarget::LocalSymbol(name) => name,
     })
 }
@@ -1282,6 +2131,46 @@ pub(crate) fn goto_definition(
             }
             None
         }
+        NavTarget::ContextParam { decl_span, .. } => {
+            if decl_span == origin_span {
+                return None;
+            }
+            Some(location_from_span(path, original.source.as_ref(), decl_span))
+        }
+        NavTarget::CallArgLabel { callee, label } => {
+            let resolved = resolve_context_param_from_call_label(
+                provider,
+                path,
+                tree,
+                current_module,
+                &callee,
+                &label,
+            )?;
+            if resolved.def_path == path {
+                if resolved.decl_span == origin_span {
+                    return None;
+                }
+                return Some(location_from_span(
+                    path,
+                    original.source.as_ref(),
+                    resolved.decl_span,
+                ));
+            }
+            if let Some((_, btree)) = provider.builtin_tree(&resolved.def_path) {
+                return Some(location_from_span(
+                    &resolved.def_path,
+                    btree.source.as_ref(),
+                    resolved.decl_span,
+                ));
+            }
+            with_tree(provider, &resolved.def_path, |_, def_tree| {
+                location_from_span(
+                    &resolved.def_path,
+                    def_tree.source.as_ref(),
+                    resolved.decl_span,
+                )
+            })
+        }
         NavTarget::LocalSymbol(name) => {
             if let Some(ast) = tree.ast.as_ref() {
                 if let Some(decl_span) =
@@ -1517,6 +2406,7 @@ fn collect_refs_in_tree(
                 }
             }
         }
+        NavTarget::ContextParam { .. } | NavTarget::CallArgLabel { .. } => {}
         NavTarget::LocalSymbol(name) => {
             for (i, tok) in nt.iter().enumerate() {
                 if tok.kind != TokenKind::Ident || &source[tok.span.start..tok.span.end] != name {
@@ -1528,7 +2418,7 @@ fn collect_refs_in_tree(
                 let prev_is_dot = i
                     .checked_sub(1)
                     .is_some_and(|p| nt[p].kind == TokenKind::Dot);
-                if !prev_is_dot {
+                if !prev_is_dot && !is_call_arg_label_span(tree, tok.span) {
                     out.push(location_from_span(path, source, tok.span));
                 }
             }
@@ -1566,6 +2456,101 @@ pub(crate) fn find_references(
     match &target {
         NavTarget::AssociatedType { .. } => {
             collect_refs_in_tree(path, tree, current_module, &target, &mut out);
+        }
+        NavTarget::ContextParam {
+            defining_module,
+            owner_type,
+            callable_name,
+            exported,
+            param_name,
+            decl_span,
+        } => {
+            let resolved = ResolvedContextParam {
+                def_path: path.to_string(),
+                def_module: defining_module.clone(),
+                owner_type: owner_type.clone(),
+                callable_name: callable_name.clone(),
+                exported: *exported,
+                param_name: param_name.clone(),
+                decl_span: *decl_span,
+            };
+            collect_context_param_body_refs(path, tree, &resolved, &mut out);
+            collect_context_override_labels_in_tree(path, tree, current_module, &resolved, &mut out);
+            if resolved.exported {
+                for p in provider.all_project_paths() {
+                    if p == path {
+                        continue;
+                    }
+                    if provider.open_tree(&p).is_none()
+                        && let Some((_, src)) = provider.module_source(&p)
+                        && (!src.contains(&resolved.param_name)
+                            || !src.contains(&resolved.callable_name))
+                    {
+                        continue;
+                    }
+                    with_tree(provider, &p, |cmod, t| {
+                        collect_context_override_labels_in_tree(&p, t, cmod, &resolved, &mut out);
+                    });
+                }
+            }
+        }
+        NavTarget::CallArgLabel { callee, label } => {
+            let active_tree = projection.as_ref().unwrap_or(tree);
+            let Some(resolved) = resolve_context_param_from_call_label(
+                provider,
+                path,
+                active_tree,
+                current_module,
+                callee,
+                label,
+            ) else {
+                return Vec::new();
+            };
+            if resolved.def_path == path {
+                collect_context_param_body_refs(path, tree, &resolved, &mut out);
+                collect_context_override_labels_in_tree(
+                    path,
+                    tree,
+                    current_module,
+                    &resolved,
+                    &mut out,
+                );
+            } else {
+                with_tree(provider, &resolved.def_path, |cmod, def_tree| {
+                    collect_context_param_body_refs(&resolved.def_path, def_tree, &resolved, &mut out);
+                    collect_context_override_labels_in_tree(
+                        &resolved.def_path,
+                        def_tree,
+                        cmod,
+                        &resolved,
+                        &mut out,
+                    );
+                });
+                collect_context_override_labels_in_tree(
+                    path,
+                    tree,
+                    current_module,
+                    &resolved,
+                    &mut out,
+                );
+            }
+            if resolved.exported {
+                for p in provider.all_project_paths() {
+                    if p == path || p == resolved.def_path {
+                        continue;
+                    }
+                    if provider.open_tree(&p).is_none()
+                        && let Some((_, src)) = provider.module_source(&p)
+                        && (!src.contains(&resolved.param_name)
+                            || !src.contains(&resolved.callable_name))
+                    {
+                        continue;
+                    }
+                    with_tree(provider, &p, |cmod, t| {
+                        collect_context_override_labels_in_tree(&p, t, cmod, &resolved, &mut out);
+                    });
+                }
+            }
         }
         NavTarget::LocalSymbol(name) => {
             collect_refs_in_tree(path, tree, current_module, &target, &mut out);
@@ -1647,6 +2632,20 @@ pub(crate) fn rename_symbol(
         } => {
             let target_path = provider.resolve_module_path(canonical_module)?;
             if is_builtin_uri(&target_path) {
+                return None;
+            }
+        }
+        NavTarget::ContextParam { .. } => {}
+        NavTarget::CallArgLabel { callee, label } => {
+            let resolved = resolve_context_param_from_call_label(
+                provider,
+                path,
+                active_tree,
+                current_module,
+                callee,
+                label,
+            )?;
+            if is_builtin_uri(&resolved.def_path) {
                 return None;
             }
         }

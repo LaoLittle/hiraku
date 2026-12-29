@@ -823,13 +823,13 @@ mod tests {
                 struct TestFoo { name: String? }
                 protocol Test { fn test(self) -> Unit }
                 extend TestFoo: Test {
-                    fn test(self) { print("name: ${self.name ?: "no way"}") }
+                    fn test(self) { print(f"name: {self.name ?: "no way"}") }
                 }
                 extend TestFoo: Colon<String> {
                     type Output = Unit
                     fn colon(self, rhs: String) {
                         self.test()
-                        print("rhs: ${rhs}")
+                        print(f"rhs: {rhs}")
                     }
                 }
                 fn what<T: Test>(t: T) { t.test() }

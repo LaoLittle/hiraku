@@ -107,25 +107,24 @@ pub(crate) fn compute_inlay_hints(
     let (referenced_modules, imported_members) =
         collect_file_module_imports(orig_source, &orig_nt, canonical_module);
 
-    let mut tuple_destructures: BTreeMap<String, Vec<(String, Span)>> = BTreeMap::new();
     let mut index_ops: BTreeMap<usize, IndexOpSite> = BTreeMap::new();
     let mut recovered_paren_lambdas: BTreeSet<usize> = BTreeSet::new();
-    let mut percent_literals: BTreeSet<usize> = BTreeSet::new();
     let recovered_holder: Option<SyntaxTree>;
 
-    let active_tree: &SyntaxTree = if tree.ast.is_some() {
+    let active_tree: &SyntaxTree = if tree.ast.is_some()
+        && !has_same_line_subscript(orig_source, &orig_nt)
+    {
         tree
     } else {
         recovered_holder = recover_same_offset_tree(
             orig_source,
             &orig_nt,
-            &mut tuple_destructures,
             &mut index_ops,
             &mut recovered_paren_lambdas,
-            &mut percent_literals,
         );
         match recovered_holder.as_ref() {
             Some(rt) if rt.ast.is_some() => rt,
+            _ if tree.ast.is_some() => tree,
             _ => return Vec::new(),
         }
     };
@@ -156,10 +155,8 @@ pub(crate) fn compute_inlay_hints(
         current_module: canonical_module,
         catalog: &catalog,
         imported_members: &imported_members,
-        tuple_destructures: &tuple_destructures,
         index_ops: &index_ops,
         recovered_paren_lambdas: &recovered_paren_lambdas,
-        percent_literals: &percent_literals,
         config,
         base_offset: 0,
         spellable_cache: BTreeMap::new(),
@@ -337,72 +334,35 @@ const NON_EXPR_END_KEYWORDS: &[&str] = &[
     "let", "protocol", "return", "struct", "type", "var", "when", "while",
 ];
 
+fn has_same_line_subscript(source: &str, nt: &[&SyntaxToken]) -> bool {
+    nt.windows(2).any(|w| {
+        w[1].kind == TokenKind::OpenBracket
+            && match w[0].kind {
+                TokenKind::CloseParen | TokenKind::CloseBracket => true,
+                TokenKind::Ident => !NON_EXPR_END_KEYWORDS
+                    .contains(&&source[w[0].span.start..w[0].span.end]),
+                _ => false,
+            }
+            && !source[w[0].span.end..w[1].span.start].contains('\n')
+    })
+}
+
 /// Produces a 1-to-1 same-UTF8-byte-length [`SyntaxTree`] recovering:
-/// 1. Tuple destructuring `let (a, b) = expr` / `var (a, b) = expr`
-/// 2. Postfix subscript indexing `list[i]`
-/// 3. Parenthesized arrow lambdas `(x) -> { ... }`
-/// 4. Unfinished lines with syntax errors while typing in the editor
+/// 1. Postfix subscript indexing `list[i]`
+/// 2. Parenthesized arrow lambdas `(x) -> { ... }`
+/// 3. Unfinished lines with syntax errors while typing in the editor
 fn recover_same_offset_tree(
     source: &str,
     nt: &[&SyntaxToken],
-    tuple_destructures: &mut BTreeMap<String, Vec<(String, Span)>>,
     index_ops: &mut BTreeMap<usize, IndexOpSite>,
     recovered_paren_lambdas: &mut BTreeSet<usize>,
-    percent_literals: &mut BTreeSet<usize>,
 ) -> Option<SyntaxTree> {
     let mut bytes = source.as_bytes().to_vec();
-    let mut td_counter = 0usize;
     let mut idx_counter = 0usize;
 
     let mut i = 0usize;
     while i < nt.len() {
-        // 1. Tuple destructuring: `let (a, b) = ...` or `var (a, b) = ...`
-        if nt[i].kind == TokenKind::Ident
-            && matches!(&source[nt[i].span.start..nt[i].span.end], "let" | "var")
-            && i + 4 < nt.len()
-            && nt[i + 1].kind == TokenKind::OpenParen
-        {
-            let mut k = i + 2;
-            let mut bindings = Vec::new();
-            let mut valid = true;
-            while k < nt.len() && nt[k].kind != TokenKind::CloseParen {
-                if nt[k].kind != TokenKind::Ident {
-                    valid = false;
-                    break;
-                }
-                let bname = source[nt[k].span.start..nt[k].span.end].to_string();
-                bindings.push((bname, nt[k].span));
-                k += 1;
-                if k < nt.len() && nt[k].kind == TokenKind::Comma {
-                    k += 1;
-                } else {
-                    break;
-                }
-            }
-            if valid
-                && !bindings.is_empty()
-                && k + 1 < nt.len()
-                && nt[k].kind == TokenKind::CloseParen
-                && nt[k + 1].kind == TokenKind::Eq
-                && !nt
-                    .get(k + 2)
-                    .is_some_and(|n2| n2.kind == TokenKind::Eq && n2.span.start == nt[k + 1].span.end)
-            {
-                let pat_start = nt[i + 1].span.start;
-                let pat_end = nt[k].span.end;
-                if !source[pat_start..pat_end].contains('\n')
-                    && let Some(dummy) = pad_ascii_ident("_td", td_counter, pat_end - pat_start)
-                {
-                    td_counter += 1;
-                    bytes[pat_start..pat_end].copy_from_slice(dummy.as_bytes());
-                    tuple_destructures.insert(dummy, bindings);
-                    i = k + 2;
-                    continue;
-                }
-            }
-        }
-
-        // 2. Postfix subscript indexing: `<expr>[<index_expr>]` on the same line
+        // 1. Postfix subscript indexing: `<expr>[<index_expr>]` on the same line
         if nt[i].kind == TokenKind::OpenBracket && i > 0 {
             let prev = nt[i - 1];
             let prev_is_expr_tail = match prev.kind {
@@ -469,40 +429,7 @@ fn recover_same_offset_tree(
             }
         }
 
-        // 2b. Tight percentage literal `<number>%` at end of expression (`50%`, `12.5%`)
-        if matches!(
-            nt[i].kind,
-            TokenKind::Literal {
-                kind: LiteralKind::Int { .. } | LiteralKind::Float { .. },
-                ..
-            }
-        ) && i + 1 < nt.len()
-            && nt[i + 1].kind == TokenKind::Percent
-            && nt[i].span.end == nt[i + 1].span.start
-        {
-            let at_expr_boundary = match nt.get(i + 2) {
-                None => true,
-                Some(after) => {
-                    source[nt[i + 1].span.end..after.span.start].contains('\n')
-                        || matches!(
-                            after.kind,
-                            TokenKind::Comma
-                                | TokenKind::CloseParen
-                                | TokenKind::CloseBracket
-                                | TokenKind::CloseBrace
-                                | TokenKind::Semi
-                        )
-                }
-            };
-            if at_expr_boundary {
-                bytes[nt[i + 1].span.start] = b' ';
-                percent_literals.insert(nt[i].span.start);
-                i += 2;
-                continue;
-            }
-        }
-
-        // 3. Parenthesized arrow lambda `(x) -> { ... }` ONLY in expression-start position
+        // 2. Parenthesized arrow lambda `(x) -> { ... }` ONLY in expression-start position
         //    (never after `.variant(x) ->` or `fn foo(x) ->` or `: (T) ->`!)
         if nt[i].kind == TokenKind::OpenParen {
             let in_expr_start = if i == 0 {

@@ -97,14 +97,7 @@ impl Serialize for Value {
                 };
                 serialize_newtype(serializer, index, name, value)
             }
-            Value::Number(value) | Value::Percent(value) => {
-                let (index, name) = if matches!(self, Value::Number(_)) {
-                    (9, "Number")
-                } else {
-                    (10, "Percent")
-                };
-                serialize_newtype(serializer, index, name, value)
-            }
+            Value::Number(value) => serialize_newtype(serializer, 9, "Number", value),
             Value::Duration(value) => serialize_newtype(serializer, 11, "Duration", value),
             Value::String(value)
             | Value::Symbol(value)

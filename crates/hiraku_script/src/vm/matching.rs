@@ -55,7 +55,7 @@ pub(super) fn argument_matches(value: &Value, ty: &T, heap: &crate::ObjectHeap) 
                 }
                 let children: Vec<(Value, &T)> = match (ty, value) {
                     (T::Unit, Value::Unit) | (T::Ellipsis, Value::Ellipsis) | (T::Bool, Value::Bool(_))
-                    | (T::Float, Value::Number(_)) | (T::Duration, Value::Duration(_)) | (T::Percent, Value::Percent(_))
+                    | (T::Float, Value::Number(_)) | (T::Duration, Value::Duration(_))
                     | (T::String, Value::String(_)) | (T::TextTemplate, Value::TextTemplate(_) | Value::String(_))
                     | (T::Symbol, Value::Symbol(_)) | (T::Selector, Value::Selector(_)) | (T::Module, Value::Module(_)) | (T::Task, Value::Task(_))
                     | (T::Tuple, Value::Tuple(_)) | (T::Int, Value::Int(_)) | (T::UInt, Value::UInt(_))

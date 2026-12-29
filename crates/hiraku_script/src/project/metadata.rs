@@ -267,7 +267,8 @@ impl Budget {
                 }
                 crate::ExprKind::UnaryMinus(inner)
                 | crate::ExprKind::Not(inner)
-                | crate::ExprKind::NonNull(inner) => {
+                | crate::ExprKind::NonNull(inner)
+                | crate::ExprKind::TupleIndex { object: inner, .. } => {
                     self.charge(0, size_of::<crate::Expr>())?;
                     pending.push(inner);
                 }

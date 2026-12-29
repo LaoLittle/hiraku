@@ -1,8 +1,8 @@
 //! Pure HirakuScript string-literal analysis:
-//! - `${...}` interpolation scanning and same-offset virtual source projection for completion/hover
+//! - `f"..."` / `f'...'` / `f"""..."""` `{...}` interpolation scanning and same-offset virtual source projection for completion/hover
 //! - `TextTemplate` literal span discovery (without any knowledge of embedded markup syntax)
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 
 use hiraku_script::{
     BinaryOp, Expr, ExprKind, Stmt, TypeExpr, TypeExprKind,
@@ -37,22 +37,20 @@ pub struct TextTemplateSpan {
 /// String interpolation form.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum InterpolationKind {
-    /// `${expr}` inside an ordinary `"..."` / `'...'` / `"""..."""` string.
-    Braced,
     /// `{expr}` or `{expr:spec}` inside an `f"..."` / `f'...'` / `f"""..."""` format string.
     Format,
 }
 
-/// Byte spans of a `${...}` or format-string `{...}` interpolation inside a HirakuScript
-/// string literal.
+/// Byte spans of a format-string `{...}` interpolation inside a HirakuScript
+/// `f"..."` / `f'...'` / `f"""..."""` string literal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InterpolationSpan {
     pub kind: InterpolationKind,
-    /// Start byte of `${` (or `{` for format strings) in document coordinates.
+    /// Start byte of `{` in document coordinates.
     pub open_start: usize,
-    /// Start byte of the inner expression (`open_start + 2` for `${`, `+ 1` for `{`).
+    /// Start byte of the inner expression (`open_start + 1`).
     pub inner_start: usize,
-    /// End byte of the inner expression (before `}`, or before `:spec` in format strings).
+    /// End byte of the inner expression (before `}` or before `:spec`).
     pub inner_end: usize,
     /// End byte after closing `}` if terminated, otherwise equal to `inner_end`.
     pub close_end: usize,
@@ -101,112 +99,53 @@ pub fn string_literal_parts(
     }
 }
 
-/// Scans top-level `${...}` interpolations inside a `"..."`, `'...'`, or `"""..."""` string token.
+/// Scans top-level `{...}` interpolations inside an `f"..."`, `f'...'`, or `f"""..."""`
+/// format string token.
 ///
-/// Correctly handles backslash escapes (except in raw `"""..."""`), nested `{ ... }` braces,
-/// nested string literals inside `${...}`, and unclosed `${...` while the user is actively typing.
+/// Ordinary `"..."`, `'...'`, and `"""..."""` string literals are pure static literals in 0.5.0+
+/// and always return an empty vector.
 pub fn scan_string_interpolations(source: &str, literal_span: Span) -> Vec<InterpolationSpan> {
-    let Some(slice) = source.get(literal_span.start..literal_span.end) else {
+    let Some((content, raw)) = format_string_content(source, literal_span) else {
         return Vec::new();
     };
-    if let Some((content, raw)) = format_string_content(source, literal_span) {
-        let base = content.start;
-        let slice = &source[content.range()];
-        return lenient_format_parts(slice, raw)
-            .into_iter()
-            .filter_map(|part| match part {
-                LenientFormatPart::Expr {
-                    range,
-                    expr,
-                    terminated,
-                    ..
-                } => Some(InterpolationSpan {
+    let base = content.start;
+    let slice = &source[content.range()];
+    lenient_format_parts(slice, raw)
+        .into_iter()
+        .filter_map(|part| match part {
+            LenientFormatPart::Expr {
+                range,
+                expr,
+                terminated,
+                ..
+            } => Some(InterpolationSpan {
+                kind: InterpolationKind::Format,
+                open_start: base + range.start,
+                inner_start: base + expr.start,
+                inner_end: base + expr.end,
+                close_end: base + range.end,
+                terminated,
+            }),
+            // Auto-paired empty `{}` / `{ }` while typing inside `f"Hi {|}"`: expose the
+            // interior slot for completion while keeping `{}` classified as `Error` for highlighting.
+            LenientFormatPart::Error(range)
+                if range.end >= range.start + 2
+                    && slice.as_bytes().get(range.start) == Some(&b'{')
+                    && slice.as_bytes().get(range.end - 1) == Some(&b'}')
+                    && slice[range.start + 1..range.end - 1].trim().is_empty() =>
+            {
+                Some(InterpolationSpan {
                     kind: InterpolationKind::Format,
                     open_start: base + range.start,
-                    inner_start: base + expr.start,
-                    inner_end: base + expr.end,
+                    inner_start: base + range.start + 1,
+                    inner_end: base + range.end - 1,
                     close_end: base + range.end,
-                    terminated,
-                }),
-                // Auto-paired empty `{}` / `{ }` while typing inside `f"Hi {|}"`: expose the
-                // interior slot for completion while keeping `{}` classified as `Error` for highlighting.
-                LenientFormatPart::Error(range)
-                    if range.end >= range.start + 2
-                        && slice.as_bytes().get(range.start) == Some(&b'{')
-                        && slice.as_bytes().get(range.end - 1) == Some(&b'}')
-                        && slice[range.start + 1..range.end - 1].trim().is_empty() =>
-                {
-                    Some(InterpolationSpan {
-                        kind: InterpolationKind::Format,
-                        open_start: base + range.start,
-                        inner_start: base + range.start + 1,
-                        inner_end: base + range.end - 1,
-                        close_end: base + range.end,
-                        terminated: true,
-                    })
-                }
-                _ => None,
-            })
-            .collect();
-    }
-    let bytes = slice.as_bytes();
-    let (is_raw, content_start, content_end) = if slice.starts_with("\"\"\"") {
-        let end = if slice.len() >= 6 && slice.ends_with("\"\"\"") {
-            bytes.len() - 3
-        } else {
-            bytes.len()
-        };
-        (true, 3usize.min(bytes.len()), end)
-    } else if matches!(bytes.first(), Some(b'"' | b'\'')) {
-        let delim = bytes[0];
-        let end = if bytes.len() >= 2 && bytes.last() == Some(&delim) {
-            bytes.len() - 1
-        } else {
-            bytes.len()
-        };
-        (false, 1usize.min(bytes.len()), end)
-    } else {
-        (false, 0, bytes.len())
-    };
-
-    let mut out = Vec::new();
-    let mut i = content_start;
-    while i < content_end {
-        if !is_raw && bytes[i] == b'\\' && i + 1 < content_end {
-            // Skip escaped UTF-8 character safely.
-            let next_len = slice[i + 1..]
-                .chars()
-                .next()
-                .map_or(1, char::len_utf8);
-            i = (i + 1 + next_len).min(content_end);
-            continue;
-        }
-        if bytes[i] == b'$' && i + 1 < content_end && bytes[i + 1] == b'{' {
-            let open_start = literal_span.start + i;
-            let inner_start = open_start + 2;
-            i += 2;
-            let (end_rel, terminated) = scan_interpolation_body(slice, i, content_end);
-            let inner_end = literal_span.start + end_rel;
-            let close_end = if terminated {
-                inner_end + 1
-            } else {
-                inner_end
-            };
-            out.push(InterpolationSpan {
-                kind: InterpolationKind::Braced,
-                open_start,
-                inner_start,
-                inner_end,
-                close_end,
-                terminated,
-            });
-            i = if terminated { end_rel + 1 } else { end_rel };
-            continue;
-        }
-        let ch_len = slice[i..].chars().next().map_or(1, char::len_utf8);
-        i += ch_len;
-    }
-    out
+                    terminated: true,
+                })
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 /// Returns the content span (between the delimiters) and raw-ness of an `f"..."`, `f'...'`, or
@@ -322,15 +261,8 @@ fn lenient_format_parts_into(
     }
 }
 
-fn scan_interpolation_body(slice: &str, start: usize, limit: usize) -> (usize, bool) {
-    match hiraku_script::template::expression_end(&slice[start..limit]) {
-        Some(len) => (start + len, true),
-        None => (limit, false),
-    }
-}
-
-/// Returns `(literal_span, interp_span)` if `byte_offset` lies inside a `${...}` expression
-/// within a string literal token of `tree`.
+/// Returns `(literal_span, interp_span)` if `byte_offset` lies inside an `f"..."` `{...}`
+/// expression within a format string literal token of `tree`.
 pub fn interpolation_at(
     tree: &SyntaxTree,
     byte_offset: usize,
@@ -348,10 +280,7 @@ pub fn interpolation_at(
         };
         if !matches!(
             kind,
-            LiteralKind::Str { .. }
-                | LiteralKind::RawStr { .. }
-                | LiteralKind::FormatStr { .. }
-                | LiteralKind::RawFormatStr { .. }
+            LiteralKind::FormatStr { .. } | LiteralKind::RawFormatStr { .. }
         ) {
             continue;
         }
@@ -405,8 +334,9 @@ fn blank_preserving_newlines(bytes: &mut [u8]) {
 ///
 /// Works on both cleanly parsed files (via AST + callable signatures) and unfinished files
 /// mid-edit (via resilient token-level fallback for standalone lines, speaker colons, and calls).
-/// Strings containing `${` are excluded because HirakuScript treats them as eager interpolated
-/// `String` expressions rather than `TextTemplate` literals.
+/// Format strings (`f"..."` / `f"""..."""`) are excluded because they produce eager `String`
+/// values rather than static `TextTemplate` literals; ordinary `"..."` strings (even those
+/// containing literal `${...}`) are pure static literals and remain eligible.
 pub fn extract_text_template_spans(
     tree: &SyntaxTree,
     symbols: &[CompletionSymbol],
@@ -422,9 +352,6 @@ pub fn extract_text_template_spans(
         let Some((delimiter, content)) = string_literal_parts(source, token.span, kind) else {
             continue;
         };
-        if !scan_string_interpolations(source, token.span).is_empty() {
-            continue;
-        }
         literal_lookup.insert(
             (token.span.start, token.span.end),
             TextTemplateSpan {
@@ -442,11 +369,17 @@ pub fn extract_text_template_spans(
     let mut found: BTreeMap<(usize, usize), TextTemplateSpan> = BTreeMap::new();
 
     if let Some(program) = &tree.ast {
-        TemplateCollector {
+        let mut collector = TemplateCollector {
             params: &template_params,
             literals: &literal_lookup,
             found: &mut found,
-        }.statements(&program.statements, TextPosition::Statement, false);
+            with_context_shadowed: has_hoisted_with_context(&program.statements),
+        };
+        collector.statements(
+            &program.statements,
+            &TextPosition::Statement,
+            &TextPosition::Value,
+        );
     } else {
         // On valid input the AST knows whether a branch tail is consumed.
         // The token fallback only sees a quoted string between braces.
@@ -457,13 +390,13 @@ pub fn extract_text_template_spans(
 }
 
 /// Maps callable names (e.g. `"say"`, `"narrate"`, `"text"`, `"option"`, `"choice"`)
-/// to their `CallShapeSignature`s and `TextTemplate` formal parameter indices, plus
+/// to their `CallShapeSignature`s and `TextTemplate` formal parameter expectations, plus
 /// token-level positional/named lookup sets for incomplete documents.
 #[derive(Default)]
 struct TemplateParamTable {
-    shapes: HashMap<String, Vec<(hiraku_script::CallShapeSignature, HashSet<usize>)>>,
-    positional: HashMap<String, HashSet<usize>>,
-    named: HashMap<String, HashSet<String>>,
+    shapes: HashMap<String, Vec<(hiraku_script::CallShapeSignature, HashMap<usize, TextPosition>)>>,
+    positional: HashMap<String, HashMap<usize, TextPosition>>,
+    named: HashMap<String, HashMap<String, TextPosition>>,
 }
 
 fn strip_leading_param_attributes(mut s: &str) -> &str {
@@ -541,7 +474,7 @@ impl TemplateParamTable {
         let params_str = &signature[open + 1..close];
         let mut positional_idx = 0usize;
         let mut call_params = Vec::new();
-        let mut template_indices = HashSet::new();
+        let mut template_indices = HashMap::new();
         let mut is_variadic = false;
         let mut variadic_accepts_callable = false;
 
@@ -583,17 +516,18 @@ impl TemplateParamTable {
                 omission,
                 accepts_trailing_callable: type_str_accepts_callable(ty_str),
             });
-            if is_text_template_type_str(ty_str) {
-                template_indices.insert(positional_idx);
+            let pos = text_position_from_type_str(ty_str);
+            if pos.contains_template() {
+                template_indices.insert(positional_idx, pos.clone());
                 self.positional
                     .entry(name.to_string())
                     .or_default()
-                    .insert(positional_idx);
+                    .insert(positional_idx, pos.clone());
                 if let Some(pname) = param_name {
                     self.named
                         .entry(name.to_string())
                         .or_default()
-                        .insert(pname.to_string());
+                        .insert(pname.to_string(), pos);
                 }
             }
             positional_idx += 1;
@@ -612,16 +546,27 @@ impl TemplateParamTable {
         }
     }
 
-    fn is_template_arg(&self, callee: &str, index: usize, label: Option<&str>) -> bool {
+    fn arg_text_position(&self, callee: &str, index: usize, label: Option<&str>) -> TextPosition {
         if let Some(label) = label {
             return self
                 .named
                 .get(callee)
-                .is_some_and(|names| names.contains(label));
+                .and_then(|names| names.get(label))
+                .cloned()
+                .unwrap_or(TextPosition::Value);
         }
         self.positional
             .get(callee)
-            .is_some_and(|indices| indices.contains(&index))
+            .and_then(|indices| indices.get(&index))
+            .cloned()
+            .unwrap_or(TextPosition::Value)
+    }
+
+    fn is_template_arg(&self, callee: &str, index: usize, label: Option<&str>) -> bool {
+        matches!(
+            self.arg_text_position(callee, index, label),
+            TextPosition::Template
+        )
     }
 
     fn resolve_bound_template_args(
@@ -629,39 +574,84 @@ impl TemplateParamTable {
         callee: &str,
         arguments: &[hiraku_script::Argument],
         trailing_block: Option<&hiraku_script::Block>,
-    ) -> Option<Vec<bool>> {
+    ) -> Option<Vec<TextPosition>> {
         let candidates = self.shapes.get(callee)?;
         let (paren_args, trailing_syn) =
             hiraku_script::split_call_arguments(arguments, trailing_block);
         for (shape, template_indices) in candidates {
             if let Ok(bound) = hiraku_script::bind_call_shape(shape, paren_args, trailing_syn) {
-                let mut flags = vec![false; arguments.len()];
+                let mut positions = vec![TextPosition::Value; arguments.len()];
                 for (src_idx, formal) in bound.source_to_param.iter().enumerate() {
-                    if src_idx < flags.len() {
-                        flags[src_idx] = template_indices.contains(&formal.0);
+                    if src_idx < positions.len()
+                        && let Some(pos) = template_indices.get(&formal.0)
+                    {
+                        positions[src_idx] = pos.clone();
                     }
                 }
-                return Some(flags);
+                return Some(positions);
             }
         }
         None
     }
 }
 
-fn is_text_template_type_str(ty: &str) -> bool {
-    let trimmed = ty.trim().trim_end_matches('?');
-    trimmed == "TextTemplate"
-        || trimmed
+fn text_position_from_type_str(ty: &str) -> TextPosition {
+    let trimmed = ty.trim();
+    if !trimmed.contains("TextTemplate") {
+        return TextPosition::Value;
+    }
+    let probe = format!("type __T = {trimmed}");
+    let parsed = SyntaxTree::parse(probe.as_str());
+    if parsed.errors.is_empty()
+        && let Some(ast) = &parsed.ast
+        && let Some(Stmt::TypeAlias { ty, .. }) = ast.statements.first()
+    {
+        return text_position_from_type_expr(ty);
+    }
+    let base = trimmed.trim_end_matches('?');
+    if base == "TextTemplate"
+        || base
             .split('|')
             .any(|part| part.trim().trim_end_matches('?') == "TextTemplate")
+    {
+        TextPosition::Template
+    } else {
+        TextPosition::Value
+    }
 }
 
-fn is_text_template_type_expr(ty: &TypeExpr) -> bool {
+fn text_position_from_type_expr(ty: &TypeExpr) -> TextPosition {
     match &ty.kind {
-        TypeExprKind::Named(name) => name == "TextTemplate",
-        TypeExprKind::Nullable(inner) => is_text_template_type_expr(inner),
-        TypeExprKind::Union(parts) => parts.iter().any(is_text_template_type_expr),
-        _ => false,
+        TypeExprKind::Named(name) if name == "TextTemplate" => TextPosition::Template,
+        TypeExprKind::Nullable(inner) => text_position_from_type_expr(inner),
+        TypeExprKind::Applied { name, arguments }
+            if name == "Optional" && arguments.len() == 1 =>
+        {
+            text_position_from_type_expr(&arguments[0])
+        }
+        TypeExprKind::Union(parts) => {
+            let mut tuple_candidate = None;
+            for part in parts {
+                match text_position_from_type_expr(part) {
+                    TextPosition::Template => return TextPosition::Template,
+                    pos @ TextPosition::Tuple(_) if tuple_candidate.is_none() => {
+                        tuple_candidate = Some(pos);
+                    }
+                    _ => {}
+                }
+            }
+            tuple_candidate.unwrap_or(TextPosition::Value)
+        }
+        TypeExprKind::Tuple(items) => {
+            let elem_positions: Vec<TextPosition> =
+                items.iter().map(text_position_from_type_expr).collect();
+            if elem_positions.iter().any(TextPosition::contains_template) {
+                TextPosition::Tuple(elem_positions)
+            } else {
+                TextPosition::Value
+            }
+        }
+        _ => TextPosition::Value,
     }
 }
 
@@ -688,7 +678,7 @@ fn collect_text_template_params(
         let mut register_fn = |fn_name: &str, parameters: &[hiraku_script::FunctionParameter]| {
             let mut idx = 0usize;
             let mut call_params = Vec::new();
-            let mut template_indices = HashSet::new();
+            let mut template_indices = HashMap::new();
             for p in parameters {
                 if p.name == "self" {
                     continue;
@@ -717,18 +707,21 @@ fn collect_text_template_params(
                     omission,
                     accepts_trailing_callable: accepts_callable,
                 });
-                if p.ty.as_ref().is_some_and(is_text_template_type_expr) {
-                    template_indices.insert(idx);
-                    table
-                        .positional
-                        .entry(fn_name.to_string())
-                        .or_default()
-                        .insert(idx);
-                    table
-                        .named
-                        .entry(fn_name.to_string())
-                        .or_default()
-                        .insert(p.name.clone());
+                if let Some(ty) = &p.ty {
+                    let pos = text_position_from_type_expr(ty);
+                    if pos.contains_template() {
+                        template_indices.insert(idx, pos.clone());
+                        table
+                            .positional
+                            .entry(fn_name.to_string())
+                            .or_default()
+                            .insert(idx, pos.clone());
+                        table
+                            .named
+                            .entry(fn_name.to_string())
+                            .or_default()
+                            .insert(p.name.clone(), pos);
+                    }
                 }
                 idx += 1;
             }
@@ -769,94 +762,227 @@ fn collect_text_template_params(
     table
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum TextPosition {
     Statement,
     Value,
     Template,
+    Tuple(Vec<TextPosition>),
 }
 
 impl TextPosition {
     fn value(template: bool) -> Self {
         if template { Self::Template } else { Self::Value }
     }
+
+    fn as_value(&self) -> Self {
+        match self {
+            Self::Statement => Self::Value,
+            other => other.clone(),
+        }
+    }
+
+    fn contains_template(&self) -> bool {
+        match self {
+            Self::Template => true,
+            Self::Tuple(items) => items.iter().any(Self::contains_template),
+            Self::Statement | Self::Value => false,
+        }
+    }
+}
+
+fn has_hoisted_with_context(statements: &[Stmt]) -> bool {
+    statements.iter().any(|stmt| match stmt {
+        Stmt::Function { name, .. } | Stmt::Global { name, .. } => name == "withContext",
+        _ => false,
+    })
 }
 
 struct TemplateCollector<'a> {
     params: &'a TemplateParamTable,
     literals: &'a HashMap<(usize, usize), TextTemplateSpan>,
     found: &'a mut BTreeMap<(usize, usize), TextTemplateSpan>,
+    with_context_shadowed: bool,
 }
 
 impl TemplateCollector<'_> {
-    fn statements(&mut self, statements: &[Stmt], tail: TextPosition, returns_text: bool) {
+    fn statements(
+        &mut self,
+        statements: &[Stmt],
+        tail: &TextPosition,
+        return_position: &TextPosition,
+    ) {
         use TextPosition::{Statement, Value};
+        let saved_shadowed = self.with_context_shadowed;
         for (index, stmt) in statements.iter().enumerate() {
             match stmt {
                 Stmt::Expr(expr) => {
-                    let position = if index + 1 == statements.len() { tail } else { Statement };
-                    self.expr(expr, position, returns_text);
-                }
-                Stmt::Let { type_annotation, value, .. }
-                | Stmt::Global { type_annotation, value: Some(value), .. } => {
-                    let template = type_annotation.as_ref().is_some_and(is_text_template_type_expr);
-                    self.expr(value, TextPosition::value(template), returns_text);
-                }
-                Stmt::Assign { target, value, .. } => {
-                    self.expr(target, Value, returns_text);
-                    self.expr(value, Value, returns_text);
-                }
-                Stmt::Return { value: Some(value), .. } => {
-                    self.expr(value, TextPosition::value(returns_text), returns_text);
-                }
-                Stmt::While { condition, body, .. } => {
-                    self.expr(condition, Value, returns_text);
-                    self.statements(&body.statements, Statement, returns_text);
-                }
-                Stmt::Function { return_type, body, .. } => {
-                    let template = return_type.as_ref().is_some_and(is_text_template_type_expr);
-                    let tail = match return_type.as_ref().map(|ty| &ty.kind) {
-                        None | Some(TypeExprKind::Unit) => Statement,
-                        Some(TypeExprKind::Named(name)) if name == "Unit" || name == "Never" => Statement,
-                        _ => TextPosition::value(template),
+                    let position = if index + 1 == statements.len() {
+                        tail
+                    } else {
+                        &Statement
                     };
-                    self.statements(&body.statements, tail, template);
+                    self.expr(expr, position, return_position);
                 }
-                Stmt::Property { ty, getter, setter, .. } => {
-                    let template = is_text_template_type_expr(ty);
-                    self.statements(&getter.statements, TextPosition::value(template), template);
-                    if let Some((_, setter_body)) = setter {
-                        self.statements(&setter_body.statements, Statement, false);
+                Stmt::Let {
+                    name,
+                    type_annotation,
+                    value,
+                    ..
+                }
+                | Stmt::Global {
+                    name,
+                    type_annotation,
+                    value: Some(value),
+                    ..
+                } => {
+                    let pos = type_annotation
+                        .as_ref()
+                        .map_or(Value, text_position_from_type_expr);
+                    self.expr(value, &pos, return_position);
+                    if name == "withContext" {
+                        self.with_context_shadowed = true;
                     }
                 }
-                Stmt::Extend { methods, .. } => self.statements(methods, Statement, false),
+                Stmt::Global {
+                    name, value: None, ..
+                } => {
+                    if name == "withContext" {
+                        self.with_context_shadowed = true;
+                    }
+                }
+                Stmt::LetTuple {
+                    pattern,
+                    type_annotation,
+                    value,
+                    ..
+                } => {
+                    let pos = type_annotation
+                        .as_ref()
+                        .map_or(Value, text_position_from_type_expr);
+                    self.expr(value, &pos, return_position);
+                    let mut binds_with_context = false;
+                    pattern.for_each_binding(|name, _, _| {
+                        if name == "withContext" {
+                            binds_with_context = true;
+                        }
+                    });
+                    if binds_with_context {
+                        self.with_context_shadowed = true;
+                    }
+                }
+                Stmt::LetDestructure { names, value, .. } => {
+                    self.expr(value, &Value, return_position);
+                    if names.iter().any(|(name, _)| name == "withContext") {
+                        self.with_context_shadowed = true;
+                    }
+                }
+                Stmt::Assign { target, value, .. } => {
+                    self.expr(target, &Value, return_position);
+                    self.expr(value, &Value, return_position);
+                }
+                Stmt::Return {
+                    value: Some(value), ..
+                } => {
+                    self.expr(value, &return_position.as_value(), return_position);
+                }
+                Stmt::While {
+                    condition, body, ..
+                } => {
+                    self.expr(condition, &Value, return_position);
+                    self.statements(&body.statements, &Statement, return_position);
+                }
+                Stmt::Function {
+                    context_parameters,
+                    parameters,
+                    return_type,
+                    body,
+                    ..
+                } => {
+                    let ret_pos = return_type
+                        .as_ref()
+                        .map_or(Value, text_position_from_type_expr);
+                    let fn_tail = match return_type.as_ref().map(|ty| &ty.kind) {
+                        None | Some(TypeExprKind::Unit) => Statement,
+                        Some(TypeExprKind::Named(name)) if name == "Unit" || name == "Never" => {
+                            Statement
+                        }
+                        _ => ret_pos.clone(),
+                    };
+                    let prev = self.with_context_shadowed;
+                    if context_parameters
+                        .iter()
+                        .chain(parameters.iter())
+                        .any(|p| p.name == "withContext")
+                    {
+                        self.with_context_shadowed = true;
+                    }
+                    self.statements(&body.statements, &fn_tail, &ret_pos);
+                    self.with_context_shadowed = prev;
+                }
+                Stmt::Property {
+                    ty, getter, setter, ..
+                } => {
+                    let prop_pos = text_position_from_type_expr(ty);
+                    self.statements(&getter.statements, &prop_pos, &prop_pos);
+                    if let Some((param_name, setter_body)) = setter {
+                        let prev = self.with_context_shadowed;
+                        if param_name == "withContext" {
+                            self.with_context_shadowed = true;
+                        }
+                        self.statements(&setter_body.statements, &Statement, &Value);
+                        self.with_context_shadowed = prev;
+                    }
+                }
+                Stmt::Extend { methods, .. } => self.statements(methods, &Statement, &Value),
                 _ => {}
             }
         }
+        self.with_context_shadowed = saved_shadowed;
     }
 
-    fn expr(&mut self, expr: &Expr, position: TextPosition, returns_text: bool) {
+    fn expr(&mut self, expr: &Expr, position: &TextPosition, return_position: &TextPosition) {
         use TextPosition::{Statement, Template, Value};
         match &expr.kind {
             ExprKind::String { .. } if matches!(position, Statement | Template) => {
                 record_literal(expr.span, self.literals, self.found);
             }
-            ExprKind::If { condition, then_block, else_block } => {
-                self.expr(condition, Value, returns_text);
-                self.statements(&then_block.statements, position, returns_text);
+            ExprKind::If {
+                condition,
+                then_block,
+                else_block,
+            } => {
+                self.expr(condition, &Value, return_position);
+                self.statements(&then_block.statements, position, return_position);
                 if let Some(block) = else_block {
-                    self.statements(&block.statements, position, returns_text);
+                    self.statements(&block.statements, position, return_position);
                 }
             }
             ExprKind::Binary { left, op, right } => {
                 let operand = TextPosition::value(*op == BinaryOp::Colon);
-                self.expr(left, operand, returns_text);
-                self.expr(right, operand, returns_text);
+                self.expr(left, &operand, return_position);
+                self.expr(right, &operand, return_position);
             }
-            ExprKind::Call { callee, arguments, trailing_block, .. } => {
-                self.expr(callee, Value, returns_text);
+            ExprKind::Call {
+                callee,
+                type_arguments,
+                arguments,
+                trailing_block,
+            } => {
+                if !self.with_context_shadowed
+                    && type_arguments.is_empty()
+                    && matches!(&callee.kind, ExprKind::Ident(n) if n == "withContext")
+                    && let Some(block) = trailing_block
+                {
+                    for arg in arguments {
+                        self.expr(&arg.value, &Value, return_position);
+                    }
+                    self.statements(&block.statements, position, return_position);
+                    return;
+                }
+                self.expr(callee, &Value, return_position);
                 let name = extract_callee_name(callee);
-                let bound_flags = name.as_deref().and_then(|callee_name| {
+                let bound_positions = name.as_deref().and_then(|callee_name| {
                     self.params.resolve_bound_template_args(
                         callee_name,
                         arguments,
@@ -864,18 +990,20 @@ impl TemplateCollector<'_> {
                     )
                 });
                 for (index, arg) in arguments.iter().enumerate() {
-                    let template = if let Some(flags) = &bound_flags {
-                        flags.get(index).copied().unwrap_or(false)
+                    let arg_pos = if let Some(positions) = &bound_positions {
+                        positions.get(index).cloned().unwrap_or(Value)
                     } else {
-                        name.as_deref().is_some_and(|name| {
-                            self.params
-                                .is_template_arg(name, index, arg.label.as_deref())
-                        })
+                        name.as_deref()
+                            .map(|name| {
+                                self.params
+                                    .arg_text_position(name, index, arg.label.as_deref())
+                            })
+                            .unwrap_or(Value)
                     };
-                    self.expr(&arg.value, TextPosition::value(template), returns_text);
+                    self.expr(&arg.value, &arg_pos, return_position);
                 }
                 if let Some(block) = trailing_block {
-                    self.statements(&block.statements, Statement, false);
+                    self.statements(&block.statements, &Statement, &Value);
                 }
             }
             ExprKind::UnaryMinus(value)
@@ -883,29 +1011,54 @@ impl TemplateCollector<'_> {
             | ExprKind::NonNull(value)
             | ExprKind::Cast { value, .. }
             | ExprKind::Member { object: value, .. }
-            | ExprKind::SafeMember { object: value, .. } => self.expr(value, Value, returns_text),
-            ExprKind::Elvis { value, fallback } => {
-                let operand = TextPosition::value(matches!(position, Template));
-                self.expr(value, operand, returns_text);
-                self.expr(fallback, operand, returns_text);
+            | ExprKind::SafeMember { object: value, .. }
+            | ExprKind::TupleIndex { object: value, .. } => {
+                self.expr(value, &Value, return_position);
             }
-            ExprKind::Tuple(items) | ExprKind::List(items) => {
+            ExprKind::Elvis { value, fallback } => {
+                let operand = position.as_value();
+                self.expr(value, &operand, return_position);
+                self.expr(fallback, &operand, return_position);
+            }
+            ExprKind::Tuple(items) => {
+                if let TextPosition::Tuple(expected_items) = position {
+                    for (idx, item) in items.iter().enumerate() {
+                        let elem_pos = expected_items.get(idx).unwrap_or(&Value);
+                        self.expr(item, elem_pos, return_position);
+                    }
+                } else {
+                    for item in items {
+                        self.expr(item, &Value, return_position);
+                    }
+                }
+            }
+            ExprKind::List(items) => {
                 for item in items {
-                    self.expr(item, Value, returns_text);
+                    self.expr(item, &Value, return_position);
                 }
             }
             ExprKind::StructLiteral(fields) | ExprKind::TypedStructLiteral { fields, .. } => {
                 for field in fields {
-                    self.expr(&field.value, Value, returns_text);
+                    self.expr(&field.value, &Value, return_position);
                 }
             }
-            ExprKind::Lambda { body, .. } | ExprKind::Block(body) => {
-                self.statements(&body.statements, Statement, false);
+            ExprKind::Lambda {
+                parameters, body, ..
+            } => {
+                let prev = self.with_context_shadowed;
+                if parameters.iter().any(|p| p.name == "withContext") {
+                    self.with_context_shadowed = true;
+                }
+                self.statements(&body.statements, &Statement, &Value);
+                self.with_context_shadowed = prev;
+            }
+            ExprKind::Block(body) => {
+                self.statements(&body.statements, &Statement, &Value);
             }
             ExprKind::When { value, arms } => {
-                self.expr(value, Value, returns_text);
+                self.expr(value, &Value, return_position);
                 for arm in arms {
-                    self.statements(&arm.body.statements, position, returns_text);
+                    self.statements(&arm.body.statements, position, return_position);
                 }
             }
             _ => {}
@@ -1149,24 +1302,46 @@ mod tests {
     use crate::completion::CompletionKind;
 
     #[test]
-    fn scans_double_single_and_raw_interpolations_including_nested_and_unclosed() {
-        let src = r#"let a = "Hi ${player.name} and ${foo("x")}!"
+    fn scans_only_format_string_interpolations_and_treats_ordinary_strings_as_static() {
+        let ordinary = r#"let a = "Hi ${player.name} and ${foo("x")}!"
 let b = 'Count: ${n + 1}'
 let c = """Raw ${x.y}"""
 let d = "Unclosed ${pla""#;
-        let tree = SyntaxTree::parse(src);
-        let all: Vec<(String, bool)> = tree
+        let ordinary_tree = SyntaxTree::parse(ordinary);
+        let ordinary_interps: Vec<InterpolationSpan> = ordinary_tree
             .tokens
             .iter()
             .filter_map(|t| match t.kind {
                 TokenKind::Literal {
                     kind: LiteralKind::Str { .. } | LiteralKind::RawStr { .. },
                     ..
-                } => Some(scan_string_interpolations(src, t.span)),
+                } => Some(scan_string_interpolations(ordinary, t.span)),
                 _ => None,
             })
             .flatten()
-            .map(|i| (src[i.inner_start..i.inner_end].to_string(), i.terminated))
+            .collect();
+        assert!(
+            ordinary_interps.is_empty(),
+            "ordinary strings must never scan legacy ${{...}} interpolations: {ordinary_interps:?}"
+        );
+
+        let formatted = r#"let a = f"Hi {player.name} and {foo("x")}!"
+let b = f'Count: {n + 1}'
+let c = f"""Raw {x.y}"""
+let d = f"Unclosed {pla"#;
+        let formatted_tree = SyntaxTree::parse(formatted);
+        let all: Vec<(String, bool)> = formatted_tree
+            .tokens
+            .iter()
+            .filter_map(|t| match t.kind {
+                TokenKind::Literal {
+                    kind: LiteralKind::FormatStr { .. } | LiteralKind::RawFormatStr { .. },
+                    ..
+                } => Some(scan_string_interpolations(formatted, t.span)),
+                _ => None,
+            })
+            .flatten()
+            .map(|i| (formatted[i.inner_start..i.inner_end].to_string(), i.terminated))
             .collect();
         assert_eq!(
             all,
@@ -1183,8 +1358,9 @@ let d = "Unclosed ${pla""#;
     #[test]
     fn identifies_text_template_spans_and_skips_plain_strings_and_interpolations() {
         let src = r#"let path = "bg/school"
-let interp = "Hello ${name}"
+let interp = f"Hello {name}"
 "Standalone dialogue"
+"Literal ${braces}"
 alice: "Colon dialogue"
 say("Alice", 'Single quoted #ruby("a")[b]')
 option("Choose me") {
@@ -1222,6 +1398,7 @@ let cfg = .{ title: "not a template" }
             contents,
             vec![
                 "Standalone dialogue",
+                "Literal ${braces}",
                 "Colon dialogue",
                 "Alice",
                 "Single quoted #ruby(\"a\")[b]",
@@ -1241,7 +1418,7 @@ let path = if true { "a" } else { "b" }
 let line: TextTemplate = if true { "hello" } else if false { "world" } else { "!" }
 narrate(if true { "yes" } else { "no" })
 if true { "standalone" } else { "dialogue" }
-let computed = '${if true { "abc" } else { "cd" }}'
+let computed = f'{if true { "abc" } else { "cd" }}'
 "#;
         let tree = SyntaxTree::parse(src);
         assert!(tree.errors.is_empty(), "{:?}", tree.errors);
@@ -1260,7 +1437,7 @@ fn create() -> Player { .{ name: "Ada" } }
 fn run(flag: Bool) {
     let selected = if flag { create() } else { create() }
     selected.name
-    let msg = '${if flag { let local = create(); local.name } else { selected.name }}'
+    let msg = f'{if flag { let local = create(); local.name } else { selected.name }}'
     return if flag { let inside = create(); inside.name } else { selected.name }
 }"#;
         let path = "demo.hks";
@@ -1284,7 +1461,7 @@ fn run(flag: Bool) {
         let path = "shadow.hks";
         for expr in [
             "if flag { let n = 1; n } else { let n = 2; n }",
-            "'${if flag { let n = 1; n } else { let n = 2; n }}'",
+            "f'{if flag { let n = 1; n } else { let n = 2; n }}'",
         ] {
             let src = format!("let n = 0\nlet result = {expr}\nlet copy = n");
             service.open_or_update(path, crate::DocumentKind::Hks, src.as_str());
@@ -1310,7 +1487,7 @@ let right = make()
         for body in [
             "let p = if true { left } else { right }\np.",
             "(if true { make() } else if false { left } else { right }).",
-            "let s = '${(if true { left } else { right }).}'",
+            "let s = f'{(if true { left } else { right }).}'",
         ] {
             let source = format!("{header}{body}");
             let cursor = source.rfind('.').unwrap() + 1;
@@ -1329,30 +1506,30 @@ let right = make()
 }
 fn demo(player: Player) {
     let score = 42
-    let msg = "Hi ${player.na} (${sco})"
+    let msg = f"Hi {player.na} ({sco})"
     "Status #env.player.hp"
 }
 "#;
         service.open_or_update("demo.hks", crate::DocumentKind::Hks, src);
 
-        // 1. Member completion inside `${player.na}`
+        // 1. Member completion inside `{player.na}`
         let na_cursor = src.find("player.na}").unwrap() + "player.na".len();
         let member_items = service.complete("demo.hks", na_cursor);
         assert!(
             member_items.iter().any(|item| item.label == "name"),
-            "expected `name` inside ${{player.na}}, got: {member_items:?}"
+            "expected `name` inside {{player.na}}, got: {member_items:?}"
         );
 
-        // 2. Local variable completion inside `${sco}`
+        // 2. Local variable completion inside `{sco}`
         let sco_cursor = src.find("sco}").unwrap() + "sco".len();
         let local_items = service.complete("demo.hks", sco_cursor);
         assert!(
             local_items.iter().any(|item| item.label == "score"),
-            "expected `score` inside ${{sco}}, got: {local_items:?}"
+            "expected `score` inside {{sco}}, got: {local_items:?}"
         );
 
-        // 3. Hover inside `${player.na}` (on `player`)
-        let player_offset = src.find("${player.na}").unwrap() + 3;
+        // 3. Hover inside `{player.na}` (on `player`)
+        let player_offset = src.find("{player.na}").unwrap() + 2;
         let hover = service
             .hover("demo.hks", player_offset)
             .expect("hover on `player` inside interpolation");
@@ -1485,25 +1662,38 @@ fn demo(player: Player, gear: Any) -> String {
     }
 
     #[test]
-    fn bare_dollar_identifiers_remain_plain_strings_while_braced_interpolations_work() {
+    fn ordinary_dollar_and_braced_dollar_strings_remain_static_while_format_strings_interpolate() {
         let mut service = crate::LanguageService::default();
         let src = r#"struct Player { name: String }
 fn demo(player: Player) {
     let score = 100
     let a = "Hi $player and ${player.name} price $100"
     let b = "Trigger $"
+    let c = f"Hi {player.name}"
     "你好$a你好"
+    "Literal ${player.name}"
 }
 "#;
         let snap = service.open_or_update("dollar.hks", crate::DocumentKind::Hks, src);
 
-        // Bare `$player`, `$100`, `Trigger $`, and `你好$a你好` stay plain `String` (no interpolation!).
+        // Bare `$player`, `$100`, `${player.name}` in ordinary strings stay plain `String` (no interpolation!).
         let dollar_pos = src.find("$player").unwrap();
         assert!(
             !snap.highlights.iter().any(|t| {
                 t.span.start == dollar_pos && t.kind == crate::HighlightKind::StringInterpolation
             }),
             "bare $player must not highlight as interpolation"
+        );
+        let braced_pos = src.find("${player.name}").unwrap();
+        assert!(
+            !snap.highlights.iter().any(|t| {
+                t.span.start == braced_pos && t.kind == crate::HighlightKind::StringInterpolation
+            }),
+            "legacy ${{player.name}} in ordinary string must not highlight as interpolation"
+        );
+        assert!(
+            service.hover("dollar.hks", braced_pos + 3).is_none(),
+            "legacy ${{player.name}} in ordinary string must not trigger code hover"
         );
         let price_pos = src.find("$100").unwrap();
         assert!(
@@ -1522,7 +1712,7 @@ fn demo(player: Player) {
             "bare `$player` inside string literal must not trigger code hover"
         );
 
-        // `"你好$a你好"` has zero `${...}` interpolations, so it IS recognized as a `TextTemplate`!
+        // Ordinary strings with `$a` or `${player.name}` are static literals, so they ARE `TextTemplate`s!
         let cjk = "\"你好$a你好\"";
         assert!(
             scan_string_interpolations(cjk, Span::new_with_end(0, cjk.len())).is_empty(),
@@ -1534,17 +1724,23 @@ fn demo(player: Player) {
                 .any(|t| &src[t.content.range()] == "你好$a你好"),
             "bare $a dialogue line must remain a valid TextTemplate"
         );
+        assert!(
+            snap.text_templates
+                .iter()
+                .any(|t| &src[t.content.range()] == "Literal ${player.name}"),
+            "ordinary string containing ${{...}} must remain a valid TextTemplate"
+        );
 
-        // Braced `${player.name}` continues to highlight and hover properly.
-        let braced_pos = src.find("${player.name}").unwrap();
+        // Format string `f"Hi {player.name}"` highlights and hovers properly.
+        let fmt_pos = src.find("{player.name}\"").unwrap();
         assert!(snap.highlights.iter().any(|t| {
-            t.span.start == braced_pos
-                && t.span.end == braced_pos + 2
+            t.span.start == fmt_pos
+                && t.span.end == fmt_pos + 1
                 && t.kind == crate::HighlightKind::StringInterpolation
         }));
         let hover = service
-            .hover("dollar.hks", braced_pos + 3)
-            .expect("hover on ${player.name}");
+            .hover("dollar.hks", fmt_pos + 2)
+            .expect("hover on {player.name} in format string");
         assert!(hover.signature.contains("Player"), "{hover:?}");
     }
 
@@ -1598,5 +1794,79 @@ fn run() {
             vec!["Rich #env.hero"],
             "labeled `title:` must be classified as TextTemplate while `subtitle:` at positional index 1 and `@:label(...)` strings must NOT be misclassified"
         );
+    }
+
+    #[test]
+    fn template_extraction_covers_tuple_index_tuple_annotations_and_with_context_tails() {
+        let src = r#"
+fn msg(s: TextTemplate) -> (Int, Int) { (1, 2) }
+fn optMsg(s: TextTemplate) -> (Int, Int)? { (1, 2) }
+fn pairFn() -> (TextTemplate, Int) {
+    return ("Returned", 0)
+}
+fn takePair(p: (TextTemplate, Int)) {}
+
+let a = msg("under-dot-zero").0
+let b = optMsg("under-safe-dot-zero")?.0
+let (label, count): (TextTemplate, Int) = ("AnnotatedTuple", 1)
+let ((nested, _), outer): ((TextTemplate?, Int), TextTemplate) = (("NestedOpt", 2), "OuterTuple")
+let maybePair: (TextTemplate, Int)? = null
+let elvisPair: (TextTemplate, Int) = maybePair ?: ("ElvisTuple", 3)
+takePair(("ArgTuple", 4))
+
+let internalKey = withContext(1) {
+    "internal-key"
+}
+let spokenThenKey = withContext(1) {
+    "SpokenBeforeTail"
+    "internal-tail"
+}
+let tplTail: TextTemplate = withContext(1) {
+    "TemplateTail"
+}
+let (ctxTpl, _): (TextTemplate, Int) = withContext(1) {
+    ("ContextTuple", 5)
+}
+withContext(1) {
+    "StatementDialogue"
+}
+"#;
+        let tree = SyntaxTree::parse(src);
+        assert!(tree.errors.is_empty(), "{:?}", tree.errors);
+        let spans = extract_text_template_spans(&tree, &[]);
+        let extracted: Vec<&str> = spans.iter().map(|s| &src[s.content.range()]).collect();
+        assert_eq!(
+            extracted,
+            vec![
+                "Returned",
+                "under-dot-zero",
+                "under-safe-dot-zero",
+                "AnnotatedTuple",
+                "NestedOpt",
+                "OuterTuple",
+                "ElvisTuple",
+                "ArgTuple",
+                "SpokenBeforeTail",
+                "TemplateTail",
+                "ContextTuple",
+                "StatementDialogue",
+            ]
+        );
+
+        // A shadowed `withContext` behaves as an ordinary call whose trailing block is a statement body.
+        let shadowed_src = r#"
+fn withContext(x: Int, body: () -> Unit) {}
+let res = withContext(1) {
+    "ShadowedBodyLine"
+}
+"#;
+        let shadowed_tree = SyntaxTree::parse(shadowed_src);
+        assert!(shadowed_tree.errors.is_empty(), "{:?}", shadowed_tree.errors);
+        let shadowed_spans = extract_text_template_spans(&shadowed_tree, &[]);
+        let shadowed_extracted: Vec<&str> = shadowed_spans
+            .iter()
+            .map(|s| &shadowed_src[s.content.range()])
+            .collect();
+        assert_eq!(shadowed_extracted, vec!["ShadowedBodyLine"]);
     }
 }

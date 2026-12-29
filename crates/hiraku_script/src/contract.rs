@@ -262,7 +262,6 @@ impl Canonicalizer<'_> {
             | T::UInt
             | T::Float
             | T::Duration
-            | T::Percent
             | T::String
             | T::TextTemplate
             | T::Symbol

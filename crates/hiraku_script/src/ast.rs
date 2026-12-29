@@ -29,6 +29,8 @@ pub struct Attribute {
     pub name: String,
     pub name_span: Span,
     pub arguments: Vec<Argument>,
+    /// Typed parameter list for `@:context(name: Type, ...)`.
+    pub parameters: Vec<FunctionParameter>,
     pub span: Span,
 }
 
@@ -38,6 +40,7 @@ impl Attribute {
             name: name.into(),
             name_span: span,
             arguments: Vec::new(),
+            parameters: Vec::new(),
             span,
         }
     }
@@ -52,6 +55,7 @@ impl Attribute {
             name: name.into(),
             name_span,
             arguments,
+            parameters: Vec::new(),
             span,
         }
     }
@@ -155,6 +159,8 @@ pub enum Stmt {
         bounds: Vec<ProtocolBound>,
         auto_bounds: Vec<AutoProtocolBound>,
         witnesses: Vec<ProtocolWitness>,
+        /// Compile-time context parameters from `@:context(name: Type, ...)`.
+        context_parameters: Vec<FunctionParameter>,
         parameters: Vec<FunctionParameter>,
         return_type: Option<TypeExpr>,
         body: Block,
@@ -163,6 +169,13 @@ pub enum Stmt {
     Let {
         mutable: bool,
         name: String,
+        type_annotation: Option<TypeExpr>,
+        value: Expr,
+        span: Span,
+    },
+    LetTuple {
+        mutable: bool,
+        pattern: TuplePattern,
         type_annotation: Option<TypeExpr>,
         value: Expr,
         span: Span,
@@ -196,6 +209,52 @@ pub enum Stmt {
     Continue {
         span: Span,
     },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum TuplePattern {
+    Ident {
+        name: String,
+        mutable: bool,
+        span: Span,
+    },
+    Wildcard(Span),
+    Unit(Span),
+    Tuple {
+        elements: Vec<TuplePattern>,
+        span: Span,
+    },
+}
+
+impl TuplePattern {
+    pub fn span(&self) -> Span {
+        match self {
+            Self::Ident { span, .. }
+            | Self::Wildcard(span)
+            | Self::Unit(span)
+            | Self::Tuple { span, .. } => *span,
+        }
+    }
+
+    /// Visits every bound identifier in source order with `(name, mutable, span)`.
+    pub fn for_each_binding(&self, mut visit: impl FnMut(&str, bool, Span)) {
+        let mut stack = vec![self];
+        while let Some(pattern) = stack.pop() {
+            match pattern {
+                Self::Ident {
+                    name,
+                    mutable,
+                    span,
+                } => visit(name, *mutable, *span),
+                Self::Wildcard(_) | Self::Unit(_) => {}
+                Self::Tuple { elements, .. } => {
+                    for element in elements.iter().rev() {
+                        stack.push(element);
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -312,6 +371,7 @@ impl Stmt {
                 visit(value);
             }
             Self::Let { value, .. }
+            | Self::LetTuple { value, .. }
             | Self::LetDestructure { value, .. }
             | Self::Return { value: Some(value), .. }
             | Self::Global { value: Some(value), .. }
@@ -365,6 +425,7 @@ impl Expr {
             }
             ExprKind::Member { object, .. }
             | ExprKind::SafeMember { object, .. }
+            | ExprKind::TupleIndex { object, .. }
             | ExprKind::UnaryMinus(object)
             | ExprKind::Not(object)
             | ExprKind::NonNull(object)
@@ -449,13 +510,15 @@ pub enum ExprKind {
         value: f64,
         unit: NumberUnit,
     },
-    /// A string literal. In a `TextTemplate` position a literal without `${`
-    /// is translatable rich text; `env` lists its `#env.path` reads.
+    /// A string literal. Ordinary `"..."` / `'...'` / `"""..."""` strings are
+    /// pure static literals (and in a `TextTemplate` position denote
+    /// translatable rich text whose `#env.path` reads are listed in `env`).
+    /// Format strings `f"..."` / `f"""..."""` populate `interpolations`.
     String {
         value: String,
         env: Vec<EnvReference>,
-        /// One parsed expression per `${...}` segment, in source order.
-        /// Inert literal sources such as HSON never populate this list.
+        /// One parsed expression per interpolation segment in a format string,
+        /// in source order. Always empty for ordinary static string literals.
         interpolations: Vec<Expr>,
     },
     UnaryMinus(Box<Expr>),
@@ -467,6 +530,11 @@ pub enum ExprKind {
     SafeMember {
         object: Box<Expr>,
         name: String,
+    },
+    TupleIndex {
+        object: Box<Expr>,
+        index: u32,
+        safe: bool,
     },
     Elvis {
         value: Box<Expr>,
@@ -546,7 +614,6 @@ pub enum BinaryOp {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NumberUnit {
     Scalar,
-    Percent,
 }
 
 #[derive(Clone, Debug, PartialEq)]

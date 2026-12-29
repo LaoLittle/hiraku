@@ -823,7 +823,6 @@ fn emit_native_authoring_meta(
         preview: #preview_tok,
         fluent: #fluent_tok,
         parameters: vec![ #( #param_tokens ),* ],
-        overload_parameters: Vec::new(),
     })
 }
 

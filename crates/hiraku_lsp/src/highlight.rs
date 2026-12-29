@@ -56,7 +56,6 @@ const BUILTIN_TYPES: &[&str] = &[
     "Module",
     "Never",
     "Optional",
-    "Percent",
     "Result",
     "Self",
     "String",
@@ -308,7 +307,10 @@ fn highlight_slice_tokens_with_depth(
             }
             TokenKind::Literal { kind, suffix_start } => match kind {
                 LiteralKind::Str { .. } | LiteralKind::RawStr { .. } => {
-                    emit_string_with_interpolations_depth(source, token.span, out, depth);
+                    out.push(HighlightToken {
+                        span: token.span,
+                        kind: HighlightKind::String,
+                    });
                 }
                 LiteralKind::FormatStr { .. } | LiteralKind::RawFormatStr { .. } => {
                     emit_format_string_depth(source, token.span, out, depth);
@@ -822,82 +824,13 @@ fn emit_format_string_depth(source: &str, span: Span, out: &mut Vec<HighlightTok
     push(content.end, span.end, HighlightKind::String, out);
 }
 
-/// Splits a string literal token into `String` segments, `${` / `}` `StringInterpolation`
-/// delimiters, and recursively highlighted HirakuScript tokens inside each `${...}` expression.
-fn emit_string_with_interpolations_depth(
-    source: &str,
-    span: Span,
-    out: &mut Vec<HighlightToken>,
-    depth: u8,
-) {
-    let interps = crate::strings::scan_string_interpolations(source, span);
-    if interps.is_empty() {
-        out.push(HighlightToken {
-            span,
-            kind: HighlightKind::String,
-        });
-        return;
-    }
-
-    let mut seg_start = span.start;
-    for interp in interps {
-        if seg_start < interp.open_start {
-            out.push(HighlightToken {
-                span: Span::new_with_end(seg_start, interp.open_start),
-                kind: HighlightKind::String,
-            });
-        }
-        out.push(HighlightToken {
-            span: Span::new_with_end(interp.open_start, interp.inner_start),
-            kind: HighlightKind::StringInterpolation,
-        });
-        if interp.inner_start < interp.inner_end {
-            if depth < 8 {
-                let inner_src = &source[interp.inner_start..interp.inner_end];
-                let inner_tree = SyntaxTree::parse(inner_src);
-                let mut inner_tokens = Vec::new();
-                highlight_slice_tokens_with_depth(
-                    inner_src,
-                    &inner_tree.tokens,
-                    &mut inner_tokens,
-                    depth + 1,
-                );
-                for mut tok in inner_tokens {
-                    tok.span.start += interp.inner_start;
-                    tok.span.end += interp.inner_start;
-                    out.push(tok);
-                }
-            } else {
-                out.push(HighlightToken {
-                    span: Span::new_with_end(interp.inner_start, interp.inner_end),
-                    kind: HighlightKind::StringInterpolation,
-                });
-            }
-        }
-        if interp.terminated && interp.inner_end < interp.close_end {
-            out.push(HighlightToken {
-                span: Span::new_with_end(interp.inner_end, interp.close_end),
-                kind: HighlightKind::StringInterpolation,
-            });
-        }
-        seg_start = interp.close_end;
-    }
-
-    if seg_start < span.end {
-        out.push(HighlightToken {
-            span: Span::new_with_end(seg_start, span.end),
-            kind: HighlightKind::String,
-        });
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn highlights_keywords_modules_methods_strings_and_interpolations() {
-        let src = "// intro\nlet next = @root.ch01.adv01\nchar(\"hero\").pose(\"smile\").at(0.5, 1.0)\n\"Hello ${name}!\"\nwait(500ms)\n";
+        let src = "// intro\nlet next = @root.ch01.adv01\nchar(\"hero\").pose(\"smile\").at(0.5, 1.0)\n\"Literal ${kept}!\"\nf\"Hello {name}!\"\nwait(500ms)\n";
         let tokens = highlight(src);
         let find = |needle: &str| {
             let start = src.find(needle).unwrap();
@@ -918,9 +851,21 @@ mod tests {
         assert_eq!(find("char"), Some(HighlightKind::Function));
         assert_eq!(find("pose"), Some(HighlightKind::Method));
         assert_eq!(find("0.5"), Some(HighlightKind::Number));
-        assert_eq!(find("${"), Some(HighlightKind::StringInterpolation));
+        assert_eq!(find("\"Literal ${kept}!\""), Some(HighlightKind::String));
+        let open_brace = src.find("{name}").unwrap();
+        assert!(tokens.iter().any(|t| {
+            t.span.start == open_brace
+                && t.span.end == open_brace + 1
+                && t.kind == HighlightKind::StringInterpolation
+        }));
         assert_eq!(find("name"), Some(HighlightKind::Variable));
-        assert_eq!(find("}"), Some(HighlightKind::StringInterpolation));
+        assert_eq!(find("}!"), None);
+        let close_brace = src.rfind('}').unwrap();
+        assert!(tokens.iter().any(|t| {
+            t.span.start == close_brace
+                && t.span.end == close_brace + 1
+                && t.kind == HighlightKind::StringInterpolation
+        }));
         assert_eq!(find("500ms"), Some(HighlightKind::Duration));
 
         // Sorted, non-overlapping, valid UTF-8 boundaries.
@@ -986,7 +931,7 @@ mod tests {
         src.push_str("*/\n");
         for i in 0..200 {
             src.push_str(&format!(
-                "char(\"hero_{i}\").pose(\"smile\").at(0.5, 1.0)\n\"Line {i} ${{val}}\"\n"
+                "char(\"hero_{i}\").pose(\"smile\").at(0.5, 1.0)\nf\"Line {i} {{val}}\"\n"
             ));
         }
         let full = highlight(&src);

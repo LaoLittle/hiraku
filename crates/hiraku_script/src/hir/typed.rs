@@ -208,6 +208,11 @@ pub enum HirExprKind<'hir> {
         safe: bool,
         optional_field: bool,
     },
+    TupleIndex {
+        object: &'hir HirExpr<'hir>,
+        index: u32,
+        safe: bool,
+    },
     NonNull(&'hir HirExpr<'hir>),
     OptionalSome(&'hir HirExpr<'hir>),
     Cast {
@@ -752,6 +757,8 @@ struct Lowerer<'hir, 'manifest> {
     ambiguous_external_methods: BTreeSet<(TypeId, SymbolId)>,
     protocol_associated_types: BTreeMap<String, BTreeSet<String>>,
     witness_locals: Vec<(FunctionWitness, HirLocalId)>,
+    /// Lexical stack of active compile-time context bindings (`@:context` params and `withContext`).
+    context_scope: Vec<Vec<(ScriptType, HirLocalId)>>,
     current_auto_bounds: Vec<(SymbolId, String)>,
     direct_callee: bool,
     static_methods: BTreeMap<(TypeId, SymbolId), HirFunctionId>,
@@ -787,7 +794,7 @@ struct Lowerer<'hir, 'manifest> {
     inference_entry: Option<usize>,
     entry_bindings: BTreeMap<SymbolId, Vec<(usize, HirLocalId)>>,
     entry_slots: BTreeMap<usize, HirLocalId>,
-    /// Host policy: reject `${...}` interpolation where translatable text is expected.
+    /// Host policy: reject format string interpolation where translatable text is expected.
     /// not appear where translatable text is expected.
     require_text_ids: bool,
     /// Keyed by literal span: inference may lower one literal more than once.
@@ -867,6 +874,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
             ambiguous_external_methods: BTreeSet::new(),
             protocol_associated_types: BTreeMap::new(),
             witness_locals: Vec::new(),
+            context_scope: Vec::new(),
             current_auto_bounds: Vec::new(),
             direct_callee: false,
             static_methods: BTreeMap::new(),
@@ -1428,6 +1436,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                 type_parameters,
                 auto_bounds,
                 witnesses,
+                context_parameters,
                 parameters,
                 return_type,
                 span,
@@ -1461,7 +1470,59 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                 &mut self.errors,
             );
             self.push_type_parameters(type_parameters);
-            let parameter_types: Vec<ScriptType> = parameters
+            if !context_parameters.is_empty() {
+                if name.contains("::protocol#")
+                    || attributes.iter().any(|a| a.name == "statementCommit")
+                {
+                    self.error(
+                        "@:context is not supported on protocol implementations or @:statementCommit hooks",
+                        *span,
+                    );
+                }
+                if context_parameters.len() > u8::MAX as usize {
+                    self.error("too many `@:context` parameters (maximum 255)", *span);
+                }
+            }
+            let checked_context_parameters: &[crate::FunctionParameter] =
+                if context_parameters.len() > u8::MAX as usize {
+                    &[]
+                } else {
+                    context_parameters
+                };
+            let context_types: Vec<ScriptType> = checked_context_parameters
+                .iter()
+                .map(|parameter| match parameter.ty.as_ref() {
+                    Some(ty) => self.type_from_ast(ty).unwrap_or(ScriptType::Any),
+                    None => {
+                        self.error(
+                            format!(
+                                "context parameter `{}` requires an explicit type annotation",
+                                parameter.name
+                            ),
+                            parameter.span,
+                        );
+                        ScriptType::Any
+                    }
+                })
+                .collect();
+            for j in 1..context_types.len() {
+                if (0..j).any(|i| {
+                    context_types[i] == context_types[j]
+                        || (context_types[i] != ScriptType::Any
+                            && context_types[j] != ScriptType::Any
+                            && context_types[i].accepts(&context_types[j])
+                            && context_types[j].accepts(&context_types[i]))
+                }) {
+                    self.error(
+                        format!(
+                            "duplicate context parameter type `{}` in `@:context(...)`",
+                            format_type_for_diagnostic(self, &context_types[j])
+                        ),
+                        checked_context_parameters[j].span,
+                    );
+                }
+            }
+            let raw_parameter_types: Vec<ScriptType> = parameters
                 .iter()
                 .map(|parameter| match parameter.ty.as_ref() {
                     Some(ty) => self.type_from_ast(ty).unwrap_or(ScriptType::Any),
@@ -1477,11 +1538,36 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                     }
                 })
                 .collect();
+            // Real ABI parameter list: `[self?, ctx0, ctx1, ..., normal0, normal1, ...]`.
+            let mut parameter_types =
+                Vec::with_capacity(raw_parameter_types.len() + context_types.len());
+            if has_self {
+                if let Some(self_ty) = raw_parameter_types.first() {
+                    parameter_types.push(self_ty.clone());
+                }
+                parameter_types.extend(context_types.iter().cloned());
+                parameter_types.extend(raw_parameter_types.iter().skip(1).cloned());
+            } else {
+                parameter_types.extend(context_types.iter().cloned());
+                parameter_types.extend(raw_parameter_types.iter().cloned());
+            }
             let mut param_specs = Vec::new();
             let mut seen_param_names = BTreeSet::new();
+            for ctx_param in context_parameters {
+                if !seen_param_names.insert(ctx_param.name.as_str()) {
+                    self.error(
+                        format!("duplicate parameter name `{}`", ctx_param.name),
+                        ctx_param.span,
+                    );
+                }
+                param_specs.push(crate::call_binding::FunctionParamSpec {
+                    name: ctx_param.name.clone(),
+                    default: None,
+                });
+            }
             let mut saw_default = false;
             for (param_idx, (parameter, param_ty)) in
-                parameters.iter().zip(parameter_types.iter()).enumerate()
+                parameters.iter().zip(raw_parameter_types.iter()).enumerate()
             {
                 if !seen_param_names.insert(parameter.name.as_str()) {
                     self.error(
@@ -1534,6 +1620,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
             }
             let call_spec = Arc::new(crate::call_binding::FunctionCallSpec {
                 parameters: param_specs,
+                context_count: context_parameters.len().min(u8::MAX as usize) as u8,
             });
             if let Some((owner_name, method)) = name.split_once("::") {
                 let owner_name = owner_name
@@ -1556,18 +1643,70 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                         .is_some_and(|parameter| parameter.name == "self")
                     {
                         self.methods.insert((owner, method), id);
-                        if let Some((_, member)) = self
+                        if let Some((base_proto, raw_member)) = self
                             .symbols
                             .resolve(method)
-                            .and_then(|name| name.strip_prefix("protocol#"))
-                            .and_then(|name| name.split_once('#'))
+                            .and_then(Self::protocol_base_and_method)
+                            .map(|(b, m)| (b.to_owned(), m.to_owned()))
                         {
-                            let member = member.to_owned();
-                            let member = self.symbol(&member);
-                            self.protocol_methods
-                                .entry((owner, member))
-                                .or_default()
-                                .push(id);
+                            if base_proto == "Callable"
+                                && raw_member == "call"
+                                && let Some(arg_ty) = parameter_types.get(1)
+                                && !matches!(
+                                    arg_ty,
+                                    ScriptType::Unit | ScriptType::TupleOf(_) | ScriptType::Never
+                                )
+                            {
+                                let arg_desc = format_type_for_diagnostic(self, arg_ty);
+                                self.error(
+                                    format!(
+                                        "`Callable` argument type must be `()` or a tuple type (e.g. `Callable<({arg_desc},)>`), got `{arg_desc}`"
+                                    ),
+                                    *span,
+                                );
+                            }
+                            let member_sym = self.symbol(&raw_member);
+                            let dup_local = self
+                                .protocol_methods
+                                .get(&(owner, member_sym))
+                                .is_some_and(|existing| {
+                                    existing.iter().any(|&other_id| {
+                                        self.symbols
+                                            .resolve(self.functions[other_id.0 as usize].name)
+                                            .and_then(Self::protocol_base_and_method)
+                                            .is_some_and(|(b, _)| b == base_proto)
+                                            && self.functions[other_id.0 as usize].parameters
+                                                == parameter_types
+                                    })
+                                });
+                            let dup_external = self
+                                .external_protocol_methods
+                                .get(&(owner, member_sym))
+                                .is_some_and(|existing| {
+                                    existing.iter().any(|&other_sym| {
+                                        self.symbols
+                                            .resolve(other_sym)
+                                            .and_then(Self::protocol_base_and_method)
+                                            .is_some_and(|(b, _)| b == base_proto)
+                                            && self
+                                                .external_functions
+                                                .get(&other_sym)
+                                                .is_some_and(|sig| sig.parameters == parameter_types)
+                                    })
+                                });
+                            if dup_local || dup_external {
+                                self.error(
+                                    format!(
+                                        "duplicate protocol implementation `{base_proto}.{raw_member}` for this type with equivalent signature"
+                                    ),
+                                    *span,
+                                );
+                            } else {
+                                self.protocol_methods
+                                    .entry((owner, member_sym))
+                                    .or_default()
+                                    .push(id);
+                            }
                         }
                     } else {
                         self.static_methods.insert((owner, method), id);
@@ -1589,16 +1728,58 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                     .unwrap_or(ScriptType::Any),
                 None => ScriptType::Unit,
             };
+            let mut seen_witness_sigs: Vec<(SymbolId, String, SymbolId, Vec<ScriptType>)> =
+                Vec::new();
             let witnesses = witnesses
                 .iter()
                 .map(|witness| {
                     let parameter = self.symbol(&witness.parameter);
                     let method = self.symbol(&witness.method);
-                    let parameters = witness
+                    let parameters: Vec<ScriptType> = witness
                         .parameters
                         .iter()
                         .map(|ty| self.type_from_ast(ty).unwrap_or(ScriptType::Any))
                         .collect();
+                    if witness.protocol == "Callable"
+                        && witness.method == "call"
+                        && let Some(arg_ty) = parameters.get(1)
+                        && !matches!(
+                            arg_ty,
+                            ScriptType::Unit
+                                | ScriptType::TupleOf(_)
+                                | ScriptType::TypeParameter(_)
+                                | ScriptType::Never
+                        )
+                    {
+                        let arg_desc = format_type_for_diagnostic(self, arg_ty);
+                        self.error(
+                            format!(
+                                "`Callable` argument type must be `()` or a tuple type (e.g. `Callable<({arg_desc},)>`), got `{arg_desc}`"
+                            ),
+                            *span,
+                        );
+                    }
+                    if seen_witness_sigs.iter().any(|(p, proto, m, ps)| {
+                        *p == parameter
+                            && *proto == witness.protocol
+                            && *m == method
+                            && *ps == parameters
+                    }) {
+                        self.error(
+                            format!(
+                                "duplicate protocol bound `{}` on `{}` with equivalent signature",
+                                witness.protocol, witness.parameter
+                            ),
+                            *span,
+                        );
+                    } else {
+                        seen_witness_sigs.push((
+                            parameter,
+                            witness.protocol.clone(),
+                            method,
+                            parameters.clone(),
+                        ));
+                    }
                     let result = self
                         .type_from_ast(&witness.result)
                         .unwrap_or(ScriptType::Any);
@@ -1680,6 +1861,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
             attributes,
             name,
             type_parameters,
+            context_parameters,
             parameters,
             return_type,
             body,
@@ -1695,6 +1877,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
         self.current_function = Some(function_id);
         self.scopes.clear();
         self.witness_locals.clear();
+        self.context_scope.clear();
         self.closure_depth = 0;
         self.closure_mutated_locals.clear();
         self.function_closure_mutated_names.clear();
@@ -1702,8 +1885,38 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
         self.current_auto_bounds = self.functions[function_id.0 as usize].auto_bounds.clone();
         self.scopes.push(BTreeMap::new());
         self.push_type_parameters(type_parameters);
+        let has_self = self.functions[function_id.0 as usize].has_self;
         let mut lowered_parameters = Vec::new();
-        for parameter in parameters {
+        let mut ctx_frame = Vec::new();
+        if has_self
+            && let Some(self_param) = parameters.first()
+        {
+            let ty = self_param
+                .ty
+                .as_ref()
+                .and_then(|ty| self.type_from_ast(ty))
+                .unwrap_or(ScriptType::Any);
+            lowered_parameters.push(self.declare_local(
+                &self_param.name,
+                ty,
+                false,
+                self_param.span,
+            ));
+        }
+        for ctx_param in context_parameters {
+            let ty = ctx_param
+                .ty
+                .as_ref()
+                .and_then(|ty| self.type_from_ast(ty))
+                .unwrap_or(ScriptType::Any);
+            let local = self.declare_local(&ctx_param.name, ty.clone(), false, ctx_param.span);
+            lowered_parameters.push(local);
+            ctx_frame.push((ty, local));
+        }
+        if !ctx_frame.is_empty() {
+            self.context_scope.push(ctx_frame);
+        }
+        for parameter in parameters.iter().skip(usize::from(has_self)) {
             let ty = parameter
                 .ty
                 .as_ref()
@@ -1740,6 +1953,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
             StatementPosition::Discard
         };
         let body = self.lower_statements(body.statements.iter(), body.span, false, tail);
+        self.context_scope.clear();
         self.implicit_receiver = saved_implicit_receiver;
         self.loop_depth = saved_loop_depth;
         self.return_context.pop();
@@ -2024,7 +2238,26 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
             } else {
                 StatementPosition::Discard
             };
-            if let Some(lowered) = self.lower_statement_in_position(statement, position) {
+            if let Stmt::LetTuple {
+                mutable,
+                pattern,
+                type_annotation,
+                value,
+                span,
+            } = statement
+            {
+                if self.enter_lowering(*span) {
+                    self.lower_let_tuple(
+                        *mutable,
+                        pattern,
+                        type_annotation.as_ref(),
+                        value,
+                        *span,
+                        &mut statements,
+                    );
+                    self.lower_depth -= 1;
+                }
+            } else if let Some(lowered) = self.lower_statement_in_position(statement, position) {
                 if has_following
                     && let Stmt::Expr(Expr {
                         kind:
@@ -2066,8 +2299,30 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
         self.arena.alloc(HirBlock { statements, span })
     }
 
-    fn lower_statement(&mut self, statement: &Stmt) -> Option<&'hir HirStmt<'hir>> {
-        self.lower_statement_in_position(statement, StatementPosition::Discard)
+    fn lower_statement_for_inference(&mut self, statement: &Stmt) {
+        if let Stmt::LetTuple {
+            mutable,
+            pattern,
+            type_annotation,
+            value,
+            span,
+        } = statement
+        {
+            if self.enter_lowering(*span) {
+                let mut discarded = Vec::new();
+                self.lower_let_tuple(
+                    *mutable,
+                    pattern,
+                    type_annotation.as_ref(),
+                    value,
+                    *span,
+                    &mut discarded,
+                );
+                self.lower_depth -= 1;
+            }
+        } else {
+            self.lower_statement_in_position(statement, StatementPosition::Discard);
+        }
     }
 
     fn lower_statement_in_position(
@@ -2112,6 +2367,9 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                     *span,
                 );
                 return None;
+            }
+            Stmt::LetTuple { .. } => {
+                unreachable!("Stmt::LetTuple is lowered in lower_statements")
             }
             Stmt::Enum { .. } | Stmt::TypeAlias { .. } | Stmt::Struct { .. } => return None,
             Stmt::Extend { span, .. }
@@ -2416,7 +2674,12 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
             Stmt::Expr(Expr {
                 kind: ExprKind::If { condition, then_block, else_block },
                 span,
-            }) if !matches!(position, StatementPosition::Value(_)) => {
+            }) if !matches!(position, StatementPosition::Value(_))
+                || (else_block.is_none()
+                    && matches!(
+                        position,
+                        StatementPosition::Value(None | Some(ScriptType::Unit))
+                    )) => {
                 let (truthy, falsy) = self.condition_refinements(condition);
                 let condition = self.lower_condition(condition);
                 let then_block =
@@ -2663,10 +2926,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                     value: *value,
                     unit: *unit,
                 }),
-                match unit {
-                    NumberUnit::Percent => ScriptType::Percent,
-                    NumberUnit::Scalar => ScriptType::Float,
-                },
+                ScriptType::Float,
             ),
             ExprKind::ModuleRef { .. } => {
                 self.error(
@@ -2792,10 +3052,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                 }
                 if !matches!(
                     self.expression_type(value),
-                    ScriptType::Int
-                        | ScriptType::Float
-                        | ScriptType::Percent
-                        | ScriptType::Duration
+                    ScriptType::Int | ScriptType::Float | ScriptType::Duration
                 ) {
                     self.error(
                         "unary minus requires a numeric value or a Negate implementation",
@@ -2840,6 +3097,17 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                         parameters: signature.parameters.clone(),
                         result: Box::new(signature.result.clone()),
                     };
+                    if !self.direct_callee
+                        && self
+                            .external_call_specs
+                            .get(&symbol)
+                            .is_some_and(|spec| spec.context_count > 0)
+                    {
+                        self.error(
+                            "a `@:context` function must be called directly; wrap it in a closure inside a matching context scope",
+                            expression.span,
+                        );
+                    }
                     return self.alloc_expression(
                         HirExprKind::Unresolved(symbol),
                         ty,
@@ -2854,6 +3122,14 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                             && !self.functions[method.0 as usize].witnesses.is_empty()
                         {
                             self.error("a constrained generic method must be called directly; use a typed closure before passing it as a value", expression.span);
+                        }
+                        if !self.direct_callee
+                            && self.functions[method.0 as usize].call_spec.context_count > 0
+                        {
+                            self.error(
+                                "a `@:context` function must be called directly; wrap it in a closure inside a matching context scope",
+                                expression.span,
+                            );
                         }
                         if self
                             .symbols
@@ -2958,6 +3234,80 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                         optional_field,
                     },
                     ty,
+                )
+            }
+            ExprKind::TupleIndex {
+                object,
+                index,
+                safe,
+            } => {
+                let direct = self.direct_callee;
+                self.direct_callee = false;
+                let object = self.lower_expression(object);
+                self.direct_callee = direct;
+                if self.expression_type(object) == &ScriptType::Never {
+                    return self.alloc_expression(object.kind, ScriptType::Never, expression.span);
+                }
+                let object_ty = self.expression_type(object).clone();
+                let (inner_ty, wrap_optional) = match object_ty {
+                    ScriptType::Optional(inner) => {
+                        if !*safe {
+                            self.error(
+                                "optional tuple access requires `?.`, `!`, or a preceding null check",
+                                expression.span,
+                            );
+                        }
+                        (*inner, *safe)
+                    }
+                    other => (other, *safe),
+                };
+                let elem_ty = match &inner_ty {
+                    ScriptType::TupleOf(items) => {
+                        if let Some(ty) = items.get(*index as usize) {
+                            ty.clone()
+                        } else {
+                            self.error(
+                                format!(
+                                    "tuple index `{index}` is out of bounds for tuple of length {}",
+                                    items.len()
+                                ),
+                                expression.span,
+                            );
+                            ScriptType::Never
+                        }
+                    }
+                    ScriptType::Tuple | ScriptType::Any => ScriptType::Any,
+                    ScriptType::Unit => {
+                        self.error(
+                            format!("tuple index `{index}` is out of bounds for unit tuple `()`"),
+                            expression.span,
+                        );
+                        ScriptType::Never
+                    }
+                    ScriptType::Never => ScriptType::Never,
+                    other => {
+                        self.error(
+                            format!(
+                                "cannot access tuple element `.{index}` on non-tuple type {}",
+                                format_type_for_diagnostic(self, other)
+                            ),
+                            expression.span,
+                        );
+                        ScriptType::Never
+                    }
+                };
+                let result_ty = if wrap_optional && elem_ty != ScriptType::Never {
+                    ScriptType::Optional(Box::new(elem_ty))
+                } else {
+                    elem_ty
+                };
+                (
+                    HirExprKind::TupleIndex {
+                        object,
+                        index: *index,
+                        safe: *safe,
+                    },
+                    result_ty,
                 )
             }
             ExprKind::Elvis { value, fallback } => {
@@ -3212,6 +3562,14 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                         expression.span,
                     );
                 }
+                if self.is_with_context_intrinsic(syntax_callee) {
+                    return self.lower_with_context(
+                        expression.span,
+                        arguments,
+                        trailing_block.as_ref(),
+                        expected_result,
+                    );
+                }
                 if matches!(&syntax_callee.kind, ExprKind::Symbol(name) if name == "some") {
                     if trailing_block.is_some() || arguments.len() != 1 {
                         self.error("`.some` expects exactly one value", expression.span);
@@ -3264,7 +3622,20 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                     function = ResolvedFunction::User(id);
                 }
                 let mut receiver = None;
-                if let HirExprKind::Member { object, member, .. } = callee.kind {
+                if let HirExprKind::Member { object, member, safe, .. } = callee.kind {
+                    // Direct `.call(args)` on a closure or function pointer (`ScriptType::Callable`):
+                    // unpacks `()` / `(a,)` / `(a, b, ...)` and invokes the callable directly.
+                    if !safe
+                        && self.symbols.resolve(member) == Some("call")
+                        && matches!(self.expression_type(object), ScriptType::Callable { .. })
+                    {
+                        return self.lower_callable_value_dot_call(
+                            expression.span,
+                            object,
+                            arguments,
+                            trailing_block.as_ref(),
+                        );
+                    }
                     if let ScriptType::TypeParameter(parameter) = self.expression_type(object) {
                         let candidates = self
                             .witness_locals
@@ -3282,6 +3653,83 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                             );
                             receiver = Some(object);
                             function = ResolvedFunction::Dynamic;
+                        } else if candidates.len() > 1
+                            && self.symbols.resolve(member) == Some("call")
+                            && arguments.len() == 1
+                            && arguments[0].label.is_none()
+                            && trailing_block.is_none()
+                        {
+                            let arg = self.lower_expression(&arguments[0].value);
+                            let arg = self.committed_value(arg);
+                            let arg_ty = self.expression_type(arg).clone();
+                            let exact = candidates
+                                .iter()
+                                .filter(|(witness, _)| {
+                                    matches!(
+                                        &witness.signature,
+                                        ScriptType::Callable { parameters, .. }
+                                            if parameters.get(1) == Some(&arg_ty)
+                                    )
+                                })
+                                .cloned()
+                                .collect::<Vec<_>>();
+                            let matched = if !exact.is_empty() {
+                                exact
+                            } else {
+                                candidates
+                                    .into_iter()
+                                    .filter(|(witness, _)| {
+                                        matches!(
+                                            &witness.signature,
+                                            ScriptType::Callable { parameters, .. }
+                                                if parameters.get(1).is_some_and(|p| p.accepts(&arg_ty))
+                                        )
+                                    })
+                                    .collect::<Vec<_>>()
+                            };
+                            if let [(witness, local)] = matched.as_slice() {
+                                let call_callee = self.alloc_expression(
+                                    HirExprKind::Local(*local),
+                                    witness.signature.clone(),
+                                    syntax_callee.span,
+                                );
+                                let result_ty = match &witness.signature {
+                                    ScriptType::Callable { result, .. } => (**result).clone(),
+                                    _ => ScriptType::Never,
+                                };
+                                let call_args = self.arena.alloc_slice_copy(&[
+                                    HirArgument {
+                                        label: None,
+                                        value: object,
+                                        span: object.span,
+                                    },
+                                    HirArgument {
+                                        label: None,
+                                        value: arg,
+                                        span: arg.span,
+                                    },
+                                ]);
+                                return self.alloc_expression(
+                                    HirExprKind::Call {
+                                        type_bindings: &[],
+                                        callee: call_callee,
+                                        arguments: call_args,
+                                        function: ResolvedFunction::Dynamic,
+                                    },
+                                    result_ty,
+                                    expression.span,
+                                );
+                            } else {
+                                self.error(
+                                    "ambiguous or unmatched `Callable.call` bound on generic parameter",
+                                    syntax_callee.span,
+                                );
+                                return self.alloc_expression(
+                                    HirExprKind::Literal(HirLiteral::Unit),
+                                    ScriptType::Never,
+                                    expression.span,
+                                );
+                            }
                         } else {
                             self.error("generic method requires a unique protocol bound declaring this method", syntax_callee.span);
                         }
@@ -3306,6 +3754,20 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                             syntax_callee.span,
                         );
                     }
+                    if self.symbols.resolve(member) == Some("call")
+                        && arguments.len() == 1
+                        && arguments[0].label.is_none()
+                        && trailing_block.is_none()
+                        && !self.methods.contains_key(&(object.ty, member))
+                        && !self.external_methods.contains_key(&(object.ty, member))
+                        && self.callable_protocol_candidates(object, expression.span).len() > 1
+                    {
+                        return self.lower_callable_dot_call_disambiguated(
+                            expression.span,
+                            object,
+                            &arguments[0].value,
+                        );
+                    }
                     let method = self.methods.get(&(object.ty, member)).copied().or_else(|| {
                         let candidates = self.protocol_methods.get(&(object.ty, member))?;
                         if candidates.len() == 1 {
@@ -3320,6 +3782,16 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                             .get(&(object.ty, member))
                             .is_some_and(|methods| methods.len() > 1)
                     {
+                        if self.symbols.resolve(member) == Some("call")
+                            && arguments.len() == 1
+                            && trailing_block.is_none()
+                        {
+                            return self.lower_callable_dot_call_disambiguated(
+                                expression.span,
+                                object,
+                                &arguments[0].value,
+                            );
+                        }
                         let name = self.symbols.resolve(member).unwrap_or("<unknown>");
                         self.error(format!("ambiguous protocol method `{name}`; multiple protocols provide this method for the receiver"), syntax_callee.span);
                         return self.alloc_expression(
@@ -3355,6 +3827,16 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                         self.external_protocol_methods.get(&(object.ty, member))
                     {
                         if candidates.len() > 1 {
+                            if self.symbols.resolve(member) == Some("call")
+                                && arguments.len() == 1
+                                && trailing_block.is_none()
+                            {
+                                return self.lower_callable_dot_call_disambiguated(
+                                    expression.span,
+                                    object,
+                                    &arguments[0].value,
+                                );
+                            }
                             let name = self.symbols.resolve(member).unwrap_or("<unknown>");
                             self.error(format!("ambiguous protocol method `{name}`; multiple protocols provide this method for the receiver"), syntax_callee.span);
                             return self.alloc_expression(
@@ -3476,15 +3958,25 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                         expression.span,
                     );
                 }
-                // Support calling a value whose type conforms to `protocol Callable<Arg>`: `val(arg)` or `val { ... }`.
+                // Support calling a value whose type conforms to `protocol Callable<Args>`:
+                // packs 0 args -> `()`, 1 arg / trailing block -> `(arg,)`, N args -> `(a0, ..., an)`.
                 if function == ResolvedFunction::Dynamic
                     && receiver.is_none()
-                    && let Some((call_fn, call_callee)) =
-                        self.resolve_callable_protocol(callee, effective_callee.span)
+                    && self.has_callable_protocol_impl(callee)
                 {
-                    receiver = Some(callee);
-                    function = call_fn;
-                    callee = call_callee;
+                    if !explicit_types.is_empty() {
+                        self.error(
+                            "callable protocol calls do not accept explicit type arguments",
+                            expression.span,
+                        );
+                    }
+                    return self.lower_callable_protocol_call(
+                        expression.span,
+                        callee,
+                        arguments,
+                        trailing_block.as_ref(),
+                        expected_result,
+                    );
                 }
                 // Resolve the embedding contract before lowering any argument:
                 // record fields and enum shorthand need its contextual types.
@@ -3613,21 +4105,15 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                         if self.expression_type(base_call) == &ScriptType::Never {
                             return base_call;
                         }
-                        if let Some((call_fn, call_callee)) =
-                            self.resolve_callable_protocol(base_call, expression.span)
-                        {
+                        if self.has_callable_protocol_impl(base_call) {
                             let trailing_args = if trailing_block.is_some() {
                                 &[][..]
                             } else {
                                 &arguments[non_trailing_len..]
                             };
-                            return self.finish_lowering_call(
+                            return self.lower_callable_protocol_call(
                                 expression.span,
-                                call_callee,
-                                call_fn,
-                                Some(base_call),
-                                Vec::new(),
-                                None,
+                                base_call,
                                 trailing_args,
                                 trailing_block.as_ref(),
                                 expected_result,
@@ -3856,10 +4342,8 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                 let text_template_colon = *op == BinaryOp::Colon
                     && strings::has_speaker_literal(left)
                     && {
-                        let method = self.symbol("protocol#Colon#colon");
                         let text_ty = self.types.intern(ScriptType::TextTemplate);
-                        self.methods.contains_key(&(text_ty, method))
-                            || self.external_methods.contains_key(&(text_ty, method))
+                        self.has_protocol_method(text_ty, "Colon", "colon")
                     };
                 let mut left = if logical {
                     self.lower_expression_expected(left, Some(&ScriptType::Bool))
@@ -3869,82 +4353,238 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                     self.lower_expression(left)
                 };
                 if let Some((protocol, method)) = crate::intrinsics::binary_protocol(*op) {
-                    let method = self.symbol(&format!("protocol#{protocol}#{method}"));
-                    if !self.methods.contains_key(&(left.ty, method))
-                        && !matches!(
-                            self.expression_type(left),
-                            ScriptType::Int
-                                | ScriptType::UInt
-                                | ScriptType::Float
-                                | ScriptType::Duration
-                        )
-                        && let Some(symbol) = self.external_methods.get(&(left.ty, method)).copied()
-                    {
-                        let signature = self.external_functions[&symbol].clone();
-                        let right = self
-                            .lower_expression_expected(right_syntax, signature.parameters.get(1));
-                        let callee = self.alloc_expression(
-                            HirExprKind::Unresolved(symbol),
-                            ScriptType::Callable {
-                                receiver: None,
-                                parameters: signature.parameters.clone(),
-                                result: Box::new(signature.result.clone()),
-                            },
-                            expression.span,
-                        );
-                        let arguments = self.arena.alloc_slice_copy(&[
-                            HirArgument {
-                                label: None,
-                                value: left,
-                                span: left.span,
-                            },
-                            HirArgument {
-                                label: None,
-                                value: right,
-                                span: right.span,
-                            },
-                        ]);
-                        self.check_call(
-                            ResolvedFunction::External(symbol),
-                            callee,
-                            arguments,
-                            &[],
-                            expression.span,
-                        );
-                        return self.alloc_expression(
-                            HirExprKind::Call {
-                                type_bindings: &[],
-                                callee,
-                                arguments,
-                                function: ResolvedFunction::External(symbol),
-                            },
-                            signature.result.clone(),
-                            expression.span,
-                        );
-                    }
-                    if let Some(function) = self.methods.get(&(left.ty, method)).copied() {
-                        // Resolve contextual numeric literals before selecting
-                        // their protocol implementation below.
-                        let primitive = matches!(
-                            self.expression_type(left),
-                            ScriptType::Int
-                                | ScriptType::UInt
-                                | ScriptType::Float
-                                | ScriptType::Duration
-                                | ScriptType::String
-                                | ScriptType::Bool
-                        );
-                        if !primitive || *op == BinaryOp::Colon {
-                            let expected =
-                                self.functions[function.0 as usize].parameters[1].clone();
-                            let right =
-                                self.lower_expression_expected(right_syntax, Some(&expected));
-                            self.check_assignment(
-                                &expected,
-                                &self.expression_type(right).clone(),
-                                right.span,
+                    let primitive = matches!(
+                        self.expression_type(left),
+                        ScriptType::Int
+                            | ScriptType::UInt
+                            | ScriptType::Float
+                            | ScriptType::Duration
+                            | ScriptType::String
+                            | ScriptType::Bool
+                    );
+                    if !primitive || *op == BinaryOp::Colon {
+                        let member = self.symbol(method);
+                        let local_ids: Vec<HirFunctionId> = self
+                            .protocol_methods
+                            .get(&(left.ty, member))
+                            .into_iter()
+                            .flatten()
+                            .copied()
+                            .filter(|&id| {
+                                self.symbols
+                                    .resolve(self.functions[id.0 as usize].name)
+                                    .and_then(Self::protocol_base_and_method)
+                                    .is_some_and(|(base, m)| base == protocol && m == method)
+                            })
+                            .collect();
+                        let ext_syms: Vec<SymbolId> = self
+                            .external_protocol_methods
+                            .get(&(left.ty, member))
+                            .into_iter()
+                            .flatten()
+                            .copied()
+                            .filter(|&sym| {
+                                self.symbols
+                                    .resolve(sym)
+                                    .and_then(Self::protocol_base_and_method)
+                                    .is_some_and(|(base, m)| base == protocol && m == method)
+                            })
+                            .collect();
+                        enum BinOpCandidate {
+                            Local(HirFunctionId, ScriptType),
+                            External(SymbolId, ScriptType),
+                        }
+                        let mut candidates: Vec<BinOpCandidate> =
+                            Vec::with_capacity(local_ids.len() + ext_syms.len());
+                        for id in local_ids {
+                            if let Some(rhs_param) =
+                                self.functions[id.0 as usize].parameters.get(1).cloned()
+                            {
+                                candidates.push(BinOpCandidate::Local(id, rhs_param));
+                            }
+                        }
+                        for sym in ext_syms {
+                            if let Some(rhs_param) = self
+                                .external_functions
+                                .get(&sym)
+                                .and_then(|sig| sig.parameters.get(1))
+                                .cloned()
+                            {
+                                candidates.push(BinOpCandidate::External(sym, rhs_param));
+                            }
+                        }
+                        if candidates.len() == 1 {
+                            match candidates.pop().unwrap() {
+                                BinOpCandidate::Local(function, expected) => {
+                                    let right = self
+                                        .lower_expression_expected(right_syntax, Some(&expected));
+                                    self.check_assignment(
+                                        &expected,
+                                        &self.expression_type(right).clone(),
+                                        right.span,
+                                    );
+                                    return self.accessor_call(
+                                        function,
+                                        &[left, right],
+                                        expression.span,
+                                    );
+                                }
+                                BinOpCandidate::External(symbol, expected) => {
+                                    let signature = self.external_functions[&symbol].clone();
+                                    let right = self
+                                        .lower_expression_expected(right_syntax, Some(&expected));
+                                    let callee = self.alloc_expression(
+                                        HirExprKind::Unresolved(symbol),
+                                        ScriptType::Callable {
+                                            receiver: None,
+                                            parameters: signature.parameters.clone(),
+                                            result: Box::new(signature.result.clone()),
+                                        },
+                                        expression.span,
+                                    );
+                                    let arguments = self.arena.alloc_slice_copy(&[
+                                        HirArgument {
+                                            label: None,
+                                            value: left,
+                                            span: left.span,
+                                        },
+                                        HirArgument {
+                                            label: None,
+                                            value: right,
+                                            span: right.span,
+                                        },
+                                    ]);
+                                    self.check_call(
+                                        ResolvedFunction::External(symbol),
+                                        callee,
+                                        arguments,
+                                        &[],
+                                        expression.span,
+                                    );
+                                    return self.alloc_expression(
+                                        HirExprKind::Call {
+                                            type_bindings: &[],
+                                            callee,
+                                            arguments,
+                                            function: ResolvedFunction::External(symbol),
+                                        },
+                                        signature.result.clone(),
+                                        expression.span,
+                                    );
+                                }
+                            }
+                        } else if candidates.len() > 1 {
+                            let first_rhs = match &candidates[0] {
+                                BinOpCandidate::Local(_, ty) | BinOpCandidate::External(_, ty) => {
+                                    ty
+                                }
+                            };
+                            let shared_expected = candidates
+                                .iter()
+                                .all(|c| match c {
+                                    BinOpCandidate::Local(_, ty)
+                                    | BinOpCandidate::External(_, ty) => ty == first_rhs,
+                                })
+                                .then(|| first_rhs.clone());
+                            let right = self.lower_expression_expected(
+                                right_syntax,
+                                shared_expected.as_ref(),
                             );
-                            return self.accessor_call(function, &[left, right], expression.span);
+                            let right_ty = self.expression_type(right).clone();
+                            let exact: Vec<usize> = candidates
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, c)| match c {
+                                    BinOpCandidate::Local(_, ty)
+                                    | BinOpCandidate::External(_, ty) => ty == &right_ty,
+                                })
+                                .map(|(i, _)| i)
+                                .collect();
+                            let matched: Vec<usize> = if !exact.is_empty() {
+                                exact
+                            } else {
+                                candidates
+                                    .iter()
+                                    .enumerate()
+                                    .filter(|(_, c)| match c {
+                                        BinOpCandidate::Local(_, ty)
+                                        | BinOpCandidate::External(_, ty) => ty.accepts(&right_ty),
+                                    })
+                                    .map(|(i, _)| i)
+                                    .collect()
+                            };
+                            if matched.len() == 1 {
+                                match &candidates[matched[0]] {
+                                    BinOpCandidate::Local(function, _) => {
+                                        return self.accessor_call(
+                                            *function,
+                                            &[left, right],
+                                            expression.span,
+                                        );
+                                    }
+                                    BinOpCandidate::External(symbol, _) => {
+                                        let symbol = *symbol;
+                                        let signature = self.external_functions[&symbol].clone();
+                                        let callee = self.alloc_expression(
+                                            HirExprKind::Unresolved(symbol),
+                                            ScriptType::Callable {
+                                                receiver: None,
+                                                parameters: signature.parameters.clone(),
+                                                result: Box::new(signature.result.clone()),
+                                            },
+                                            expression.span,
+                                        );
+                                        let arguments = self.arena.alloc_slice_copy(&[
+                                            HirArgument {
+                                                label: None,
+                                                value: left,
+                                                span: left.span,
+                                            },
+                                            HirArgument {
+                                                label: None,
+                                                value: right,
+                                                span: right.span,
+                                            },
+                                        ]);
+                                        return self.alloc_expression(
+                                            HirExprKind::Call {
+                                                type_bindings: &[],
+                                                callee,
+                                                arguments,
+                                                function: ResolvedFunction::External(symbol),
+                                            },
+                                            signature.result.clone(),
+                                            expression.span,
+                                        );
+                                    }
+                                }
+                            } else if matched.len() > 1 {
+                                self.error(
+                                    format!(
+                                        "ambiguous `{protocol}.{method}` operator for right-hand operand of type {}",
+                                        format_type_for_diagnostic(self, &right_ty)
+                                    ),
+                                    expression.span,
+                                );
+                                return self.alloc_expression(
+                                    HirExprKind::Literal(HirLiteral::Unit),
+                                    ScriptType::Never,
+                                    expression.span,
+                                );
+                            } else {
+                                self.error(
+                                    format!(
+                                        "no `{protocol}.{method}` implementation accepts right-hand operand of type {}",
+                                        format_type_for_diagnostic(self, &right_ty)
+                                    ),
+                                    right.span,
+                                );
+                                return self.alloc_expression(
+                                    HirExprKind::Literal(HirLiteral::Unit),
+                                    ScriptType::Never,
+                                    expression.span,
+                                );
+                            }
                         }
                     }
                 }
@@ -4153,8 +4793,10 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                     );
                 }
                 if let Some((protocol, method)) = crate::intrinsics::binary_protocol(*op) {
-                    let method = self.symbol(&format!("protocol#{protocol}#{method}"));
-                    if let Some(function) = self.methods.get(&(left.ty, method)).copied() {
+                    let rhs_ty = self.expression_type(right).clone();
+                    if let Some(function) =
+                        self.find_local_protocol_method(left.ty, protocol, method, Some(&rhs_ty))
+                    {
                         let expected = self.functions[function.0 as usize].parameters[1].clone();
                         self.check_assignment(
                             &expected,
@@ -4163,7 +4805,9 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                         );
                         return self.accessor_call(function, &[left, right], expression.span);
                     }
-                    if let Some(symbol) = self.external_methods.get(&(left.ty, method)).copied() {
+                    if let Some(symbol) =
+                        self.find_external_protocol_method(left.ty, protocol, method, Some(&rhs_ty))
+                    {
                         let expected = self.external_functions[&symbol].parameters[1].clone();
                         self.check_assignment(
                             &expected,
@@ -4192,15 +4836,147 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
     }
 
     /// Lowers expressions whose abbreviated static member is determined by
-    /// the surrounding parameter type. For example, when `at` expects
-    /// `UiPosition`, `.rel(50, 50)` is resolved as `UiPosition.rel(50, 50)`.
+    /// the surrounding parameter type. For example, when `width` expects
+    /// `Length`, `.pct(50)` is resolved as `Length.pct(50)`.
     /// This keeps selector syntax concise without making static member names
-    /// globally unique.
-    fn resolve_callable_protocol(
+    fn protocol_base_and_method<'a>(full_name: &'a str) -> Option<(&'a str, &'a str)> {
+        let rest = full_name
+            .split_once("::protocol#")
+            .map(|(_, rest)| rest)
+            .or_else(|| full_name.strip_prefix("protocol#"))?;
+        let (proto, member) = rest.split_once('#')?;
+        let base = proto.split_once('<').map_or(proto, |(base, _)| base);
+        Some((base, member))
+    }
+
+    fn has_local_protocol_method(&mut self, owner: TypeId, protocol: &str, method: &str) -> bool {
+        let member = self.symbol(method);
+        self.protocol_methods
+            .get(&(owner, member))
+            .is_some_and(|ids| {
+                ids.iter().any(|&id| {
+                    self.symbols
+                        .resolve(self.functions[id.0 as usize].name)
+                        .and_then(Self::protocol_base_and_method)
+                        .is_some_and(|(base, m)| base == protocol && m == method)
+                })
+            })
+    }
+
+    fn has_protocol_method(&mut self, owner: TypeId, protocol: &str, method: &str) -> bool {
+        if self.has_local_protocol_method(owner, protocol, method) {
+            return true;
+        }
+        let member = self.symbol(method);
+        self.external_protocol_methods
+            .get(&(owner, member))
+            .is_some_and(|syms| {
+                syms.iter().any(|&sym| {
+                    self.symbols
+                        .resolve(sym)
+                        .and_then(Self::protocol_base_and_method)
+                        .is_some_and(|(base, m)| base == protocol && m == method)
+                })
+            })
+    }
+
+    fn find_local_protocol_method(
+        &mut self,
+        owner: TypeId,
+        protocol: &str,
+        method: &str,
+        rhs_ty: Option<&ScriptType>,
+    ) -> Option<HirFunctionId> {
+        let member = self.symbol(method);
+        let ids: Vec<HirFunctionId> = self
+            .protocol_methods
+            .get(&(owner, member))?
+            .iter()
+            .copied()
+            .filter(|&id| {
+                self.symbols
+                    .resolve(self.functions[id.0 as usize].name)
+                    .and_then(Self::protocol_base_and_method)
+                    .is_some_and(|(base, m)| base == protocol && m == method)
+            })
+            .collect();
+        if ids.is_empty() {
+            return None;
+        }
+        if ids.len() == 1 {
+            return Some(ids[0]);
+        }
+        if let Some(rhs) = rhs_ty {
+            if let Some(&exact) = ids
+                .iter()
+                .find(|&&id| self.functions[id.0 as usize].parameters.get(1) == Some(rhs))
+            {
+                return Some(exact);
+            }
+            if let Some(&accepted) = ids.iter().find(|&&id| {
+                self.functions[id.0 as usize]
+                    .parameters
+                    .get(1)
+                    .is_some_and(|expected| expected.accepts(rhs))
+            }) {
+                return Some(accepted);
+            }
+        }
+        Some(ids[0])
+    }
+
+    fn find_external_protocol_method(
+        &mut self,
+        owner: TypeId,
+        protocol: &str,
+        method: &str,
+        rhs_ty: Option<&ScriptType>,
+    ) -> Option<SymbolId> {
+        let member = self.symbol(method);
+        let syms: Vec<SymbolId> = self
+            .external_protocol_methods
+            .get(&(owner, member))?
+            .iter()
+            .copied()
+            .filter(|&sym| {
+                self.symbols
+                    .resolve(sym)
+                    .and_then(Self::protocol_base_and_method)
+                    .is_some_and(|(base, m)| base == protocol && m == method)
+            })
+            .collect();
+        if syms.is_empty() {
+            return None;
+        }
+        if syms.len() == 1 {
+            return Some(syms[0]);
+        }
+        if let Some(rhs) = rhs_ty {
+            if let Some(&exact) = syms.iter().find(|&&sym| {
+                self.external_functions
+                    .get(&sym)
+                    .and_then(|sig| sig.parameters.get(1))
+                    == Some(rhs)
+            }) {
+                return Some(exact);
+            }
+            if let Some(&accepted) = syms.iter().find(|&&sym| {
+                self.external_functions
+                    .get(&sym)
+                    .and_then(|sig| sig.parameters.get(1))
+                    .is_some_and(|expected| expected.accepts(rhs))
+            }) {
+                return Some(accepted);
+            }
+        }
+        Some(syms[0])
+    }
+
+    fn callable_protocol_candidates(
         &mut self,
         value: &'hir HirExpr<'hir>,
         span: Span,
-    ) -> Option<(ResolvedFunction, &'hir HirExpr<'hir>)> {
+    ) -> Vec<(ResolvedFunction, &'hir HirExpr<'hir>, ScriptType, ScriptType)> {
         let value_ty = self.expression_type(value).clone();
         if matches!(
             value_ty,
@@ -4209,10 +4985,11 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                 | ScriptType::Any
                 | ScriptType::Never
         ) {
-            return None;
+            return Vec::new();
         }
+        let mut out = Vec::new();
         if let ScriptType::TypeParameter(parameter) = &value_ty {
-            let candidates = self
+            let candidates: Vec<(FunctionWitness, HirLocalId)> = self
                 .witness_locals
                 .iter()
                 .filter(|(witness, _)| {
@@ -4221,37 +4998,840 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                         && self.symbols.resolve(witness.method) == Some("call")
                 })
                 .cloned()
-                .collect::<Vec<_>>();
-            if let [(witness, local)] = candidates.as_slice() {
-                let callee = self.alloc_expression(
-                    HirExprKind::Local(*local),
-                    witness.signature.clone(),
+                .collect();
+            for (witness, local) in candidates {
+                if let ScriptType::Callable {
+                    parameters, result, ..
+                } = &witness.signature
+                    && parameters.len() == 2
+                {
+                    let callee = self.alloc_expression(
+                        HirExprKind::Local(local),
+                        witness.signature.clone(),
+                        span,
+                    );
+                    out.push((
+                        ResolvedFunction::Dynamic,
+                        callee,
+                        parameters[1].clone(),
+                        (**result).clone(),
+                    ));
+                }
+            }
+            return out;
+        }
+        let call_sym = self.symbol("call");
+        if let Some(ids) = self.protocol_methods.get(&(value.ty, call_sym)).cloned() {
+            for id in ids {
+                let is_callable = self
+                    .symbols
+                    .resolve(self.functions[id.0 as usize].name)
+                    .and_then(Self::protocol_base_and_method)
+                    .is_some_and(|(base, m)| base == "Callable" && m == "call");
+                if !is_callable {
+                    continue;
+                }
+                let params = &self.functions[id.0 as usize].parameters;
+                if params.len() == 2 {
+                    let args_ty = params[1].clone();
+                    let result_ty = self.functions[id.0 as usize].result.clone();
+                    let callee = self.alloc_expression(
+                        HirExprKind::Function(id),
+                        ScriptType::Function,
+                        span,
+                    );
+                    out.push((ResolvedFunction::User(id), callee, args_ty, result_ty));
+                }
+            }
+        }
+        if let Some(syms) = self
+            .external_protocol_methods
+            .get(&(value.ty, call_sym))
+            .cloned()
+        {
+            for sym in syms {
+                let is_callable = self
+                    .symbols
+                    .resolve(sym)
+                    .and_then(Self::protocol_base_and_method)
+                    .is_some_and(|(base, m)| base == "Callable" && m == "call");
+                if !is_callable {
+                    continue;
+                }
+                let Some(sig) = self.external_functions.get(&sym).cloned() else {
+                    continue;
+                };
+                if sig.parameters.len() == 2 {
+                    let args_ty = sig.parameters[1].clone();
+                    let result_ty = sig.result.clone();
+                    let callee = self.alloc_expression(
+                        HirExprKind::Unresolved(sym),
+                        ScriptType::Callable {
+                            receiver: None,
+                            parameters: sig.parameters.clone(),
+                            result: Box::new(sig.result.clone()),
+                        },
+                        span,
+                    );
+                    out.push((ResolvedFunction::External(sym), callee, args_ty, result_ty));
+                }
+            }
+        }
+        out
+    }
+
+    fn has_callable_protocol_impl(&mut self, value: &'hir HirExpr<'hir>) -> bool {
+        !self.callable_protocol_candidates(value, value.span).is_empty()
+    }
+
+    fn tuple_args_arity(args_ty: &ScriptType) -> Option<usize> {
+        match args_ty {
+            ScriptType::Unit => Some(0),
+            ScriptType::TupleOf(items) => Some(items.len()),
+            _ => None,
+        }
+    }
+
+    fn lower_callable_protocol_call(
+        &mut self,
+        call_span: Span,
+        receiver_val: &'hir HirExpr<'hir>,
+        arguments: &[crate::Argument],
+        trailing_block: Option<&crate::Block>,
+        _expected_result: Option<&ScriptType>,
+    ) -> &'hir HirExpr<'hir> {
+        for arg in arguments {
+            if arg.label.is_some() {
+                self.error(
+                    "labeled arguments are not supported on `Callable` protocol calls",
+                    arg.span,
+                );
+            }
+        }
+        let all_candidates = self.callable_protocol_candidates(receiver_val, call_span);
+        let argc = arguments.len() + usize::from(trailing_block.is_some());
+        let arity_matches: Vec<_> = all_candidates
+            .iter()
+            .filter(|(_, _, args_ty, _)| Self::tuple_args_arity(args_ty) == Some(argc))
+            .cloned()
+            .collect();
+        if arity_matches.is_empty() {
+            // Still lower arguments so inner errors are surfaced.
+            for arg in arguments {
+                let _ = self.lower_expression(&arg.value);
+            }
+            if let Some(block) = trailing_block {
+                let _ = self.lower_trailing_closure(block, None);
+            }
+            let expected_desc = all_candidates
+                .iter()
+                .map(|(_, _, args_ty, _)| format_type_for_diagnostic(self, args_ty))
+                .collect::<Vec<_>>()
+                .join(" or ");
+            self.error(
+                format!(
+                    "no `Callable` implementation accepts {argc} argument(s); expected packed arguments of type {expected_desc}"
+                ),
+                call_span,
+            );
+            return self.alloc_expression(
+                HirExprKind::Literal(HirLiteral::Unit),
+                ScriptType::Never,
+                call_span,
+            );
+        }
+
+        // Determine per-element expected types when all matching-arity candidates agree
+        // (always true when `arity_matches.len() == 1`).
+        let expected_elems: Vec<Option<ScriptType>> = (0..argc)
+            .map(|i| {
+                let mut agreed: Option<ScriptType> = None;
+                for (_, _, args_ty, _) in &arity_matches {
+                    let elem = match args_ty {
+                        ScriptType::TupleOf(items) => items.get(i).cloned(),
+                        _ => None,
+                    }?;
+                    if let Some(prev) = &agreed {
+                        if prev != &elem {
+                            return None;
+                        }
+                    } else {
+                        agreed = Some(elem);
+                    }
+                }
+                agreed
+            })
+            .collect();
+
+        let mut lowered_elems: Vec<&'hir HirExpr<'hir>> = Vec::with_capacity(argc);
+        for (i, arg) in arguments.iter().enumerate() {
+            let expected = expected_elems.get(i).and_then(Option::as_ref);
+            let direct = self.direct_callee;
+            self.direct_callee = false;
+            let lowered = self.lower_expression_expected(&arg.value, expected);
+            self.direct_callee = direct;
+            lowered_elems.push(self.committed_value(lowered));
+        }
+        if let Some(block) = trailing_block {
+            let expected = expected_elems.get(arguments.len()).and_then(Option::as_ref);
+            let direct = self.direct_callee;
+            self.direct_callee = false;
+            let closure = self.lower_trailing_closure(block, expected);
+            self.direct_callee = direct;
+            lowered_elems.push(closure);
+        }
+
+        let (packed_expr, packed_ty) = if argc == 0 {
+            (
+                self.alloc_expression(
+                    HirExprKind::Literal(HirLiteral::Unit),
+                    ScriptType::Unit,
+                    call_span,
+                ),
+                ScriptType::Unit,
+            )
+        } else {
+            let elem_types: Vec<ScriptType> = lowered_elems
+                .iter()
+                .map(|e| self.expression_type(e).clone())
+                .collect();
+            let tuple_ty = ScriptType::TupleOf(elem_types);
+            let tuple_expr = self.alloc_expression(
+                HirExprKind::Tuple(self.arena.alloc_slice_copy(&lowered_elems)),
+                tuple_ty.clone(),
+                call_span,
+            );
+            (tuple_expr, tuple_ty)
+        };
+
+        let chosen = if arity_matches.len() == 1 {
+            let candidate = arity_matches[0].clone();
+            self.check_assignment(&candidate.2, &packed_ty, call_span);
+            candidate
+        } else {
+            let exact: Vec<_> = arity_matches
+                .iter()
+                .filter(|(_, _, args_ty, _)| args_ty == &packed_ty)
+                .cloned()
+                .collect();
+            let accepted: Vec<_> = if !exact.is_empty() {
+                exact
+            } else {
+                arity_matches
+                    .iter()
+                    .filter(|(_, _, args_ty, _)| args_ty.accepts(&packed_ty))
+                    .cloned()
+                    .collect()
+            };
+            if accepted.len() == 1 {
+                accepted[0].clone()
+            } else if accepted.len() > 1 {
+                self.error(
+                    format!(
+                        "ambiguous `Callable` call for arguments {}",
+                        format_type_for_diagnostic(self, &packed_ty)
+                    ),
+                    call_span,
+                );
+                return self.alloc_expression(
+                    HirExprKind::Literal(HirLiteral::Unit),
+                    ScriptType::Never,
+                    call_span,
+                );
+            } else {
+                self.error(
+                    format!(
+                        "no `Callable` implementation matches arguments {}",
+                        format_type_for_diagnostic(self, &packed_ty)
+                    ),
+                    call_span,
+                );
+                return self.alloc_expression(
+                    HirExprKind::Literal(HirLiteral::Unit),
+                    ScriptType::Never,
+                    call_span,
+                );
+            }
+        };
+
+        let (call_fn, call_callee, _, result_ty) = chosen;
+        let call_args = self.arena.alloc_slice_copy(&[
+            HirArgument {
+                label: None,
+                value: receiver_val,
+                span: receiver_val.span,
+            },
+            HirArgument {
+                label: None,
+                value: packed_expr,
+                span: packed_expr.span,
+            },
+        ]);
+        self.alloc_expression(
+            HirExprKind::Call {
+                type_bindings: &[],
+                callee: call_callee,
+                arguments: call_args,
+                function: call_fn,
+            },
+            result_ty,
+            call_span,
+        )
+    }
+
+    fn lower_callable_dot_call_disambiguated(
+        &mut self,
+        call_span: Span,
+        object: &'hir HirExpr<'hir>,
+        arg_expr: &Expr,
+    ) -> &'hir HirExpr<'hir> {
+        let arg = self.lower_expression(arg_expr);
+        let arg = self.committed_value(arg);
+        let arg_ty = self.expression_type(arg).clone();
+        let candidates = self.callable_protocol_candidates(object, call_span);
+        let exact: Vec<_> = candidates
+            .iter()
+            .filter(|(_, _, args_ty, _)| args_ty == &arg_ty)
+            .cloned()
+            .collect();
+        let accepted: Vec<_> = if !exact.is_empty() {
+            exact
+        } else {
+            candidates
+                .iter()
+                .filter(|(_, _, args_ty, _)| args_ty.accepts(&arg_ty))
+                .cloned()
+                .collect()
+        };
+        if accepted.len() != 1 {
+            let msg = if accepted.is_empty() {
+                format!(
+                    "no `Callable.call` implementation accepts {}",
+                    format_type_for_diagnostic(self, &arg_ty)
+                )
+            } else {
+                format!(
+                    "ambiguous `Callable.call` for argument {}",
+                    format_type_for_diagnostic(self, &arg_ty)
+                )
+            };
+            self.error(msg, call_span);
+            return self.alloc_expression(
+                HirExprKind::Literal(HirLiteral::Unit),
+                ScriptType::Never,
+                call_span,
+            );
+        }
+        let (call_fn, call_callee, _, result_ty) = accepted[0].clone();
+        let call_args = self.arena.alloc_slice_copy(&[
+            HirArgument {
+                label: None,
+                value: object,
+                span: object.span,
+            },
+            HirArgument {
+                label: None,
+                value: arg,
+                span: arg.span,
+            },
+        ]);
+        self.alloc_expression(
+            HirExprKind::Call {
+                type_bindings: &[],
+                callee: call_callee,
+                arguments: call_args,
+                function: call_fn,
+            },
+            result_ty,
+            call_span,
+        )
+    }
+
+    /// Lowers `f.call(args)` on a closure or function pointer (`ScriptType::Callable`).
+    fn lower_callable_value_dot_call(
+        &mut self,
+        call_span: Span,
+        callee_obj: &'hir HirExpr<'hir>,
+        arguments: &[crate::Argument],
+        trailing_block: Option<&crate::Block>,
+    ) -> &'hir HirExpr<'hir> {
+        let ScriptType::Callable {
+            receiver: fn_recv,
+            parameters: fn_params,
+            result: fn_result,
+        } = self.expression_type(callee_obj).clone()
+        else {
+            unreachable!("checked ScriptType::Callable");
+        };
+        if arguments.len() != 1 || trailing_block.is_some() || arguments[0].label.is_some() {
+            self.error(
+                "`Callable.call` expects exactly 1 packed tuple argument (or `()` for 0 parameters)",
+                call_span,
+            );
+            return self.alloc_expression(
+                HirExprKind::Literal(HirLiteral::Unit),
+                ScriptType::Never,
+                call_span,
+            );
+        }
+        let mut all_params = Vec::with_capacity(usize::from(fn_recv.is_some()) + fn_params.len());
+        if let Some(r) = fn_recv {
+            all_params.push(*r);
+        }
+        all_params.extend(fn_params);
+        let expected_args_ty = if all_params.is_empty() {
+            ScriptType::Unit
+        } else {
+            ScriptType::TupleOf(all_params.clone())
+        };
+        let direct = self.direct_callee;
+        self.direct_callee = false;
+        let packed_arg = self.lower_expression_expected(&arguments[0].value, Some(&expected_args_ty));
+        self.direct_callee = direct;
+        let packed_arg = self.committed_value(packed_arg);
+        self.check_assignment(
+            &expected_args_ty,
+            &self.expression_type(packed_arg).clone(),
+            packed_arg.span,
+        );
+        let result_ty = *fn_result;
+        if all_params.is_empty() {
+            if matches!(packed_arg.kind, HirExprKind::Literal(HirLiteral::Unit)) {
+                return self.alloc_expression(
+                    HirExprKind::Call {
+                        type_bindings: &[],
+                        callee: callee_obj,
+                        arguments: &[],
+                        function: ResolvedFunction::Dynamic,
+                    },
+                    result_ty,
+                    call_span,
+                );
+            }
+            // Preserve left-to-right evaluation order: evaluate callee before packed argument.
+            let fn_ty = self.expression_type(callee_obj).clone();
+            let fn_local = self.declare_hidden_local(fn_ty, callee_obj.span);
+            let fn_ty_id = self.locals[fn_local.0 as usize].ty;
+            let fn_bind = self.arena.alloc(HirStmt {
+                kind: HirStmtKind::Let {
+                    local: fn_local,
+                    value: callee_obj,
+                    commit: None,
+                },
+                span: callee_obj.span,
+            });
+            let fn_ref = self.alloc_typed_expression(
+                HirExprKind::Local(fn_local),
+                fn_ty_id,
+                callee_obj.span,
+            );
+            let call = self.alloc_expression(
+                HirExprKind::Call {
+                    type_bindings: &[],
+                    callee: fn_ref,
+                    arguments: &[],
+                    function: ResolvedFunction::Dynamic,
+                },
+                result_ty.clone(),
+                call_span,
+            );
+            let stmts = self.arena.alloc_slice_copy(&[
+                fn_bind,
+                self.arena.alloc(HirStmt {
+                    kind: HirStmtKind::Expr(packed_arg),
+                    span: packed_arg.span,
+                }),
+                self.arena.alloc(HirStmt {
+                    kind: HirStmtKind::Expr(call),
+                    span: call_span,
+                }),
+            ]);
+            let block = self.arena.alloc(HirBlock {
+                statements: stmts,
+                span: call_span,
+            });
+            return self.alloc_inline_block(block, result_ty, call_span);
+        }
+        // Fast path: tuple literal with matching arity forwards elements directly without allocation.
+        if let HirExprKind::Tuple(elems) = packed_arg.kind
+            && elems.len() == all_params.len()
+        {
+            let call_args: Vec<HirArgument<'hir>> = elems
+                .iter()
+                .map(|&e| HirArgument {
+                    label: None,
+                    value: e,
+                    span: e.span,
+                })
+                .collect();
+            return self.alloc_expression(
+                HirExprKind::Call {
+                    type_bindings: &[],
+                    callee: callee_obj,
+                    arguments: self.arena.alloc_slice_copy(&call_args),
+                    function: ResolvedFunction::Dynamic,
+                },
+                result_ty,
+                call_span,
+            );
+        }
+        // General path: evaluate callable first, then packed tuple once, then project `.0`, `.1`, ...
+        let fn_ty = self.expression_type(callee_obj).clone();
+        let fn_local = self.declare_hidden_local(fn_ty, callee_obj.span);
+        let fn_ty_id = self.locals[fn_local.0 as usize].ty;
+        let fn_bind = self.arena.alloc(HirStmt {
+            kind: HirStmtKind::Let {
+                local: fn_local,
+                value: callee_obj,
+                commit: None,
+            },
+            span: callee_obj.span,
+        });
+        let fn_ref = self.alloc_typed_expression(
+            HirExprKind::Local(fn_local),
+            fn_ty_id,
+            callee_obj.span,
+        );
+        let tmp_local = self.declare_hidden_local(expected_args_ty, packed_arg.span);
+        let tmp_ty = self.locals[tmp_local.0 as usize].ty;
+        let bind_stmt = self.arena.alloc(HirStmt {
+            kind: HirStmtKind::Let {
+                local: tmp_local,
+                value: packed_arg,
+                commit: None,
+            },
+            span: packed_arg.span,
+        });
+        let call_args: Vec<HirArgument<'hir>> = all_params
+            .iter()
+            .enumerate()
+            .map(|(idx, elem_ty)| {
+                let tmp_ref = self.alloc_typed_expression(
+                    HirExprKind::Local(tmp_local),
+                    tmp_ty,
+                    call_span,
+                );
+                let proj = self.alloc_expression(
+                    HirExprKind::TupleIndex {
+                        object: tmp_ref,
+                        index: idx as u32,
+                        safe: false,
+                    },
+                    elem_ty.clone(),
+                    call_span,
+                );
+                HirArgument {
+                    label: None,
+                    value: proj,
+                    span: call_span,
+                }
+            })
+            .collect();
+        let call = self.alloc_expression(
+            HirExprKind::Call {
+                type_bindings: &[],
+                callee: fn_ref,
+                arguments: self.arena.alloc_slice_copy(&call_args),
+                function: ResolvedFunction::Dynamic,
+            },
+            result_ty.clone(),
+            call_span,
+        );
+        let call_stmt = self.arena.alloc(HirStmt {
+            kind: HirStmtKind::Expr(call),
+            span: call_span,
+        });
+        let stmts = self.arena.alloc_slice_copy(&[fn_bind, bind_stmt, call_stmt]);
+        let block = self.arena.alloc(HirBlock {
+            statements: stmts,
+            span: call_span,
+        });
+        self.alloc_inline_block(block, result_ty, call_span)
+    }
+
+    fn alloc_inline_block(
+        &mut self,
+        block: &'hir HirBlock<'hir>,
+        result_ty: ScriptType,
+        span: Span,
+    ) -> &'hir HirExpr<'hir> {
+        let cond = self.alloc_expression(
+            HirExprKind::Literal(HirLiteral::Bool(true)),
+            ScriptType::Bool,
+            span,
+        );
+        let unit = self.alloc_expression(
+            HirExprKind::Literal(HirLiteral::Unit),
+            ScriptType::Unit,
+            span,
+        );
+        let never = self.alloc_expression(HirExprKind::GuardNever(unit), ScriptType::Never, span);
+        let else_stmt = self.arena.alloc(HirStmt {
+            kind: HirStmtKind::Expr(never),
+            span,
+        });
+        let else_block = self.arena.alloc(HirBlock {
+            statements: self.arena.alloc_slice_copy(&[else_stmt]),
+            span,
+        });
+        self.alloc_expression(
+            HirExprKind::If {
+                condition: cond,
+                then_block: block,
+                else_block,
+            },
+            result_ty,
+            span,
+        )
+    }
+
+    /// Synthesizes a stateless witness adapter lambda `(f, args) -> R` allowing a
+    /// `ScriptType::Callable` closure or function pointer to satisfy `Callable<Args>`.
+    fn synthesize_callable_witness_adapter(
+        &mut self,
+        callable_ty: &ScriptType,
+        args_ty: &ScriptType,
+        all_params: &[ScriptType],
+        result_ty: &ScriptType,
+        span: Span,
+    ) -> &'hir HirExpr<'hir> {
+        let f_local = self.declare_hidden_local(callable_ty.clone(), span);
+        let args_local = self.declare_hidden_local(args_ty.clone(), span);
+        let f_ty_id = self.locals[f_local.0 as usize].ty;
+        let args_ty_id = self.locals[args_local.0 as usize].ty;
+        let f_ref = self.alloc_typed_expression(HirExprKind::Local(f_local), f_ty_id, span);
+        let call_args: Vec<HirArgument<'hir>> = all_params
+            .iter()
+            .enumerate()
+            .map(|(idx, param_ty)| {
+                let args_ref =
+                    self.alloc_typed_expression(HirExprKind::Local(args_local), args_ty_id, span);
+                let proj = self.alloc_expression(
+                    HirExprKind::TupleIndex {
+                        object: args_ref,
+                        index: idx as u32,
+                        safe: false,
+                    },
+                    param_ty.clone(),
                     span,
                 );
-                return Some((ResolvedFunction::Dynamic, callee));
+                HirArgument {
+                    label: None,
+                    value: proj,
+                    span,
+                }
+            })
+            .collect();
+        let call = self.alloc_expression(
+            HirExprKind::Call {
+                type_bindings: &[],
+                callee: f_ref,
+                arguments: self.arena.alloc_slice_copy(&call_args),
+                function: ResolvedFunction::Dynamic,
+            },
+            result_ty.clone(),
+            span,
+        );
+        let body_stmt = self.arena.alloc(HirStmt {
+            kind: HirStmtKind::Expr(call),
+            span,
+        });
+        let body = self.arena.alloc(HirBlock {
+            statements: self.arena.alloc_slice_copy(&[body_stmt]),
+            span,
+        });
+        let adapter_sig = ScriptType::Callable {
+            receiver: None,
+            parameters: vec![callable_ty.clone(), args_ty.clone()],
+            result: Box::new(result_ty.clone()),
+        };
+        let params = self.arena.alloc_slice_copy(&[f_local, args_local]);
+        self.alloc_expression(
+            HirExprKind::Lambda {
+                parameters: params,
+                body,
+                return_value: !matches!(result_ty, ScriptType::Unit | ScriptType::Never),
+            },
+            adapter_sig,
+            span,
+        )
+    }
+
+    fn type_has_assoc_param(&self, ty: &ScriptType) -> bool {
+        let mut params = BTreeSet::new();
+        collect_type_parameters(ty, &mut params);
+        params.into_iter().any(|sym| {
+            self.symbols
+                .resolve(sym)
+                .is_some_and(|name| name.starts_with("assoc#"))
+        })
+    }
+
+    fn resolve_witness_implementation(
+        &mut self,
+        actual: &ScriptType,
+        witness: &FunctionWitness,
+        bindings: &mut BTreeMap<SymbolId, ScriptType>,
+        flexible: &BTreeSet<SymbolId>,
+        call_span: Span,
+    ) -> Result<Option<&'hir HirExpr<'hir>>, ()> {
+        let pattern_sig = self.substituted_type(&witness.signature, bindings, call_span);
+        let try_unify = |candidate_sig: &ScriptType| -> Option<BTreeMap<SymbolId, ScriptType>> {
+            let mut trial = BTreeMap::new();
+            infer_type_argument_flexible(&pattern_sig, candidate_sig, &mut trial, Some(flexible));
+            let resolved = substitute_type(&pattern_sig, &trial).ok();
+            if resolved.as_ref() == Some(candidate_sig)
+                || resolved
+                    .as_ref()
+                    .is_some_and(|r| r.accepts(candidate_sig) && candidate_sig.accepts(r))
+            {
+                Some(trial)
+            } else {
+                None
             }
-            return None;
+        };
+
+        if let ScriptType::TypeParameter(parameter) = actual {
+            let candidates: Vec<(FunctionWitness, HirLocalId)> = self
+                .witness_locals
+                .iter()
+                .filter(|(candidate, _)| {
+                    candidate.parameter == *parameter
+                        && candidate.protocol == witness.protocol
+                        && candidate.method == witness.method
+                })
+                .cloned()
+                .collect();
+            let mut matches = Vec::new();
+            for (candidate, local) in candidates {
+                if let Some(trial) = try_unify(&candidate.signature) {
+                    matches.push((local, candidate.signature, trial));
+                }
+            }
+            return match matches.len() {
+                0 => Ok(None),
+                1 => {
+                    let (local, sig, trial) = matches.pop().unwrap();
+                    bindings.extend(trial);
+                    Ok(Some(self.alloc_expression(
+                        HirExprKind::Local(local),
+                        sig,
+                        call_span,
+                    )))
+                }
+                _ => Err(()),
+            };
         }
-        let call_method = self.symbol("protocol#Callable#call");
-        if let Some(id) = self.methods.get(&(value.ty, call_method)).copied() {
-            let callee =
-                self.alloc_expression(HirExprKind::Function(id), ScriptType::Function, span);
-            return Some((ResolvedFunction::User(id), callee));
+
+        // Auto-conformance of closures & function pointers (`ScriptType::Callable`) to `Callable<Args>`.
+        if witness.protocol == "Callable"
+            && self.symbols.resolve(witness.method) == Some("call")
+            && let ScriptType::Callable {
+                receiver: fn_recv,
+                parameters: fn_params,
+                result: fn_result,
+            } = actual
+        {
+            let mut all_params = Vec::with_capacity(usize::from(fn_recv.is_some()) + fn_params.len());
+            if let Some(r) = fn_recv {
+                all_params.push((**r).clone());
+            }
+            all_params.extend(fn_params.iter().cloned());
+            let args_ty = if all_params.is_empty() {
+                ScriptType::Unit
+            } else {
+                ScriptType::TupleOf(all_params.clone())
+            };
+            let adapter_sig = ScriptType::Callable {
+                receiver: None,
+                parameters: vec![actual.clone(), args_ty.clone()],
+                result: fn_result.clone(),
+            };
+            if let Some(trial) = try_unify(&adapter_sig) {
+                bindings.extend(trial);
+                return Ok(Some(self.synthesize_callable_witness_adapter(
+                    actual,
+                    &args_ty,
+                    &all_params,
+                    fn_result,
+                    call_span,
+                )));
+            }
+            return Ok(None);
         }
-        if let Some(symbol) = self.external_methods.get(&(value.ty, call_method)).copied() {
-            let signature = &self.external_functions[&symbol];
-            let callee = self.alloc_expression(
-                HirExprKind::Unresolved(symbol),
-                ScriptType::Callable {
+
+        enum WitnessImpl {
+            Local(HirFunctionId, ScriptType, BTreeMap<SymbolId, ScriptType>),
+            External(SymbolId, ScriptType, BTreeMap<SymbolId, ScriptType>),
+        }
+        let mut matches: Vec<WitnessImpl> = Vec::new();
+        let owner = self.types.intern(actual.clone());
+        let raw_method = witness.method;
+        if let Some(ids) = self.protocol_methods.get(&(owner, raw_method)).cloned() {
+            for id in ids {
+                let matches_proto = self
+                    .symbols
+                    .resolve(self.functions[id.0 as usize].name)
+                    .and_then(Self::protocol_base_and_method)
+                    .is_some_and(|(base, _)| base == witness.protocol);
+                if !matches_proto {
+                    continue;
+                }
+                let candidate_sig = self.function_type(id);
+                if let Some(trial) = try_unify(&candidate_sig) {
+                    matches.push(WitnessImpl::Local(id, candidate_sig, trial));
+                }
+            }
+        }
+        if let Some(syms) = self
+            .external_protocol_methods
+            .get(&(owner, raw_method))
+            .cloned()
+        {
+            for sym in syms {
+                let matches_proto = self
+                    .symbols
+                    .resolve(sym)
+                    .and_then(Self::protocol_base_and_method)
+                    .is_some_and(|(base, _)| base == witness.protocol);
+                if !matches_proto {
+                    continue;
+                }
+                let Some(ext_sig) = self.external_functions.get(&sym) else {
+                    continue;
+                };
+                let candidate_sig = ScriptType::Callable {
                     receiver: None,
-                    parameters: signature.parameters.clone(),
-                    result: Box::new(signature.result.clone()),
-                },
-                span,
-            );
-            return Some((ResolvedFunction::External(symbol), callee));
+                    parameters: ext_sig.parameters.clone(),
+                    result: Box::new(ext_sig.result.clone()),
+                };
+                if let Some(trial) = try_unify(&candidate_sig) {
+                    matches.push(WitnessImpl::External(sym, candidate_sig, trial));
+                }
+            }
         }
-        None
+        match matches.len() {
+            0 => Ok(None),
+            1 => match matches.pop().unwrap() {
+                WitnessImpl::Local(id, sig, trial) => {
+                    bindings.extend(trial);
+                    Ok(Some(self.alloc_expression(
+                        HirExprKind::Function(id),
+                        sig,
+                        call_span,
+                    )))
+                }
+                WitnessImpl::External(sym, sig, trial) => {
+                    bindings.extend(trial);
+                    Ok(Some(self.alloc_expression(
+                        HirExprKind::Unresolved(sym),
+                        sig,
+                        call_span,
+                    )))
+                }
+            },
+            _ => Err(()),
+        }
     }
 
     fn eval_and_check_const_default(
@@ -4325,7 +5905,6 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                     .map(ConstValue::Float)
                     .ok_or_else(|| "floating-point default value must be finite".into())
             }
-            (ScriptType::Percent, ConstValue::Percent(v)) => Ok(ConstValue::Percent(v)),
             (ScriptType::Duration, ConstValue::Duration(v)) => Ok(ConstValue::Duration(v)),
             (ScriptType::String | ScriptType::TextTemplate, ConstValue::String(v)) => {
                 Ok(ConstValue::String(v))
@@ -4477,14 +6056,6 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                     unit: NumberUnit::Scalar,
                 }),
                 ScriptType::Float,
-                span,
-            ),
-            ConstValue::Percent(p) => self.alloc_expression(
-                HirExprKind::Literal(HirLiteral::Number {
-                    value: p.get(),
-                    unit: NumberUnit::Percent,
-                }),
-                ScriptType::Percent,
                 span,
             ),
             ConstValue::Duration(d) => self.alloc_expression(
@@ -4713,17 +6284,13 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
     fn build_native_call_shape(
         sig: &crate::FunctionSignature,
         param_meta: Option<&[crate::runtime::NativeParamAuthoringMeta]>,
-        exact_overload_arity: bool,
     ) -> crate::call_binding::CallShapeSignature {
         use crate::call_binding::{CallParamSpec, CallShapeSignature, ParameterOmission};
-        let trailing_opt_start = if exact_overload_arity {
-            sig.parameters.len()
-        } else {
-            sig.parameters
-                .iter()
-                .rposition(|p| !matches!(p, ScriptType::Optional(_)))
-                .map_or(0, |i| i + 1)
-        };
+        let trailing_opt_start = sig
+            .parameters
+            .iter()
+            .rposition(|p| !matches!(p, ScriptType::Optional(_)))
+            .map_or(0, |i| i + 1);
         let params = sig
             .parameters
             .iter()
@@ -4773,7 +6340,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                     .map(|m| m.parameters.as_slice()),
                 _ => None,
             };
-            return Some(Self::build_native_call_shape(sig, meta, false));
+            return Some(Self::build_native_call_shape(sig, meta));
         }
         match function {
             ResolvedFunction::Builtin(builtin) => {
@@ -4782,14 +6349,29 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                 let meta = manifest
                     .authoring_metadata(builtin)
                     .map(|m| m.parameters.as_slice());
-                Some(Self::build_native_call_shape(sig, meta, false))
+                Some(Self::build_native_call_shape(sig, meta))
             }
             ResolvedFunction::User(id) => {
                 let decl = self.functions.get(id.0 as usize)?;
                 let skip = usize::from(has_receiver_arg && decl.has_self);
                 let non_recv = decl.parameters.get(skip..).unwrap_or(&[]);
                 let spec = (skip == usize::from(decl.has_self)).then_some(decl.call_spec.as_ref());
-                Some(Self::build_script_call_shape(non_recv, spec, None, true))
+                let ctx_count = spec.map_or(0, |s| s.context_count as usize);
+                if ctx_count > 0 {
+                    let normal_params = non_recv.get(ctx_count..).unwrap_or(&[]);
+                    let normal_spec = spec.map(|s| crate::call_binding::FunctionCallSpec {
+                        parameters: s.parameters.get(ctx_count..).unwrap_or(&[]).to_vec(),
+                        context_count: 0,
+                    });
+                    Some(Self::build_script_call_shape(
+                        normal_params,
+                        normal_spec.as_ref(),
+                        None,
+                        true,
+                    ))
+                } else {
+                    Some(Self::build_script_call_shape(non_recv, spec, None, true))
+                }
             }
             ResolvedFunction::External(symbol) => {
                 if let Some(sig) = self.external_functions.get(&symbol) {
@@ -4799,6 +6381,20 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                     let spec = (skip == usize::from(is_recv_fn))
                         .then(|| self.external_call_specs.get(&symbol).map(Arc::as_ref))
                         .flatten();
+                    let ctx_count = spec.map_or(0, |s| s.context_count as usize);
+                    if ctx_count > 0 {
+                        let normal_params = non_recv.get(ctx_count..).unwrap_or(&[]);
+                        let normal_spec = spec.map(|s| crate::call_binding::FunctionCallSpec {
+                            parameters: s.parameters.get(ctx_count..).unwrap_or(&[]).to_vec(),
+                            context_count: 0,
+                        });
+                        return Some(Self::build_script_call_shape(
+                            normal_params,
+                            normal_spec.as_ref(),
+                            sig.variadic.as_ref(),
+                            true,
+                        ));
+                    }
                     return Some(Self::build_script_call_shape(
                         non_recv,
                         spec,
@@ -4856,34 +6452,23 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
         paren_args: &[crate::Argument],
         trailing: Option<crate::call_binding::TrailingSyntax>,
     ) -> bool {
-        if literal_signature.is_none()
-            && let ResolvedFunction::Builtin(builtin) = function
-            && let Some(manifest) = self.manifest
-            && let Some(overloads) = manifest.overloads(builtin)
-            && !overloads.is_empty()
-        {
-            let Some(primary) = manifest.signature(builtin) else {
-                return true;
-            };
-            let auth = manifest.authoring_metadata(builtin);
-            return std::iter::once(primary)
-                .chain(overloads.iter())
-                .enumerate()
-                .any(|(idx, sig)| {
-                    let pmeta = if idx == 0 {
-                        auth.map(|m| m.parameters.as_slice())
-                    } else {
-                        auth.and_then(|m| m.overload_parameters.get(idx - 1).map(Vec::as_slice))
-                    };
-                    let shape = Self::build_native_call_shape(sig, pmeta, true);
-                    crate::call_binding::bind_call_shape(&shape, paren_args, trailing).is_ok()
-                });
-        }
         let Some(shape) =
             self.single_call_shape_signature(function, callee, has_receiver_arg, literal_signature)
         else {
             return true;
         };
+        if let Some((_, ctx_names, _, _)) = self.call_context_info(function, has_receiver_arg) {
+            let filtered: Vec<crate::Argument> = paren_args
+                .iter()
+                .filter(|arg| {
+                    !arg.label
+                        .as_deref()
+                        .is_some_and(|label| ctx_names.iter().any(|name| name == label))
+                })
+                .cloned()
+                .collect();
+            return crate::call_binding::bind_call_shape(&shape, &filtered, trailing).is_ok();
+        }
         crate::call_binding::bind_call_shape(&shape, paren_args, trailing).is_ok()
     }
 
@@ -4935,16 +6520,6 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
         match function {
             ResolvedFunction::Builtin(builtin) => {
                 if let Some(manifest) = self.manifest {
-                    if manifest
-                        .overloads(builtin)
-                        .is_some_and(|list| !list.is_empty())
-                    {
-                        self.error(
-                            format!("no matching overload accepts {direct_arity} arguments"),
-                            span,
-                        );
-                        return;
-                    }
                     if let Some(signature) = manifest.signature(builtin) {
                         let required = signature
                             .parameters
@@ -5061,363 +6636,6 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
         let (paren_args, trailing_syntax) =
             crate::call_binding::split_call_arguments(arguments, trailing_block);
 
-        let overload_candidates: Option<
-            Vec<(
-                &crate::FunctionSignature,
-                crate::call_binding::BoundCall,
-                BTreeMap<SymbolId, ScriptType>,
-            )>,
-        > = if literal_signature.is_none()
-            && let ResolvedFunction::Builtin(builtin) = function
-            && let Some(manifest) = self.manifest
-            && let Some(overloads) = manifest.overloads(builtin)
-            && !overloads.is_empty()
-        {
-            let auth = manifest.authoring_metadata(builtin);
-            let mut matching = Vec::new();
-            let mut first_label_err: Option<crate::call_binding::CallBindError> = None;
-            for (idx, sig) in manifest
-                .signature(builtin)
-                .into_iter()
-                .chain(overloads.iter())
-                .enumerate()
-            {
-                let pmeta = if idx == 0 {
-                    auth.map(|m| m.parameters.as_slice())
-                } else {
-                    auth.and_then(|m| m.overload_parameters.get(idx - 1).map(Vec::as_slice))
-                };
-                let shape = Self::build_native_call_shape(sig, pmeta, true);
-                match crate::call_binding::bind_call_shape(&shape, paren_args, trailing_syntax) {
-                    Ok(bound) => matching.push((sig, bound, BTreeMap::new())),
-                    Err(err) => {
-                        if err.is_label_error() && first_label_err.is_none() {
-                            first_label_err = Some(err);
-                        }
-                    }
-                }
-            }
-            if matching.is_empty()
-                && let Some(err) = first_label_err
-            {
-                for arg in paren_args {
-                    let direct = self.direct_callee;
-                    self.direct_callee = false;
-                    let _ = self.lower_expression(&arg.value);
-                    self.direct_callee = direct;
-                }
-                if let Some(block) = trailing_block {
-                    let _ = self.lower_trailing_closure(block, None);
-                } else if let Some(crate::call_binding::TrailingSyntax::Lambda {
-                    source_arg_index,
-                    ..
-                }) = trailing_syntax
-                {
-                    let _ = self.lower_expression(&arguments[source_arg_index].value);
-                }
-                self.emit_call_error_with_hint(function, err.message(), err.span(call_span));
-                return self.alloc_expression(
-                    HirExprKind::Literal(HirLiteral::Unit),
-                    ScriptType::Never,
-                    call_span,
-                );
-            }
-            Some(matching)
-        } else {
-            None
-        };
-        if let Some(mut candidates) = overload_candidates {
-            let recv_offset = usize::from(receiver.is_some());
-            let mut lowered_paren: Vec<&'hir HirExpr<'hir>> = Vec::with_capacity(paren_args.len());
-            for (src_idx, argument) in paren_args.iter().enumerate() {
-                let expected = if candidates.len() == 1 {
-                    let pos = candidates[0].1.source_to_param[src_idx].0 + recv_offset;
-                    candidates[0]
-                        .0
-                        .parameters
-                        .get(pos)
-                        .map(|ty| self.substituted_type(ty, &candidates[0].2, argument.span))
-                } else if !candidates.is_empty() {
-                    let first_pos = candidates[0].1.source_to_param[src_idx].0 + recv_offset;
-                    let first = candidates[0]
-                        .0
-                        .parameters
-                        .get(first_pos)
-                        .map(|ty| self.substituted_type(ty, &candidates[0].2, argument.span));
-                    let all_same = first.is_some() && {
-                        let mut same = true;
-                        for (sig, bound, b) in &candidates[1..] {
-                            let pos = bound.source_to_param[src_idx].0 + recv_offset;
-                            let other = sig
-                                .parameters
-                                .get(pos)
-                                .map(|ty| self.substituted_type(ty, b, argument.span));
-                            if other != first {
-                                same = false;
-                                break;
-                            }
-                        }
-                        same
-                    };
-                    if all_same {
-                        first
-                    } else if matches!(argument.value.kind, ExprKind::Symbol(_)) {
-                        let mut found: Option<ScriptType> = None;
-                        let mut ambiguous = false;
-                        for (sig, bound, b) in &candidates {
-                            let pos = bound.source_to_param[src_idx].0 + recv_offset;
-                            if let Some(ty) = sig.parameters.get(pos) {
-                                let sub = self.substituted_type(ty, b, argument.span);
-                                if matches!(sub, ScriptType::Enum { .. }) {
-                                    if found.is_some() {
-                                        ambiguous = true;
-                                        break;
-                                    }
-                                    found = Some(sub);
-                                }
-                            }
-                        }
-                        if ambiguous { None } else { found }
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
-                let direct = self.direct_callee;
-                self.direct_callee = false;
-                let value = self.lower_expression_expected(&argument.value, expected.as_ref());
-                self.direct_callee = direct;
-                let actual = self.expression_type(value).clone();
-                let mut next = Vec::new();
-                for (sig, bound, bindings) in candidates.iter() {
-                    let pos = bound.source_to_param[src_idx].0 + recv_offset;
-                    if let Some(param) = sig.parameters.get(pos) {
-                        let mut trial = bindings.clone();
-                        infer_type_argument(param, &actual, &mut trial);
-                        let expected_sub = self.substituted_type(param, &trial, argument.span);
-                        if expected_sub.accepts_native_argument(&actual) {
-                            next.push((*sig, bound.clone(), trial));
-                        }
-                    }
-                }
-                if !next.is_empty() {
-                    candidates = next;
-                }
-                lowered_paren.push(value);
-            }
-            let lowered_trailing: Option<&'hir HirExpr<'hir>> =
-                if let Some(tsyn) = trailing_syntax {
-                    let ts_span = tsyn.span();
-                    let expected = if candidates.len() == 1 {
-                        match candidates[0].1.trailing {
-                            Some(crate::call_binding::TrailingBinding::Param(p)) => candidates[0]
-                                .0
-                                .parameters
-                                .get(p.0 + recv_offset)
-                                .map(|ty| self.substituted_type(ty, &candidates[0].2, ts_span)),
-                            Some(crate::call_binding::TrailingBinding::Variadic(_)) => {
-                                candidates[0].0.variadic.as_ref().map(|ty| {
-                                    self.substituted_type(ty, &candidates[0].2, ts_span)
-                                })
-                            }
-                            None => None,
-                        }
-                    } else {
-                        None
-                    };
-                    let direct = self.direct_callee;
-                    self.direct_callee = false;
-                    let closure = match tsyn {
-                        crate::call_binding::TrailingSyntax::Block { .. } => {
-                            self.lower_trailing_closure(
-                                trailing_block.expect("TrailingSyntax::Block has trailing_block"),
-                                expected.as_ref(),
-                            )
-                        }
-                        crate::call_binding::TrailingSyntax::Lambda {
-                            source_arg_index, ..
-                        } => self.lower_expression_expected(
-                            &arguments[source_arg_index].value,
-                            expected.as_ref(),
-                        ),
-                    };
-                    self.direct_callee = direct;
-                    let actual = self.expression_type(closure).clone();
-                    let mut next = Vec::new();
-                    for (sig, bound, bindings) in candidates.iter() {
-                        let param_opt = match bound.trailing {
-                            Some(crate::call_binding::TrailingBinding::Param(p)) => {
-                                sig.parameters.get(p.0 + recv_offset)
-                            }
-                            Some(crate::call_binding::TrailingBinding::Variadic(_)) => {
-                                sig.variadic.as_ref()
-                            }
-                            None => None,
-                        };
-                        if let Some(param) = param_opt {
-                            let mut trial = bindings.clone();
-                            infer_type_argument(param, &actual, &mut trial);
-                            let expected_sub = self.substituted_type(param, &trial, ts_span);
-                            if expected_sub.accepts_native_argument(&actual) {
-                                next.push((*sig, bound.clone(), trial));
-                            }
-                        }
-                    }
-                    if !next.is_empty() {
-                        candidates = next;
-                    }
-                    Some(closure)
-                } else {
-                    None
-                };
-
-            let mut final_args = Vec::new();
-            if let Some(recv) = receiver {
-                final_args.push(HirArgument {
-                    label: None,
-                    value: recv,
-                    span: recv.span,
-                });
-            }
-            let result_ty = if let Some((sig, bound, bindings)) = candidates.first() {
-                let last_non_omitted = bound
-                    .slots
-                    .iter()
-                    .rposition(|s| !matches!(s, crate::call_binding::BoundSlot::OmittedNative));
-                for (slot_idx, slot) in bound.slots.iter().enumerate() {
-                    let param_ty = sig
-                        .parameters
-                        .get(slot_idx + recv_offset)
-                        .map(|ty| self.substituted_type(ty, bindings, call_span))
-                        .unwrap_or(ScriptType::Any);
-                    match slot {
-                        crate::call_binding::BoundSlot::Explicit {
-                            source_arg_index,
-                            argument_span,
-                            ..
-                        } => {
-                            final_args.push(HirArgument {
-                                label: None,
-                                value: lowered_paren[*source_arg_index],
-                                span: *argument_span,
-                            });
-                        }
-                        crate::call_binding::BoundSlot::TrailingCallable { span, .. } => {
-                            if let Some(closure) = lowered_trailing {
-                                final_args.push(HirArgument {
-                                    label: None,
-                                    value: closure,
-                                    span: *span,
-                                });
-                            }
-                        }
-                        crate::call_binding::BoundSlot::Defaulted { value } => {
-                            let val = self.materialize_const_value(value, &param_ty, call_span);
-                            final_args.push(HirArgument {
-                                label: None,
-                                value: val,
-                                span: call_span,
-                            });
-                        }
-                        crate::call_binding::BoundSlot::ImplicitNone => {
-                            let val = self.alloc_expression(
-                                HirExprKind::Literal(HirLiteral::Null),
-                                param_ty,
-                                call_span,
-                            );
-                            final_args.push(HirArgument {
-                                label: None,
-                                value: val,
-                                span: call_span,
-                            });
-                        }
-                        crate::call_binding::BoundSlot::OmittedNative => {
-                            if last_non_omitted.is_some_and(|last| slot_idx < last) {
-                                let val = self.alloc_expression(
-                                    HirExprKind::Literal(HirLiteral::Null),
-                                    param_ty,
-                                    call_span,
-                                );
-                                final_args.push(HirArgument {
-                                    label: None,
-                                    value: val,
-                                    span: call_span,
-                                });
-                            }
-                        }
-                    }
-                }
-                for varg in &bound.variadic_args {
-                    if varg.is_trailing_callable {
-                        if let Some(closure) = lowered_trailing {
-                            final_args.push(HirArgument {
-                                label: None,
-                                value: closure,
-                                span: varg.argument_span,
-                            });
-                        }
-                    } else if let Some(src_idx) = varg.source_arg_index {
-                        final_args.push(HirArgument {
-                            label: None,
-                            value: lowered_paren[src_idx],
-                            span: varg.argument_span,
-                        });
-                    }
-                }
-                for (parameter, argument) in sig.parameters.iter().zip(&final_args) {
-                    let expected = self.substituted_type(parameter, bindings, argument.span);
-                    let actual = self.expression_type(argument.value).clone();
-                    self.check_assignment(&expected, &actual, argument.span);
-                }
-                for (param_sym, protocol) in &sig.auto_bounds {
-                    if let Some(bound_ty) = bindings.get(param_sym)
-                        && let Err(message) = satisfies_auto_protocol(
-                            bound_ty,
-                            protocol,
-                            &self.current_auto_bounds,
-                        )
-                    {
-                        self.error(message, call_span);
-                    }
-                }
-                self.substituted_type(&sig.result, bindings, call_span)
-            } else {
-                for (idx, val) in lowered_paren.iter().enumerate() {
-                    final_args.push(HirArgument {
-                        label: None,
-                        value: val,
-                        span: paren_args[idx].span,
-                    });
-                }
-                if let (Some(closure), Some(tsyn)) = (lowered_trailing, trailing_syntax) {
-                    final_args.push(HirArgument {
-                        label: None,
-                        value: closure,
-                        span: tsyn.span(),
-                    });
-                }
-                self.error(
-                    format!(
-                        "no matching overload accepts {} arguments",
-                        final_args.len()
-                    ),
-                    call_span,
-                );
-                ScriptType::Never
-            };
-            let lowered_args = self.arena.alloc_slice_copy(&final_args);
-            return self.alloc_expression(
-                HirExprKind::Call {
-                    type_bindings: &[],
-                    callee,
-                    arguments: lowered_args,
-                    function,
-                },
-                result_ty,
-                call_span,
-            );
-        }
         let (mut expected_parameters, expected_variadic) = match function {
             ResolvedFunction::Builtin(builtin) => literal_signature
                 .or_else(|| {
@@ -5522,18 +6740,81 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
             _ => usize::from(receiver.is_some()),
         };
 
+        let context_info = self.call_context_info(function, receiver.is_some());
+        let (ctx_count, ctx_names, ctx_overrides, effective_paren_args): (
+            usize,
+            Vec<String>,
+            Vec<Option<&crate::Argument>>,
+            Vec<crate::Argument>,
+        ) = if let Some((count, names, _, _)) = &context_info {
+            let mut overrides: Vec<Option<&crate::Argument>> = vec![None; *count];
+            let mut remaining = Vec::with_capacity(paren_args.len());
+            for arg in paren_args {
+                if let Some(label) = arg.label.as_deref()
+                    && let Some(pos) = names.iter().position(|n| n == label)
+                {
+                    if overrides[pos].is_some() {
+                        self.error(
+                            format!("duplicate context argument `{label}`"),
+                            arg.span,
+                        );
+                    } else {
+                        overrides[pos] = Some(arg);
+                    }
+                } else {
+                    remaining.push(arg.clone());
+                }
+            }
+            (*count, names.clone(), overrides, remaining)
+        } else {
+            (0, Vec::new(), Vec::new(), paren_args.to_vec())
+        };
+        let paren_args_slice: &[crate::Argument] = &effective_paren_args;
+
         let mut skip_post_arity_check = false;
         let lowered_arguments_vec: Vec<HirArgument<'hir>> = if let Some(shape) = call_shape {
-            match crate::call_binding::bind_call_shape(&shape, paren_args, trailing_syntax) {
+            match crate::call_binding::bind_call_shape(&shape, paren_args_slice, trailing_syntax) {
                 Ok(bound) => {
                     let non_recv_expected: &[ScriptType] = expected_parameters
                         .as_deref()
                         .and_then(|p| p.get(recv_offset..))
                         .unwrap_or(&[]);
-                    let mut lowered_paren = Vec::with_capacity(paren_args.len());
-                    for (src_idx, argument) in paren_args.iter().enumerate() {
+                    let ctx_expected: &[ScriptType] = non_recv_expected
+                        .get(..ctx_count)
+                        .unwrap_or(&[]);
+                    let normal_expected: &[ScriptType] = non_recv_expected
+                        .get(ctx_count..)
+                        .unwrap_or(&[]);
+
+                    // Lower any explicit named context overrides first so they participate in generic inference.
+                    let mut lowered_ctx_overrides: Vec<Option<&'hir HirExpr<'hir>>> =
+                        vec![None; ctx_count];
+                    for (ctx_idx, override_arg) in ctx_overrides.iter().enumerate() {
+                        if let Some(arg) = override_arg {
+                            let param = ctx_expected.get(ctx_idx);
+                            let expected = param.map(|ty| {
+                                self.substituted_type(ty, &contextual_bindings, arg.span)
+                            });
+                            let direct = self.direct_callee;
+                            self.direct_callee = false;
+                            let val = self.lower_expression_expected(&arg.value, expected.as_ref());
+                            self.direct_callee = direct;
+                            let val = self.committed_value(val);
+                            if let Some(param) = param {
+                                infer_type_argument(
+                                    param,
+                                    self.expression_type(val),
+                                    &mut contextual_bindings,
+                                );
+                            }
+                            lowered_ctx_overrides[ctx_idx] = Some(val);
+                        }
+                    }
+
+                    let mut lowered_paren = Vec::with_capacity(paren_args_slice.len());
+                    for (src_idx, argument) in paren_args_slice.iter().enumerate() {
                         let formal_idx = bound.source_to_param[src_idx].0;
-                        let parameter = non_recv_expected
+                        let parameter = normal_expected
                             .get(formal_idx)
                             .or(expected_variadic.as_ref());
                         let expected = parameter.map(|ty| {
@@ -5557,7 +6838,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                         let ts_span = tsyn.span();
                         let raw_param = match bound.trailing {
                             Some(crate::call_binding::TrailingBinding::Param(p)) => {
-                                non_recv_expected.get(p.0)
+                                normal_expected.get(p.0)
                             }
                             Some(crate::call_binding::TrailingBinding::Variadic(_)) => {
                                 expected_variadic.as_ref()
@@ -5605,12 +6886,43 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                             span: recv.span,
                         });
                     }
+                    // Splice leading `@:context(...)` arguments (explicit override or lexical scope resolution).
+                    if let Some((_, _, _, ref fn_name)) = context_info {
+                        for ctx_idx in 0..ctx_count {
+                            if let Some(val) = lowered_ctx_overrides[ctx_idx] {
+                                let arg_span = ctx_overrides[ctx_idx]
+                                    .map_or(call_span, |a| a.span);
+                                ordered.push(HirArgument {
+                                    label: None,
+                                    value: val,
+                                    span: arg_span,
+                                });
+                            } else {
+                                let raw_ty = ctx_expected
+                                    .get(ctx_idx)
+                                    .cloned()
+                                    .unwrap_or(ScriptType::Any);
+                                let resolved_expr = self.resolve_implicit_context(
+                                    &raw_ty,
+                                    &ctx_names[ctx_idx],
+                                    fn_name,
+                                    &mut contextual_bindings,
+                                    call_span,
+                                );
+                                ordered.push(HirArgument {
+                                    label: None,
+                                    value: resolved_expr,
+                                    span: call_span,
+                                });
+                            }
+                        }
+                    }
                     let last_non_omitted = bound
                         .slots
                         .iter()
                         .rposition(|s| !matches!(s, crate::call_binding::BoundSlot::OmittedNative));
                     for (slot_idx, slot) in bound.slots.iter().enumerate() {
-                        let target_ty = non_recv_expected
+                        let target_ty = normal_expected
                             .get(slot_idx)
                             .map(|ty| self.substituted_type(ty, &contextual_bindings, call_span))
                             .unwrap_or(ScriptType::Any);
@@ -5832,6 +7144,12 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
         };
 
         let arguments = self.arena.alloc_slice_copy(&lowered_arguments_vec);
+        let user_has_witnesses = matches!(
+            function,
+            ResolvedFunction::User(id) if !self.functions[id.0 as usize].witnesses.is_empty()
+        );
+        let mut defer_user_arg_check = false;
+        let mut defer_literal_sig_check = false;
         if skip_post_arity_check {
             // Shape error already emitted; still validate non-callable dynamic receiver if needed.
             if function == ResolvedFunction::Dynamic {
@@ -5851,55 +7169,46 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                     }
                 }
             }
-        } else if let Some(signature) = literal_signature {
-            if arguments.len() != signature.parameters.len() {
-                self.error(
-                    format!(
-                        "function expects {} arguments, got {}",
-                        signature.parameters.len(),
-                        arguments.len()
-                    ),
-                    call_span,
-                );
+        } else if let Some(ref signature) = literal_signature {
+            if user_has_witnesses {
+                defer_literal_sig_check = true;
+            } else {
+                if arguments.len() != signature.parameters.len() {
+                    self.error(
+                        format!(
+                            "function expects {} arguments, got {}",
+                            signature.parameters.len(),
+                            arguments.len()
+                        ),
+                        call_span,
+                    );
+                }
+                for (parameter, argument) in signature.parameters.iter().zip(arguments) {
+                    let parameter =
+                        self.substituted_type(parameter, &contextual_bindings, argument.span);
+                    self.check_assignment(
+                        &parameter,
+                        &self.expression_type(argument.value).clone(),
+                        argument.span,
+                    );
+                }
+                if let Some(expected) = &signature.receiver
+                    && let HirExprKind::Member { object, .. } = callee.kind
+                {
+                    self.check_assignment(
+                        expected,
+                        &self.expression_type(object).clone(),
+                        object.span,
+                    );
+                }
             }
-            for (parameter, argument) in signature.parameters.iter().zip(arguments) {
-                let parameter =
-                    self.substituted_type(parameter, &contextual_bindings, argument.span);
-                self.check_assignment(
-                    &parameter,
-                    &self.expression_type(argument.value).clone(),
-                    argument.span,
-                );
-            }
-            if let Some(expected) = &signature.receiver
-                && let HirExprKind::Member { object, .. } = callee.kind
-            {
-                self.check_assignment(
-                    expected,
-                    &self.expression_type(object).clone(),
-                    object.span,
-                );
-            }
+        } else if user_has_witnesses {
+            defer_user_arg_check = true;
         } else {
             self.check_call(function, callee, arguments, &explicit_types, call_span);
         }
-        let ty = if let Some(signature) = literal_signature {
-            self.substituted_type(&signature.result, &contextual_bindings, call_span)
-        } else if self.expression_type(callee) == &ScriptType::Never {
-            ScriptType::Never
-        } else if function == ResolvedFunction::Dynamic {
-            match self.expression_type(callee) {
-                ScriptType::Callable { result, .. } => (**result).clone(),
-                ScriptType::Function => {
-                    self.call_result(function, callee, arguments, &explicit_types)
-                }
-                _ => ScriptType::Never,
-            }
-        } else {
-            self.call_result(function, callee, arguments, &explicit_types)
-        };
-        let bindings = if literal_signature.is_some() {
-            contextual_bindings
+        let mut bindings = if literal_signature.is_some() {
+            contextual_bindings.clone()
         } else if let Some((type_parameters, _, _)) = self.generic_signature(function) {
             if explicit_types.is_empty() {
                 self.infer_call_types(function, callee, arguments)
@@ -5907,12 +7216,100 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                 type_parameters
                     .iter()
                     .copied()
+                    .filter(|param| {
+                        !self
+                            .symbols
+                            .resolve(*param)
+                            .is_some_and(|name| name.starts_with("assoc#"))
+                    })
                     .zip(explicit_types.iter().cloned())
                     .collect()
             }
         } else {
             BTreeMap::new()
         };
+        if user_has_witnesses {
+            let assoc_keys: Vec<SymbolId> = bindings
+                .keys()
+                .copied()
+                .filter(|sym| {
+                    self.symbols
+                        .resolve(*sym)
+                        .is_some_and(|name| name.starts_with("assoc#"))
+                })
+                .collect();
+            for key in assoc_keys {
+                bindings.remove(&key);
+            }
+        }
+        let witnesses = match function {
+            ResolvedFunction::User(id) => self.functions[id.0 as usize].witnesses.clone(),
+            _ => Vec::new(),
+        };
+        let callee_type_params: Vec<SymbolId> = match function {
+            ResolvedFunction::User(id) => self.functions[id.0 as usize].type_parameters.clone(),
+            _ => Vec::new(),
+        };
+        let mut actual_arguments = arguments.to_vec();
+        for witness in witnesses {
+            let Some(actual) = bindings.get(&witness.parameter).cloned() else {
+                self.error(
+                    "cannot infer the constrained generic argument; specify a type argument",
+                    call_span,
+                );
+                continue;
+            };
+            let mut rigid_params = BTreeSet::new();
+            for val in bindings.values() {
+                collect_type_parameters(val, &mut rigid_params);
+            }
+            let flexible: BTreeSet<SymbolId> = callee_type_params
+                .iter()
+                .copied()
+                .filter(|param| {
+                    let is_assoc = self
+                        .symbols
+                        .resolve(*param)
+                        .is_some_and(|name| name.starts_with("assoc#"));
+                    !bindings.contains_key(param) && (is_assoc || !rigid_params.contains(param))
+                })
+                .collect();
+            match self.resolve_witness_implementation(
+                &actual,
+                &witness,
+                &mut bindings,
+                &flexible,
+                call_span,
+            ) {
+                Ok(Some(value)) => {
+                    actual_arguments.push(HirArgument {
+                        label: None,
+                        value,
+                        span: call_span,
+                    });
+                }
+                Ok(None) => {
+                    self.error(
+                        format!(
+                            "type {} does not satisfy protocol `{}` with the required method signature",
+                            format_type_for_diagnostic(self, &actual),
+                            witness.protocol
+                        ),
+                        call_span,
+                    );
+                }
+                Err(()) => {
+                    self.error(
+                        format!(
+                            "ambiguous protocol `{}` implementation for type {}",
+                            witness.protocol,
+                            format_type_for_diagnostic(self, &actual)
+                        ),
+                        call_span,
+                    );
+                }
+            }
+        }
         let auto_bounds: Vec<(SymbolId, String)> = match function {
             ResolvedFunction::User(id) => self.functions[id.0 as usize].auto_bounds.clone(),
             ResolvedFunction::External(symbol) => self
@@ -5943,66 +7340,128 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                 self.error(reason, call_span);
             }
         }
-        let witnesses = match function {
-            ResolvedFunction::User(id) => self.functions[id.0 as usize].witnesses.clone(),
-            _ => Vec::new(),
-        };
-        let mut actual_arguments = arguments.to_vec();
-        for witness in witnesses {
-            let Some(actual) = bindings.get(&witness.parameter) else {
-                self.error(
-                    "cannot infer the constrained generic argument; specify a type argument",
-                    call_span,
-                );
-                continue;
-            };
-            let signature = self.substituted_type(&witness.signature, &bindings, call_span);
-            let value = if let ScriptType::TypeParameter(parameter) = actual {
-                let inherited = self
-                    .witness_locals
-                    .iter()
-                    .find(|(candidate, _)| {
-                        candidate.parameter == *parameter
-                            && candidate.protocol == witness.protocol
-                            && candidate.method == witness.method
-                            && candidate.signature == signature
-                    })
-                    .cloned();
-                inherited.map(|(_, local)| {
-                    self.alloc_expression(HirExprKind::Local(local), signature.clone(), call_span)
-                })
-            } else {
-                let owner = self.types.intern(actual.clone());
-                let method = self.symbols.resolve(witness.method).unwrap_or("<unknown>");
-                let method = self.symbol(&format!("protocol#{}#{method}", witness.protocol));
-                let implementation = self.methods.get(&(owner, method)).copied();
-                implementation.and_then(|id| {
-                    if self.function_type(id) != signature {
-                        return None;
-                    }
-                    Some(self.alloc_expression(
-                        HirExprKind::Function(id),
-                        signature.clone(),
-                        call_span,
-                    ))
-                })
-            };
-            if let Some(value) = value {
-                actual_arguments.push(HirArgument {
-                    label: None,
-                    value,
-                    span: call_span,
-                });
-            } else {
+        if defer_literal_sig_check
+            && let Some(ref signature) = literal_signature
+        {
+            if arguments.len() != signature.parameters.len() {
                 self.error(
                     format!(
-                        "type {actual:?} does not satisfy protocol `{}` with the required method signature",
-                        witness.protocol
+                        "function expects {} arguments, got {}",
+                        signature.parameters.len(),
+                        arguments.len()
                     ),
                     call_span,
                 );
             }
+            for (parameter, argument) in signature.parameters.iter().zip(arguments) {
+                let parameter = self.substituted_type(parameter, &bindings, argument.span);
+                if self.type_has_assoc_param(&parameter) {
+                    continue;
+                }
+                self.check_assignment(
+                    &parameter,
+                    &self.expression_type(argument.value).clone(),
+                    argument.span,
+                );
+            }
+            if let Some(expected) = &signature.receiver
+                && let HirExprKind::Member { object, .. } = callee.kind
+            {
+                self.check_assignment(
+                    expected,
+                    &self.expression_type(object).clone(),
+                    object.span,
+                );
+            }
+        } else if defer_user_arg_check
+            && let ResolvedFunction::User(id) = function
+            && let Some(declaration) = self.functions.get(id.0 as usize)
+        {
+            let parameters = declaration.parameters.clone();
+            let user_generic_parameters: Vec<SymbolId> = declaration
+                .type_parameters
+                .iter()
+                .copied()
+                .filter(|param| {
+                    !self
+                        .symbols
+                        .resolve(*param)
+                        .is_some_and(|name| name.starts_with("assoc#"))
+                })
+                .collect();
+            let mut shape_ok = true;
+            if parameters.len() != arguments.len() {
+                self.error(
+                    format!(
+                        "function expects {} arguments, got {}",
+                        parameters.len(),
+                        arguments.len()
+                    ),
+                    call_span,
+                );
+                shape_ok = false;
+            }
+            if shape_ok
+                && !explicit_types.is_empty()
+                && explicit_types.len() != user_generic_parameters.len()
+            {
+                self.error(
+                    format!(
+                        "generic function expects {} type arguments, got {}",
+                        user_generic_parameters.len(),
+                        explicit_types.len()
+                    ),
+                    call_span,
+                );
+                shape_ok = false;
+            }
+            if shape_ok {
+                for parameter in &user_generic_parameters {
+                    if !bindings.contains_key(parameter) {
+                        let name = self.symbols.resolve(*parameter).unwrap_or("<unknown>");
+                        self.error(
+                            format!(
+                                "cannot infer generic parameter `{name}` from this call; add a result type annotation, explicit type arguments, or a value whose type determines it"
+                            ),
+                            call_span,
+                        );
+                    }
+                }
+                for (expected, actual) in parameters.iter().zip(arguments) {
+                    let expected = self.substituted_type(expected, &bindings, actual.span);
+                    if self.type_has_assoc_param(&expected) {
+                        continue;
+                    }
+                    if !expected.accepts(self.expression_type(actual.value)) {
+                        self.error(
+                            format!(
+                                "argument expects {expected:?}, got {:?}",
+                                self.expression_type(actual.value)
+                            ),
+                            actual.span,
+                        );
+                    }
+                }
+            }
         }
+        let ty = if let Some(signature) = literal_signature {
+            self.substituted_type(&signature.result, &bindings, call_span)
+        } else if self.expression_type(callee) == &ScriptType::Never {
+            ScriptType::Never
+        } else if function == ResolvedFunction::Dynamic {
+            match self.expression_type(callee) {
+                ScriptType::Callable { result, .. } => (**result).clone(),
+                ScriptType::Function => {
+                    self.call_result(function, callee, arguments, &explicit_types)
+                }
+                _ => ScriptType::Never,
+            }
+        } else if let ResolvedFunction::User(id) = function {
+            let result = self.functions[id.0 as usize].result.clone();
+            self.substituted_type(&result, &bindings, call_span)
+        } else {
+            self.call_result(function, callee, arguments, &explicit_types)
+        };
         let arguments = self.arena.alloc_slice_copy(&actual_arguments);
         let bindings = bindings
             .into_iter()
@@ -6151,6 +7610,25 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
         }
         if matches!(expression.kind, ExprKind::If { .. } | ExprKind::When { .. }) {
             return self.lower_expression_in_context(expression, expected);
+        }
+        if let ExprKind::Call { callee, .. } = &expression.kind
+            && self.is_with_context_intrinsic(callee)
+        {
+            let value = self.lower_expression_in_context(expression, expected);
+            if let Some(expected @ ScriptType::Optional(inner)) = expected
+                && !matches!(
+                    self.expression_type(value),
+                    ScriptType::Optional(_) | ScriptType::Never
+                )
+                && inner.accepts(self.expression_type(value))
+            {
+                return self.alloc_expression(
+                    HirExprKind::OptionalSome(value),
+                    expected.clone(),
+                    expression.span,
+                );
+            }
+            return value;
         }
         if let Some(value) = self.lower_contextual_static(expression, expected) {
             return value;
@@ -6900,11 +8378,21 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                 );
                 return;
             }
-            if !explicit_types.is_empty() && explicit_types.len() != generic_parameters.len() {
+            let user_generic_parameters: Vec<SymbolId> = generic_parameters
+                .iter()
+                .copied()
+                .filter(|param| {
+                    !self
+                        .symbols
+                        .resolve(*param)
+                        .is_some_and(|name| name.starts_with("assoc#"))
+                })
+                .collect();
+            if !explicit_types.is_empty() && explicit_types.len() != user_generic_parameters.len() {
                 self.error(
                     format!(
                         "generic function expects {} type arguments, got {}",
-                        generic_parameters.len(),
+                        user_generic_parameters.len(),
                         explicit_types.len()
                     ),
                     span,
@@ -6916,13 +8404,13 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                     self.expression_type(value).clone()
                 })
             } else {
-                generic_parameters
+                user_generic_parameters
                     .iter()
                     .copied()
                     .zip(explicit_types.iter().cloned())
                     .collect()
             };
-            for parameter in &generic_parameters {
+            for parameter in &user_generic_parameters {
                 if !substitutions.contains_key(parameter) {
                     let name = self.symbols.resolve(*parameter).unwrap_or("<unknown>");
                     self.error(
@@ -7309,6 +8797,199 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
         }
     }
 
+    fn call_context_info(
+        &self,
+        function: ResolvedFunction,
+        has_receiver_arg: bool,
+    ) -> Option<(usize, Vec<String>, Vec<ScriptType>, String)> {
+        match function {
+            ResolvedFunction::User(id) => {
+                let decl = self.functions.get(id.0 as usize)?;
+                let count = decl.call_spec.context_count as usize;
+                if count == 0 {
+                    return None;
+                }
+                let skip = usize::from(has_receiver_arg && decl.has_self);
+                let names = decl
+                    .call_spec
+                    .parameters
+                    .get(..count)?
+                    .iter()
+                    .map(|p| p.name.clone())
+                    .collect();
+                let types = decl.parameters.get(skip..skip + count)?.to_vec();
+                let fn_name = self.symbols.resolve(decl.name).unwrap_or("<fn>").to_owned();
+                Some((count, names, types, fn_name))
+            }
+            ResolvedFunction::External(symbol) => {
+                let spec = self.external_call_specs.get(&symbol)?;
+                let count = spec.context_count as usize;
+                if count == 0 {
+                    return None;
+                }
+                let sig = self.external_functions.get(&symbol)?;
+                let is_recv_fn = self.external_receiver_functions.contains(&symbol);
+                let skip = usize::from(has_receiver_arg && is_recv_fn);
+                let names = spec
+                    .parameters
+                    .get(..count)?
+                    .iter()
+                    .map(|p| p.name.clone())
+                    .collect();
+                let types = sig.parameters.get(skip..skip + count)?.to_vec();
+                let fn_name = self.symbols.resolve(symbol).unwrap_or("<fn>").to_owned();
+                Some((count, names, types, fn_name))
+            }
+            _ => None,
+        }
+    }
+
+    fn resolve_implicit_context(
+        &mut self,
+        raw_ty: &ScriptType,
+        _param_name: &str,
+        fn_name: &str,
+        contextual_bindings: &mut BTreeMap<SymbolId, ScriptType>,
+        call_span: Span,
+    ) -> &'hir HirExpr<'hir> {
+        let expected = self.substituted_type(raw_ty, contextual_bindings, call_span);
+        let has_tp = expected.has_type_parameters();
+        for frame in self.context_scope.iter().rev() {
+            let mut matches: Vec<(ScriptType, HirLocalId, BTreeMap<SymbolId, ScriptType>)> =
+                Vec::new();
+            for (cand_ty, cand_local) in frame {
+                if !has_tp {
+                    if *cand_ty == expected {
+                        matches.push((cand_ty.clone(), *cand_local, contextual_bindings.clone()));
+                    }
+                } else {
+                    let mut trial = contextual_bindings.clone();
+                    infer_type_argument(&expected, cand_ty, &mut trial);
+                    if let Ok(resolved) = substitute_type(&expected, &trial)
+                        && resolved == *cand_ty
+                    {
+                        matches.push((cand_ty.clone(), *cand_local, trial));
+                    }
+                }
+            }
+            if matches.len() == 1 {
+                let (matched_ty, local, next_bindings) = matches.remove(0);
+                *contextual_bindings = next_bindings;
+                return self.alloc_expression(HirExprKind::Local(local), matched_ty, call_span);
+            }
+            if matches.len() > 1 {
+                self.error(
+                    format!(
+                        "ambiguous context `{}` for `{fn_name}`; multiple values of this type exist in the same scope",
+                        format_type_for_diagnostic(self, &expected)
+                    ),
+                    call_span,
+                );
+                return self.alloc_expression(
+                    HirExprKind::Literal(HirLiteral::Unit),
+                    ScriptType::Never,
+                    call_span,
+                );
+            }
+        }
+        self.error(
+            format!(
+                "missing required context `{}` for `{fn_name}`; provide it with `withContext(...) {{ ... }}` or declare `@:context(...)` on the enclosing function",
+                format_type_for_diagnostic(self, &expected)
+            ),
+            call_span,
+        );
+        self.alloc_expression(
+            HirExprKind::Literal(HirLiteral::Unit),
+            ScriptType::Never,
+            call_span,
+        )
+    }
+
+    fn is_with_context_intrinsic(&mut self, callee: &Expr) -> bool {
+        if let ExprKind::Ident(name) = &callee.kind
+            && name == "withContext"
+        {
+            let sym = self.symbol("withContext");
+            return self.resolve_local(sym).is_none()
+                && !self.function_names.contains_key(&sym)
+                && !self.external_functions.contains_key(&sym)
+                && !self.global_names.contains_key(&sym);
+        }
+        false
+    }
+
+    fn lower_with_context(
+        &mut self,
+        call_span: Span,
+        arguments: &[crate::Argument],
+        trailing_block: Option<&crate::Block>,
+        expected_result: Option<&ScriptType>,
+    ) -> &'hir HirExpr<'hir> {
+        let Some(body_block) = trailing_block else {
+            self.error(
+                "`withContext` requires a trailing `{ ... }` block, e.g. `withContext(value) { ... }`",
+                call_span,
+            );
+            for arg in arguments {
+                let _ = self.lower_expression(&arg.value);
+            }
+            return self.alloc_expression(
+                HirExprKind::Literal(HirLiteral::Unit),
+                ScriptType::Never,
+                call_span,
+            );
+        };
+        if arguments.is_empty() {
+            self.error(
+                "`withContext` requires at least one context value argument, e.g. `withContext(value) { ... }`",
+                call_span,
+            );
+            return self.alloc_expression(
+                HirExprKind::Literal(HirLiteral::Unit),
+                ScriptType::Never,
+                call_span,
+            );
+        }
+        let mut preamble: Vec<&'hir HirStmt<'hir>> = Vec::with_capacity(arguments.len());
+        let mut frame: Vec<(ScriptType, HirLocalId)> = Vec::with_capacity(arguments.len());
+        for arg in arguments {
+            if arg.label.is_some() {
+                self.error(
+                    "`withContext` arguments cannot be labeled",
+                    arg.span,
+                );
+            }
+            let direct = self.direct_callee;
+            self.direct_callee = false;
+            let val = self.lower_expression(&arg.value);
+            self.direct_callee = direct;
+            let val = self.committed_value(val);
+            let val_ty = self.expression_type(val).clone();
+            let local = self.declare_hidden_local(val_ty.clone(), arg.span);
+            preamble.push(self.arena.alloc(HirStmt {
+                kind: HirStmtKind::Let {
+                    local,
+                    value: val,
+                    commit: None,
+                },
+                span: arg.span,
+            }));
+            frame.push((val_ty, local));
+        }
+        self.context_scope.push(frame);
+        let tail = StatementPosition::Value(expected_result);
+        let lowered_body = self.lower_statements(body_block.statements.iter(), body_block.span, true, tail);
+        self.context_scope.pop();
+        preamble.extend_from_slice(lowered_body.statements);
+        let combined = self.arena.alloc(HirBlock {
+            statements: self.arena.alloc_slice_copy(&preamble),
+            span: call_span,
+        });
+        let result_ty = self.branch_type(combined);
+        self.alloc_inline_block(combined, result_ty, call_span)
+    }
+
     fn lower_identifier(&mut self, name: &str, span: Span) -> &'hir HirExpr<'hir> {
         let symbol = self.symbol(name);
         if let Some(local) = self.resolve_local(symbol) {
@@ -7373,6 +9054,9 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
             if !self.direct_callee && !self.functions[function.0 as usize].witnesses.is_empty() {
                 self.error("a constrained generic function must be called directly; use a typed closure to bind its type arguments before passing it as a value", span);
             }
+            if !self.direct_callee && self.functions[function.0 as usize].call_spec.context_count > 0 {
+                self.error("a `@:context` function must be called directly; wrap it in a closure inside a matching context scope", span);
+            }
             return self.alloc_expression(
                 HirExprKind::Function(function),
                 self.function_type(function),
@@ -7409,6 +9093,17 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                 span,
             );
             return self.alloc_expression(HirExprKind::Unresolved(symbol), ScriptType::Never, span);
+        }
+        if !self.direct_callee
+            && self
+                .external_call_specs
+                .get(&symbol)
+                .is_some_and(|spec| spec.context_count > 0)
+        {
+            self.error(
+                "a `@:context` function must be called directly; wrap it in a closure inside a matching context scope",
+                span,
+            );
         }
         let ty = self
             .external_functions
@@ -7470,6 +9165,13 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                     object,
                     member: self.symbol(name),
                 }
+            }
+            ExprKind::TupleIndex { .. } => {
+                self.error(
+                    "cannot assign to tuple element; tuples are immutable",
+                    expression.span,
+                );
+                return None;
             }
             _ => {
                 self.error(
@@ -8210,6 +9912,422 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
         )
     }
 
+    fn declare_hidden_local(&mut self, ty: ScriptType, span: Span) -> HirLocalId {
+        let name = self.symbol("$tuple");
+        let ty = self.types.intern(ty);
+        let id = HirLocalId(self.locals.len() as u32);
+        self.locals.push(HirLocal {
+            name,
+            ty,
+            mutable: false,
+            owner: self.current_function,
+            span,
+        });
+        id
+    }
+
+    fn declare_pattern_error_bindings(
+        &mut self,
+        pattern: &crate::ast::TuplePattern,
+        stmt_mutable: bool,
+    ) {
+        pattern.for_each_binding(|name, pat_mut, pat_span| {
+            self.declare_local(name, ScriptType::Never, stmt_mutable || pat_mut, pat_span);
+        });
+    }
+
+    fn lower_let_tuple(
+        &mut self,
+        mutable: bool,
+        pattern: &crate::ast::TuplePattern,
+        type_annotation: Option<&TypeExpr>,
+        value: &Expr,
+        span: Span,
+        out: &mut Vec<&'hir HirStmt<'hir>>,
+    ) {
+        let mut seen = BTreeSet::new();
+        pattern.for_each_binding(|name, _, pat_span| {
+            if !seen.insert(name.to_owned()) {
+                self.error(
+                    format!("duplicate binding `{name}` in tuple pattern"),
+                    pat_span,
+                );
+            }
+        });
+        let annotation = type_annotation.and_then(|ty| self.type_from_ast(ty));
+        let value = self.lower_expression_expected(value, annotation.as_ref());
+        let input_type = value.ty;
+        let value = self.committed_value(value);
+        let inferred = self.expression_type(value).clone();
+        let ty = if let Some(ref expected) = annotation {
+            self.check_assignment(expected, &inferred, value.span);
+            expected.clone()
+        } else {
+            inferred
+        };
+        match pattern {
+            crate::ast::TuplePattern::Wildcard(_) => {
+                let tmp = self.declare_hidden_local(ty, span);
+                let reference = self.alloc_typed_expression(
+                    HirExprKind::Local(tmp),
+                    self.locals[tmp.0 as usize].ty,
+                    span,
+                );
+                let commit = (input_type == value.ty)
+                    .then(|| self.statement_commit_call(reference))
+                    .flatten();
+                out.push(self.arena.alloc(HirStmt {
+                    kind: HirStmtKind::Let {
+                        local: tmp,
+                        value,
+                        commit,
+                    },
+                    span,
+                }));
+            }
+            crate::ast::TuplePattern::Unit(pat_span) => {
+                if !matches!(ty, ScriptType::Unit | ScriptType::Any | ScriptType::Never) {
+                    self.error(
+                        format!(
+                            "cannot destructure value of type {} with unit pattern `()`",
+                            format_type_for_diagnostic(self, &ty)
+                        ),
+                        *pat_span,
+                    );
+                }
+                let tmp = self.declare_hidden_local(ty.clone(), span);
+                let reference = self.alloc_typed_expression(
+                    HirExprKind::Local(tmp),
+                    self.locals[tmp.0 as usize].ty,
+                    span,
+                );
+                let commit = (input_type == value.ty)
+                    .then(|| self.statement_commit_call(reference))
+                    .flatten();
+                out.push(self.arena.alloc(HirStmt {
+                    kind: HirStmtKind::Let {
+                        local: tmp,
+                        value,
+                        commit,
+                    },
+                    span,
+                }));
+                if ty == ScriptType::Any {
+                    let check_ref = self.alloc_typed_expression(
+                        HirExprKind::Local(tmp),
+                        self.locals[tmp.0 as usize].ty,
+                        *pat_span,
+                    );
+                    let check = self.alloc_expression(
+                        HirExprKind::Cast {
+                            value: check_ref,
+                            target: self.arena.alloc(ScriptType::Unit),
+                            mode: CastMode::Forced,
+                        },
+                        ScriptType::Unit,
+                        *pat_span,
+                    );
+                    out.push(self.arena.alloc(HirStmt {
+                        kind: HirStmtKind::Expr(check),
+                        span: *pat_span,
+                    }));
+                }
+            }
+            crate::ast::TuplePattern::Ident {
+                name,
+                mutable: pat_mut,
+                span: pat_span,
+            } => {
+                if annotation.is_none() && is_untyped_none(&ty) {
+                    self.error(
+                        format!(
+                            "cannot infer the element type of `{name}` from `null`; add an explicit optional type"
+                        ),
+                        value.span,
+                    );
+                }
+                let local = self.declare_local(name, ty, mutable || *pat_mut, *pat_span);
+                let reference = self.alloc_typed_expression(
+                    HirExprKind::Local(local),
+                    self.locals[local.0 as usize].ty,
+                    span,
+                );
+                let commit = (input_type == value.ty)
+                    .then(|| self.statement_commit_call(reference))
+                    .flatten();
+                out.push(self.arena.alloc(HirStmt {
+                    kind: HirStmtKind::Let {
+                        local,
+                        value,
+                        commit,
+                    },
+                    span,
+                }));
+            }
+            crate::ast::TuplePattern::Tuple { .. } => {
+                let root_local = self.declare_hidden_local(ty.clone(), span);
+                let reference = self.alloc_typed_expression(
+                    HirExprKind::Local(root_local),
+                    self.locals[root_local.0 as usize].ty,
+                    span,
+                );
+                let commit = (input_type == value.ty)
+                    .then(|| self.statement_commit_call(reference))
+                    .flatten();
+                out.push(self.arena.alloc(HirStmt {
+                    kind: HirStmtKind::Let {
+                        local: root_local,
+                        value,
+                        commit,
+                    },
+                    span,
+                }));
+                self.bind_tuple_pattern(
+                    pattern,
+                    root_local,
+                    &ty,
+                    mutable,
+                    annotation.is_some(),
+                    out,
+                );
+            }
+        }
+    }
+
+    fn tuple_pattern_shape_type(pattern: &crate::ast::TuplePattern) -> ScriptType {
+        match pattern {
+            crate::ast::TuplePattern::Wildcard(_) | crate::ast::TuplePattern::Ident { .. } => {
+                ScriptType::Any
+            }
+            crate::ast::TuplePattern::Unit(_) => ScriptType::Unit,
+            crate::ast::TuplePattern::Tuple { elements, .. } => ScriptType::TupleOf(
+                elements
+                    .iter()
+                    .map(Self::tuple_pattern_shape_type)
+                    .collect(),
+            ),
+        }
+    }
+
+    fn bind_tuple_pattern(
+        &mut self,
+        pattern: &crate::ast::TuplePattern,
+        source_local: HirLocalId,
+        source_ty: &ScriptType,
+        stmt_mutable: bool,
+        has_annotation: bool,
+        out: &mut Vec<&'hir HirStmt<'hir>>,
+    ) {
+        let crate::ast::TuplePattern::Tuple {
+            elements,
+            span: pat_span,
+        } = pattern
+        else {
+            return;
+        };
+        match source_ty {
+            ScriptType::TupleOf(elem_types) => {
+                if elem_types.len() != elements.len() {
+                    self.error(
+                        format!(
+                            "tuple pattern has {} elements, but value has tuple type of length {}",
+                            elements.len(),
+                            elem_types.len()
+                        ),
+                        *pat_span,
+                    );
+                    self.declare_pattern_error_bindings(pattern, stmt_mutable);
+                    return;
+                }
+                for (index, sub_pattern) in elements.iter().enumerate() {
+                    self.bind_tuple_element(
+                        sub_pattern,
+                        source_local,
+                        index as u32,
+                        &elem_types[index],
+                        stmt_mutable,
+                        has_annotation,
+                        out,
+                    );
+                }
+            }
+            ScriptType::Tuple | ScriptType::Any => {
+                let shape_ty = Self::tuple_pattern_shape_type(pattern);
+                let source_ref = self.alloc_typed_expression(
+                    HirExprKind::Local(source_local),
+                    self.locals[source_local.0 as usize].ty,
+                    *pat_span,
+                );
+                let check = self.alloc_expression(
+                    HirExprKind::Cast {
+                        value: source_ref,
+                        target: self.arena.alloc(shape_ty.clone()),
+                        mode: CastMode::Forced,
+                    },
+                    shape_ty,
+                    *pat_span,
+                );
+                out.push(self.arena.alloc(HirStmt {
+                    kind: HirStmtKind::Expr(check),
+                    span: *pat_span,
+                }));
+                for (index, sub_pattern) in elements.iter().enumerate() {
+                    self.bind_tuple_element(
+                        sub_pattern,
+                        source_local,
+                        index as u32,
+                        &ScriptType::Any,
+                        stmt_mutable,
+                        has_annotation,
+                        out,
+                    );
+                }
+            }
+            ScriptType::Never => {
+                self.declare_pattern_error_bindings(pattern, stmt_mutable);
+            }
+            other => {
+                self.error(
+                    format!(
+                        "cannot destructure non-tuple type {} with tuple pattern",
+                        format_type_for_diagnostic(self, other)
+                    ),
+                    *pat_span,
+                );
+                self.declare_pattern_error_bindings(pattern, stmt_mutable);
+            }
+        }
+    }
+
+    fn bind_tuple_element(
+        &mut self,
+        sub_pattern: &crate::ast::TuplePattern,
+        parent_local: HirLocalId,
+        index: u32,
+        elem_ty: &ScriptType,
+        stmt_mutable: bool,
+        has_annotation: bool,
+        out: &mut Vec<&'hir HirStmt<'hir>>,
+    ) {
+        match sub_pattern {
+            crate::ast::TuplePattern::Wildcard(_) => {}
+            crate::ast::TuplePattern::Unit(pat_span) => {
+                if !matches!(elem_ty, ScriptType::Unit | ScriptType::Any | ScriptType::Never) {
+                    self.error(
+                        format!(
+                            "cannot destructure value of type {} with unit pattern `()`",
+                            format_type_for_diagnostic(self, elem_ty)
+                        ),
+                        *pat_span,
+                    );
+                } else if *elem_ty == ScriptType::Any {
+                    let parent_ref = self.alloc_typed_expression(
+                        HirExprKind::Local(parent_local),
+                        self.locals[parent_local.0 as usize].ty,
+                        *pat_span,
+                    );
+                    let elem_expr = self.alloc_expression(
+                        HirExprKind::TupleIndex {
+                            object: parent_ref,
+                            index,
+                            safe: false,
+                        },
+                        ScriptType::Any,
+                        *pat_span,
+                    );
+                    let check = self.alloc_expression(
+                        HirExprKind::Cast {
+                            value: elem_expr,
+                            target: self.arena.alloc(ScriptType::Unit),
+                            mode: CastMode::Forced,
+                        },
+                        ScriptType::Unit,
+                        *pat_span,
+                    );
+                    out.push(self.arena.alloc(HirStmt {
+                        kind: HirStmtKind::Expr(check),
+                        span: *pat_span,
+                    }));
+                }
+            }
+            crate::ast::TuplePattern::Ident {
+                name,
+                mutable: pat_mut,
+                span: pat_span,
+            } => {
+                if !has_annotation && is_untyped_none(elem_ty) {
+                    self.error(
+                        format!(
+                            "cannot infer the element type of `{name}` from `null`; add an explicit optional type"
+                        ),
+                        *pat_span,
+                    );
+                }
+                let parent_ref = self.alloc_typed_expression(
+                    HirExprKind::Local(parent_local),
+                    self.locals[parent_local.0 as usize].ty,
+                    *pat_span,
+                );
+                let elem_expr = self.alloc_expression(
+                    HirExprKind::TupleIndex {
+                        object: parent_ref,
+                        index,
+                        safe: false,
+                    },
+                    elem_ty.clone(),
+                    *pat_span,
+                );
+                let local = self.declare_local(
+                    name,
+                    elem_ty.clone(),
+                    stmt_mutable || *pat_mut,
+                    *pat_span,
+                );
+                out.push(self.arena.alloc(HirStmt {
+                    kind: HirStmtKind::Let {
+                        local,
+                        value: elem_expr,
+                        commit: None,
+                    },
+                    span: *pat_span,
+                }));
+            }
+            crate::ast::TuplePattern::Tuple { span: pat_span, .. } => {
+                let parent_ref = self.alloc_typed_expression(
+                    HirExprKind::Local(parent_local),
+                    self.locals[parent_local.0 as usize].ty,
+                    *pat_span,
+                );
+                let elem_expr = self.alloc_expression(
+                    HirExprKind::TupleIndex {
+                        object: parent_ref,
+                        index,
+                        safe: false,
+                    },
+                    elem_ty.clone(),
+                    *pat_span,
+                );
+                let sub_local = self.declare_hidden_local(elem_ty.clone(), *pat_span);
+                out.push(self.arena.alloc(HirStmt {
+                    kind: HirStmtKind::Let {
+                        local: sub_local,
+                        value: elem_expr,
+                        commit: None,
+                    },
+                    span: *pat_span,
+                }));
+                self.bind_tuple_pattern(
+                    sub_pattern,
+                    sub_local,
+                    elem_ty,
+                    stmt_mutable,
+                    has_annotation,
+                    out,
+                );
+            }
+        }
+    }
+
     fn declare_local(
         &mut self,
         name: &str,
@@ -8304,6 +10422,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
             }
             TypeExprKind::Qualified { owner, .. } => self.type_from_ast(owner),
             TypeExprKind::Unit => Some(ScriptType::Unit),
+            TypeExprKind::Tuple(values) if values.is_empty() => Some(ScriptType::Unit),
             TypeExprKind::Tuple(values) => Some(ScriptType::TupleOf(
                 values
                     .iter()
@@ -8415,6 +10534,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                 let fn_name = self.symbols.resolve(fn_sym)?;
                 let (_, rest) = fn_name.split_once("::protocol#")?;
                 let (proto, _) = rest.split_once('#')?;
+                let proto = proto.split_once('<').map_or(proto, |(base, _)| base);
                 self.protocol_associated_types
                     .get(proto)
                     .is_some_and(|assocs| assocs.contains(name))
@@ -8899,7 +11019,6 @@ fn stable_cast_evidence(ty: &ScriptType) -> bool {
             | ScriptType::UInt
             | ScriptType::Float
             | ScriptType::Duration
-            | ScriptType::Percent
             | ScriptType::String
             | ScriptType::TextTemplate
             | ScriptType::Symbol
@@ -8983,10 +11102,82 @@ fn infer_type_arguments<'hir>(
     substitutions
 }
 
+fn collect_type_parameters(ty: &ScriptType, out: &mut BTreeSet<SymbolId>) {
+    match ty {
+        ScriptType::TypeParameter(sym) => {
+            out.insert(*sym);
+        }
+        ScriptType::Optional(inner) | ScriptType::List(inner) => {
+            collect_type_parameters(inner, out);
+        }
+        ScriptType::Map(k, v) => {
+            collect_type_parameters(k, out);
+            collect_type_parameters(v, out);
+        }
+        ScriptType::TupleOf(items) | ScriptType::Union(items) => {
+            for item in items {
+                collect_type_parameters(item, out);
+            }
+        }
+        ScriptType::Record(fields) | ScriptType::PartialRecord(fields) => {
+            for field in fields.values() {
+                collect_type_parameters(field, out);
+            }
+        }
+        ScriptType::Struct {
+            arguments, fields, ..
+        } => {
+            for arg in arguments {
+                collect_type_parameters(arg, out);
+            }
+            for field in fields.values() {
+                collect_type_parameters(field, out);
+            }
+        }
+        ScriptType::Enum {
+            arguments,
+            variants,
+            ..
+        } => {
+            for arg in arguments {
+                collect_type_parameters(arg, out);
+            }
+            for payload in variants.values() {
+                for item in payload {
+                    collect_type_parameters(item, out);
+                }
+            }
+        }
+        ScriptType::Callable {
+            receiver,
+            parameters,
+            result,
+        } => {
+            if let Some(recv) = receiver {
+                collect_type_parameters(recv, out);
+            }
+            for p in parameters {
+                collect_type_parameters(p, out);
+            }
+            collect_type_parameters(result, out);
+        }
+        _ => {}
+    }
+}
+
 fn infer_type_argument(
     parameter: &ScriptType,
     actual: &ScriptType,
     substitutions: &mut BTreeMap<SymbolId, ScriptType>,
+) {
+    infer_type_argument_flexible(parameter, actual, substitutions, None);
+}
+
+fn infer_type_argument_flexible(
+    parameter: &ScriptType,
+    actual: &ScriptType,
+    substitutions: &mut BTreeMap<SymbolId, ScriptType>,
+    flexible: Option<&BTreeSet<SymbolId>>,
 ) {
     match (parameter, actual) {
         (
@@ -9002,16 +11193,18 @@ fn infer_type_argument(
             },
         ) => {
             if let (Some(receiver), Some(actual_receiver)) = (receiver, actual_receiver) {
-                infer_type_argument(receiver, actual_receiver, substitutions);
+                infer_type_argument_flexible(receiver, actual_receiver, substitutions, flexible);
             }
             for (parameter, actual) in parameters.iter().zip(actuals) {
-                infer_type_argument(parameter, actual, substitutions);
+                infer_type_argument_flexible(parameter, actual, substitutions, flexible);
             }
-            infer_type_argument(result, actual_result, substitutions);
+            infer_type_argument_flexible(result, actual_result, substitutions, flexible);
         }
-        (ScriptType::TupleOf(parameters), ScriptType::TupleOf(actuals)) => {
+        (ScriptType::TupleOf(parameters), ScriptType::TupleOf(actuals))
+            if parameters.len() == actuals.len() =>
+        {
             for (parameter, actual) in parameters.iter().zip(actuals) {
-                infer_type_argument(parameter, actual, substitutions);
+                infer_type_argument_flexible(parameter, actual, substitutions, flexible);
             }
         }
         (
@@ -9020,7 +11213,7 @@ fn infer_type_argument(
         ) => {
             for (name, actual) in actuals {
                 if let Some(parameter) = parameters.get(name) {
-                    infer_type_argument(parameter, actual, substitutions);
+                    infer_type_argument_flexible(parameter, actual, substitutions, flexible);
                 }
             }
         }
@@ -9035,10 +11228,12 @@ fn infer_type_argument(
             },
         ) if name == actual_name => {
             for (p, a) in arguments.iter().zip(actuals) {
-                infer_type_argument(p, a, substitutions);
+                infer_type_argument_flexible(p, a, substitutions, flexible);
             }
         }
-        (ScriptType::TypeParameter(parameter), actual) => {
+        (ScriptType::TypeParameter(parameter), actual)
+            if flexible.is_none_or(|allowed| allowed.contains(parameter)) =>
+        {
             substitutions
                 .entry(*parameter)
                 .and_modify(|current| *current = join_types(current.clone(), actual.clone()))
@@ -9046,14 +11241,14 @@ fn infer_type_argument(
         }
         (ScriptType::Optional(parameter), ScriptType::Optional(actual))
         | (ScriptType::List(parameter), ScriptType::List(actual)) => {
-            infer_type_argument(parameter, actual, substitutions)
+            infer_type_argument_flexible(parameter, actual, substitutions, flexible)
         }
         (
             ScriptType::Map(parameter_key, parameter_value),
             ScriptType::Map(actual_key, actual_value),
         ) => {
-            infer_type_argument(parameter_key, actual_key, substitutions);
-            infer_type_argument(parameter_value, actual_value, substitutions);
+            infer_type_argument_flexible(parameter_key, actual_key, substitutions, flexible);
+            infer_type_argument_flexible(parameter_value, actual_value, substitutions, flexible);
         }
         (
             ScriptType::Struct {
@@ -9065,7 +11260,7 @@ fn infer_type_argument(
             },
         ) => {
             for (parameter, actual) in parameters.iter().zip(actuals) {
-                infer_type_argument(parameter, actual, substitutions);
+                infer_type_argument_flexible(parameter, actual, substitutions, flexible);
             }
         }
         _ => {}
@@ -9304,7 +11499,6 @@ pub(crate) fn satisfies_auto_protocol(
             | ScriptType::Int
             | ScriptType::UInt
             | ScriptType::Float
-            | ScriptType::Percent
             | ScriptType::Duration
             | ScriptType::String
             | ScriptType::TextTemplate => Ok(()),
@@ -9797,7 +11991,6 @@ fn format_type_for_diagnostic(
         ScriptType::Int => "Int".into(),
         ScriptType::UInt => "UInt".into(),
         ScriptType::Float => "Float".into(),
-        ScriptType::Percent => "Percent".into(),
         ScriptType::Duration => "Duration".into(),
         ScriptType::String => "String".into(),
         ScriptType::TextTemplate => "TextTemplate".into(),
@@ -9842,14 +12035,18 @@ fn format_type_for_diagnostic(
             format_type_for_diagnostic(lowerer, k),
             format_type_for_diagnostic(lowerer, v)
         ),
-        ScriptType::TupleOf(items) => {
-            let inner = items
-                .iter()
-                .map(|i| format_type_for_diagnostic(lowerer, i))
-                .collect::<Vec<_>>()
-                .join(", ");
-            format!("({inner})")
-        }
+        ScriptType::TupleOf(items) => match items.as_slice() {
+            [] => "()".to_owned(),
+            [only] => format!("({},)", format_type_for_diagnostic(lowerer, only)),
+            many => {
+                let inner = many
+                    .iter()
+                    .map(|i| format_type_for_diagnostic(lowerer, i))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("({inner})")
+            }
+        },
         ScriptType::Union(arms) => arms
             .iter()
             .map(|a| format_type_for_diagnostic(lowerer, a))
@@ -9946,6 +12143,14 @@ fn collect_closure_mutated_in_stmt(
             collect_closure_mutated_in_expr(value, in_closure, inner_scopes, out);
             if in_closure && let Some(scope) = inner_scopes.last_mut() {
                 scope.insert(name.clone());
+            }
+        }
+        Stmt::LetTuple { pattern, value, .. } => {
+            collect_closure_mutated_in_expr(value, in_closure, inner_scopes, out);
+            if in_closure && let Some(scope) = inner_scopes.last_mut() {
+                pattern.for_each_binding(|name, _, _| {
+                    scope.insert(name.to_owned());
+                });
             }
         }
         Stmt::Assign { target, value, .. } => {

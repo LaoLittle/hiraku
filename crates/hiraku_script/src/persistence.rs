@@ -115,7 +115,7 @@ fn transform(
         | Value::String(_)
         | Value::Symbol(_)
         | Value::Module(_) => value.clone(),
-        Value::Number(n) | Value::Percent(n) if n.is_finite() => value.clone(),
+        Value::Number(n) if n.is_finite() => value.clone(),
         Value::Optional(value) => Value::Optional(
             value
                 .as_ref()

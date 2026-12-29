@@ -413,8 +413,6 @@ pub struct NativeAuthoringMeta {
     pub fluent: Option<NativeFluentMeta>,
     #[serde(default)]
     pub parameters: Vec<NativeParamAuthoringMeta>,
-    #[serde(default)]
-    pub overload_parameters: Vec<Vec<NativeParamAuthoringMeta>>,
 }
 
 impl NativeAuthoringMeta {
@@ -459,14 +457,6 @@ impl NativeAuthoringMeta {
 
     pub fn with_parameters(mut self, parameters: Vec<NativeParamAuthoringMeta>) -> Self {
         self.parameters = parameters;
-        self
-    }
-
-    pub fn with_overload_parameters(
-        mut self,
-        overload_parameters: Vec<Vec<NativeParamAuthoringMeta>>,
-    ) -> Self {
-        self.overload_parameters = overload_parameters;
         self
     }
 }
@@ -636,8 +626,6 @@ pub struct BuiltinManifest {
     #[serde(default, with = "shared_manifest_entries")]
     literal_contracts: Arc<BTreeMap<BuiltinId, LiteralContracts>>,
     #[serde(default, with = "shared_manifest_entries")]
-    overloads: Arc<BTreeMap<BuiltinId, Vec<FunctionSignature>>>,
-    #[serde(default, with = "shared_manifest_entries")]
     foreign_nominals: Arc<BTreeMap<SymbolId, ScriptType>>,
     #[serde(default)]
     foreign_origins: Arc<BTreeMap<String, crate::contract::NominalOrigin>>,
@@ -693,7 +681,6 @@ impl BuiltinManifest {
             migration_hints: BTreeMap::new(),
             selector_migration_hints: BTreeMap::new(),
             literal_contracts: Arc::default(),
-            overloads: Arc::default(),
             foreign_nominals: Arc::default(),
             foreign_origins: Arc::default(),
             native_enums: Arc::default(),
@@ -703,29 +690,6 @@ impl BuiltinManifest {
         };
         value.rehash();
         value
-    }
-
-    pub fn add_overload(&mut self, builtin: BuiltinId, signature: FunctionSignature) {
-        Arc::make_mut(&mut self.overloads)
-            .entry(builtin)
-            .or_default()
-            .push(signature);
-        self.refresh_native_enums();
-        self.rehash();
-    }
-
-    pub fn with_overloads(
-        mut self,
-        overloads: BTreeMap<BuiltinId, Vec<FunctionSignature>>,
-    ) -> Self {
-        self.overloads = Arc::new(overloads);
-        self.refresh_native_enums();
-        self.rehash();
-        self
-    }
-
-    pub fn overloads(&self, builtin: BuiltinId) -> Option<&[FunctionSignature]> {
-        self.overloads.get(&builtin).map(Vec::as_slice)
     }
 
     /// Require an exact host-supplied signature for a string-literal argument.
@@ -998,16 +962,7 @@ impl BuiltinManifest {
             .values()
             .flat_map(|entry| entry.callers.values())
             .flat_map(|literals| literals.values().map(AsRef::as_ref));
-        let overload_signatures = self
-            .overloads
-            .values()
-            .flat_map(|list| list.iter());
-        for signature in self
-            .signatures
-            .values()
-            .chain(literal_signatures)
-            .chain(overload_signatures)
-        {
+        for signature in self.signatures.values().chain(literal_signatures) {
             for ty in signature
                 .receiver
                 .iter()
@@ -1226,8 +1181,8 @@ impl BuiltinManifest {
 
     /// Deterministic fingerprint combining [`Self::hash`] with ONLY the compile-relevant
     /// native call-interface semantics of sidecar authoring metadata (`role`, parameter
-    /// `external_label`, `is_option`, `default_value`, and parameter `role` across primary and
-    /// overload signatures) — excluding pure UI presentation fields (`doc`, `display_label`,
+    /// `external_label`, `is_option`, `default_value`, and parameter `role`) — excluding pure UI
+    /// presentation fields (`doc`, `display_label`,
     /// `category`, `icon`, `preview`, `fluent`, `range`, `suggested_seed`, `group`, etc.) so
     /// [`crate::compile_project_incremental`] invalidates modules when native defaults or labels
     /// change while skipping recompilation on UI-only metadata edits and leaving [`Self::hash`]
@@ -1246,7 +1201,6 @@ impl BuiltinManifest {
             builtin: BuiltinId,
             role: &'a Option<String>,
             parameters: Vec<ParamCallSemantics<'a>>,
-            overload_parameters: Vec<Vec<ParamCallSemantics<'a>>>,
         }
 
         fn param_has_semantics(p: &NativeParamAuthoringMeta) -> bool {
@@ -1270,12 +1224,8 @@ impl BuiltinManifest {
         hasher.update(&self.hash.to_le_bytes());
 
         for (&builtin, meta) in self.authoring_metadata.iter() {
-            let has_compile_semantics = meta.role.is_some()
-                || meta.parameters.iter().any(param_has_semantics)
-                || meta
-                    .overload_parameters
-                    .iter()
-                    .any(|ov| ov.iter().any(param_has_semantics));
+            let has_compile_semantics =
+                meta.role.is_some() || meta.parameters.iter().any(param_has_semantics);
             if !has_compile_semantics {
                 continue;
             }
@@ -1283,11 +1233,6 @@ impl BuiltinManifest {
                 builtin,
                 role: &meta.role,
                 parameters: meta.parameters.iter().map(project_param).collect(),
-                overload_parameters: meta
-                    .overload_parameters
-                    .iter()
-                    .map(|ov| ov.iter().map(project_param).collect())
-                    .collect(),
             };
             if let Ok(fp) = crate::fingerprint::fingerprint(&item) {
                 hasher.update(fp.0.as_bytes());
@@ -1385,12 +1330,6 @@ impl BuiltinManifest {
                 .iter()
                 .map(|(name, ty)| (name.clone(), map_type(ty)))
                 .collect(),
-            overloads: Arc::new(
-                self.overloads
-                    .iter()
-                    .map(|(id, list)| (*id, list.iter().map(&map_signature).collect()))
-                    .collect(),
-            ),
             literal_contracts: Arc::new(
                 self.literal_contracts
                     .iter()
@@ -1622,12 +1561,7 @@ impl BuiltinManifest {
                 hash = hash_byte(hash, byte);
             }
         }
-        for byte in format!(
-            "{:?}{:?}{:?}",
-            self.literal_contracts, self.overloads, self.foreign_nominals
-        )
-        .bytes()
-        {
+        for byte in format!("{:?}{:?}", self.literal_contracts, self.foreign_nominals).bytes() {
             hash = hash_byte(hash, byte);
         }
         self.hash = hash;
@@ -1683,7 +1617,6 @@ pub enum Value {
     Int(i64),
     UInt(u64),
     Number(f64),
-    Percent(f64),
     Duration(crate::ScriptDuration),
     String(String),
     TextTemplate(TemplateValue),

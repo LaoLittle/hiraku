@@ -19,7 +19,7 @@ fn normalizes_manual_deep_syntax_without_recursion() {
 
 #[test]
 fn preserves_deferred_child_and_nested_interpolation_symbol_order() {
-    let source = r####"let first = source.member(call(label: argument)); "${outer("${inner}")}"; last"####;
+    let source = r####"let first = source.member(call(label: argument)); f"{outer(f"{inner}")}"; last"####;
     let program = crate::parse_program(source).unwrap();
     let manifest = normalize_program_symbols(&program, None);
     for (index, name) in ["first", "source", "member", "call", "label", "argument", "outer", "inner", "last"].iter().enumerate() {

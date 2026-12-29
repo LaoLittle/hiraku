@@ -22,6 +22,7 @@ struct Summary {
 struct Function<'a> {
     module: usize,
     exported: bool,
+    context_parameters: &'a [FunctionParameter],
     parameters: &'a [FunctionParameter],
     setter_parameter: Option<&'a str>,
     body: &'a Block,
@@ -90,7 +91,6 @@ fn ast_type_can_accept_callable(ty: &TypeExpr) -> bool {
                 | "Int"
                 | "UInt"
                 | "Float"
-                | "Percent"
                 | "Duration"
                 | "String"
                 | "TextTemplate"
@@ -163,7 +163,11 @@ pub(crate) fn analyze_with_init_requirements(
             let function = &index.functions[id];
             if function.result.is_some() || function.inferred_result.is_some() { continue; }
             let mut scanner = Scanner::new(&index, function.module);
-            scanner.parameters(function.parameters, function.receiver.as_deref());
+            scanner.parameters(
+                function.parameters,
+                function.context_parameters,
+                function.receiver.as_deref(),
+            );
             if let Some(parameter) = function.setter_parameter {
                 scanner.bind(parameter.into(), Binding::default());
             }
@@ -186,7 +190,11 @@ pub(crate) fn analyze_with_init_requirements(
         scanner.intrinsic = function.intrinsic;
         scanner.inside_hook = function.hook;
         scanner.initializer = false;
-        scanner.parameters(function.parameters, function.receiver.as_deref());
+        scanner.parameters(
+            function.parameters,
+            function.context_parameters,
+            function.receiver.as_deref(),
+        );
         if let Some(parameter) = function.setter_parameter {
             scanner.bind(parameter.into(), Binding::default());
         }
@@ -250,10 +258,10 @@ impl<'a> Index<'a> {
     fn declarations(&mut self, module: usize, statements: &'a [Stmt], owner: Option<&str>) {
         for statement in statements {
             match statement {
-                Stmt::Function { name, parameters, body, return_type, compiler_intrinsics, attributes, exported, .. } => {
+                Stmt::Function { name, context_parameters, parameters, body, return_type, compiler_intrinsics, attributes, exported, .. } => {
                     let id = self.functions.len();
                     self.functions.push(Function {
-                        module, parameters, body, result: return_type.as_ref(), inferred_result: None,
+                        module, context_parameters, parameters, body, result: return_type.as_ref(), inferred_result: None,
                         exported: *exported,
                         setter_parameter: None,
                         receiver: owner.map(str::to_owned),
@@ -285,7 +293,7 @@ impl<'a> Index<'a> {
                 Stmt::Property { name, ty, getter, setter, exported, .. } => {
                     let id = self.functions.len();
                     self.functions.push(Function {
-                        module, parameters: &[], body: getter, receiver: owner.map(str::to_owned),
+                        module, context_parameters: &[], parameters: &[], body: getter, receiver: owner.map(str::to_owned),
                         exported: *exported,
                         result: Some(ty), inferred_result: None, intrinsic: false, hook: false,
                         setter_parameter: None,
@@ -298,7 +306,7 @@ impl<'a> Index<'a> {
                             self.setters.entry((owner.into(), name.clone())).or_default().push(self.functions.len());
                         }
                         self.functions.push(Function {
-                            module, parameters: &[], body, receiver: owner.map(str::to_owned),
+                            module, context_parameters: &[], parameters: &[], body, receiver: owner.map(str::to_owned),
                             exported: *exported,
                             result: None, inferred_result: None, intrinsic: false, hook: false,
                             setter_parameter: Some(parameter),
@@ -325,6 +333,14 @@ impl<'a> Index<'a> {
                         owner: type_annotation.as_ref().and_then(type_name),
                         owned: false,
                     }));
+                }
+                Stmt::LetTuple { mutable, pattern, .. } => {
+                    pattern.for_each_binding(|name, pat_mut, _| {
+                        self.globals.insert(name.to_owned(), (*mutable || pat_mut, Binding {
+                            owner: None,
+                            owned: false,
+                        }));
+                    });
                 }
                 _ => {}
             }
@@ -365,8 +381,13 @@ impl<'a, 'b> Scanner<'a, 'b> {
             .is_some_and(|(depth, _)| depth >= self.borrowed_scopes)
     }
 
-    fn parameters(&mut self, parameters: &[FunctionParameter], receiver: Option<&str>) {
-        for parameter in parameters {
+    fn parameters(
+        &mut self,
+        parameters: &[FunctionParameter],
+        context_parameters: &[FunctionParameter],
+        receiver: Option<&str>,
+    ) {
+        for parameter in context_parameters.iter().chain(parameters) {
             self.bind(parameter.name.clone(), Binding {
                 owner: parameter.ty.as_ref().and_then(type_name), owned: false,
             });
@@ -374,6 +395,14 @@ impl<'a, 'b> Scanner<'a, 'b> {
         if let Some(owner) = receiver {
             self.bind("self".into(), Binding { owner: Some(owner.into()), owned: false });
         }
+    }
+
+    fn is_with_context_intrinsic(&self, callee: &Expr) -> bool {
+        matches!(&callee.kind, ExprKind::Ident(name) if name == "withContext")
+            && self.local("withContext").is_none()
+            && !self.index.globals.contains_key("withContext")
+            && self.function("withContext").is_none()
+            && !self.index.native_names.contains_key("withContext")
     }
 
     fn direct_name(&self, expression: &Expr) -> Option<String> {
@@ -426,7 +455,12 @@ impl<'a, 'b> Scanner<'a, 'b> {
         (None, None)
     }
 
-    fn deferred_body(&mut self, parameters: &[FunctionParameter], body: &Block) {
+    fn deferred_body(
+        &mut self,
+        parameters: &[FunctionParameter],
+        context_parameters: &[FunctionParameter],
+        body: &Block,
+    ) {
         let deferred = self.deferred;
         let initializer = self.initializer;
         self.initializer = false;
@@ -434,7 +468,7 @@ impl<'a, 'b> Scanner<'a, 'b> {
         self.deferred = true;
         self.borrowed_scopes = self.scopes.len();
         self.scopes.push(BTreeMap::new());
-        self.parameters(parameters, None);
+        self.parameters(parameters, context_parameters, None);
         self.statements(&body.statements, false);
         self.scopes.pop();
         self.borrowed_scopes = borrowed_scopes;
@@ -565,6 +599,17 @@ impl<'a, 'b> Scanner<'a, 'b> {
                     .or_else(|| self.committed_owner(binding.owner.as_deref()));
                 self.bind(name.clone(), binding);
             }
+            Stmt::LetTuple { mutable, pattern, value, .. } => {
+                self.expression(value);
+                let mut any_mut = *mutable;
+                pattern.for_each_binding(|_, pat_mut, _| any_mut |= pat_mut);
+                self.summary.effects.nonneutral |= top && any_mut;
+                let binding = self.binding(value);
+                self.commit(binding.owner.as_deref(), false);
+                pattern.for_each_binding(|name, _, _| {
+                    self.bind(name.to_owned(), Binding::default());
+                });
+            }
             Stmt::Global { name, mutable, value, .. } => {
                 self.summary.effects.nonneutral |= *mutable || !top;
                 if let Some(value) = value {
@@ -640,8 +685,8 @@ impl<'a, 'b> Scanner<'a, 'b> {
                     }
                 }
             }
-            Stmt::Function { name, parameters, body, .. } if !top => {
-                self.deferred_body(parameters, body);
+            Stmt::Function { name, context_parameters, parameters, body, .. } if !top => {
+                self.deferred_body(parameters, context_parameters, body);
                 self.bind(name.clone(), Binding::default());
             }
             Stmt::Function { .. } | Stmt::Property { .. } | Stmt::Protocol { .. }
@@ -665,6 +710,15 @@ impl<'a, 'b> Scanner<'a, 'b> {
                 }
             }
             ExprKind::Call { callee, arguments, trailing_block, .. } => {
+                if self.is_with_context_intrinsic(callee)
+                    && let Some(block) = trailing_block
+                {
+                    for argument in arguments {
+                        self.expression(&argument.value);
+                    }
+                    self.value_block(block);
+                    return;
+                }
                 self.expression(callee);
                 for argument in arguments { self.expression(&argument.value); }
                 let intrinsic = self.intrinsic && qualified_name(callee).is_some_and(|name| {
@@ -701,10 +755,8 @@ impl<'a, 'b> Scanner<'a, 'b> {
                     }
                 } else if let Some(id) = native {
                     self.native(id);
-                    let direct_accepts = self.index.natives.signature(id).is_none_or(|primary| {
-                        std::iter::once(primary)
-                            .chain(self.index.natives.overloads(id).into_iter().flatten())
-                            .any(|sig| sig.variadic.is_some() || total_args <= sig.parameters.len())
+                    let direct_accepts = self.index.natives.signature(id).is_none_or(|sig| {
+                        sig.variadic.is_some() || total_args <= sig.parameters.len()
                     });
                     if has_trailing_callable && !direct_accepts {
                         if let Some(owner) = self.binding(expression).owner
@@ -735,7 +787,7 @@ impl<'a, 'b> Scanner<'a, 'b> {
                 if let Some(block) = trailing_block {
                     // The block is a callable argument, not executed merely by
                     // constructing it. Dynamic invocation is rejected at its call.
-                    self.deferred_body(&[], block);
+                    self.deferred_body(&[], &[], block);
                 }
             }
             ExprKind::Member { object, name } | ExprKind::SafeMember { object, name } => {
@@ -753,7 +805,7 @@ impl<'a, 'b> Scanner<'a, 'b> {
                     }
                 }
             }
-            ExprKind::Lambda { parameters, body } => self.deferred_body(parameters, body),
+            ExprKind::Lambda { parameters, body } => self.deferred_body(parameters, &[], body),
             ExprKind::UnaryMinus(value) | ExprKind::Not(value) => {
                 self.expression(value);
                 let method = if matches!(expression.kind, ExprKind::Not(_)) { "not" } else { "negate" };
@@ -762,7 +814,9 @@ impl<'a, 'b> Scanner<'a, 'b> {
                     self.call(id);
                 } else { self.unknown(); }
             }
-            ExprKind::NonNull(value) | ExprKind::Cast { value, .. } => self.expression(value),
+            ExprKind::NonNull(value)
+            | ExprKind::Cast { value, .. }
+            | ExprKind::TupleIndex { object: value, .. } => self.expression(value),
             ExprKind::Elvis { value, fallback } => {
                 self.expression(value);
                 self.expression(fallback);
@@ -840,13 +894,22 @@ impl<'a, 'b> Scanner<'a, 'b> {
                 }
             }
             ExprKind::NonNull(value) => self.binding(value).owner,
-            ExprKind::Call { callee, .. } => {
-                let (function, native) = self.resolved_call(callee);
-                function.and_then(|id| {
-                    let function = &self.index.functions[id];
-                    function.result.and_then(type_name).or_else(|| function.inferred_result.clone())
-                }).or_else(|| native.and_then(|id| self.index.natives.signature(id))
-                    .and_then(|signature| native_type_name(&signature.result, self.index.natives)))
+            ExprKind::Call { callee, trailing_block, .. } => {
+                if self.is_with_context_intrinsic(callee)
+                    && let Some(block) = trailing_block
+                {
+                    match block.statements.last() {
+                        Some(Stmt::Expr(value)) => self.binding(value).owner,
+                        _ => None,
+                    }
+                } else {
+                    let (function, native) = self.resolved_call(callee);
+                    function.and_then(|id| {
+                        let function = &self.index.functions[id];
+                        function.result.and_then(type_name).or_else(|| function.inferred_result.clone())
+                    }).or_else(|| native.and_then(|id| self.index.natives.signature(id))
+                        .and_then(|signature| native_type_name(&signature.result, self.index.natives)))
+                }
             }
             ExprKind::UnaryMinus(value) => self.binding(value).owner,
             ExprKind::Binary { left, op, right } => {
@@ -1089,7 +1152,8 @@ mod tests {
             "fn pure() { 1 }\nfn call(pure) { pure() }\nlet value = call(pure)"] {
             assert!(!library(source).1.is_empty(), "{source}");
         }
-        assert!(!library("let value = \"${suspend()}\"").1.is_empty());
+        assert!(!library("let value = f\"{suspend()}\"").1.is_empty());
+        assert!(library("let value = \"${suspend()}\"").1.is_empty());
         let natives = BuiltinManifest::with_selectors(
             BTreeMap::from([("construct".into(), BuiltinId(0))]),
             BTreeMap::from([(("Builder".into(), "step".into()), BuiltinId(1))]),

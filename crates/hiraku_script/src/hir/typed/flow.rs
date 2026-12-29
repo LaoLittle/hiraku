@@ -113,6 +113,7 @@ impl<'a> BlockFlow<'a> {
             | HirExprKind::GuardNever(value)
             | HirExprKind::UnaryMinus(value)
             | HirExprKind::Member { object: value, .. }
+            | HirExprKind::TupleIndex { object: value, .. }
             | HirExprKind::NonNull(value)
             | HirExprKind::OptionalSome(value)
             | HirExprKind::Cast { value, .. } => self.expression(value),

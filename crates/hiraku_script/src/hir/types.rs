@@ -21,7 +21,6 @@ pub enum ScriptType {
     Int,
     UInt,
     Float,
-    Percent,
     Duration,
     String,
     TextTemplate,
@@ -137,7 +136,8 @@ impl ScriptType {
             || self == actual
             || matches!(actual, Self::Union(types) if types.iter().all(|actual| self.accepts(actual)))
             || matches!((self, actual), (Self::Function, Self::Callable { .. }))
-            || matches!((self, actual), (Self::Tuple, Self::TupleOf(_)))
+            || matches!((self, actual), (Self::Tuple, Self::TupleOf(_) | Self::Unit))
+            || matches!((self, actual), (Self::Unit, Self::TupleOf(empty)) | (Self::TupleOf(empty), Self::Unit) if empty.is_empty())
             || matches!((self, actual), (Self::TupleOf(expected), Self::TupleOf(actual))
                 if expected.len() == actual.len() && expected.iter().zip(actual).all(|(expected, actual)| expected.accepts(actual)))
             || matches!((self, actual), (

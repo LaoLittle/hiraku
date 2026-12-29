@@ -276,9 +276,10 @@ fn constant_default_parameters_selective_omission_contextual_enums_and_trailing_
             text: String,
             enabled: Bool,
         }
-        extend OptionBuilder: Callable<() -> Unit> {
+        extend OptionBuilder: Callable<(() -> Unit,)> {
             type Output = Unit
-            fn call(self, action: () -> Unit) -> Self.Output {
+            fn call(self, args: (() -> Unit,)) -> Self.Output {
+                let (action,) = args
                 if self.enabled {
                     logBuf = logBuf + "[" + self.text + "]"
                     action()
@@ -360,8 +361,8 @@ fn constant_default_parameters_selective_omission_contextual_enums_and_trailing_
             "compile-time constant literal",
         ),
         (
-            "let x = \"hi\"\nfn bad(s: String = \"${x}\") -> String { s }",
-            "without `${...}` interpolation",
+            "let x = \"hi\"\nfn bad(s: String = f\"{x}\") -> String { s }",
+            "without format string interpolation",
         ),
         (
             "fn bad(x: Int = null) -> Int { x }",

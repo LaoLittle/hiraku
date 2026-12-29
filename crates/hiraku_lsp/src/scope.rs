@@ -8,13 +8,52 @@ use hiraku_script::{
     WhenPattern, cst::statement_span,
 };
 
-pub(crate) fn nested_at(stmt: &Stmt, cursor: usize) -> Option<(&[Stmt], &[FunctionParameter])> {
+fn stmt_effective_start(stmt: &Stmt) -> usize {
     let span = statement_span(stmt);
-    if cursor < span.start || cursor > span.end {
+    match stmt {
+        Stmt::Function { attributes, .. }
+        | Stmt::Struct { attributes, .. }
+        | Stmt::Enum { attributes, .. } => attributes
+            .first()
+            .map_or(span.start, |attr| attr.span.start)
+            .min(span.start),
+        _ => span.start,
+    }
+}
+
+pub(crate) fn nested_at(
+    stmt: &Stmt,
+    cursor: usize,
+) -> Option<(&[Stmt], &[FunctionParameter], &[FunctionParameter])> {
+    let span = statement_span(stmt);
+    let start = stmt_effective_start(stmt);
+    if cursor < start || cursor > span.end {
         return None;
     }
     if let Stmt::Extend { methods, .. } | Stmt::Protocol { methods, .. } = stmt {
-        return Some((methods, &[]));
+        return Some((methods, &[], &[]));
+    }
+    if let Stmt::Function {
+        context_parameters,
+        parameters,
+        body,
+        ..
+    } = stmt
+    {
+        if (body.span.start <= cursor && cursor <= body.span.end)
+            || parameters
+                .iter()
+                .any(|p| p.span.start <= cursor && cursor <= p.span.end)
+            || context_parameters
+                .iter()
+                .any(|p| p.span.start <= cursor && cursor <= p.span.end)
+        {
+            return Some((
+                body.statements.as_slice(),
+                parameters.as_slice(),
+                context_parameters.as_slice(),
+            ));
+        }
     }
     let mut nested = None;
     stmt.visit_blocks(|block, parameters| {
@@ -23,16 +62,56 @@ pub(crate) fn nested_at(stmt: &Stmt, cursor: usize) -> Option<(&[Stmt], &[Functi
                 .iter()
                 .any(|p| p.span.start <= cursor && cursor <= p.span.end)
         {
-            nested = Some((block.statements.as_slice(), parameters));
+            nested = Some((block.statements.as_slice(), parameters, &[][..]));
         }
     });
     nested
 }
 
-pub(crate) fn visible_bindings(
+fn visit_tuple_pattern_bindings<'a>(
+    pattern: &'a hiraku_script::ast::TuplePattern,
+    ty: Option<&'a TypeExpr>,
+    value: Option<&'a Expr>,
+    path: &mut Vec<usize>,
+    visit: &mut impl FnMut(&str, bool, Option<&'a TypeExpr>, Option<&'a Expr>, &[usize]),
+) {
+    use hiraku_script::ast::TuplePattern;
+    match pattern {
+        TuplePattern::Ident { name, mutable, .. } => {
+            visit(name, *mutable, ty, value, path);
+        }
+        TuplePattern::Wildcard(_) | TuplePattern::Unit(_) => {}
+        TuplePattern::Tuple { elements, .. } => {
+            let ty_elems = match ty.map(|t| &t.kind) {
+                Some(TypeExprKind::Tuple(ts)) => Some(ts.as_slice()),
+                _ => None,
+            };
+            let val_elems = if path.is_empty() {
+                match value.map(|v| &v.kind) {
+                    Some(ExprKind::Tuple(vs)) => Some(vs.as_slice()),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            for (idx, sub_pat) in elements.iter().enumerate() {
+                let sub_ty = ty_elems.and_then(|ts| ts.get(idx));
+                if let Some(vs) = val_elems {
+                    visit_tuple_pattern_bindings(sub_pat, sub_ty, vs.get(idx), path, visit);
+                } else {
+                    path.push(idx);
+                    visit_tuple_pattern_bindings(sub_pat, sub_ty, value, path, visit);
+                    path.pop();
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn visible_bindings_with_projection(
     stmts: &[Stmt],
     cursor: usize,
-    visit: &mut impl FnMut(&str, Option<&TypeExpr>, Option<&Expr>),
+    visit: &mut impl FnMut(&str, Option<&TypeExpr>, Option<&Expr>, &[usize]),
 ) {
     for stmt in stmts {
         match stmt {
@@ -43,7 +122,25 @@ pub(crate) fn visible_bindings(
                 span,
                 ..
             } if span.end <= cursor => {
-                visit(name, type_annotation.as_ref(), Some(value));
+                visit(name, type_annotation.as_ref(), Some(value), &[]);
+            }
+            Stmt::LetTuple {
+                pattern,
+                type_annotation,
+                value,
+                span,
+                ..
+            } if span.end <= cursor => {
+                let mut path = Vec::new();
+                visit_tuple_pattern_bindings(
+                    pattern,
+                    type_annotation.as_ref(),
+                    Some(value),
+                    &mut path,
+                    &mut |name, _, ty, val, proj| {
+                        visit(name, ty, val, proj);
+                    },
+                );
             }
             Stmt::Global {
                 name,
@@ -51,17 +148,30 @@ pub(crate) fn visible_bindings(
                 value,
                 ..
             } => {
-                visit(name, type_annotation.as_ref(), value.as_ref());
+                visit(name, type_annotation.as_ref(), value.as_ref(), &[]);
             }
             _ => {}
         }
     }
-    if let Some((inner, parameters)) = stmts.iter().find_map(|stmt| nested_at(stmt, cursor)) {
-        for p in parameters {
-            visit(&p.name, p.ty.as_ref(), None);
+    if let Some((inner, parameters, context_parameters)) =
+        stmts.iter().find_map(|stmt| nested_at(stmt, cursor))
+    {
+        for p in context_parameters.iter().chain(parameters.iter()) {
+            visit(&p.name, p.ty.as_ref(), None, &[]);
         }
-        visible_bindings(inner, cursor, visit);
+        visible_bindings_with_projection(inner, cursor, visit);
     }
+}
+
+pub(crate) fn visible_bindings(
+    stmts: &[Stmt],
+    cursor: usize,
+    visit: &mut impl FnMut(&str, Option<&TypeExpr>, Option<&Expr>),
+) {
+    visible_bindings_with_projection(stmts, cursor, &mut |name, ty, value, path| {
+        let direct_value = if path.is_empty() { value } else { None };
+        visit(name, ty, direct_value);
+    });
 }
 
 /// Keep a receiver hint only when all participating tails agree. A null
@@ -893,15 +1003,40 @@ fn walk_stmts<'a>(
 
     for stmt in stmts {
         let span = statement_span(stmt);
-        if cursor < span.start {
+        let start = stmt_effective_start(stmt);
+        if cursor < start {
             break;
         }
-        if span.start <= cursor && cursor <= span.end {
+        if start <= cursor && cursor <= span.end {
             match stmt {
                 Stmt::Function {
-                    parameters, body, ..
+                    context_parameters,
+                    parameters,
+                    body,
+                    ..
                 } => {
-                    let mut fn_env = enter_callable_scope(parameters, tables, env);
+                    let mut fn_env = enter_callable_scope(context_parameters, tables, env);
+                    for param in parameters {
+                        let base = param
+                            .ty
+                            .as_ref()
+                            .map(|ty| narrow_type_from_ast(ty, tables.source, &tables.aliases, 0));
+                        let base_display = param
+                            .ty
+                            .as_ref()
+                            .map(|ty| format_span_compact(tables.source, ty.span.start, ty.span.end));
+                        fn_env.insert(
+                            param.name.clone(),
+                            VarEntry {
+                                base,
+                                base_display,
+                                narrowed: None,
+                                mutable: false,
+                                is_global_var: false,
+                                is_parameter: true,
+                            },
+                        );
+                    }
                     let mut fn_tables = ScopeTables {
                         source: tables.source,
                         aliases: tables.aliases.clone(),
@@ -973,6 +1108,24 @@ fn walk_stmts<'a>(
                         );
                     }
                 }
+                Stmt::LetTuple {
+                    pattern,
+                    type_annotation,
+                    value,
+                    ..
+                } => {
+                    if value.span.start <= cursor && cursor <= value.span.end {
+                        walk_expr(value, cursor, tables, env);
+                    } else if cursor == span.end {
+                        record_let_tuple_bindings(
+                            pattern,
+                            type_annotation.as_ref(),
+                            value,
+                            tables,
+                            env,
+                        );
+                    }
+                }
                 Stmt::LetDestructure { value, .. }
                 | Stmt::Return {
                     value: Some(value), ..
@@ -1022,6 +1175,20 @@ fn walk_stmts<'a>(
                     env,
                 );
             }
+            Stmt::LetTuple {
+                pattern,
+                type_annotation,
+                value,
+                ..
+            } => {
+                record_let_tuple_bindings(
+                    pattern,
+                    type_annotation.as_ref(),
+                    value,
+                    tables,
+                    env,
+                );
+            }
             Stmt::Assign { target, .. } => {
                 if let Some(var) = unwrap_ident(target)
                     && let Some(entry) = env.get_mut(var)
@@ -1038,6 +1205,53 @@ fn walk_stmts<'a>(
             _ => {}
         }
     }
+}
+
+fn record_let_tuple_bindings<'a>(
+    pattern: &'a hiraku_script::ast::TuplePattern,
+    type_annotation: Option<&'a TypeExpr>,
+    value: &'a Expr,
+    tables: &ScopeTables<'a>,
+    env: &mut VarEnv,
+) {
+    let mut path = Vec::new();
+    visit_tuple_pattern_bindings(
+        pattern,
+        type_annotation,
+        Some(value),
+        &mut path,
+        &mut |name, mutable, ty, val, proj| {
+            let direct_val = if proj.is_empty() { val } else { None };
+            let base = ty
+                .map(|t| narrow_type_from_ast(t, tables.source, &tables.aliases, 0))
+                .or_else(|| {
+                    direct_val.and_then(|v| {
+                        infer_expr_base_type(
+                            v,
+                            tables.source,
+                            &tables.aliases,
+                            &tables.fn_returns,
+                            env,
+                            &tables.infer_call_return,
+                        )
+                    })
+                });
+            let base_display = ty
+                .map(|t| format_span_compact(tables.source, t.span.start, t.span.end))
+                .or_else(|| base.as_ref().map(NarrowedType::display));
+            env.insert(
+                name.to_string(),
+                VarEntry {
+                    base,
+                    base_display,
+                    narrowed: None,
+                    mutable,
+                    is_global_var: false,
+                    is_parameter: false,
+                },
+            );
+        },
+    );
 }
 
 fn record_let_binding<'a>(

@@ -163,7 +163,7 @@ mod tests {
                     format!("true{}", " ||\ntrue".repeat(4096)),
                     format!("{}{{}}", "if true {} else ".repeat(4096)),
                     format!("{}1{}", "if true { ".repeat(4096), " }".repeat(4096)),
-                    format!("{}1{}", "'${".repeat(32), "}'".repeat(32)),
+                    format!("{}1{}", "f'{".repeat(32), "}'".repeat(32)),
                     format!("type T = Root{}", ".Field".repeat(4096)),
                 ] {
                     let errors = parse_program(&source).unwrap_err();

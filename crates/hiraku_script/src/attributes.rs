@@ -9,8 +9,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Argument, Attribute, Expr, ExprKind, NumberUnit, Program, ScriptDuration, ScriptType, Stmt,
-    TypeExpr, TypeExprKind,
+    Argument, Attribute, Expr, ExprKind, Program, ScriptDuration, ScriptType, Stmt, TypeExpr,
+    TypeExprKind,
     call_binding::eval_const_default_expr,
     hir::LoweringError,
     span::Span,
@@ -165,6 +165,14 @@ const BUILTIN_ATTRIBUTES: &[AttributeSpec] = &[
         repeatable: false,
         signature: "@:entry",
         summary: "Marks an exported function as an embedding entry point.",
+    },
+    AttributeSpec {
+        name: "context",
+        class: AttributeClass::LanguageSemantic,
+        targets: AttributeTargets::CALLABLE,
+        repeatable: false,
+        signature: "@:context(name: Type, ...)",
+        summary: "Declares compile-time context parameters resolved implicitly by type from the enclosing lexical scope.",
     },
     // --- Authoring (18) ---
     AttributeSpec {
@@ -443,7 +451,6 @@ pub enum AttrConstValue {
     Int(i64),
     UInt(u64),
     Float(f64),
-    Percent(f64),
     Duration(ScriptDuration),
     String(String),
     Symbol(String),
@@ -505,7 +512,7 @@ impl AttrConstValue {
         match self {
             Self::Int(n) => Some(BoundScalar::Number(*n as f64)),
             Self::UInt(n) => Some(BoundScalar::Number(*n as f64)),
-            Self::Float(v) | Self::Percent(v) if v.is_finite() => Some(BoundScalar::Number(*v)),
+            Self::Float(v) if v.is_finite() => Some(BoundScalar::Number(*v)),
             Self::Duration(d) => Some(BoundScalar::DurationNanos(d.as_nanos())),
             _ => None,
         }
@@ -545,27 +552,24 @@ fn eval_attr_expr_inner(
             })?;
             Ok(AttrConstValue::Duration(ScriptDuration::from_nanos(nanos)))
         }
-        ExprKind::Number { value, unit } => {
+        ExprKind::Number { value, .. } => {
             if !value.is_finite() {
                 return Err(LoweringError {
                     message: format!("@:{attr_name} numeric literal must be finite"),
                     span: expr.span,
                 });
             }
-            Ok(match unit {
-                NumberUnit::Scalar => AttrConstValue::Float(*value),
-                NumberUnit::Percent => AttrConstValue::Percent(*value),
-            })
+            Ok(AttrConstValue::Float(*value))
         }
         ExprKind::String {
             value,
-            env,
             interpolations,
+            ..
         } => {
-            if !interpolations.is_empty() || !env.is_empty() {
+            if !interpolations.is_empty() || crate::template::has_exact_template_env_reads(value) {
                 return Err(LoweringError {
                     message: format!(
-                        "@:{attr_name} string arguments cannot contain `${{...}}` interpolation or `#env` references"
+                        "@:{attr_name} string arguments cannot contain format string interpolation or `#env` references"
                     ),
                     span: expr.span,
                 });
@@ -592,7 +596,7 @@ fn eval_attr_expr_inner(
                     })?;
                 Ok(AttrConstValue::Duration(ScriptDuration::from_nanos(neg)))
             }
-            ExprKind::Number { value, unit } => {
+            ExprKind::Number { value, .. } => {
                 let neg = -*value;
                 if !neg.is_finite() {
                     return Err(LoweringError {
@@ -600,10 +604,7 @@ fn eval_attr_expr_inner(
                         span: expr.span,
                     });
                 }
-                Ok(match unit {
-                    NumberUnit::Scalar => AttrConstValue::Float(neg),
-                    NumberUnit::Percent => AttrConstValue::Percent(neg),
-                })
+                Ok(AttrConstValue::Float(neg))
             }
             _ => Err(non_const()),
         },
@@ -726,7 +727,7 @@ pub enum SlotTypeCategory {
 
 pub fn classify_script_type_for_attribute(ty: &ScriptType) -> SlotTypeCategory {
     match ty {
-        ScriptType::Int | ScriptType::UInt | ScriptType::Float | ScriptType::Percent => {
+        ScriptType::Int | ScriptType::UInt | ScriptType::Float => {
             SlotTypeCategory::Numeric
         }
         ScriptType::Duration => SlotTypeCategory::Duration,
@@ -758,7 +759,7 @@ fn classify_ast_type_for_attribute(
             )
         }
         TypeExprKind::Named(name) => match name.as_str() {
-            "Int" | "UInt" | "Float" | "Percent" => SlotTypeCategory::Numeric,
+            "Int" | "UInt" | "Float" => SlotTypeCategory::Numeric,
             "Duration" => SlotTypeCategory::Duration,
             "String" => SlotTypeCategory::StringLike,
             "Bool" | "Unit" | "Never" | "Any" | "Function" | "Task" | "Module" | "Symbol"
@@ -855,6 +856,14 @@ fn validate_specific_attribute(
             if !args.positional.is_empty() || !args.named.is_empty() {
                 errors.push(LoweringError {
                     message: format!("@:{} does not take arguments", spec.name),
+                    span: attr.span,
+                });
+            }
+        }
+        "context" => {
+            if attr.parameters.is_empty() {
+                errors.push(LoweringError {
+                    message: "@:context requires at least one typed parameter, e.g. `@:context(theme: Theme)`".into(),
                     span: attr.span,
                 });
             }
@@ -1599,7 +1608,7 @@ fn ast_type_might_accept_callable(ty: &TypeExpr, local_aliases: &BTreeMap<String
             .any(|arm| ast_type_might_accept_callable(arm, local_aliases, depth + 1)),
         TypeExprKind::Named(name) => match name.as_str() {
             "Function" | "Any" => true,
-            "Int" | "UInt" | "Float" | "Percent" | "Bool" | "String" | "TextTemplate"
+            "Int" | "UInt" | "Float" | "Bool" | "String" | "TextTemplate"
             | "Duration" | "Unit" | "Never" | "Module" | "Symbol" | "Selector" | "Task" => false,
             other => match local_aliases.get(other) {
                 Some(aliased) => ast_type_might_accept_callable(aliased, local_aliases, depth + 1),

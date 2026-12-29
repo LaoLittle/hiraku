@@ -125,8 +125,13 @@ pub(crate) fn prepare_with_context(
                     needed.contains(name.as_str())
                         || name
                             .strip_prefix("protocol#")
-                            .and_then(|name| name.split_once('#'))
-                            .is_some_and(|(_, member)| needed.contains(member))
+                            .and_then(|rest| rest.split_once('#'))
+                            .is_some_and(|(proto, member)| {
+                                let base_proto =
+                                    proto.split_once('<').map_or(proto, |(base, _)| base);
+                                needed.contains(member)
+                                    || needed.contains(format!("protocol#{base_proto}#{member}").as_str())
+                            })
                 }),
                 _ => false,
             };
@@ -258,6 +263,7 @@ pub(crate) fn prepare_with_context(
                     bounds: Vec::new(),
                     auto_bounds: Vec::new(),
                     witnesses: Vec::new(),
+                    context_parameters: Vec::new(),
                     parameters: Vec::new(),
                     return_type: type_annotation.clone(),
                     body: crate::Block {
@@ -306,6 +312,7 @@ pub(crate) fn prepare_with_context(
                     bounds: Vec::new(),
                     auto_bounds: Vec::new(),
                     witnesses: Vec::new(),
+                    context_parameters: Vec::new(),
                     parameters: if *instance {
                         vec![receiver.clone()]
                     } else {
@@ -325,6 +332,7 @@ pub(crate) fn prepare_with_context(
                         bounds: Vec::new(),
                         auto_bounds: Vec::new(),
                         witnesses: Vec::new(),
+                        context_parameters: Vec::new(),
                         parameters: {
                             let mut parameters = if *instance {
                                 vec![receiver]

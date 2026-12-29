@@ -168,6 +168,7 @@ fn enqueue_statement<'a>(statement: &'a Stmt, work: &mut Vec<SymbolWork<'a>>) {
             type_parameters,
             bounds,
             witnesses,
+            context_parameters,
             parameters,
             return_type,
             body,
@@ -189,7 +190,7 @@ fn enqueue_statement<'a>(statement: &'a Stmt, work: &mut Vec<SymbolWork<'a>>) {
                 }
                 work.push(SymbolWork::Type(&witness.result));
             }
-            for parameter in parameters {
+            for parameter in context_parameters.iter().chain(parameters.iter()) {
                 work.push(SymbolWork::Name(std::borrow::Cow::Borrowed(&parameter.name)));
                 if let Some(ty) = &parameter.ty {
                     work.push(SymbolWork::Type(ty));
@@ -210,6 +211,20 @@ fn enqueue_statement<'a>(statement: &'a Stmt, work: &mut Vec<SymbolWork<'a>>) {
             ..
         } => {
             work.push(SymbolWork::Name(std::borrow::Cow::Borrowed(name)));
+            if let Some(ty) = type_annotation {
+                work.push(SymbolWork::Type(ty));
+            }
+            work.push(SymbolWork::Expression(value));
+        }
+        Stmt::LetTuple {
+            pattern,
+            type_annotation,
+            value,
+            ..
+        } => {
+            pattern.for_each_binding(|name, _, _| {
+                work.push(SymbolWork::Name(std::borrow::Cow::Owned(name.to_owned())));
+            });
             if let Some(ty) = type_annotation {
                 work.push(SymbolWork::Type(ty));
             }
@@ -339,6 +354,9 @@ fn intern_expression<'a>(expression: &'a Expr, work: &mut Vec<SymbolWork<'a>>) {
         ExprKind::Member { object, name } | ExprKind::SafeMember { object, name } => {
             work.push(SymbolWork::Expression(object));
             work.push(SymbolWork::Name(std::borrow::Cow::Borrowed(name)));
+        }
+        ExprKind::TupleIndex { object, .. } => {
+            work.push(SymbolWork::Expression(object));
         }
         ExprKind::Not(value) => {
             work.push(SymbolWork::Name(std::borrow::Cow::Borrowed("protocol#Not#not")));

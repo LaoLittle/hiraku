@@ -21,6 +21,7 @@ enum Node<'a> {
     Bound(&'a ProtocolBound),
     Witness(&'a ProtocolWitness),
     LocatedText(&'a str, Span),
+    TuplePattern(&'a TuplePattern),
 }
 
 struct Admission<'a> {
@@ -43,6 +44,7 @@ impl<'a> Admission<'a> {
             Node::Arm(value) => value.span,
             Node::Argument(value) => value.span,
             Node::LocatedText(_, span) => *span,
+            Node::TuplePattern(pattern) => pattern.span(),
             Node::Statement(value) => crate::cst::statement_span(value),
             Node::Text(_) | Node::Bound(_) | Node::Witness(_) => Span { start: 0, end: 0 },
         };
@@ -165,6 +167,7 @@ impl<'a> Admission<'a> {
                         type_parameters,
                         bounds,
                         witnesses,
+                        context_parameters,
                         parameters,
                         return_type,
                         body,
@@ -175,6 +178,7 @@ impl<'a> Admission<'a> {
                         many!(Text, type_parameters);
                         many!(Bound, bounds);
                         many!(Witness, witnesses);
+                        many!(Parameter, context_parameters);
                         many!(Parameter, parameters);
                         if let Some(ty) = return_type {
                             push!(Type, ty);
@@ -188,6 +192,18 @@ impl<'a> Admission<'a> {
                         ..
                     } => {
                         push!(Text, name);
+                        if let Some(ty) = type_annotation {
+                            push!(Type, ty);
+                        }
+                        push!(Expression, value);
+                    }
+                    Stmt::LetTuple {
+                        pattern,
+                        type_annotation,
+                        value,
+                        ..
+                    } => {
+                        push!(TuplePattern, pattern);
                         if let Some(ty) = type_annotation {
                             push!(Type, ty);
                         }
@@ -254,7 +270,8 @@ impl<'a> Admission<'a> {
                     }
                     ExprKind::UnaryMinus(value)
                     | ExprKind::Not(value)
-                    | ExprKind::NonNull(value) => push!(Expression, value),
+                    | ExprKind::NonNull(value)
+                    | ExprKind::TupleIndex { object: value, .. } => push!(Expression, value),
                     ExprKind::Member { object, name } | ExprKind::SafeMember { object, name } => {
                         push!(Expression, object);
                         push!(Text, name);
@@ -347,6 +364,7 @@ impl<'a> Admission<'a> {
                 Node::Attribute(value) => {
                     self.push(Node::LocatedText(&value.name, value.name_span), depth)?;
                     many!(Argument, &value.arguments);
+                    many!(Parameter, &value.parameters);
                 }
                 Node::Parameter(value) => {
                     many!(Attribute, &value.attributes);
@@ -400,6 +418,11 @@ impl<'a> Admission<'a> {
                     many!(Type, &value.parameters);
                     push!(Type, &value.result);
                 }
+                Node::TuplePattern(pattern) => match pattern {
+                    TuplePattern::Ident { name, .. } => push!(Text, name),
+                    TuplePattern::Wildcard(_) | TuplePattern::Unit(_) => {}
+                    TuplePattern::Tuple { elements, .. } => many!(TuplePattern, elements),
+                },
                 Node::Text(_) | Node::LocatedText(_, _) => {
                     unreachable!("text is charged at admission")
                 }

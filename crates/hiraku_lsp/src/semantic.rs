@@ -150,7 +150,8 @@ impl HirPass for TypedCalls {
                     | E::NonNull(value)
                     | E::OptionalSome(value)
                     | E::Cast { value, .. }
-                    | E::Member { object: value, .. } => pending.push(Node::Expr(value)),
+                    | E::Member { object: value, .. }
+                    | E::TupleIndex { object: value, .. } => pending.push(Node::Expr(value)),
                     E::AutoOp { value, .. } => {
                         if let Some(value) = value {
                             pending.push(Node::Expr(value));
@@ -216,7 +217,10 @@ pub fn type_name(ty: &T, symbols: &SymbolManifest) -> String {
             type_name(key, symbols),
             type_name(value, symbols)
         ),
-        T::TupleOf(types) => format!("({})", list(types)),
+        T::TupleOf(types) => match types.as_slice() {
+            [only] => format!("({},)", type_name(only, symbols)),
+            _ => format!("({})", list(types)),
+        },
         T::Callable {
             receiver,
             parameters,

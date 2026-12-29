@@ -680,10 +680,7 @@ pub fn analyze(documents: &BTreeMap<String, String>) -> Result<DependencyManifes
             let mut unresolved = BTreeSet::new();
             for query in &facts.dynamic {
                 let (_, symbol) = query.split_once(':').expect("internal resource query");
-                if let Some(value) = values
-                    .get(symbol)
-                    .filter(|v| !v.unknown && !v.strings.is_empty())
-                {
+                if let Some(value) = lookup_dynamic_value(&values, symbol) {
                     for name in &value.strings {
                         if let Some(paths) = textures
                             .get(name)
@@ -748,58 +745,191 @@ fn is_ui(path: &str) -> bool {
     path.split('/').any(|p| p == "ui")
 }
 
+const MAX_TUPLE_DEPTH: usize = 8;
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct ValueRef {
+    symbol: String,
+    path: Vec<u32>,
+}
+
+impl ValueRef {
+    fn new(symbol: String) -> Self {
+        Self {
+            symbol,
+            path: Vec::new(),
+        }
+    }
+
+    fn to_query(&self) -> String {
+        if self.path.is_empty() {
+            return self.symbol.clone();
+        }
+        let mut out = self.symbol.clone();
+        for index in &self.path {
+            out.push('.');
+            out.push_str(&index.to_string());
+        }
+        out
+    }
+}
+
 #[derive(Clone, Default, PartialEq, Eq)]
 struct ValueSet {
     strings: BTreeSet<String>,
-    refs: BTreeSet<String>,
+    refs: BTreeSet<ValueRef>,
+    elements: BTreeMap<u32, ValueSet>,
     unknown: bool,
 }
 impl ValueSet {
     fn merge(&mut self, other: &Self) {
+        self.merge_bounded(other, MAX_TUPLE_DEPTH);
+    }
+
+    fn merge_bounded(&mut self, other: &Self, depth: usize) {
         self.strings.extend(other.strings.iter().cloned());
         self.refs.extend(other.refs.iter().cloned());
         self.unknown |= other.unknown;
+        if depth == 0 {
+            if !other.elements.is_empty() {
+                self.unknown = true;
+            }
+            return;
+        }
+        for (&idx, elem) in &other.elements {
+            self.elements
+                .entry(idx)
+                .or_default()
+                .merge_bounded(elem, depth - 1);
+        }
+    }
+
+    fn project(&self, index: u32) -> Self {
+        let mut out = Self::default();
+        if self.unknown || !self.strings.is_empty() {
+            out.unknown = true;
+        }
+        if let Some(elem) = self.elements.get(&index) {
+            out.merge_bounded(elem, MAX_TUPLE_DEPTH);
+        }
+        for reference in &self.refs {
+            if reference.path.len() < MAX_TUPLE_DEPTH {
+                let mut path = reference.path.clone();
+                path.push(index);
+                out.refs.insert(ValueRef {
+                    symbol: reference.symbol.clone(),
+                    path,
+                });
+            } else {
+                out.unknown = true;
+            }
+        }
+        out
+    }
+
+    fn project_path(&self, path: &[u32]) -> Self {
+        let mut current = self.clone();
+        for &index in path {
+            current = current.project(index);
+        }
+        current
     }
 }
+
+fn split_tuple_projection(symbol: &str) -> (&str, Vec<u32>) {
+    let mut base = symbol;
+    let mut rev_path = Vec::new();
+    while let Some((prefix, tail)) = base.rsplit_once('.') {
+        if !tail.is_empty()
+            && tail.bytes().all(|b| b.is_ascii_digit())
+            && let Ok(index) = tail.parse::<u32>()
+        {
+            rev_path.push(index);
+            base = prefix;
+        } else {
+            break;
+        }
+    }
+    rev_path.reverse();
+    (base, rev_path)
+}
+
+fn lookup_dynamic_value(values: &BTreeMap<String, ValueSet>, symbol: &str) -> Option<ValueSet> {
+    let (base, path) = split_tuple_projection(symbol);
+    let root = values.get(base)?;
+    let projected = if path.is_empty() {
+        root.clone()
+    } else {
+        root.project_path(&path)
+    };
+    if projected.unknown || projected.strings.is_empty() {
+        None
+    } else {
+        Some(projected)
+    }
+}
+
 fn value_set(value: &Expr, ctx: &ModuleContext) -> ValueSet {
+    value_set_bounded(value, ctx, MAX_TUPLE_DEPTH)
+}
+
+fn value_set_bounded(value: &Expr, ctx: &ModuleContext, depth: usize) -> ValueSet {
     let mut set = ValueSet::default();
     match &value.kind {
-        ExprKind::String { value: s, .. } if !s.contains("${") => {
+        ExprKind::String { value: s, interpolations, .. } if interpolations.is_empty() => {
             set.strings.insert(s.clone());
         }
         ExprKind::Ident(s) => {
             if let Some(qual) = ctx.sym_aliases.get(s) {
-                set.refs.insert(qual.clone());
+                set.refs.insert(ValueRef::new(qual.clone()));
             } else {
-                set.refs.insert(s.clone());
+                set.refs.insert(ValueRef::new(s.clone()));
             }
         }
         ExprKind::Member { .. } => {
             if let Some((m, member)) = ctx.resolve_member_target(value) {
-                set.refs.insert(format!("{m}::{member}"));
+                set.refs.insert(ValueRef::new(format!("{m}::{member}")));
             } else {
                 set.unknown = true;
             }
+        }
+        ExprKind::Tuple(items) => {
+            if depth == 0 {
+                set.unknown = true;
+            } else {
+                for (idx, item) in items.iter().enumerate() {
+                    if let Ok(idx) = u32::try_from(idx) {
+                        set.elements
+                            .insert(idx, value_set_bounded(item, ctx, depth - 1));
+                    }
+                }
+            }
+        }
+        ExprKind::TupleIndex { object, index, .. } => {
+            set = value_set_bounded(object, ctx, depth).project(*index);
         }
         ExprKind::Call { callee, .. } if callable(callee, ctx) == "storage.thumbnail" => {
             // Runtime-generated images belong to storage, not the package.
             set.strings.insert("save-thumbnail://*".into());
         }
         ExprKind::Call { callee, .. } => {
-            set.refs.insert(format!("return:{}", callable(callee, ctx)));
+            set.refs
+                .insert(ValueRef::new(format!("return:{}", callable(callee, ctx))));
         }
         ExprKind::If { then_block, else_block, .. } => {
             for branch in std::iter::once(then_block).chain(else_block) {
                 if let Some(tail) = branch.tail_expression() {
-                    set.merge(&value_set(tail, ctx));
+                    set.merge_bounded(&value_set_bounded(tail, ctx, depth), depth);
                 }
             }
         }
         ExprKind::Elvis { value, fallback } => {
-            set.merge(&value_set(value, ctx));
-            set.merge(&value_set(fallback, ctx));
+            set.merge_bounded(&value_set_bounded(value, ctx, depth), depth);
+            set.merge_bounded(&value_set_bounded(fallback, ctx, depth), depth);
         }
-        ExprKind::Cast { value, .. } | ExprKind::NonNull(value) => set.merge(&value_set(value, ctx)),
+        ExprKind::Cast { value, .. } | ExprKind::NonNull(value) => {
+            set.merge_bounded(&value_set_bounded(value, ctx, depth), depth);
+        }
         ExprKind::Bool(_)
         | ExprKind::Number { .. }
         | ExprKind::Integer(_)
@@ -809,6 +939,48 @@ fn value_set(value: &Expr, ctx: &ModuleContext) -> ValueSet {
         _ => set.unknown = true,
     }
     set
+}
+
+fn expand_value_set(
+    value: &mut ValueSet,
+    previous: &BTreeMap<String, ValueSet>,
+    depth: usize,
+) {
+    for reference in value.refs.clone() {
+        if let Some(referenced) = previous.get(&reference.symbol) {
+            let projected = referenced.project_path(&reference.path);
+            value.merge_bounded(&projected, depth);
+        } else {
+            value.unknown = true;
+        }
+    }
+    if depth > 0 {
+        for elem in value.elements.values_mut() {
+            expand_value_set(elem, previous, depth - 1);
+        }
+    }
+}
+
+fn bind_tuple_pattern_values(
+    pattern: &hiraku_script::ast::TuplePattern,
+    value: &ValueSet,
+    out: &mut Facts,
+) {
+    match pattern {
+        hiraku_script::ast::TuplePattern::Ident { name, .. } => {
+            out.values.entry(name.clone()).or_default().merge(value);
+        }
+        hiraku_script::ast::TuplePattern::Wildcard(_)
+        | hiraku_script::ast::TuplePattern::Unit(_) => {}
+        hiraku_script::ast::TuplePattern::Tuple { elements, .. } => {
+            for (idx, subpattern) in elements.iter().enumerate() {
+                if let Ok(idx) = u32::try_from(idx) {
+                    let projected = value.project(idx);
+                    bind_tuple_pattern_values(subpattern, &projected, out);
+                }
+            }
+        }
+    }
 }
 
 /// Finite string-set propagation through assignments, function arguments and
@@ -882,13 +1054,7 @@ fn value_flow(
     loop {
         let previous = values.clone();
         for value in values.values_mut() {
-            for reference in value.refs.clone() {
-                if let Some(referenced) = previous.get(&reference) {
-                    value.merge(referenced);
-                } else {
-                    value.unknown = true;
-                }
-            }
+            expand_value_set(value, &previous, MAX_TUPLE_DEPTH);
         }
         if values == previous {
             break;
@@ -933,6 +1099,10 @@ fn visit_stmt(stmt: &Stmt, ctx: &ModuleContext, out: &mut Facts) {
                 .or_default()
                 .merge(&value_set(value, ctx));
         }
+        Stmt::LetTuple { pattern, value, .. } => {
+            let rhs = value_set(value, ctx);
+            bind_tuple_pattern_values(pattern, &rhs, out);
+        }
         Stmt::Global {
             name,
             value: Some(value),
@@ -968,9 +1138,10 @@ fn visit_stmt(stmt: &Stmt, ctx: &ModuleContext, out: &mut Facts) {
                 expr(v, ctx, out);
             }
         }
-        Stmt::Let { value, .. } | Stmt::LetDestructure { value, .. } | Stmt::Expr(value) => {
-            expr(value, ctx, out)
-        }
+        Stmt::Let { value, .. }
+        | Stmt::LetTuple { value, .. }
+        | Stmt::LetDestructure { value, .. }
+        | Stmt::Expr(value) => expr(value, ctx, out),
         Stmt::Assign { target, value, .. } => {
             expr(target, ctx, out);
             expr(value, ctx, out);
@@ -1054,6 +1225,9 @@ fn expr_with_receiver(value: &Expr, ctx: &ModuleContext, out: &mut Facts, deferr
             }
             expr_with_receiver(object, ctx, out, deferred);
         }
+        ExprKind::TupleIndex { object, .. } => {
+            expr_with_receiver(object, ctx, out, deferred);
+        }
         ExprKind::UnaryMinus(v)
         | ExprKind::Not(v)
         | ExprKind::NonNull(v)
@@ -1094,8 +1268,12 @@ fn expr_with_receiver(value: &Expr, ctx: &ModuleContext, out: &mut Facts, deferr
                     match method {
                         "pose" => {
                             if let Some(arg) = args.first() {
-                                if let ExprKind::String { value: s, .. } = &arg.value.kind
-                                    && !s.contains("${")
+                                if let ExprKind::String {
+                                    value: s,
+                                    interpolations,
+                                    ..
+                                } = &arg.value.kind
+                                    && interpolations.is_empty()
                                 {
                                     poses.push(s.clone());
                                 } else {
@@ -1107,8 +1285,12 @@ fn expr_with_receiver(value: &Expr, ctx: &ModuleContext, out: &mut Facts, deferr
                         }
                         "motion" | "play" => {
                             if let Some(arg) = args.first() {
-                                if let ExprKind::String { value: s, .. } = &arg.value.kind
-                                    && !s.contains("${")
+                                if let ExprKind::String {
+                                    value: s,
+                                    interpolations,
+                                    ..
+                                } = &arg.value.kind
+                                    && interpolations.is_empty()
                                 {
                                     motions.push(s.clone());
                                 } else {
@@ -1217,8 +1399,12 @@ fn static_char_call_actor(expr: &Expr, ctx: &ModuleContext) -> Option<String> {
         return None;
     }
     let arg = arguments.first()?;
-    if let ExprKind::String { value, .. } = &arg.value.kind
-        && !value.contains("${")
+    if let ExprKind::String {
+        value,
+        interpolations,
+        ..
+    } = &arg.value.kind
+        && interpolations.is_empty()
     {
         Some(value.clone())
     } else {
@@ -1304,6 +1490,17 @@ fn image_receiver(expr: &Expr, ctx: &ModuleContext) -> bool {
     }
 }
 
+fn record_static_art(path: &str, out: &mut Facts, actor: bool) {
+    if actor {
+        out.actors.insert(path.to_owned());
+    } else {
+        out.ui_art.insert(path.to_owned());
+        if is_image(path) {
+            out.paths.insert(path.to_owned());
+        }
+    }
+}
+
 fn image_argument(value: &Expr, ctx: &ModuleContext, out: &mut Facts, actor: bool) {
     match &value.kind {
         ExprKind::If { then_block, else_block, .. } => {
@@ -1313,13 +1510,35 @@ fn image_argument(value: &Expr, ctx: &ModuleContext, out: &mut Facts, actor: boo
                 }
             }
         }
-        ExprKind::String { value: path, .. } if !path.contains("${") => {
+        ExprKind::String {
+            value: path,
+            interpolations,
+            ..
+        } if interpolations.is_empty() => {
             out.ui_art.insert(path.clone());
             if is_image(path) { out.paths.insert(path.clone()); }
+        }
+        ExprKind::TupleIndex { .. } => {
+            let vs = value_set(value, ctx);
+            let prefix = if actor { "char" } else { "texture" };
+            for name in &vs.strings {
+                record_static_art(name, out, actor);
+            }
+            for reference in &vs.refs {
+                out.dynamic
+                    .insert(format!("{prefix}:{}", reference.to_query()));
+            }
+            if vs.unknown || (vs.strings.is_empty() && vs.refs.is_empty()) {
+                out.dynamic.insert(format!("{prefix}:*"));
+            }
         }
         _ => {
             let symbol = match &value.kind {
                 ExprKind::Ident(s) => ctx.sym_aliases.get(s).cloned().unwrap_or_else(|| s.clone()),
+                ExprKind::Member { .. } => ctx
+                    .resolve_member_target(value)
+                    .map(|(m, member)| format!("{m}::{member}"))
+                    .unwrap_or_else(|| "*".into()),
                 ExprKind::Call { callee, .. } => format!("return:{}", callable(callee, ctx)),
                 _ => "*".into(),
             };
@@ -1510,6 +1729,106 @@ mod tests {
         assert!(
             nodes.iter().all(|n| !n.images.contains("hero_unused.png")),
             "unused character part should never leak into narrowed scene nodes"
+        );
+    }
+
+    #[test]
+    fn tuple_destructuring_and_indexing_propagate_static_texture_names() {
+        let mut docs = BTreeMap::new();
+        for id in ["alice", "bob", "carol", "dave", "eve", "frank", "unused"] {
+            docs.insert(
+                format!("{id}.texture.hson"),
+                format!(".{{ name: \"{id}\", image: \"{id}.png\" }}"),
+            );
+        }
+        docs.insert(
+            "ui/menu.hks".into(),
+            r#"
+            fn pickPair() -> (String, Int) {
+                if mode { ("carol", 1) } else { ("dave", 2) }
+            }
+            fn showPair(pair: (String, Int)) -> UiNode {
+                let (fromParam, _) = pair
+                image(fromParam)
+            }
+            global fn view() -> UiNode {
+                let (portrait, _) = ("alice", 1)
+                let pair = ("bob", 2)
+                let nested = (("eve", "frank"), 3)
+                let ((nestedA, _), _) = nested
+                let (fromCall, _) = pickPair()
+                column {
+                    image(portrait)
+                    image(pair.0)
+                    image(nestedA)
+                    image(nested.0.1)
+                    image(fromCall)
+                    image(pickPair().0)
+                    showPair(("alice", 1))
+                }
+            }
+            "#
+            .into(),
+        );
+        let manifest = analyze(&docs).expect("analyze tuple asset flow");
+        let expected = BTreeSet::from([
+            "alice.png".into(),
+            "bob.png".into(),
+            "carol.png".into(),
+            "dave.png".into(),
+            "eve.png".into(),
+            "frank.png".into(),
+        ]);
+        assert_eq!(manifest.resident, expected);
+        assert!(
+            manifest.conservative.is_empty(),
+            "expected no conservative fallbacks, got {:?}",
+            manifest.conservative
+        );
+    }
+
+    #[test]
+    fn dynamic_tuple_elements_remain_conservative_without_poisoning_known_siblings() {
+        let mut docs = BTreeMap::new();
+        for id in ["alice", "unused"] {
+            docs.insert(
+                format!("{id}.texture.hson"),
+                format!(".{{ name: \"{id}\", image: \"{id}.png\" }}"),
+            );
+        }
+        docs.insert(
+            "ui/dynamic_tuple.hks".into(),
+            r#"
+            global fn view() -> UiNode {
+                let mixed = ("alice", getDynamic())
+                let (known, unknownItem) = mixed
+                let unknownPair = getDynamicPair()
+                var cyclic = ("alice", 1)
+                cyclic = (cyclic, 2)
+                column {
+                    image(known)
+                    image(mixed.0)
+                    image(unknownItem)
+                    image(unknownPair.0)
+                }
+            }
+            "#
+            .into(),
+        );
+        let manifest = analyze(&docs).expect("analyze mixed dynamic tuple");
+        assert_eq!(manifest.resident, BTreeSet::from(["alice.png".into()]));
+        let conservative = &manifest.conservative["ui/dynamic_tuple.hks"];
+        assert!(
+            conservative.contains("texture:unknownItem"),
+            "expected unknownItem in conservative: {conservative:?}"
+        );
+        assert!(
+            conservative.contains("texture:unknownPair.0"),
+            "expected unknownPair.0 in conservative: {conservative:?}"
+        );
+        assert!(
+            !conservative.contains("texture:known") && !conservative.contains("texture:mixed.0"),
+            "known sibling should not be poisoned: {conservative:?}"
         );
     }
 }

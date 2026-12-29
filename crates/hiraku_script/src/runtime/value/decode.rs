@@ -96,7 +96,7 @@ impl<'de> Visitor<'de> for ValueVisitor {
             Variant::Int => |variant| newtype(variant, Value::Int),
             Variant::UInt => |variant| newtype(variant, Value::UInt),
             Variant::Number => |variant| newtype(variant, Value::Number),
-            Variant::Percent => |variant| newtype(variant, Value::Percent),
+            Variant::Percent => |_| Err(de::Error::custom("Percent value was removed")),
             Variant::Duration => |variant| newtype(variant, Value::Duration),
             Variant::String => |variant| newtype(variant, Value::String),
             Variant::TextTemplate => |variant| newtype(variant, Value::TextTemplate),

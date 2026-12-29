@@ -213,7 +213,6 @@ impl<'a, 'hir> Validator<'a, 'hir> {
             | ScriptType::Int
             | ScriptType::UInt
             | ScriptType::Float
-            | ScriptType::Percent
             | ScriptType::Duration
             | ScriptType::String
             | ScriptType::TextTemplate
@@ -663,6 +662,9 @@ impl<'a, 'hir> Validator<'a, 'hir> {
                         );
                     }
                 }
+                self.expression(object, state, result, Usage::Borrow)
+            }
+            HirExprKind::TupleIndex { object, .. } => {
                 self.expression(object, state, result, Usage::Borrow)
             }
             HirExprKind::Cast {

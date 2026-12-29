@@ -1164,7 +1164,6 @@ fn check_declared_type_compatible(
         | (T::Int, T::Int)
         | (T::UInt, T::UInt)
         | (T::Float, T::Float)
-        | (T::Percent, T::Percent)
         | (T::Duration, T::Duration)
         | (T::String, T::String)
         | (T::TextTemplate, T::TextTemplate)
@@ -1832,7 +1831,6 @@ fn value_matches_type(
                     | (ScriptType::Bool, Value::Bool(_))
                     | (ScriptType::Float, Value::Number(_))
                     | (ScriptType::Duration, Value::Duration(_))
-                    | (ScriptType::Percent, Value::Percent(_))
                     | (ScriptType::String, Value::String(_))
                     | (ScriptType::TextTemplate, Value::TextTemplate(_) | Value::String(_))
                     | (ScriptType::Symbol, Value::Symbol(_))
@@ -2123,7 +2121,6 @@ fn hash_type(h: &mut blake3::Hasher, ty: &ScriptType, code: &crate::Bytecode) {
         T::Int => hash_tag(h, 5),
         T::UInt => hash_tag(h, 6),
         T::Float => hash_tag(h, 7),
-        T::Percent => hash_tag(h, 8),
         T::Duration => hash_tag(h, 9),
         T::String => hash_tag(h, 10),
         T::TextTemplate => hash_tag(h, 11),
@@ -2323,10 +2320,6 @@ fn hash_instructions(h: &mut blake3::Hasher, instructions: &[Instruction], code:
                     }
                     C::Number(v) => {
                         hash_tag(h, 7);
-                        h.update(&v.to_bits().to_le_bytes());
-                    }
-                    C::Percent(v) => {
-                        hash_tag(h, 8);
                         h.update(&v.to_bits().to_le_bytes());
                     }
                     C::String(id) => {
@@ -2652,6 +2645,18 @@ fn hash_instructions(h: &mut blake3::Hasher, instructions: &[Instruction], code:
                 ]);
                 h.update(&spec.width.map_or(u32::MAX, u32::from).to_le_bytes());
                 h.update(&spec.precision.map_or(u32::MAX, u32::from).to_le_bytes());
+            }
+            I::TupleIndex {
+                dst,
+                object,
+                index,
+                safe,
+            } => {
+                hash_tag(h, 36);
+                hash_u64(h, dst.0 as u64);
+                hash_u64(h, object.0 as u64);
+                hash_u64(h, *index as u64);
+                h.update(&[u8::from(*safe)]);
             }
         }
     }

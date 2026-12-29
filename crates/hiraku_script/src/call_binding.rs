@@ -1,11 +1,11 @@
 //! Compiler-owned call shape binding, constant default values, and declaration
-//! construction specifications shared across HIR type checking, overload resolution,
+//! construction specifications shared across HIR type checking, call binding,
 //! LSP signature/template analysis, and authoring tools.
 
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Argument, Block, Expr, ExprKind, NumberUnit, ScriptDuration,
+    Argument, Block, Expr, ExprKind, ScriptDuration,
     span::Span,
 };
 
@@ -75,7 +75,6 @@ pub enum ConstValue {
     Int(i64),
     UInt(u64),
     Float(AuthoringFloat),
-    Percent(AuthoringFloat),
     Duration(ScriptDuration),
     String(String),
     /// Unit enum variant or pure static symbol constant (e.g. `.linear`),
@@ -88,20 +87,16 @@ impl ConstValue {
     pub fn float(value: f64) -> Option<Self> {
         AuthoringFloat::new(value).map(Self::Float)
     }
-
-    pub fn percent(value: f64) -> Option<Self> {
-        AuthoringFloat::new(value).map(Self::Percent)
-    }
 }
 
 /// Evaluates an AST expression as a v1 compile-time constant default value.
 ///
 /// Allowed forms:
 /// - `Int` / `UInt` literals (including unary `-`)
-/// - `Float` and `Percent` literals (finite, including unary `-`)
+/// - `Float` literals (finite, including unary `-`)
 /// - `Duration` literals (checked 64-bit nanoseconds, including unary `-`)
 /// - `Bool` literals (`true`, `false`)
-/// - Plain `String` literals without `${...}` interpolation or `#env` reads
+/// - Plain `String` literals without format string interpolation or `#env` reads
 /// - `null` (and `.none`)
 /// - Unit literal `()`
 /// - Unit enum / symbol `.variant` (or `EnumName.variant` when `allow_qualified_unit_variant` is true)
@@ -127,22 +122,19 @@ fn eval_const_default_inner(expr: &Expr, depth: usize) -> Result<ConstValue, Str
                 .map_err(|_| "duration default is outside the signed 64-bit nanosecond range".to_string())?;
             Ok(ConstValue::Duration(ScriptDuration::from_nanos(nanos)))
         }
-        ExprKind::Number { value, unit } => {
+        ExprKind::Number { value, .. } => {
             let wrapped = AuthoringFloat::new(*value)
                 .ok_or_else(|| "floating-point default value must be finite".to_string())?;
-            Ok(match unit {
-                NumberUnit::Scalar => ConstValue::Float(wrapped),
-                NumberUnit::Percent => ConstValue::Percent(wrapped),
-            })
+            Ok(ConstValue::Float(wrapped))
         }
         ExprKind::String {
             value,
-            env,
             interpolations,
+            ..
         } => {
-            if !interpolations.is_empty() || !env.is_empty() {
+            if !interpolations.is_empty() || crate::template::has_exact_template_env_reads(value) {
                 return Err(
-                    "string default value must be a constant literal without `${...}` interpolation or `#env` reads"
+                    "string default value must be a constant literal without format string interpolation or `#env` reads"
                         .into(),
                 );
             }
@@ -165,16 +157,13 @@ fn eval_const_default_inner(expr: &Expr, depth: usize) -> Result<ConstValue, Str
                     .ok_or_else(|| "duration default is outside the signed 64-bit nanosecond range".to_string())?;
                 Ok(ConstValue::Duration(ScriptDuration::from_nanos(neg)))
             }
-            ExprKind::Number { value, unit } => {
+            ExprKind::Number { value, .. } => {
                 let wrapped = AuthoringFloat::new(-*value)
                     .ok_or_else(|| "floating-point default value must be finite".to_string())?;
-                Ok(match unit {
-                    NumberUnit::Scalar => ConstValue::Float(wrapped),
-                    NumberUnit::Percent => ConstValue::Percent(wrapped),
-                })
+                Ok(ConstValue::Float(wrapped))
             }
             _ => Err(
-                "default value must be a compile-time constant literal (Int, Float, Bool, String, Duration, Percent, null, unit enum `.variant`, or constant tuple)"
+                "default value must be a compile-time constant literal (Int, Float, Bool, String, Duration, null, unit enum `.variant`, or constant tuple)"
                     .into(),
             ),
         },
@@ -186,7 +175,7 @@ fn eval_const_default_inner(expr: &Expr, depth: usize) -> Result<ConstValue, Str
             Ok(ConstValue::Tuple(out))
         }
         _ => Err(
-            "default value must be a compile-time constant literal (Int, Float, Bool, String, Duration, Percent, null, unit enum `.variant`, or constant tuple)"
+            "default value must be a compile-time constant literal (Int, Float, Bool, String, Duration, null, unit enum `.variant`, or constant tuple)"
                 .into(),
         ),
     }
@@ -205,8 +194,12 @@ pub struct FunctionParamSpec {
 /// runtime ABI layout.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct FunctionCallSpec {
-    /// Non-receiver formal parameters in declaration order (excluding `self`).
+    /// Non-receiver formal parameters in declaration order (excluding `self`),
+    /// starting with any `@:context(...)` parameters.
     pub parameters: Vec<FunctionParamSpec>,
+    /// Number of leading compile-time `@:context(...)` parameters in `parameters`.
+    #[serde(default)]
+    pub context_count: u8,
 }
 
 /// Construction metadata for one field of a nominal `struct` declaration.

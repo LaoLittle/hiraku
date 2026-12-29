@@ -533,7 +533,7 @@ mod tests {
 
     #[test]
     fn bytecode_version_and_program_fingerprint_preserve_v51_compatibility() {
-        assert_eq!(crate::BYTECODE_VERSION, 31);
+        assert_eq!(crate::BYTECODE_VERSION, 32);
         let manifest = crate::BuiltinManifest::new(Vec::<(String, crate::BuiltinId)>::new());
         let code = crate::compile_with_manifest(
             &crate::parse_program("global var answer = 42").unwrap(),
@@ -541,7 +541,7 @@ mod tests {
             &manifest,
         )
         .unwrap();
-        assert_eq!(code.version, 31);
+        assert_eq!(code.version, 32);
         assert!(!code.global_declarations.is_empty());
 
         let calls = std::collections::BTreeMap::new();

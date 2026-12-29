@@ -1,6 +1,7 @@
 use hiraku_script::{
     BuiltinManifest, CompileError, HirArena, HirArgument, HirBlock, HirExpr, HirExprKind as E,
-    HirFunction, HirProgram, HirStmt, HirStmtKind as S, NativeEffect, ResolvedFunction, ScriptType, Span,
+    HirFunction, HirLiteral, HirProgram, HirStmt, HirStmtKind as S, NativeEffect,
+    ResolvedFunction, ScriptType, Span,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -138,11 +139,151 @@ struct Lower<'a, 'h> {
 }
 
 fn is_property(ty: &ScriptType) -> bool {
-    matches!(
+    match ty {
+        ScriptType::Optional(inner) => is_property(inner),
+        ScriptType::Union(types) => types.iter().any(|member| {
+            matches!(
+                member,
+                ScriptType::Callable {
+                    receiver: None,
+                    parameters,
+                    ..
+                } if parameters.is_empty()
+            ) || is_property(member)
+        }),
+        _ => false,
+    }
+}
+
+fn type_accepts(expected: &ScriptType, actual: &ScriptType) -> bool {
+    expected == &ScriptType::Any
+        || actual == &ScriptType::Never
+        || expected == actual
+        || matches!(actual, ScriptType::Union(types) if types.iter().all(|actual| type_accepts(expected, actual)))
+        || matches!(
+            (expected, actual),
+            (ScriptType::Function, ScriptType::Callable { .. })
+        )
+        || matches!(
+            (expected, actual),
+            (ScriptType::Tuple, ScriptType::TupleOf(_) | ScriptType::Unit)
+        )
+        || matches!(
+            (expected, actual),
+            (ScriptType::Unit, ScriptType::TupleOf(empty))
+                | (ScriptType::TupleOf(empty), ScriptType::Unit)
+                if empty.is_empty()
+        )
+        || matches!(
+            (expected, actual),
+            (ScriptType::TupleOf(expected), ScriptType::TupleOf(actual))
+                if expected.len() == actual.len()
+                    && expected
+                        .iter()
+                        .zip(actual)
+                        .all(|(expected, actual)| type_accepts(expected, actual))
+        )
+        || matches!(
+            (expected, actual),
+            (
+                ScriptType::Callable {
+                    receiver: expected_receiver,
+                    parameters: expected,
+                    result,
+                },
+                ScriptType::Callable {
+                    receiver: actual_receiver,
+                    parameters: actual,
+                    result: actual_result,
+                },
+            ) if match (expected_receiver, actual_receiver) {
+                (None, None) => true,
+                (Some(expected), Some(actual)) => type_accepts(actual, expected),
+                _ => false,
+            } && expected.len() == actual.len()
+                && expected
+                    .iter()
+                    .zip(actual)
+                    .all(|(expected, actual)| type_accepts(actual, expected))
+                && type_accepts(result, actual_result)
+        )
+        || matches!(expected, ScriptType::Union(types) if types.iter().any(|expected| type_accepts(expected, actual)))
+        || matches!(
+            (expected, actual),
+            (ScriptType::Optional(_), ScriptType::Optional(actual))
+                if actual.as_ref() == &ScriptType::Any
+        )
+        || matches!(
+            (expected, actual),
+            (ScriptType::Optional(expected), ScriptType::Optional(actual))
+                if type_accepts(expected, actual)
+        )
+        || matches!(expected, ScriptType::Optional(inner) if type_accepts(inner, actual))
+        || matches!(
+            (expected, actual),
+            (ScriptType::List(expected), ScriptType::List(actual))
+                if type_accepts(expected, actual)
+        )
+        || matches!(
+            (expected, actual),
+            (ScriptType::Record(expected), ScriptType::Record(actual))
+                if expected.len() == actual.len()
+                    && expected.iter().all(|(name, expected)| {
+                        actual
+                            .get(name)
+                            .is_some_and(|actual| type_accepts(expected, actual))
+                    })
+        )
+        || matches!(
+            (expected, actual),
+            (
+                ScriptType::PartialRecord(expected),
+                ScriptType::Record(actual) | ScriptType::PartialRecord(actual)
+            ) if actual.iter().all(|(name, actual)| {
+                expected
+                    .get(name)
+                    .is_some_and(|expected| type_accepts(expected, actual))
+            })
+        )
+        || matches!(
+            (expected, actual),
+            (
+                ScriptType::Map(key, value),
+                ScriptType::Record(fields) | ScriptType::PartialRecord(fields)
+            ) if type_accepts(key, &ScriptType::String)
+                && fields.values().all(|actual| type_accepts(value, actual))
+        )
+        || matches!(
+            (expected, actual),
+            (ScriptType::TextTemplate, ScriptType::String)
+        )
+}
+
+fn direct_property_callable_accepts(param_ty: &ScriptType, actual: &ScriptType) -> bool {
+    match param_ty {
+        ScriptType::Callable {
+            receiver: None,
+            parameters,
+            result,
+        } if parameters.is_empty() => type_accepts(result, actual),
+        ScriptType::Union(types) => types
+            .iter()
+            .any(|member| direct_property_callable_accepts(member, actual)),
+        _ => false,
+    }
+}
+
+fn should_lift_property_expr<'h>(
+    program: &HirProgram<'h>,
+    expr: &HirExpr<'h>,
+    param_ty: &ScriptType,
+) -> bool {
+    let ty = program.types.get(expr.ty).expect("typed argument");
+    !matches!(
         ty,
-        ScriptType::Union(types)
-            if types.iter().any(|ty| matches!(ty, ScriptType::Callable { parameters, .. } if parameters.is_empty()))
-    )
+        ScriptType::Callable { .. } | ScriptType::Function | ScriptType::Never
+    ) && !matches!(expr.kind, E::Literal(_) | E::TextTemplate { .. })
+        && direct_property_callable_accepts(param_ty, ty)
 }
 
 impl<'h> Lower<'_, 'h> {
@@ -281,6 +422,195 @@ impl<'h> Lower<'_, 'h> {
     fn expr(&mut self, expr: &HirExpr<'h>) -> &'h HirExpr<'h> {
         self.expr_with_callback(expr, false)
     }
+    fn lower_property_arg(
+        &mut self,
+        expr: &HirExpr<'h>,
+        arg_span: Span,
+        event: bool,
+        lift: bool,
+    ) -> &'h HirExpr<'h> {
+        // Only the callable body runs later. Other arguments,
+        // and expressions selecting a handler, run during composition.
+        if lift {
+            self.property_depth += 1;
+        }
+        let mut value = self.expr_with_callback(expr, event);
+        if lift {
+            self.property_depth -= 1;
+        }
+        if lift {
+            self.site(RegionKind::Property, arg_span);
+            let statement = self.arena.alloc(HirStmt {
+                kind: S::Expr(value),
+                span: arg_span,
+            });
+            let block = self.arena.alloc(HirBlock {
+                statements: self.arena.alloc_slice_copy(&[statement]),
+                span: arg_span,
+            });
+            let result = self
+                .program
+                .types
+                .get(value.ty)
+                .expect("property result")
+                .clone();
+            let ty = self.program.types.intern(ScriptType::Callable {
+                receiver: None,
+                parameters: vec![],
+                result: Box::new(result),
+            });
+            value = self.arena.alloc(HirExpr {
+                kind: E::Block(block),
+                ty,
+                span: arg_span,
+            });
+        }
+        value
+    }
+    fn lower_property_block(
+        &mut self,
+        block: &HirBlock<'h>,
+        param_ty: &ScriptType,
+        event: bool,
+    ) -> &'h HirBlock<'h> {
+        let statements = block
+            .statements
+            .iter()
+            .enumerate()
+            .map(|(index, stmt)| {
+                if index + 1 == block.statements.len()
+                    && let S::Expr(value) = stmt.kind
+                {
+                    return self.arena.alloc(HirStmt {
+                        kind: S::Expr(self.lower_property_value(
+                            value,
+                            param_ty,
+                            value.span,
+                            event,
+                        )),
+                        span: stmt.span,
+                    });
+                }
+                self.statement(stmt)
+            })
+            .collect::<Vec<_>>();
+        self.arena.alloc(HirBlock {
+            statements: self.arena.alloc_slice_copy(&statements),
+            span: block.span,
+        })
+    }
+    fn lower_property_value(
+        &mut self,
+        expr: &HirExpr<'h>,
+        param_ty: &ScriptType,
+        arg_span: Span,
+        event: bool,
+    ) -> &'h HirExpr<'h> {
+        if let ScriptType::Optional(inner_param_ty) = param_ty
+            && is_property(inner_param_ty)
+        {
+            match expr.kind {
+                E::OptionalSome(inner) => {
+                    let lowered_inner =
+                        self.lower_property_value(inner, inner_param_ty, arg_span, event);
+                    let inner_ty = self
+                        .program
+                        .types
+                        .get(lowered_inner.ty)
+                        .expect("typed optional payload")
+                        .clone();
+                    let opt_ty = self
+                        .program
+                        .types
+                        .intern(ScriptType::Optional(Box::new(inner_ty)));
+                    return self.arena.alloc(HirExpr {
+                        kind: E::OptionalSome(lowered_inner),
+                        ty: opt_ty,
+                        span: expr.span,
+                    });
+                }
+                E::Literal(HirLiteral::Null) => {
+                    return self.expr_with_callback(expr, event);
+                }
+                _ => {
+                    let expr_ty = self
+                        .program
+                        .types
+                        .get(expr.ty)
+                        .expect("typed optional argument")
+                        .clone();
+                    if matches!(expr_ty, ScriptType::Never) {
+                        return self.expr_with_callback(expr, event);
+                    }
+                    if !matches!(expr_ty, ScriptType::Optional(_) | ScriptType::Any) {
+                        return self.lower_property_value(expr, inner_param_ty, arg_span, event);
+                    }
+                    match expr.kind {
+                        E::If {
+                            condition,
+                            then_block,
+                            else_block,
+                        } => {
+                            if self.property_depth == 0 {
+                                self.site(RegionKind::Conditional, expr.span);
+                            }
+                            let condition = self.expr(condition);
+                            let then_block =
+                                self.lower_property_block(then_block, param_ty, event);
+                            let else_block =
+                                self.lower_property_block(else_block, param_ty, event);
+                            let ty = self.program.types.intern(param_ty.clone());
+                            return self.arena.alloc(HirExpr {
+                                kind: E::If {
+                                    condition,
+                                    then_block,
+                                    else_block,
+                                },
+                                ty,
+                                span: expr.span,
+                            });
+                        }
+                        E::When {
+                            value,
+                            type_name,
+                            arms,
+                        } => {
+                            if self.property_depth == 0 {
+                                self.site(RegionKind::Conditional, expr.span);
+                            }
+                            let value = self.expr(value);
+                            let arms = arms
+                                .iter()
+                                .map(|arm| hiraku_script::HirWhenArm {
+                                    variant: arm.variant,
+                                    bindings: arm.bindings,
+                                    body: self.lower_property_block(arm.body, param_ty, event),
+                                })
+                                .collect::<Vec<_>>();
+                            let ty = self.program.types.intern(param_ty.clone());
+                            return self.arena.alloc(HirExpr {
+                                kind: E::When {
+                                    value,
+                                    type_name,
+                                    arms: self.arena.alloc_slice_copy(&arms),
+                                },
+                                ty,
+                                span: expr.span,
+                            });
+                        }
+                        _ => {
+                            // An already-optional expression (local, call, etc.) may be None at
+                            // runtime; do not wrap it in `() -> T?`, which would turn absence into
+                            // `Some(Binding)` and violate the inner callable arm's result contract.
+                            return self.expr_with_callback(expr, event);
+                        }
+                    }
+                }
+            }
+        }
+        let lift = should_lift_property_expr(self.program, expr, param_ty);
+        self.lower_property_arg(expr, arg_span, event, lift)
+    }
     fn expr_with_callback(
         &mut self,
         expr: &HirExpr<'h>,
@@ -402,56 +732,14 @@ impl<'h> Lower<'_, 'h> {
                     .iter()
                     .enumerate()
                     .map(|(index, arg)| {
-                        let ty = self
-                            .program
-                            .types
-                            .get(arg.value.ty)
-                            .expect("typed argument");
-                        let lift = signature
+                        let param_ty = signature
                             .as_ref()
-                            .and_then(|s| s.parameters.get(index))
-                            .is_some_and(is_property)
-                            && !matches!(
-                                ty,
-                                ScriptType::Callable { .. } | ScriptType::Function
-                            )
-                            && !matches!(arg.value.kind, E::Literal(_) | E::TextTemplate { .. });
-                        // Only the callable body runs later. Other arguments,
-                        // and expressions selecting a handler, run during composition.
-                        if lift {
-                            self.property_depth += 1;
-                        }
-                        let mut value = self.expr_with_callback(arg.value, event);
-                        if lift {
-                            self.property_depth -= 1;
-                        }
-                        if lift {
-                            self.site(RegionKind::Property, arg.span);
-                            let statement = self.arena.alloc(HirStmt {
-                                kind: S::Expr(value),
-                                span: arg.span,
-                            });
-                            let block = self.arena.alloc(HirBlock {
-                                statements: self.arena.alloc_slice_copy(&[statement]),
-                                span: arg.span,
-                            });
-                            let result = self
-                                .program
-                                .types
-                                .get(value.ty)
-                                .expect("property result")
-                                .clone();
-                            let ty = self.program.types.intern(ScriptType::Callable {
-                                receiver: None,
-                                parameters: vec![],
-                                result: Box::new(result),
-                            });
-                            value = self.arena.alloc(HirExpr {
-                                kind: E::Block(block),
-                                ty,
-                                span: arg.span,
-                            });
-                        }
+                            .and_then(|s| s.parameters.get(index).or(s.variadic.as_ref()));
+                        let value = if let Some(param_ty) = param_ty.filter(|ty| is_property(ty)) {
+                            self.lower_property_value(arg.value, param_ty, arg.span, event)
+                        } else {
+                            self.lower_property_arg(arg.value, arg.span, event, false)
+                        };
                         HirArgument { value, ..*arg }
                     })
                     .collect::<Vec<_>>();
@@ -488,6 +776,15 @@ impl<'h> Lower<'_, 'h> {
                     optional_field,
                 }
             }
+            E::TupleIndex {
+                object,
+                index,
+                safe,
+            } => E::TupleIndex {
+                object: self.expr(object),
+                index,
+                safe,
+            },
             E::Intrinsic {
                 operation,
                 argument,

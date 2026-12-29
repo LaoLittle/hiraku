@@ -137,15 +137,13 @@ fn hints_for(source: &str) -> Vec<InlayHint> {
 #[test]
 fn fluent_actor_stage_await_elvis_and_primitive_type_hints() {
     let src = concat!(
-        "fn opacity() -> Percent { todo() }\n",
         "let akari = char(\"akari\")\n",
         "let builder = akari.pose(\"smile\")\n",
         "let room = stage.open(\"stages/classroom\").await()\n",
         "let score = profile.read<Int>(\"score\") ?: 0\n",
         "let dur = 300ms\n",
         "let speed = 1.5\n",
-        "let ratio = opacity()\n",
-        "let greeting = \"Hello, ${akari.name}!\"\n",
+        "let greeting = f\"Hello, {akari.name}!\"\n",
         "let items = [10, 20, 30]\n",
         "let count = items.len()\n",
     );
@@ -172,7 +170,6 @@ fn fluent_actor_stage_await_elvis_and_primitive_type_hints() {
             ("score", ": Int", Some(": Int")),
             ("dur", ": Duration", Some(": Duration")),
             ("speed", ": Float", Some(": Float")),
-            ("ratio", ": Percent", Some(": Percent")),
             ("greeting", ": String", Some(": String")),
             ("items", ": List<Int>", Some(": List<Int>")),
             ("count", ": Int", Some(": Int")),
@@ -349,11 +346,14 @@ fn unannotated_lambda_parameters_infer_from_annotations_and_generic_calls() {
 }
 
 #[test]
-fn percent_literal_and_paren_arrow_lambda_recovery() {
+fn paren_arrow_lambda_recovery_and_nested_tuple_destructure_and_index() {
     let src = concat!(
         "fn apply(cb: (Int) -> Int) -> Int { cb(1) }\n",
-        "let ratio = 50%\n",
         "let out = apply((x) -> { x * 2 })\n",
+        "let nested = ((10, \"hi\"), true)\n",
+        "let firstStr = nested.0.1\n",
+        "let (var leftNum, (_, flag)) = (42, (1.5, false))\n",
+        "let (annotatedA, annotatedB): (Int, String) = (1, \"two\")\n",
     );
     let hints = hints_for(src);
     let type_hints: Vec<(String, String, Option<String>)> = hints
@@ -371,9 +371,16 @@ fn percent_literal_and_paren_arrow_lambda_recovery() {
     assert_eq!(
         type_hints,
         vec![
-            ("ratio".into(), ": Percent".into(), Some(": Percent".into())),
             ("out".into(), ": Int".into(), Some(": Int".into())),
             ("x".into(), ": Int".into(), None),
+            (
+                "nested".into(),
+                ": ((Int, String), Bool)".into(),
+                Some(": ((Int, String), Bool)".into()),
+            ),
+            ("firstStr".into(), ": String".into(), Some(": String".into())),
+            ("leftNum".into(), ": Int".into(), None),
+            ("flag".into(), ": Bool".into(), None),
         ]
     );
 }
@@ -680,7 +687,7 @@ fn string_interpolation_parameter_hints_and_var_reassignment_invalidation() {
         "        let afterAssign = gear\n",
         "    }\n",
         "    let akari = char(\"akari\")\n",
-        "    let msg = \"Preview ${akari.tint(255, 128, 64, 200)}\"\n",
+        "    let msg = f\"Preview {akari.tint(255, 128, 64, 200)}\"\n",
         "}\n",
     );
     let hints = hints_for(src);
@@ -722,6 +729,41 @@ fn string_interpolation_parameter_hints_and_var_reassignment_invalidation() {
             ("green: ", "128"),
             ("blue: ", "64"),
             ("alpha: ", "200"),
+        ]
+    );
+}
+
+#[test]
+fn safe_tuple_projection_preserves_nested_optional_layer() {
+    let src = concat!(
+        "let t: (Int?, Int)? = (null, 0)\n",
+        "let n = t?.0\n",
+        "let unwrapped = n!\n",
+        "let plain = t?.1\n",
+    );
+    let hints = hints_for(src);
+    let type_hints: Vec<(String, String, Option<String>)> = hints
+        .iter()
+        .filter(|h| h.kind == InlayHintKind::Type)
+        .map(|h| {
+            let ident = src[..h.offset]
+                .rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .next()
+                .unwrap()
+                .to_string();
+            (ident, h.label.clone(), h.insert_text.clone())
+        })
+        .collect();
+    assert_eq!(
+        type_hints,
+        vec![
+            (
+                "n".into(),
+                ": Optional<Int?>".into(),
+                Some(": Optional<Int?>".into()),
+            ),
+            ("unwrapped".into(), ": Int?".into(), Some(": Int?".into())),
+            ("plain".into(), ": Int?".into(), Some(": Int?".into())),
         ]
     );
 }

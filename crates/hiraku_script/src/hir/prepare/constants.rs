@@ -74,7 +74,7 @@ fn evaluate_scalar(
                 _ => ExprKind::StructLiteral(fields),
             }
         }
-        ExprKind::String { value, .. } if !value.contains("${") => expr.kind.clone(),
+        ExprKind::String { interpolations, .. } if interpolations.is_empty() => expr.kind.clone(),
         ExprKind::Ident(name) => constants.get(name).ok_or_else(fail)?.kind.clone(),
         ExprKind::Not(value) => match evaluate_scalar(value, constants, execute)?.kind {
             ExprKind::Bool(value) => ExprKind::Bool(!value),

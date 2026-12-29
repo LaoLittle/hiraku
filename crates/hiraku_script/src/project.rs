@@ -168,7 +168,7 @@ impl ProjectLinkPolicy {
             .insert(capability.into());
     }
 
-    /// Reject `${...}` interpolation where translatable text is expected.
+    /// Reject format string interpolation where translatable text is expected.
     /// `${...}` where translatable text is expected.
     pub fn require_text_ids(&mut self, required: bool) {
         self.require_text_ids = required;
@@ -2045,9 +2045,6 @@ fn hash_canonical_script_type(
         Float => {
             hasher.update(b"Float");
         }
-        Percent => {
-            hasher.update(b"Percent");
-        }
         Duration => {
             hasher.update(b"Duration");
         }
@@ -2576,6 +2573,7 @@ fn initialization_orders(
                         statement,
                         crate::Stmt::Global { value: Some(_), .. }
                             | crate::Stmt::Let { .. }
+                            | crate::Stmt::LetTuple { .. }
                             | crate::Stmt::Assign { .. }
                             | crate::Stmt::Expr(_)
                             | crate::Stmt::While { .. }

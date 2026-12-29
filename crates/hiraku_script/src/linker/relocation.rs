@@ -371,7 +371,6 @@ fn relocate_bytecode_symbols(
                 | crate::vm::Constant::Ellipsis
                 | crate::vm::Constant::Bool(_)
                 | crate::vm::Constant::Number(_)
-                | crate::vm::Constant::Percent(_)
                 | crate::vm::Constant::String(_)
                 | crate::vm::Constant::Module(_)
                 | crate::vm::Constant::Unit => {}
@@ -446,6 +445,7 @@ fn relocate_bytecode_symbols(
             | Instruction::MakeTuple { .. }
             | Instruction::MakeList { .. }
             | Instruction::VariantField { .. }
+            | Instruction::TupleIndex { .. }
             | Instruction::AssertNonNull { .. }
             | Instruction::Statement { .. }
             | Instruction::Jump(_)

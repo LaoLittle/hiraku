@@ -11,7 +11,6 @@ pub(super) enum PrimitiveTy {
     Int,
     UInt,
     Float,
-    Percent,
     Duration,
     String,
     TextTemplate,
@@ -25,7 +24,6 @@ impl PrimitiveTy {
             Self::Int => "Int",
             Self::UInt => "UInt",
             Self::Float => "Float",
-            Self::Percent => "Percent",
             Self::Duration => "Duration",
             Self::String => "String",
             Self::TextTemplate => "TextTemplate",
@@ -39,7 +37,6 @@ impl PrimitiveTy {
             "Int" => Self::Int,
             "UInt" => Self::UInt,
             "Float" => Self::Float,
-            "Percent" => Self::Percent,
             "Duration" => Self::Duration,
             "String" => Self::String,
             "TextTemplate" => Self::TextTemplate,
@@ -99,7 +96,7 @@ impl InferredType {
             }
         }
         if trimmed == "Optional" && args.len() == 1 {
-            return Self::optional(args.remove(0));
+            return Self::wrap_optional(args.remove(0));
         }
         if trimmed == "List" && args.len() == 1 {
             return Self::List(Box::new(args.remove(0)));
@@ -121,6 +118,16 @@ impl InferredType {
             Self::Unknown => Self::Unknown,
             Self::Any => Self::Any,
             Self::Optional(already) => Self::Optional(already),
+            other => Self::Optional(Box::new(other)),
+        }
+    }
+
+    /// Wraps `inner` in an explicit `Optional` layer without collapsing an
+    /// existing `Optional` (matching HIR/VM semantics for safe tuple projection
+    /// `t?.0` and explicit `Optional<T?>`).
+    pub(super) fn wrap_optional(inner: InferredType) -> Self {
+        match inner {
+            Self::Unknown | Self::Never => inner,
             other => Self::Optional(Box::new(other)),
         }
     }

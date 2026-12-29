@@ -75,7 +75,7 @@ impl SyntaxTree {
         }
         let mut stack = vec![0];
         let mut offset = 0;
-        for raw in lex::tokenize(&source) {
+        for raw in lex::tokenize_with_template_expressions(&source, false) {
             if tree.tokens.len() >= crate::limits::MAX_SYNTAX_NODES
                 || stack.len() > crate::limits::MAX_SYNTAX_DEPTH
             {
@@ -200,6 +200,7 @@ pub fn statement_span(statement: &Stmt) -> Span {
         | Stmt::TypeAlias { span, .. }
         | Stmt::Function { span, .. }
         | Stmt::Let { span, .. }
+        | Stmt::LetTuple { span, .. }
         | Stmt::LetDestructure { span, .. }
         | Stmt::Global { span, .. }
         | Stmt::Assign { span, .. }
@@ -215,7 +216,7 @@ mod tests {
     #[test]
     fn lossless_with_trivia_templates_unicode_and_incomplete_input() {
         for source in [
-            "// @block(entry)\r\nlet alice = \"Hi ${name ?: \"Bob\"}\"  \r\n",
+            "// @block(entry)\r\nlet alice = f\"Hi {name ?: \"Bob\"}\"  \r\n",
             "/* comment */\nfn incomplete(\n",
             "\"こんにちは😀\"\n",
             "if true {\n  ]",

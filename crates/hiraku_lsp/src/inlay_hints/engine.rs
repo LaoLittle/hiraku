@@ -4,7 +4,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use hiraku_script::{
     Argument, BinaryOp, Block, BoundCall, CastMode, Expr, ExprKind, FunctionParameter, NumberUnit,
-    Stmt, TypeExpr, WhenArm, WhenPattern, bind_call_shape,
+    Stmt, TypeExpr, WhenArm, WhenPattern,
+    ast::TuplePattern,
+    bind_call_shape,
     cst::{SyntaxToken, SyntaxTree},
     lex::TokenKind,
     span::Span,
@@ -91,10 +93,8 @@ pub(super) struct HintEngine<'a> {
     pub current_module: Option<&'a str>,
     pub catalog: &'a TypeCatalog,
     pub imported_members: &'a BTreeMap<String, String>,
-    pub tuple_destructures: &'a BTreeMap<String, Vec<(String, Span)>>,
     pub index_ops: &'a BTreeMap<usize, IndexOpSite>,
     pub recovered_paren_lambdas: &'a BTreeSet<usize>,
-    pub percent_literals: &'a BTreeSet<usize>,
     pub config: InlayHintConfig,
     pub base_offset: usize,
     pub spellable_cache: BTreeMap<String, bool>,
@@ -225,23 +225,6 @@ impl<'a> HintEngine<'a> {
                     span,
                     ..
                 } => {
-                    // Check if this `Stmt::Let` is a same-offset rewritten tuple destructuring `let (a, b) = expr`!
-                    if let Some(bindings) = self.tuple_destructures.get(name) {
-                        let rhs_ty = self.infer_expr(value, None, env);
-                        if let InferredType::Tuple(elems) = &rhs_ty
-                            && elems.len() == bindings.len()
-                        {
-                            for ((b_name, b_span), elem_ty) in bindings.iter().zip(elems) {
-                                env.insert(b_name.clone(), elem_ty.clone(), false);
-                                if b_name != "_" {
-                                    self.emit_type_hint(b_span.end, elem_ty, false, None);
-                                }
-                            }
-                        }
-                        last_ty = InferredType::Unit;
-                        continue;
-                    }
-
                     let explicit_ty = type_annotation
                         .as_ref()
                         .map(|t| from_type_expr(t, env.vars.get("self").map(|e| &e.base), &self.catalog.aliases, 0));
@@ -261,6 +244,25 @@ impl<'a> HintEngine<'a> {
                     env.insert(name.clone(), bound_ty, false);
                     last_ty = InferredType::Unit;
                 }
+                Stmt::LetTuple {
+                    pattern,
+                    type_annotation,
+                    value,
+                    ..
+                } => {
+                    let explicit_ty = type_annotation.as_ref().map(|t| {
+                        from_type_expr(
+                            t,
+                            env.vars.get("self").map(|e| &e.base),
+                            &self.catalog.aliases,
+                            0,
+                        )
+                    });
+                    let rhs_ty = self.infer_expr(value, explicit_ty.as_ref(), env);
+                    let bound_ty = explicit_ty.unwrap_or(rhs_ty);
+                    self.bind_tuple_pattern(pattern, &bound_ty, type_annotation.is_none(), env);
+                    last_ty = InferredType::Unit;
+                }
                 Stmt::Global {
                     mutable,
                     name,
@@ -268,24 +270,6 @@ impl<'a> HintEngine<'a> {
                     value,
                     span,
                 } => {
-                    if let Some(bindings) = self.tuple_destructures.get(name) {
-                        if let Some(val) = value {
-                            let rhs_ty = self.infer_expr(val, None, env);
-                            if let InferredType::Tuple(elems) = &rhs_ty
-                                && elems.len() == bindings.len()
-                            {
-                                for ((b_name, b_span), elem_ty) in bindings.iter().zip(elems) {
-                                    env.insert(b_name.clone(), elem_ty.clone(), *mutable);
-                                    if b_name != "_" {
-                                        self.emit_type_hint(b_span.end, elem_ty, false, None);
-                                    }
-                                }
-                            }
-                        }
-                        last_ty = InferredType::Unit;
-                        continue;
-                    }
-
                     let explicit_ty = type_annotation
                         .as_ref()
                         .map(|t| from_type_expr(t, None, &self.catalog.aliases, 0));
@@ -328,6 +312,7 @@ impl<'a> HintEngine<'a> {
                     last_ty = InferredType::Unit;
                 }
                 Stmt::Function {
+                    context_parameters,
                     parameters,
                     return_type,
                     body,
@@ -335,6 +320,12 @@ impl<'a> HintEngine<'a> {
                 } => {
                     let mut fn_env = env.clone();
                     let self_ty = fn_env.vars.get("self").map(|e| e.base.clone());
+                    for p in context_parameters {
+                        let pty = p.ty.as_ref().map_or(InferredType::Unknown, |t| {
+                            from_type_expr(t, self_ty.as_ref(), &self.catalog.aliases, 0)
+                        });
+                        fn_env.insert(p.name.clone(), pty, false);
+                    }
                     for p in parameters {
                         if p.name == "self" {
                             if let Some(st) = &self_ty {
@@ -532,27 +523,18 @@ impl<'a> HintEngine<'a> {
             ExprKind::Ellipsis => InferredType::Unknown,
             ExprKind::Bool(_) => InferredType::Primitive(PrimitiveTy::Bool),
             ExprKind::Integer(_) => {
-                if self.percent_literals.contains(&expr.span.start) {
-                    InferredType::Primitive(PrimitiveTy::Percent)
-                } else if matches!(expected, Some(InferredType::Primitive(PrimitiveTy::Float))) {
+                if matches!(expected, Some(InferredType::Primitive(PrimitiveTy::Float))) {
                     InferredType::Primitive(PrimitiveTy::Float)
                 } else {
                     InferredType::Primitive(PrimitiveTy::Int)
                 }
             }
             ExprKind::Duration(_) => InferredType::Primitive(PrimitiveTy::Duration),
-            ExprKind::Number { unit, .. } => {
-                if self.percent_literals.contains(&expr.span.start) {
-                    InferredType::Primitive(PrimitiveTy::Percent)
-                } else {
-                    match unit {
-                        NumberUnit::Scalar => InferredType::Primitive(PrimitiveTy::Float),
-                        NumberUnit::Percent => InferredType::Primitive(PrimitiveTy::Percent),
-                    }
-                }
-            }
+            ExprKind::Number { unit, .. } => match unit {
+                NumberUnit::Scalar => InferredType::Primitive(PrimitiveTy::Float),
+            },
             ExprKind::String { .. } => {
-                // Scan document-offset `${...}` and `f"{...}"` interpolations directly from `orig_source`
+                // Scan document-offset `f"{...}"` interpolations directly from `orig_source`
                 // (never from `ExprKind::String.interpolations` whose spans clamp to the outer literal).
                 let doc_span = Span {
                     start: self.base_offset + expr.span.start,
@@ -615,10 +597,7 @@ impl<'a> HintEngine<'a> {
                 let inner_ty = self.infer_expr(inner, expected, env);
                 match &inner_ty {
                     InferredType::Primitive(
-                        PrimitiveTy::Int
-                        | PrimitiveTy::Float
-                        | PrimitiveTy::Percent
-                        | PrimitiveTy::Duration,
+                        PrimitiveTy::Int | PrimitiveTy::Float | PrimitiveTy::Duration,
                     ) => inner_ty,
                     _ => {
                         if let Some(head) = inner_ty.head_name(false)
@@ -675,6 +654,26 @@ impl<'a> HintEngine<'a> {
             ExprKind::Member { object, name } => self.infer_member_access(object, name, false, env),
             ExprKind::SafeMember { object, name } => {
                 self.infer_member_access(object, name, true, env)
+            }
+            ExprKind::TupleIndex {
+                object,
+                index,
+                safe,
+            } => {
+                let obj_ty = self.infer_expr(object, None, env);
+                let inner_obj = if *safe { obj_ty.unwrap_non_null() } else { obj_ty };
+                let elem_ty = match inner_obj {
+                    InferredType::Tuple(elems) => elems
+                        .get(*index as usize)
+                        .cloned()
+                        .unwrap_or(InferredType::Unknown),
+                    _ => InferredType::Unknown,
+                };
+                if *safe {
+                    InferredType::wrap_optional(elem_ty)
+                } else {
+                    elem_ty
+                }
             }
             ExprKind::Tuple(items) => {
                 let exp_elems = match expected {
@@ -1084,21 +1083,6 @@ impl<'a> HintEngine<'a> {
                 InferredType::Primitive(PrimitiveTy::Float | PrimitiveTy::Int),
             ) => InferredType::Primitive(PrimitiveTy::Float),
             (
-                InferredType::Primitive(PrimitiveTy::Percent),
-                BinaryOp::Add | BinaryOp::Subtract,
-                InferredType::Primitive(PrimitiveTy::Percent),
-            ) => InferredType::Primitive(PrimitiveTy::Percent),
-            (
-                InferredType::Primitive(PrimitiveTy::Percent),
-                BinaryOp::Multiply | BinaryOp::Divide,
-                InferredType::Primitive(PrimitiveTy::Float | PrimitiveTy::Int),
-            )
-            | (
-                InferredType::Primitive(PrimitiveTy::Float | PrimitiveTy::Int),
-                BinaryOp::Multiply,
-                InferredType::Primitive(PrimitiveTy::Percent),
-            ) => InferredType::Primitive(PrimitiveTy::Percent),
-            (
                 InferredType::Primitive(PrimitiveTy::Duration),
                 BinaryOp::Add | BinaryOp::Subtract,
                 InferredType::Primitive(PrimitiveTy::Duration),
@@ -1273,6 +1257,16 @@ impl<'a> HintEngine<'a> {
         expected: Option<&InferredType>,
         env: &mut TypeEnv,
     ) -> InferredType {
+        if let ExprKind::Ident(name) = &callee.kind
+            && name == "withContext"
+            && let Some(tb) = trailing_block
+        {
+            for arg in arguments {
+                self.infer_expr(&arg.value, None, env);
+            }
+            return self.infer_block(tb, expected, env);
+        }
+
         let (paren_args, trailing_syn) = split_call_arguments(arguments, trailing_block);
 
         // 1. Resolve callable candidates + optional receiver generic substitution!
@@ -1350,7 +1344,7 @@ impl<'a> HintEngine<'a> {
             &explicit_type_args,
         );
 
-        let Some((cand, bound, ambiguous_slots)) = selected else {
+        let Some((cand, bound, regular_to_src, ambiguous_slots)) = selected else {
             // Even when unresolved, still traverse any lambda arguments & trailing block so nested
             // calls inside them get parameter/type hints!
             for (src_idx, arg) in arguments.iter().enumerate() {
@@ -1376,7 +1370,8 @@ impl<'a> HintEngine<'a> {
         for (tp, explicit_ty) in cand.type_params.iter().zip(&explicit_type_args) {
             subst.insert(tp.clone(), explicit_ty.clone());
         }
-        for (src_idx, formal) in bound.source_to_param.iter().enumerate() {
+        for (reg_idx, formal) in bound.source_to_param.iter().enumerate() {
+            let src_idx = regular_to_src[reg_idx];
             if let (Some(Some(actual_ty)), Some(pinfo)) =
                 (arg_types.get(src_idx), cand.params.get(formal.0))
             {
@@ -1390,9 +1385,10 @@ impl<'a> HintEngine<'a> {
 
         // 5. Now evaluate any parenthesized lambda arguments + trailing lambda / trailing block
         //    with their substituted expected `InferredType::Function`, then unify return types!
-        for (src_idx, arg) in paren_args.iter().enumerate() {
+        for (reg_idx, &src_idx) in regular_to_src.iter().enumerate() {
+            let arg = &paren_args[src_idx];
             if arg_types[src_idx].is_none() {
-                let formal_idx = bound.param_for_source_arg(src_idx).map(|p| p.0);
+                let formal_idx = bound.param_for_source_arg(reg_idx).map(|p| p.0);
                 let exp_lambda_ty = formal_idx
                     .and_then(|fi| cand.params.get(fi))
                     .map(|p| p.ty.substitute(&subst));
@@ -1403,6 +1399,16 @@ impl<'a> HintEngine<'a> {
                     unify_generic(&pinfo.ty, &l_ty, &tparam_set, &mut subst);
                 }
                 arg_types[src_idx] = Some(l_ty);
+            }
+        }
+        for (src_idx, arg) in paren_args.iter().enumerate() {
+            if arg_types[src_idx].is_none() {
+                let exp_ctx = arg
+                    .label
+                    .as_deref()
+                    .and_then(|lbl| cand.context_params.get(lbl))
+                    .map(|t| t.substitute(&subst));
+                arg_types[src_idx] = Some(self.infer_expr(&arg.value, exp_ctx.as_ref(), env));
             }
         }
 
@@ -1451,10 +1457,14 @@ impl<'a> HintEngine<'a> {
         }
 
         // 6. Emit low-noise Parameter Inlay Hints for parenthesized arguments!
+        let regular_args: Vec<Argument> = regular_to_src
+            .iter()
+            .map(|&idx| paren_args[idx].clone())
+            .collect();
         self.emit_call_parameter_hints(
             &cand,
             &bound,
-            paren_args,
+            &regular_args,
             trailing_syn,
             &subst,
             &ambiguous_slots,
@@ -1728,6 +1738,7 @@ impl<'a> HintEngine<'a> {
                     ty: t.clone(),
                     ty_display: "T".into(),
                 }],
+                context_params: BTreeMap::new(),
                 return_type: InferredType::optional(t),
                 shape: hiraku_script::CallShapeSignature {
                     params: vec![hiraku_script::CallParamSpec {
@@ -1799,6 +1810,7 @@ impl<'a> HintEngine<'a> {
             short_name: variant_name.to_string(),
             type_params: ed.type_params.clone(),
             params,
+            context_params: BTreeMap::new(),
             return_type: InferredType::named(enum_name, ret_args),
             shape: hiraku_script::CallShapeSignature {
                 params: shape_params,
@@ -1934,10 +1946,8 @@ impl<'a> HintEngine<'a> {
             .iter()
             .filter(|t| !is_trivia(t.kind))
             .collect();
-        let empty_td = BTreeMap::new();
         let empty_idx = BTreeMap::new();
         let empty_pl = BTreeSet::new();
-        let empty_pct = BTreeSet::new();
         let mut sub_engine = HintEngine {
             tree: &sub_tree,
             orig_source: self.orig_source,
@@ -1945,10 +1955,8 @@ impl<'a> HintEngine<'a> {
             current_module: self.current_module,
             catalog: self.catalog,
             imported_members: self.imported_members,
-            tuple_destructures: &empty_td,
             index_ops: &empty_idx,
             recovered_paren_lambdas: &empty_pl,
-            percent_literals: &empty_pct,
             config: self.config,
             base_offset: doc_start,
             spellable_cache: std::mem::take(&mut self.spellable_cache),
@@ -1959,6 +1967,36 @@ impl<'a> HintEngine<'a> {
         sub_engine.walk_statements(&sub_ast.statements, &mut sub_env, None);
         self.spellable_cache = sub_engine.spellable_cache;
         self.hints.extend(sub_engine.hints);
+    }
+
+    fn bind_tuple_pattern(
+        &mut self,
+        pattern: &TuplePattern,
+        ty: &InferredType,
+        emit_hints: bool,
+        env: &mut TypeEnv,
+    ) {
+        match pattern {
+            TuplePattern::Ident { name, span, .. } => {
+                env.insert(name.clone(), ty.clone(), false);
+                if emit_hints && name != "_" && name != "<error>" {
+                    self.emit_type_hint(span.end, ty, false, None);
+                }
+            }
+            TuplePattern::Wildcard(_) | TuplePattern::Unit(_) => {}
+            TuplePattern::Tuple { elements, .. } => match ty {
+                InferredType::Tuple(elem_tys) if elem_tys.len() == elements.len() => {
+                    for (sub_pat, elem_ty) in elements.iter().zip(elem_tys) {
+                        self.bind_tuple_pattern(sub_pat, elem_ty, emit_hints, env);
+                    }
+                }
+                _ => {
+                    for sub_pat in elements {
+                        self.bind_tuple_pattern(sub_pat, &InferredType::Unknown, emit_hints, env);
+                    }
+                }
+            },
+        }
     }
 
     fn find_let_binding_name_end(
@@ -2296,7 +2334,7 @@ fn is_trivia(kind: TokenKind) -> bool {
 
 /// Resolves overloaded `CallableSig` candidates using `bind_call_shape` and argument type scoring.
 ///
-/// Returns `(winning_candidate, bound_call, ambiguous_source_arg_indices)`.
+/// Returns `(winning_candidate, bound_call, regular_to_src_indices, ambiguous_regular_arg_indices)`.
 fn select_best_overload(
     candidates: &[CallableSig],
     paren_args: &[Argument],
@@ -2304,15 +2342,29 @@ fn select_best_overload(
     arg_types: &[Option<InferredType>],
     receiver_subst: &BTreeMap<String, InferredType>,
     explicit_type_args: &[InferredType],
-) -> Option<(CallableSig, BoundCall, BTreeSet<usize>)> {
+) -> Option<(CallableSig, BoundCall, Vec<usize>, BTreeSet<usize>)> {
     if candidates.is_empty() {
         return None;
     }
 
-    let mut scored: Vec<(i32, usize, BoundCall)> = Vec::new();
+    let mut scored: Vec<(i32, usize, BoundCall, Vec<usize>)> = Vec::new();
 
     for (cand_idx, cand) in candidates.iter().enumerate() {
-        let Ok(bound) = bind_call_shape(&cand.shape, paren_args, trailing_syn) else {
+        let mut regular_args = Vec::with_capacity(paren_args.len());
+        let mut regular_to_src = Vec::with_capacity(paren_args.len());
+        let mut ctx_override_args: Vec<(usize, &str)> = Vec::new();
+        for (src_idx, arg) in paren_args.iter().enumerate() {
+            if let Some(lbl) = arg.label.as_deref()
+                && cand.context_params.contains_key(lbl)
+            {
+                ctx_override_args.push((src_idx, lbl));
+            } else {
+                regular_args.push(arg.clone());
+                regular_to_src.push(src_idx);
+            }
+        }
+
+        let Ok(bound) = bind_call_shape(&cand.shape, &regular_args, trailing_syn) else {
             continue;
         };
 
@@ -2325,7 +2377,8 @@ fn select_best_overload(
         let mut score: i32 = 0;
         let mut all_compatible = true;
 
-        for (src_idx, formal) in bound.source_to_param.iter().enumerate() {
+        for (reg_idx, formal) in bound.source_to_param.iter().enumerate() {
+            let src_idx = regular_to_src[reg_idx];
             let Some(pinfo) = cand.params.get(formal.0) else {
                 continue;
             };
@@ -2344,6 +2397,23 @@ fn select_best_overload(
             }
         }
 
+        for (src_idx, lbl) in ctx_override_args {
+            if let (Some(Some(actual_ty)), Some(ctx_ty)) =
+                (arg_types.get(src_idx), cand.context_params.get(lbl))
+                && !matches!(actual_ty, InferredType::Unknown)
+            {
+                let formal_ty = ctx_ty.substitute(&subst);
+                if formal_ty == *actual_ty {
+                    score += 20;
+                } else if type_accepts(&formal_ty, actual_ty, &tparams) {
+                    score += 10;
+                } else {
+                    all_compatible = false;
+                    score -= 50;
+                }
+            }
+        }
+
         if all_compatible {
             score += 100;
         }
@@ -2354,7 +2424,7 @@ fn select_best_overload(
             score += 2;
         }
 
-        scored.push((score, cand_idx, bound));
+        scored.push((score, cand_idx, bound, regular_to_src));
     }
 
     if scored.is_empty() {
@@ -2365,30 +2435,33 @@ fn select_best_overload(
     let best_score = scored[0].0;
     let best_cand_idx = scored[0].1;
     let best_bound = scored[0].2.clone();
+    let best_regular_to_src = scored[0].3.clone();
     let best_cand = candidates[best_cand_idx].clone();
 
-    // If multiple overloads tie at `best_score`, mark any `src_idx` whose resolved parameter label
+    // If multiple overloads tie at `best_score`, mark any `reg_idx` whose resolved parameter label
     // disagrees across tied winners so we never display an arbitrary wrong parameter name!
     let mut ambiguous_slots = BTreeSet::new();
-    for &(sc, other_idx, ref other_bound) in &scored[1..] {
+    for &(sc, other_idx, ref other_bound, ref other_regular_to_src) in &scored[1..] {
         if sc < best_score {
             break;
         }
         let other_cand = &candidates[other_idx];
-        for src_idx in 0..paren_args.len() {
+        for (reg_idx, &src_idx) in best_regular_to_src.iter().enumerate() {
             let l1 = best_bound
-                .param_for_source_arg(src_idx)
+                .param_for_source_arg(reg_idx)
                 .and_then(|p| best_cand.params.get(p.0))
                 .and_then(|p| p.name.as_deref());
-            let l2 = other_bound
-                .param_for_source_arg(src_idx)
+            let l2 = other_regular_to_src
+                .iter()
+                .position(|&s| s == src_idx)
+                .and_then(|other_reg| other_bound.param_for_source_arg(other_reg))
                 .and_then(|p| other_cand.params.get(p.0))
                 .and_then(|p| p.name.as_deref());
             if l1 != l2 {
-                ambiguous_slots.insert(src_idx);
+                ambiguous_slots.insert(reg_idx);
             }
         }
     }
 
-    Some((best_cand, best_bound, ambiguous_slots))
+    Some((best_cand, best_bound, best_regular_to_src, ambiguous_slots))
 }

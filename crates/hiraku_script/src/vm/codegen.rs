@@ -546,6 +546,17 @@ fn emit_function(
                     value: register(*value),
                     index: *index,
                 },
+                MirInstruction::TupleIndex {
+                    dst,
+                    object,
+                    index,
+                    safe,
+                } => Instruction::TupleIndex {
+                    dst: register(*dst),
+                    object: register(*object),
+                    index: *index,
+                    safe: *safe,
+                },
                 MirInstruction::MakeVariant {
                     dst,
                     type_name,
@@ -819,7 +830,6 @@ fn constant(value: MirConstant, strings: &mut StringPoolBuilder) -> Constant {
         MirConstant::Int(value) => Constant::Int(value),
         MirConstant::UInt(value) => Constant::UInt(value),
         MirConstant::Duration(value) => Constant::Duration(value),
-        MirConstant::Percent(value) => Constant::Percent(value),
         MirConstant::String(value) => Constant::String(strings.intern(value)),
         MirConstant::Module(value) => Constant::Module(strings.intern(value)),
         MirConstant::Symbol(value) => Constant::Symbol(value),

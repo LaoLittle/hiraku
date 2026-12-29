@@ -167,13 +167,11 @@ impl<'a> TokenAdapter<'a> {
     }
 
     fn collect(mut self) -> Result<Vec<Token>, Vec<ParseError>> {
-        budget::admit_source(self.source, self.template_expressions)?;
+        budget::admit_source(self.source, false)?;
         let mut tokens: Vec<Token> = Vec::new();
         let mut errors = Vec::new();
 
-        for raw in
-            crate::lex::tokenize_with_template_expressions(self.source, self.template_expressions)
-        {
+        for raw in crate::lex::tokenize_with_template_expressions(self.source, false) {
             let start = self.offset;
             self.offset += raw.len as usize;
             let span = Span {
@@ -349,19 +347,58 @@ impl<'a> TokenAdapter<'a> {
                     }
                 },
                 RawToken::Literal {
-                    kind: LiteralKind::Float { .. },
+                    kind: LiteralKind::Float { base, empty_exponent },
                     suffix_start,
-                } => match lexeme[..suffix_start as usize].parse::<f64>() {
-                    Ok(value) => TokenKind::Number(value, NumberUnit::Scalar),
-                    Err(_) => {
-                        errors.push(ParseError {
-                            kind: ParseErrorKind::Syntax,
-                            message: "invalid numeric literal".to_string(),
-                            span,
+                } => {
+                    // Disambiguate chained tuple indexing (`t.0.1`) where the raw lexer
+                    // consumes `0.1` as a decimal float immediately following `.`.
+                    if matches!(tokens.last().map(|t| &t.kind), Some(TokenKind::Dot))
+                        && base == crate::lex::Base::Decimal
+                        && !empty_exponent
+                        && suffix_start as usize == lexeme.len()
+                        && let Some((lhs, rhs)) = lexeme.split_once('.')
+                        && !lhs.is_empty()
+                        && !rhs.is_empty()
+                        && lhs.bytes().all(|b| b.is_ascii_digit())
+                        && rhs.bytes().all(|b| b.is_ascii_digit())
+                        && let (Ok(first), Ok(second)) = (lhs.parse::<u64>(), rhs.parse::<u64>())
+                    {
+                        let dot_offset = start + lhs.len();
+                        tokens.push(Token {
+                            kind: TokenKind::Integer(first),
+                            span: Span {
+                                start,
+                                end: dot_offset,
+                            },
+                        });
+                        tokens.push(Token {
+                            kind: TokenKind::Dot,
+                            span: Span {
+                                start: dot_offset,
+                                end: dot_offset + 1,
+                            },
+                        });
+                        tokens.push(Token {
+                            kind: TokenKind::Integer(second),
+                            span: Span {
+                                start: dot_offset + 1,
+                                end: span.end,
+                            },
                         });
                         continue;
                     }
-                },
+                    match lexeme[..suffix_start as usize].parse::<f64>() {
+                        Ok(value) => TokenKind::Number(value, NumberUnit::Scalar),
+                        Err(_) => {
+                            errors.push(ParseError {
+                                kind: ParseErrorKind::Syntax,
+                                message: "invalid numeric literal".to_string(),
+                                span,
+                            });
+                            continue;
+                        }
+                    }
+                }
                 RawToken::Literal {
                     kind: LiteralKind::RawStr { terminated: true },
                     suffix_start,
@@ -378,24 +415,7 @@ impl<'a> TokenAdapter<'a> {
                         continue;
                     }
                     match decode_raw_string(self.source, span) {
-                        Ok(value) => {
-                            let value = if self.template_expressions {
-                                match desugar_raw_string_interpolations(&value) {
-                                    Ok(desugared) => desugared,
-                                    Err(message) => {
-                                        errors.push(ParseError {
-                                            kind: ParseErrorKind::Syntax,
-                                            message,
-                                            span,
-                                        });
-                                        continue;
-                                    }
-                                }
-                            } else {
-                                value
-                            };
-                            TokenKind::String(value)
-                        }
+                        Ok(value) => TokenKind::String(value),
                         Err(error) => {
                             errors.push(error);
                             continue;
@@ -422,11 +442,7 @@ impl<'a> TokenAdapter<'a> {
                         .strip_prefix(delimiter)
                         .and_then(|value| value.strip_suffix(delimiter))
                 }) {
-                    Some(inner) => match unescape_string(
-                        inner,
-                        self.template_expressions,
-                        lexeme.starts_with('\''),
-                    ) {
+                    Some(inner) => match unescape_string(inner, lexeme.starts_with('\'')) {
                         Ok(value) => TokenKind::String(value),
                         Err(message) => {
                             errors.push(ParseError {
@@ -652,77 +668,9 @@ fn unescape_format_text_segment(
     unescape_string_segment(&source[literal_start..], value, single_quotes)
 }
 
-fn unescape_string(
-    source: &str,
-    template_expressions: bool,
-    single_quotes: bool,
-) -> Result<String, String> {
-    if !template_expressions {
-        let mut value = String::new();
-        unescape_string_segment(source, &mut value, single_quotes)?;
-        return Ok(value);
-    }
+fn unescape_string(source: &str, single_quotes: bool) -> Result<String, String> {
     let mut value = String::new();
-    let bytes = source.as_bytes();
-    let mut literal_start = 0usize;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'\\' && i + 1 < bytes.len() {
-            if bytes[i + 1] == b'$' {
-                unescape_string_segment(&source[literal_start..i], &mut value, single_quotes)?;
-                if i + 2 < bytes.len() && bytes[i + 2] == b'{' {
-                    // Emit a literal `$` interpolation piece so downstream `${` scanning
-                    // yields a literal `${` without interpreting the following braces.
-                    value.push_str("${\"$\"}");
-                } else {
-                    value.push('$');
-                }
-                i += 2;
-                literal_start = i;
-                continue;
-            }
-            let next_len = source[i + 1..].chars().next().map_or(1, char::len_utf8);
-            i += 1 + next_len;
-            continue;
-        }
-        if bytes[i] == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
-            unescape_string_segment(&source[literal_start..i], &mut value, single_quotes)?;
-            let end = template_expression_end(source, i + 2)
-                .ok_or_else(|| "unterminated template expression".to_string())?;
-            value.push_str(&source[i..=end]);
-            i = end + 1;
-            literal_start = i;
-            continue;
-        }
-        let ch_len = source[i..].chars().next().map_or(1, char::len_utf8);
-        i += ch_len;
-    }
-    unescape_string_segment(&source[literal_start..], &mut value, single_quotes)?;
-    Ok(value)
-}
-
-fn desugar_raw_string_interpolations(source: &str) -> Result<String, String> {
-    if !source.contains("${") {
-        return Ok(source.to_owned());
-    }
-    let mut value = String::with_capacity(source.len());
-    let bytes = source.as_bytes();
-    let mut literal_start = 0usize;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
-            value.push_str(&source[literal_start..i]);
-            let end = template_expression_end(source, i + 2)
-                .ok_or_else(|| "unterminated template expression".to_string())?;
-            value.push_str(&source[i..=end]);
-            i = end + 1;
-            literal_start = i;
-            continue;
-        }
-        let ch_len = source[i..].chars().next().map_or(1, char::len_utf8);
-        i += ch_len;
-    }
-    value.push_str(&source[literal_start..]);
+    unescape_string_segment(source, &mut value, single_quotes)?;
     Ok(value)
 }
 
@@ -732,10 +680,6 @@ fn unescape_string_segment(
     single_quotes: bool,
 ) -> Result<(), String> {
     crate::lex::unescape_string_segment(source, value, single_quotes)
-}
-
-fn template_expression_end(source: &str, start: usize) -> Option<usize> {
-    crate::template::expression_end(&source[start..]).map(|end| start + end)
 }
 
 // Private operator-stack records carry summaries with their owned operands.
@@ -1092,7 +1036,7 @@ impl Parser {
                     span: name_span,
                 });
             }
-            let (arguments, end_span) = if self.at(TokenKind::LParen) {
+            let (arguments, parameters, end_span) = if self.at(TokenKind::LParen) {
                 let lparen_span = self.current().span;
                 if lparen_span.start != name_span.end {
                     self.errors.push(ParseError {
@@ -1102,10 +1046,15 @@ impl Parser {
                         span: lparen_span,
                     });
                 }
-                let args = self.parse_arguments();
-                (args, self.previous().span)
+                if name == "context" {
+                    let (params, end) = self.parse_context_parameters();
+                    (Vec::new(), params, end)
+                } else {
+                    let args = self.parse_arguments();
+                    (args, Vec::new(), self.previous().span)
+                }
             } else {
-                (Vec::new(), name_span)
+                (Vec::new(), Vec::new(), name_span)
             };
             self.charge_syntax(1);
             self.leave_syntax();
@@ -1113,6 +1062,7 @@ impl Parser {
                 name,
                 name_span,
                 arguments,
+                parameters,
                 span: Span::join(&start, &end_span),
             });
             if allow_semicolons {
@@ -1124,13 +1074,85 @@ impl Parser {
         attributes
     }
 
+    fn parse_context_parameters(&mut self) -> (Vec<FunctionParameter>, Span) {
+        self.expect(TokenKind::LParen, "expected `(` after `@:context`");
+        let mut parameters = Vec::new();
+        self.skip_newlines();
+        while !self.at(TokenKind::RParen) && !self.at(TokenKind::Eof) {
+            if !self.enter_syntax(1, 0) {
+                break;
+            }
+            self.charge_syntax(1);
+            let parameter_start = self.current().span;
+            let name = match self.advance().kind {
+                TokenKind::Ident(parameter) => parameter,
+                _ => {
+                    self.error_here("expected context parameter name");
+                    "<error>".to_string()
+                }
+            };
+            if name == "self" {
+                self.errors.push(ParseError {
+                    kind: ParseErrorKind::Syntax,
+                    message: "`self` cannot be declared in `@:context(...)`".into(),
+                    span: parameter_start,
+                });
+            }
+            self.expect(
+                TokenKind::Colon,
+                "context parameters require an explicit `: Type` annotation",
+            );
+            let ty = self.parse_type();
+            if self.at(TokenKind::Equal) {
+                self.advance();
+                let _ = self.parse_expression();
+                self.errors.push(ParseError {
+                    kind: ParseErrorKind::Syntax,
+                    message: "context parameters cannot declare default values".into(),
+                    span: Span::join(&parameter_start, &self.previous().span),
+                });
+            }
+            let end = ty.span;
+            self.leave_syntax();
+            parameters.push(FunctionParameter {
+                attributes: Vec::new(),
+                name,
+                ty: Some(ty),
+                default: None,
+                span: Span::join(&parameter_start, &end),
+            });
+            self.skip_newlines();
+            if self.at(TokenKind::Comma) {
+                self.advance();
+                self.skip_newlines();
+            } else {
+                break;
+            }
+        }
+        let end = self
+            .expect(TokenKind::RParen, "expected `)` after `@:context` parameters")
+            .span;
+        (parameters, end)
+    }
+
     fn parse_attributed_statement(&mut self) -> Stmt {
         let attributes = self.parse_attribute_list(true);
 
         let mut statement = self.parse_statement();
         match &mut statement {
-            Stmt::Function { attributes: target, .. }
-            | Stmt::Struct { attributes: target, .. }
+            Stmt::Function {
+                attributes: target,
+                context_parameters,
+                ..
+            } => {
+                for attr in &attributes {
+                    if attr.name == "context" {
+                        context_parameters.extend(attr.parameters.iter().cloned());
+                    }
+                }
+                *target = attributes;
+            }
+            Stmt::Struct { attributes: target, .. }
             | Stmt::Enum { attributes: target, .. } => *target = attributes,
             _ => self.errors.push(ParseError {
                 kind: ParseErrorKind::Syntax,
@@ -1260,6 +1282,7 @@ impl Parser {
             bounds,
             auto_bounds: Vec::new(),
             witnesses: Vec::new(),
+            context_parameters: Vec::new(),
             parameters,
             return_type,
             body,
@@ -2080,6 +2103,25 @@ impl Parser {
             let span = Span::join(&start.span, &value.span);
             return Stmt::LetDestructure { names, value, span };
         }
+        if self.at(TokenKind::LParen) {
+            let pattern = self.parse_tuple_pattern();
+            let type_annotation = if self.at(TokenKind::Colon) {
+                self.advance();
+                Some(self.parse_type())
+            } else {
+                None
+            };
+            self.expect(TokenKind::Equal, "expected `=` after tuple destructuring pattern");
+            let value = self.parse_expression();
+            let span = Span::join(&start.span, &value.span);
+            return Stmt::LetTuple {
+                mutable,
+                pattern,
+                type_annotation,
+                value,
+                span,
+            };
+        }
         let name = match self.advance().kind {
             TokenKind::Ident(name) => name,
             _ => {
@@ -2102,6 +2144,95 @@ impl Parser {
             type_annotation,
             value,
             span,
+        }
+    }
+
+    fn parse_tuple_pattern(&mut self) -> TuplePattern {
+        if !self.enter_syntax(1, 1) {
+            return TuplePattern::Wildcard(self.current().span);
+        }
+        let result = self.parse_tuple_pattern_inner();
+        self.leave_syntax();
+        result
+    }
+
+    fn parse_tuple_pattern_inner(&mut self) -> TuplePattern {
+        if self.at(TokenKind::LParen) {
+            let start = self.advance().span.start;
+            self.skip_newlines();
+            if self.at(TokenKind::RParen) {
+                let end = self.advance().span.end;
+                return TuplePattern::Unit(Span { start, end });
+            }
+            let mut elements = Vec::new();
+            let mut has_comma = false;
+            while !self.at(TokenKind::RParen) && !self.at(TokenKind::Eof) {
+                elements.push(self.parse_tuple_pattern());
+                self.skip_newlines();
+                if self.at(TokenKind::Comma) {
+                    has_comma = true;
+                    self.advance();
+                    self.skip_newlines();
+                    if self.at(TokenKind::RParen) {
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            }
+            let end = self
+                .expect(TokenKind::RParen, "expected `)` after tuple pattern")
+                .span
+                .end;
+            if elements.len() == 1 && !has_comma {
+                return elements.pop().expect("single parenthesized pattern");
+            }
+            return TuplePattern::Tuple {
+                elements,
+                span: Span { start, end },
+            };
+        }
+        let mut pat_mutable = false;
+        let mut pat_start = self.current().span.start;
+        if matches!(&self.current().kind, TokenKind::Ident(name) if name == "var") {
+            pat_start = self.advance().span.start;
+            pat_mutable = true;
+        }
+        let token = self.advance();
+        match token.kind {
+            TokenKind::Ident(name) if name == "_" => {
+                if pat_mutable {
+                    self.errors.push(ParseError {
+                        kind: ParseErrorKind::Syntax,
+                        message: "cannot mark wildcard `_` as `var`".to_string(),
+                        span: Span {
+                            start: pat_start,
+                            end: token.span.end,
+                        },
+                    });
+                }
+                TuplePattern::Wildcard(token.span)
+            }
+            TokenKind::Ident(name) => TuplePattern::Ident {
+                name,
+                mutable: pat_mutable,
+                span: if pat_mutable {
+                    Span {
+                        start: pat_start,
+                        end: token.span.end,
+                    }
+                } else {
+                    token.span
+                },
+            },
+            _ => {
+                self.errors.push(ParseError {
+                    kind: ParseErrorKind::Syntax,
+                    message: "expected variable name, `_`, or tuple pattern".to_string(),
+                    span: token.span,
+                });
+                TuplePattern::Wildcard(token.span)
+            }
         }
     }
 
@@ -2759,7 +2890,7 @@ impl Parser {
                 }
                 return Some(Postfix::Record);
             }
-            if matches!(self.peek().kind, TokenKind::Ident(_)) {
+            if matches!(self.peek().kind, TokenKind::Ident(_) | TokenKind::Integer(_)) {
                 if let Some(keyword) = bare_conditional {
                     self.error_here(&format!(
                         "wrap `{keyword}` in parentheses before member access, e.g. `({keyword} ...).member`"
@@ -2879,29 +3010,64 @@ impl Parser {
             self.advance();
         }
         self.charge_syntax(1);
-        let name = match self.advance().kind {
-            TokenKind::Ident(name) => name,
-            _ => {
-                self.error_here("expected member name after `?.`");
-                "<error>".into()
-            }
-        };
-        let span = Span::join(&expression.span, &self.previous().span);
+        let token = self.advance();
+        let span = Span::join(&expression.span, &token.span);
         if !self.wrap_syntax(1) {
             return expression;
         }
-        let kind = if safe {
-            ExprKind::SafeMember {
-                object: Box::new(expression),
-                name,
+        match token.kind {
+            TokenKind::Ident(name) => {
+                let kind = if safe {
+                    ExprKind::SafeMember {
+                        object: Box::new(expression),
+                        name,
+                    }
+                } else {
+                    ExprKind::Member {
+                        object: Box::new(expression),
+                        name,
+                    }
+                };
+                Expr { kind, span }
             }
-        } else {
-            ExprKind::Member {
-                object: Box::new(expression),
-                name,
+            TokenKind::Integer(index) => {
+                let Ok(index) = u32::try_from(index) else {
+                    self.errors.push(ParseError {
+                        kind: ParseErrorKind::Syntax,
+                        message: format!("tuple index `{index}` is out of range"),
+                        span: token.span,
+                    });
+                    return expression;
+                };
+                Expr {
+                    kind: ExprKind::TupleIndex {
+                        object: Box::new(expression),
+                        index,
+                        safe,
+                    },
+                    span,
+                }
             }
-        };
-        Expr { kind, span }
+            _ => {
+                self.error_here(if safe {
+                    "expected member name or tuple index after `?.`"
+                } else {
+                    "expected member name or tuple index after `.`"
+                });
+                let kind = if safe {
+                    ExprKind::SafeMember {
+                        object: Box::new(expression),
+                        name: "<error>".into(),
+                    }
+                } else {
+                    ExprKind::Member {
+                        object: Box::new(expression),
+                        name: "<error>".into(),
+                    }
+                };
+                Expr { kind, span }
+            }
+        }
     }
 
     fn parse_cast(&mut self, expression: Expr) -> Expr {
@@ -3135,7 +3301,7 @@ impl Parser {
             TokenKind::Number(value, unit) => ExprKind::Number { value, unit },
             TokenKind::String(value) => ExprKind::String {
                 env: crate::template::env_references(&value, token.span),
-                interpolations: self.parse_interpolations(&value, token.span),
+                interpolations: Vec::new(),
                 value,
             },
             TokenKind::FormatString(value, specs) => {

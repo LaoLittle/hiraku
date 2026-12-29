@@ -32,6 +32,7 @@ pub(super) struct CallableSig {
     pub short_name: String,
     pub type_params: Vec<String>,
     pub params: Vec<ParamInfo>,
+    pub context_params: BTreeMap<String, InferredType>,
     pub return_type: InferredType,
     pub shape: CallShapeSignature,
     pub doc: Option<String>,
@@ -368,6 +369,7 @@ impl TypeCatalog {
                     exported,
                     name,
                     type_parameters,
+                    context_parameters,
                     parameters,
                     return_type,
                     span,
@@ -383,6 +385,7 @@ impl TypeCatalog {
                         qname,
                         name.clone(),
                         type_parameters,
+                        context_parameters,
                         parameters,
                         return_type.as_ref(),
                         None,
@@ -468,6 +471,7 @@ impl TypeCatalog {
                                 exported,
                                 name,
                                 type_parameters,
+                                context_parameters,
                                 parameters,
                                 return_type,
                                 span,
@@ -482,6 +486,7 @@ impl TypeCatalog {
                                     qname,
                                     name.clone(),
                                     type_parameters,
+                                    context_parameters,
                                     parameters,
                                     return_type.as_ref(),
                                     Some(&self_ty),
@@ -540,6 +545,7 @@ impl TypeCatalog {
         qualified_name: String,
         short_name: String,
         type_parameters: &[String],
+        context_parameters: &[FunctionParameter],
         parameters: &[FunctionParameter],
         return_type: Option<&TypeExpr>,
         self_type: Option<&InferredType>,
@@ -548,6 +554,15 @@ impl TypeCatalog {
         let mut params = Vec::new();
         let mut shape_params = Vec::new();
         let mut has_real_param_names = false;
+        let mut context_params = BTreeMap::new();
+
+        for cp in context_parameters {
+            let pty = cp
+                .ty
+                .as_ref()
+                .map_or(InferredType::Any, |t| from_type_expr(t, self_type, &self.aliases, 0));
+            context_params.insert(cp.name.clone(), pty);
+        }
 
         for p in parameters {
             if p.name == "self" {
@@ -592,6 +607,7 @@ impl TypeCatalog {
             short_name,
             type_params: type_parameters.to_vec(),
             params,
+            context_params,
             return_type: ret,
             shape: CallShapeSignature {
                 params: shape_params,
@@ -920,6 +936,7 @@ fn parse_callable_from_detail(
         short_name,
         type_params,
         params,
+        context_params: BTreeMap::new(),
         return_type,
         shape: CallShapeSignature {
             params: shape_params,
@@ -1103,6 +1120,7 @@ fn synthetic_single_arg_ctor(name: &str, return_type_name: &str) -> CallableSig 
             ty: pty,
             ty_display,
         }],
+        context_params: BTreeMap::new(),
         return_type: InferredType::named(return_type_name, Vec::new()),
         shape: CallShapeSignature {
             params: vec![CallParamSpec {
@@ -1151,6 +1169,7 @@ fn make_intrinsic_sig(
         short_name: method.to_string(),
         type_params: type_params.into_iter().map(str::to_string).collect(),
         params: p_infos,
+        context_params: BTreeMap::new(),
         return_type: ret,
         shape: CallShapeSignature {
             params: s_params,

@@ -122,6 +122,11 @@ impl Walker<'_> {
                 self.expr(value);
                 self.bind(name);
             }
+            Stmt::LetTuple { pattern, type_annotation, value, .. } => {
+                if let Some(ty) = type_annotation { self.ty(ty); }
+                self.expr(value);
+                pattern.for_each_binding(|name, _, _| self.bind(name));
+            }
             Stmt::LetDestructure { names, value, .. } => {
                 self.expr(value);
                 for (name, _) in names {
@@ -132,9 +137,10 @@ impl Walker<'_> {
                 if let Some(ty) = type_annotation { self.ty(ty); }
                 if let Some(value) = value { self.expr(value); }
             }
-            Stmt::Function { parameters, type_parameters, bounds, return_type, body, .. } => {
+            Stmt::Function { context_parameters, parameters, type_parameters, bounds, return_type, body, .. } => {
                 self.scopes.push(type_parameters.iter().cloned().collect());
                 for bound in bounds { self.ty(&bound.protocol); }
+                self.parameters(context_parameters);
                 self.parameters(parameters);
                 if let Some(ty) = return_type { self.ty(ty); }
                 self.block(body);
@@ -266,6 +272,7 @@ impl Walker<'_> {
                     self.expr(object);
                 }
             }
+            ExprKind::TupleIndex { object, .. } => self.expr(object),
             ExprKind::Symbol(name) => insert(&mut self.facts.members, name),
             ExprKind::String { interpolations, env, .. } => {
                 for reference in env { self.expr(&reference.value); }
@@ -360,7 +367,7 @@ impl Walker<'_> {
             return;
         }
         let literal = value.and_then(|expr| match &expr.kind {
-            ExprKind::String { value: text, .. } if !text.contains("${") => Some(text.clone()),
+            ExprKind::String { value: text, interpolations, .. } if interpolations.is_empty() => Some(text.clone()),
             _ => None,
         });
         self.facts.calls.insert((name.to_owned(), literal));

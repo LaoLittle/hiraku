@@ -520,7 +520,7 @@ impl LanguageService {
             .unwrap_or(&[])
     }
 
-    /// Returns the enclosing string literal span and `${...}` span if `byte_offset` is inside a
+    /// Returns the enclosing format string literal span and `{...}` span if `byte_offset` is inside a
     /// string interpolation expression in `uri`.
     pub fn interpolation_at(
         &self,
@@ -2121,9 +2121,9 @@ helper()
         // 6. Builtin protocol `Callable` in `builtin://core.hks`: Go-to-Definition on `type Output = String` jumps into `builtin://core.hks`!
         let callable_src = concat!(
             "struct Builder {}\n",
-            "extend Builder: Callable<() -> Unit> {\n",
+            "extend Builder: Callable<(() -> Unit,)> {\n",
             "    type Output = String\n",
-            "    fn call(self, body: () -> Unit) -> Self.Output { \"ok\" }\n",
+            "    fn call(self, args: (() -> Unit,)) -> Self.Output { \"ok\" }\n",
             "}\n",
         );
         svc.update_for_editor(
@@ -2140,6 +2140,144 @@ helper()
         assert_eq!(def_core.path, "builtin://core.hks");
         let core_src = svc.builtin_source("builtin://core.hks").unwrap();
         assert_eq!(&core_src[def_core.span.range()], "Output");
+    }
+
+    #[test]
+    fn context_parameters_support_completion_hover_navigation_and_inlay_hints() {
+        let mut svc = LanguageService::new();
+        let src = concat!(
+            "struct Theme { name: String }\n",
+            "struct Locale { lang: String }\n",
+            "@:context(theme: Theme, locale: Locale)\n",
+            "fn formatLabel(text: String) -> String {\n",
+            "    let t = theme.name\n",
+            "    let l = locale.lang\n",
+            "    f\"[{t}/{l}] {text}\"\n",
+            "}\n",
+            "fn demo(dark: Theme, en: Locale, ja: Locale) {\n",
+            "    let out = withContext(dark) {\n",
+            "        withContext(en) {\n",
+            "            formatLabel(\"hi\", locale: ja)\n",
+            "        }\n",
+            "    }\n",
+            "}\n",
+        );
+        let snap = svc.open_or_update("scripts/ctx.hks", DocumentKind::Hks, src);
+        assert!(snap.diagnostics.is_empty(), "{:?}", snap.diagnostics);
+
+        // 1. Hover on `@:context` parameter inside function body and at declaration site
+        let theme_use = src.find("theme.name").unwrap();
+        let theme_hover = svc
+            .hover("scripts/ctx.hks", theme_use + 1)
+            .expect("hover on context param in body");
+        assert!(
+            theme_hover.signature.contains("theme: Theme"),
+            "{theme_hover:?}"
+        );
+        let theme_decl = src.find("theme: Theme").unwrap();
+        let decl_hover = svc
+            .hover("scripts/ctx.hks", theme_decl + 1)
+            .expect("hover on context param declaration");
+        assert!(
+            decl_hover.signature.contains("theme: Theme"),
+            "{decl_hover:?}"
+        );
+
+        // 2. Hover on explicit named override label `locale:` at call site
+        let override_label = src.find("locale: ja").unwrap();
+        let label_hover = svc
+            .hover("scripts/ctx.hks", override_label + 1)
+            .expect("hover on explicit context override label");
+        assert!(
+            label_hover.signature.contains("locale: Locale"),
+            "{label_hover:?}"
+        );
+
+        // 3. Go-to-Definition and Find-References on `@:context` parameter
+        let def = svc
+            .goto_definition("scripts/ctx.hks", theme_use + 1)
+            .expect("goto-def on context param");
+        assert_eq!(def.span.start, theme_decl);
+        assert_eq!(&src[def.span.range()], "theme");
+        let refs = svc.find_references("scripts/ctx.hks", theme_decl + 1);
+        assert!(
+            refs.iter().any(|r| r.span.start == theme_use),
+            "expected usage of `theme` in references: {refs:?}"
+        );
+
+        // 4. Member completion on `@:context` parameter (clean file + mid-typing unfinished file)
+        let name_cur = theme_use + "theme.na".len();
+        let member_items = svc.complete("scripts/ctx.hks", name_cur);
+        assert!(
+            member_items.iter().any(|i| i.label == "name"),
+            "expected `name` field completion on context param: {member_items:?}"
+        );
+
+        let unfinished = concat!(
+            "struct Theme { name: String }\n",
+            "@:context(theme: Theme)\n",
+            "fn panel() {\n",
+            "    theme.\n",
+            "}\n",
+        );
+        svc.open_or_update("scripts/ctx_typing.hks", DocumentKind::Hks, unfinished);
+        let dot_cur = unfinished.find("theme.").unwrap() + "theme.".len();
+        let typing_items = svc.complete("scripts/ctx_typing.hks", dot_cur);
+        assert!(
+            typing_items.iter().any(|i| i.label == "name"),
+            "expected `name` completion mid-typing on context param: {typing_items:?}"
+        );
+
+        // 5. `@:context` attribute completion & explicit call-site override label completion
+        let attr_src = "@:con\nfn f() {}\n";
+        svc.open_or_update("scripts/ctx_attr.hks", DocumentKind::Hks, attr_src);
+        let attr_items = svc.complete("scripts/ctx_attr.hks", "@:con".len());
+        assert!(
+            attr_items.iter().any(|i| i.label == "context"),
+            "expected `@:context` completion: {attr_items:?}"
+        );
+
+        let call_src = concat!(
+            "struct Locale { lang: String }\n",
+            "@:context(locale: Locale)\n",
+            "fn greet(msg: String) -> String { msg }\n",
+            "fn run() {\n",
+            "    greet(\"hi\", loc)\n",
+            "}\n",
+        );
+        svc.open_or_update("scripts/ctx_call.hks", DocumentKind::Hks, call_src);
+        let loc_cur = call_src.find("loc)").unwrap() + 3;
+        let call_items = svc.complete("scripts/ctx_call.hks", loc_cur);
+        assert!(
+            call_items.iter().any(|i| i.label == "locale:"),
+            "expected `locale:` override label completion: {call_items:?}"
+        );
+
+        // 6. Inlay hints inside `@:context` function AND `withContext` return type
+        let type_hints: Vec<(&str, &str)> = snap
+            .inlay_hints
+            .iter()
+            .filter(|h| h.kind == crate::InlayHintKind::Type)
+            .map(|h| {
+                let ident = src[..h.offset]
+                    .rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                    .next()
+                    .unwrap_or("");
+                (ident, h.label.as_str())
+            })
+            .collect();
+        assert!(
+            type_hints.contains(&("t", ": String")),
+            "expected `: String` hint for `let t = theme.name`, got: {type_hints:?}"
+        );
+        assert!(
+            type_hints.contains(&("l", ": String")),
+            "expected `: String` hint for `let l = locale.lang`, got: {type_hints:?}"
+        );
+        assert!(
+            type_hints.contains(&("out", ": String")),
+            "expected `: String` hint for `let out = withContext(...) {{ ... }}`, got: {type_hints:?}"
+        );
     }
 
     #[test]
@@ -2249,5 +2387,236 @@ helper()
         assert!(svc.rename("scripts/combat.hks", when_is_off, "is").is_none());
         let is_kw_off = combat_src.find("is Shield").unwrap() + 1;
         assert!(svc.rename("scripts/combat.hks", is_kw_off, "Foo").is_none());
+    }
+
+    #[test]
+    fn context_parameter_override_labels_support_definition_references_and_cross_module_rename() {
+        let mut svc = LanguageService::new();
+        let lib_src = concat!(
+            "@:context(theme: Int)\n",
+            "global fn current() -> Int {\n",
+            "    theme\n",
+            "}\n",
+            "@:context(theme: Int)\n",
+            "fn unrelated() -> Int {\n",
+            "    theme\n",
+            "}\n",
+            "struct Panel {}\n",
+            "extend Panel {\n",
+            "    @:context(theme: Int)\n",
+            "    fn render(self) -> Int { theme }\n",
+            "}\n",
+            "fn localDemo() {\n",
+            "    let theme = 99\n",
+            "    let a = current(theme: theme)\n",
+            "    let b = unrelated(theme: 2)\n",
+            "    let p = Panel.{}\n",
+            "    let c = p.render(theme: 3)\n",
+            "}\n",
+        );
+        let main_src = concat!(
+            "let .{ current } = @theme_lib\n",
+            "let lib = @theme_lib\n",
+            "fn caller() {\n",
+            "    let x = current(theme: 1)\n",
+            "    let y = @theme_lib.current(theme: 2)\n",
+            "    let z = lib.current(theme: 3)\n",
+            "}\n",
+        );
+        svc.update_for_editor(
+            "scripts/theme_lib.hks",
+            DocumentKind::Hks,
+            Some("theme_lib"),
+            lib_src,
+        );
+        svc.update_for_editor(
+            "scripts/theme_main.hks",
+            DocumentKind::Hks,
+            Some("theme_main"),
+            main_src,
+        );
+
+        let decl_span_start = lib_src.find("theme: Int").unwrap();
+        let body_use_start = lib_src.find("    theme\n").unwrap() + 4;
+        let local_label_start = lib_src.find("current(theme: theme)").unwrap() + "current(".len();
+        let local_val_start =
+            lib_src.find("current(theme: theme)").unwrap() + "current(theme: ".len();
+        let main_label_1 = main_src.find("current(theme: 1)").unwrap() + "current(".len();
+        let main_label_2 =
+            main_src.find("@theme_lib.current(theme: 2)").unwrap() + "@theme_lib.current(".len();
+        let main_label_3 = main_src.find("lib.current(theme: 3)").unwrap() + "lib.current(".len();
+
+        // 1. Go-to-definition from local & imported override labels jumps to `@:context(theme: Int)`.
+        for (path, offset) in [
+            ("scripts/theme_lib.hks", local_label_start + 1),
+            ("scripts/theme_main.hks", main_label_1 + 1),
+            ("scripts/theme_main.hks", main_label_2 + 1),
+            ("scripts/theme_main.hks", main_label_3 + 1),
+        ] {
+            let def = svc
+                .goto_definition(path, offset)
+                .unwrap_or_else(|| panic!("expected goto_definition from {path}:{offset}"));
+            assert_eq!(def.path, "scripts/theme_lib.hks");
+            assert_eq!(def.span.start, decl_span_start);
+            assert_eq!(&lib_src[def.span.range()], "theme");
+        }
+
+        // 2. Rename `theme` -> `color` from declaration updates declaration, body use, local label,
+        //    and all 3 cross-module call labels, WITHOUT touching `unrelated`, `Panel.render`, or `let theme = 99`.
+        let edits_from_decl = svc
+            .rename("scripts/theme_lib.hks", decl_span_start + 1, "color")
+            .expect("rename context param from decl");
+        let lib_starts: Vec<usize> = edits_from_decl["scripts/theme_lib.hks"]
+            .iter()
+            .map(|e| e.span.start)
+            .collect();
+        let main_starts: Vec<usize> = edits_from_decl["scripts/theme_main.hks"]
+            .iter()
+            .map(|e| e.span.start)
+            .collect();
+        assert_eq!(
+            lib_starts,
+            vec![decl_span_start, body_use_start, local_label_start],
+            "unexpected lib edits: {edits_from_decl:?}"
+        );
+        assert_eq!(
+            main_starts,
+            vec![main_label_1, main_label_2, main_label_3],
+            "unexpected main edits: {edits_from_decl:?}"
+        );
+        assert!(!lib_starts.contains(&local_val_start));
+
+        // 3. Renaming from an imported call-site override label produces the exact same edits!
+        let edits_from_label = svc
+            .rename("scripts/theme_main.hks", main_label_1 + 1, "color")
+            .expect("rename context param from imported call-site label");
+        assert_eq!(edits_from_label, edits_from_decl);
+
+        // 4. Renaming caller's local `let theme = 99` must NOT rename the override label `theme:`!
+        let local_let_start = lib_src.find("let theme = 99").unwrap() + 4;
+        let local_var_edits = svc
+            .rename("scripts/theme_lib.hks", local_let_start + 1, "val")
+            .expect("rename local variable `theme`");
+        assert_eq!(local_var_edits.len(), 1);
+        let local_var_starts: Vec<usize> = local_var_edits["scripts/theme_lib.hks"]
+            .iter()
+            .map(|e| e.span.start)
+            .collect();
+        assert_eq!(local_var_starts, vec![local_let_start, local_val_start]);
+
+        // 5. Extension method `@:context` override label (`p.render(theme: 3)`) resolves and renames too!
+        let render_decl = lib_src.rfind("theme: Int").unwrap();
+        let render_label = lib_src.find("p.render(theme: 3)").unwrap() + "p.render(".len();
+        let render_def = svc
+            .goto_definition("scripts/theme_lib.hks", render_label + 1)
+            .expect("goto-def on extend method context override label");
+        assert_eq!(render_def.span.start, render_decl);
+        let render_edits = svc
+            .rename("scripts/theme_lib.hks", render_decl + 1, "palette")
+            .expect("rename extend method context param");
+        let render_starts: Vec<usize> = render_edits["scripts/theme_lib.hks"]
+            .iter()
+            .map(|e| e.span.start)
+            .collect();
+        assert!(render_starts.contains(&render_decl));
+        assert!(render_starts.contains(&render_label));
+        assert!(!render_starts.contains(&decl_span_start));
+    }
+
+    #[test]
+    fn tuple_destructuring_preserves_member_completion_and_identifier_only_navigation() {
+        let mut svc = LanguageService::new();
+
+        // P2-04: annotated tuple, unannotated tuple literal, tuple-returning call, nested tuple, and bare dot.
+        let header = concat!(
+            "struct Player { name: String, hp: Int }\n",
+            "fn makePair() -> (Player, Int) { (Player.{ name: \"Ada\", hp: 10 }, 1) }\n",
+        );
+        for (idx, body) in [
+            "let (player, _): (Player, Int) = (Player.{ name: \"Alice\", hp: 5 }, 1)\nplayer.na",
+            "let (player, _) = (Player.{ name: \"Alice\", hp: 5 }, 1)\nplayer.na",
+            "let (player, _) = makePair()\nplayer.na",
+            "let ((player, _), score): ((Player, String), Int) = ((Player.{ name: \"A\", hp: 1 }, \"x\"), 1)\nplayer.na",
+            "let (player, _): (Player, Int) = makePair()\nplayer.",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let src = format!("{header}{body}");
+            let path = format!("scripts/tuple_comp_{idx}.hks");
+            svc.open_or_update(&path, DocumentKind::Hks, &src);
+            let items = svc.complete(&path, src.len());
+            assert!(
+                items.iter().any(|i| i.label == "name"),
+                "case {idx} lost Player member completion: {items:?}"
+            );
+            if body.ends_with("player.") {
+                assert!(
+                    items.iter().any(|i| i.label == "hp"),
+                    "case {idx} missing `hp` on bare dot: {items:?}"
+                );
+            }
+        }
+
+        // Token-fallback member completion when an unrelated syntax error prevents AST construction.
+        let broken_src = concat!(
+            "struct Player { name: String, hp: Int }\n",
+            "fn demo() {\n",
+            "    let (player, _): (Player, Int) = (Player.{ name: \"Alice\", hp: 5 }, 1)\n",
+            "    let bad = (\n",
+            "    player.\n",
+            "}\n",
+        );
+        svc.open_or_update("scripts/tuple_broken.hks", DocumentKind::Hks, broken_src);
+        let broken_cursor = broken_src.find("player.").unwrap() + "player.".len();
+        let broken_items = svc.complete("scripts/tuple_broken.hks", broken_cursor);
+        assert!(
+            broken_items.iter().any(|i| i.label == "name"),
+            "token fallback lost Player member completion: {broken_items:?}"
+        );
+
+        // P2-05: Go-to-definition, references, and rename on `let (var x, y) = (1, 2); x += y`
+        // must target only `x`, never `var x`.
+        let nav_src = concat!(
+            "let (var x, y) = (1, 2)\n",
+            "x += y\n",
+            "fn inner() {\n",
+            "    let (var a, b) = (3, 4)\n",
+            "    a += b\n",
+            "}\n",
+        );
+        svc.open_or_update("scripts/tuple_nav.hks", DocumentKind::Hks, nav_src);
+
+        for (decl_needle, use_needle, ident) in [
+            ("var x", "x += y", "x"),
+            ("var a", "a += b", "a"),
+        ] {
+            let decl_ident_start = nav_src.find(decl_needle).unwrap() + "var ".len();
+            let use_start = nav_src.find(use_needle).unwrap();
+
+            let def = svc
+                .goto_definition("scripts/tuple_nav.hks", use_start)
+                .unwrap_or_else(|| panic!("expected goto_definition for {ident}"));
+            assert_eq!(def.span.start, decl_ident_start);
+            assert_eq!(&nav_src[def.span.range()], ident);
+
+            // Invoking goto_definition on the declaration identifier itself must NOT self-navigate.
+            assert!(
+                svc.goto_definition("scripts/tuple_nav.hks", decl_ident_start)
+                    .is_none(),
+                "declaration `{ident}` must not self-navigate"
+            );
+
+            // Rename replaces only the identifier span, preserving `var `.
+            let edits = svc
+                .rename("scripts/tuple_nav.hks", use_start, "renamed")
+                .expect("rename mutable tuple binding");
+            let file_edits = &edits["scripts/tuple_nav.hks"];
+            let spans: Vec<(usize, &str)> = file_edits
+                .iter()
+                .map(|e| (e.span.start, &nav_src[e.span.range()]))
+                .collect();
+            assert_eq!(spans, vec![(decl_ident_start, ident), (use_start, ident)]);
+        }
     }
 }

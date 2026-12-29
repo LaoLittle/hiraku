@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 
 pub(crate) struct TypeContext<'budget> {
     pub(crate) aliases: BTreeMap<String, TypeExpr>,
+    pub(crate) protocol_params: BTreeMap<String, TypeExpr>,
     pub(crate) associated: BTreeMap<String, TypeExpr>,
     pub(crate) owner: TypeExpr,
     pub(crate) protocol: Option<TypeExpr>,
@@ -78,6 +79,7 @@ impl<'budget> TypeContext<'budget> {
     pub(crate) fn new(owner: &TypeExpr, protocol: Option<&TypeExpr>, work: &'budget std::cell::Cell<usize>) -> Result<Self, LoweringError> {
         let mut context = Self {
             aliases: BTreeMap::new(),
+            protocol_params: BTreeMap::new(),
             associated: BTreeMap::new(),
             owner: TypeExpr { kind: TypeExprKind::Unit, span: owner.span },
             protocol: None,
@@ -108,7 +110,7 @@ impl<'budget> TypeContext<'budget> {
     }
 
     pub(crate) fn resolve(&self, ty: &TypeExpr, errors: &mut Vec<LoweringError>) -> TypeExpr {
-        self.normalize(ty, &mut Vec::new(), errors, false)
+        self.normalize(ty, &mut Vec::new(), errors, false, true)
     }
 
     fn normalize(
@@ -117,6 +119,7 @@ impl<'budget> TypeContext<'budget> {
         active: &mut Vec<String>,
         errors: &mut Vec<LoweringError>,
         keep_view: bool,
+        substitute_protocol_params: bool,
     ) -> TypeExpr {
         if self.depth.get() >= crate::limits::MAX_SYNTAX_DEPTH
             || !self.charge_type(ty, self.depth.get())
@@ -125,7 +128,7 @@ impl<'budget> TypeContext<'budget> {
             return TypeExpr { kind: TypeExprKind::Unit, span: ty.span };
         }
         self.depth.set(self.depth.get() + 1);
-        let result = self.normalize_inner(ty, active, errors, keep_view);
+        let result = self.normalize_inner(ty, active, errors, keep_view, substitute_protocol_params);
         self.depth.set(self.depth.get() - 1);
         result
     }
@@ -188,8 +191,22 @@ impl<'budget> TypeContext<'budget> {
         active: &mut Vec<String>,
         errors: &mut Vec<LoweringError>,
         keep_view: bool,
+        substitute_protocol_params: bool,
     ) -> TypeExpr {
         if let TypeExprKind::Named(name) = &ty.kind {
+            if substitute_protocol_params
+                && let Some(replacement) = self.protocol_params.get(name)
+            {
+                if !self.charge_type(replacement, self.depth.get()) {
+                    errors.push(LoweringError { message: "compiler type normalization budget exceeded".into(), span: ty.span });
+                    return TypeExpr { kind: TypeExprKind::Unit, span: ty.span };
+                }
+                let result = self.normalize(replacement, active, errors, keep_view, false);
+                return TypeExpr {
+                    span: ty.span,
+                    ..result
+                };
+            }
             if let Some(replacement) = self.aliases.get(name)
                 && !self.charge_type(replacement, self.depth.get())
             {
@@ -212,7 +229,7 @@ impl<'budget> TypeContext<'budget> {
                     return ty.clone();
                 }
                 active.push(key);
-                let result = self.normalize(&replacement, active, errors, keep_view);
+                let result = self.normalize(&replacement, active, errors, keep_view, substitute_protocol_params);
                 active.pop();
                 return TypeExpr {
                     span: ty.span,
@@ -223,7 +240,7 @@ impl<'budget> TypeContext<'budget> {
         let mut result = ty.clone();
         match &mut result.kind {
             TypeExprKind::Member { object, name } => {
-                let view = self.normalize(object, active, errors, true);
+                let view = self.normalize(object, active, errors, true, substitute_protocol_params);
                 if let TypeExprKind::Qualified { owner, protocol } = &view.kind {
                     // The qualification is retained until lookup, so two
                     // protocols' Output members never share an owner-only key.
@@ -244,7 +261,7 @@ impl<'budget> TypeContext<'budget> {
                                 return ty.clone();
                             }
                             active.push(key);
-                            let resolved = self.normalize(binding, active, errors, keep_view);
+                            let resolved = self.normalize(binding, active, errors, keep_view, substitute_protocol_params);
                             active.pop();
                             return TypeExpr {
                                 span: ty.span,
@@ -262,11 +279,11 @@ impl<'budget> TypeContext<'budget> {
                 **object = view;
             }
             TypeExprKind::Qualified { owner, .. } if !keep_view => {
-                return self.normalize(owner, active, errors, false);
+                return self.normalize(owner, active, errors, false, substitute_protocol_params);
             }
             TypeExprKind::Tuple(types) | TypeExprKind::Union(types) => {
                 for ty in types {
-                    *ty = self.normalize(ty, active, errors, false);
+                    *ty = self.normalize(ty, active, errors, false, substitute_protocol_params);
                 }
             }
             TypeExprKind::Applied {
@@ -274,7 +291,7 @@ impl<'budget> TypeContext<'budget> {
                 arguments: types,
             } => {
                 for ty in types {
-                    *ty = self.normalize(ty, active, errors, false);
+                    *ty = self.normalize(ty, active, errors, false, substitute_protocol_params);
                 }
                 if let Some(rest) = name.strip_prefix("Self.") {
                     if self.protocol.is_some() {
@@ -308,19 +325,19 @@ impl<'budget> TypeContext<'budget> {
                 result,
             } => {
                 if let Some(receiver) = receiver {
-                    **receiver = self.normalize(receiver, active, errors, false);
+                    **receiver = self.normalize(receiver, active, errors, false, substitute_protocol_params);
                 }
                 for ty in parameters {
-                    *ty = self.normalize(ty, active, errors, false);
+                    *ty = self.normalize(ty, active, errors, false, substitute_protocol_params);
                 }
-                **result = self.normalize(result, active, errors, false);
+                **result = self.normalize(result, active, errors, false, substitute_protocol_params);
             }
             TypeExprKind::Nullable(inner) | TypeExprKind::List(inner) => {
-                **inner = self.normalize(inner, active, errors, false);
+                **inner = self.normalize(inner, active, errors, false, substitute_protocol_params);
             }
             TypeExprKind::Record(fields) => {
                 for field in fields {
-                    field.ty = self.normalize(&field.ty, active, errors, false);
+                    field.ty = self.normalize(&field.ty, active, errors, false, substitute_protocol_params);
                 }
             }
             _ => {}
@@ -337,12 +354,13 @@ impl<'budget> TypeContext<'budget> {
     pub(crate) fn statement(&self, statement: &mut Stmt, errors: &mut Vec<LoweringError>) {
         match statement {
             Stmt::Function {
+                context_parameters,
                 parameters,
                 return_type,
                 body,
                 ..
             } => {
-                for parameter in parameters {
+                for parameter in context_parameters.iter_mut().chain(parameters.iter_mut()) {
                     if let Some(ty) = &mut parameter.ty {
                         *ty = self.resolve(ty, errors);
                     }
@@ -356,6 +374,11 @@ impl<'budget> TypeContext<'budget> {
                 self.block(body, errors);
             }
             Stmt::Let {
+                type_annotation,
+                value,
+                ..
+            }
+            | Stmt::LetTuple {
                 type_annotation,
                 value,
                 ..
@@ -426,6 +449,7 @@ impl<'budget> TypeContext<'budget> {
             }
             ExprKind::Member { object, .. }
             | ExprKind::SafeMember { object, .. }
+            | ExprKind::TupleIndex { object, .. }
             | ExprKind::UnaryMinus(object)
             | ExprKind::Not(object)
             | ExprKind::NonNull(object) => self.expression(object, errors),

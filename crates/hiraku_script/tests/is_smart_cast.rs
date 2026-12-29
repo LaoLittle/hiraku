@@ -250,7 +250,7 @@ observe(n + 1 is Int)
 let opt: Int? = 25
 observe(opt! is Int)
 observe(opt !is String?)
-observe("$x ${x is Int}:${x !is Int}")
+observe(f"$x {x is Int}:{x !is Int}")
 "#,
     );
     assert_eq!(

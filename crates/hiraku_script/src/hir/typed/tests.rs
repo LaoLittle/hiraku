@@ -32,7 +32,7 @@ fn if_value_requires_complete_compatible_branches_and_a_boolean_condition() {
     for (source, diagnostic) in [
         ("let x = if true { 1 }", "requires an `else` branch"),
         ("fn x() -> Int { if true { 1 } else if false { 2 } }", "requires an `else` branch"),
-        ("let text = '${if true { 1 }}'", "requires an `else` branch"),
+        ("let text = f'{if true { 1 }}'", "requires an `else` branch"),
         ("let x = if true { 1 } else { false }", "incompatible `if` branch types"),
         ("let x = if 0 { 1 } else { 2 }", "condition expects Bool"),
         ("let x: Int = if true { false } else { false }", "expected Int"),
@@ -109,7 +109,7 @@ fn unknown_names_and_contextless_members_have_specific_diagnostics() {
             "cannot infer the type of `.abc`",
         ),
         (
-            r#"let value = "${missing}""#,
+            r#"let value = f"{missing}""#,
             "unknown identifier `missing`",
         ),
     ] {

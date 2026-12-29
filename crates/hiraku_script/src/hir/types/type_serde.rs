@@ -154,7 +154,6 @@ impl Serialize for ScriptType {
             Self::Int => serialize_unit(serializer, 5, "Int"),
             Self::UInt => serialize_unit(serializer, 6, "UInt"),
             Self::Float => serialize_unit(serializer, 7, "Float"),
-            Self::Percent => serialize_unit(serializer, 8, "Percent"),
             Self::Duration => serialize_unit(serializer, 9, "Duration"),
             Self::String => serialize_unit(serializer, 10, "String"),
             Self::TextTemplate => serialize_unit(serializer, 11, "TextTemplate"),
@@ -453,7 +452,7 @@ impl<'de> Visitor<'de> for TypeVisitor {
             WireType::Int => deserialize_int,
             WireType::UInt => deserialize_uint,
             WireType::Float => deserialize_float,
-            WireType::Percent => deserialize_percent,
+            WireType::Percent => |_| Err(de::Error::custom("Percent type was removed")),
             WireType::Duration => deserialize_duration,
             WireType::String => deserialize_string,
             WireType::TextTemplate => deserialize_text_template,
@@ -504,7 +503,6 @@ unit_deserializers! {
     deserialize_int => Int;
     deserialize_uint => UInt;
     deserialize_float => Float;
-    deserialize_percent => Percent;
     deserialize_duration => Duration;
     deserialize_string => String;
     deserialize_text_template => TextTemplate;

@@ -52,6 +52,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
             ambiguous_external_methods: self.ambiguous_external_methods,
             protocol_associated_types: self.protocol_associated_types,
             witness_locals: self.witness_locals,
+            context_scope: self.context_scope,
             current_auto_bounds: self.current_auto_bounds,
             direct_callee: self.direct_callee,
             static_methods: self.static_methods,
@@ -133,21 +134,42 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
         // Entry bindings have stable provisional IDs. Prefix lookup preserves
         // lexical order without copying every preceding scope for each unit.
         for &(position, statement) in &units[function_count..] {
-            if let Stmt::Let {
-                name,
-                mutable,
-                span,
-                ..
-            } = statement
-            {
-                let local = analysis.declare_local(name, ScriptType::Any, *mutable, *span);
-                let symbol = analysis.symbol(name);
-                analysis.entry_slots.insert(span.start, local);
-                analysis
-                    .entry_bindings
-                    .entry(symbol)
-                    .or_default()
-                    .push((position, local));
+            match statement {
+                Stmt::Let {
+                    name,
+                    mutable,
+                    span,
+                    ..
+                } => {
+                    let local = analysis.declare_local(name, ScriptType::Any, *mutable, *span);
+                    let symbol = analysis.symbol(name);
+                    analysis.entry_slots.insert(span.start, local);
+                    analysis
+                        .entry_bindings
+                        .entry(symbol)
+                        .or_default()
+                        .push((position, local));
+                }
+                Stmt::LetTuple {
+                    mutable, pattern, ..
+                } => {
+                    pattern.for_each_binding(|name, pat_mut, pat_span| {
+                        let local = analysis.declare_local(
+                            name,
+                            ScriptType::Any,
+                            *mutable || pat_mut,
+                            pat_span,
+                        );
+                        let symbol = analysis.symbol(name);
+                        analysis.entry_slots.insert(pat_span.start, local);
+                        analysis
+                            .entry_bindings
+                            .entry(symbol)
+                            .or_default()
+                            .push((position, local));
+                    });
+                }
+                _ => {}
             }
         }
         let entry_local_count = analysis.locals.len();
@@ -216,22 +238,32 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                 } else {
                     None
                 };
-                let previous_local = if let Stmt::Let { span, .. } = statement {
-                    analysis.entry_slots.get(&span.start).copied().map(|id| {
-                        analysis.immutable_any_types.remove(&id);
-                        (id, analysis.locals[id.0 as usize].ty)
-                    })
-                } else {
-                    None
-                };
-                analysis.lower_statement(statement);
+                let mut previous_locals = Vec::new();
+                match statement {
+                    Stmt::Let { span, .. } => {
+                        if let Some(id) = analysis.entry_slots.get(&span.start).copied() {
+                            analysis.immutable_any_types.remove(&id);
+                            previous_locals.push((id, analysis.locals[id.0 as usize].ty));
+                        }
+                    }
+                    Stmt::LetTuple { pattern, .. } => {
+                        pattern.for_each_binding(|_, _, pat_span| {
+                            if let Some(id) = analysis.entry_slots.get(&pat_span.start).copied() {
+                                analysis.immutable_any_types.remove(&id);
+                                previous_locals.push((id, analysis.locals[id.0 as usize].ty));
+                            }
+                        });
+                    }
+                    _ => {}
+                }
+                analysis.lower_statement_for_inference(statement);
                 if let Some((id, previous)) = previous_global {
                     let global = &analysis.globals[id.0 as usize];
                     if global.ty != previous {
                         changed.push(analysis.symbols.resolve(global.name).unwrap().to_owned());
                     }
                 }
-                if let Some((id, previous)) = previous_local {
+                for (id, previous) in previous_locals {
                     let local = &analysis.locals[id.0 as usize];
                     if local.ty != previous {
                         changed.push(analysis.symbols.resolve(local.name).unwrap().to_owned());
@@ -333,6 +365,9 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
     pub(super) fn declare_external_methods(&mut self) {
         let receiver_functions = self.external_receiver_functions.clone();
         for &name in receiver_functions.iter() {
+            if self.function_names.contains_key(&name) {
+                continue;
+            }
             let Some(signature) = self.external_functions.get(&name) else {
                 continue;
             };

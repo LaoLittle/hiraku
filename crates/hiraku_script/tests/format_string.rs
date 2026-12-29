@@ -106,11 +106,16 @@ observe(f"map {.{ a: 1 }.a}")
 observe(f"call {twice(count)} and {if count > 3 { "big" } else { "small" }}")
 observe(f"plain")
 observe(f"dollar ${count} and ${{count}}")
-observe(f"legacy ${"${name}"}")
-observe(f"legacy {"${name}"}")
+observe(f"literal ${"${name}"}")
+observe(f"literal {"${name}"}")
 observe(f"escaped \$100")
-observe("${name} still interpolates; $name stays literal")
+observe("${name} and $name stay literal")
+observe("""raw ${name} stays literal""")
+observe('${name} stays literal')
 observe(f"quote \"{name}\"\ttab")
+let raw_prefix = "${"
+observe(raw_prefix)
+observe(f"unclosed-like {raw_prefix}")
 "#));
     assert_eq!(
         out,
@@ -124,11 +129,15 @@ observe(f"quote \"{name}\"\ttab")
             "call 10 and big",
             "plain",
             "dollar $5 and ${count}",
-            "legacy $Alice",
-            "legacy Alice",
+            "literal $${name}",
+            "literal ${name}",
             "escaped $100",
-            "Alice still interpolates; $name stays literal",
+            "${name} and $name stay literal",
+            "raw ${name} stays literal",
+            "${name} stays literal",
             "quote \"Alice\"\ttab",
+            "${",
+            "unclosed-like ${",
         ]
     );
 }

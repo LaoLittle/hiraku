@@ -366,3 +366,574 @@ fn composition_cannot_write_host_owned_state() {
     assert!(matches!(error, CompositionError::Vm(_)));
     assert_eq!(globals["alice.label"], Value::String("alice".into()));
 }
+
+#[derive(Clone, Debug, PartialEq)]
+enum TestDim {
+    Int(i64),
+    Float(f64),
+    Keyword(String),
+}
+
+impl hiraku_script::native::HksScriptType for TestDim {
+    fn hks_script_type<C>(_registry: &mut NativeRegistry<C>) -> hiraku_script::ScriptType {
+        hiraku_script::ScriptType::Union(vec![
+            hiraku_script::ScriptType::Int,
+            hiraku_script::ScriptType::Float,
+            hiraku_script::ScriptType::String,
+        ])
+    }
+}
+
+impl hiraku_script::native::FromHksValue for TestDim {
+    fn from_hks_value(value: &Value) -> Result<Self, NativeError> {
+        match value {
+            Value::Int(i) => Ok(Self::Int(*i)),
+            Value::Number(f) => Ok(Self::Float(*f)),
+            Value::String(s) => Ok(Self::Keyword(s.clone())),
+            other => Err(NativeError::message(format!(
+                "expected TestDim, got {other:?}"
+            ))),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct TestNode(u32);
+
+impl hiraku_script::native::HksScriptType for TestNode {
+    fn hks_script_type<C>(registry: &mut NativeRegistry<C>) -> hiraku_script::ScriptType {
+        hiraku_script::ScriptType::Named(registry.define_type("TestNode"))
+    }
+}
+
+impl hiraku_script::native::FromHksValue for TestNode {
+    fn from_hks_value(value: &Value) -> Result<Self, NativeError> {
+        match value {
+            Value::Int(id) => Ok(Self(*id as u32)),
+            other => Err(NativeError::message(format!(
+                "expected TestNode, got {other:?}"
+            ))),
+        }
+    }
+}
+
+impl hiraku_script::native::IntoHksValue for TestNode {
+    fn into_hks_value(self) -> Value {
+        Value::Int(self.0 as i64)
+    }
+}
+
+#[derive(Default)]
+struct LayoutCalls {
+    widths: Vec<HksBindable<TestDim>>,
+    sizes: Vec<(Option<HksBindable<TestDim>>, Option<HksBindable<TestDim>>)>,
+    bindable_optionals: Vec<HksBindable<Option<TestDim>>>,
+    nested_optionals: Vec<Option<Option<HksBindable<TestDim>>>>,
+    opt_bindable_optionals: Vec<Option<HksBindable<Option<TestDim>>>>,
+}
+
+#[hiraku_script::hks_module(effect = pure)]
+mod layout_api {
+    use super::*;
+
+    #[hks]
+    fn box_node(_ctx: &mut LayoutCalls) -> Result<TestNode, NativeError> {
+        Ok(TestNode(1))
+    }
+
+    #[hks(name = "width", receiver)]
+    fn width(
+        ctx: &mut LayoutCalls,
+        node: TestNode,
+        value: HksBindable<TestDim>,
+    ) -> Result<TestNode, NativeError> {
+        ctx.widths.push(value);
+        Ok(node)
+    }
+
+    #[hks(name = "size", receiver)]
+    fn size(
+        ctx: &mut LayoutCalls,
+        node: TestNode,
+        width: Option<HksBindable<TestDim>>,
+        height: Option<HksBindable<TestDim>>,
+    ) -> Result<TestNode, NativeError> {
+        ctx.sizes.push((width, height));
+        Ok(node)
+    }
+
+    #[hks(name = "reactiveOptionalWidth", receiver)]
+    fn reactive_optional_width(
+        ctx: &mut LayoutCalls,
+        node: TestNode,
+        value: HksBindable<Option<TestDim>>,
+    ) -> Result<TestNode, NativeError> {
+        ctx.bindable_optionals.push(value);
+        Ok(node)
+    }
+
+    #[hks(name = "nestedOptionalWidth", receiver)]
+    fn nested_optional_width(
+        ctx: &mut LayoutCalls,
+        node: TestNode,
+        value: Option<Option<HksBindable<TestDim>>>,
+    ) -> Result<TestNode, NativeError> {
+        ctx.nested_optionals.push(value);
+        Ok(node)
+    }
+
+    #[hks(name = "optBindableOptWidth", receiver)]
+    fn opt_bindable_opt_width(
+        ctx: &mut LayoutCalls,
+        node: TestNode,
+        value: Option<HksBindable<Option<TestDim>>>,
+    ) -> Result<TestNode, NativeError> {
+        ctx.opt_bindable_optionals.push(value);
+        Ok(node)
+    }
+}
+
+#[test]
+fn optional_bindable_union_parameters_lift_identically_for_positional_and_labeled_calls() {
+    use std::collections::BTreeMap;
+
+    let mut registry = NativeRegistry::<LayoutCalls>::new();
+    layout_api::register_hks(&mut registry).unwrap();
+
+    let source = r#"
+        global var w = 320
+        global var h = 64.5
+        global var kw = "fit"
+        global var manual = 128
+        global fn main() {
+            // Single-arg required HksBindable<Dim>
+            let _ = boxNode().width(w)
+            // Multi-arg positional Option<HksBindable<Dim>>
+            let _ = boxNode().size(w, h)
+            // Labeled height-only (omitted width -> None)
+            let _ = boxNode().size(height: kw)
+            // Mixed static literal + reactive labeled arg
+            let _ = boxNode().size(width: 200, height: h)
+            // Explicit null + explicit user closure (must NOT double-lift!)
+            let _ = boxNode().size(width: null, height: { manual + 1 })
+        }
+    "#;
+
+    let document = UiDocument::compile_function(
+        "layout.hks",
+        Some("main"),
+        vec![ScriptSource {
+            path: "layout.hks".into(),
+            namespace: None,
+            source: source.into(),
+        }],
+        &registry.manifest(),
+        RenderOptions::plain(),
+    )
+    .expect("layout script compiles");
+
+    // Reactive property globals must stay out of structural_globals!
+    for name in ["layout.w", "layout.h", "layout.kw"] {
+        assert!(
+            document.plan.read_globals.contains(name),
+            "expected {name} in read_globals: {:?}",
+            document.plan.read_globals
+        );
+        assert!(
+            !document.plan.structural_globals.contains(name),
+            "{name} must be lifted out of structural_globals: {:?}",
+            document.plan.structural_globals
+        );
+    }
+
+    // 5 dynamic property args lifted:
+    // width(w), size(w, h) x2, size(height: kw), size(width: 200, height: h)
+    // (static `200`, omitted/explicit `null`, and explicit `{ manual + 1 }` are NOT lifted).
+    let property_sites: Vec<&str> = document
+        .plan
+        .sites
+        .iter()
+        .filter(|site| site.kind == RegionKind::Property)
+        .map(|site| &source[site.span.range()])
+        .collect();
+    assert_eq!(property_sites.len(), 5, "sites: {property_sites:?}");
+
+    // Execute end-to-end and verify lifted getters return unwrapped TestDim values!
+    let globals = BTreeMap::from([
+        ("layout.w".into(), Value::Int(320)),
+        ("layout.h".into(), Value::Number(64.5)),
+        ("layout.kw".into(), Value::String("fit".into())),
+        ("layout.manual".into(), Value::Int(128)),
+    ]);
+    let mut host = LayoutCalls::default();
+    compose(
+        &mut document.invocation(vec![]).expect("entry"),
+        &registry,
+        &mut host,
+        &globals,
+        &Default::default(),
+        10_000,
+        |_| {},
+    )
+    .expect("composition succeeds");
+
+    let eval = |bindable: &HksBindable<TestDim>, globals: &BTreeMap<String, Value>| -> TestDim {
+        match bindable {
+            HksBindable::Value(v) => v.clone(),
+            HksBindable::Binding(b) => {
+                let comp = PropertyComputation::new(
+                    document.program.clone(),
+                    b.getter().value().clone(),
+                    globals.clone(),
+                );
+                let mut scratch = LayoutCalls::default();
+                let raw = comp
+                    .evaluate(&registry, &mut scratch, 10_000)
+                    .expect("evaluate lifted getter");
+                <TestDim as hiraku_script::native::FromHksValue>::from_hks_value(&raw)
+                    .expect("getter must return raw TestDim, not Optional(Some(TestDim))")
+            }
+        }
+    };
+
+    // 1. `.width(w)` -> lifted Binding evaluating to TestDim::Int(320)
+    assert_eq!(host.widths.len(), 1);
+    assert!(matches!(host.widths[0], HksBindable::Binding(_)));
+    assert_eq!(eval(&host.widths[0], &globals), TestDim::Int(320));
+
+    // 2. `.size(...)` calls
+    assert_eq!(host.sizes.len(), 4);
+
+    // Call 0: `.size(w, h)` -> both lifted Bindings
+    let (w0, h0) = &host.sizes[0];
+    assert!(matches!(w0, Some(HksBindable::Binding(_))));
+    assert!(matches!(h0, Some(HksBindable::Binding(_))));
+    assert_eq!(eval(w0.as_ref().unwrap(), &globals), TestDim::Int(320));
+    assert_eq!(eval(h0.as_ref().unwrap(), &globals), TestDim::Float(64.5));
+
+    // Call 1: `.size(height: kw)` -> width None, height lifted Binding
+    let (w1, h1) = &host.sizes[1];
+    assert!(w1.is_none());
+    assert!(matches!(h1, Some(HksBindable::Binding(_))));
+    assert_eq!(
+        eval(h1.as_ref().unwrap(), &globals),
+        TestDim::Keyword("fit".into())
+    );
+
+    // Call 2: `.size(width: 200, height: h)` -> width static Value, height lifted Binding
+    let (w2, h2) = &host.sizes[2];
+    assert!(matches!(w2, Some(HksBindable::Value(TestDim::Int(200)))));
+    assert!(matches!(h2, Some(HksBindable::Binding(_))));
+    assert_eq!(eval(h2.as_ref().unwrap(), &globals), TestDim::Float(64.5));
+
+    // Call 3: `.size(width: null, height: { manual + 1 })` -> width None, height user Binding (not double-wrapped)
+    let (w3, h3) = &host.sizes[3];
+    assert!(w3.is_none());
+    assert!(matches!(h3, Some(HksBindable::Binding(_))));
+    assert_eq!(eval(h3.as_ref().unwrap(), &globals), TestDim::Int(129));
+
+    // Reactivity check: updating `layout.w` updates the lifted `.size` getter without recomposing!
+    let mut updated_globals = globals.clone();
+    updated_globals.insert("layout.w".into(), Value::Int(640));
+    assert_eq!(
+        eval(w0.as_ref().unwrap(), &updated_globals),
+        TestDim::Int(640)
+    );
+}
+
+#[test]
+fn optional_expressions_preserve_absence_and_lift_only_valid_payloads() {
+    use std::collections::BTreeMap;
+
+    let mut registry = NativeRegistry::<LayoutCalls>::new();
+    layout_api::register_hks(&mut registry).unwrap();
+
+    let source = r#"
+        global var flag = true
+        global var reactiveW = 320
+        global var callBase = 480
+        global var maybeGlobal: Int? = null
+        global var manual = 128
+
+        fn maybeWidth(present: Bool) -> Int? {
+            if present { callBase } else { null }
+        }
+
+        global fn main() {
+            let absent: Int? = null
+            let present: Int? = 320
+            let cbPresent: (() -> Int)? = { manual + 1 }
+            let cbAbsent: (() -> Int)? = null
+            let nestedNone: Optional<Optional<Int>> = null
+            let nestedSomeNone: Optional<Optional<Int>> = .some(null)
+            let nestedSomeVal: Optional<Optional<Int>> = .some(.some(320))
+
+            // 0: optional local holding null -> None
+            let _ = boxNode().size(width: absent)
+            // 1: optional local holding 320 -> Some(TestDim::Int(320)), never () -> Int?
+            let _ = boxNode().size(width: present)
+            // 2: optional-returning call -> None and Some(480)
+            let _ = boxNode().size(width: maybeWidth(false), height: maybeWidth(true))
+            // 3: conditional with non-optional present branch -> reactive Binding when flag == true, None when false
+            let _ = boxNode().size(
+                width: if flag { reactiveW } else { null },
+                height: if !flag { reactiveW } else { null },
+            )
+            // 4: conditional over already-optional locals
+            let _ = boxNode().size(
+                width: if flag { present } else { absent },
+                height: if !flag { present } else { absent },
+            )
+            // 5: Elvis producing non-optional Int -> lifted reactive Binding
+            let _ = boxNode().size(width: absent ?: reactiveW)
+            // 6: optional user callables -> preserve None and Some(Binding)
+            let _ = boxNode().size(width: cbAbsent, height: cbPresent)
+
+            // HksBindable<Option<TestDim>>: inner callable arm accepts Option<TestDim>, so lift directly!
+            let _ = boxNode().reactiveOptionalWidth(maybeGlobal)
+
+            // Nested optionals: Option<Option<HksBindable<TestDim>>>
+            let _ = boxNode().nestedOptionalWidth(nestedNone)
+            let _ = boxNode().nestedOptionalWidth(nestedSomeNone)
+            let _ = boxNode().nestedOptionalWidth(nestedSomeVal)
+            let _ = boxNode().nestedOptionalWidth(.some(reactiveW))
+
+            // Nested optionals: Option<HksBindable<Option<TestDim>>>
+            let _ = boxNode().optBindableOptWidth(absent)
+            let _ = boxNode().optBindableOptWidth(nestedSomeNone)
+            let _ = boxNode().optBindableOptWidth(nestedSomeVal)
+            let _ = boxNode().optBindableOptWidth(.some(maybeGlobal))
+        }
+    "#;
+
+    let document = UiDocument::compile_function(
+        "opt_layout.hks",
+        Some("main"),
+        vec![ScriptSource {
+            path: "opt_layout.hks".into(),
+            namespace: None,
+            source: source.into(),
+        }],
+        &registry.manifest(),
+        RenderOptions::plain(),
+    )
+    .expect("optional layout script compiles");
+
+    // `flag` and `callBase` decide structural presence; `reactiveW` and `maybeGlobal` are lifted reactively!
+    assert!(
+        document.plan.structural_globals.contains("opt_layout.flag"),
+        "flag must be structural: {:?}",
+        document.plan.structural_globals
+    );
+    assert!(
+        document
+            .plan
+            .structural_globals
+            .contains("opt_layout.callBase"),
+        "callBase read in optional-returning call must be structural: {:?}",
+        document.plan.structural_globals
+    );
+    assert!(
+        document.plan.read_globals.contains("opt_layout.reactiveW")
+            && !document
+                .plan
+                .structural_globals
+                .contains("opt_layout.reactiveW"),
+        "reactiveW must be lifted out of structural_globals: read={:?} structural={:?}",
+        document.plan.read_globals,
+        document.plan.structural_globals
+    );
+    assert!(
+        document
+            .plan
+            .read_globals
+            .contains("opt_layout.maybeGlobal")
+            && !document
+                .plan
+                .structural_globals
+                .contains("opt_layout.maybeGlobal"),
+        "maybeGlobal must be lifted out of structural_globals: read={:?} structural={:?}",
+        document.plan.read_globals,
+        document.plan.structural_globals
+    );
+
+    let globals = BTreeMap::from([
+        ("opt_layout.flag".into(), Value::Bool(true)),
+        ("opt_layout.reactiveW".into(), Value::Int(320)),
+        ("opt_layout.callBase".into(), Value::Int(480)),
+        ("opt_layout.maybeGlobal".into(), Value::Optional(None)),
+        ("opt_layout.manual".into(), Value::Int(128)),
+    ]);
+    let mut host = LayoutCalls::default();
+    compose(
+        &mut document.invocation(vec![]).expect("entry"),
+        &registry,
+        &mut host,
+        &globals,
+        &Default::default(),
+        20_000,
+        |_| {},
+    )
+    .expect("composition succeeds");
+
+    let eval_dim = |bindable: &HksBindable<TestDim>, globals: &BTreeMap<String, Value>| -> TestDim {
+        match bindable {
+            HksBindable::Value(v) => v.clone(),
+            HksBindable::Binding(b) => {
+                let comp = PropertyComputation::new(
+                    document.program.clone(),
+                    b.getter().value().clone(),
+                    globals.clone(),
+                );
+                let mut scratch = LayoutCalls::default();
+                let raw = comp
+                    .evaluate(&registry, &mut scratch, 10_000)
+                    .expect("evaluate lifted getter");
+                <TestDim as hiraku_script::native::FromHksValue>::from_hks_value(&raw)
+                    .expect("getter must return raw TestDim, not Optional")
+            }
+        }
+    };
+
+    let eval_opt_dim =
+        |bindable: &HksBindable<Option<TestDim>>,
+         globals: &BTreeMap<String, Value>|
+         -> Option<TestDim> {
+            match bindable {
+                HksBindable::Value(v) => v.clone(),
+                HksBindable::Binding(b) => {
+                    let comp = PropertyComputation::new(
+                        document.program.clone(),
+                        b.getter().value().clone(),
+                        globals.clone(),
+                    );
+                    let mut scratch = LayoutCalls::default();
+                    let raw = comp
+                        .evaluate(&registry, &mut scratch, 10_000)
+                        .expect("evaluate lifted optional getter");
+                    <Option<TestDim> as hiraku_script::native::FromHksValue>::from_hks_value(&raw)
+                        .expect("getter must return Option<TestDim>")
+                }
+            }
+        };
+
+    assert_eq!(host.sizes.len(), 7);
+    // 0: let absent: Int? = null -> None
+    assert!(host.sizes[0].0.is_none());
+    // 1: let present: Int? = 320 -> Some(320)
+    assert_eq!(
+        eval_dim(host.sizes[1].0.as_ref().expect("present width"), &globals),
+        TestDim::Int(320)
+    );
+    // 2: maybeWidth(false) -> None, maybeWidth(true) -> Some(480)
+    assert!(host.sizes[2].0.is_none());
+    assert_eq!(
+        eval_dim(host.sizes[2].1.as_ref().expect("call height"), &globals),
+        TestDim::Int(480)
+    );
+    // 3: conditional `if flag { reactiveW } else { null }` -> reactive Binding; false branch -> None
+    assert!(matches!(host.sizes[3].0, Some(HksBindable::Binding(_))));
+    assert_eq!(
+        eval_dim(host.sizes[3].0.as_ref().unwrap(), &globals),
+        TestDim::Int(320)
+    );
+    assert!(host.sizes[3].1.is_none());
+    // Updating reactiveW updates the conditional binding without recomposing!
+    let mut updated = globals.clone();
+    updated.insert("opt_layout.reactiveW".into(), Value::Int(640));
+    assert_eq!(
+        eval_dim(host.sizes[3].0.as_ref().unwrap(), &updated),
+        TestDim::Int(640)
+    );
+    // 4: conditional over optional locals
+    assert_eq!(
+        eval_dim(host.sizes[4].0.as_ref().expect("cond present"), &globals),
+        TestDim::Int(320)
+    );
+    assert!(host.sizes[4].1.is_none());
+    // 5: Elvis `absent ?: reactiveW` -> lifted reactive Binding
+    assert!(matches!(host.sizes[5].0, Some(HksBindable::Binding(_))));
+    assert_eq!(
+        eval_dim(host.sizes[5].0.as_ref().unwrap(), &updated),
+        TestDim::Int(640)
+    );
+    // 6: optional user callables
+    assert!(host.sizes[6].0.is_none());
+    assert!(matches!(host.sizes[6].1, Some(HksBindable::Binding(_))));
+    assert_eq!(
+        eval_dim(host.sizes[6].1.as_ref().unwrap(), &globals),
+        TestDim::Int(129)
+    );
+
+    // HksBindable<Option<TestDim>>: reactive None <-> Some transitions!
+    assert_eq!(host.bindable_optionals.len(), 1);
+    assert!(matches!(host.bindable_optionals[0], HksBindable::Binding(_)));
+    assert_eq!(eval_opt_dim(&host.bindable_optionals[0], &globals), None);
+    let mut present_opt_globals = globals.clone();
+    present_opt_globals.insert(
+        "opt_layout.maybeGlobal".into(),
+        Value::Optional(Some(Box::new(Value::Int(777)))),
+    );
+    assert_eq!(
+        eval_opt_dim(&host.bindable_optionals[0], &present_opt_globals),
+        Some(TestDim::Int(777))
+    );
+
+    // Nested Option<Option<HksBindable<TestDim>>>
+    assert_eq!(host.nested_optionals.len(), 4);
+    assert!(host.nested_optionals[0].is_none());
+    assert!(matches!(host.nested_optionals[1], Some(None)));
+    assert_eq!(
+        eval_dim(
+            host.nested_optionals[2]
+                .as_ref()
+                .unwrap()
+                .as_ref()
+                .unwrap(),
+            &globals
+        ),
+        TestDim::Int(320)
+    );
+    assert!(matches!(
+        host.nested_optionals[3],
+        Some(Some(HksBindable::Binding(_)))
+    ));
+    assert_eq!(
+        eval_dim(
+            host.nested_optionals[3]
+                .as_ref()
+                .unwrap()
+                .as_ref()
+                .unwrap(),
+            &updated
+        ),
+        TestDim::Int(640)
+    );
+
+    // Nested Option<HksBindable<Option<TestDim>>>
+    assert_eq!(host.opt_bindable_optionals.len(), 4);
+    assert!(host.opt_bindable_optionals[0].is_none());
+    assert_eq!(
+        eval_opt_dim(host.opt_bindable_optionals[1].as_ref().unwrap(), &globals),
+        None
+    );
+    assert_eq!(
+        eval_opt_dim(host.opt_bindable_optionals[2].as_ref().unwrap(), &globals),
+        Some(TestDim::Int(320))
+    );
+    assert!(matches!(
+        host.opt_bindable_optionals[3],
+        Some(HksBindable::Binding(_))
+    ));
+    assert_eq!(
+        eval_opt_dim(host.opt_bindable_optionals[3].as_ref().unwrap(), &globals),
+        None
+    );
+    assert_eq!(
+        eval_opt_dim(
+            host.opt_bindable_optionals[3].as_ref().unwrap(),
+            &present_opt_globals
+        ),
+        Some(TestDim::Int(777))
+    );
+}

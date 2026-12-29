@@ -77,6 +77,12 @@ pub enum MirInstruction {
         safe: bool,
         optional_field: bool,
     },
+    TupleIndex {
+        dst: VirtualRegister,
+        object: VirtualRegister,
+        index: u32,
+        safe: bool,
+    },
     SetMember {
         dst: VirtualRegister,
         object: VirtualRegister,
@@ -196,6 +202,7 @@ impl MirInstruction {
             | Self::LoadGlobal { dst, .. }
             | Self::GlobalInitialized { dst, .. }
             | Self::GetMember { dst, .. }
+            | Self::TupleIndex { dst, .. }
             | Self::SetMember { dst, .. }
             | Self::UnaryMinus { dst, .. }
             | Self::Cast { dst, .. }
@@ -235,7 +242,7 @@ impl MirInstruction {
             Self::Move { src, .. }
             | Self::StoreLocal { src, .. }
             | Self::StoreGlobal { src, .. } => vec![*src],
-            Self::GetMember { object, .. } => vec![*object],
+            Self::GetMember { object, .. } | Self::TupleIndex { object, .. } => vec![*object],
             Self::SetMember { object, value, .. } => vec![*object, *value],
             Self::UnaryMinus { value, .. }
             | Self::Cast { value, .. }
@@ -281,7 +288,6 @@ pub enum MirConstant {
     Ellipsis,
     Bool(bool),
     Number(f64),
-    Percent(f64),
     String(String),
     Module(String),
     Symbol(SymbolId),
@@ -591,19 +597,23 @@ impl<'types> MirBuilder<'types> {
                 };
                 self.current = initialize;
                 let value = match value {
-                    Some(value) => self.lower_expression(value, errors)?,
-                    None => self.constant(MirConstant::Uninitialized),
+                    Some(value) => self.lower_expression(value, errors),
+                    None => Some(self.constant(MirConstant::Uninitialized)),
                 };
-                self.push(MirInstruction::StoreGlobal { global, src: value });
-                if let Some(commit) = commit {
-                    self.lower_expression(commit, errors)?;
+                if let Some(value) = value {
+                    self.push(MirInstruction::StoreGlobal { global, src: value });
+                    if let Some(commit) = commit {
+                        let _ = self.lower_expression(commit, errors);
+                    }
+                    if matches!(self.current_block().terminator, MirTerminator::Unset) {
+                        self.push(MirInstruction::Statement {
+                            span: statement.span,
+                            value,
+                            string: false,
+                            emit_value: false,
+                        });
+                    }
                 }
-                self.push(MirInstruction::Statement {
-                    span: statement.span,
-                    value,
-                    string: false,
-                    emit_value: false,
-                });
                 self.jump_if_unset(join);
                 self.current = join;
                 None
@@ -635,8 +645,13 @@ impl<'types> MirBuilder<'types> {
                 Some(value)
             }
             HirStmtKind::Return(value) => {
-                let value = value.and_then(|value| self.lower_expression(value, errors));
-                self.current_block_mut().terminator = MirTerminator::Return(value);
+                let value = match value {
+                    Some(expr) => Some(self.lower_expression(expr, errors)?),
+                    None => None,
+                };
+                if matches!(self.current_block().terminator, MirTerminator::Unset) {
+                    self.current_block_mut().terminator = MirTerminator::Return(value);
+                }
                 None
             }
             HirStmtKind::If {
@@ -700,6 +715,23 @@ impl<'types> MirBuilder<'types> {
         dst: Option<VirtualRegister>,
         errors: &mut Vec<MirLoweringError>,
     ) {
+        if matches!(condition.kind, HirExprKind::Literal(HirLiteral::Bool(true)))
+            && else_block.is_some_and(|block| {
+                matches!(
+                    block.statements,
+                    [crate::HirStmt {
+                        kind: HirStmtKind::Expr(HirExpr {
+                            kind: HirExprKind::GuardNever(_),
+                            ..
+                        }),
+                        ..
+                    }]
+                )
+            })
+        {
+            self.lower_branch(then_block, dst, errors);
+            return;
+        }
         let Some(condition) = self.lower_expression(condition, errors) else {
             return;
         };
@@ -739,6 +771,7 @@ impl<'types> MirBuilder<'types> {
             }
             if matches!(self.current_block().terminator, MirTerminator::Unset)
                 && let Some(src) = self.lower_expression(value, errors)
+                && matches!(self.current_block().terminator, MirTerminator::Unset)
             {
                 self.push(MirInstruction::Move { dst, src });
             }
@@ -752,11 +785,14 @@ impl<'types> MirBuilder<'types> {
         expression: &HirExpr<'_>,
         errors: &mut Vec<MirLoweringError>,
     ) -> Option<VirtualRegister> {
+        if !matches!(self.current_block().terminator, MirTerminator::Unset) {
+            return None;
+        }
         match expression.kind {
             HirExprKind::If { condition, then_block, else_block } => {
                 let dst = self.constant(MirConstant::Unit);
                 self.lower_if(condition, then_block, Some(else_block), Some(dst), errors);
-                Some(dst)
+                matches!(self.current_block().terminator, MirTerminator::Unset).then_some(dst)
             }
             HirExprKind::When {
                 value,
@@ -882,10 +918,6 @@ impl<'types> MirBuilder<'types> {
                     value,
                     unit: NumberUnit::Scalar,
                 } => MirConstant::Number(value),
-                HirLiteral::Number {
-                    value,
-                    unit: NumberUnit::Percent,
-                } => MirConstant::Percent(value),
                 HirLiteral::String(value) => MirConstant::String(value.to_string()),
                 HirLiteral::Module(value) => MirConstant::Module(value.to_string()),
             })),
@@ -921,6 +953,21 @@ impl<'types> MirBuilder<'types> {
                     member,
                     safe,
                     optional_field,
+                });
+                Some(dst)
+            }
+            HirExprKind::TupleIndex {
+                object,
+                index,
+                safe,
+            } => {
+                let object = self.lower_expression(object, errors)?;
+                let dst = self.register();
+                self.push(MirInstruction::TupleIndex {
+                    dst,
+                    object,
+                    index,
+                    safe,
                 });
                 Some(dst)
             }
