@@ -318,7 +318,7 @@ mod tests {
     fn one_nanosecond_timer_is_not_rounded_to_zero() {
         let spec = crate::script::ui::evaluate_ui_component_named_with_args(
             "memory://exact_timer.hks",
-            "canvas {}.after {}.time(0.000000001s)",
+            "box {}.after {}.time(0.000000001s)",
             crate::script::ui::UiContext::default(),
             &crate::texture::TextureCatalog::default(),
             &crate::glossary::TermCatalog::default(),
@@ -339,7 +339,7 @@ mod tests {
         use crate::input::{HirakuAction, HirakuActionInput};
         let screen = crate::script::ui::evaluate_ui_component_named_with_args(
             "memory://alice.hks",
-            "canvas {}.onBack { ui.close(()) }.onAdvance {}",
+            "box {}.onBack { ui.close(()) }.onAdvance {}",
             crate::script::ui::UiContext::default(),
             &crate::texture::TextureCatalog::default(),
             &crate::glossary::TermCatalog::default(),
@@ -480,7 +480,7 @@ mod tests {
     fn callback_fixture() -> (UiCallback, UiCallback) {
         let screen = crate::script::ui::evaluate_ui_component_named_with_args(
             "memory://alice.hks",
-            r#"                canvas { button { text("Alice") }.onPressedChange { pressed: Bool -> } }
+            r#"                box { button { text("Alice") }.onPressedChange { pressed: Bool -> } }
                     .onUpdate { delta: Duration -> }
             "#,
             crate::script::ui::UiContext::default(),
@@ -489,7 +489,7 @@ mod tests {
             &[StoredValue::Map(BTreeMap::new())],
         )
         .expect("callback screen");
-        let crate::ui::ScreenNode::Button(button) = &screen.children[0] else {
+        let crate::ui::ScreenNode::Button(button) = &screen.root_children()[0] else {
             panic!("button")
         };
         (
@@ -559,9 +559,9 @@ mod tests {
     fn timers_pause_under_modals_fire_once_and_die_with_the_mount() {
         let spec = crate::script::ui::evaluate_ui_component_named_with_args(
             "memory://timer.hks",
-            r#"                global fn main(close: Fn(String) -> Unit) -> UiNode {
-                    canvas { column { text("Alice") }.centered().rotation(15) }
-                        .after { close("bob") }.time(1s)
+            r#"                global fn main(modal: Modal<Unit, String>) -> UiNode {
+                    box { column { text("Alice") }.align(.center).justify(.center).rotation(15) }
+                        .after { modal.closer.close("bob") }.time(1s)
                 }
             "#,
             crate::script::ui::UiContext::default(),
@@ -571,12 +571,12 @@ mod tests {
         )
         .expect("timer closure compiles without executing");
         assert_eq!(spec.timers.len(), 1);
-        let crate::ui::ScreenNode::Column(column) = &spec.children[0] else {
+        let crate::ui::ScreenNode::Column(column) = &spec.root_children()[0] else {
             panic!("column node")
         };
         assert_eq!(column.layout.rotation, 15.0);
-        assert_eq!(column.justify.as_deref(), Some("center"));
-        assert_eq!(column.align_items.as_deref(), Some("center"));
+        assert_eq!(column.layout.justify, Some(crate::ui::Justify::Center));
+        assert_eq!(column.layout.align, Some(crate::ui::Align::Center));
         let mut app = App::new();
         app.init_resource::<Time>()
             .init_resource::<ScreenUiState>()

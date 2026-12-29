@@ -2,19 +2,87 @@ use crate::scene::screen_ui::{
     Button, FitText, NodeImageMode, ScreenLayout, ScreenSpec, ScreenUiButton, ScreenUiButtonText,
     ScreenUiImageButton, ScreenUiNode, ScreenUiScrollable, ScreenUiToggle, TextUnderlineImage,
     UiAnimationPlayer, UiButtonContent, UiFonts, UiReactiveGeometry, UiScrollOrigin, UiStyle,
-    VisualBox, align_items_from_option, default_text_outline, image_node,
-    justify_content_from_option, justify_from_align, justify_text_from_align, screen_image_node,
-    stretched_image_node, texture_rect,
+    VisualBox, default_text_outline, justify_from_align, justify_text_from_align,
+    screen_image_node, stretched_image_node, texture_rect,
 };
+use crate::scene::screen_ui::bindings::ReactiveGeoSlot;
 use crate::scene::{
-    BarNode, ButtonNode, ContainerNode, RuntimeMenuButton, ScreenImageButtonNode,
-    ScreenNode, SpacerNode, TextNode, UiEnabledBinding, UiProgressBinding,
-    UiReactiveEnabledBinding, UiReactiveProgressBinding, UiReactiveTextBinding,
-    UiReactiveVisibilityBinding, UiTextBinding, UiVisibilityBinding, align_items_from_align,
-    color_from_rgba, ui_text_font,
+    BarNode, ButtonNode, ContainerNode, RuntimeMenuButton, ScreenImageButtonNode, ScreenNode,
+    SpacerNode, TextNode, UiEnabledBinding, UiProgressBinding, UiReactiveEnabledBinding,
+    UiReactiveProgressBinding, UiReactiveTextBinding, UiReactiveVisibilityBinding, UiTextBinding,
+    UiVisibilityBinding, color_from_rgba, ui_text_font,
+};
+use crate::ui::{
+    Align, Anchor, Axis, ContentFit, GridNode, Justify, Length, ScreenTexture, UiImageContentFit,
+    UiTransformState, UiViewport,
 };
 use bevy::prelude::*;
 use super::deferred_image::{PendingImages, mount_texture};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ParentContainerKind {
+    #[default]
+    Root,
+    Box,
+    Row,
+    Column,
+    Grid,
+    ScrollVertical,
+    ScrollHorizontal,
+    Button,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ParentLayoutContext {
+    pub(crate) kind: ParentContainerKind,
+    /// Minimum-weight normalization scale (`>= 1.0`) for flex siblings.
+    pub(crate) weight_scale: f32,
+    /// True once an ancestor has consumed `.safeArea()`.
+    pub(crate) safe_area_consumed: bool,
+}
+
+impl Default for ParentLayoutContext {
+    fn default() -> Self {
+        Self {
+            kind: ParentContainerKind::Root,
+            weight_scale: 1.0,
+            safe_area_consumed: false,
+        }
+    }
+}
+
+/// Attached to nodes that consume `UiSafeAreaInsets` into their padding.
+/// Nested `.safeArea()` nodes never receive this component (no double-application).
+#[derive(Component, Clone, Copy, Debug)]
+pub(crate) struct UiSafeAreaTarget {
+    /// Authored base padding `[top, right, bottom, left]` in logical px.
+    pub(crate) base_padding: [f32; 4],
+}
+
+/// Computes the normalization multiplier so the smallest positive sibling weight
+/// in a flex container is at least `1.0`, avoiding Taffy fractional-sum shrinkage.
+pub(crate) fn compute_weight_scale(children: &[ScreenNode]) -> f32 {
+    let mut min_weight: Option<f32> = None;
+    for child in children {
+        if child.layout().positioned {
+            continue;
+        }
+        let weight = child.layout().weight.or_else(|| match child {
+            ScreenNode::Spacer(SpacerNode { size: None, .. }) => Some(1.0),
+            _ => None,
+        });
+        if let Some(w) = weight
+            && w.is_finite()
+            && w > 0.0
+        {
+            min_weight = Some(min_weight.map_or(w, |cur| cur.min(w)));
+        }
+    }
+    match min_weight {
+        Some(min_w) if min_w < 1.0 => 1.0 / min_w,
+        _ => 1.0,
+    }
+}
 
 pub(crate) fn build_screen_ui_children(
     commands: &mut Commands,
@@ -28,18 +96,11 @@ pub(crate) fn build_screen_ui_children(
 ) -> Vec<Entity> {
     let mut top_level = Vec::new();
 
-    if let Some(texture) = screen.background_texture.as_ref() {
-        let image = crate::scene::save_preview::load_image(
-            asset_server,
-            preview_cache.as_mut().map(|c| &mut **c),
-            &texture.path,
-        );
-        image_handles.push(image.clone());
-        let background = commands
+    if let Some(overlay) = screen.overlay {
+        let backdrop = commands
             .spawn((
                 ScreenUiNode,
                 Pickable::IGNORE,
-                image_node(image, texture.rect),
                 Node {
                     position_type: PositionType::Absolute,
                     left: px(0.0),
@@ -48,132 +109,50 @@ pub(crate) fn build_screen_ui_children(
                     bottom: px(0.0),
                     ..default()
                 },
+                BackgroundColor(color_from_rgba(overlay)),
             ))
             .id();
-        top_level.push(background);
+        top_level.push(backdrop);
     }
 
-    if !screen.panel {
-        for child in &screen.children {
-            let child_entity = spawn_screen_node_entity(
-                commands,
-                root,
-                asset_server,
-                preview_cache.as_mut().map(|c| &mut **c),
-                ui_fonts,
-                ui_style,
-                child,
-                image_handles,
-            );
-            top_level.push(child_entity);
-        }
-        let mut node = Node {
-            width: percent(100.0),
-            height: percent(100.0),
-            position_type: PositionType::Absolute,
-            padding: UiRect::all(px(screen.padding.max(0.0))),
-            row_gap: px(screen.gap.max(0.0)),
-            column_gap: px(screen.gap.max(0.0)),
-            justify_content: justify_from_align(screen.yalign),
-            align_items: align_items_from_align(screen.xalign),
-            ..default()
-        };
-        apply_screen_layout(&mut node, &screen.layout);
-        let authored_height = node.height == percent(100.) && screen.layout.reactive_size.is_none();
-        let content = commands
-            .spawn((
-                ScreenUiNode,
-                Pickable::IGNORE,
-                node,
-                BackgroundColor(
-                    screen
-                        .background
-                        .or(screen.overlay)
-                        .map(color_from_rgba)
-                        .unwrap_or(Color::NONE),
-                ),
-            ))
-            .id();
-        if authored_height { commands.entity(content).insert(crate::display::DesignHeight); }
-        commands.entity(content).add_children(&top_level);
-        apply_live_layout_bindings(commands, content, &screen.layout);
-        return vec![content];
-    }
-
-    let mut panel_node = Node {
-        width: screen.width.map(px).unwrap_or(percent(72.0)),
-        max_width: percent(92.0),
-        padding: UiRect::all(px(screen.padding.max(0.0))),
-        border: UiRect::all(px(1.0)),
-        border_radius: BorderRadius::all(px(18.0)),
-        flex_direction: FlexDirection::Column,
-        row_gap: px(screen.gap.max(0.0)),
-        ..default()
-    };
-    apply_screen_layout(&mut panel_node, &screen.layout);
-    let panel = commands
+    let viewport_region = commands
         .spawn((
             ScreenUiNode,
             Pickable::IGNORE,
-            panel_node,
-            BackgroundColor(
-                screen
-                    .background
-                    .map(color_from_rgba)
-                    .unwrap_or(ui_style.choice_panel_bg),
-            ),
-            BorderColor::all(
-                screen
-                    .border
-                    .map(color_from_rgba)
-                    .unwrap_or(ui_style.choice_button_border),
-            ),
+            Node {
+                position_type: PositionType::Absolute,
+                left: px(0.0),
+                top: px(0.0),
+                width: percent(100.0),
+                height: percent(100.0),
+                display: Display::Flex,
+                justify_content: JustifyContent::Start,
+                align_items: AlignItems::Start,
+                ..default()
+            },
         ))
         .id();
-    apply_live_layout_bindings_inner(commands, panel, &screen.layout, false);
-
-    let mut panel_children = Vec::new();
-    if let Some(title) = screen.title.as_ref() {
-        panel_children.push(
-            commands
-                .spawn((
-                    ScreenUiNode,
-                    Pickable::IGNORE,
-                    Text::new(title.clone()),
-                    ui_text_font(ui_fonts, 34.0),
-                    TextColor(ui_style.speaker_color),
-                    default_text_outline(),
-                ))
-                .id(),
-        );
+    if screen.viewport == UiViewport::Design {
+        commands
+            .entity(viewport_region)
+            .insert(crate::display::DesignViewportRegion);
     }
-    for child in &screen.children {
-        panel_children.push(spawn_screen_node_entity(
-            commands,
-            root,
-            asset_server,
-            preview_cache.as_mut().map(|c| &mut **c),
-            ui_fonts,
-            ui_style,
-            child,
-            image_handles,
-        ));
-    }
-    commands.entity(panel).add_children(&panel_children);
 
-    top_level.push(panel);
-    let content = commands
-        .spawn((
-            ScreenUiNode,
-            Pickable::IGNORE,
-            screen_content_root_node(screen),
-            crate::display::DesignHeight,
-            screen_overlay_background(screen),
-        ))
-        .id();
-    commands.entity(content).add_children(&top_level);
-    apply_layout_visibility(commands, content, &screen.layout);
-    vec![content]
+    let authored_root = spawn_screen_node_in_context(
+        commands,
+        root,
+        asset_server,
+        preview_cache.as_mut().map(|c| &mut **c),
+        ui_fonts,
+        ui_style,
+        &screen.root,
+        image_handles,
+        ParentLayoutContext::default(),
+        true,
+    );
+    commands.entity(viewport_region).add_child(authored_root);
+    top_level.push(viewport_region);
+    top_level
 }
 
 pub(crate) fn screen_root_node() -> Node {
@@ -185,106 +164,172 @@ pub(crate) fn screen_root_node() -> Node {
         right: px(0.0),
         top: px(0.0),
         bottom: px(0.0),
+        display: Display::Flex,
         justify_content: JustifyContent::Start,
         align_items: AlignItems::Start,
         ..default()
     }
 }
 
-pub(crate) fn screen_content_root_node(screen: &ScreenSpec) -> Node {
-    Node {
-        position_type: PositionType::Absolute,
-        width: percent(100.0),
-        height: percent(100.0),
-        left: px(0.0),
-        right: px(0.0),
-        top: px(0.0),
-        bottom: px(0.0),
-        justify_content: if screen.panel {
-            justify_from_align(screen.yalign)
-        } else {
-            JustifyContent::Start
-        },
-        align_items: if screen.panel {
-            align_items_from_align(screen.xalign)
-        } else {
-            AlignItems::Start
-        },
-        padding: UiRect::all(px(if screen.panel { 24.0 } else { 0.0 })),
-        ..default()
-    }
-}
-
-pub(crate) fn screen_overlay_background(screen: &ScreenSpec) -> BackgroundColor {
-    BackgroundColor(
-        screen
-            .overlay
-            .map(color_from_rgba)
-            .unwrap_or(Color::BLACK.with_alpha(0.35)),
-    )
-}
-
+/// Applies `ScreenLayout` onto a `Node` for standalone callers (such as tests)
+/// without parent flex/grid context.
+#[cfg(test)]
 pub(crate) fn apply_screen_layout(node: &mut Node, layout: &ScreenLayout) {
-    if layout.fit_content {
-        node.width = Val::Auto;
-        node.height = Val::Auto;
-        node.flex_shrink = 0.0;
+    *node = build_node_style(
+        node.clone(),
+        layout,
+        ParentLayoutContext::default(),
+        false,
+        None,
+        false,
+    );
+}
+
+/// Pure, idempotent lowering from `(base_node, ScreenLayout, ParentLayoutContext)`
+/// to Bevy `Node`. Used both at initial spawn and on every reactive layout update.
+pub(crate) fn build_node_style(
+    mut node: Node,
+    layout: &ScreenLayout,
+    ctx: ParentLayoutContext,
+    is_authored_root: bool,
+    scroll_viewport: Option<Axis>,
+    is_placement_inner: bool,
+) -> Node {
+    node.box_sizing = BoxSizing::BorderBox;
+
+    // 1. Authored root fills the viewport region on any omitted axis, while
+    // strictly honoring explicit `.fit` (`Some(Length::Fit)`).
+    if is_authored_root && !is_placement_inner {
+        if layout.width.is_none() {
+            node.width = Val::Percent(100.0);
+        }
+        if layout.height.is_none() {
+            node.height = Val::Percent(100.0);
+        }
     }
-    if layout.clip {
+
+    // 2. Explicit sizing & bounds (ignored on Placement's inner visual, which
+    // inherits Placement's dimensions).
+    if !is_placement_inner {
+        if let Some(w) = layout.width {
+            node.width = w.to_val();
+        }
+        if let Some(h) = layout.height {
+            node.height = h.to_val();
+        }
+        if let Some(mw) = layout.min_width {
+            node.min_width = mw.to_val();
+        }
+        if let Some(mh) = layout.min_height {
+            node.min_height = mh.to_val();
+        }
+        if let Some(xw) = layout.max_width {
+            node.max_width = xw.to_val();
+        }
+        if let Some(xh) = layout.max_height {
+            node.max_height = xh.to_val();
+        }
+        if let Some(ar) = layout.aspect_ratio {
+            node.aspect_ratio = Some(ar);
+        }
+    }
+
+    // 3. Padding (except scroll viewports, which apply padding on their inner Content container).
+    if scroll_viewport.is_none() && layout.padding != [0.0; 4] {
+        node.padding = layout.padding_ui_rect();
+    }
+    if let Some(bw) = layout.border_width {
+        node.border = UiRect::all(px(bw.max(0.0)));
+    }
+    if let Some(r) = layout.radius {
+        node.border_radius = BorderRadius::all(px(r.max(0.0)));
+    }
+
+    // 4. Overflow merging: `.clip()` never overwrites a scroll container's scroll axis.
+    if let Some(axis) = scroll_viewport {
+        node.overflow = match axis {
+            Axis::Vertical => Overflow {
+                x: OverflowAxis::Clip,
+                y: OverflowAxis::Scroll,
+            },
+            Axis::Horizontal => Overflow {
+                x: OverflowAxis::Scroll,
+                y: OverflowAxis::Clip,
+            },
+        };
+    } else if layout.clip {
         node.overflow = Overflow::clip();
     }
-    if let Some(width) = layout.width {
-        node.width = px(width);
-    }
-    if let Some(width) = layout.width_percent {
-        node.width = vw(width);
-    }
-    if let Some(height) = layout.height {
-        node.height = px(height);
-    }
-    if let Some(height) = layout.height_percent {
-        node.height = vh(height);
-    }
-    if let Some(min_width) = layout.min_width {
-        node.min_width = px(min_width);
+
+    // 5. Positioning & parent-container child rules (on outer entity only).
+    if !is_placement_inner {
+        if layout.positioned {
+            node.position_type = PositionType::Absolute;
+            node.left = layout.position_x.unwrap_or(Length::Px(0.0)).to_val();
+            node.top = layout.position_y.unwrap_or(Length::Px(0.0)).to_val();
+            node.right = Val::Auto;
+            node.bottom = Val::Auto;
+        } else {
+            match ctx.kind {
+                ParentContainerKind::Box => {
+                    node.grid_column = GridPlacement::start(1);
+                    node.grid_row = GridPlacement::start(1);
+                    if let Some(anchor) = layout.place {
+                        node.justify_self = anchor.to_justify_self();
+                        node.align_self = anchor.to_align_self();
+                    }
+                }
+                ParentContainerKind::Grid => {
+                    if let Some(anchor) = layout.place {
+                        node.justify_self = anchor.to_justify_self();
+                        node.align_self = anchor.to_align_self();
+                    }
+                }
+                ParentContainerKind::Row => {
+                    if let Some(align_self) = layout.align_self {
+                        node.align_self = align_self.to_align_self();
+                    }
+                    if let Some(w) = layout.weight {
+                        if layout.width.is_none() {
+                            node.width = Val::Auto;
+                        }
+                        node.flex_grow = w * ctx.weight_scale;
+                        node.flex_shrink = 1.0;
+                        node.flex_basis = Val::Px(0.0);
+                        if layout.min_width.is_none() {
+                            node.min_width = Val::Px(0.0);
+                        }
+                    }
+                }
+                ParentContainerKind::Column => {
+                    if let Some(align_self) = layout.align_self {
+                        node.align_self = align_self.to_align_self();
+                    }
+                    if let Some(w) = layout.weight {
+                        if layout.height.is_none() {
+                            node.height = Val::Auto;
+                        }
+                        node.flex_grow = w * ctx.weight_scale;
+                        node.flex_shrink = 1.0;
+                        node.flex_basis = Val::Px(0.0);
+                        if layout.min_height.is_none() {
+                            node.min_height = Val::Px(0.0);
+                        }
+                    }
+                }
+                ParentContainerKind::ScrollVertical | ParentContainerKind::ScrollHorizontal => {
+                    if let Some(align_self) = layout.align_self {
+                        node.align_self = align_self.to_align_self();
+                    }
+                    node.flex_shrink = 0.0;
+                }
+                ParentContainerKind::Root | ParentContainerKind::Button => {}
+            }
+        }
     }
 
-    if layout.left.is_some()
-        || layout.left_percent.is_some()
-        || layout.right.is_some()
-        || layout.right_percent.is_some()
-        || layout.top.is_some()
-        || layout.top_percent.is_some()
-        || layout.bottom.is_some()
-        || layout.bottom_percent.is_some()
-    {
-        node.position_type = PositionType::Absolute;
-    }
-    if let Some(left) = layout.left {
-        node.left = px(left);
-    }
-    if let Some(left) = layout.left_percent {
-        node.left = vw(left);
-    }
-    if let Some(right) = layout.right {
-        node.right = px(right);
-    }
-    if let Some(right) = layout.right_percent {
-        node.right = vw(right);
-    }
-    if let Some(top) = layout.top {
-        node.top = px(top);
-    }
-    if let Some(top) = layout.top_percent {
-        node.top = vh(top);
-    }
-    if let Some(bottom) = layout.bottom {
-        node.bottom = px(bottom);
-    }
-    if let Some(bottom) = layout.bottom_percent {
-        node.bottom = vh(bottom);
-    }
-    if let Some(frame) = layout.keyframes.first() {
+    // 6. Keyframe timeline initial rect override (projected quad/rect artwork).
+    if !is_placement_inner && let Some(frame) = layout.keyframes.first() {
         let (origin, u, v) = match *frame {
             crate::ui::UiKeyframe::Rect(_, x, y, w, h, _) => (
                 Vec2::new(x as f32, y as f32),
@@ -308,6 +353,218 @@ pub(crate) fn apply_screen_layout(node: &mut Node, layout: &ScreenLayout) {
         node.width = px(bounds.width());
         node.height = px(bounds.height());
     }
+
+    node
+}
+
+/// Builds the outer Placement `Node` for a non-`TopLeft` anchored positioned node.
+pub(crate) fn build_placement_node(
+    base_node: &Node,
+    layout: &ScreenLayout,
+    is_authored_root: bool,
+) -> Node {
+    let mut node = Node {
+        display: Display::Flex,
+        box_sizing: BoxSizing::BorderBox,
+        position_type: PositionType::Absolute,
+        left: layout.position_x.unwrap_or(Length::Px(0.0)).to_val(),
+        top: layout.position_y.unwrap_or(Length::Px(0.0)).to_val(),
+        width: base_node.width,
+        height: base_node.height,
+        min_width: base_node.min_width,
+        min_height: base_node.min_height,
+        max_width: base_node.max_width,
+        max_height: base_node.max_height,
+        aspect_ratio: base_node.aspect_ratio,
+        ..default()
+    };
+    if is_authored_root {
+        if layout.width.is_none() {
+            node.width = Val::Percent(100.0);
+        }
+        if layout.height.is_none() {
+            node.height = Val::Percent(100.0);
+        }
+    }
+    if let Some(w) = layout.width {
+        node.width = w.to_val();
+    }
+    if let Some(h) = layout.height {
+        node.height = h.to_val();
+    }
+    if let Some(mw) = layout.min_width {
+        node.min_width = mw.to_val();
+    }
+    if let Some(mh) = layout.min_height {
+        node.min_height = mh.to_val();
+    }
+    if let Some(xw) = layout.max_width {
+        node.max_width = xw.to_val();
+    }
+    if let Some(xh) = layout.max_height {
+        node.max_height = xh.to_val();
+    }
+    if let Some(ar) = layout.aspect_ratio {
+        node.aspect_ratio = Some(ar);
+    }
+    node
+}
+
+/// Wraps a visual entity in a Placement entity when `position_anchor != TopLeft`
+/// so percentage anchor translation (`Val2::percent(-ax*100, -ay*100)`) never
+/// conflicts with pixel offsets, hover offsets, or animations on `UiTransformState`.
+#[allow(clippy::too_many_arguments)]
+fn finalize_entity_with_placement(
+    commands: &mut Commands,
+    visual_entity: Entity,
+    base_node: Node,
+    layout: &ScreenLayout,
+    ctx: ParentLayoutContext,
+    is_authored_root: bool,
+    scroll_viewport: Option<Axis>,
+) -> Entity {
+    finalize_entity_with_placement_and_leaf(
+        commands,
+        visual_entity,
+        base_node,
+        layout,
+        ctx,
+        is_authored_root,
+        scroll_viewport,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_entity_with_placement_and_leaf(
+    commands: &mut Commands,
+    visual_entity: Entity,
+    base_node: Node,
+    layout: &ScreenLayout,
+    ctx: ParentLayoutContext,
+    is_authored_root: bool,
+    scroll_viewport: Option<Axis>,
+    text_leaf: Option<Entity>,
+) -> Entity {
+    let split = layout.needs_placement_split();
+    if split {
+        let placement_node = build_placement_node(&base_node, layout, is_authored_root);
+        let (ax, ay) = layout.position_anchor.factors();
+        let placement_entity = commands
+            .spawn((
+                ScreenUiNode,
+                Pickable::IGNORE,
+                placement_node.clone(),
+                UiTransform {
+                    translation: Val2::percent(-ax * 100.0, -ay * 100.0),
+                    ..default()
+                },
+            ))
+            .id();
+        if let Some(z) = layout.z_index {
+            commands.entity(placement_entity).insert(ZIndex(z));
+        }
+        apply_layout_visibility(commands, placement_entity, layout);
+        attach_reactive_geometry(
+            commands,
+            placement_entity,
+            base_node,
+            layout,
+            ctx,
+            is_authored_root,
+            scroll_viewport,
+            Some(visual_entity),
+            text_leaf,
+        );
+        commands.entity(placement_entity).add_child(visual_entity);
+        apply_live_layout_bindings_inner(commands, visual_entity, layout, false, false);
+        placement_entity
+    } else {
+        if let Some(z) = layout.z_index {
+            commands.entity(visual_entity).insert(ZIndex(z));
+        }
+        attach_reactive_geometry(
+            commands,
+            visual_entity,
+            base_node,
+            layout,
+            ctx,
+            is_authored_root,
+            scroll_viewport,
+            None,
+            text_leaf,
+        );
+        apply_live_layout_bindings_inner(commands, visual_entity, layout, true, false);
+        visual_entity
+    }
+}
+
+pub(crate) fn text_leaf_node(
+    layout: &ScreenLayout,
+    ctx: ParentLayoutContext,
+    is_authored_root: bool,
+) -> Node {
+    let in_row = ctx.kind == ParentContainerKind::Row && !layout.positioned;
+    let in_scroll_v = ctx.kind == ParentContainerKind::ScrollVertical && !layout.positioned;
+    let constrained_width = layout.width.is_some_and(|w| w != Length::Fit)
+        || (is_authored_root && layout.width.is_none())
+        || layout.max_width.is_some()
+        || (in_row && layout.weight.is_some())
+        || in_scroll_v;
+    if layout.text_fit {
+        Node {
+            position_type: PositionType::Absolute,
+            left: px(0.0),
+            width: percent(100.0),
+            height: percent(100.0),
+            min_width: px(0.0),
+            flex_shrink: 1.0,
+            ..default()
+        }
+    } else {
+        Node {
+            width: if constrained_width {
+                percent(100.0)
+            } else {
+                Val::Auto
+            },
+            min_width: if constrained_width || in_row {
+                px(0.0)
+            } else {
+                Val::Auto
+            },
+            flex_shrink: if constrained_width || in_row { 1.0 } else { 0.0 },
+            ..default()
+        }
+    }
+}
+
+fn spawn_background_image_layer(
+    commands: &mut Commands,
+    container: Entity,
+    asset_server: &AssetServer,
+    preview_cache: Option<&mut crate::scene::save_preview::SavePreviewCache>,
+    texture: &ScreenTexture,
+    image_handles: &mut Vec<Handle<Image>>,
+) {
+    let image = crate::scene::save_preview::load_image(asset_server, preview_cache, &texture.path);
+    image_handles.push(image.clone());
+    let bg = commands
+        .spawn((
+            ScreenUiNode,
+            Pickable::IGNORE,
+            stretched_image_node(image, texture.rect),
+            Node {
+                position_type: PositionType::Absolute,
+                left: px(0.0),
+                right: px(0.0),
+                top: px(0.0),
+                bottom: px(0.0),
+                ..default()
+            },
+        ))
+        .id();
+    commands.entity(container).add_child(bg);
 }
 
 pub(crate) fn screen_text_font(ui_fonts: &UiFonts, size: f32, layout: &ScreenLayout) -> TextFont {
@@ -336,6 +593,7 @@ pub(crate) fn screen_text_initial(source: &str, layout: &ScreenLayout) -> String
         .map_or_else(String::new, |document| document.text)
 }
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) fn spawn_screen_node_entity(
     commands: &mut Commands,
     root: Entity,
@@ -346,7 +604,7 @@ pub(crate) fn spawn_screen_node_entity(
     node: &ScreenNode,
     image_handles: &mut Vec<Handle<Image>>,
 ) -> Entity {
-    spawn_screen_node_in_container(
+    spawn_screen_node_in_context(
         commands,
         root,
         asset_server,
@@ -355,11 +613,13 @@ pub(crate) fn spawn_screen_node_entity(
         ui_style,
         node,
         image_handles,
+        ParentLayoutContext::default(),
         false,
     )
 }
 
-pub(crate) fn spawn_screen_node_in_container(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn spawn_screen_node_in_context(
     commands: &mut Commands,
     root: Entity,
     asset_server: &AssetServer,
@@ -368,18 +628,637 @@ pub(crate) fn spawn_screen_node_in_container(
     ui_style: &UiStyle,
     node: &ScreenNode,
     image_handles: &mut Vec<Handle<Image>>,
-    fill_text_width: bool,
+    ctx: ParentLayoutContext,
+    is_authored_root: bool,
 ) -> Entity {
     match node {
-        ScreenNode::Input(input) => crate::scene::widgets::spawn_input(
-            commands,
-            root,
-            input,
-            ui_fonts,
-            asset_server,
-            preview_cache,
-            image_handles,
-        ),
+        ScreenNode::Input(input) => {
+            // P1-3: Route inputs through common parent-aware layout and placement
+            // finalization so row `.weight`/grid placement work, anchored `.position`
+            // is never double-applied, and reactive rebuilds preserve widget defaults.
+            let base = crate::scene::widgets::input_base_node(input);
+            let split = input.layout.needs_placement_split();
+            let mut visual_node = build_node_style(
+                base.clone(),
+                &input.layout,
+                ctx,
+                is_authored_root,
+                None,
+                split,
+            );
+            if split {
+                let placement = build_placement_node(&base, &input.layout, is_authored_root);
+                visual_node.width = if placement.width != Val::Auto {
+                    percent(100.0)
+                } else {
+                    Val::Auto
+                };
+                visual_node.height = if placement.height != Val::Auto {
+                    percent(100.0)
+                } else {
+                    Val::Auto
+                };
+            }
+            let visual = crate::scene::widgets::spawn_input(
+                commands,
+                root,
+                input,
+                visual_node,
+                ui_fonts,
+                asset_server,
+                preview_cache,
+                image_handles,
+            );
+            finalize_entity_with_placement(
+                commands,
+                visual,
+                base,
+                &input.layout,
+                ctx,
+                is_authored_root,
+                None,
+            )
+        }
+        ScreenNode::Box(ContainerNode { layout, children }) => {
+            let base = Node {
+                display: Display::Grid,
+                grid_template_columns: vec![GridTrack::auto()],
+                grid_template_rows: vec![GridTrack::auto()],
+                justify_items: layout
+                    .content_align
+                    .unwrap_or(Anchor::TopLeft)
+                    .to_justify_items(),
+                align_items: layout
+                    .content_align
+                    .unwrap_or(Anchor::TopLeft)
+                    .to_align_items(),
+                ..default()
+            };
+            let split = layout.needs_placement_split();
+            let mut visual_node = build_node_style(
+                base.clone(),
+                layout,
+                ctx,
+                is_authored_root,
+                None,
+                split,
+            );
+            if split {
+                let placement = build_placement_node(&base, layout, is_authored_root);
+                visual_node.width = if placement.width != Val::Auto {
+                    percent(100.0)
+                } else {
+                    Val::Auto
+                };
+                visual_node.height = if placement.height != Val::Auto {
+                    percent(100.0)
+                } else {
+                    Val::Auto
+                };
+            }
+            let container = commands
+                .spawn((
+                    ScreenUiNode,
+                    Pickable::IGNORE,
+                    visual_node,
+                    BackgroundColor(layout.surface.map(color_from_rgba).unwrap_or(Color::NONE)),
+                    BorderColor::all(
+                        layout
+                            .border_color
+                            .map(color_from_rgba)
+                            .unwrap_or(Color::NONE),
+                    ),
+                ))
+                .id();
+            let consumes_safe_area = layout.safe_area && !ctx.safe_area_consumed;
+            if consumes_safe_area {
+                commands.entity(container).insert(UiSafeAreaTarget {
+                    base_padding: layout.padding,
+                });
+            }
+            if let Some(tex) = &layout.background_texture {
+                spawn_background_image_layer(
+                    commands,
+                    container,
+                    asset_server,
+                    preview_cache.as_mut().map(|c| &mut **c),
+                    tex,
+                    image_handles,
+                );
+            }
+            let child_ctx = ParentLayoutContext {
+                kind: ParentContainerKind::Box,
+                weight_scale: 1.0,
+                safe_area_consumed: ctx.safe_area_consumed || consumes_safe_area,
+            };
+            let child_entities: Vec<_> = children
+                .iter()
+                .map(|child| {
+                    spawn_screen_node_in_context(
+                        commands,
+                        root,
+                        asset_server,
+                        preview_cache.as_mut().map(|c| &mut **c),
+                        ui_fonts,
+                        ui_style,
+                        child,
+                        image_handles,
+                        child_ctx,
+                        false,
+                    )
+                })
+                .collect();
+            commands.entity(container).add_children(&child_entities);
+            finalize_entity_with_placement(
+                commands,
+                container,
+                base,
+                layout,
+                ctx,
+                is_authored_root,
+                None,
+            )
+        }
+        ScreenNode::Grid(GridNode {
+            columns,
+            layout,
+            children,
+        }) => {
+            let base = Node {
+                display: Display::Grid,
+                width: percent(100.0),
+                grid_template_columns: vec![RepeatedGridTrack::flex((*columns).max(1), 1.0)],
+                row_gap: px(layout.gap),
+                column_gap: px(layout.gap),
+                justify_items: layout
+                    .content_align
+                    .unwrap_or(Anchor::TopLeft)
+                    .to_justify_items(),
+                align_items: layout
+                    .content_align
+                    .unwrap_or(Anchor::TopLeft)
+                    .to_align_items(),
+                ..default()
+            };
+            let split = layout.needs_placement_split();
+            let mut visual_node = build_node_style(
+                base.clone(),
+                layout,
+                ctx,
+                is_authored_root,
+                None,
+                split,
+            );
+            if split {
+                let placement = build_placement_node(&base, layout, is_authored_root);
+                visual_node.width = if placement.width != Val::Auto {
+                    percent(100.0)
+                } else {
+                    Val::Auto
+                };
+                visual_node.height = if placement.height != Val::Auto {
+                    percent(100.0)
+                } else {
+                    Val::Auto
+                };
+            }
+            let container = commands
+                .spawn((
+                    ScreenUiNode,
+                    Pickable::IGNORE,
+                    visual_node,
+                    BackgroundColor(layout.surface.map(color_from_rgba).unwrap_or(Color::NONE)),
+                    BorderColor::all(
+                        layout
+                            .border_color
+                            .map(color_from_rgba)
+                            .unwrap_or(Color::NONE),
+                    ),
+                ))
+                .id();
+            let consumes_safe_area = layout.safe_area && !ctx.safe_area_consumed;
+            if consumes_safe_area {
+                commands.entity(container).insert(UiSafeAreaTarget {
+                    base_padding: layout.padding,
+                });
+            }
+            if let Some(tex) = &layout.background_texture {
+                spawn_background_image_layer(
+                    commands,
+                    container,
+                    asset_server,
+                    preview_cache.as_mut().map(|c| &mut **c),
+                    tex,
+                    image_handles,
+                );
+            }
+            let child_ctx = ParentLayoutContext {
+                kind: ParentContainerKind::Grid,
+                weight_scale: 1.0,
+                safe_area_consumed: ctx.safe_area_consumed || consumes_safe_area,
+            };
+            let child_entities: Vec<_> = children
+                .iter()
+                .map(|child| {
+                    spawn_screen_node_in_context(
+                        commands,
+                        root,
+                        asset_server,
+                        preview_cache.as_mut().map(|c| &mut **c),
+                        ui_fonts,
+                        ui_style,
+                        child,
+                        image_handles,
+                        child_ctx,
+                        false,
+                    )
+                })
+                .collect();
+            commands.entity(container).add_children(&child_entities);
+            finalize_entity_with_placement(
+                commands,
+                container,
+                base,
+                layout,
+                ctx,
+                is_authored_root,
+                None,
+            )
+        }
+        ScreenNode::Row(ContainerNode { layout, children }) => {
+            let base = Node {
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                column_gap: px(layout.gap),
+                justify_content: layout
+                    .justify
+                    .unwrap_or(Justify::Start)
+                    .to_justify_content(),
+                align_items: layout.align.unwrap_or(Align::Start).to_align_items(),
+                ..default()
+            };
+            let split = layout.needs_placement_split();
+            let mut visual_node = build_node_style(
+                base.clone(),
+                layout,
+                ctx,
+                is_authored_root,
+                None,
+                split,
+            );
+            if split {
+                let placement = build_placement_node(&base, layout, is_authored_root);
+                visual_node.width = if placement.width != Val::Auto {
+                    percent(100.0)
+                } else {
+                    Val::Auto
+                };
+                visual_node.height = if placement.height != Val::Auto {
+                    percent(100.0)
+                } else {
+                    Val::Auto
+                };
+            }
+            let container = commands
+                .spawn((
+                    ScreenUiNode,
+                    Pickable::IGNORE,
+                    visual_node,
+                    BackgroundColor(layout.surface.map(color_from_rgba).unwrap_or(Color::NONE)),
+                    BorderColor::all(
+                        layout
+                            .border_color
+                            .map(color_from_rgba)
+                            .unwrap_or(Color::NONE),
+                    ),
+                ))
+                .id();
+            let consumes_safe_area = layout.safe_area && !ctx.safe_area_consumed;
+            if consumes_safe_area {
+                commands.entity(container).insert(UiSafeAreaTarget {
+                    base_padding: layout.padding,
+                });
+            }
+            if let Some(tex) = &layout.background_texture {
+                spawn_background_image_layer(
+                    commands,
+                    container,
+                    asset_server,
+                    preview_cache.as_mut().map(|c| &mut **c),
+                    tex,
+                    image_handles,
+                );
+            }
+            let child_ctx = ParentLayoutContext {
+                kind: ParentContainerKind::Row,
+                weight_scale: compute_weight_scale(children),
+                safe_area_consumed: ctx.safe_area_consumed || consumes_safe_area,
+            };
+            let child_entities: Vec<_> = children
+                .iter()
+                .map(|child| {
+                    spawn_screen_node_in_context(
+                        commands,
+                        root,
+                        asset_server,
+                        preview_cache.as_mut().map(|c| &mut **c),
+                        ui_fonts,
+                        ui_style,
+                        child,
+                        image_handles,
+                        child_ctx,
+                        false,
+                    )
+                })
+                .collect();
+            commands.entity(container).add_children(&child_entities);
+            finalize_entity_with_placement(
+                commands,
+                container,
+                base,
+                layout,
+                ctx,
+                is_authored_root,
+                None,
+            )
+        }
+        ScreenNode::Column(ContainerNode { layout, children }) => {
+            let base = Node {
+                display: Display::Flex,
+                flex_direction: FlexDirection::Column,
+                row_gap: px(layout.gap),
+                justify_content: layout
+                    .justify
+                    .unwrap_or(Justify::Start)
+                    .to_justify_content(),
+                align_items: layout.align.unwrap_or(Align::Start).to_align_items(),
+                ..default()
+            };
+            let split = layout.needs_placement_split();
+            let mut visual_node = build_node_style(
+                base.clone(),
+                layout,
+                ctx,
+                is_authored_root,
+                None,
+                split,
+            );
+            if split {
+                let placement = build_placement_node(&base, layout, is_authored_root);
+                visual_node.width = if placement.width != Val::Auto {
+                    percent(100.0)
+                } else {
+                    Val::Auto
+                };
+                visual_node.height = if placement.height != Val::Auto {
+                    percent(100.0)
+                } else {
+                    Val::Auto
+                };
+            }
+            let container = commands
+                .spawn((
+                    ScreenUiNode,
+                    Pickable::IGNORE,
+                    visual_node,
+                    BackgroundColor(layout.surface.map(color_from_rgba).unwrap_or(Color::NONE)),
+                    BorderColor::all(
+                        layout
+                            .border_color
+                            .map(color_from_rgba)
+                            .unwrap_or(Color::NONE),
+                    ),
+                ))
+                .id();
+            let consumes_safe_area = layout.safe_area && !ctx.safe_area_consumed;
+            if consumes_safe_area {
+                commands.entity(container).insert(UiSafeAreaTarget {
+                    base_padding: layout.padding,
+                });
+            }
+            if let Some(tex) = &layout.background_texture {
+                spawn_background_image_layer(
+                    commands,
+                    container,
+                    asset_server,
+                    preview_cache.as_mut().map(|c| &mut **c),
+                    tex,
+                    image_handles,
+                );
+            }
+            let child_ctx = ParentLayoutContext {
+                kind: ParentContainerKind::Column,
+                weight_scale: compute_weight_scale(children),
+                safe_area_consumed: ctx.safe_area_consumed || consumes_safe_area,
+            };
+            let child_entities: Vec<_> = children
+                .iter()
+                .map(|child| {
+                    spawn_screen_node_in_context(
+                        commands,
+                        root,
+                        asset_server,
+                        preview_cache.as_mut().map(|c| &mut **c),
+                        ui_fonts,
+                        ui_style,
+                        child,
+                        image_handles,
+                        child_ctx,
+                        false,
+                    )
+                })
+                .collect();
+            commands.entity(container).add_children(&child_entities);
+            finalize_entity_with_placement(
+                commands,
+                container,
+                base,
+                layout,
+                ctx,
+                is_authored_root,
+                None,
+            )
+        }
+        ScreenNode::Scrollable(scrollable) => {
+            let axis = scrollable.axis;
+            let base = match axis {
+                Axis::Vertical => Node {
+                    display: Display::Flex,
+                    width: percent(100.0),
+                    flex_direction: FlexDirection::Column,
+                    overflow: Overflow {
+                        x: OverflowAxis::Clip,
+                        y: OverflowAxis::Scroll,
+                    },
+                    ..default()
+                },
+                Axis::Horizontal => Node {
+                    display: Display::Flex,
+                    height: percent(100.0),
+                    flex_direction: FlexDirection::Row,
+                    overflow: Overflow {
+                        x: OverflowAxis::Scroll,
+                        y: OverflowAxis::Clip,
+                    },
+                    ..default()
+                },
+            };
+            let split = scrollable.layout.needs_placement_split();
+            let mut viewport_node = build_node_style(
+                base.clone(),
+                &scrollable.layout,
+                ctx,
+                is_authored_root,
+                Some(axis),
+                split,
+            );
+            if split {
+                let placement = build_placement_node(&base, &scrollable.layout, is_authored_root);
+                viewport_node.width = if placement.width != Val::Auto {
+                    percent(100.0)
+                } else {
+                    Val::Auto
+                };
+                viewport_node.height = if placement.height != Val::Auto {
+                    percent(100.0)
+                } else {
+                    Val::Auto
+                };
+            }
+            let viewport = commands
+                .spawn((
+                    ScreenUiNode,
+                    ScreenUiScrollable {
+                        speed: scrollable.speed,
+                        axis,
+                    },
+                    crate::ui::InitialScrollAnchor {
+                        anchor: scrollable.default_scroll_anchor,
+                        axis,
+                    },
+                    ScrollPosition::default(),
+                    viewport_node,
+                    BackgroundColor(
+                        scrollable
+                            .layout
+                            .surface
+                            .map(color_from_rgba)
+                            .unwrap_or(Color::NONE),
+                    ),
+                    BorderColor::all(
+                        scrollable
+                            .layout
+                            .border_color
+                            .map(color_from_rgba)
+                            .unwrap_or(Color::NONE),
+                    ),
+                ))
+                .id();
+            if let Some(origin) = scrollable.origin {
+                commands.entity(viewport).insert(UiScrollOrigin(origin));
+            }
+            if let Some(tex) = &scrollable.layout.background_texture {
+                spawn_background_image_layer(
+                    commands,
+                    viewport,
+                    asset_server,
+                    preview_cache.as_mut().map(|c| &mut **c),
+                    tex,
+                    image_handles,
+                );
+            }
+
+            // Inner Content container (P1-1 two-layer lowering):
+            // Cross axis = 100%, scroll axis = Auto, flex_shrink = 0.0.
+            let content_node = match axis {
+                Axis::Vertical => Node {
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Column,
+                    width: percent(100.0),
+                    height: Val::Auto,
+                    flex_shrink: 0.0,
+                    padding: scrollable.layout.padding_ui_rect(),
+                    row_gap: px(scrollable.layout.gap),
+                    align_items: scrollable
+                        .layout
+                        .align
+                        .unwrap_or(Align::Start)
+                        .to_align_items(),
+                    justify_content: scrollable
+                        .layout
+                        .justify
+                        .unwrap_or(Justify::Start)
+                        .to_justify_content(),
+                    ..default()
+                },
+                Axis::Horizontal => Node {
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    width: Val::Auto,
+                    height: percent(100.0),
+                    flex_shrink: 0.0,
+                    padding: scrollable.layout.padding_ui_rect(),
+                    column_gap: px(scrollable.layout.gap),
+                    align_items: scrollable
+                        .layout
+                        .align
+                        .unwrap_or(Align::Start)
+                        .to_align_items(),
+                    justify_content: scrollable
+                        .layout
+                        .justify
+                        .unwrap_or(Justify::Start)
+                        .to_justify_content(),
+                    ..default()
+                },
+            };
+            let content = commands
+                .spawn((ScreenUiNode, Pickable::IGNORE, content_node))
+                .id();
+            let consumes_safe_area = scrollable.layout.safe_area && !ctx.safe_area_consumed;
+            if consumes_safe_area {
+                commands.entity(content).insert(UiSafeAreaTarget {
+                    base_padding: scrollable.layout.padding,
+                });
+            }
+            let child_ctx = ParentLayoutContext {
+                kind: match axis {
+                    Axis::Vertical => ParentContainerKind::ScrollVertical,
+                    Axis::Horizontal => ParentContainerKind::ScrollHorizontal,
+                },
+                weight_scale: 1.0,
+                safe_area_consumed: ctx.safe_area_consumed || consumes_safe_area,
+            };
+            let children: Vec<_> = scrollable
+                .children
+                .iter()
+                .map(|child| {
+                    spawn_screen_node_in_context(
+                        commands,
+                        root,
+                        asset_server,
+                        preview_cache.as_mut().map(|c| &mut **c),
+                        ui_fonts,
+                        ui_style,
+                        child,
+                        image_handles,
+                        child_ctx,
+                        false,
+                    )
+                })
+                .collect();
+            commands.entity(content).add_children(&children);
+            commands.entity(viewport).add_child(content);
+            finalize_entity_with_placement(
+                commands,
+                viewport,
+                base,
+                &scrollable.layout,
+                ctx,
+                is_authored_root,
+                Some(axis),
+            )
+        }
         ScreenNode::Text(TextNode {
             text,
             binding,
@@ -389,52 +1268,71 @@ pub(crate) fn spawn_screen_node_in_container(
             align,
             layout,
         }) => {
-            let mut node = Node {
-                flex_shrink: 0.0,
+            let in_row = ctx.kind == ParentContainerKind::Row && !layout.positioned;
+            let base = Node {
+                display: Display::Flex,
+                flex_shrink: if in_row { 1.0 } else { 0.0 },
+                min_width: if in_row { px(0.0) } else { Val::Auto },
                 ..default()
             };
-            apply_screen_layout(&mut node, layout);
-            let fill_text_width = fill_text_width
-                && !layout.fit_content
-                && layout.width.is_none()
-                && layout.width_percent.is_none();
-            if fill_text_width {
-                node.width = percent(100);
+            let split = layout.needs_placement_split();
+            let mut wrapper_node = build_node_style(
+                base.clone(),
+                layout,
+                ctx,
+                is_authored_root,
+                None,
+                split,
+            );
+            if split {
+                let placement = build_placement_node(&base, layout, is_authored_root);
+                wrapper_node.width = if placement.width != Val::Auto {
+                    percent(100.0)
+                } else {
+                    Val::Auto
+                };
+                wrapper_node.height = if placement.height != Val::Auto {
+                    percent(100.0)
+                } else {
+                    Val::Auto
+                };
             }
-            // Authored layout/visibility belongs to the wrapper. The text leaf
-            // can hide during fitting without overriding .visible(...) or
-            // removing its box from Bevy layout.
             let wrapper = commands
-                .spawn((ScreenUiNode, Pickable::IGNORE, node.clone()))
+                .spawn((
+                    ScreenUiNode,
+                    Pickable::IGNORE,
+                    wrapper_node.clone(),
+                    BackgroundColor(layout.surface.map(color_from_rgba).unwrap_or(Color::NONE)),
+                    BorderColor::all(
+                        layout
+                            .border_color
+                            .map(color_from_rgba)
+                            .unwrap_or(Color::NONE),
+                    ),
+                ))
                 .id();
-            if layout.text_fit {
-                node = Node {
-                    position_type: PositionType::Absolute,
-                    left: px(0),
-                    width: percent(100),
-                    height: percent(100),
-                    min_width: px(0),
-                    flex_shrink: 0.0,
-                    ..default()
-                };
-            } else {
-                let constrained =
-                    fill_text_width || layout.width.is_some() || layout.width_percent.is_some();
-                node = Node {
-                    width: if constrained { percent(100) } else { Val::Auto },
-                    min_width: if constrained { px(0) } else { Val::Auto },
-                    flex_shrink: 0.0,
-                    ..default()
-                };
+            if let Some(tex) = &layout.background_texture {
+                spawn_background_image_layer(
+                    commands,
+                    wrapper,
+                    asset_server,
+                    preview_cache.as_mut().map(|c| &mut **c),
+                    tex,
+                    image_handles,
+                );
             }
+            let leaf_node = text_leaf_node(layout, ctx, is_authored_root);
             let entity = commands
                 .spawn((
                     ScreenUiNode,
                     Pickable::IGNORE,
-                    node,
+                    leaf_node,
                     Text::new(screen_text_initial(text, layout)),
                     screen_text_font(ui_fonts, *size, layout),
-                    layout.line_height.map(bevy::text::LineHeight::Px).unwrap_or_default(),
+                    layout
+                        .line_height
+                        .map(bevy::text::LineHeight::Px)
+                        .unwrap_or_default(),
                     TextLayout::new(
                         justify_text_from_align(align.unwrap_or(0.0)),
                         if layout.text_fit {
@@ -498,9 +1396,9 @@ pub(crate) fn spawn_screen_node_in_container(
                         artwork,
                         Node {
                             position_type: PositionType::Absolute,
-                            left: px(0),
+                            left: px(0.0),
                             top: px(underline.offset),
-                            width: px(0),
+                            width: px(0.0),
                             height: px(underline.height),
                             ..default()
                         },
@@ -508,8 +1406,16 @@ pub(crate) fn spawn_screen_node_in_container(
                     .id();
                 commands.entity(entity).add_child(line);
             }
-            apply_live_layout_bindings(commands, wrapper, layout);
-            wrapper
+            finalize_entity_with_placement_and_leaf(
+                commands,
+                wrapper,
+                base,
+                layout,
+                ctx,
+                is_authored_root,
+                None,
+                Some(entity),
+            )
         }
         ScreenNode::Button(ButtonNode {
             hovered_when_disabled,
@@ -559,31 +1465,13 @@ pub(crate) fn spawn_screen_node_in_container(
             });
             image_handles.extend(normal_texture.iter().cloned());
             image_handles.extend(hovered_texture.iter().cloned());
-            // A textured button uses its image as the complete visual surface.
-            // Keep the Bevy UI background transparent unless the script
-            // explicitly layers a color behind it.
-            let textured = background_texture.is_some();
-            let normal_background = background.map(color_from_rgba).unwrap_or_else(|| {
-                if textured {
-                    Color::NONE
-                } else {
-                    ui_style.choice_button_bg
-                }
-            });
-            let hovered_background = hovered_background.map(color_from_rgba).unwrap_or_else(|| {
-                if textured {
-                    Color::NONE
-                } else {
-                    ui_style.choice_button_hovered
-                }
-            });
-            let pressed_background = pressed_background.map(color_from_rgba).unwrap_or_else(|| {
-                if textured {
-                    Color::NONE
-                } else {
-                    ui_style.choice_button_pressed
-                }
-            });
+            let normal_background = background.map(color_from_rgba).unwrap_or(Color::NONE);
+            let hovered_background = hovered_background
+                .map(color_from_rgba)
+                .unwrap_or(normal_background);
+            let pressed_background = pressed_background
+                .map(color_from_rgba)
+                .unwrap_or(hovered_background);
             let insensitive_background = normal_background;
             let normal_text_color = color
                 .map(color_from_rgba)
@@ -597,19 +1485,50 @@ pub(crate) fn spawn_screen_node_in_container(
             let insensitive_text_color = insensitive_color
                 .map(color_from_rgba)
                 .unwrap_or(normal_text_color.with_alpha(0.45));
-            let mut button_node = Node {
-                width: percent(100.0),
-                border: UiRect::all(px(border_width.unwrap_or(1.0).max(0.0))),
-                padding: UiRect::axes(
-                    px(padding_x.unwrap_or(18.0).max(0.0)),
-                    px(padding_y.unwrap_or(14.0).max(0.0)),
-                ),
+
+            // P1-2: Unified `.fit x .fit` transparent interaction box unless styled.
+            let base = Node {
+                display: Display::Flex,
+                width: Val::Auto,
+                height: Val::Auto,
+                border: UiRect::all(px(border_width.unwrap_or(0.0).max(0.0))),
+                padding: if layout.padding != [0.0; 4] {
+                    layout.padding_ui_rect()
+                } else {
+                    UiRect::axes(
+                        px(padding_x.unwrap_or(0.0).max(0.0)),
+                        px(padding_y.unwrap_or(0.0).max(0.0)),
+                    )
+                },
                 justify_content: justify_from_align(align.unwrap_or(0.5)),
                 align_items: AlignItems::Center,
-                border_radius: BorderRadius::all(px(radius.unwrap_or(14.0).max(0.0))),
+                border_radius: BorderRadius::all(px(radius.unwrap_or(0.0).max(0.0))),
                 ..default()
             };
-            apply_screen_layout(&mut button_node, layout);
+            let split = layout.needs_placement_split();
+            let mut button_node = build_node_style(
+                base.clone(),
+                layout,
+                ctx,
+                is_authored_root,
+                None,
+                split,
+            );
+            if split {
+                let placement = build_placement_node(&base, layout, is_authored_root);
+                button_node.width = if placement.width != Val::Auto {
+                    percent(100.0)
+                } else {
+                    Val::Auto
+                };
+                button_node.height = if placement.height != Val::Auto {
+                    percent(100.0)
+                } else {
+                    Val::Auto
+                };
+            }
+            let overlay_justify = button_node.justify_content;
+            let overlay_align = button_node.align_items;
             let initial_background = if *enabled {
                 normal_background
             } else {
@@ -625,14 +1544,17 @@ pub(crate) fn spawn_screen_node_in_container(
             } else {
                 String::new()
             };
-            let text = commands
+            let text_entity = commands
                 .spawn((
                     ScreenUiNode,
                     ScreenUiButtonText,
                     Pickable::IGNORE,
                     Text::new(screen_text_initial(&label_source, layout)),
                     screen_text_font(ui_fonts, *size, layout),
-                    layout.line_height.map(bevy::text::LineHeight::Px).unwrap_or_default(),
+                    layout
+                        .line_height
+                        .map(bevy::text::LineHeight::Px)
+                        .unwrap_or_default(),
                     TextColor(initial_text_color),
                     TextLayout {
                         justify: justify_text_from_align(align.unwrap_or(0.5)),
@@ -648,7 +1570,7 @@ pub(crate) fn spawn_screen_node_in_container(
                     },
                 ))
                 .id();
-            commands.entity(text).insert((
+            commands.entity(text_entity).insert((
                 crate::scene::rich_text::RichTextSource::new(label_source, layout),
                 crate::scene::rich_text::RichGlyphs::default(),
             ));
@@ -657,15 +1579,8 @@ pub(crate) fn spawn_screen_node_in_container(
                     ScreenUiNode,
                     Button,
                     button_node,
-                    UiTransform::IDENTITY,
                     BackgroundColor(initial_background),
-                    BorderColor::all(border.map(color_from_rgba).unwrap_or_else(|| {
-                        if textured {
-                            Color::NONE
-                        } else {
-                            ui_style.choice_button_border
-                        }
-                    })),
+                    BorderColor::all(border.map(color_from_rgba).unwrap_or(Color::NONE)),
                 ))
                 .id();
             if let Some(image) = normal_texture.clone() {
@@ -673,13 +1588,22 @@ pub(crate) fn spawn_screen_node_in_container(
                     image,
                     background_texture.as_ref().and_then(|texture| texture.rect),
                 ));
+            } else if let Some(tex) = &layout.background_texture {
+                spawn_background_image_layer(
+                    commands,
+                    button,
+                    asset_server,
+                    preview_cache.as_mut().map(|c| &mut **c),
+                    tex,
+                    image_handles,
+                );
             }
             commands.entity(button).insert(ScreenUiButton {
                 hovered_when_disabled: *hovered_when_disabled,
                 root,
                 value: value.clone(),
                 enabled: *enabled,
-                text_entity: text,
+                text_entity,
                 normal_background,
                 hovered_background,
                 pressed_background,
@@ -724,16 +1648,30 @@ pub(crate) fn spawn_screen_node_in_container(
             let has_states = hovered_content.is_some() || pressed_content.is_some();
             let normal_parent = if has_states {
                 let group = commands
-                    .spawn((ScreenUiNode, Pickable::IGNORE, Node::default()))
+                    .spawn((
+                        ScreenUiNode,
+                        Pickable::IGNORE,
+                        Node::default(),
+                        Visibility::Inherited,
+                    ))
                     .id();
                 commands.entity(button).add_child(group);
                 group
             } else {
                 button
             };
-            commands.entity(normal_parent).add_child(text);
+            if children.is_empty() {
+                commands.entity(normal_parent).add_child(text_entity);
+            } else {
+                commands.entity(text_entity).despawn();
+            }
+            let child_ctx = ParentLayoutContext {
+                kind: ParentContainerKind::Button,
+                weight_scale: 1.0,
+                safe_area_consumed: ctx.safe_area_consumed,
+            };
             for child in children {
-                let child = spawn_screen_node_entity(
+                let child = spawn_screen_node_in_context(
                     commands,
                     root,
                     asset_server,
@@ -742,10 +1680,15 @@ pub(crate) fn spawn_screen_node_in_container(
                     ui_style,
                     child,
                     image_handles,
+                    child_ctx,
+                    false,
                 );
                 commands.entity(normal_parent).add_child(child);
             }
             if has_states {
+                // P1-7: Alternate button state layers are layout-independent
+                // absolute overlays toggled via `Visibility`, so normal content
+                // alone determines intrinsic size and siblings never shift.
                 let mut states = [None, None];
                 for (index, content) in [hovered_content, pressed_content].into_iter().enumerate() {
                     if let Some(content) = content.as_deref() {
@@ -754,12 +1697,20 @@ pub(crate) fn spawn_screen_node_in_container(
                                 ScreenUiNode,
                                 Pickable::IGNORE,
                                 Node {
-                                    display: Display::None,
+                                    position_type: PositionType::Absolute,
+                                    left: px(0.0),
+                                    right: px(0.0),
+                                    top: px(0.0),
+                                    bottom: px(0.0),
+                                    display: Display::Flex,
+                                    justify_content: overlay_justify,
+                                    align_items: overlay_align,
                                     ..default()
                                 },
+                                Visibility::Hidden,
                             ))
                             .id();
-                        let child = spawn_screen_node_entity(
+                        let child = spawn_screen_node_in_context(
                             commands,
                             root,
                             asset_server,
@@ -768,6 +1719,8 @@ pub(crate) fn spawn_screen_node_in_container(
                             ui_style,
                             content,
                             image_handles,
+                            child_ctx,
+                            false,
                         );
                         commands.entity(group).add_child(child);
                         commands.entity(button).add_child(group);
@@ -780,10 +1733,21 @@ pub(crate) fn spawn_screen_node_in_container(
                     pressed: states[1],
                 });
             }
-            apply_live_layout_bindings(commands, button, layout);
-            button
+            finalize_entity_with_placement(
+                commands,
+                button,
+                base,
+                layout,
+                ctx,
+                is_authored_root,
+                None,
+            )
         }
-        ScreenNode::Image(crate::scene::ScreenImageNode { texture, placeholder, layout }) => {
+        ScreenNode::Image(crate::scene::ScreenImageNode {
+            texture,
+            placeholder,
+            layout,
+        }) => {
             let (image, rect, pending) = mount_texture(
                 asset_server,
                 preview_cache.as_mut().map(|c| &mut **c),
@@ -791,19 +1755,59 @@ pub(crate) fn spawn_screen_node_in_container(
                 placeholder.as_ref(),
                 image_handles,
             );
-            let mut node = Node::default();
-            apply_screen_layout(&mut node, layout);
-            let mut image = screen_image_node(image, rect, layout);
-            image.flip_x = layout.flip_x;
-            let entity = commands
-                .spawn((ScreenUiNode, Pickable::IGNORE, image, node))
-                .id();
-            if pending.is_some() {
-                commands.entity(entity).insert(PendingImages([pending, None, None]));
+            let base = Node::default();
+            let split = layout.needs_placement_split();
+            let mut visual_node = build_node_style(
+                base.clone(),
+                layout,
+                ctx,
+                is_authored_root,
+                None,
+                split,
+            );
+            if split {
+                let placement = build_placement_node(&base, layout, is_authored_root);
+                visual_node.width = if placement.width != Val::Auto {
+                    percent(100.0)
+                } else {
+                    Val::Auto
+                };
+                visual_node.height = if placement.height != Val::Auto {
+                    percent(100.0)
+                } else {
+                    Val::Auto
+                };
             }
-            apply_live_layout_bindings(commands, entity, layout);
+            let mut artwork = screen_image_node(image, rect, layout);
+            artwork.flip_x = layout.flip_x;
+            let entity = commands
+                .spawn((ScreenUiNode, Pickable::IGNORE, artwork, visual_node))
+                .id();
+            if matches!(
+                layout.content_fit,
+                ContentFit::Cover | ContentFit::Stretch | ContentFit::None
+            ) {
+                commands.entity(entity).insert(UiImageContentFit {
+                    fit: layout.content_fit,
+                    source_rect: rect.map(texture_rect),
+                    base_padding: layout.padding,
+                    measured_size: None,
+                });
+            }
+            if pending.is_some() {
+                commands
+                    .entity(entity)
+                    .insert(PendingImages([pending, None, None]));
+            }
             if let Some(track) = &layout.track {
-                crate::scene::ui_tracks::mount(commands, asset_server, placeholder.is_none().then_some(root), entity, track, layout.repeat_keyframes);
+                crate::scene::ui_tracks::mount(
+                    commands,
+                    asset_server,
+                    placeholder.is_none().then_some(root),
+                    entity,
+                    track,
+                    layout.repeat_keyframes,
+                );
             }
             if let Some(shader) = &layout.shader {
                 let handle: Handle<Shader> = asset_server.load(shader.path.clone());
@@ -811,10 +1815,14 @@ pub(crate) fn spawn_screen_node_in_container(
                     let dependency = handle.clone();
                     commands.queue(move |world: &mut World| {
                         if let Ok(mut root) = world.get_entity_mut(root) {
-                            if let Some(mut deps) = root.get_mut::<crate::render::ui_quad::UiShaderAssets>() {
+                            if let Some(mut deps) =
+                                root.get_mut::<crate::render::ui_quad::UiShaderAssets>()
+                            {
                                 deps.0.push(dependency);
                             } else {
-                                root.insert(crate::render::ui_quad::UiShaderAssets(vec![dependency]));
+                                root.insert(crate::render::ui_quad::UiShaderAssets(vec![
+                                    dependency,
+                                ]));
                             }
                         }
                     });
@@ -847,15 +1855,23 @@ pub(crate) fn spawn_screen_node_in_container(
                             .map(crate::EffectUniform::from_bytes),
                     });
             }
-            entity
+            finalize_entity_with_placement(
+                commands,
+                entity,
+                base,
+                layout,
+                ctx,
+                is_authored_root,
+                None,
+            )
         }
         ScreenNode::ImageButton(ScreenImageButtonNode {
             placeholders,
             pressed_texture,
-            pressed_layout,
+            pressed_layout: _,
             texture,
             hovered_texture,
-            hovered_layout,
+            hovered_layout: _,
             hover_scale,
             press_scale,
             value,
@@ -869,7 +1885,9 @@ pub(crate) fn spawn_screen_node_in_container(
             let callback = on_click.clone();
             let mut targets = [None, None, None];
             let mut mount = |index: usize, texture: &crate::ui::ScreenTexture| {
-                let placeholder = placeholders.as_ref().and_then(|states| states[index].as_ref());
+                let placeholder = placeholders
+                    .as_ref()
+                    .and_then(|states| states[index].as_ref());
                 let (handle, rect, target) = mount_texture(
                     asset_server,
                     preview_cache.as_mut().map(|c| &mut **c),
@@ -881,21 +1899,34 @@ pub(crate) fn spawn_screen_node_in_container(
                 (handle, rect)
             };
             let (image, rect) = mount(0, texture);
-            let (hovered_image, hovered_rect) = hovered_texture.as_ref().map(|t| mount(1, t)).unzip();
-            let (pressed_image, pressed_rect) = pressed_texture.as_ref().map(|t| mount(2, t)).unzip();
-            let pressed_node = pressed_layout.as_ref().map(|layout| {
-                let mut node = Node::default();
-                apply_screen_layout(&mut node, layout);
-                node
-            });
-            let mut node = Node::default();
-            apply_screen_layout(&mut node, layout);
+            let (hovered_image, hovered_rect) =
+                hovered_texture.as_ref().map(|t| mount(1, t)).unzip();
+            let (pressed_image, pressed_rect) =
+                pressed_texture.as_ref().map(|t| mount(2, t)).unzip();
+            let base = Node::default();
+            let split = layout.needs_placement_split();
+            let mut node = build_node_style(
+                base.clone(),
+                layout,
+                ctx,
+                is_authored_root,
+                None,
+                split,
+            );
+            if split {
+                let placement = build_placement_node(&base, layout, is_authored_root);
+                node.width = if placement.width != Val::Auto {
+                    percent(100.0)
+                } else {
+                    Val::Auto
+                };
+                node.height = if placement.height != Val::Auto {
+                    percent(100.0)
+                } else {
+                    Val::Auto
+                };
+            }
             let normal_node = node.clone();
-            let hovered_node = hovered_layout.as_ref().map(|layout| {
-                let mut node = Node::default();
-                apply_screen_layout(&mut node, layout);
-                node
-            });
             let normal_rect = rect.map(texture_rect);
             let mut artwork = screen_image_node(image.clone(), rect, layout);
             artwork.flip_x = layout.flip_x;
@@ -906,11 +1937,9 @@ pub(crate) fn spawn_screen_node_in_container(
                     BackgroundColor(Color::NONE),
                     artwork,
                     node,
-                    UiTransform::IDENTITY,
                     ScreenUiImageButton {
                         pressed_texture: pressed_image,
                         pressed_rect: pressed_rect.flatten().map(texture_rect),
-                        pressed_node,
                         root,
                         value: value.clone(),
                         enabled: *enabled,
@@ -921,13 +1950,23 @@ pub(crate) fn spawn_screen_node_in_container(
                         hovered_rect: hovered_rect.flatten().map(texture_rect),
                         hovered_texture: hovered_image,
                         hovered_atlas: None,
-                        hovered_node,
                         normal_node,
                         hover_scale: *hover_scale,
                         press_scale: *press_scale,
                     },
                 ))
                 .id();
+            if matches!(
+                layout.content_fit,
+                ContentFit::Cover | ContentFit::Stretch | ContentFit::None
+            ) {
+                commands.entity(entity).insert(UiImageContentFit {
+                    fit: layout.content_fit,
+                    source_rect: normal_rect,
+                    base_padding: layout.padding,
+                    measured_size: None,
+                });
+            }
             if targets.iter().any(Option::is_some) {
                 commands.entity(entity).insert(PendingImages(targets));
             }
@@ -949,8 +1988,15 @@ pub(crate) fn spawn_screen_node_in_container(
                     rendered_revision: u64::MAX,
                 });
             }
-            apply_live_layout_bindings(commands, entity, layout);
-            entity
+            finalize_entity_with_placement(
+                commands,
+                entity,
+                base,
+                layout,
+                ctx,
+                is_authored_root,
+                None,
+            )
         }
         ScreenNode::Bar(BarNode {
             value,
@@ -967,27 +2013,51 @@ pub(crate) fn spawn_screen_node_in_container(
         }) => {
             let span = (*max - *min).max(f32::EPSILON);
             let progress = ((*value - *min) / span).clamp(0.0, 1.0);
-
-            let mut bar_node = Node {
+            let base = Node {
                 width: px(*width),
                 height: px(*height),
-                border: UiRect::all(px(1.0)),
+                border: UiRect::all(px(layout.border_width.unwrap_or(1.0).max(0.0))),
                 align_items: AlignItems::Stretch,
                 ..default()
             };
-            apply_screen_layout(&mut bar_node, layout);
+            let split = layout.needs_placement_split();
+            let mut bar_node = build_node_style(
+                base.clone(),
+                layout,
+                ctx,
+                is_authored_root,
+                None,
+                split,
+            );
+            if split {
+                let placement = build_placement_node(&base, layout, is_authored_root);
+                bar_node.width = if placement.width != Val::Auto {
+                    percent(100.0)
+                } else {
+                    Val::Auto
+                };
+                bar_node.height = if placement.height != Val::Auto {
+                    percent(100.0)
+                } else {
+                    Val::Auto
+                };
+            }
             let bar = commands
                 .spawn((
                     ScreenUiNode,
                     Pickable::IGNORE,
                     bar_node,
                     BackgroundColor(
-                        background
+                        layout
+                            .surface
+                            .or(*background)
                             .map(color_from_rgba)
                             .unwrap_or(Color::BLACK.with_alpha(0.28)),
                     ),
                     BorderColor::all(
-                        border
+                        layout
+                            .border_color
+                            .or(*border)
                             .map(color_from_rgba)
                             .unwrap_or(ui_style.choice_button_border),
                     ),
@@ -1025,164 +2095,15 @@ pub(crate) fn spawn_screen_node_in_container(
                     rendered_revision: u64::MAX,
                 });
             }
-            apply_live_layout_bindings(commands, bar, layout);
-            bar
-        }
-        ScreenNode::Row(ContainerNode {
-            gap,
-            padding,
-            background,
-            border,
-            justify,
-            align_items,
-            layout,
-            children,
-        }) => {
-            let mut node = Node {
-                width: percent(100.0),
-                column_gap: px(*gap),
-                padding: UiRect::all(px((*padding).max(0.0))),
-                border: UiRect::all(px(if border.is_some() { 1.0 } else { 0.0 })),
-                justify_content: justify_content_from_option(justify),
-                align_items: align_items_from_option(align_items),
-                ..default()
-            };
-            apply_screen_layout(&mut node, layout);
-            let container = commands
-                .spawn((
-                    ScreenUiNode,
-                    Pickable::IGNORE,
-                    node,
-                    BackgroundColor(
-                        background
-                            .map(color_from_rgba)
-                            .unwrap_or(Color::BLACK.with_alpha(0.0)),
-                    ),
-                    BorderColor::all(
-                        border
-                            .map(color_from_rgba)
-                            .unwrap_or(Color::BLACK.with_alpha(0.0)),
-                    ),
-                ))
-                .id();
-            let children = children
-                .iter()
-                .map(|child| {
-                    spawn_screen_node_entity(
-                        commands,
-                        root,
-                        asset_server,
-                        preview_cache.as_mut().map(|c| &mut **c),
-                        ui_fonts,
-                        ui_style,
-                        child,
-                        image_handles,
-                    )
-                })
-                .collect::<Vec<_>>();
-            commands.entity(container).add_children(&children);
-            apply_live_layout_bindings(commands, container, layout);
-            container
-        }
-        ScreenNode::Column(ContainerNode {
-            gap,
-            padding,
-            background,
-            border,
-            justify,
-            align_items,
-            layout,
-            children,
-        }) => {
-            let mut node = Node {
-                width: percent(100.0),
-                flex_direction: FlexDirection::Column,
-                row_gap: px(*gap),
-                padding: UiRect::all(px((*padding).max(0.0))),
-                border: UiRect::all(px(if border.is_some() { 1.0 } else { 0.0 })),
-                justify_content: justify_content_from_option(justify),
-                align_items: align_items_from_option(align_items),
-                ..default()
-            };
-            apply_screen_layout(&mut node, layout);
-            let container = commands
-                .spawn((
-                    ScreenUiNode,
-                    Pickable::IGNORE,
-                    node,
-                    BackgroundColor(
-                        background
-                            .map(color_from_rgba)
-                            .unwrap_or(Color::BLACK.with_alpha(0.0)),
-                    ),
-                    BorderColor::all(
-                        border
-                            .map(color_from_rgba)
-                            .unwrap_or(Color::BLACK.with_alpha(0.0)),
-                    ),
-                ))
-                .id();
-            let children = children
-                .iter()
-                .map(|child| {
-                    spawn_screen_node_entity(
-                        commands,
-                        root,
-                        asset_server,
-                        preview_cache.as_mut().map(|c| &mut **c),
-                        ui_fonts,
-                        ui_style,
-                        child,
-                        image_handles,
-                    )
-                })
-                .collect::<Vec<_>>();
-            commands.entity(container).add_children(&children);
-            apply_live_layout_bindings(commands, container, layout);
-            container
-        }
-        ScreenNode::Scrollable(scrollable) => {
-            let mut node = Node {
-                width: percent(100.0),
-                flex_direction: FlexDirection::Column,
-                overflow: Overflow::scroll_y(),
-                ..default()
-            };
-            apply_screen_layout(&mut node, &scrollable.layout);
-            let container = commands
-                .spawn((
-                    ScreenUiNode,
-                    ScreenUiScrollable {
-                        speed: scrollable.speed,
-                    },
-                    crate::ui::InitialScrollAnchor(scrollable.default_scroll_anchor),
-                    ScrollPosition::default(),
-                    node,
-                ))
-                .id();
-            if let Some(origin) = scrollable.origin {
-                commands.entity(container).insert(UiScrollOrigin(origin));
-            }
-            let children = scrollable
-                .children
-                .iter()
-                .map(|child| {
-                    spawn_screen_node_in_container(
-                        commands,
-                        root,
-                        asset_server,
-                        preview_cache.as_mut().map(|c| &mut **c),
-                        ui_fonts,
-                        ui_style,
-                        child,
-                        image_handles,
-                        true,
-                    )
-                })
-                .collect::<Vec<_>>();
-            commands.entity(container).add_children(&children);
-            apply_live_layout_bindings(commands, container, &scrollable.layout);
-            container
+            finalize_entity_with_placement(
+                commands,
+                bar,
+                base,
+                layout,
+                ctx,
+                is_authored_root,
+                None,
+            )
         }
         ScreenNode::Toggle(toggle) => {
             let (unchecked_image, unchecked_rect, pending_off) = mount_texture(
@@ -1199,10 +2120,24 @@ pub(crate) fn spawn_screen_node_in_container(
                 toggle.checked.placeholder.as_ref(),
                 image_handles,
             );
-            let mut unchecked_node = Node::default();
-            apply_screen_layout(&mut unchecked_node, &toggle.unchecked.layout);
-            let mut checked_node = Node::default();
-            apply_screen_layout(&mut checked_node, &toggle.checked.layout);
+            let base = Node::default();
+            let split = toggle.unchecked.layout.needs_placement_split();
+            let unchecked_node = build_node_style(
+                base.clone(),
+                &toggle.unchecked.layout,
+                ctx,
+                is_authored_root,
+                None,
+                split,
+            );
+            let checked_node = build_node_style(
+                base.clone(),
+                &toggle.checked.layout,
+                ctx,
+                is_authored_root,
+                None,
+                split,
+            );
             let unchecked_atlas: Option<TextureAtlas> = None;
             let checked_atlas: Option<TextureAtlas> = None;
             let unchecked_rect = unchecked_rect.map(texture_rect);
@@ -1246,10 +2181,15 @@ pub(crate) fn spawn_screen_node_in_container(
                 ))
                 .id();
             if pending_off.is_some() || pending_on.is_some() {
-                commands.entity(entity).insert(PendingImages([pending_off, pending_on, None]));
+                commands
+                    .entity(entity)
+                    .insert(PendingImages([pending_off, pending_on, None]));
             }
-            apply_live_layout_bindings(commands, entity, &toggle.unchecked.layout);
-            crate::scene::ui_hover::changes::attach_toggle_visuals(commands, entity, &toggle.visual_hover);
+            crate::scene::ui_hover::changes::attach_toggle_visuals(
+                commands,
+                entity,
+                &toggle.visual_hover,
+            );
             commands
                 .entity(entity)
                 .insert(crate::scene::widgets::ToggleCallback {
@@ -1267,23 +2207,105 @@ pub(crate) fn spawn_screen_node_in_container(
                     .entity(entity)
                     .insert(bevy::ui::InteractionDisabled);
             }
-            entity
+            finalize_entity_with_placement(
+                commands,
+                entity,
+                base,
+                &toggle.unchecked.layout,
+                ctx,
+                is_authored_root,
+                None,
+            )
         }
-        ScreenNode::Spacer(SpacerNode {
-            width,
-            height,
-            layout,
-        }) => {
-            let mut node = Node {
-                width: px(*width),
-                height: px(*height),
-                ..default()
+        ScreenNode::Spacer(SpacerNode { size, layout }) => {
+            let base = match size {
+                None => Node {
+                    flex_grow: 1.0 * ctx.weight_scale,
+                    flex_shrink: 1.0,
+                    flex_basis: Val::Px(0.0),
+                    min_width: if ctx.kind == ParentContainerKind::Row {
+                        px(0.0)
+                    } else {
+                        Val::Auto
+                    },
+                    min_height: if ctx.kind == ParentContainerKind::Column {
+                        px(0.0)
+                    } else {
+                        Val::Auto
+                    },
+                    ..default()
+                },
+                Some(px_size) => match ctx.kind {
+                    ParentContainerKind::Row | ParentContainerKind::ScrollHorizontal => Node {
+                        width: px(*px_size),
+                        flex_shrink: 0.0,
+                        ..default()
+                    },
+                    _ => Node {
+                        height: px(*px_size),
+                        flex_shrink: 0.0,
+                        ..default()
+                    },
+                },
             };
-            apply_screen_layout(&mut node, layout);
+            let split = layout.needs_placement_split();
+            let node = build_node_style(base.clone(), layout, ctx, is_authored_root, None, split);
             let entity = commands.spawn((ScreenUiNode, Pickable::IGNORE, node)).id();
-            apply_live_layout_bindings(commands, entity, layout);
-            entity
+            finalize_entity_with_placement(
+                commands,
+                entity,
+                base,
+                layout,
+                ctx,
+                is_authored_root,
+                None,
+            )
         }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn attach_reactive_geometry(
+    commands: &mut Commands,
+    entity: Entity,
+    base_node: Node,
+    layout: &ScreenLayout,
+    parent_ctx: ParentLayoutContext,
+    is_authored_root: bool,
+    scroll_viewport: Option<Axis>,
+    placement_visual: Option<Entity>,
+    text_leaf: Option<Entity>,
+) {
+    let slots = [
+        (ReactiveGeoSlot::Width, layout.reactive_width.as_deref()),
+        (ReactiveGeoSlot::Height, layout.reactive_height.as_deref()),
+        (
+            ReactiveGeoSlot::PositionX,
+            layout.reactive_position_x.as_deref(),
+        ),
+        (
+            ReactiveGeoSlot::PositionY,
+            layout.reactive_position_y.as_deref(),
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(slot, property)| {
+        property
+            .filter(|property| !property.dependencies.is_empty())
+            .map(|property| (slot, property.clone(), u64::MAX))
+    })
+    .collect::<Vec<_>>();
+    if !slots.is_empty() {
+        commands.entity(entity).insert(UiReactiveGeometry {
+            base_node,
+            layout: layout.clone(),
+            parent_ctx,
+            is_authored_root,
+            scroll_viewport,
+            placement_visual,
+            text_leaf,
+            slots,
+        });
     }
 }
 
@@ -1311,38 +2333,25 @@ pub(crate) fn apply_layout_visibility(
     }
 }
 
-pub(crate) fn apply_live_layout_bindings(
-    commands: &mut Commands,
-    entity: Entity,
-    layout: &ScreenLayout,
-) {
-    apply_live_layout_bindings_inner(commands, entity, layout, true);
-}
-
 pub(crate) fn apply_live_layout_bindings_inner(
     commands: &mut Commands,
     entity: Entity,
     layout: &ScreenLayout,
     visibility: bool,
+    attach_geometry: bool,
 ) {
-    let properties = [
-        (true, layout.reactive_size.as_deref()),
-        (false, layout.reactive_position.as_deref()),
-    ]
-    .into_iter()
-    // Materialization already evaluated immutable geometry. Do not attach a
-    // per-frame evaluator to every static artwork in a long history list.
-    .filter_map(|(size, property)| {
-        property
-            .filter(|property| !property.dependencies.is_empty())
-            .map(|property| (size, property.clone(), u64::MAX))
-    })
-    .collect::<Vec<_>>();
-    if !properties.is_empty() {
-        commands.entity(entity).insert(UiReactiveGeometry {
-            properties,
-            preserve_width: layout.size_width_override,
-        });
+    if attach_geometry {
+        attach_reactive_geometry(
+            commands,
+            entity,
+            Node::default(),
+            layout,
+            ParentLayoutContext::default(),
+            false,
+            None,
+            None,
+            None,
+        );
     }
     if let Some(handler) = layout.on_hover_change.as_deref() {
         commands.entity(entity).insert(handler.clone());
@@ -1357,10 +2366,34 @@ pub(crate) fn apply_live_layout_bindings_inner(
             .entity(entity)
             .insert(crate::scene::ui_visuals::HoverBrightness(factor));
     }
-    commands.entity(entity).insert(UiTransform {
-        rotation: Rot2::degrees(layout.rotation),
+    let mut transform_state = UiTransformState {
+        authored_offset: Vec2::from_array(layout.offset),
+        authored_rotation: layout.rotation,
         ..default()
-    });
+    };
+    if layout.hover_offset.is_some() {
+        let motion = crate::scene::ui_hover::HoverMotion::new(layout);
+        transform_state.hover_offset = motion.initial_offset();
+        commands.entity(entity).insert(motion);
+    } else if let Some(timeline) = &layout.phase_animation {
+        commands.entity(entity).insert(UiAnimationPlayer {
+            spec: timeline.spec,
+            elapsed: 0.0,
+            phases: Some(timeline.phases.clone()),
+            continuous_rotation: timeline.continuous_rotation,
+        });
+    } else if let Some(spec) = layout.animation {
+        commands.entity(entity).insert(UiAnimationPlayer {
+            spec,
+            elapsed: 0.0,
+            phases: None,
+            continuous_rotation: false,
+        });
+    }
+    commands
+        .entity(entity)
+        .insert((transform_state, transform_state.compose()));
+
     if visibility {
         apply_layout_visibility(commands, entity, layout);
     }
@@ -1384,30 +2417,6 @@ pub(crate) fn apply_live_layout_bindings_inner(
                 },
             ));
         }
-    }
-    if layout.hover_offset.is_some() {
-        let motion = crate::scene::ui_hover::HoverMotion::new(layout);
-        commands.entity(entity).insert((motion.transform(), motion));
-    } else if let Some(timeline) = &layout.phase_animation {
-        commands.entity(entity).insert((
-            UiTransform::IDENTITY,
-            UiAnimationPlayer {
-                spec: timeline.spec,
-                elapsed: 0.0,
-                phases: Some(timeline.phases.clone()),
-                continuous_rotation: timeline.continuous_rotation,
-            },
-        ));
-    } else if let Some(spec) = layout.animation {
-        commands.entity(entity).insert((
-            UiTransform::IDENTITY,
-            UiAnimationPlayer {
-                spec,
-                elapsed: 0.0,
-                phases: None,
-                continuous_rotation: false,
-            },
-        ));
     }
 }
 

@@ -19,6 +19,10 @@ pub(crate) struct HoverMotion {
 }
 
 impl HoverMotion {
+    pub(crate) fn initial_offset(&self) -> Vec2 {
+        self.current
+    }
+    #[cfg(test)]
     pub(super) fn transform(&self) -> UiTransform {
         UiTransform {
             translation: Val2::px(self.current.x, self.current.y),
@@ -77,7 +81,12 @@ pub(crate) fn animate_hover(
     roots: Query<(), With<ScreenUiRoot>>,
     local_states: Query<&super::widgets::UiLocalState>,
     containers: Query<(), With<HoverMotion>>,
-    mut motions: Query<(Entity, &mut HoverMotion, &mut UiTransform)>,
+    mut motions: Query<(
+        Entity,
+        &mut HoverMotion,
+        &mut UiTransform,
+        Option<&mut crate::ui::UiTransformState>,
+    )>,
     hover_map: Option<Res<HoverMap>>,
     focus: Option<Res<super::focus::Selection>>,
 ) {
@@ -96,7 +105,7 @@ pub(crate) fn animate_hover(
             for &entity in hits.keys() { visit(entity); }
         }
     }
-    for (entity, mut motion, mut transform) in &mut motions {
+    for (entity, mut motion, mut transform, mut state) in &mut motions {
         let delta = time.delta(entity);
         if delta.is_zero() {
             continue;
@@ -126,9 +135,19 @@ pub(crate) fn animate_hover(
         if position != old_position || motion.current != motion.target {
             redraw.request();
         }
-        let translation = Val2::px(position.x, position.y);
-        if transform.translation != translation {
-            transform.translation = translation;
+        if let Some(state) = state.as_deref_mut() {
+            if state.hover_offset != position {
+                state.hover_offset = position;
+                let composed = state.compose();
+                if *transform != composed {
+                    *transform = composed;
+                }
+            }
+        } else {
+            let translation = Val2::px(position.x, position.y);
+            if transform.translation != translation {
+                transform.translation = translation;
+            }
         }
     }
 }

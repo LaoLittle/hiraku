@@ -1,0 +1,25 @@
+//! Shared dual-VM UI contract types (Story VM + UI VM).
+
+/// Standard commit/cancel result for edit modals.
+global enum Outcome<T> {
+    commit(T),
+    cancel,
+}
+
+/// Concrete modal closer handle returning a value of type `R` to the opener.
+global struct Closer<R> {
+    close: (R) -> ()
+}
+
+/// Modal component context carrying initial `props: P`, a oneshot `closer: Closer<R>`,
+/// and a convenience `close: (R) -> ()` delegate.
+global struct Modal<P, R> {
+    props: P
+    closer: Closer<R>
+    close: (R) -> ()
+}
+
+/// Typed UI role token constraining the component signature `F` bound to this role.
+global struct Role<F> {
+    key: String
+}

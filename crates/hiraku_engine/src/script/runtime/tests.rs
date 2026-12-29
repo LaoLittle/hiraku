@@ -4,7 +4,7 @@ use super::*;
 fn waiting_story() -> StoryRuntime {
     let code = crate::script::story::compile_story_fixture(
         "alice.hks",
-        "ui.open(@ui.waiting.main)",
+        "ui.open(@ui.waiting.main, ())",
         &[("ui/waiting.hks", crate::script::story::UNIT_UI_FIXTURE)],
     )
     .unwrap();

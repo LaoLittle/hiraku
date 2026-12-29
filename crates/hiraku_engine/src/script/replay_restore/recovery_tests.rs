@@ -614,10 +614,11 @@ fn goto_reset_modes_and_heap_aliasing_and_added_global_survive_local_recovery() 
         struct Bag { count: Int }
         global var sharedBox: Bag = .{ count: 1 }
         global var aliasBox: Bag = sharedBox
-        global let hud = ui.mount(@hud.main).commit()
+        global let hud = ui.mount(@hud.main, ()).commit()
     "#;
     let ui_src = r#"
-        global fn main() -> UiNode { canvas { text("HUD") } }
+        global fn main(p: Unit) -> UiNode { box { text("HUD") } }
+        global fn dialogue() -> UiNode { box { text("HUD") } }
     "#;
     let ch1 = r#"
         let s = @shared
@@ -756,7 +757,7 @@ fn goto_reset_modes_and_heap_aliasing_and_added_global_survive_local_recovery() 
     );
 
     let ch1_sess = r#"
-        ui.set(.dialogue, @hud.main)
+        ui.set(roles.dialogue, @hud.dialogue)
         let s = @shared
         s.sharedBox.count = 99
         story.goto(@ch2, .{ reset: .session, preload: false })
@@ -964,21 +965,23 @@ fn changed_dialogue_choice_and_ui_result_soft_release_safely_while_strict_reject
     // 2. Changed choice presents current options without auto-selecting the old index.
     let choice_ui = r#"
         global fn main() -> UiNode {
-            canvas { text("Pick") }
+            box { text("Pick") }
         }
     "#;
     let choice_v1 = r#"
-        ui.set(.choice, @choice_ui.main)
+        ui.set(roles.choice, @choice_ui.main)
         "Before"
-        choice("Pick") {
+        choice {
+            prompt("Pick")
             option("Alpha") { "Chose Alpha" }
             option("Beta") { "Chose Beta" }
         }
     "#;
     let choice_v2 = r#"
-        ui.set(.choice, @choice_ui.main)
+        ui.set(roles.choice, @choice_ui.main)
         "Before"
-        choice("Pick") {
+        choice {
+            prompt("Pick")
             option("Alpha") { "Chose Alpha" }
             option("Gamma") { "Chose Gamma" }
         }
@@ -1018,21 +1021,21 @@ fn changed_dialogue_choice_and_ui_result_soft_release_safely_while_strict_reject
 
     // 3. Changed UI result type opens current UI without consuming obsolete response.
     let ui_int = r#"
-        global fn main(close: Fn(Int) -> Unit) -> UiNode {
-            canvas { button { text("One") }.onClick { close(1) } }
+        global fn main(modal: Modal<Unit, Int>) -> UiNode {
+            box { button { text("One") }.onClick { modal.closer.close(1) } }
         }
     "#;
     let ui_str = r#"
-        global fn main(close: Fn(String) -> Unit) -> UiNode {
-            canvas { button { text("One") }.onClick { close("one") } }
+        global fn main(modal: Modal<Unit, String>) -> UiNode {
+            box { button { text("One") }.onClick { modal.closer.close("one") } }
         }
     "#;
     let story_ui_v1 = r#"
-        let result: Int = ui.open(@modal.main)
+        let result: Int = ui.open(@modal.main, ())
         "Done"
     "#;
     let story_ui_v2 = r#"
-        let result: String = ui.open(@modal.main)
+        let result: String = ui.open(@modal.main, ())
         "Done"
     "#;
     let mut drv_u = SessionDriver::start(
@@ -1597,11 +1600,11 @@ fn full_lifecycle_save_edit_soft_release_rebranch_resave_edit_recover_again() {
     let shared = "global var affinity = 10";
     let choice_ui = r#"
         global fn main() -> UiNode {
-            canvas { text("Pick") }
+            box { text("Pick") }
         }
     "#;
     let ch1 = r#"
-        ui.set(.choice, @choice_ui.main)
+        ui.set(roles.choice, @choice_ui.main)
         let s = @shared
         s.affinity = 10
         "Prologue"
@@ -1612,7 +1615,8 @@ fn full_lifecycle_save_edit_soft_release_rebranch_resave_edit_recover_again() {
         let s = @shared
         global var route = 0
         "Ch2 start"
-        choice("Fork") {
+        choice {
+            prompt("Fork")
             option("Left") { route = 1; s.affinity += 5; "Left path" }
             option("Right") { route = 2; s.affinity += 1; "Right path" }
         }
@@ -1623,7 +1627,8 @@ fn full_lifecycle_save_edit_soft_release_rebranch_resave_edit_recover_again() {
         let s = @shared
         global var route = 0
         "Ch2 start"
-        choice("Fork") {
+        choice {
+            prompt("Fork")
             option("Left (new)") { route = 1; s.affinity += 5; "Left path" }
             option("Right") { route = 2; s.affinity += 20; "Right path" }
         }
@@ -1636,7 +1641,8 @@ fn full_lifecycle_save_edit_soft_release_rebranch_resave_edit_recover_again() {
         let patchRevision = 3
         global var route = 0
         "Ch2 start"
-        choice("Fork") {
+        choice {
+            prompt("Fork")
             option("Left (new)") { route = 1; s.affinity += 5; "Left path" }
             option("Right") { route = 2; s.affinity += 20; "Right path" }
         }
@@ -1980,20 +1986,21 @@ fn old_v51_save_without_baseline_and_changed_closure_owner_fall_back_to_full_rep
 fn legacy_compressed_dialogue_run_rewinds_when_choice_or_random_inserted_mid_run() {
     let choice_ui = r#"
         global fn main() -> UiNode {
-            canvas { text("Pick") }
+            box { text("Pick") }
         }
     "#;
-    let v1 = "ui.set(.choice, @choice_ui.main)\n\"A\"\n\"B\"\n\"C\"\n\"D\"";
+    let v1 = "ui.set(roles.choice, @choice_ui.main)\n\"A\"\n\"B\"\n\"C\"\n\"D\"";
     let v2_choice = r#"
-        ui.set(.choice, @choice_ui.main)
+        ui.set(roles.choice, @choice_ui.main)
         "A"
-        choice("Inserted") {
+        choice {
+            prompt("Inserted")
             option("Yes") { "B" }
             option("No") { "C" }
         }
         "D"
     "#;
-    let v2_random = "ui.set(.choice, @choice_ui.main)\n\"A\"\nlet r = randomInt(1, 5)\n\"B\"\n\"C\"\n\"D\"";
+    let v2_random = "ui.set(roles.choice, @choice_ui.main)\n\"A\"\nlet r = randomInt(1, 5)\n\"B\"\n\"C\"\n\"D\"";
 
     let mut drv = SessionDriver::start(
         fixture(&[("main.hks", v1), ("choice_ui.hks", choice_ui)]),
@@ -2065,14 +2072,16 @@ fn legacy_compressed_dialogue_run_rewinds_when_choice_or_random_inserted_mid_run
 fn choice_boundary_without_registered_choice_ui_rewinds_instead_of_committing() {
     let v1 = r#"
         "Safe before choice"
-        choice("Pick") {
+        choice {
+            prompt("Pick")
             option("Alpha") { "Alpha" }
             option("Beta") { "Beta" }
         }
     "#;
     let v2 = r#"
         "Safe before choice"
-        choice("Pick") {
+        choice {
+            prompt("Pick")
             option("Alpha") { "Alpha" }
             option("Gamma") { "Gamma" }
         }
@@ -2153,18 +2162,20 @@ fn history_id_floor_survives_full_pre_entry_eviction_and_mark_scene_consumes_at_
     // 1. Full pre-entry history eviction + release before new dialogue still propagates min_next_id!
     let choice_ui = r#"
         global fn main() -> UiNode {
-            canvas { text("Pick") }
+            box { text("Pick") }
         }
     "#;
-    let ch1 = "ui.set(.choice, @choice_ui.main)\n\"Old line 1\"\n\"Old line 2\"\nstory.goto(@ch2, .{ reset: .none, preload: false })";
+    let ch1 = "ui.set(roles.choice, @choice_ui.main)\n\"Old line 1\"\n\"Old line 2\"\nstory.goto(@ch2, .{ reset: .none, preload: false })";
     let ch2_v1 = r#"
-        choice("Pick") {
+        choice {
+            prompt("Pick")
             option("A") { "After A" }
             option("B") { "After B" }
         }
     "#;
     let ch2_v2 = r#"
-        choice("Pick") {
+        choice {
+            prompt("Pick")
             option("A") { "After A" }
             option("C") { "After C" }
         }
@@ -2352,13 +2363,14 @@ fn malformed_u64_max_history_and_seek_ids_do_not_panic_on_restore_or_next_push()
 fn unchanged_choice_destination_without_choice_ui_rewinds_and_strict_rejects() {
     let choice_ui = r#"
         global fn main() -> UiNode {
-            canvas { text("Pick") }
+            box { text("Pick") }
         }
     "#;
     let v1 = r#"
-        ui.set(.choice, @choice_ui.main)
+        ui.set(roles.choice, @choice_ui.main)
         "Before choice"
-        choice("Pick") {
+        choice {
+            prompt("Pick")
             option("Alpha") { "Alpha" }
             option("Beta") { "Beta" }
         }
@@ -2366,7 +2378,8 @@ fn unchanged_choice_destination_without_choice_ui_rewinds_and_strict_rejects() {
     // Choice UI registration removed in v2, while choice destination itself is unchanged!
     let v2 = r#"
         "Before choice"
-        choice("Pick") {
+        choice {
+            prompt("Pick")
             option("Alpha") { "Alpha" }
             option("Beta") { "Beta" }
         }
@@ -2415,12 +2428,13 @@ fn unchanged_choice_destination_without_choice_ui_rewinds_and_strict_rejects() {
 fn exact_load_preserves_baseline_history_id_floor_after_full_eviction() {
     let choice_ui = r#"
         global fn main() -> UiNode {
-            canvas { text("Pick") }
+            box { text("Pick") }
         }
     "#;
-    let ch1 = "ui.set(.choice, @choice_ui.main)\n\"Old 1\"\n\"Old 2\"\nstory.goto(@ch2, .{ reset: .none, preload: false })";
+    let ch1 = "ui.set(roles.choice, @choice_ui.main)\n\"Old 1\"\n\"Old 2\"\nstory.goto(@ch2, .{ reset: .none, preload: false })";
     let ch2 = r#"
-        choice("Pick") {
+        choice {
+            prompt("Pick")
             option("A") { "After A" }
             option("B") { "After B" }
         }
@@ -2564,7 +2578,8 @@ fn stop_actor_motion_preserves_inherited_persistent_offset_while_clearing_clip_m
 
 #[test]
 fn first_choice_without_ui_refuses_entry_restart_on_changed_selection() {
-    let original = r#"choice("Pick") {
+    let original = r#"choice {
+        prompt("Pick")
         option("One") { "First" }
         option("Two") { "Second" }
     }"#;
@@ -2590,13 +2605,14 @@ fn first_choice_without_ui_refuses_entry_restart_on_changed_selection() {
 
 #[test]
 fn deleted_inherited_ui_rejects_destination_and_only_rewinds_to_safe_dialogue() {
-    let choice = r#"choice("Pick") {
+    let choice = r#"choice {
+        prompt("Pick")
         option("One") { "First" }
         option("Two") { "Second" }
     }"#;
-    let screen = r#"global fn main() -> UiNode { canvas { text("Screen") } }"#;
+    let screen = r#"global fn main(modal: Modal<Unit, Unit>) -> UiNode { box { text("Screen") }.onBack { modal.closer.close(()) } }"#;
     let settings = UserSettings::default();
-    for (role, interaction) in [("choice", choice), ("menu", "ui.open(.menu)")] {
+    for (role, interaction) in [("choice", choice), ("menu", "ui.openRole(roles.menu, ())")] {
         for component in ["screen::main", "hdp://fixture.hdp/screen.hks"] {
             for prior in [false, true] {
                 let script = if prior {
@@ -2663,12 +2679,12 @@ fn renamed_ui_entry_rejects_first_interaction_or_rewinds_to_safe_dialogue() {
     let settings = UserSettings::default();
     for prior in [false, true] {
         let script = if prior {
-            "\"Safe\"\nui.open(.menu)"
+            "\"Safe\"\nui.openRole(roles.menu, ())"
         } else {
-            "ui.open(.menu)"
+            "ui.openRole(roles.menu, ())"
         };
         let project = |name: &str| {
-            let screen = format!(r#"global fn {name}() -> UiNode {{ canvas {{ text("Screen") }} }}"#);
+            let screen = format!(r#"global fn {name}(modal: Modal<Unit, Unit>) -> UiNode {{ box {{ text("Screen") }}.onBack {{ modal.closer.close(()) }} }}"#);
             fixture(&[("main.hks", script), ("screen.hks", &screen)])
         };
         let mut driver = SessionDriver::start(project("main"), entry);

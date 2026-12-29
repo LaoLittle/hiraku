@@ -10,6 +10,17 @@ fn stored(value: HsonValue) -> Result<StoredValue, String> {
         HsonValue::Unsigned(v) => StoredValue::UInt(v),
         HsonValue::Float(v) => StoredValue::Float(v),
         HsonValue::String(v) => StoredValue::String(v),
+        HsonValue::Enum {
+            variant, payload, ..
+        } => {
+            if payload.is_empty() {
+                StoredValue::String(variant)
+            } else {
+                return Err(format!(
+                    "UI validation fixtures cannot convert enum `{variant}` with payload"
+                ));
+            }
+        }
         HsonValue::Array(v) => {
             StoredValue::Array(v.into_iter().map(stored).collect::<Result<_, _>>()?)
         }

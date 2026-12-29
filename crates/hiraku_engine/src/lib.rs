@@ -57,7 +57,7 @@ pub use audio::{EngineAudioLoader, EngineAudioSource};
 pub use script::bytecode_bundle::{BYTECODE_BUNDLE_PATH, compile_project_bytecode_bundle};
 pub use script::{ui::{UiContext, UiIntent, UiPayload}};
 pub use state::{ClipState, InputMode, MovieSnapshot, PictureState, StoredValue, StoryRuntimeSnapshot};
-pub use ui::UiModels;
+pub use ui::{UiModels, UiSafeAreaInsets};
 
 /// Type-check a standalone story source against the engine capability schema.
 /// This does not launch Bevy, access assets, or execute script/native functions.
@@ -340,7 +340,7 @@ fn check_ui_entry(
         vfs, path, context, textures, terms, &arguments,
     )
     .map_err(|error| error.to_string())?;
-    scene::ui_tracks::validate_document(vfs, &screen.children)
+    scene::ui_tracks::validate_document(vfs, &screen.root)
 }
 
 use std::sync::Arc;
@@ -997,7 +997,20 @@ fn register_runtime_frame(app: &mut App) {
         scene::screen_ui::printer_visibility::tick,
         scene::prune_completed_animations,
     ).in_set(RuntimePhase::Reconcile).in_set(HirakuRuntimeSystems).run_if(scene::clock::foreground));
+    app.init_resource::<ui::UiSafeAreaInsets>();
     app.add_systems(PostUpdate, (
+        scene::screen_ui::sync_safe_area_insets,
+        scene::screen_ui::compose_ui_transforms,
+    ).before(bevy::ui::UiSystems::Layout).in_set(RuntimePhase::Reconcile));
+    app.add_systems(
+        PostUpdate,
+        scene::screen_ui::sync_ui_image_intrinsic_measure
+            .after(bevy::ui::UiSystems::Content)
+            .before(bevy::ui::UiSystems::Layout)
+            .in_set(RuntimePhase::Reconcile),
+    );
+    app.add_systems(PostUpdate, (
+        scene::screen_ui::sync_ui_image_content_fit,
         scene::screen_ui::clamp_scroll_bounds,
         scene::screen_ui::initialize_scroll_anchors,
     ).chain().after(bevy::ui::UiSystems::Layout).in_set(RuntimePhase::Reconcile));

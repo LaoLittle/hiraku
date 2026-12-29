@@ -6,10 +6,11 @@ use bevy::{camera::{RenderTarget, ScalingMode, visibility::RenderLayers}, ecs::s
 use bevy::render::render_resource::TextureFormat;
 use std::time::Duration;
 
-/// Content which normally fills the authored screen. The outer modal pick surface
-/// always fills the entire output, including the extended area.
+/// Region container for `.viewport(.design)` roots that tracks the 16:9 design
+/// stage area when the output canvas is extended (e.g. 4:3 mode). Authored
+/// `vw` / `vh` units on nodes are never rewritten.
 #[derive(Component)]
-pub(crate) struct DesignHeight;
+pub(crate) struct DesignViewportRegion;
 
 #[derive(Resource)]
 pub(crate) struct ExtendedCanvas {
@@ -45,7 +46,7 @@ impl std::ops::Deref for SceneCanvas<'_> {
 pub(crate) fn install(app: &mut App) {
     app.add_systems(PreUpdate, update_aspect.run_if(resource_exists::<HirakuCanvas>))
         .add_systems(PostUpdate, sync_composite_effects.run_if(resource_exists::<ExtendedCanvas>))
-        .add_systems(PostUpdate, fit_ui_viewport.before(bevy::ui::UiSystems::Layout));
+        .add_systems(PostUpdate, sync_design_viewport_regions.before(bevy::ui::UiSystems::Layout));
 }
 
 pub(crate) fn clear_world(world: &mut World) {
@@ -127,30 +128,22 @@ fn sync_composite_effects(
     } else if had_shaders { commands.entity(entity).remove::<LayerEffectShaders>(); }
 }
 
-fn fit_ui_viewport(extended: Option<Res<ExtendedCanvas>>, mut previous: Local<Option<f32>>,
-    mut nodes: Query<(&mut Node, Has<DesignHeight>), With<ScreenUiNode>>) {
-    let ratio = extended.as_ref().map(|ext| ext.source.size.y as f32 / ext.source.size.x as f32);
-    if ratio.is_none() && previous.is_none() { return; }
-    let switched = ratio != *previous;
-    // HKS relative vertical lengths materialize as Vh, never Vw. Width is
-    // invariant across modes, unlike physical viewport height. Reapply after
-    // hover variants and bound positions replace a Node with fresh authored Vh.
-    let resolve = |val| match (ratio, *previous, val) {
-        (Some(r), _, Val::Vh(v)) => vw(v * r),
-        (None, Some(r), Val::Vw(v)) => vh(v / r),
-        (Some(r), Some(old), Val::Vw(v)) if switched => vw(v / old * r),
-        _ => val,
-    };
-    for (mut node, fills) in &mut nodes {
-        if !switched && !node.is_changed() { continue; }
-        let height = if fills { ratio.map_or(percent(100.), |r| vw(100. * r)) } else { resolve(node.height) };
-        let top = resolve(node.top);
-        let bottom = resolve(node.bottom);
-        if node.height != height { node.height = height; }
-        if node.top != top { node.top = top; }
-        if node.bottom != bottom { node.bottom = bottom; }
+pub(crate) fn sync_design_viewport_regions(
+    extended: Option<Res<ExtendedCanvas>>,
+    mut regions: Query<&mut Node, (With<ScreenUiNode>, With<DesignViewportRegion>)>,
+) {
+    let target_height = extended
+        .as_ref()
+        .map(|ext| vw(100.0 * ext.source.size.y as f32 / ext.source.size.x as f32))
+        .unwrap_or(percent(100.0));
+    for mut node in &mut regions {
+        if node.width != percent(100.0) {
+            node.width = percent(100.0);
+        }
+        if node.height != target_height {
+            node.height = target_height;
+        }
     }
-    *previous = ratio;
 }
 
 #[cfg(test)]
@@ -158,29 +151,49 @@ mod tests {
     use super::*;
 
     #[test]
-    fn aspect_switch_preserves_stage_pixels_and_final_handle() {
+    fn aspect_switch_preserves_stage_pixels_and_authored_viewport_units() {
         let mut app = App::new();
         app.init_resource::<Assets<Image>>().init_resource::<UserSettings>()
-            .add_systems(Update, (update_aspect, fit_ui_viewport).chain());
+            .add_systems(Update, (update_aspect, sync_design_viewport_regions).chain());
         let size = UVec2::new(160, 90);
         let image = app.world_mut().resource_mut::<Assets<Image>>().add(Image::new_target_texture(
             size.x, size.y, TextureFormat::Rgba8Unorm, Some(TextureFormat::Rgba8UnormSrgb)));
         app.insert_resource(HirakuCanvas { image: image.clone(), size });
         let world = app.world_mut().spawn((WorldCamera, IsDefaultUiCamera, Camera { order: 17, ..default() }, RenderTarget::Image(image.clone().into()))).id();
-        let artwork = app.world_mut().spawn((ScreenUiNode, Node { top: vh(80.), height: vh(10.), ..default() })).id();
+        let design_region = app.world_mut().spawn((
+            ScreenUiNode,
+            DesignViewportRegion,
+            Node { width: percent(100.0), height: percent(100.0), ..default() },
+        )).id();
+        let authored = app.world_mut().spawn((
+            ScreenUiNode,
+            Node { top: vh(80.0), left: vw(25.0), height: vh(10.0), width: vw(50.0), ..default() },
+        )).id();
         app.world_mut().resource_mut::<UserSettings>().four_three = true;
         app.update();
         let extended = app.world().resource::<ExtendedCanvas>();
         assert_eq!(extended.source.size, size);
         assert_ne!(extended.source.image, image);
-        assert_eq!(app.world().get::<Node>(artwork).unwrap().top, vw(45.));
+        // Design viewport region tracks the 16:9 stage height (90/160 = 56.25vw).
+        assert_eq!(app.world().get::<Node>(design_region).unwrap().height, vw(56.25));
+        // Authored vw/vh units are NEVER mutated by display aspect switches.
+        let authored_node = app.world().get::<Node>(authored).unwrap();
+        assert_eq!(authored_node.top, vh(80.0));
+        assert_eq!(authored_node.left, vw(25.0));
+        assert_eq!(authored_node.height, vh(10.0));
+        assert_eq!(authored_node.width, vw(50.0));
         assert_eq!(app.world().get::<Transform>(extended.sprite).unwrap().translation.y, 15.0);
         assert!(app.world().get::<IsDefaultUiCamera>(extended.camera).is_some());
         assert_eq!(app.world().resource::<HirakuCanvas>().size, UVec2::new(160, 120));
         assert_eq!(app.world().resource::<Assets<Image>>().get(&image).unwrap().size(), UVec2::new(160, 120));
         app.world_mut().resource_mut::<UserSettings>().four_three = false;
         app.update();
-        assert_eq!(app.world().get::<Node>(artwork).unwrap().top, vh(80.));
+        assert_eq!(app.world().get::<Node>(design_region).unwrap().height, percent(100.0));
+        let authored_node = app.world().get::<Node>(authored).unwrap();
+        assert_eq!(authored_node.top, vh(80.0));
+        assert_eq!(authored_node.left, vw(25.0));
+        assert_eq!(authored_node.height, vh(10.0));
+        assert_eq!(authored_node.width, vw(50.0));
         assert!(!app.world().contains_resource::<ExtendedCanvas>());
         assert!(app.world().get::<IsDefaultUiCamera>(world).is_some());
         assert_eq!(app.world().get::<Camera>(world).unwrap().order, 17);

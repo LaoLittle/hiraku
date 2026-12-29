@@ -416,14 +416,9 @@ impl StoryRuntime {
                         return Ok(None);
                     }
                 }
-                StoryCallOutcome::Control(StoryControl::BeginChoice {
-                    prompt,
-                    prompt_is_template,
-                    closure,
-                }) if self.is_active_choice_branch(task) => {
-                    let prompt_text = prompt_is_template
-                        .then(|| self.execution.last_text_record_for(&prompt))
-                        .flatten();
+                StoryCallOutcome::Control(StoryControl::BeginChoice { closure })
+                    if self.is_active_choice_branch(task) =>
+                {
                     let builder_handle = Value::Handle {
                         type_id: CHOICE_BUILDER_HANDLE_TYPE,
                         id: self.execution.next_execution_handle(),
@@ -437,13 +432,46 @@ impl StoryRuntime {
                         caller: task,
                         state: ChoiceBuildState::Collecting {
                             builder_task,
-                            prompt,
-                            prompt_text,
+                            prompt: String::new(),
+                            prompt_text: None,
+                            prompt_set: false,
                             options: Vec::new(),
                             pending_options: std::collections::BTreeMap::new(),
                             next_pending_option: 0,
                         },
                     });
+                }
+                StoryCallOutcome::Control(StoryControl::SetChoicePrompt {
+                    builder,
+                    prompt,
+                    prompt_is_template,
+                }) => {
+                    let prompt_text = prompt_is_template
+                        .then(|| self.execution.last_text_record_for(&prompt))
+                        .flatten();
+                    let Some(ChoiceBuildState::Collecting {
+                        builder_task,
+                        prompt: slot_prompt,
+                        prompt_text: slot_prompt_text,
+                        prompt_set,
+                        ..
+                    }) = self.choices.last_mut().map(|frame| &mut frame.state)
+                    else {
+                        return Err(StoryRuntimeError::InvalidChoice);
+                    };
+                    if *builder_task != task || builder != builder_task.task_handle() {
+                        return Err(StoryRuntimeError::InvalidChoice);
+                    }
+                    if *prompt_set {
+                        return Err(StoryRuntimeError::Capability(StoryHostError::Native(
+                            "choice `prompt(...)` was already set in this `choice` block; it may be called at most once"
+                                .into(),
+                        )));
+                    }
+                    *prompt_set = true;
+                    *slot_prompt = prompt;
+                    *slot_prompt_text = prompt_text;
+                    self.execution.resume(task, Value::Unit)?;
                 }
                 StoryCallOutcome::Control(StoryControl::RandomInt { min, max })
                     if self.is_active_choice_branch(task) =>

@@ -352,13 +352,13 @@ mod tests {
         })), Default::default());
         let screen = crate::script::ui::evaluate_ui_component_named_with_args(
             "memory://controls.hks",
-            r#"screen {
+            r#"column {
     slider(0.5, 0.0, 1.0).skin("track", "fill", "thumb").onChange { value: Float -> () }
     slider(0.5, 0.0, 1.0).vertical().skin(null, null, "thumb")
 }"#,
             crate::script::ui::UiContext::default(), &textures, &crate::glossary::TermCatalog::default(), &[crate::state::StoredValue::Map(BTreeMap::new())],
         ).expect("skinned slider builds");
-        let crate::ui::ScreenNode::Input(input) = &screen.children[0] else {
+        let crate::ui::ScreenNode::Input(input) = &screen.root_children()[0] else {
             panic!("expected slider")
         };
         let (Some(track), Some(fill), thumb) = input.slider_skin.as_ref().expect("skin retained") else {
@@ -369,7 +369,7 @@ mod tests {
                 .all(|texture| texture.rect == Some([0.0, 0.0, 32.0, 16.0]))
         );
         assert!(input.on_change.is_some());
-        let crate::ui::ScreenNode::Input(vertical) = &screen.children[1] else {
+        let crate::ui::ScreenNode::Input(vertical) = &screen.root_children()[1] else {
             panic!("expected a vertical slider")
         };
         assert!(matches!(vertical.kind, crate::ui::InputKind::Slider { vertical: true, .. }));

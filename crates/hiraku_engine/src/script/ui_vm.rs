@@ -117,42 +117,13 @@ impl HksScriptType for UiInputCallable {
     }
 }
 
-hiraku_script::hks_define! {
-#[hks(effect = pure)]
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum UiPosition {
-    Absolute(f64, f64),
-    Relative(f64, f64),
-}
-
-impl UiPosition {
-    fn abs(x: f64, y: f64) -> UiPosition { Self::Absolute(x, y) }
-    fn rel(x: f64, y: f64) -> UiPosition { Self::Relative(x, y) }
-}
-}
-
-hiraku_script::hks_define! {
-#[hks(effect = pure)]
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum UiSize {
-    Absolute(f64, f64),
-    Relative(f64, f64),
-    Fit,
-}
-
-impl UiSize {
-    fn fit() -> UiSize { Self::Fit }
-    fn abs(width: f64, height: f64) -> UiSize { Self::Absolute(width, height) }
-    fn rel(width: f64, height: f64) -> UiSize { Self::Relative(width, height) }
-}
-}
-
 #[derive(Clone, Debug)]
 enum UiDraftKind {
-    Screen,
+    Box,
     Column,
     Row,
-    Scrollable,
+    Grid(u16),
+    Scrollable(crate::ui::Axis),
     Toggle(HksBindable<bool>),
     Checkbox(HksBindable<bool>),
     Slider(HksBindable<f64>, f64, f64, bool),
@@ -167,7 +138,7 @@ enum UiDraftKind {
         min: f32,
         max: f32,
     },
-    Spacer,
+    Spacer(Option<f32>),
 }
 
 hiraku_script::hks_define! {
@@ -190,6 +161,10 @@ enum UiTimingTarget {
 
 #[derive(Clone, Debug)]
 struct UiDraft {
+    /// First root-only mount metadata modifier called on this draft, used to reject
+    /// root-only modifiers on non-root child nodes during materialization.
+    root_metadata_modifier: Option<&'static str>,
+    viewport: crate::ui::UiViewport,
     overlay_order: Option<i32>,
     horizontal_focus: bool,
     confirm_on_faces: bool,
@@ -211,9 +186,11 @@ struct UiDraft {
     on_pressed_change: Option<HksCallable>,
     on_hover_change: Option<HksCallable>,
     hover_mask: Option<std::sync::Arc<[bevy::math::Rect]>>,
-    size_binding: Option<HksBinding<UiSize>>,
-    position_binding: Option<HksBinding<UiPosition>>,
-    size_width_override: bool,
+    // Per-property reactive geometry slots (P0-6)
+    width_binding: Option<HksBinding<crate::ui::Dim>>,
+    height_binding: Option<HksBinding<crate::ui::Dim>>,
+    pos_x_binding: Option<HksBinding<crate::ui::Dim>>,
+    pos_y_binding: Option<HksBinding<crate::ui::Dim>>,
     slider_skin: Option<crate::ui::SliderSkin<String>>,
     kind: UiDraftKind,
     content: Option<UiVoidCallable>,
@@ -225,7 +202,6 @@ struct UiDraft {
     on_commit: Option<HksCallable>,
     placeholder: Option<String>,
     layout: ScreenLayout,
-    panel: bool,
     enabled: bool,
     enabled_binding: Option<HksBinding<bool>>,
     visible: bool,
@@ -239,16 +215,10 @@ struct UiDraft {
     press_scale: f32,
     scroll_speed: f32,
     default_scroll_anchor: crate::ui::ScrollAnchor,
-    gap: f32,
-    gap_explicit: bool,
-    padding_explicit: bool,
-    padding: f32,
-    surface: Option<[f32; 4]>,
     hovered_surface: Option<[f32; 4]>,
     text_size: Option<f32>,
     text_color: Option<[f32; 4]>,
     text_align: Option<f32>,
-    centered: bool,
     background_texture: Option<String>,
     button_background_texture: Option<String>,
     button_hovered_background_texture: Option<String>,
@@ -261,6 +231,8 @@ struct UiDraft {
 impl UiDraft {
     fn new(kind: UiDraftKind, content: Option<UiVoidCallable>) -> Self {
         Self {
+            root_metadata_modifier: None,
+            viewport: crate::ui::UiViewport::Output,
             overlay_order: None,
             horizontal_focus: false,
             confirm_on_faces: false,
@@ -278,9 +250,10 @@ impl UiDraft {
             on_pressed_change: None,
             on_hover_change: None,
             hover_mask: None,
-            size_binding: None,
-            position_binding: None,
-            size_width_override: false,
+            width_binding: None,
+            height_binding: None,
+            pos_x_binding: None,
+            pos_y_binding: None,
             timers_paused: false,
             fade_duration: std::time::Duration::ZERO,
             content_fade_duration: std::time::Duration::ZERO,
@@ -296,7 +269,6 @@ impl UiDraft {
             on_commit: None,
             placeholder: None,
             layout: ScreenLayout::default(),
-            panel: true,
             enabled: true,
             enabled_binding: None,
             visible: true,
@@ -309,17 +281,11 @@ impl UiDraft {
             text_reveal: None,
             press_scale: 1.0,
             scroll_speed: 48.0,
-            default_scroll_anchor: crate::ui::ScrollAnchor::Top,
-            gap: 12.0,
-            gap_explicit: false,
-            padding_explicit: false,
-            padding: 0.0,
-            surface: None,
+            default_scroll_anchor: crate::ui::ScrollAnchor::Start,
             hovered_surface: None,
             text_size: None,
             text_color: None,
             text_align: None,
-            centered: false,
             background_texture: None,
             button_background_texture: None,
             button_hovered_background_texture: None,
@@ -327,6 +293,12 @@ impl UiDraft {
             animation: None,
             phase_animation: None,
             shader_custom_uniform: None,
+        }
+    }
+
+    fn mark_root_metadata(&mut self, modifier: &'static str) {
+        if self.root_metadata_modifier.is_none() {
+            self.root_metadata_modifier = Some(modifier);
         }
     }
 }
@@ -339,6 +311,8 @@ struct UiVmContext {
     manifest: Option<std::sync::Arc<hiraku_script::BuiltinManifest>>,
     program: Option<hiraku_script::LinkedProgram>,
     in_callback: bool,
+    modal_instance_id: Option<u64>,
+    modal_close_consumed: bool,
     role_codec: Option<crate::script::capabilities::ui_roles::UiRoleCodec>,
     ui_call_origin: Option<String>,
     owned_globals: std::collections::BTreeSet<String>,
@@ -368,6 +342,8 @@ impl UiVmContext {
             manifest: None,
             program: None,
             in_callback: false,
+            modal_instance_id: None,
+            modal_close_consumed: false,
             role_codec: None,
             ui_call_origin: None,
             owned_globals: Default::default(),
@@ -439,7 +415,7 @@ mod dependency_tests;
 mod tests;
 
 mod registration;
-pub(crate) use registration::{ui_geometry};
+pub(crate) use registration::{decode_reactive_position_dim, decode_reactive_size_dim};
 #[cfg(test)]
 use registration::ui_registry;
 

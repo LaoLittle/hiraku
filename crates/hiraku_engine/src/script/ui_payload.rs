@@ -45,7 +45,10 @@ impl UiPayload {
             match value {
                 Value::Typed { type_id, value } => {
                     let name = symbols.resolve(*type_id).ok_or("unknown UI payload type")?;
-                    if program.native_manifest.foreign_nominal(*type_id).is_some() {
+                    if program.native_manifest.foreign_nominal(*type_id).is_some()
+                        || (name == "Outcome"
+                            && program.native_manifest.symbols().find("Outcome") == Some(*type_id))
+                    {
                         return validate(value, symbols, program);
                     }
                     let shared = program.modules.iter().filter_map(|module| {

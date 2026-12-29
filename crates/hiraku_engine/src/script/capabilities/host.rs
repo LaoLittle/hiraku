@@ -191,26 +191,45 @@ impl StoryNativeHost {
             }));
         }
         if call.builtin == self.controls.choice {
-            let closure = call
-                .arguments
-                .iter()
-                .find_map(|argument| is_callable(&argument.value).then(|| argument.value.clone()))
-                .ok_or(StoryHostError::InvalidArguments(
+            let [body_arg] = call.arguments.as_slice() else {
+                return Err(StoryHostError::InvalidArguments(
+                    "choice requires a trailing block `{ ... }`; set prompt inside via `prompt(\"...\")`",
+                ));
+            };
+            if !is_callable(&body_arg.value) {
+                return Err(StoryHostError::InvalidArguments(
                     "choice requires a trailing closure",
-                ))?;
+                ));
+            }
+            return Ok(StoryCallOutcome::Control(StoryControl::BeginChoice {
+                closure: body_arg.value.clone(),
+            }));
+        }
+        if call.builtin == self.controls.choice_prompt {
+            let Some(Value::Handle {
+                type_id: CHOICE_BUILDER_HANDLE_TYPE,
+                id: builder,
+            }) = &call.receiver
+            else {
+                return Err(StoryHostError::InvalidArguments(
+                    "prompt requires a ChoiceBuilder receiver",
+                ));
+            };
             let (prompt, prompt_is_template) = call
                 .arguments
-                .iter()
-                .find_map(|argument| match &argument.value {
+                .first()
+                .and_then(|argument| match &argument.value {
                     Value::String(prompt) => Some((prompt.clone(), false)),
                     Value::TextTemplate(prompt) => Some((prompt.source.clone(), true)),
                     _ => None,
                 })
-                .unwrap_or_default();
-            return Ok(StoryCallOutcome::Control(StoryControl::BeginChoice {
+                .ok_or(StoryHostError::InvalidArguments(
+                    "prompt requires a string or text template",
+                ))?;
+            return Ok(StoryCallOutcome::Control(StoryControl::SetChoicePrompt {
+                builder: *builder,
                 prompt,
                 prompt_is_template,
-                closure,
             }));
         }
         if call.builtin == self.controls.option {
@@ -336,35 +355,45 @@ impl StoryNativeHost {
             }));
         }
         if call.builtin == self.controls.open_ui {
-            let Some(first) = call.arguments.first() else {
+            let [component_arg, props_arg] = call.arguments.as_slice() else {
                 return Err(StoryHostError::InvalidArguments(
-                    "ui.open requires a component function or role",
+                    "ui.open requires a component function and props value",
                 ));
             };
-            if call.arguments.len() > 2 {
+            if !matches!(component_arg.value, Value::Function { .. }) {
                 return Err(StoryHostError::InvalidArguments(
-                    "ui.open accepts at most a component and one props argument",
+                    "ui.open requires a UI component function reference; use ui.openRole(roles.*, props) for roles",
                 ));
             }
             let target = UiTarget::decode_with_program(
-                &first.value,
+                &component_arg.value,
                 self.context.role_codec,
                 self.context.program.as_ref(),
             )
             .map_err(|error| StoryHostError::Native(error.to_string()))?;
-            let origin = match &target {
-                UiTarget::Component(_) => self.context.origin.clone(),
-                UiTarget::Role(_) => None,
-            };
+            let origin = self.context.origin.clone();
             return Ok(StoryCallOutcome::Control(StoryControl::OpenUi {
                 target,
                 origin,
-                arguments: call
-                    .arguments
-                    .iter()
-                    .skip(1)
-                    .map(|argument| argument.value.clone())
-                    .collect(),
+                arguments: vec![props_arg.value.clone()],
+            }));
+        }
+        if call.builtin == self.controls.open_ui_role {
+            let [role_arg, props_arg] = call.arguments.as_slice() else {
+                return Err(StoryHostError::InvalidArguments(
+                    "ui.openRole requires a Role and props value",
+                ));
+            };
+            let role = self
+                .context
+                .role_codec
+                .ok_or(StoryHostError::InvalidArguments("Role codec unavailable"))?
+                .decode(&role_arg.value)
+                .map_err(|error| StoryHostError::Native(error.to_string()))?;
+            return Ok(StoryCallOutcome::Control(StoryControl::OpenUi {
+                target: UiTarget::Role(role),
+                origin: None,
+                arguments: vec![props_arg.value.clone()],
             }));
         }
         if call.builtin == self.controls.await_task {

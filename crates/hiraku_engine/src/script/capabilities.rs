@@ -314,9 +314,12 @@ pub(crate) enum StoryControl {
         closure: Value,
     },
     BeginChoice {
+        closure: Value,
+    },
+    SetChoicePrompt {
+        builder: u64,
         prompt: String,
         prompt_is_template: bool,
-        closure: Value,
     },
     BeginChoiceOption {
         builder: u64,
@@ -451,7 +454,15 @@ mod ui_api {
         ))
     }
 
-
+    #[hks(name = "openRole", effect = control)]
+    fn native_open_role(
+        _context: &mut StoryHostContext,
+        _role: String,
+    ) -> Result<Value, NativeError> {
+        Err(NativeError::message(
+            "ui.openRole requires the direct engine HKS runtime",
+        ))
+    }
 }
 
 

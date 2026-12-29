@@ -1,6 +1,6 @@
 use crate::scene::screen_ui::{
-    BTreeMap, PickingInteraction, ScreenComposition, ScreenUiButton, ScreenUiButtonText,
-    ScreenUiImageButton, UiModels, UserSettings, apply_screen_layout, image_button_node,
+    BTreeMap, ScreenComposition, ScreenUiButton, ScreenUiButtonText,
+    ScreenUiImageButton, UiModels, UserSettings,
     printer_visibility,
 };
 use crate::scene::{
@@ -446,18 +446,32 @@ pub(crate) fn update_ui_text_bindings(
     }
 }
 
-#[derive(Component)]
-pub(crate) struct UiReactiveGeometry {
-    pub(crate) properties: Vec<(bool, crate::ui::PropertyComputation, u64)>,
-    pub(crate) preserve_width: bool,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReactiveGeoSlot {
+    Width,
+    Height,
+    PositionX,
+    PositionY,
 }
 
-/// Layout properties update in place, including while picking holds the node.
-/// Keep this separate from the progress/widget queries to avoid mutable Node
-/// aliases and let Bevy schedule the systems using their component accesses.
+#[derive(Component)]
+pub(crate) struct UiReactiveGeometry {
+    pub(crate) base_node: Node,
+    pub(crate) layout: crate::ui::ScreenLayout,
+    pub(crate) parent_ctx: super::materialization::ParentLayoutContext,
+    pub(crate) is_authored_root: bool,
+    pub(crate) scroll_viewport: Option<crate::ui::Axis>,
+    pub(crate) placement_visual: Option<Entity>,
+    pub(crate) text_leaf: Option<Entity>,
+    pub(crate) slots: Vec<(ReactiveGeoSlot, crate::ui::PropertyComputation, u64)>,
+}
+
+/// Per-property reactive layout updates recompute the full `Node` from `ScreenLayout`
+/// so switching units (e.g. `.pct(50)` -> `.fit`) never leaves stale properties behind.
 pub(crate) fn update_ui_geometry(
     evaluator: Local<crate::script::ui::UiPropertyEvaluator>,
     models: Res<UiModels>,
+    safe_area_insets: Option<Res<crate::ui::UiSafeAreaInsets>>,
     parents: Query<&ChildOf>,
     states: Query<&crate::scene::widgets::UiLocalState>,
     retained: Query<&super::ScreenComposition, With<super::RetainedProjection>>,
@@ -466,10 +480,12 @@ pub(crate) fn update_ui_geometry(
         &mut UiReactiveGeometry,
         &mut Node,
         Option<&mut ScreenUiImageButton>,
-        Option<&PickingInteraction>,
+        Option<&super::UiSafeAreaTarget>,
     )>,
+    mut visual_nodes: Query<&mut Node, Without<UiReactiveGeometry>>,
     mut redraw: crate::redraw::Redraw,
 ) {
+    let current_insets = safe_area_insets.as_deref().copied().unwrap_or_default();
     let retained_structural = |mut entity: Entity| -> Option<&super::ScreenComposition> {
         loop {
             if let Ok(composition) = retained.get(entity) {
@@ -481,72 +497,136 @@ pub(crate) fn update_ui_geometry(
             entity = parent.parent();
         }
     };
-    for (entity, mut geometry, mut node, mut button, interaction) in &mut nodes {
-        let preserve_width = geometry.preserve_width;
+    for (entity, mut geometry, mut node, mut button, safe_area_target) in &mut nodes {
         let retained_composition = retained_structural(entity);
-        geometry
-            .properties
-            .retain_mut(|(size, expression, revision)| {
-                if let Some(composition) = retained_composition
-                    && expression.dependencies.iter().any(|name| {
-                        composition
-                            .renderer
-                            .document
-                            .plan
-                            .structural_globals
-                            .contains(name)
-                    })
-                {
-                    return true;
-                }
-                let changed = refresh_local_binding(entity, expression, &parents, &states);
-                if *revision == models.revision() && !changed {
-                    return true;
-                }
-                let models_changed =
-                    crate::script::ui::refresh_ui_property_models(expression, &models);
-                if *revision != u64::MAX && !changed && !models_changed {
-                    *revision = models.revision();
-                    return true;
-                }
+        let mut updated = false;
+        let geometry = &mut *geometry;
+        let layout = &mut geometry.layout;
+        geometry.slots.retain_mut(|(slot, expression, revision)| {
+            if let Some(composition) = retained_composition
+                && expression.dependencies.iter().any(|name| {
+                    composition
+                        .renderer
+                        .document
+                        .plan
+                        .structural_globals
+                        .contains(name)
+                })
+            {
+                return true;
+            }
+            let changed = refresh_local_binding(entity, expression, &parents, &states);
+            if *revision == models.revision() && !changed {
+                return true;
+            }
+            let models_changed =
+                crate::script::ui::refresh_ui_property_models(expression, &models);
+            if *revision != u64::MAX && !changed && !models_changed {
                 *revision = models.revision();
-                match evaluator.evaluate(expression, &models).and_then(|value| {
-                    crate::script::ui::ui_geometry(&value, *size)
-                        .map_err(|error| crate::script::ui::UiVmError::Invalid(error.to_string()))
-                }) {
-                    Ok(layout) => {
-                        // These properties belong to the normal artwork. Updating
-                        // the displayed Node directly would replace hover/press
-                        // geometry until the next pointer movement reapplies it.
-                        let mut next = button
-                            .as_ref()
-                            .map_or_else(|| node.clone(), |button| button.normal_node.clone());
-                        let width = next.width;
-                        apply_screen_layout(&mut next, &layout);
-                        if *size && preserve_width {
-                            next.width = width;
-                        }
-                        if let Some(button) = button.as_deref_mut() {
-                            if button.normal_node != next {
-                                button.normal_node = next;
-                            }
-                            let active = image_button_node(
-                                button,
-                                interaction.copied().unwrap_or(PickingInteraction::None),
-                            );
-                            node.set_if_neq(active.clone());
-                        } else {
-                            node.set_if_neq(next);
-                        }
-                        redraw.request();
-                        true
+                return true;
+            }
+            *revision = models.revision();
+            let decoded = evaluator.evaluate(expression, &models).and_then(|value| {
+                let res = match slot {
+                    ReactiveGeoSlot::Width => {
+                        crate::script::ui::decode_reactive_size_dim(&value, "UI width")
                     }
-                    Err(error) => {
-                        error.report_property("UI geometry failed");
-                        true
+                    ReactiveGeoSlot::Height => {
+                        crate::script::ui::decode_reactive_size_dim(&value, "UI height")
+                    }
+                    ReactiveGeoSlot::PositionX => {
+                        crate::script::ui::decode_reactive_position_dim(&value, "UI position x")
+                    }
+                    ReactiveGeoSlot::PositionY => {
+                        crate::script::ui::decode_reactive_position_dim(&value, "UI position y")
+                    }
+                };
+                res.map_err(|error| crate::script::ui::UiVmError::Invalid(error.to_string()))
+            });
+            match decoded {
+                Ok(len) => {
+                    match slot {
+                        ReactiveGeoSlot::Width => layout.width = Some(len),
+                        ReactiveGeoSlot::Height => layout.height = Some(len),
+                        ReactiveGeoSlot::PositionX => {
+                            layout.positioned = true;
+                            layout.position_x = Some(len);
+                        }
+                        ReactiveGeoSlot::PositionY => {
+                            layout.positioned = true;
+                            layout.position_y = Some(len);
+                        }
+                    }
+                    updated = true;
+                    true
+                }
+                Err(error) => {
+                    error.report_property("UI geometry failed");
+                    true
+                }
+            }
+        });
+        if updated {
+            let mut next = if let Some(visual_entity) = geometry.placement_visual {
+                let placement = super::materialization::build_placement_node(
+                    &geometry.base_node,
+                    &geometry.layout,
+                    geometry.is_authored_root,
+                );
+                if let Ok(mut visual_node) = visual_nodes.get_mut(visual_entity) {
+                    let target_w = if placement.width != Val::Auto {
+                        percent(100.0)
+                    } else {
+                        Val::Auto
+                    };
+                    let target_h = if placement.height != Val::Auto {
+                        percent(100.0)
+                    } else {
+                        Val::Auto
+                    };
+                    if visual_node.width != target_w {
+                        visual_node.width = target_w;
+                    }
+                    if visual_node.height != target_h {
+                        visual_node.height = target_h;
                     }
                 }
-            });
+                placement
+            } else {
+                super::materialization::build_node_style(
+                    geometry.base_node.clone(),
+                    &geometry.layout,
+                    geometry.parent_ctx,
+                    geometry.is_authored_root,
+                    geometry.scroll_viewport,
+                    false,
+                )
+            };
+            // P1-5: Re-apply active `.safeArea()` insets whenever reactive
+            // geometry rebuilds the node's padding.
+            if let Some(target) = safe_area_target {
+                next.padding = super::safe_area_padding(target, current_insets);
+            }
+            // P1-4: Sync inner text leaf sizing whenever reactive width constraints change.
+            if let Some(leaf_entity) = geometry.text_leaf
+                && !geometry.layout.text_fit
+                && let Ok(mut leaf_node) = visual_nodes.get_mut(leaf_entity)
+            {
+                let next_leaf = super::materialization::text_leaf_node(
+                    &geometry.layout,
+                    geometry.parent_ctx,
+                    geometry.is_authored_root,
+                );
+                leaf_node.set_if_neq(next_leaf);
+            }
+            if let Some(button) = button.as_deref_mut()
+                && button.normal_node != next
+            {
+                button.normal_node = next.clone();
+            }
+            node.set_if_neq(next);
+            redraw.request();
+        }
     }
 }
 

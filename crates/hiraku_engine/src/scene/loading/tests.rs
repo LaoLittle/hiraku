@@ -13,7 +13,7 @@ fn tick(mut frames: ResMut<Frames>) {
 
 fn loading_source(label: &str) -> String {
     format!(
-        "global fn main(fraction: Float) -> UiNode {{ canvas {{ text({label:?}) }} }}"
+        "global fn main(fraction: Float) -> UiNode {{ box {{ text({label:?}) }} }}"
     )
 }
 

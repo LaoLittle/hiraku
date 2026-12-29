@@ -115,27 +115,14 @@ pub(crate) fn register(registry: &mut NativeRegistry<StoryHostContext>) {
                     .with_parameters(expire_param()),
             )
             .expect("onExpire authoring metadata");
-        registry
-            .add_overload_with_params(
-                id,
-                hiraku_script::FunctionSignature {
-                    receiver: Some(hiraku_script::ScriptType::Named(sym)),
-                    parameters: vec![hiraku_script::ScriptType::String],
-                    variadic: None,
-                    result: hiraku_script::ScriptType::Named(sym),
-                    auto_bounds: Vec::new(),
-                },
-                expire_param(),
-            )
-            .expect("onExpire String overload");
     }
     #[cfg(test)]
     registry.register_fn("test.remaining", hiraku_script::NativeEffect::Query, methods::remaining)
         .expect("test query registers before the native schema is frozen");
-    registry.removed_selector("Countdown", "gotoOnExpire", "use timer.onExpire(path)").expect("clock migration metadata");
-    registry.removed_selector("CountdownBuilder", "gotoOnExpire", "use .onExpire(path)").expect("clock builder migration metadata");
+    registry.removed_selector("Countdown", "gotoOnExpire", "use timer.onExpire(@module)").expect("clock migration metadata");
+    registry.removed_selector("CountdownBuilder", "gotoOnExpire", "use .onExpire(@module)").expect("clock builder migration metadata");
     for (name, help) in [
-        ("clock.countdown", "use clock.countdown().time(duration).onExpire(path)"),
+        ("clock.countdown", "use clock.countdown().time(duration).onExpire(@module)"),
         ("Countdown.reset", "use timer.reset().time(duration)"),
         ("CountdownBuilder.time", "time requires Duration; use .time(5s)"),
         ("CountdownResetBuilder.time", "time requires Duration; use .time(5s)"),
@@ -182,12 +169,11 @@ mod methods {
             return Err(NativeError::message("onExpire requires a CountdownBuilder receiver"));
         };
         let [target] = call.arguments.as_slice() else {
-            return Err(NativeError::message("onExpire expects a Module or script path"));
+            return Err(NativeError::message("onExpire expects a Module"));
         };
         let builder = <CountdownBuilder as hiraku_script::native::FromHksValue>::from_hks_value(recv)?;
         let path = match &target.value {
             hiraku_script::Value::Module(module) => crate::script::navigation::module_name_to_path(module),
-            hiraku_script::Value::String(path) => path.clone(),
             _ => return Err(NativeError::TypeMismatch("Module")),
         };
         let mut request = NavigationRequest::goto(path)?.with_origin(context.origin.clone());
@@ -223,12 +209,11 @@ mod methods {
             return Err(NativeError::message("onExpire requires a Countdown receiver"));
         };
         let [target] = call.arguments.as_slice() else {
-            return Err(NativeError::message("onExpire expects a Module or script path"));
+            return Err(NativeError::message("onExpire expects a Module"));
         };
         let timer = <Countdown as hiraku_script::native::FromHksValue>::from_hks_value(recv)?;
         let path = match &target.value {
             hiraku_script::Value::Module(module) => crate::script::navigation::module_name_to_path(module),
-            hiraku_script::Value::String(path) => path.clone(),
             _ => return Err(NativeError::TypeMismatch("Module")),
         };
         let timer = set_identity_on_expire(context, timer, path)?;
@@ -346,9 +331,20 @@ mod tests {
     }
     #[test]
     fn countdown_surface_is_typed_and_legacy_units_are_rejected() {
-        crate::script::capabilities::compile_story_bytecode("clock.hks", "fn arm(timer: Countdown) -> Countdown { timer.named(\"alice\").onExpire(\"next.hks\") }\nlet timer = clock.countdown().time(5s).pause().resume().pause()\narm(timer)\nlet left: Duration = timer.remaining()\nlet used: Duration = timer.elapsed()\ntimer.reset().time(1ms)\ntimer.pause()\ntimer.resume()\ntimer.dispose()").unwrap();
-        for source in ["clock.countdown(5)", "clock.countdown().time(5)", "let timer = clock.countdown().time(1s)\ntimer.reset(5)"] {
-            assert!(super::super::compile_story_bytecode("clock.hks", source).is_err());
+        crate::script::story::compile_story_fixture(
+            "clock.hks",
+            "fn arm(timer: Countdown) -> Countdown { timer.named(\"alice\").onExpire(@next) }\nlet timer = clock.countdown().time(5s).pause().resume().pause()\narm(timer)\nlet left: Duration = timer.remaining()\nlet used: Duration = timer.elapsed()\ntimer.reset().time(1ms)\ntimer.pause()\ntimer.resume()\ntimer.dispose()",
+            &[("next.hks", "")],
+        )
+        .unwrap();
+        for source in [
+            "clock.countdown(5)",
+            "clock.countdown().time(5)",
+            "let timer = clock.countdown().time(1s)\ntimer.reset(5)",
+            "clock.countdown().time(1s).onExpire(\"next.hks\")",
+            "let timer = clock.countdown().time(1s)\ntimer.onExpire(\"next.hks\")",
+        ] {
+            assert!(super::super::compile_story_bytecode("clock.hks", source).is_err(), "expected error for: {source}");
         }
     }
     #[test]
@@ -431,8 +427,12 @@ mod replay_tests {
     }
     #[test]
     fn committed_expiration_navigation_and_names_survive_restore() {
-        let code = crate::script::capabilities::compile_story_bytecode("clock.hks",
-            "let timer = clock.countdown().time(0.000000001s).named(\"alice\").onExpire(\"next.hks\")\nnarrate(\"Alice\")").unwrap();
+        let code = crate::script::story::compile_story_fixture(
+            "clock.hks",
+            "let timer = clock.countdown().time(0.000000001s).named(\"alice\").onExpire(@next)\nnarrate(\"Alice\")",
+            &[("next.hks", "")],
+        )
+        .unwrap();
         let mut runtime = StoryRuntime::new(code.clone()).unwrap();
         wait(&mut runtime);
         assert_eq!(runtime.named_countdowns()["alice"], Duration::from_nanos(1));

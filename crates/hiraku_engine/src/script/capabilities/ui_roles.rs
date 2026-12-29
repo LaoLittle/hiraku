@@ -1,8 +1,9 @@
-//! Nominal built-in UI roles and immediate printer effects.
+//! Typed built-in UI roles (`roles.*` returning `Role<F>`) and immediate printer effects.
 use super::{StoryHostContext, StoryEffect};
-use hiraku_script::{ScriptType, SymbolId, Value};
-use hiraku_script::native::{HksNativeType, HksScriptType, NativeError, NativeRegistry};
+use hiraku_script::{FunctionSignature, NativeEffect, ScriptType, SymbolId, Value};
+use hiraku_script::native::{NativeError, NativeRegistry};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 macro_rules! roles {
     ($($variant:ident => $key:literal),+ $(,)?) => {
@@ -77,7 +78,7 @@ impl UiTarget {
                     .map(|component| Self::Component(std::sync::Arc::new(component)))
             }
             value => codec
-                .ok_or(NativeError::TypeMismatch("UiRole"))?
+                .ok_or(NativeError::TypeMismatch("Role"))?
                 .decode(value)
                 .map(Self::Role),
         }
@@ -94,26 +95,97 @@ impl UiTarget {
     }
 }
 
-impl HksScriptType for UiRole {
-    fn hks_script_type<C>(registry: &mut NativeRegistry<C>) -> ScriptType {
-        UiRoleCodec { type_id: registry.define_type("UiRole") }.script_type()
+/// Build the `ScriptType::Struct` for `Closer<R>` matching `std/ui_types.hks`.
+pub(crate) fn closer_script_type<C>(
+    registry: &mut NativeRegistry<C>,
+    result_ty: ScriptType,
+) -> ScriptType {
+    let closer_sym = registry.define_type("Closer");
+    let close_fn = ScriptType::Callable {
+        receiver: None,
+        parameters: vec![result_ty.clone()],
+        result: Box::new(ScriptType::Unit),
+    };
+    ScriptType::Struct {
+        name: closer_sym,
+        arguments: vec![result_ty],
+        fields: BTreeMap::from([("close".into(), close_fn)]),
+        field_order: vec!["close".into()],
     }
 }
 
-impl HksNativeType for UiRole {
-    const HKS_TYPE_NAME: &'static str = "UiRole";
-
-    fn encode_hks_payload(self) -> Value {
-        Value::Tuple(vec![Value::Symbol(self.as_key().into())])
+/// Build the `ScriptType::Struct` for `Modal<P, R>` matching `std/ui_types.hks`.
+pub(crate) fn modal_script_type<C>(
+    registry: &mut NativeRegistry<C>,
+    props_ty: ScriptType,
+    result_ty: ScriptType,
+) -> ScriptType {
+    let modal_sym = registry.define_type("Modal");
+    let closer_ty = closer_script_type(registry, result_ty.clone());
+    let close_fn = ScriptType::Callable {
+        receiver: None,
+        parameters: vec![result_ty.clone()],
+        result: Box::new(ScriptType::Unit),
+    };
+    ScriptType::Struct {
+        name: modal_sym,
+        arguments: vec![props_ty.clone(), result_ty],
+        fields: BTreeMap::from([
+            ("props".into(), props_ty),
+            ("closer".into(), closer_ty),
+            ("close".into(), close_fn),
+        ]),
+        field_order: vec!["props".into(), "closer".into(), "close".into()],
     }
+}
 
-    fn decode_hks_payload(value: &Value) -> Result<Self, NativeError> {
-        match value {
-            Value::Tuple(fields) => match fields.as_slice() {
-                [Value::Symbol(key)] => Self::from_key(key).ok_or(NativeError::TypeMismatch("UiRole")),
-                _ => Err(NativeError::TypeMismatch("UiRole")),
+/// Build the `ScriptType::Struct` for `Role<F>` matching `std/ui_types.hks`.
+pub(crate) fn role_script_type<C>(
+    registry: &mut NativeRegistry<C>,
+    component_ty: ScriptType,
+) -> ScriptType {
+    let role_sym = registry.define_type("Role");
+    ScriptType::Struct {
+        name: role_sym,
+        arguments: vec![component_ty],
+        fields: BTreeMap::from([("key".into(), ScriptType::String)]),
+        field_order: vec!["key".into()],
+    }
+}
+
+impl UiRole {
+    /// Component function signature `F` enforced by `roles.<key>: Role<F>`.
+    pub(crate) fn component_script_type<C>(
+        self,
+        registry: &mut NativeRegistry<C>,
+        ui_node: ScriptType,
+    ) -> ScriptType {
+        match self {
+            Self::Loading => ScriptType::Callable {
+                receiver: None,
+                parameters: vec![ScriptType::Float],
+                result: Box::new(ui_node),
             },
-            _ => Err(NativeError::TypeMismatch("UiRole")),
+            Self::Dialogue | Self::Choice => ScriptType::Callable {
+                receiver: None,
+                parameters: Vec::new(),
+                result: Box::new(ui_node),
+            },
+            Self::Title
+            | Self::Settings
+            | Self::Menu
+            | Self::History
+            | Self::Book
+            | Self::Save
+            | Self::Load
+            | Self::Gallery => {
+                let modal = modal_script_type(registry, ScriptType::Unit, ScriptType::Unit);
+                ScriptType::Callable {
+                    receiver: None,
+                    parameters: vec![modal],
+                    result: Box::new(ui_node),
+                }
+            }
         }
     }
 }
@@ -124,33 +196,75 @@ pub(crate) struct UiRoleCodec { type_id: SymbolId }
 
 impl UiRoleCodec {
     pub(crate) fn from_manifest(manifest: &hiraku_script::BuiltinManifest) -> Result<Self, NativeError> {
-        manifest.native_enum("UiRole").map(|type_id| Self { type_id })
-            .ok_or(NativeError::TypeMismatch("UiRole"))
+        manifest
+            .symbols()
+            .find("Role")
+            .map(|type_id| Self { type_id })
+            .ok_or(NativeError::TypeMismatch("Role"))
     }
 
-    pub(crate) fn script_type(self) -> ScriptType {
-        ScriptType::Enum {
-            name: self.type_id,
-            arguments: Vec::new(),
-            variants: UiRole::ALL.iter().map(|role| (role.as_key().into(), Vec::new())).collect(),
-        }
-    }
     pub(crate) fn decode(self, value: &Value) -> Result<UiRole, NativeError> {
         match value {
-            Value::Typed { type_id, value } if *type_id == self.type_id =>
-                UiRole::decode_hks_payload(value),
-            _ => Err(NativeError::TypeMismatch("UiRole")),
+            Value::Typed { type_id, value } if *type_id == self.type_id => match value.as_ref() {
+                Value::Map(fields) => match fields.get("key") {
+                    Some(Value::String(key)) if fields.len() == 1 => {
+                        UiRole::from_key(key).ok_or(NativeError::TypeMismatch("Role"))
+                    }
+                    _ => Err(NativeError::TypeMismatch("Role")),
+                },
+                _ => Err(NativeError::TypeMismatch("Role")),
+            },
+            _ => Err(NativeError::TypeMismatch("Role")),
         }
     }
 
-    #[cfg(test)]
     pub(crate) fn encode(self, role: UiRole) -> Value {
-        role.into_hks_typed(self.type_id)
+        Value::Typed {
+            type_id: self.type_id,
+            value: Box::new(Value::Map(hiraku_script::IndexMap::from([(
+                "key".to_string(),
+                Value::String(role.as_key().to_string()),
+            )]))),
+        }
     }
 }
 
-pub(crate) fn register_role<C>(registry: &mut NativeRegistry<C>) -> UiRoleCodec {
-    UiRoleCodec { type_id: registry.define_type("UiRole") }
+/// Register typed `roles.*` native constant getters (`roles.dialogue`, `roles.choice`,
+/// `roles.loading`, `roles.settings`, `roles.load`, etc.) on both Story and UI registries.
+pub(crate) fn register_roles<C: 'static>(
+    registry: &mut NativeRegistry<C>,
+    ui_node: ScriptType,
+) -> UiRoleCodec {
+    let codec = UiRoleCodec {
+        type_id: registry.define_type("Role"),
+    };
+    // Ensure shared dual-VM UI contract types share manifest SymbolIds across all modules.
+    let _ = registry.define_type("Outcome");
+    let _ = registry.define_type("Closer");
+    let _ = registry.define_type("Modal");
+    for &role in UiRole::ALL {
+        let component_ty = role.component_script_type(registry, ui_node.clone());
+        let role_ty = role_script_type(registry, component_ty);
+        let getter_name = format!("roles::get#{}", role.as_key());
+        let getter = registry
+            .register_raw_fn(getter_name, NativeEffect::Pure, move |_: &mut C, _| {
+                Ok(codec.encode(role))
+            })
+            .expect("role getter registers once");
+        registry
+            .set_signature(
+                getter,
+                FunctionSignature {
+                    receiver: None,
+                    parameters: Vec::new(),
+                    variadic: None,
+                    result: role_ty,
+                    auto_bounds: Vec::new(),
+                },
+            )
+            .expect("role getter signature");
+    }
+    codec
 }
 
 const REVEAL_OPERATION: u32 = 186;
@@ -210,8 +324,8 @@ mod printer_api {
     }
 }
 
-pub(crate) fn register(registry: &mut NativeRegistry<StoryHostContext>) {
-    register_role(registry);
+pub(crate) fn register(registry: &mut NativeRegistry<StoryHostContext>, ui_node: ScriptType) {
+    register_roles(registry, ui_node);
     printer_api::register_hks(registry).expect("printer effects register once");
     reveal_operation::register_hks(registry).expect("printer reveal operation registers once");
     registry
@@ -235,24 +349,45 @@ mod tests {
     #[test]
     fn roles_round_trip_with_nominal_identity() {
         let mut registry = NativeRegistry::<()>::new();
-        let codec = register_role(&mut registry);
+        let ui_node = ScriptType::Named(registry.define_type("UiNode"));
+        let codec = register_roles(&mut registry, ui_node);
         for role in UiRole::ALL {
             assert_eq!(codec.decode(&codec.encode(*role)), Ok(*role));
         }
     }
 
     #[test]
-    fn rejects_other_enums_untyped_values_and_malformed_payloads() {
+    fn rejects_other_types_untyped_values_and_malformed_payloads() {
         let mut registry = NativeRegistry::<()>::new();
-        let codec = register_role(&mut registry);
+        let ui_node = ScriptType::Named(registry.define_type("UiNode"));
+        let codec = register_roles(&mut registry, ui_node);
         let other = registry.define_type("OtherRole");
-        for value in [
-            Value::Typed { type_id: other, value: Box::new(UiRole::Menu.encode_hks_payload()) },
+        let valid_map = Value::Map(hiraku_script::IndexMap::from([(
+            "key".to_string(),
             Value::String("menu".into()),
-            UiRole::Menu.encode_hks_payload(),
-            Value::Typed { type_id: codec.type_id, value: Box::new(Value::Tuple(vec![Value::Symbol("unknown".into())])) },
-            Value::Typed { type_id: codec.type_id, value: Box::new(Value::Tuple(vec![Value::Symbol("menu".into()), Value::Unit])) },
-            Value::Typed { type_id: codec.type_id, value: Box::new(Value::Tuple(vec![Value::String("menu".into())])) },
+        )]));
+        for value in [
+            Value::Typed { type_id: other, value: Box::new(valid_map.clone()) },
+            Value::String("menu".into()),
+            valid_map,
+            Value::Typed {
+                type_id: codec.type_id,
+                value: Box::new(Value::Map(hiraku_script::IndexMap::from([(
+                    "key".to_string(),
+                    Value::String("unknown".into()),
+                )]))),
+            },
+            Value::Typed {
+                type_id: codec.type_id,
+                value: Box::new(Value::Map(hiraku_script::IndexMap::from([
+                    ("key".to_string(), Value::String("menu".into())),
+                    ("extra".to_string(), Value::Unit),
+                ]))),
+            },
+            Value::Typed {
+                type_id: codec.type_id,
+                value: Box::new(Value::Tuple(vec![Value::String("menu".into())])),
+            },
         ] {
             assert!(codec.decode(&value).is_err());
         }
@@ -272,10 +407,12 @@ mod tests {
     #[test]
     fn independent_registries_keep_their_own_identity() {
         let mut first = NativeRegistry::<()>::new();
-        let first_codec = register_role(&mut first);
+        let ui_node_1 = ScriptType::Named(first.define_type("UiNode"));
+        let first_codec = register_roles(&mut first, ui_node_1);
         let mut second = NativeRegistry::<bool>::new();
         second.define_type("EarlierType");
-        let second_codec = register_role(&mut second);
+        let ui_node_2 = ScriptType::Named(second.define_type("UiNode"));
+        let second_codec = register_roles(&mut second, ui_node_2);
         assert_eq!(second_codec.decode(&second_codec.encode(UiRole::Dialogue)), Ok(UiRole::Dialogue));
         assert!(second_codec.decode(&first_codec.encode(UiRole::Dialogue)).is_err());
     }

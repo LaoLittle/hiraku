@@ -94,7 +94,7 @@ fn invoke(
     screen: &crate::ui::ScreenSpec,
     globals: &BTreeMap<String, Value>,
 ) -> Result<(Vec<crate::ui::UiEffect>, BTreeMap<String, Value>), crate::script::ui_vm::UiVmError> {
-    let crate::ui::ScreenNode::Button(button) = &screen.children[0] else {
+    let crate::ui::ScreenNode::Button(button) = &screen.root_children()[0] else {
         panic!("fixture button")
     };
     crate::script::ui::evaluate_ui_callback_with_args(
@@ -122,7 +122,7 @@ fn queries(slot: &str) -> BTreeMap<String, Value> {
     ));
     let expected = story.export_globals().unwrap();
     let screen = ui(&format!(
-        "{declarations} canvas {{ button {{ text(\"Query\") }}.onClick {{ {assignments} }} }}"
+        "{declarations} box {{ button {{ text(\"Query\") }}.onClick {{ {assignments} }} }}"
     ));
     let (effects, actual) = invoke(&screen, &BTreeMap::new()).unwrap();
     assert!(effects.is_empty());
@@ -196,7 +196,7 @@ fn ui_mutations_are_ordered_synchronous_receipts_without_eager_storage_writes() 
     let slot = FixtureSlot::new();
     let screen = ui(&format!(
         r#"
-            canvas {{ button {{ text("Mutate") }}.onClick {{
+            box {{ button {{ text("Mutate") }}.onClick {{
                 let receipt = storage.save({0:?})
                 storage.saveTitled({0:?}, "chapter")
                 storage.setComment({0:?}, "annotation")
@@ -238,10 +238,10 @@ fn ui_mutations_are_ordered_synchronous_receipts_without_eager_storage_writes() 
 fn ui_details_query_reads_saved_dialogue_and_defaults_for_missing_slots() {
     if !isolated("ui_details_query_reads_saved_dialogue_and_defaults_for_missing_slots") { return; }
     let slot = FixtureSlot::new();
-    let screen = ui(&format!(r#"global var label = ""; canvas {{
+    let screen = ui(&format!(r#"global var label = ""; box {{
         button {{ text("Details") }}.onClick {{
             let saved = storage.details({:?})
-            label = "${{saved.title}}/${{saved.speaker}}/${{saved.line}}/${{saved.voice}}/${{saved.comment}}"
+            label = f"{{saved.title}}/{{saved.speaker}}/{{saved.line}}/{{saved.voice}}/{{saved.comment}}"
         }}
     }}"#, slot.0));
     let query = || invoke(&screen, &BTreeMap::new()).unwrap().1["storage.label"].clone();
@@ -285,7 +285,7 @@ fn peek_slot_renders_while_io_and_validation_are_blocked() {
     started.recv_timeout(timeout).unwrap();
     assert_eq!(peek_slot(&occupied.0).unwrap(), SlotView::default());
     assert_eq!(peek_slot(&empty.0).unwrap(), SlotView::default());
-    let screen = ui(&format!(r#"        canvas {{
+    let screen = ui(&format!(r#"        box {{
             let slot = storage.peekSlot({0:?})
             if slot.indexed && slot.occupied {{ text(slot.thumbnail ?: "no preview") }}
             button {{ text("Save") }}.onClick {{ if storage.exists({0:?}) {{ storage.delete({0:?}) }}; () }}

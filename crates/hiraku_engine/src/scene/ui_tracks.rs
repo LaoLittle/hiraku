@@ -38,56 +38,61 @@ impl UiTracks {
 
 pub(crate) fn validate_document(
     vfs: &crate::vfs::HdpVfs,
-    nodes: &[crate::ui::ScreenNode],
+    root: &crate::ui::ScreenNode,
 ) -> Result<(), String> {
     fn visit(
         vfs: &crate::vfs::HdpVfs,
-        nodes: &[crate::ui::ScreenNode],
+        node: &crate::ui::ScreenNode,
         cache: &mut BTreeMap<String, UiTracks>,
     ) -> Result<(), String> {
         use crate::ui::ScreenNode;
-        for node in nodes {
-            match node {
-                ScreenNode::Image(image) => {
-                    if let Some(reference) = &image.layout.track {
-                        if !cache.contains_key(&reference.path) {
-                            let bytes = vfs
-                                .read_bytes(&reference.path)
-                                .map_err(|error| error.to_string())?;
-                            let data = UiTracks::parse(&bytes)
-                                .map_err(|error| format!("{}: {error}", reference.path))?;
-                            cache.insert(reference.path.clone(), data);
-                        }
-                        let track = cache[&reference.path]
-                            .tracks
-                            .get(&reference.name)
-                            .ok_or_else(|| {
-                                format!(
-                                    "{}: track `{}` is not defined",
-                                    reference.path, reference.name
-                                )
-                            })?;
-                        if image.layout.repeat_keyframes && super::ui_keyframes::end_time(&track.frames) == 0.0 {
-                            return Err(format!("{}: repeating track `{}` needs a positive end time", reference.path, reference.name));
-                        }
-                        if !track.uniforms.is_empty() && image.layout.shader.is_none() {
-                            return Err(format!(
-                                "{}: track `{}` requires a shader",
-                                reference.path, reference.name
-                            ));
-                        }
-                    }
-                }
-                ScreenNode::Row(container) | ScreenNode::Column(container) => {
-                    visit(vfs, &container.children, cache)?
-                }
-                ScreenNode::Scrollable(container) => visit(vfs, &container.children, cache)?,
-                _ => {}
+        if let ScreenNode::Image(image) = node
+            && let Some(reference) = &image.layout.track
+        {
+            if !cache.contains_key(&reference.path) {
+                let bytes = vfs
+                    .read_bytes(&reference.path)
+                    .map_err(|error| error.to_string())?;
+                let data = UiTracks::parse(&bytes)
+                    .map_err(|error| format!("{}: {error}", reference.path))?;
+                cache.insert(reference.path.clone(), data);
             }
+            let track = cache[&reference.path]
+                .tracks
+                .get(&reference.name)
+                .ok_or_else(|| {
+                    format!(
+                        "{}: track `{}` is not defined",
+                        reference.path, reference.name
+                    )
+                })?;
+            if image.layout.repeat_keyframes && super::ui_keyframes::end_time(&track.frames) == 0.0 {
+                return Err(format!(
+                    "{}: repeating track `{}` needs a positive end time",
+                    reference.path, reference.name
+                ));
+            }
+            if !track.uniforms.is_empty() && image.layout.shader.is_none() {
+                return Err(format!(
+                    "{}: track `{}` requires a shader",
+                    reference.path, reference.name
+                ));
+            }
+        }
+        let mut first_err: Option<String> = None;
+        node.visit_children(|child| {
+            if first_err.is_none()
+                && let Err(err) = visit(vfs, child, cache)
+            {
+                first_err = Some(err);
+            }
+        });
+        if let Some(err) = first_err {
+            return Err(err);
         }
         Ok(())
     }
-    visit(vfs, nodes, &mut BTreeMap::new())
+    visit(vfs, root, &mut BTreeMap::new())
 }
 
 #[derive(Default, TypePath)]

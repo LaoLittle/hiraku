@@ -1,11 +1,15 @@
 pub(crate) mod deferred_image;
 mod materialization;
-pub(crate) use materialization::{build_screen_ui_children, screen_root_node, apply_screen_layout, apply_live_layout_bindings};
+pub(crate) use materialization::{
+    build_screen_ui_children, screen_root_node, UiSafeAreaTarget,
+};
+#[cfg(test)]
+pub(crate) use materialization::apply_screen_layout;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) use materialization::spawn_screen_node_entity;
 mod bindings;
 pub(crate) use bindings::{update_builtin_ui_models, update_ui_text_bindings, UiReactiveGeometry, update_ui_geometry, update_ui_reactive_bindings, refresh_local_binding};
-use crate::scene::{AudioCatalog, AudioSource, BTreeMap, CharacterCommand, DialogueCommand, OverlayUiState, PickingInteraction, PointerButton, RuntimeCommand, SCREEN_ACTIVE_Z, SCREEN_MODAL_ACTIVE_Z, SCREEN_MODAL_PENDING_Z, SCREEN_MODAL_STALE_Z, SCREEN_MODAL_STRIDE, ScreenLayout, ScreenSpec, ScreenUiButton, ScreenUiButtonText, ScreenUiImageButton, ScreenUiNode, ScreenUiRoot, ScreenUiScrollable, ScreenUiState, ScreenUiToggle, ScriptCommand, ScriptResponse, ScriptResponseMessage, ScriptRuntimeState, SfxChannel, StaleScreenRoot, TermCatalog, TextureCatalog, UiAnimationPlayer, UiFonts, UiModels, UiStyle, UserSettings, Volume, apply_volume_setting, warn};
+use crate::scene::{AudioCatalog, AudioSource, BTreeMap, CharacterCommand, DialogueCommand, OverlayUiState, PickingInteraction, PointerButton, RuntimeCommand, SCREEN_ACTIVE_Z, SCREEN_MODAL_ACTIVE_Z, SCREEN_MODAL_PENDING_Z, SCREEN_MODAL_STALE_Z, SCREEN_MODAL_STRIDE, SCREEN_OVERLAY_ORDER_MAX, SCREEN_OVERLAY_ORDER_MIN, ScreenLayout, ScreenSpec, ScreenUiButton, ScreenUiButtonText, ScreenUiImageButton, ScreenUiNode, ScreenUiRoot, ScreenUiScrollable, ScreenUiState, ScreenUiToggle, ScriptCommand, ScriptResponse, ScriptResponseMessage, ScriptRuntimeState, SfxChannel, StaleScreenRoot, TermCatalog, TextureCatalog, UiAnimationPlayer, UiFonts, UiModels, UiStyle, UserSettings, Volume, apply_volume_setting, warn};
 #[cfg(test)]
 use crate::scene::ScriptRequestId;
 use bevy::prelude::*;
@@ -945,6 +949,9 @@ pub(crate) fn recompose_screen_ui(
                     },
                 ))
                 .id();
+    if let Some(instance_id) = screen.modal_instance_id {
+        commands.entity(root).insert(ModalInstanceId(instance_id));
+    }
             commands.entity(wrapper).add_children(&next);
             commands.entity(root).add_child(wrapper);
             for &child in &previous {
@@ -1023,6 +1030,10 @@ pub(crate) struct AllowedOverlays(Vec<String>);
 #[derive(Component)]
 pub(crate) struct OverlayOrder(pub(crate) i32);
 
+/// Unique modal invocation identity attached to a mounted `ScreenUiRoot`.
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ModalInstanceId(pub(crate) u64);
+
 #[derive(Component)]
 pub(crate) struct UiButtonContent {
     normal: Entity,
@@ -1071,12 +1082,17 @@ pub(crate) fn sync_allowed_overlays(
             allowed.push(root);
         }
         if let Ok((mut layer, order)) = layers.get_mut(root) {
-            let overlay_offset = order.map_or(crate::ui::DEFAULT_MOUNTED_OVERLAY_ORDER, |order| order.0);
+            let overlay_offset = order
+                .map_or(crate::ui::DEFAULT_MOUNTED_OVERLAY_ORDER, |order| order.0)
+                .clamp(SCREEN_OVERLAY_ORDER_MIN, SCREEN_OVERLAY_ORDER_MAX);
+            // P1-2: Unadmitted overlays stay strictly inside a band below
+            // SCREEN_MODAL_STALE_Z regardless of `.overlayOrder(...)`, while
+            // admitted overlays sit in a disjoint band above the active modal.
             let z = if admitted {
                 SCREEN_MODAL_ACTIVE_Z
                     + state.stack.len() as i32 * SCREEN_MODAL_STRIDE
-                    + 10
-                    + overlay_offset.clamp(-9, 80)
+                    + 1_100
+                    + overlay_offset
             } else {
                 SCREEN_ACTIVE_Z.saturating_add(overlay_offset)
             };
@@ -1141,6 +1157,9 @@ pub(super) fn spawn_screen_ui_with_cache(
             BackgroundColor(Color::NONE),
         ))
         .id();
+    if let Some(instance_id) = screen.modal_instance_id {
+        commands.entity(root).insert(ModalInstanceId(instance_id));
+    }
 
     let mut image_handles = Vec::new();
     if let Some(callback) = &screen.on_advance {
@@ -1211,15 +1230,304 @@ pub(super) fn spawn_screen_ui_with_cache(
     }
 }
 
+/// Single authoritative `UiTransform` composer from `UiTransformState` channels.
+pub(crate) fn compose_ui_transforms(
+    mut query: Query<(&crate::ui::UiTransformState, &mut UiTransform), Changed<crate::ui::UiTransformState>>,
+) {
+    for (state, mut transform) in &mut query {
+        let composed = state.compose();
+        if *transform != composed {
+            *transform = composed;
+        }
+    }
+}
+
+pub(crate) fn safe_area_padding(
+    target: &UiSafeAreaTarget,
+    insets: crate::ui::UiSafeAreaInsets,
+) -> UiRect {
+    UiRect {
+        top: px((target.base_padding[0] + insets.top).max(0.0)),
+        right: px((target.base_padding[1] + insets.right).max(0.0)),
+        bottom: px((target.base_padding[2] + insets.bottom).max(0.0)),
+        left: px((target.base_padding[3] + insets.left).max(0.0)),
+    }
+}
+
+/// Applies `UiSafeAreaInsets` to nodes that opted into `.safeArea()` (at most once per branch).
+pub(crate) fn sync_safe_area_insets(
+    insets: Option<Res<crate::ui::UiSafeAreaInsets>>,
+    mut targets: Query<(&UiSafeAreaTarget, &mut Node)>,
+    mut last_insets: Local<Option<crate::ui::UiSafeAreaInsets>>,
+) {
+    let current = insets.as_deref().copied().unwrap_or_default();
+    let changed = *last_insets != Some(current);
+    *last_insets = Some(current);
+    for (target, mut node) in &mut targets {
+        if !changed && !node.is_changed() {
+            continue;
+        }
+        let next = safe_area_padding(target, current);
+        if node.padding != next {
+            node.padding = next;
+        }
+    }
+}
+
+/// P1-8: Non-contain images use `NodeImageMode::Stretch` for drawing, which
+/// disables Bevy's built-in `ImageMeasure`. Provide an independent intrinsic
+/// measure from the original uncropped texture / atlas-region dimensions before
+/// `UiSystems::Layout` so unsized images in intrinsic containers never collapse to 0x0.
+pub(crate) fn sync_ui_image_intrinsic_measure(
+    images: Res<Assets<Image>>,
+    atlases: Option<Res<Assets<TextureAtlasLayout>>>,
+    materials: Option<Res<Assets<crate::render::ui_quad::UiQuadMaterial>>>,
+    mut query: Query<(
+        &mut crate::ui::UiImageContentFit,
+        &mut bevy::ui::ContentSize,
+        Option<Ref<bevy::ui::ComputedUiRenderTargetInfo>>,
+        Option<Ref<ImageNode>>,
+        Option<&MaterialNode<crate::render::ui_quad::UiQuadMaterial>>,
+    )>,
+) {
+    for (mut fit, mut content_size, target, image_node, material_node) in &mut query {
+        let src_size = fit
+            .source_rect
+            .map(|r| r.size())
+            .or_else(|| {
+                image_node.as_ref().and_then(|img| {
+                    img.texture_atlas
+                        .as_ref()
+                        .and_then(|atlas| {
+                            atlases
+                                .as_deref()
+                                .and_then(|a| atlas.texture_rect(a))
+                                .map(|r| r.size().as_vec2())
+                        })
+                        .or_else(|| images.get(&img.image).map(Image::size_f32))
+                })
+            })
+            .or_else(|| {
+                material_node.and_then(|mat| {
+                    materials
+                        .as_deref()
+                        .and_then(|mats| mats.get(&mat.0))
+                        .and_then(|m| images.get(&m.image).map(Image::size_f32))
+                })
+            });
+        let Some(src_size) = src_size else {
+            continue;
+        };
+        if src_size.x <= 0.0 || src_size.y <= 0.0 {
+            continue;
+        }
+        let scale_factor = target.as_ref().map_or(1.0, |t| t.scale_factor());
+        let physical_size = src_size * scale_factor;
+        let image_changed = image_node.as_ref().is_some_and(|i| i.is_changed());
+        let target_changed = target.as_ref().is_some_and(|t| t.is_changed());
+        if fit.measured_size != Some(physical_size)
+            || content_size.is_added()
+            || image_changed
+            || target_changed
+        {
+            fit.measured_size = Some(physical_size);
+            let visual_box = if fit.fit == crate::ui::ContentFit::None {
+                VisualBox::BorderBox
+            } else {
+                image_node.as_ref().map_or(VisualBox::BorderBox, |i| i.visual_box)
+            };
+            content_size.set(bevy::ui::NodeMeasure::Image(
+                bevy::ui::widget::ImageMeasure {
+                    size: physical_size,
+                    visual_box,
+                },
+            ));
+        }
+    }
+}
+
+/// Computes centered source crop and destination box size for `.contentFit(.cover | .none)`.
+pub(crate) fn compute_content_fit_crop(
+    fit: crate::ui::ContentFit,
+    src: Rect,
+    avail_box: Vec2,
+) -> (Option<Rect>, Vec2) {
+    let src_size = src.size();
+    if src_size.x <= 0.0 || src_size.y <= 0.0 || avail_box.x <= 0.0 || avail_box.y <= 0.0 {
+        return (None, avail_box);
+    }
+    match fit {
+        crate::ui::ContentFit::Cover => {
+            let src_aspect = src_size.x / src_size.y;
+            let box_aspect = avail_box.x / avail_box.y;
+            let (crop_w, crop_h) = if src_aspect > box_aspect {
+                (src_size.y * box_aspect, src_size.y)
+            } else {
+                (src_size.x, src_size.x / box_aspect)
+            };
+            let center = src.center();
+            let half = Vec2::new(crop_w, crop_h) * 0.5;
+            let min = (center - half).max(src.min);
+            let max = (center + half).min(src.max);
+            (Some(Rect { min, max }), avail_box)
+        }
+        crate::ui::ContentFit::None => {
+            let dest_size = avail_box.min(src_size);
+            if dest_size.x >= src_size.x - 1e-3 && dest_size.y >= src_size.y - 1e-3 {
+                (None, dest_size)
+            } else {
+                let center = src.center();
+                let half = dest_size * 0.5;
+                let min = (center - half).max(src.min);
+                let max = (center + half).min(src.max);
+                (Some(Rect { min, max }), dest_size)
+            }
+        }
+        crate::ui::ContentFit::Contain | crate::ui::ContentFit::Stretch => (None, avail_box),
+    }
+}
+
+/// Computes centered crop `ImageNode.rect` / `UiQuadMaterial.image_pixel_rect` inside
+/// `source_rect` for `.contentFit(.cover | .none)` (including projected/shader
+/// `MaterialNode` images and partially cropped `.none` destination centering).
+pub(crate) fn sync_ui_image_content_fit(
+    images: Res<Assets<Image>>,
+    mut materials: Option<ResMut<Assets<crate::render::ui_quad::UiQuadMaterial>>>,
+    mut redraw: crate::redraw::Redraw,
+    mut query: Query<(
+        &crate::ui::UiImageContentFit,
+        &ComputedNode,
+        &mut Node,
+        Option<&mut ImageNode>,
+        Option<&MaterialNode<crate::render::ui_quad::UiQuadMaterial>>,
+    )>,
+) {
+    for (fit, computed, mut node, image_node, material_node) in &mut query {
+        let box_size = computed.size() * computed.inverse_scale_factor();
+        if box_size.x <= 0.0 || box_size.y <= 0.0 {
+            continue;
+        }
+        let border = (computed.border.min_inset + computed.border.max_inset)
+            * computed.inverse_scale_factor();
+        let base_pad = Vec2::new(
+            fit.base_padding[1] + fit.base_padding[3],
+            fit.base_padding[0] + fit.base_padding[2],
+        );
+        let avail_box = match fit.fit {
+            crate::ui::ContentFit::None => (box_size - border - base_pad).max(Vec2::ZERO),
+            _ => box_size,
+        };
+        if avail_box.x <= 0.0 || avail_box.y <= 0.0 {
+            continue;
+        }
+
+        if let Some(mut image_node) = image_node {
+            let Some(img) = images.get(&image_node.image) else {
+                continue;
+            };
+            let tex_size = img.size_f32();
+            if tex_size.x <= 0.0 || tex_size.y <= 0.0 {
+                continue;
+            }
+            let src = fit
+                .source_rect
+                .unwrap_or_else(|| Rect::from_corners(Vec2::ZERO, tex_size));
+            let (crop, dest_size) = compute_content_fit_crop(fit.fit, src, avail_box);
+            match fit.fit {
+                crate::ui::ContentFit::Cover => {
+                    let effective = crop.or(fit.source_rect);
+                    if image_node.rect != effective {
+                        image_node.rect = effective;
+                    }
+                    if image_node.image_mode != NodeImageMode::Stretch {
+                        image_node.image_mode = NodeImageMode::Stretch;
+                    }
+                }
+                crate::ui::ContentFit::None => {
+                    let effective = crop.or(fit.source_rect);
+                    if image_node.rect != effective {
+                        image_node.rect = effective;
+                    }
+                    if image_node.image_mode != NodeImageMode::Stretch {
+                        image_node.image_mode = NodeImageMode::Stretch;
+                    }
+                    if image_node.visual_box != VisualBox::ContentBox {
+                        image_node.visual_box = VisualBox::ContentBox;
+                    }
+                    // P2-6: Center the native-size destination rect `min(src, box)`
+                    // inside the BorderBox via ContentBox padding so partially cropped
+                    // `.none` images never stretch on the uncropped axis.
+                    let extra = ((avail_box - dest_size) * 0.5).max(Vec2::ZERO);
+                    let next_padding = UiRect {
+                        top: px(fit.base_padding[0] + extra.y),
+                        right: px(fit.base_padding[1] + extra.x),
+                        bottom: px(fit.base_padding[2] + extra.y),
+                        left: px(fit.base_padding[3] + extra.x),
+                    };
+                    if node.padding != next_padding {
+                        node.padding = next_padding;
+                        redraw.request();
+                    }
+                }
+                crate::ui::ContentFit::Contain | crate::ui::ContentFit::Stretch => {}
+            }
+        } else if let Some(mat_node) = material_node
+            && let Some(materials) = materials.as_deref_mut()
+            && let Some(current) = materials.get(&mat_node.0)
+        {
+            // P2-7: Apply identical content-fit cropping to projected keyframes
+            // and shader `MaterialNode` images (including after deferred promotion).
+            let Some(img) = images.get(&current.image) else {
+                continue;
+            };
+            let tex_size = img.size_f32();
+            if tex_size.x <= 0.0 || tex_size.y <= 0.0 {
+                continue;
+            }
+            let src = fit
+                .source_rect
+                .unwrap_or_else(|| Rect::from_corners(Vec2::ZERO, tex_size));
+            let (crop, dest_size) = compute_content_fit_crop(fit.fit, src, avail_box);
+            let effective = crop.or(fit.source_rect);
+            let next_uv = crate::render::ui_quad::image_uv_rect(effective, tex_size);
+            if current.image_pixel_rect != effective || current.image_uv_rect != next_uv {
+                if let Some(mut mat) = materials.get_mut(&mat_node.0) {
+                    mat.image_pixel_rect = effective;
+                    mat.image_uv_rect = next_uv;
+                }
+                redraw.request();
+            }
+            if fit.fit == crate::ui::ContentFit::None {
+                let extra = ((avail_box - dest_size) * 0.5).max(Vec2::ZERO);
+                let next_padding = UiRect {
+                    top: px(fit.base_padding[0] + extra.y),
+                    right: px(fit.base_padding[1] + extra.x),
+                    bottom: px(fit.base_padding[2] + extra.y),
+                    left: px(fit.base_padding[3] + extra.x),
+                };
+                if node.padding != next_padding {
+                    node.padding = next_padding;
+                    redraw.request();
+                }
+            }
+        }
+    }
+}
+
 /// Advances embedding-owned UI timelines. The HKS VM only constructs the
 /// serializable spec; Bevy owns clocks and presentation state.
 pub(crate) fn animate_screen_ui(
     mut redraw: crate::redraw::Redraw,
     mut commands: Commands,
     time: super::ui_timers::UiClock,
-    mut players: Query<(Entity, &mut UiAnimationPlayer, &mut UiTransform)>,
+    mut players: Query<(
+        Entity,
+        &mut UiAnimationPlayer,
+        &mut UiTransform,
+        Option<&mut crate::ui::UiTransformState>,
+    )>,
 ) {
-    for (entity, mut player, mut transform) in &mut players {
+    for (entity, mut player, mut transform, mut state) in &mut players {
         let delta = time.delta(entity);
         if delta.is_zero() {
             continue;
@@ -1244,10 +1552,20 @@ pub(crate) fn animate_screen_ui(
             let local = player.spec.sample(local);
             let (from_rotation, from_scale, from_x, from_y) = phases[from_index].values();
             let (to_rotation, to_scale, to_x, to_y) = phases[to_index].values();
-            transform.rotation = Rot2::degrees(from_rotation.lerp(to_rotation, local));
-            transform.scale = Vec2::splat(from_scale.lerp(to_scale, local));
-            transform.translation =
-                Val2::new(px(from_x.lerp(to_x, local)), px(from_y.lerp(to_y, local)));
+            let rot = from_rotation.lerp(to_rotation, local);
+            let scale = from_scale.lerp(to_scale, local);
+            let ox = from_x.lerp(to_x, local);
+            let oy = from_y.lerp(to_y, local);
+            if let Some(state) = state.as_deref_mut() {
+                state.anim_rotation = rot;
+                state.anim_scale = scale;
+                state.anim_offset = Vec2::new(ox, oy);
+                *transform = state.compose();
+            } else {
+                transform.rotation = Rot2::degrees(rot);
+                transform.scale = Vec2::splat(scale);
+                transform.translation = Val2::new(px(ox), px(oy));
+            }
             if finished {
                 commands.entity(entity).try_remove::<UiAnimationPlayer>()
                     .try_insert(super::ui_keyframes::UiAnimationFinished::of(&player));
@@ -1261,10 +1579,18 @@ pub(crate) fn animate_screen_ui(
             raw.min(1.0)
         };
         let progress = player.spec.sample(progress);
-        let scale = 0.96 + progress * 0.04;
-        transform.scale = Vec2::splat(scale);
+        let scale = if !player.spec.repeats() && raw >= 1.0 {
+            1.0
+        } else {
+            0.96 + progress * 0.04
+        };
+        if let Some(state) = state.as_deref_mut() {
+            state.anim_scale = scale;
+            *transform = state.compose();
+        } else {
+            transform.scale = Vec2::splat(scale);
+        }
         if !player.spec.repeats() && raw >= 1.0 {
-            transform.scale = Vec2::ONE;
             commands.entity(entity).try_remove::<UiAnimationPlayer>()
                 .try_insert(super::ui_keyframes::UiAnimationFinished::of(&player));
         }
@@ -1277,18 +1603,16 @@ fn image_node(image: Handle<Image>, rect: Option<[f32; 4]>) -> ImageNode {
     node
 }
 
-// Interactive images obey the same fit policy as non-interactive images.
-// Bevy Auto contains the source inside the node while preserving its aspect
-// ratio; the full node remains the button's hit area, including letterboxing.
 fn screen_image_node(
     image: Handle<Image>,
     rect: Option<[f32; 4]>,
     layout: &ScreenLayout,
 ) -> ImageNode {
-    let mut image = if layout.image_stretch {
-        stretched_image_node(image, rect)
-    } else {
-        image_node(image, rect)
+    let mut image = match layout.content_fit {
+        crate::ui::ContentFit::Contain => image_node(image, rect),
+        crate::ui::ContentFit::Stretch
+        | crate::ui::ContentFit::Cover
+        | crate::ui::ContentFit::None => stretched_image_node(image, rect),
     };
     if let Some([r, g, b, a]) = layout.image_tint {
         image.color = Color::srgba(r, g, b, a);
@@ -1339,30 +1663,9 @@ fn default_text_outline() -> TextShadow {
     }
 }
 
-fn justify_content_from_option(value: &Option<String>) -> JustifyContent {
-    match value.as_deref() {
-        Some("start") | Some("left") | Some("top") => JustifyContent::FlexStart,
-        Some("end") | Some("right") | Some("bottom") => JustifyContent::FlexEnd,
-        Some("center") => JustifyContent::Center,
-        Some("between") => JustifyContent::SpaceBetween,
-        Some("around") => JustifyContent::SpaceAround,
-        Some("evenly") => JustifyContent::SpaceEvenly,
-        _ => JustifyContent::Default,
-    }
-}
-
-fn align_items_from_option(value: &Option<String>) -> AlignItems {
-    match value.as_deref() {
-        Some("start") | Some("left") | Some("top") => AlignItems::FlexStart,
-        Some("end") | Some("right") | Some("bottom") => AlignItems::FlexEnd,
-        Some("center") => AlignItems::Center,
-        Some("stretch") => AlignItems::Stretch,
-        _ => AlignItems::Default,
-    }
-}
 pub(super) fn respond_to_button(
     value: &crate::state::StoredValue,
-    runtime: &ScriptRuntimeState,
+    runtime: &mut ScriptRuntimeState,
     screen: &mut ScreenUiState,
     responses: &mut MessageWriter<ScriptResponseMessage>,
 ) {
@@ -1379,7 +1682,7 @@ pub(super) fn respond_to_button(
 }
 
 pub(crate) fn handle_screen_buttons(
-    runtime: Res<ScriptRuntimeState>,
+    mut runtime: ResMut<ScriptRuntimeState>,
     mut screen_state: ResMut<ScreenUiState>,
     mut responses: MessageWriter<ScriptResponseMessage>,
     mut clicks: MessageReader<PointerClick>,
@@ -1390,6 +1693,7 @@ pub(crate) fn handle_screen_buttons(
             Ref<PickingInteraction>,
             &mut BackgroundColor,
             &mut UiTransform,
+            Option<&mut crate::ui::UiTransformState>,
             Option<&mut ImageNode>,
             Ref<ScreenUiButton>,
         ),
@@ -1398,8 +1702,7 @@ pub(crate) fn handle_screen_buttons(
     mut text_query: Query<&mut TextColor, With<ScreenUiButtonText>>,
     overlays: Option<Res<OverlayUiState>>,
     contents: Query<(Entity, Ref<PickingInteraction>, Ref<ScreenUiButton>, &UiButtonContent)>,
-    mut content_nodes: Query<&mut Node>,
-    (visibility, parents): (Query<&Visibility>, Query<&ChildOf>),
+    (mut visibility, parents): (Query<&mut Visibility>, Query<&ChildOf>),
 ) {
     let routing_changed = screen_state.is_changed()
         || overlays.as_ref().is_some_and(|overlays| overlays.is_changed());
@@ -1413,14 +1716,16 @@ pub(crate) fn handle_screen_buttons(
             if active { super::focus::interaction(focus.as_deref(), entity, *interaction) } else { PickingInteraction::None },
             button.enabled, button.hovered_when_disabled,
         );
+        // P1-7: Switch button state layers via `Visibility` only, never `Display`,
+        // so normal content continuously owns measurement and siblings never shift.
         for group in [Some(content.normal), content.hovered, content.pressed].into_iter().flatten() {
-            if let Ok(mut node) = content_nodes.get_mut(group) {
-                let display = if group == selected { Display::Flex } else { Display::None };
-                if node.display != display { node.display = display; }
+            if let Ok(mut vis) = visibility.get_mut(group) {
+                let target = if group == selected { Visibility::Inherited } else { Visibility::Hidden };
+                if *vis != target { *vis = target; }
             }
         }
     }
-    for (entity, interaction, mut color, mut transform, image, button) in &mut interaction_query {
+    for (entity, interaction, mut color, mut transform, mut state, image, button) in &mut interaction_query {
         if !routing_changed && !interaction.is_changed() && !button.is_changed() { continue; }
         let active = overlays.as_ref().map_or(
             screen_state.active_root == Some(button.root),
@@ -1428,10 +1733,19 @@ pub(crate) fn handle_screen_buttons(
         );
         let interaction = if active { super::focus::interaction(focus.as_deref(), entity, *interaction) } else { PickingInteraction::None };
 
+        let mut set_scale = |scale: f32| {
+            if let Some(state) = state.as_deref_mut() {
+                state.interaction_scale = scale;
+                *transform = state.compose();
+            } else {
+                transform.scale = Vec2::splat(scale);
+            }
+        };
+
         if !button.enabled
             && !(button.hovered_when_disabled && interaction == PickingInteraction::Hovered)
         {
-            transform.scale = Vec2::ONE;
+            set_scale(1.0);
             *color = button.insensitive_background.into();
             if let Ok(mut text_color) = text_query.get_mut(button.text_entity) {
                 *text_color = button.insensitive_text_color.into();
@@ -1442,7 +1756,7 @@ pub(crate) fn handle_screen_buttons(
 
         match interaction {
             PickingInteraction::Pressed => {
-                transform.scale = Vec2::splat(button.press_scale);
+                set_scale(button.press_scale);
                 *color = button.pressed_background.into();
                 if let Ok(mut text_color) = text_query.get_mut(button.text_entity) {
                     *text_color = button.pressed_text_color.into();
@@ -1450,7 +1764,7 @@ pub(crate) fn handle_screen_buttons(
                 apply_screen_button_image(image, &button, true);
             }
             PickingInteraction::Hovered => {
-                transform.scale = Vec2::splat(button.hover_scale);
+                set_scale(button.hover_scale);
                 *color = button.hovered_background.into();
                 if let Ok(mut text_color) = text_query.get_mut(button.text_entity) {
                     *text_color = button.hovered_text_color.into();
@@ -1458,7 +1772,7 @@ pub(crate) fn handle_screen_buttons(
                 apply_screen_button_image(image, &button, true);
             }
             PickingInteraction::None => {
-                transform.scale = Vec2::ONE;
+                set_scale(1.0);
                 *color = button.normal_background.into();
                 if let Ok(mut text_color) = text_query.get_mut(button.text_entity) {
                     *text_color = button.normal_text_color.into();
@@ -1477,12 +1791,12 @@ pub(crate) fn handle_screen_buttons(
         };
         if Some(button.root) != screen_state.active_root
             || !button.enabled
-            || super::widgets::hidden_in_hierarchy(click.entity, &visibility, &parents)
+            || super::widgets::hidden_in_hierarchy(click.entity, &visibility.as_readonly(), &parents)
         {
             continue;
         }
         if let Some(value) = &button.value {
-            respond_to_button(value, &runtime, &mut screen_state, &mut responses);
+            respond_to_button(value, &mut runtime, &mut screen_state, &mut responses);
         }
     }
 }
@@ -1579,25 +1893,8 @@ fn image_button_art_state(button: &ScreenUiImageButton, interaction: PickingInte
     }
 }
 
-fn image_button_node(button: &ScreenUiImageButton, interaction: PickingInteraction) -> &Node {
-    match interaction {
-        PickingInteraction::Pressed if button.enabled => {
-            if button.pressed_texture.is_some() {
-                button.pressed_node.as_ref()
-            } else {
-                button.hovered_node.as_ref()
-            }
-        }
-        PickingInteraction::Hovered if button.enabled || button.hovered_when_disabled => {
-            button.hovered_node.as_ref()
-        }
-        _ => None,
-    }
-    .unwrap_or(&button.normal_node)
-}
-
 pub(crate) fn handle_screen_image_buttons(
-    runtime: Res<ScriptRuntimeState>,
+    mut runtime: ResMut<ScriptRuntimeState>,
     mut screen_state: ResMut<ScreenUiState>,
     mut responses: MessageWriter<ScriptResponseMessage>,
     mut clicks: MessageReader<PointerClick>,
@@ -1607,8 +1904,9 @@ pub(crate) fn handle_screen_image_buttons(
             Entity,
             &PickingInteraction,
             &mut ImageNode,
-            &mut Node,
+            Option<&mut crate::ui::UiImageContentFit>,
             &mut UiTransform,
+            Option<&mut crate::ui::UiTransformState>,
             &ScreenUiImageButton,
         ),
         Or<(Changed<PickingInteraction>, Changed<ScreenUiImageButton>)>,
@@ -1616,19 +1914,24 @@ pub(crate) fn handle_screen_image_buttons(
     button_query: Query<&ScreenUiImageButton>,
     (visibility, parents): (Query<&Visibility>, Query<&ChildOf>),
 ) {
-    for (entity, interaction, mut image, mut node, mut transform, button) in &mut interaction_query {
+    for (entity, interaction, mut image, mut content_fit, mut transform, mut state, button) in &mut interaction_query {
         if Some(button.root) != screen_state.active_root && button.value.is_some() {
             continue;
         }
 
         let interaction = super::focus::interaction(focus.as_deref(), entity, *interaction);
-        node.set_if_neq(image_button_node(button, interaction).clone());
 
-        transform.scale = Vec2::splat(match interaction {
+        let scale = match interaction {
             PickingInteraction::Pressed if button.enabled => button.press_scale,
             PickingInteraction::Hovered if button.enabled || button.hovered_when_disabled => button.hover_scale,
             _ => 1.0,
-        });
+        };
+        if let Some(state) = state.as_deref_mut() {
+            state.interaction_scale = scale;
+            *transform = state.compose();
+        } else {
+            transform.scale = Vec2::splat(scale);
+        }
         let (texture, atlas, rect) = match image_button_art_state(button, interaction) {
             2 => (button.pressed_texture.as_ref().expect("pressed artwork"), None, button.pressed_rect),
             1 => (button.hovered_texture.as_ref().expect("hover artwork"), button.hovered_atlas.clone(), button.hovered_rect),
@@ -1637,6 +1940,9 @@ pub(crate) fn handle_screen_image_buttons(
         image.image = texture.clone();
         image.texture_atlas = atlas;
         image.rect = rect;
+        if let Some(fit) = content_fit.as_deref_mut() {
+            fit.source_rect = rect;
+        }
     }
 
     for click in clicks.read() {
@@ -1653,7 +1959,7 @@ pub(crate) fn handle_screen_image_buttons(
             continue;
         }
         if let Some(value) = &button.value {
-            respond_to_button(value, &runtime, &mut screen_state, &mut responses);
+            respond_to_button(value, &mut runtime, &mut screen_state, &mut responses);
         }
     }
 }
@@ -1669,16 +1975,26 @@ pub(crate) fn initialize_scroll_anchors(
         &mut ScrollPosition,
     )>,
 ) {
-    for (entity, anchor, computed, node, mut position) in &mut scrollables {
+    for (entity, initial, computed, node, mut position) in &mut scrollables {
         // Bounds are only meaningful after Bevy has laid out the viewport.
-        if computed.size().y <= 0.0 {
+        let ready = match initial.axis {
+            crate::ui::Axis::Vertical => computed.size().y > 0.0,
+            crate::ui::Axis::Horizontal => computed.size().x > 0.0,
+        };
+        if !ready {
             continue;
         }
         let maximum = scroll_limit(computed, node);
-        let next = Vec2::new(
-            position.x.clamp(0.0, maximum.x),
-            maximum.y * anchor.0.fraction(),
-        );
+        let next = match initial.axis {
+            crate::ui::Axis::Vertical => Vec2::new(
+                position.x.clamp(0.0, maximum.x),
+                maximum.y * initial.anchor.fraction(),
+            ),
+            crate::ui::Axis::Horizontal => Vec2::new(
+                maximum.x * initial.anchor.fraction(),
+                position.y.clamp(0.0, maximum.y),
+            ),
+        };
         if position.0 != next {
             position.0 = next;
             redraw.request();
@@ -1697,7 +2013,7 @@ pub(crate) fn clamp_scroll_bounds(
     mut redraw: crate::redraw::Redraw,
 ) {
     for (computed, node, mut position) in &mut scrollables {
-        if computed.size().y <= 0.0 {
+        if computed.size().x <= 0.0 && computed.size().y <= 0.0 {
             continue;
         }
         let next = position.0.clamp(Vec2::ZERO, scroll_limit(computed, node));
@@ -1710,6 +2026,9 @@ pub(crate) fn clamp_scroll_bounds(
 
 pub(crate) fn handle_screen_scroll(
     mut scrolls: MessageReader<PointerScroll>,
+    screen_state: Option<Res<ScreenUiState>>,
+    overlays: Option<Res<OverlayUiState>>,
+    roots: Query<(), With<ScreenUiRoot>>,
     mut scrollables: Query<(
         &ScreenUiScrollable,
         &ComputedNode,
@@ -1718,10 +2037,31 @@ pub(crate) fn handle_screen_scroll(
     )>,
     parents: Query<&ChildOf>,
 ) {
+    let find_screen_root = |mut entity: Entity| -> Option<Entity> {
+        loop {
+            if roots.contains(entity) {
+                return Some(entity);
+            }
+            let Ok(parent) = parents.get(entity) else {
+                return None;
+            };
+            entity = parent.parent();
+        }
+    };
     for scroll in scrolls.read() {
         let mut entity = scroll.entity;
         loop {
             if let Ok((scrollable, computed, node, mut position)) = scrollables.get_mut(entity) {
+                // P1-2: Enforce modal overlay admission on scroll routing so
+                // unadmitted overlays or covered modals never steal scroll events.
+                if let (Some(root), Some(screen), Some(overlays)) = (
+                    find_screen_root(entity),
+                    screen_state.as_deref(),
+                    overlays.as_deref(),
+                ) && !screen.accepts_input(root, overlays)
+                {
+                    break;
+                }
                 let unit = match scroll.unit {
                     MouseScrollUnit::Line => scrollable.speed,
                     MouseScrollUnit::Pixel => 1.0,
@@ -1730,7 +2070,18 @@ pub(crate) fn handle_screen_scroll(
                 // Clamp the old value as well: a resize or content change can
                 // leave an offset beyond the new end before this input arrives.
                 let current = Vec2::new(position.x, position.y).clamp(Vec2::ZERO, maximum);
-                let delta = Vec2::new(scroll.x, scroll.y) * unit;
+                let delta = match scrollable.axis {
+                    crate::ui::Axis::Vertical => Vec2::new(scroll.x, scroll.y) * unit,
+                    crate::ui::Axis::Horizontal => {
+                        // Allow vertical mouse wheels to drive horizontal scroll containers when x == 0.
+                        let dx = if scroll.x.abs() > f32::EPSILON {
+                            scroll.x
+                        } else {
+                            scroll.y
+                        };
+                        Vec2::new(dx, 0.0) * unit
+                    }
+                };
                 if delta.is_finite() {
                     let next = (current - delta).clamp(Vec2::ZERO, maximum);
                     if position.0 != next {
@@ -1748,10 +2099,11 @@ pub(crate) fn handle_screen_scroll(
 }
 
 fn scroll_limit(computed: &ComputedNode, node: &Node) -> Vec2 {
-    // Match Bevy's physical layout bounds, then convert to ScrollPosition's
-    // logical pixels. Include the opposite scrollbar's reserved space.
-    let extent = (computed.content_size() - computed.size() + computed.scrollbar_size)
-        .max(Vec2::ZERO)
+    // Match Taffy's scrollport bounds: subtract border thickness and reserved
+    // opposite scrollbar space from the viewport box, then convert to logical px.
+    let border = computed.border.min_inset + computed.border.max_inset;
+    let scrollport = (computed.size() - border - computed.scrollbar_size).max(Vec2::ZERO);
+    let extent = (computed.content_size() - scrollport).max(Vec2::ZERO)
         * computed.inverse_scale_factor();
     Vec2::new(
         if node.overflow.x == OverflowAxis::Scroll {
@@ -1818,6 +2170,9 @@ pub(super) fn should_clear_stale_screen_before_command(command: &ScriptCommand) 
 
 #[cfg(test)]
 mod dependency_tests;
+
+#[cfg(test)]
+mod layout_v05_tests;
 
 #[cfg(test)]
 mod tests;
@@ -1938,12 +2293,12 @@ mod sync_profile_recompose_tests {
                     &mut app,
                     r#"
                     global var step = 0
-                    canvas {
+                    box {
                         let label = profile.read("label") ?: "missing"
                         if step > 0 {
-                            text("1:${label}")
+                            text(f"1:{label}")
                         } else {
-                            text("0:${label}")
+                            text(f"0:{label}")
                         }
                     }
                     "#,
@@ -2005,10 +2360,10 @@ mod sync_profile_recompose_tests {
                     &mut app,
                     r#"
                     global var trigger = false
-                    canvas {
+                    box {
                         if trigger {
                             let n: Int = profile.read("bad_num") ?: 0
-                            text("${n}")
+                            text(f"{n}")
                         }
                     }
                     "#,
@@ -2050,7 +2405,7 @@ mod sync_profile_recompose_tests {
                     &mut app,
                     r#"
                     global var show = false
-                    canvas {
+                    box {
                         if show {
                             text(profile.read("label") ?: "missing")
                         }
@@ -2124,10 +2479,10 @@ mod sync_profile_recompose_tests {
                     &mut app,
                     r#"
                     global var step = 0
-                    canvas {
+                    box {
                         if step > 0 {
                             profile.write("written_in_comp", step)
-                            text("wrote:${step}")
+                            text(f"wrote:{step}")
                         }
                     }
                     "#,
@@ -2136,7 +2491,7 @@ mod sync_profile_recompose_tests {
                     &mut app,
                     r#"
                     global var step = 0
-                    canvas {
+                    box {
                         if step > 0 {
                             if storage.exists("slot1") { text("occupied") } else { text("empty") }
                         }

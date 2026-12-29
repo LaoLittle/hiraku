@@ -582,11 +582,11 @@ mod tests {
             let screen = crate::script::ui::evaluate_ui_component_named_with_args(
                 "memory://printer.hks",
                 r##"                fn body(source: String) -> UiNode { text("#strong[" + source + "]") }
-                canvas { body(dialogue.text).reveal(dialogue.revealedCharacters) }"##,
+                box { body(dialogue.text).reveal(dialogue.revealedCharacters) }"##,
                 crate::UiContext::new(std::collections::BTreeMap::from([("dialogue".into(), page(body, cursor))])),
                 &Default::default(), &Default::default(), &[StoredValue::Map(Default::default())],
             ).unwrap();
-            let ScreenNode::Text(t) = &screen.children[0] else { panic!("expected printer") };
+            let ScreenNode::Text(t) = &screen.root_children()[0] else { panic!("expected printer") };
             (Text::default(), TextFont::default(), TextColor::WHITE, RichTextSource::new(t.text.clone(), &t.layout))
         };
         let mut app = App::new();
@@ -1100,7 +1100,7 @@ mod tests {
             use crate::{state::StoredValue, ui::ScreenNode};
             let screen = crate::script::ui::evaluate_ui_component_named_with_args(
                 "memory://printer_wipe.hks",
-                r#"canvas { text("x").reveal(dialogue.revealedCharacters) }"#,
+                r#"box { text("x").reveal(dialogue.revealedCharacters) }"#,
                 crate::UiContext::new(std::collections::BTreeMap::from([(
                     "dialogue".into(),
                     StoredValue::Map(std::collections::BTreeMap::from([(
@@ -1113,7 +1113,7 @@ mod tests {
                 &[StoredValue::Map(Default::default())],
             )
             .unwrap();
-            let ScreenNode::Text(t) = &screen.children[0] else {
+            let ScreenNode::Text(t) = &screen.root_children()[0] else {
                 panic!("expected text node");
             };
             let reveal_expr = t.layout.reactive_text_reveal.clone().expect("reveal expr");

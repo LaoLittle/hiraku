@@ -8,7 +8,7 @@ use std::{
 };
 
 const SOURCE: &str = r#"global var count = 0
-canvas {
+box {
     text(count.toString())
     button { text("run") }.onClick {
         count += 1
@@ -369,7 +369,7 @@ fn cold_native_properties_and_structure_keep_frames_live_then_publish_current_da
     let screen = crate::script::ui::evaluate_ui_component_named_with_args(
         "memory://cold_properties.hks",
         r#"global var frame = 0
-canvas {
+box {
     text((profile.read<Int>("counter") ?: default()).toString())
     button { text("restricted") }.enabled(profile.read("allowed") ?: default()).onClick { () }
     if (profile.read<Int>("counter") ?: default()) == 0 { text("empty") } else { text("occupied") }
@@ -546,7 +546,7 @@ canvas {
     app.update();
     let fresh = crate::script::ui::evaluate_ui_component_named_with_args(
         "memory://fresh.hks",
-        "canvas { text(\"fresh\") }",
+        "box { text(\"fresh\") }",
         UiContext::default(),
         &TextureCatalog::default(),
         &TermCatalog::default(),
@@ -604,7 +604,7 @@ fn cold_query_after_private_input_change_refreshes_without_rebuilding_its_widget
         "memory://private_query.hks",
         r#"global var slotName = "empty"
 global let exists = { slot: String -> storage.exists(slot) }
-canvas {
+box {
     text(exists(slotName).toString())
     button { text("change") }.onClick { slotName = "slot" }
 }"#,

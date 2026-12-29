@@ -177,13 +177,18 @@ pub fn script_api(ui: bool) -> ScriptApi {
         let (manifest, source) = crate::script::ui::authoring_api();
         ScriptApi {
             manifest,
-            sources: vec![source, crate::script::story::profile_source(ScriptDomain::Ui)],
+            sources: vec![
+                source,
+                crate::script::story::ui_types_source(ScriptDomain::Ui),
+                crate::script::story::profile_source(ScriptDomain::Ui),
+            ],
         }
     } else {
         ScriptApi {
             manifest: crate::script::capabilities::story_manifest(),
             sources: vec![
                 crate::script::story::dialogue_source(),
+                crate::script::story::ui_types_source(ScriptDomain::Story),
                 crate::script::story::profile_source(ScriptDomain::Story),
             ],
         }
@@ -1476,11 +1481,11 @@ mod tests {
     #[test]
     fn script_domains_match_runtime_project_routing() {
         assert_eq!(
-            script_domain_for_source("ui/alice.hks", "global fn alice() -> UiNode { canvas {} }"),
+            script_domain_for_source("ui/alice.hks", "global fn alice() -> UiNode { box {} }"),
             Some(ScriptDomain::Ui)
         );
         assert_eq!(
-            script_domain_for_source("screens/alice.hks", "global fn alice() -> UiNode { canvas {} }"),
+            script_domain_for_source("screens/alice.hks", "global fn alice() -> UiNode { box {} }"),
             Some(ScriptDomain::Ui)
         );
         assert_eq!(
@@ -1526,8 +1531,10 @@ mod tests {
         let api = script_api(true);
         assert!(api.manifest.globals().contains_key("dialogue"));
         assert!(api.manifest.globals().contains_key("time"));
-        assert!(api.manifest.resolve("button").is_some());
+        assert!(api.manifest.resolve("text").is_some());
         let module = &api.sources[0];
+        assert!(module.source.contains("global fn button("));
+        assert!(module.source.contains("global fn box("));
         assert_eq!(module.namespace.as_deref(), None);
         hiraku_script::parse_program(&module.source).expect("embedded UI library");
     }
@@ -1539,10 +1546,10 @@ mod tests {
                 path: "ui/shared_unit.hks".into(),
                 namespace: None,
                 source: r#"
-                    global fn renderClose(close: Fn() -> Unit) -> UiNode {
-                        canvas {
-                            button { text("Close") }.onClick { close() }
-                        }.onBack { close() }
+                    global fn renderClose(closer: Closer<Unit>) -> UiNode {
+                        box {
+                            button { text("Close") }.onClick { closer.close(()) }
+                        }.onBack { closer.close(()) }
                     }
                 "#
                 .into(),
@@ -1552,8 +1559,8 @@ mod tests {
                 namespace: None,
                 source: r#"
                     let .{ renderClose } = @shared_unit
-                    global fn main(close: Fn() -> Unit) -> UiNode {
-                        renderClose(close)
+                    global fn main(modal: Modal<Unit, Unit>) -> UiNode {
+                        renderClose(modal.closer)
                     }
                 "#
                 .into(),
@@ -1562,10 +1569,10 @@ mod tests {
                 path: "ui/string_screen.hks".into(),
                 namespace: None,
                 source: r#"
-                    global fn pick(close: Fn(String) -> Unit) -> UiNode {
-                        canvas {
-                            button { text("Pick") }.onClick { close("picked") }
-                        }.onBack { close("") }
+                    global fn pick(modal: Modal<Unit, String>) -> UiNode {
+                        box {
+                            button { text("Pick") }.onClick { modal.closer.close("picked") }
+                        }.onBack { modal.closer.close("") }
                     }
                 "#
                 .into(),
@@ -1781,7 +1788,7 @@ mod tests {
         let ui_mount = schema.constructor("ui.mount").expect("ui.mount");
         assert_eq!(ui_mount.params.len(), 2);
         assert!(!ui_mount.params[0].optional);
-        assert!(ui_mount.params[1].optional);
+        assert!(!ui_mount.params[1].optional);
 
         let audio_stop = schema.constructor("audio.stop").expect("audio.stop");
         assert_eq!(
@@ -2116,22 +2123,6 @@ mod tests {
             "NavigationResetValue",
             &[("none", 0), ("presentation", 0), ("session", 0)],
         );
-        assert_enum_variants(
-            "UiRole",
-            &[
-                ("loading", 0),
-                ("title", 0),
-                ("settings", 0),
-                ("dialogue", 0),
-                ("choice", 0),
-                ("menu", 0),
-                ("history", 0),
-                ("book", 0),
-                ("save", 0),
-                ("load", 0),
-                ("gallery", 0),
-            ],
-        );
     }
 
     #[test]
@@ -2295,8 +2286,8 @@ mod tests {
         let ui_mount = schema.constructor("ui.mount").unwrap();
         assert!(!ui_mount.params[0].optional && !ui_mount.params[0].nullable);
         assert!(
-            ui_mount.params[1].optional && !ui_mount.params[1].nullable,
-            "ui.mount props is overload-omissible, not nullable"
+            !ui_mount.params[1].optional && !ui_mount.params[1].nullable,
+            "ui.mount has a single signature taking required (component, props)"
         );
 
         let movie_stop = schema.constructor("movie.stop").unwrap();
@@ -2934,25 +2925,25 @@ mod tests {
 
         let ui = universal_schema_bundle(SchemaDomain::Ui);
 
-        // UI containers (`button`, `column`, `row`, `screen`, `canvas`, `scrollable`) carry `CallableRole::ContentBuilder`
+        // UI containers (`button`, `box`, `column`, `row`, `grid`, `scroll`) carry `CallableRole::ContentBuilder`
         let button = ui
             .invocation(&CallableKey::global(SchemaDomain::Ui, "button"))
             .expect("UI button");
         assert_eq!(button.role, CallableRole::ContentBuilder);
-        assert_eq!(button.overloads.len(), 2, "button exposes 1-arg and 2-arg overloads");
-        assert!(button.overloads[0].params[0].is_trailing_callable);
-        assert!(!button.overloads[1].params[0].is_trailing_callable);
-        assert!(button.overloads[1].params[1].is_trailing_callable);
+        assert_eq!(button.overloads.len(), 1, "button exposes a single zero-overload signature");
+        assert!(!button.overloads[0].params[0].is_trailing_callable);
+        assert!(button.overloads[0].params[0].omission.is_omittable());
+        assert!(button.overloads[0].params[1].is_trailing_callable);
         assert!(button.fluent_modifier("surface").is_some());
-        assert!(button.fluent_modifier("at").is_some());
+        assert!(button.fluent_modifier("position").is_some());
         assert!(button.fluent_modifier("size").is_some());
 
-        for container in ["screen", "canvas", "column", "row", "scrollable"] {
+        for container in ["box", "column", "row", "grid", "scroll"] {
             let inv = ui
                 .invocation(&CallableKey::global(SchemaDomain::Ui, container))
                 .unwrap_or_else(|| panic!("missing UI container `{container}`"));
             assert_eq!(inv.role, CallableRole::ContentBuilder);
-            assert!(inv.overloads[0].params[0].is_trailing_callable);
+            assert!(inv.overloads[0].params.last().unwrap().is_trailing_callable);
             assert!(inv.doc.as_deref().is_some_and(|d| !d.is_empty()));
         }
 
@@ -2977,14 +2968,59 @@ mod tests {
             }
         );
 
-        // `UiNode::at` & `UiNode::size` unwrap `HksBindable<T>` into `UiPosition` / `UiSize` enums + reactive expression modes!
-        for (method, expected_enum) in [("at", "UiPosition"), ("size", "UiSize")] {
-            let inv = ui
-                .invocation(&CallableKey::method(SchemaDomain::Ui, "UiNode", method))
-                .expect(method);
-            let param = &inv.overloads[0].params[0];
-            assert_eq!(param.domain, ValueDomain::Enum(expected_enum.into()));
-            assert!(param.expression_modes.contains(&ExpressionMode::ReactiveBinding));
+        // `UiNode::width`, `UiNode::size`, `UiNode::position`, `UiNode::minSize` expose
+        // first-class `ValueDomain::Dimension` with role-specific `DimensionConstraints`
+        // and reactive expression modes on `LiveDim` parameters!
+        {
+            use hiraku_schema::DimensionConstraints;
+            let width_inv = ui
+                .invocation(&CallableKey::method(SchemaDomain::Ui, "UiNode", "width"))
+                .expect("UiNode::width");
+            let w_param = &width_inv.overloads[0].params[0];
+            assert_eq!(w_param.domain, ValueDomain::Dimension);
+            assert_eq!(
+                width_inv.overloads[0].projections[0].property.subtype,
+                PropertySubType::Dimension(DimensionConstraints::size())
+            );
+            assert!(w_param.expression_modes.contains(&ExpressionMode::ReactiveBinding));
+
+            let size_inv = ui
+                .invocation(&CallableKey::method(SchemaDomain::Ui, "UiNode", "size"))
+                .expect("UiNode::size");
+            for idx in 0..2 {
+                let p = &size_inv.overloads[0].params[idx];
+                assert!(matches!(&p.domain, ValueDomain::Optional(inner) if inner.domain == ValueDomain::Dimension));
+                assert_eq!(
+                    size_inv.overloads[0].projections[idx].property.subtype,
+                    PropertySubType::Dimension(DimensionConstraints::size())
+                );
+                assert!(p.expression_modes.contains(&ExpressionMode::ReactiveBinding));
+            }
+
+            let pos_inv = ui
+                .invocation(&CallableKey::method(SchemaDomain::Ui, "UiNode", "position"))
+                .expect("UiNode::position");
+            for idx in 0..2 {
+                let p = &pos_inv.overloads[0].params[idx];
+                assert!(matches!(&p.domain, ValueDomain::Optional(inner) if inner.domain == ValueDomain::Dimension));
+                assert_eq!(
+                    pos_inv.overloads[0].projections[idx].property.subtype,
+                    PropertySubType::Dimension(DimensionConstraints::position())
+                );
+                assert!(p.expression_modes.contains(&ExpressionMode::ReactiveBinding));
+            }
+            assert!(matches!(
+                &pos_inv.overloads[0].params[2].domain,
+                ValueDomain::Optional(inner) if inner.domain == ValueDomain::Enum("Anchor".into())
+            ));
+
+            let min_inv = ui
+                .invocation(&CallableKey::method(SchemaDomain::Ui, "UiNode", "minSize"))
+                .expect("UiNode::minSize");
+            assert_eq!(
+                min_inv.overloads[0].projections[0].property.subtype,
+                PropertySubType::Dimension(DimensionConstraints::bounds())
+            );
         }
 
         // Data domain (`settings.hson` & `*.char.hson`)

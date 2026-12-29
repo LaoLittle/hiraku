@@ -20,14 +20,14 @@ fn prepare_ui(mut pending: ResMut<PendingScriptCommands>, mut runtime: ResMut<Sc
 }
 
 const PERMANENT_UI: &str = r#"
-    global fn main(close: Fn() -> Unit) -> UiNode {
-        canvas { text("Permanent menu") }.onBack { close() }
+    global fn main(modal: Modal<Unit, Unit>) -> UiNode {
+        box { text("Permanent menu") }.onBack { modal.closer.close(()) }
     }
 "#;
 
 const TEMPORARY_UI: &str = r#"
-    global fn main(close: Fn() -> Unit) -> UiNode {
-        canvas { text("Temporary menu") }.onBack { close() }
+    global fn main(modal: Modal<Unit, Unit>) -> UiNode {
+        box { text("Temporary menu") }.onBack { modal.closer.close(()) }
     }
 "#;
 
@@ -106,9 +106,9 @@ impl LiveProject {
         };
         assert!(pending.items.is_empty(), "one open produces one modal surface");
         drop(pending);
-        assert_eq!(screen.children.len(), 1, "the actual component produces one text node");
-        let ScreenNode::Text(text) = &screen.children[0] else {
-            panic!("expected the component's rendered text node, got {:?}", screen.children);
+        assert_eq!(screen.root_children().len(), 1, "the actual component produces one text node");
+        let ScreenNode::Text(text) = &screen.root_children()[0] else {
+            panic!("expected the component's rendered text node, got {:?}", screen.root_children());
         };
         assert_eq!(text.text, expected_text, "inspect evaluated UiNode content, not just path resolution");
         assert_eq!(self.runtime().pending_request(), Some(request));
@@ -129,13 +129,13 @@ fn typed_role_set_and_scope_exit_change_the_live_modal_component() {
     if !isolated("typed_role_set_and_scope_exit_change_the_live_modal_component") { return; }
     let story = r#"
         global var finished = false
-        ui.set(.menu, @permanent.main)
-        ui.open(.menu)
-        ui.withRole(.menu, @temporary.main) {
-            ui.open(.menu)
+        ui.set(roles.menu, @permanent.main)
+        ui.openRole(roles.menu, ())
+        ui.withRole(roles.menu, @temporary.main) {
+            ui.openRole(roles.menu, ())
             ()
         }
-        ui.open(.menu)
+        ui.openRole(roles.menu, ())
         finished = true
     "#;
     let mut fixture = LiveProject::new("main.hks", &[
@@ -166,11 +166,11 @@ fn typed_role_set_and_scope_exit_change_the_live_modal_component() {
 fn terminal_scope_failure_restores_existing_and_absent_live_bindings() {
     if !isolated("terminal_scope_failure_restores_existing_and_absent_live_bindings") { return; }
     for baseline in [false, true] {
-        let setup = if baseline { "ui.set(.menu, @permanent.main)" } else { "" };
+        let setup = if baseline { "ui.set(roles.menu, @permanent.main)" } else { "" };
         let story = format!(r#"
             {setup}
-            ui.withRole(.menu, @temporary.main) {{
-                ui.open(.menu)
+            ui.withRole(roles.menu, @temporary.main) {{
+                ui.openRole(roles.menu, ())
                 panic("scoped menu failed")
             }}
         "#);
@@ -200,20 +200,20 @@ fn terminal_scope_failure_restores_existing_and_absent_live_bindings() {
 fn library_ui_open_renders_the_definition_neighbor_not_the_story_neighbor() {
     if !isolated("library_ui_open_renders_the_definition_neighbor_not_the_story_neighbor") { return; }
     const HELPER_UI: &str = r#"
-        global fn main(close: Fn() -> Unit) -> UiNode {
-            canvas { text("Library neighbor") }.onBack { close() }
+        global fn main(modal: Modal<Unit, Unit>) -> UiNode {
+            box { text("Library neighbor") }.onBack { modal.closer.close(()) }
         }
     "#;
     const CALLER_UI: &str = r#"
-        global fn main(close: Fn() -> Unit) -> UiNode {
-            canvas { text("Wrong story neighbor") }.onBack { close() }
+        global fn main(modal: Modal<Unit, Unit>) -> UiNode {
+            box { text("Wrong story neighbor") }.onBack { modal.closer.close(()) }
         }
     "#;
     let mut fixture = LiveProject::new("stories/main.hks", &[
         ("stories/main.hks", "let .{ showMenu } = @root.library.menus\nshowMenu()"),
         ("library/menus.hks", r#"
             global fn showMenu() -> Unit {
-                ui.open(@panel.main)
+                ui.open(@panel.main, ())
             }
         "#),
         ("library/panel.hks", HELPER_UI),
@@ -233,9 +233,9 @@ fn loaded_line_appears_without_input_or_advancing_the_story() {
     use crate::scene::{screen_ui, UiFonts, UiStyle};
     use crate::script::story::{ScriptBootstrap, start_story_runtime};
     let mut fixture = LiveProject::new("main.hks", &[
-        ("main.hks", "ui.set(.dialogue, @printer.main)\n\"Saved line\"\n\"Next line\""),
+        ("main.hks", "ui.set(roles.dialogue, @printer.main)\n\"Saved line\"\n\"Next line\""),
         ("printer.hks", r#"            global fn main() -> UiNode {
-                canvas { if dialogue.visible { text(dialogue.text).reveal(dialogue.revealedCharacters) } }
+                box { if dialogue.visible { text(dialogue.text).reveal(dialogue.revealedCharacters) } }
             }"#),
     ]);
     let world = fixture.app.world_mut();
@@ -271,7 +271,7 @@ fn loaded_line_appears_without_input_or_advancing_the_story() {
             let QueuedSceneCommand::Script(ScriptCommand::Ui(UiCommand::ShowOverlay { name, screen, .. })) = queued.command
                 else { panic!("saved UI must be mounted before awaiting input: {:?}", queued.command); };
             assert_eq!(name, screen_ui::printer_visibility::DIALOGUE_OVERLAY);
-            assert!(!screen.children.is_empty(), "saved dialogue is visible in the initial composition");
+            assert!(!screen.root_children().is_empty(), "saved dialogue is visible in the initial composition");
             let mut queue = bevy::ecs::world::CommandQueue::default();
             screen_ui::spawn_screen_ui(&mut Commands::new(&mut queue, world),
                 world.resource(), world.resource(), world.resource(), &screen, false);

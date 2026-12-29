@@ -635,7 +635,8 @@ mod tests {
         let code = compile_story_bytecode(
             "choice_bounds.hks",
             r#"
-                choice("Pick") {
+                choice {
+                    prompt("Pick")
                     option("Locked").enable(false) { log("locked") }
                     option("Open") { log("open") }
                 }
@@ -702,7 +703,8 @@ mod tests {
             "option_builder.hks",
             r#"
                 let hasOfficeKey = false
-                let picked = choice("调查哪里？") {
+                let picked = choice {
+                    prompt("调查哪里？")
                     option("是#id[opt.formal]")
                         .enable(hasOfficeKey)
                         .params(.{ tag: "locked", hint: "需要办公室钥匙" }) {
@@ -768,7 +770,8 @@ mod tests {
         let err = compile_story_bytecode(
             "unconsumed_option.hks",
             r#"
-                choice("Pick") {
+                choice {
+                    prompt("Pick")
                     option("孤儿选项").enable(true)
                 }
             "#,

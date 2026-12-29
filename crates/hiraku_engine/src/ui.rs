@@ -8,6 +8,425 @@ use crate::state::StoredValue;
 pub(crate) use crate::script::capabilities::ui_roles::UiTarget;
 
 hiraku_script::hks_define! {
+/// A CSS/Flexbox-aligned UI length value.
+#[hks(effect = pure)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) enum Length {
+    Fit,
+    Fill,
+    Px(f64),
+    Pct(f64),
+    Vw(f64),
+    Vh(f64),
+}
+impl Length {
+    #[getter]
+    fn fit() -> Length { Self::Fit }
+    #[getter]
+    fn fill() -> Length { Self::Fill }
+    fn px(value: f64) -> Length { Self::Px(value) }
+    fn pct(value: f64) -> Length { Self::Pct(value) }
+    fn vw(value: f64) -> Length { Self::Vw(value) }
+    fn vh(value: f64) -> Length { Self::Vh(value) }
+}
+}
+
+impl Length {
+    pub(crate) fn to_val(self) -> Val {
+        match self {
+            Self::Fit => Val::Auto,
+            Self::Fill => Val::Percent(100.0),
+            Self::Px(v) => Val::Px(v as f32),
+            Self::Pct(v) => Val::Percent(v as f32),
+            Self::Vw(v) => Val::Vw(v as f32),
+            Self::Vh(v) => Val::Vh(v as f32),
+        }
+    }
+
+    pub(crate) fn validate_size(self, label: &str) -> Result<Self, hiraku_script::native::NativeError> {
+        match self {
+            Self::Fit | Self::Fill => Ok(self),
+            Self::Px(v) | Self::Pct(v) | Self::Vw(v) | Self::Vh(v) => {
+                if !v.is_finite() || v < 0.0 || !(v as f32).is_finite() {
+                    return Err(hiraku_script::native::NativeError::message(format!(
+                        "{label} must be a finite non-negative length"
+                    )));
+                }
+                Ok(self)
+            }
+        }
+    }
+
+    pub(crate) fn validate_bound(self, label: &str) -> Result<Self, hiraku_script::native::NativeError> {
+        match self {
+            Self::Fit | Self::Fill => Err(hiraku_script::native::NativeError::message(format!(
+                "{label} requires a numeric length (.px, .pct, .vw, or .vh), not .fit or .fill"
+            ))),
+            Self::Px(v) | Self::Pct(v) | Self::Vw(v) | Self::Vh(v) => {
+                if !v.is_finite() || v < 0.0 || !(v as f32).is_finite() {
+                    return Err(hiraku_script::native::NativeError::message(format!(
+                        "{label} must be a finite non-negative length"
+                    )));
+                }
+                Ok(self)
+            }
+        }
+    }
+
+    pub(crate) fn validate_position(self, label: &str) -> Result<Self, hiraku_script::native::NativeError> {
+        match self {
+            Self::Fit | Self::Fill => Err(hiraku_script::native::NativeError::message(format!(
+                "{label} requires a numeric length (.px, .pct, .vw, or .vh), not .fit or .fill"
+            ))),
+            Self::Px(v) | Self::Pct(v) | Self::Vw(v) | Self::Vh(v) => {
+                if !v.is_finite() || !(v as f32).is_finite() {
+                    return Err(hiraku_script::native::NativeError::message(format!(
+                        "{label} must be a finite length"
+                    )));
+                }
+                Ok(self)
+            }
+        }
+    }
+
+    pub(crate) fn as_px(self) -> Option<f32> {
+        match self {
+            Self::Px(v) => Some(v as f32),
+            _ => None,
+        }
+    }
+}
+
+/// Union `Int | Float | Length` accepted by UI dimension parameters.
+/// Bare `Int` and `Float` values are interpreted as `Length::Px`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Dim(pub(crate) Length);
+
+impl hiraku_script::native::HksScriptType for Dim {
+    fn hks_script_type<C>(
+        registry: &mut hiraku_script::native::NativeRegistry<C>,
+    ) -> hiraku_script::ScriptType {
+        hiraku_script::ScriptType::Union(vec![
+            hiraku_script::ScriptType::Int,
+            hiraku_script::ScriptType::Float,
+            Length::hks_script_type(registry),
+        ])
+    }
+}
+
+impl hiraku_script::native::FromHksValue for Dim {
+    fn from_hks_value(value: &hiraku_script::Value) -> Result<Self, hiraku_script::native::NativeError> {
+        match value {
+            hiraku_script::Value::Int(n) => Ok(Self(Length::Px(*n as f64))),
+            hiraku_script::Value::UInt(n) => Ok(Self(Length::Px(*n as f64))),
+            hiraku_script::Value::Number(n) => Ok(Self(Length::Px(*n))),
+            other => <Length as hiraku_script::native::FromHksValue>::from_hks_value(other).map(Self),
+        }
+    }
+}
+
+hiraku_script::hks_define! {
+/// Cross-axis alignment inside a Flex container (`column` / `row`).
+#[hks(effect = pure)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub(crate) enum Align {
+    #[default]
+    Start,
+    Center,
+    End,
+    Stretch,
+}
+impl Align {
+    #[getter]
+    fn start() -> Align { Self::Start }
+    #[getter]
+    fn center() -> Align { Self::Center }
+    #[getter]
+    fn end() -> Align { Self::End }
+    #[getter]
+    fn stretch() -> Align { Self::Stretch }
+}
+}
+
+impl Align {
+    pub(crate) fn to_align_items(self) -> AlignItems {
+        match self {
+            Self::Start => AlignItems::Start,
+            Self::Center => AlignItems::Center,
+            Self::End => AlignItems::End,
+            Self::Stretch => AlignItems::Stretch,
+        }
+    }
+
+    pub(crate) fn to_align_self(self) -> AlignSelf {
+        match self {
+            Self::Start => AlignSelf::Start,
+            Self::Center => AlignSelf::Center,
+            Self::End => AlignSelf::End,
+            Self::Stretch => AlignSelf::Stretch,
+        }
+    }
+}
+
+hiraku_script::hks_define! {
+/// Main-axis distribution inside a Flex container (`column` / `row`).
+#[hks(effect = pure)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub(crate) enum Justify {
+    #[default]
+    Start,
+    Center,
+    End,
+    SpaceBetween,
+    SpaceAround,
+    SpaceEvenly,
+}
+impl Justify {
+    #[getter]
+    fn start() -> Justify { Self::Start }
+    #[getter]
+    fn center() -> Justify { Self::Center }
+    #[getter]
+    fn end() -> Justify { Self::End }
+    #[getter]
+    #[allow(non_snake_case)]
+    fn spaceBetween() -> Justify { Self::SpaceBetween }
+    #[getter]
+    #[allow(non_snake_case)]
+    fn spaceAround() -> Justify { Self::SpaceAround }
+    #[getter]
+    #[allow(non_snake_case)]
+    fn spaceEvenly() -> Justify { Self::SpaceEvenly }
+}
+}
+
+impl Justify {
+    pub(crate) fn to_justify_content(self) -> JustifyContent {
+        match self {
+            Self::Start => JustifyContent::Start,
+            Self::Center => JustifyContent::Center,
+            Self::End => JustifyContent::End,
+            Self::SpaceBetween => JustifyContent::SpaceBetween,
+            Self::SpaceAround => JustifyContent::SpaceAround,
+            Self::SpaceEvenly => JustifyContent::SpaceEvenly,
+        }
+    }
+}
+
+hiraku_script::hks_define! {
+/// 2D anchor used for `box`/`grid` alignment and `.position(..., anchor:)`.
+#[hks(effect = pure)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub(crate) enum Anchor {
+    #[default]
+    TopLeft,
+    TopCenter,
+    TopRight,
+    CenterLeft,
+    Center,
+    CenterRight,
+    BottomLeft,
+    BottomCenter,
+    BottomRight,
+}
+impl Anchor {
+    #[getter]
+    #[allow(non_snake_case)]
+    fn topLeft() -> Anchor { Self::TopLeft }
+    #[getter]
+    #[allow(non_snake_case)]
+    fn topCenter() -> Anchor { Self::TopCenter }
+    #[getter]
+    #[allow(non_snake_case)]
+    fn topRight() -> Anchor { Self::TopRight }
+    #[getter]
+    #[allow(non_snake_case)]
+    fn centerLeft() -> Anchor { Self::CenterLeft }
+    #[getter]
+    fn center() -> Anchor { Self::Center }
+    #[getter]
+    #[allow(non_snake_case)]
+    fn centerRight() -> Anchor { Self::CenterRight }
+    #[getter]
+    #[allow(non_snake_case)]
+    fn bottomLeft() -> Anchor { Self::BottomLeft }
+    #[getter]
+    #[allow(non_snake_case)]
+    fn bottomCenter() -> Anchor { Self::BottomCenter }
+    #[getter]
+    #[allow(non_snake_case)]
+    fn bottomRight() -> Anchor { Self::BottomRight }
+}
+}
+
+impl Anchor {
+    pub(crate) fn factors(self) -> (f32, f32) {
+        match self {
+            Self::TopLeft => (0.0, 0.0),
+            Self::TopCenter => (0.5, 0.0),
+            Self::TopRight => (1.0, 0.0),
+            Self::CenterLeft => (0.0, 0.5),
+            Self::Center => (0.5, 0.5),
+            Self::CenterRight => (1.0, 0.5),
+            Self::BottomLeft => (0.0, 1.0),
+            Self::BottomCenter => (0.5, 1.0),
+            Self::BottomRight => (1.0, 1.0),
+        }
+    }
+
+    pub(crate) fn to_justify_items(self) -> JustifyItems {
+        match self {
+            Self::TopLeft | Self::CenterLeft | Self::BottomLeft => JustifyItems::Start,
+            Self::TopCenter | Self::Center | Self::BottomCenter => JustifyItems::Center,
+            Self::TopRight | Self::CenterRight | Self::BottomRight => JustifyItems::End,
+        }
+    }
+
+    pub(crate) fn to_align_items(self) -> AlignItems {
+        match self {
+            Self::TopLeft | Self::TopCenter | Self::TopRight => AlignItems::Start,
+            Self::CenterLeft | Self::Center | Self::CenterRight => AlignItems::Center,
+            Self::BottomLeft | Self::BottomCenter | Self::BottomRight => AlignItems::End,
+        }
+    }
+
+    pub(crate) fn to_justify_self(self) -> JustifySelf {
+        match self {
+            Self::TopLeft | Self::CenterLeft | Self::BottomLeft => JustifySelf::Start,
+            Self::TopCenter | Self::Center | Self::BottomCenter => JustifySelf::Center,
+            Self::TopRight | Self::CenterRight | Self::BottomRight => JustifySelf::End,
+        }
+    }
+
+    pub(crate) fn to_align_self(self) -> AlignSelf {
+        match self {
+            Self::TopLeft | Self::TopCenter | Self::TopRight => AlignSelf::Start,
+            Self::CenterLeft | Self::Center | Self::CenterRight => AlignSelf::Center,
+            Self::BottomLeft | Self::BottomCenter | Self::BottomRight => AlignSelf::End,
+        }
+    }
+}
+
+hiraku_script::hks_define! {
+/// Scroll container axis.
+#[hks(effect = pure)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub(crate) enum Axis {
+    #[default]
+    Vertical,
+    Horizontal,
+}
+impl Axis {
+    #[getter]
+    fn vertical() -> Axis { Self::Vertical }
+    #[getter]
+    fn horizontal() -> Axis { Self::Horizontal }
+}
+}
+
+hiraku_script::hks_define! {
+/// Image fit mode decoupled from layout measurement.
+#[hks(effect = pure)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub(crate) enum ContentFit {
+    #[default]
+    Contain,
+    Cover,
+    Stretch,
+    None,
+}
+impl ContentFit {
+    #[getter]
+    fn contain() -> ContentFit { Self::Contain }
+    #[getter]
+    fn cover() -> ContentFit { Self::Cover }
+    #[getter]
+    fn stretch() -> ContentFit { Self::Stretch }
+    #[getter]
+    fn none() -> ContentFit { Self::None }
+}
+}
+
+hiraku_script::hks_define! {
+/// Viewport target region for a mounted UI root.
+#[hks(effect = pure)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub(crate) enum UiViewport {
+    #[default]
+    Output,
+    Design,
+}
+impl UiViewport {
+    #[getter]
+    fn output() -> UiViewport { Self::Output }
+    #[getter]
+    fn design() -> UiViewport { Self::Design }
+}
+}
+
+/// Logical canvas-coordinate safe area insets consumed by `.safeArea()`.
+#[derive(Resource, Clone, Copy, Debug, Default, PartialEq)]
+pub struct UiSafeAreaInsets {
+    pub top: f32,
+    pub right: f32,
+    pub bottom: f32,
+    pub left: f32,
+}
+
+/// Single authoritative owner of all visual `UiTransform` channels on a UI entity.
+///
+/// Placement anchor (`Val2::percent`) lives on an outer Placement entity when non-TopLeft,
+/// so every channel composed here is pure logical pixels / degrees / scalar scale.
+#[derive(Component, Clone, Copy, Debug)]
+pub(crate) struct UiTransformState {
+    pub(crate) authored_offset: Vec2,
+    pub(crate) authored_rotation: f32,
+    pub(crate) hover_offset: Vec2,
+    pub(crate) anim_offset: Vec2,
+    pub(crate) anim_rotation: f32,
+    pub(crate) anim_scale: f32,
+    pub(crate) interaction_scale: f32,
+}
+
+impl Default for UiTransformState {
+    fn default() -> Self {
+        Self {
+            authored_offset: Vec2::ZERO,
+            authored_rotation: 0.0,
+            hover_offset: Vec2::ZERO,
+            anim_offset: Vec2::ZERO,
+            anim_rotation: 0.0,
+            anim_scale: 1.0,
+            interaction_scale: 1.0,
+        }
+    }
+}
+
+impl UiTransformState {
+    pub(crate) fn compose(self) -> UiTransform {
+        let offset = self.authored_offset + self.hover_offset + self.anim_offset;
+        let rotation_deg = self.authored_rotation + self.anim_rotation;
+        let scale = self.anim_scale * self.interaction_scale;
+        UiTransform {
+            translation: Val2::px(offset.x, offset.y),
+            rotation: Rot2::degrees(rotation_deg),
+            scale: Vec2::splat(scale),
+        }
+    }
+}
+
+/// Tracks authored `ContentFit` and base source rect (for atlas sub-rects) so
+/// `sync_ui_image_intrinsic_measure` and `sync_ui_image_content_fit` preserve
+/// intrinsic dimensions and compute centered crops without atlas bleeding.
+#[derive(Component, Clone, Copy, Debug)]
+pub(crate) struct UiImageContentFit {
+    pub(crate) fit: ContentFit,
+    pub(crate) source_rect: Option<Rect>,
+    pub(crate) base_padding: [f32; 4],
+    pub(crate) measured_size: Option<Vec2>,
+}
+
+hiraku_script::hks_define! {
 /// A half-open hover rectangle in node-local logical pixels.
 #[hks(effect = pure)]
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -123,6 +542,8 @@ pub(crate) enum UiEffect {
     },
     CloseUi {
         value: crate::script::ui::UiPayload,
+        #[serde(default)]
+        instance: Option<u64>,
     },
     /// Complete the nearest story-owned UI request, closing its nested modals.
     CompleteUi {
@@ -186,6 +607,7 @@ pub(crate) struct UiCallback {
     pub(crate) required_globals: std::sync::Arc<std::collections::BTreeSet<String>>,
     pub(crate) origin: Option<String>,
     pub(crate) role_codec: Option<crate::script::capabilities::ui_roles::UiRoleCodec>,
+    pub(crate) modal_instance_id: Option<u64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -198,13 +620,21 @@ pub(crate) struct UiPhaseAnimation {
     pub(crate) continuous_rotation: bool,
 }
 
-/// A rendered declarative HKS UI root produced by `screen { ... }` or
-/// `canvas { ... }`. Whether the root is modal is decided by its mount API:
-/// `ui.open` blocks for a result, while `ui.mount` remains non-modal.
+/// A rendered declarative HKS UI mount document (`MountedUiSpec` semantics).
+///
+/// Any single `UiNode` may be returned as `root`. Whether the mount is modal is
+/// decided by its mount API: `ui.open` blocks for a result, while `ui.mount`
+/// remains non-modal.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct ScreenSpec {
+    /// Authored root UI node.
+    pub(crate) root: ScreenNode,
+    /// Target viewport region (`.output` by default, or `.design` 16:9 stage).
     #[serde(default)]
-    pub(crate) layout: ScreenLayout,
+    pub(crate) viewport: UiViewport,
+    /// Optional full-screen backdrop color in `[r, g, b, a]` form.
+    #[serde(default)]
+    pub(crate) overlay: Option<[f32; 4]>,
     #[serde(default)]
     pub(crate) overlay_order: Option<i32>,
     /// An authored single row: left/right in document order, without wrapping.
@@ -221,7 +651,7 @@ pub(crate) struct ScreenSpec {
     pub(crate) shortcuts: Option<crate::input::shortcut::Bindings>,
     #[serde(skip)]
     pub(crate) on_back: Option<UiCallback>,
-    /// True when `.dismissible()` is declared on the screen (allows Back to close `R?` with `null`).
+    /// True when `.dismissible()` is declared on the root (allows Back to close `R?` with `null`).
     #[serde(default)]
     pub(crate) dismissible: bool,
     #[serde(skip)]
@@ -247,44 +677,9 @@ pub(crate) struct ScreenSpec {
     /// Ephemeral compiled renderer; scene saves rebuild UI from its source.
     #[serde(skip)]
     pub(crate) composition: Option<std::sync::Arc<crate::script::ui::UiComposition>>,
-    /// Optional title rendered by the default panel mode.
-    pub(crate) title: Option<String>,
-    /// When `true`, wraps children in the default centered panel.
-    ///
-    /// Set this to `false` for Ren'Py-style full-screen layouts where each child
-    /// controls its own position with `left`, `right`, `top`, or `bottom`.
-    #[serde(default = "default_screen_panel")]
-    pub(crate) panel: bool,
-    /// Width of the default panel, in logical pixels.
-    #[serde(default)]
-    pub(crate) width: Option<f32>,
-    /// Full-screen catalog texture drawn behind all screen children.
-    #[serde(default)]
-    pub(crate) background_texture: Option<ScreenTexture>,
-    /// Horizontal alignment for the default panel: `0.0` left, `0.5` center, `1.0` right.
-    #[serde(default)]
-    pub(crate) xalign: f32,
-    /// Vertical alignment for the default panel: `0.0` top, `0.5` center, `1.0` bottom.
-    #[serde(default)]
-    pub(crate) yalign: f32,
-    /// Padding applied to the default panel, in logical pixels.
-    #[serde(default)]
-    pub(crate) padding: f32,
-    /// Gap between children in the default panel, in logical pixels.
-    #[serde(default)]
-    pub(crate) gap: f32,
-    /// Full-screen overlay color in `[r, g, b, a]` form.
-    #[serde(default)]
-    pub(crate) overlay: Option<[f32; 4]>,
-    /// Default panel background color in `[r, g, b, a]` form.
-    #[serde(default)]
-    pub(crate) background: Option<[f32; 4]>,
-    /// Default panel border color in `[r, g, b, a]` form.
-    #[serde(default)]
-    pub(crate) border: Option<[f32; 4]>,
-    /// Child nodes rendered inside the screen root or default panel.
-    #[serde(default)]
-    pub(crate) children: Vec<ScreenNode>,
+    /// Unique invocation token scoping modal `CloseUi` effects to this mount.
+    #[serde(skip)]
+    pub(crate) modal_instance_id: Option<u64>,
 }
 
 pub(crate) const DEFAULT_DIALOGUE_OVERLAY_ORDER: i32 = 0;
@@ -303,33 +698,154 @@ impl ScreenSpec {
             DEFAULT_MOUNTED_OVERLAY_ORDER
         })
     }
+
+    /// Convenience helper for reading direct children of a container root.
+    #[cfg(test)]
+    pub(crate) fn root_children(&self) -> &[ScreenNode] {
+        match &self.root {
+            ScreenNode::Box(c) | ScreenNode::Row(c) | ScreenNode::Column(c) => &c.children,
+            ScreenNode::Grid(g) => &g.children,
+            ScreenNode::Scrollable(s) => &s.children,
+            ScreenNode::Button(b) => &b.children,
+            _ => &[],
+        }
+    }
 }
 
 /// A single displayable in an HKS screen tree.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) enum ScreenNode {
-    /// Static UI text.
-    Text(TextNode),
-    /// A clickable text button that returns `value` from `screen(...)`.
-    Button(ButtonNode),
-    /// A UI image resolved from the texture catalog.
-    Image(ScreenImageNode),
-    /// A clickable texture with optional hover artwork.
-    ImageButton(ScreenImageButtonNode),
-    /// A non-interactive horizontal progress bar.
-    Bar(BarNode),
-    /// A horizontal flex container.
+    /// A 1x1 overlapping 2D stack container (`box`).
+    Box(ContainerNode),
+    /// A horizontal flex container (`row`).
     Row(ContainerNode),
-    /// A vertical flex container.
+    /// A vertical flex container (`column`).
     Column(ContainerNode),
-    /// A clipped vertical viewport whose children can be scrolled.
+    /// An N-column CSS grid container (`grid`).
+    Grid(GridNode),
+    /// A clipped scrollable viewport (`scroll`).
     Scrollable(ScrollableNode),
-    /// A locally stateful two-visual toggle.
+    /// Static or reactive UI text (`text`).
+    Text(TextNode),
+    /// A clickable button (`button`).
+    Button(ButtonNode),
+    /// A UI image resolved from the texture catalog (`image`).
+    Image(ScreenImageNode),
+    /// A clickable texture with optional hover artwork (collapsed image button).
+    ImageButton(ScreenImageButtonNode),
+    /// A non-interactive horizontal progress bar (`progress`).
+    Bar(BarNode),
+    /// A locally stateful two-visual toggle (`toggle`).
     Toggle(ToggleNode),
     /// A model-owned input; user edits are proposals delivered to onChange.
     Input(InputNode),
-    /// Empty fixed-size space.
+    /// Empty flexible or fixed space (`spacer`).
     Spacer(SpacerNode),
+}
+
+impl ScreenNode {
+    /// Exhaustively visits all direct child nodes of this node.
+    pub(crate) fn visit_children<'a>(&'a self, mut f: impl FnMut(&'a ScreenNode)) {
+        match self {
+            Self::Box(c) | Self::Row(c) | Self::Column(c) => {
+                for child in &c.children {
+                    f(child);
+                }
+            }
+            Self::Grid(g) => {
+                for child in &g.children {
+                    f(child);
+                }
+            }
+            Self::Scrollable(s) => {
+                for child in &s.children {
+                    f(child);
+                }
+            }
+            Self::Button(b) => {
+                for child in &b.children {
+                    f(child);
+                }
+                if let Some(hovered) = &b.hovered_content {
+                    f(hovered);
+                }
+                if let Some(pressed) = &b.pressed_content {
+                    f(pressed);
+                }
+            }
+            Self::Text(_)
+            | Self::Image(_)
+            | Self::ImageButton(_)
+            | Self::Bar(_)
+            | Self::Toggle(_)
+            | Self::Input(_)
+            | Self::Spacer(_) => {}
+        }
+    }
+
+    /// Exhaustively visits all direct child nodes of this node mutably.
+    pub(crate) fn visit_children_mut<'a>(&'a mut self, mut f: impl FnMut(&'a mut ScreenNode)) {
+        match self {
+            Self::Box(c) | Self::Row(c) | Self::Column(c) => {
+                for child in &mut c.children {
+                    f(child);
+                }
+            }
+            Self::Grid(g) => {
+                for child in &mut g.children {
+                    f(child);
+                }
+            }
+            Self::Scrollable(s) => {
+                for child in &mut s.children {
+                    f(child);
+                }
+            }
+            Self::Button(b) => {
+                for child in &mut b.children {
+                    f(child);
+                }
+                if let Some(hovered) = &mut b.hovered_content {
+                    f(hovered);
+                }
+                if let Some(pressed) = &mut b.pressed_content {
+                    f(pressed);
+                }
+            }
+            Self::Text(_)
+            | Self::Image(_)
+            | Self::ImageButton(_)
+            | Self::Bar(_)
+            | Self::Toggle(_)
+            | Self::Input(_)
+            | Self::Spacer(_) => {}
+        }
+    }
+
+    pub(crate) fn layout(&self) -> &ScreenLayout {
+        match self {
+            Self::Box(c) | Self::Row(c) | Self::Column(c) => &c.layout,
+            Self::Grid(g) => &g.layout,
+            Self::Scrollable(s) => &s.layout,
+            Self::Text(t) => &t.layout,
+            Self::Button(b) => &b.layout,
+            Self::Image(i) => &i.layout,
+            Self::ImageButton(b) => &b.layout,
+            Self::Bar(b) => &b.layout,
+            Self::Toggle(t) => &t.unchecked.layout,
+            Self::Input(i) => &i.layout,
+            Self::Spacer(s) => &s.layout,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct GridNode {
+    pub(crate) columns: u16,
+    #[serde(default)]
+    pub(crate) layout: ScreenLayout,
+    #[serde(default)]
+    pub(crate) children: Vec<ScreenNode>,
 }
 
 /// Opaque execution-site identity, used only within one mounted document.
@@ -365,6 +881,8 @@ pub(crate) struct HoverHandler {
 pub(crate) struct ScrollableNode {
     #[serde(skip)]
     pub(crate) origin: Option<UiNodeOrigin>,
+    #[serde(default)]
+    pub(crate) axis: Axis,
     pub(crate) children: Vec<ScreenNode>,
     pub(crate) speed: f32,
     #[serde(default)]
@@ -375,35 +893,38 @@ pub(crate) struct ScrollableNode {
 
 hiraku_script::hks_define! {
 #[hks(effect = pure)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub(crate) enum ScrollAnchor {
     #[default]
-    Top,
+    Start,
     Center,
-    Bottom,
+    End,
 }
 impl ScrollAnchor {
     #[getter]
-    fn top() -> ScrollAnchor { Self::Top }
+    fn start() -> ScrollAnchor { Self::Start }
     #[getter]
     fn center() -> ScrollAnchor { Self::Center }
     #[getter]
-    fn bottom() -> ScrollAnchor { Self::Bottom }
+    fn end() -> ScrollAnchor { Self::End }
 }
 }
 
 impl ScrollAnchor {
     pub(crate) fn fraction(self) -> f32 {
         match self {
-            Self::Top => 0.0,
+            Self::Start => 0.0,
             Self::Center => 0.5,
-            Self::Bottom => 1.0,
+            Self::End => 1.0,
         }
     }
 }
 
 #[derive(Component)]
-pub(crate) struct InitialScrollAnchor(pub(crate) ScrollAnchor);
+pub(crate) struct InitialScrollAnchor {
+    pub(crate) anchor: ScrollAnchor,
+    pub(crate) axis: Axis,
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct ToggleNode {
@@ -458,23 +979,101 @@ pub(crate) struct InputNode {
     pub(crate) on_commit: Option<UiCallback>,
 }
 
-/// Shared layout options supported by most screen nodes.
-///
-/// Pixel fields and percent fields intentionally coexist. If both are set, the
-/// percent value wins. Position fields switch the node to absolute positioning.
+/// Shared layout, painting, interaction, and animation specification for UI nodes.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(crate) struct ScreenLayout {
+    // --- Sizing & Flex ---
+    #[serde(default)]
+    pub(crate) width: Option<Length>,
+    #[serde(default)]
+    pub(crate) height: Option<Length>,
+    #[serde(default)]
+    pub(crate) min_width: Option<Length>,
+    #[serde(default)]
+    pub(crate) min_height: Option<Length>,
+    #[serde(default)]
+    pub(crate) max_width: Option<Length>,
+    #[serde(default)]
+    pub(crate) max_height: Option<Length>,
+    #[serde(default)]
+    pub(crate) aspect_ratio: Option<f32>,
+    #[serde(default)]
+    pub(crate) weight: Option<f32>,
+
+    // --- Spacing (CSS order: [top, right, bottom, left] in logical px) ---
+    #[serde(default)]
+    pub(crate) padding: [f32; 4],
+    #[serde(default)]
+    pub(crate) gap: f32,
+
+    // --- Alignment & Placement ---
+    #[serde(default)]
+    pub(crate) align: Option<Align>,
+    #[serde(default)]
+    pub(crate) justify: Option<Justify>,
+    #[serde(default)]
+    pub(crate) align_self: Option<Align>,
+    #[serde(default)]
+    pub(crate) content_align: Option<Anchor>,
+    #[serde(default)]
+    pub(crate) place: Option<Anchor>,
+
+    // --- Absolute Positioning, Visual Offset & Local Z-Index ---
+    #[serde(default)]
+    pub(crate) positioned: bool,
+    #[serde(default)]
+    pub(crate) position_x: Option<Length>,
+    #[serde(default)]
+    pub(crate) position_y: Option<Length>,
+    #[serde(default)]
+    pub(crate) position_anchor: Anchor,
+    #[serde(default)]
+    pub(crate) offset: [f32; 2],
+    #[serde(default)]
+    pub(crate) z_index: Option<i32>,
+
+    // --- Per-property reactive geometry bindings (P0-6) ---
+    #[serde(skip)]
+    pub(crate) reactive_width: Option<Box<PropertyComputation>>,
+    #[serde(skip)]
+    pub(crate) reactive_height: Option<Box<PropertyComputation>>,
+    #[serde(skip)]
+    pub(crate) reactive_position_x: Option<Box<PropertyComputation>>,
+    #[serde(skip)]
+    pub(crate) reactive_position_y: Option<Box<PropertyComputation>>,
+
+    // --- Clip, Safe Area, ContentFit & Painting ---
+    /// Clip descendants to this node's bounds without overwriting scroll axes.
+    #[serde(default)]
+    pub(crate) clip: bool,
+    /// Consume safe-area insets into padding (once per branch).
+    #[serde(default)]
+    pub(crate) safe_area: bool,
+    /// Image content fit mode (`.contain` by default).
+    #[serde(default)]
+    pub(crate) content_fit: ContentFit,
+    /// Background fill color `[r, g, b, a]`.
+    #[serde(default)]
+    pub(crate) surface: Option<[f32; 4]>,
+    /// Decorative background texture (contributes no intrinsic layout size).
+    #[serde(default)]
+    pub(crate) background_texture: Option<ScreenTexture>,
+    /// Border thickness in logical pixels (border-box).
+    #[serde(default)]
+    pub(crate) border_width: Option<f32>,
+    /// Border color `[r, g, b, a]`.
+    #[serde(default)]
+    pub(crate) border_color: Option<[f32; 4]>,
+    /// Corner radius in logical pixels (does not implicitly clip).
+    #[serde(default)]
+    pub(crate) radius: Option<f32>,
+
+    // --- Text / Media / Interaction / Animation ---
     #[serde(default)]
     pub(crate) text_underline: Option<TextUnderline>,
     /// Absolute text line height in logical pixels; otherwise use font-relative leading.
     #[serde(default)]
     pub(crate) line_height: Option<f32>,
-    #[serde(skip)]
-    pub(crate) reactive_size: Option<Box<PropertyComputation>>,
-    #[serde(skip)]
-    pub(crate) reactive_position: Option<Box<PropertyComputation>>,
-    #[serde(skip)]
-    pub(crate) size_width_override: bool,
     /// Button press state, independent of accepted clicks (release inside).
     #[serde(skip)]
     pub(crate) on_pressed_change: Option<Box<UiCallback>>,
@@ -490,9 +1089,6 @@ pub(crate) struct ScreenLayout {
     pub(crate) track: Option<UiTrackReference>,
     #[serde(default)]
     pub(crate) shader: Option<UiShaderSpec>,
-    /// Intrinsic content measurement instead of container defaults such as 100% width.
-    #[serde(default)]
-    pub(crate) fit_content: bool,
     #[serde(default)]
     pub(crate) rotation: f32,
     #[serde(default)]
@@ -501,9 +1097,6 @@ pub(crate) struct ScreenLayout {
     pub(crate) text_reveal: Option<u32>,
     #[serde(skip)]
     pub(crate) reactive_text_reveal: Option<PropertyComputation>,
-    /// Opt into Unity-style RectTransform image stretching instead of contain.
-    #[serde(default)]
-    pub(crate) image_stretch: bool,
     /// Multiplicative sRGBA tint; alpha preserves the image's own transparency.
     #[serde(default)]
     pub(crate) image_tint: Option<[f32; 4]>,
@@ -513,9 +1106,6 @@ pub(crate) struct ScreenLayout {
     /// Keep text on one line and shrink its font to the available width.
     #[serde(default)]
     pub(crate) text_fit: bool,
-    /// Clip descendants to this node's bounds without creating a scroll area.
-    #[serde(default)]
-    pub(crate) clip: bool,
     #[serde(default)]
     pub(crate) flip_x: bool,
     #[serde(default)]
@@ -542,45 +1132,21 @@ pub(crate) struct ScreenLayout {
     pub(crate) animation: Option<crate::script::animation::AnimationSpec>,
     #[serde(default)]
     pub(crate) phase_animation: Option<UiPhaseAnimation>,
-    /// Fixed width in logical pixels.
-    #[serde(default)]
-    pub(crate) width: Option<f32>,
-    /// Fixed height in logical pixels.
-    #[serde(default)]
-    pub(crate) height: Option<f32>,
-    /// Width as a percent of the UI viewport (not the parent node).
-    #[serde(default)]
-    pub(crate) width_percent: Option<f32>,
-    /// Height as a percent of the UI viewport (not the parent node).
-    #[serde(default)]
-    pub(crate) height_percent: Option<f32>,
-    /// Minimum width in logical pixels.
-    #[serde(default)]
-    pub(crate) min_width: Option<f32>,
-    /// Absolute left inset in logical pixels.
-    #[serde(default)]
-    pub(crate) left: Option<f32>,
-    /// Absolute left inset measured in percent of the UI viewport width.
-    #[serde(default)]
-    pub(crate) left_percent: Option<f32>,
-    /// Absolute right inset in logical pixels.
-    #[serde(default)]
-    pub(crate) right: Option<f32>,
-    /// Absolute right inset measured in percent of the UI viewport width.
-    #[serde(default)]
-    pub(crate) right_percent: Option<f32>,
-    /// Absolute top inset in logical pixels.
-    #[serde(default)]
-    pub(crate) top: Option<f32>,
-    /// Absolute top inset measured in percent of the UI viewport height.
-    #[serde(default)]
-    pub(crate) top_percent: Option<f32>,
-    /// Absolute bottom inset in logical pixels.
-    #[serde(default)]
-    pub(crate) bottom: Option<f32>,
-    /// Absolute bottom inset measured in percent of the UI viewport height.
-    #[serde(default)]
-    pub(crate) bottom_percent: Option<f32>,
+}
+
+impl ScreenLayout {
+    pub(crate) fn needs_placement_split(&self) -> bool {
+        self.positioned && self.position_anchor != Anchor::TopLeft
+    }
+
+    pub(crate) fn padding_ui_rect(&self) -> UiRect {
+        UiRect {
+            top: px(self.padding[0].max(0.0)),
+            right: px(self.padding[1].max(0.0)),
+            bottom: px(self.padding[2].max(0.0)),
+            left: px(self.padding[3].max(0.0)),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1039,28 +1605,10 @@ pub(crate) struct BarNode {
     pub(crate) layout: ScreenLayout,
 }
 
-/// A flex container used by `vbox`, `hbox`, and `frame` HKS nodes.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+/// A layout container used by `box`, `row`, and `column` HKS nodes.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(crate) struct ContainerNode {
-    /// Gap between children in logical pixels.
-    #[serde(default)]
-    pub(crate) gap: f32,
-    /// Uniform padding in logical pixels.
-    #[serde(default)]
-    pub(crate) padding: f32,
-    /// Container background color.
-    #[serde(default)]
-    pub(crate) background: Option<[f32; 4]>,
-    /// Container border color.
-    #[serde(default)]
-    pub(crate) border: Option<[f32; 4]>,
-    /// Main-axis distribution: `start`, `center`, `end`, `between`, `around`, or `evenly`.
-    #[serde(default)]
-    pub(crate) justify: Option<String>,
-    /// Cross-axis alignment: `start`, `center`, `end`, or `stretch`.
-    #[serde(default)]
-    pub(crate) align_items: Option<String>,
-    /// Size and absolute positioning.
+    /// Unified layout, spacing, alignment, and painting properties.
     #[serde(default)]
     pub(crate) layout: ScreenLayout,
     /// Child nodes.
@@ -1068,15 +1616,12 @@ pub(crate) struct ContainerNode {
     pub(crate) children: Vec<ScreenNode>,
 }
 
-/// Fixed empty space inside a container.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+/// Flexible or fixed empty space inside a `row` or `column` container.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(crate) struct SpacerNode {
-    /// Width in logical pixels.
+    /// `None` = flexible spacer (`weight(1)` along parent main axis); `Some(px)` = fixed main-axis size.
     #[serde(default)]
-    pub(crate) width: f32,
-    /// Height in logical pixels.
-    #[serde(default)]
-    pub(crate) height: f32,
+    pub(crate) size: Option<f32>,
     #[serde(default)]
     pub(crate) layout: ScreenLayout,
 }
@@ -1228,7 +1773,6 @@ pub(crate) struct ScreenUiButtonText;
 pub(crate) struct ScreenUiImageButton {
     pub(crate) pressed_texture: Option<Handle<Image>>,
     pub(crate) pressed_rect: Option<Rect>,
-    pub(crate) pressed_node: Option<Node>,
     /// Root this button belongs to; stale and pending roots are ignored.
     pub(crate) root: Entity,
     /// Intent value returned to the story runtime when pressed.
@@ -1249,8 +1793,6 @@ pub(crate) struct ScreenUiImageButton {
     pub(crate) hovered_texture: Option<Handle<Image>>,
     /// Hover atlas section, when supplied by the script.
     pub(crate) hovered_atlas: Option<TextureAtlas>,
-    /// Layout restored while the hovered artwork is displayed.
-    pub(crate) hovered_node: Option<Node>,
     /// Layout restored while the idle artwork is displayed.
     pub(crate) normal_node: Node,
     /// Script-authored scale applied while hovering.
@@ -1262,6 +1804,7 @@ pub(crate) struct ScreenUiImageButton {
 #[derive(Component)]
 pub(crate) struct ScreenUiScrollable {
     pub(crate) speed: f32,
+    pub(crate) axis: Axis,
 }
 
 #[derive(Component)]
@@ -1279,10 +1822,6 @@ pub(crate) struct ScreenUiToggle {
 
 fn default_interaction_scale() -> f32 {
     1.0
-}
-
-fn default_screen_panel() -> bool {
-    true
 }
 
 fn default_text_size() -> f32 {

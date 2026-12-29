@@ -63,7 +63,7 @@ fn imported_env_paths_capture_authored_keys_for_translation() {
 fn story_templates_capture_local_values_before_host_dispatch() {
     let program = crate::script::story::compile_story_bytecode(
         "memory://alice.hks",
-        r##"fn line(a: Int, unused: Int) { narrate("#let b = env.a;It's #b") }
+        r##"fn line(a: Int, unused: Int) { narrate("#let v = env.a;It's #v") }
 line(1, 2)
 "##,
     )

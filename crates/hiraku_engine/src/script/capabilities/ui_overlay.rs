@@ -208,23 +208,44 @@ mod ui_api {
     use hiraku_script::native::IntoHksValue;
     #[hks(name = "mount", raw)]
     fn mount(context: &mut StoryHostContext, call: &BuiltinCall) -> Result<Value, NativeError> {
-        let Some(first) = call.arguments.first() else {
-            return Err(NativeError::message("ui.mount requires a component function or role"));
+        let [component_arg, props_arg] = call.arguments.as_slice() else {
+            return Err(NativeError::message("ui.mount requires a component function and props"));
         };
-        if call.arguments.len() > 2 {
-            return Err(NativeError::message("ui.mount accepts at most one component and one props value"));
+        if !matches!(component_arg.value, Value::Function { .. }) {
+            return Err(NativeError::TypeMismatch("UI component function reference"));
         }
-        let component = context.ui_component(&first.value)?;
-        let arguments = call
-            .arguments
-            .get(1)
-            .map(|arg| vec![arg.value.clone()])
-            .unwrap_or_default();
+        let component = context.ui_component(&component_arg.value)?;
         context
             .ui_overlay
             .insert(PendingUi::Mount {
                 component,
-                arguments,
+                arguments: vec![props_arg.value.clone()],
+                lifetime: None,
+            })
+            .map(|id| UiMountBuilder(id).into_hks_value())
+    }
+
+    #[hks(name = "mountRole", raw)]
+    fn mount_role(context: &mut StoryHostContext, call: &BuiltinCall) -> Result<Value, NativeError> {
+        let [role_arg] = call.arguments.as_slice() else {
+            return Err(NativeError::message("ui.mountRole requires a Role"));
+        };
+        let role = context
+            .role_codec
+            .ok_or(NativeError::TypeMismatch("Role"))?
+            .decode(&role_arg.value)?;
+        let component = context
+            .scopes
+            .role(role)
+            .cloned()
+            .ok_or_else(|| {
+                NativeError::message(format!("UI role `{}` has no binding", role.as_key()))
+            })?;
+        context
+            .ui_overlay
+            .insert(PendingUi::Mount {
+                component,
+                arguments: Vec::new(),
                 lifetime: None,
             })
             .map(|id| UiMountBuilder(id).into_hks_value())
@@ -288,45 +309,13 @@ pub(crate) fn register(registry: &mut NativeRegistry<StoryHostContext>, ui_node:
     unmount::register_hks(registry).expect("unmount operation registers once");
     printer::register_hks(registry).expect("printer hide operation registers once");
     let result = UiMountBuilder::hks_script_type(registry);
-    let role = super::ui_roles::UiRole::hks_script_type(registry);
     let mount_id = hiraku_script::native::stable_builtin_id("ui.mount");
+    let mount_role_id = hiraku_script::native::stable_builtin_id("ui.mountRole");
     let props_sym = registry.define_type("__ui_mount_P");
     let props = ScriptType::TypeParameter(props_sym);
+    // Single signature: ui.mount<P: Serialize + Deserialize>(component: (P) -> UiNode, props: P) -> UiMountBuilder
     registry
         .set_signature(
-            mount_id,
-            hiraku_script::FunctionSignature {
-                receiver: None,
-                parameters: vec![ScriptType::Callable {
-                    receiver: None,
-                    parameters: Vec::new(),
-                    result: Box::new(ui_node.clone()),
-                }],
-                variadic: None,
-                result: result.clone(),
-                auto_bounds: Vec::new(),
-            },
-        )
-        .expect("ui.mount no-arg signature");
-    let comp_param = || {
-        hiraku_script::NativeParamAuthoringMeta::from_rust_ident("component")
-            .with_display_label("Component")
-    };
-    let props_param = || {
-        hiraku_script::NativeParamAuthoringMeta::from_rust_ident("props")
-            .with_display_label("Props")
-    };
-    registry
-        .set_authoring_metadata(
-            mount_id,
-            hiraku_script::NativeAuthoringMeta::new()
-                .with_display_label("Mount UI Overlay")
-                .with_category("ui")
-                .with_parameters(vec![comp_param()]),
-        )
-        .expect("ui.mount authoring metadata");
-    registry
-        .add_overload_with_params(
             mount_id,
             hiraku_script::FunctionSignature {
                 receiver: None,
@@ -334,9 +323,9 @@ pub(crate) fn register(registry: &mut NativeRegistry<StoryHostContext>, ui_node:
                     ScriptType::Callable {
                         receiver: None,
                         parameters: vec![props.clone()],
-                        result: Box::new(ui_node),
+                        result: Box::new(ui_node.clone()),
                     },
-                    props.clone(),
+                    props,
                 ],
                 variadic: None,
                 result: result.clone(),
@@ -345,39 +334,56 @@ pub(crate) fn register(registry: &mut NativeRegistry<StoryHostContext>, ui_node:
                     (props_sym, "Deserialize".into()),
                 ],
             },
-            vec![comp_param(), props_param()],
         )
-        .expect("ui.mount props overload");
+        .expect("ui.mount signature");
+    // Single signature: ui.mountRole(role: Role<() -> UiNode>) -> UiMountBuilder
+    let role_no_args = super::ui_roles::role_script_type(
+        registry,
+        ScriptType::Callable {
+            receiver: None,
+            parameters: Vec::new(),
+            result: Box::new(ui_node),
+        },
+    );
     registry
-        .add_overload_with_params(
-            mount_id,
+        .set_signature(
+            mount_role_id,
             hiraku_script::FunctionSignature {
                 receiver: None,
-                parameters: vec![role.clone()],
-                variadic: None,
-                result: result.clone(),
-                auto_bounds: Vec::new(),
-            },
-            vec![comp_param()],
-        )
-        .expect("ui.mount role overload");
-    registry
-        .add_overload_with_params(
-            mount_id,
-            hiraku_script::FunctionSignature {
-                receiver: None,
-                parameters: vec![role, props],
+                parameters: vec![role_no_args],
                 variadic: None,
                 result,
-                auto_bounds: vec![
-                    (props_sym, "Serialize".into()),
-                    (props_sym, "Deserialize".into()),
-                ],
+                auto_bounds: Vec::new(),
             },
-            vec![comp_param(), props_param()],
         )
-        .expect("ui.mount role+props overload");
-    registry.removed_function("ui.mountFor", "use ui.mount(component).time(duration)")
+        .expect("ui.mountRole signature");
+    registry
+        .set_authoring_metadata(
+            mount_id,
+            hiraku_script::NativeAuthoringMeta::new()
+                .with_display_label("Mount UI Overlay")
+                .with_category("ui")
+                .with_parameters(vec![
+                    hiraku_script::NativeParamAuthoringMeta::from_rust_ident("component")
+                        .with_display_label("Component"),
+                    hiraku_script::NativeParamAuthoringMeta::from_rust_ident("props")
+                        .with_display_label("Props"),
+                ]),
+        )
+        .expect("ui.mount authoring metadata");
+    registry
+        .set_authoring_metadata(
+            mount_role_id,
+            hiraku_script::NativeAuthoringMeta::new()
+                .with_display_label("Mount UI Role Overlay")
+                .with_category("ui")
+                .with_parameters(vec![
+                    hiraku_script::NativeParamAuthoringMeta::from_rust_ident("role")
+                        .with_display_label("Role"),
+                ]),
+        )
+        .expect("ui.mountRole authoring metadata");
+    registry.removed_function("ui.mountFor", "use ui.mount(component, props).time(duration)")
         .expect("removed mountFor diagnostic registers once");
     for (name, hint) in [
         ("printer.hide", "remove positional time; use printer.hide().time(duration)"),

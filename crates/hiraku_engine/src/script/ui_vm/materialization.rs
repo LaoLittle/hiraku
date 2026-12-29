@@ -2,17 +2,19 @@ use crate::script::ui_vm::evaluation::{
     closure_children, closure_children_with_args, context_globals_matching, evaluate_binding_value,
     reactive_binding, stored_to_hks,
 };
-use crate::script::ui_vm::registration::{assign_ui_position, assign_ui_size, finite_f32};
+use crate::script::ui_vm::registration::{
+    decode_reactive_position_dim, decode_reactive_size_dim, finite_f32,
+};
 use crate::script::ui_vm::{
-    UiDraft, UiDraftKind, UiNodeHandle, UiPosition, UiSize, UiVmContext, UiVmError, UiVoidCallable,
+    UiDraft, UiDraftKind, UiNodeHandle, UiVmContext, UiVmError, UiVoidCallable,
     resolve_ui_text,
 };
 use crate::state::StoredValue;
 use crate::texture::TextureCatalog;
 use crate::ui::{
-    BarNode, ButtonNode, ContainerNode, PropertyComputation, ScreenImageButtonNode,
-    ScreenImageNode, ScreenLayout, ScreenNode, ScreenSpec, ScreenTexture, ScrollableNode,
-    SpacerNode, TextNode, ToggleNode, UiCallback,
+    Align, Axis, BarNode, ButtonNode, ContainerNode, GridNode, PropertyComputation,
+    ScreenImageButtonNode, ScreenImageNode, ScreenLayout, ScreenNode, ScreenSpec, ScreenTexture,
+    ScrollableNode, SpacerNode, TextNode, ToggleNode, UiCallback,
 };
 use hiraku_script::native::{FromHksValue, HksBindable, HksCallable, IntoHksValue, NativeRegistry};
 use hiraku_script::{ScriptType, TextTemplate, Value};
@@ -25,31 +27,19 @@ pub(crate) fn materialize_screen(
     context: &mut UiVmContext,
     textures: &TextureCatalog,
 ) -> Result<ScreenSpec, UiVmError> {
-    let mut draft = context
+    let draft = context
         .nodes
         .get(&root.0)
         .cloned()
         .ok_or_else(|| UiVmError::Invalid("UI root handle no longer exists".into()))?;
-    if !matches!(draft.kind, UiDraftKind::Screen) {
-        return Err(UiVmError::Invalid(
-            "a UI document root must be screen { ... } or canvas { ... }".into(),
-        ));
-    }
-    resolve_draft_layout(&mut draft, program, registry, context)?;
-    let child_handles = closure_children(draft.content, program, registry, context)?;
-    let children = child_handles
-        .into_iter()
-        .map(|child| materialize_node(child, program, registry, context, textures))
-        .collect::<Result<Vec<_>, _>>()?;
-    let background_texture = draft
-        .background_texture
-        .as_deref()
-        .map(|name| resolve_texture(textures, name))
-        .transpose()?;
     if let Some(handler) = &draft.on_update {
         validate_input_handler(handler, &ScriptType::Duration, program)?;
     }
+    let root_node = materialize_node_inner(root, true, program, registry, context, textures)?;
     Ok(ScreenSpec {
+        root: root_node,
+        viewport: draft.viewport,
+        overlay: draft.overlay,
         overlay_order: draft.overlay_order,
         horizontal_focus: draft.horizontal_focus,
         confirm_on_faces: draft.confirm_on_faces,
@@ -59,18 +49,29 @@ pub(crate) fn materialize_screen(
         on_advance: draft
             .on_advance
             .map(|handler| ui_callback(handler, program, context)),
-        shortcuts: (!draft.shortcuts.is_empty()).then(|| crate::input::shortcut::Bindings::new(
-            draft.shortcuts.into_iter().map(|(key, handler)| (key, ui_callback(handler, program, context))),
-        )),
+        shortcuts: (!draft.shortcuts.is_empty()).then(|| {
+            crate::input::shortcut::Bindings::new(
+                draft
+                    .shortcuts
+                    .into_iter()
+                    .map(|(key, handler)| (key, ui_callback(handler, program, context))),
+            )
+        }),
         on_back: draft
             .on_back
             .map(|handler| ui_callback(handler, program, context)),
         dismissible: draft.dismissible,
-        on_two_finger_tap: draft.on_two_finger_tap.map(|handler| ui_callback(handler, program, context)),
-        on_three_finger_press: draft.on_three_finger_press.map(|handler| ui_callback(handler, program, context)),
-        on_swipe: draft.on_swipe.map(|handlers| Box::new((*handlers).map(|handler| {
-            handler.map(|handler| ui_callback(handler, program, context))
-        }))),
+        on_two_finger_tap: draft
+            .on_two_finger_tap
+            .map(|handler| ui_callback(handler, program, context)),
+        on_three_finger_press: draft
+            .on_three_finger_press
+            .map(|handler| ui_callback(handler, program, context)),
+        on_swipe: draft.on_swipe.map(|handlers| {
+            Box::new((*handlers).map(|handler| {
+                handler.map(|handler| ui_callback(handler, program, context))
+            }))
+        }),
         allowed_overlays: draft.allowed_overlays,
         timers_paused: draft.timers_paused,
         fade_duration: draft.fade_duration,
@@ -82,27 +83,7 @@ pub(crate) fn materialize_screen(
             .map(|(seconds, handler)| (seconds, ui_callback(handler, program, context)))
             .collect(),
         composition: None,
-        layout: draft.layout.clone(),
-        title: None,
-        panel: draft.panel,
-        width: draft.layout.width,
-        background_texture,
-        xalign: if draft.panel || draft.centered {
-            0.5
-        } else {
-            0.0
-        },
-        yalign: if draft.panel || draft.centered {
-            0.5
-        } else {
-            0.0
-        },
-        padding: draft.padding,
-        gap: draft.gap,
-        overlay: draft.overlay,
-        background: draft.surface,
-        border: None,
-        children,
+        modal_instance_id: context.modal_instance_id,
     })
 }
 
@@ -118,18 +99,9 @@ fn disable_choice_buttons(node: &mut ScreenNode) {
             button.enabled_binding = None;
             button.reactive_enabled = None;
         }
-        ScreenNode::Column(container) | ScreenNode::Row(container) => {
-            for child in &mut container.children {
-                disable_choice_buttons(child);
-            }
-        }
-        ScreenNode::Scrollable(container) => {
-            for child in &mut container.children {
-                disable_choice_buttons(child);
-            }
-        }
         _ => {}
     }
+    node.visit_children_mut(disable_choice_buttons);
 }
 
 pub(crate) fn ui_callback(
@@ -203,6 +175,7 @@ pub(crate) fn ui_callback(
         required_globals: std::sync::Arc::new(required_globals),
         origin: context.navigation_origin.clone(),
         role_codec: context.role_codec,
+        modal_instance_id: context.modal_instance_id,
     }
 }
 
@@ -265,7 +238,7 @@ fn input_node(
         layout: draft.layout.clone(),
         text_size: draft.text_size,
         text_color: draft.text_color,
-        background: draft.surface,
+        background: draft.layout.surface,
         reactive_value,
         on_change: draft
             .on_change
@@ -330,49 +303,60 @@ fn resolve_draft_layout(
     program: &hiraku_script::LinkedProgram,
     registry: &NativeRegistry<UiVmContext>,
     context: &mut UiVmContext,
+    textures: &TextureCatalog,
 ) -> Result<(), UiVmError> {
-    for (size, binding) in [
-        (
-            true,
-            draft
-                .size_binding
-                .as_ref()
-                .map(|binding| reactive_binding(binding, program, context, registry)),
-        ),
-        (
-            false,
-            draft
-                .position_binding
-                .as_ref()
-                .map(|binding| reactive_binding(binding, program, context, registry)),
-        ),
-    ] {
-        if let Some(binding) = binding {
-            let value = evaluate_binding_value(&binding, registry, context)?;
-            if size {
-                let width = (draft.layout.width, draft.layout.width_percent);
-                assign_ui_size(
-                    &mut draft.layout,
-                    UiSize::from_hks_value(&value)
-                        .map_err(|e| UiVmError::Invalid(e.to_string()))?,
-                )
-                .map_err(|e| UiVmError::Invalid(e.to_string()))?;
-                if draft.size_width_override {
-                    draft.layout.width = width.0;
-                    draft.layout.width_percent = width.1;
-                }
-                draft.layout.size_width_override = draft.size_width_override;
-                draft.layout.reactive_size = Some(Box::new(binding));
-            } else {
-                assign_ui_position(
-                    &mut draft.layout,
-                    UiPosition::from_hks_value(&value)
-                        .map_err(|e| UiVmError::Invalid(e.to_string()))?,
-                )
-                .map_err(|e| UiVmError::Invalid(e.to_string()))?;
-                draft.layout.reactive_position = Some(Box::new(binding));
-            }
-        }
+    // Per-property reactive geometry slots (P0-6)
+    if let Some(binding) = draft.width_binding.as_ref() {
+        let reactive = reactive_binding(binding, program, context, registry);
+        let value = evaluate_binding_value(&reactive, registry, context)?;
+        draft.layout.width = Some(
+            decode_reactive_size_dim(&value, "UI width")
+                .map_err(|e| UiVmError::Invalid(e.to_string()))?,
+        );
+        draft.layout.reactive_width = Some(Box::new(reactive));
+    } else {
+        draft.layout.reactive_width = None;
+    }
+    if let Some(binding) = draft.height_binding.as_ref() {
+        let reactive = reactive_binding(binding, program, context, registry);
+        let value = evaluate_binding_value(&reactive, registry, context)?;
+        draft.layout.height = Some(
+            decode_reactive_size_dim(&value, "UI height")
+                .map_err(|e| UiVmError::Invalid(e.to_string()))?,
+        );
+        draft.layout.reactive_height = Some(Box::new(reactive));
+    } else {
+        draft.layout.reactive_height = None;
+    }
+    if let Some(binding) = draft.pos_x_binding.as_ref() {
+        let reactive = reactive_binding(binding, program, context, registry);
+        let value = evaluate_binding_value(&reactive, registry, context)?;
+        draft.layout.position_x = Some(
+            decode_reactive_position_dim(&value, "UI position x")
+                .map_err(|e| UiVmError::Invalid(e.to_string()))?,
+        );
+        draft.layout.reactive_position_x = Some(Box::new(reactive));
+    } else {
+        draft.layout.reactive_position_x = None;
+    }
+    if let Some(binding) = draft.pos_y_binding.as_ref() {
+        let reactive = reactive_binding(binding, program, context, registry);
+        let value = evaluate_binding_value(&reactive, registry, context)?;
+        draft.layout.position_y = Some(
+            decode_reactive_position_dim(&value, "UI position y")
+                .map_err(|e| UiVmError::Invalid(e.to_string()))?,
+        );
+        draft.layout.reactive_position_y = Some(Box::new(reactive));
+    } else {
+        draft.layout.reactive_position_y = None;
+    }
+    if draft.layout.weight.is_some() && draft.layout.positioned {
+        return Err(UiVmError::Invalid(
+            "weight cannot be used on an absolutely positioned node (.position)".into(),
+        ));
+    }
+    if let Some(path) = draft.background_texture.as_deref() {
+        draft.layout.background_texture = Some(resolve_texture(textures, path)?);
     }
     draft.layout.hidden = !draft.visible;
     draft.layout.animation = draft.animation;
@@ -478,12 +462,48 @@ fn materialize_node(
     context: &mut UiVmContext,
     textures: &TextureCatalog,
 ) -> Result<ScreenNode, UiVmError> {
+    materialize_node_inner(handle, false, program, registry, context, textures)
+}
+
+fn validate_flex_children_weights(children: &[ScreenNode], horizontal: bool) -> Result<(), UiVmError> {
+    for child in children {
+        let layout = child.layout();
+        if layout.weight.is_some() {
+            let explicit_main = if horizontal {
+                layout.width.is_some() || layout.reactive_width.is_some()
+            } else {
+                layout.height.is_some() || layout.reactive_height.is_some()
+            };
+            if explicit_main {
+                return Err(UiVmError::Invalid(format!(
+                    "weight cannot be combined with an explicit {} on the same node",
+                    if horizontal { "width" } else { "height" }
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn materialize_node_inner(
+    handle: UiNodeHandle,
+    is_root: bool,
+    program: &hiraku_script::LinkedProgram,
+    registry: &NativeRegistry<UiVmContext>,
+    context: &mut UiVmContext,
+    textures: &TextureCatalog,
+) -> Result<ScreenNode, UiVmError> {
     let mut draft = context
         .nodes
         .get(&handle.0)
         .cloned()
         .ok_or_else(|| UiVmError::Invalid(format!("unknown UiNode handle {}", handle.0)))?;
-    resolve_draft_layout(&mut draft, program, registry, context)?;
+    if !is_root && let Some(modifier) = draft.root_metadata_modifier {
+        return Err(UiVmError::Invalid(format!(
+            "{modifier} is only valid on the root UI node"
+        )));
+    }
+    resolve_draft_layout(&mut draft, program, registry, context, textures)?;
     match draft.kind {
         UiDraftKind::Checkbox(ref value) => {
             let (value, reactive_value) = input_value(value.clone(), program, registry, context)?;
@@ -538,9 +558,43 @@ fn materialize_node(
                 registry,
             )
         }
-        UiDraftKind::Screen => Err(UiVmError::Invalid(
-            "screen nodes may only appear at the document root".into(),
-        )),
+        UiDraftKind::Box => {
+            let child_handles = closure_children(draft.content, program, registry, context)?;
+            let children = child_handles
+                .into_iter()
+                .map(|child| materialize_node(child, program, registry, context, textures))
+                .collect::<Result<Vec<_>, _>>()?;
+            for child in &children {
+                if child.layout().weight.is_some() {
+                    return Err(UiVmError::Invalid(
+                        "weight is only valid on direct children of row or column".into(),
+                    ));
+                }
+            }
+            Ok(ScreenNode::Box(ContainerNode {
+                layout: draft.layout,
+                children,
+            }))
+        }
+        UiDraftKind::Grid(columns) => {
+            let child_handles = closure_children(draft.content, program, registry, context)?;
+            let children = child_handles
+                .into_iter()
+                .map(|child| materialize_node(child, program, registry, context, textures))
+                .collect::<Result<Vec<_>, _>>()?;
+            for child in &children {
+                if child.layout().weight.is_some() {
+                    return Err(UiVmError::Invalid(
+                        "weight is only valid on direct children of row or column".into(),
+                    ));
+                }
+            }
+            Ok(ScreenNode::Grid(GridNode {
+                columns,
+                layout: draft.layout,
+                children,
+            }))
+        }
         UiDraftKind::Image(path) => {
             let mut layout = draft.layout;
             if let Some(shader) = &mut layout.shader {
@@ -639,9 +693,8 @@ fn materialize_node(
                 layout: draft.layout,
             }))
         }
-        UiDraftKind::Spacer => Ok(ScreenNode::Spacer(SpacerNode {
-            width: draft.layout.width.unwrap_or(0.0),
-            height: draft.layout.height.unwrap_or(0.0),
+        UiDraftKind::Spacer(size) => Ok(ScreenNode::Spacer(SpacerNode {
+            size,
             layout: draft.layout,
         })),
         UiDraftKind::Progress { value, min, max } => {
@@ -662,15 +715,15 @@ fn materialize_node(
                 reactive_value: reactive,
                 min,
                 max,
-                width: draft.layout.width.unwrap_or(320.0),
-                height: draft.layout.height.unwrap_or(18.0),
+                width: draft.layout.width.and_then(|l| l.as_px()).unwrap_or(320.0),
+                height: draft.layout.height.and_then(|l| l.as_px()).unwrap_or(18.0),
                 background: None,
                 fill: None,
                 border: None,
                 layout: draft.layout,
             }))
         }
-        UiDraftKind::Scrollable => {
+        UiDraftKind::Scrollable(axis) => {
             let origin = draft
                 .content
                 .as_ref()
@@ -680,8 +733,21 @@ fn materialize_node(
                 .into_iter()
                 .map(|child| materialize_node(child, program, registry, context, textures))
                 .collect::<Result<Vec<_>, _>>()?;
+            // P0-1 / P1-1: Reject `.weight` on direct children of `scroll` along its unbounded scroll axis.
+            for child in &children {
+                if child.layout().weight.is_some() {
+                    return Err(UiVmError::Invalid(format!(
+                        "weight cannot be used on a direct child of a {} scroll container",
+                        match axis {
+                            Axis::Vertical => "vertical",
+                            Axis::Horizontal => "horizontal",
+                        }
+                    )));
+                }
+            }
             Ok(ScreenNode::Scrollable(ScrollableNode {
                 origin,
+                axis,
                 children,
                 speed: draft.scroll_speed,
                 default_scroll_anchor: draft.default_scroll_anchor,
@@ -830,13 +896,11 @@ fn materialize_node(
                 }
                 children.push(node);
             }
+            if draft.layout.align.is_none() {
+                draft.layout.align = Some(Align::Stretch);
+            }
+            validate_flex_children_weights(&children, false)?;
             Ok(ScreenNode::Column(ContainerNode {
-                gap: draft.gap,
-                padding: draft.padding,
-                background: draft.surface,
-                border: None,
-                justify: draft.centered.then(|| "center".into()),
-                align_items: Some(if draft.centered { "center" } else { "stretch" }.into()),
                 layout: draft.layout,
                 children,
             }))
@@ -844,37 +908,12 @@ fn materialize_node(
         UiDraftKind::Column | UiDraftKind::Row => {
             let row = matches!(draft.kind, UiDraftKind::Row);
             let child_handles = closure_children(draft.content, program, registry, context)?;
-            let mut children = child_handles
+            let children = child_handles
                 .into_iter()
                 .map(|child| materialize_node(child, program, registry, context, textures))
                 .collect::<Result<Vec<_>, _>>()?;
-            if !row && draft.centered {
-                // `ScreenNode::Column` defaults to 100% width in Bevy UI, so an unpositioned,
-                // auto-width child column (such as `choiceOptions { ... }.gap(18)`) would span
-                // the full parent width and left-align fixed-width children under `stretch`.
-                // Propagate horizontal centering to bare flow-child columns inside `.centered()`.
-                for child in &mut children {
-                    if let ScreenNode::Column(inner) = child
-                        && inner.layout.width.is_none()
-                        && inner.layout.width_percent.is_none()
-                        && inner.layout.left.is_none()
-                        && inner.layout.left_percent.is_none()
-                        && inner.layout.right.is_none()
-                        && inner.layout.right_percent.is_none()
-                        && inner.background.is_none()
-                        && inner.border.is_none()
-                    {
-                        inner.align_items = Some("center".into());
-                    }
-                }
-            }
+            validate_flex_children_weights(&children, row)?;
             let container = ContainerNode {
-                gap: draft.gap,
-                padding: draft.padding,
-                background: draft.surface,
-                border: None,
-                justify: draft.centered.then(|| "center".into()),
-                align_items: draft.centered.then(|| "center".into()),
                 layout: draft.layout,
                 children,
             };
@@ -943,13 +982,12 @@ fn materialize_button(
     let normal_handles = closure_children(draft.content, program, registry, context)?;
     let normal = if normal_handles.is_empty() && draft.button_background_texture.is_some() {
         ScreenNode::Spacer(SpacerNode {
-            width: 0.0,
-            height: 0.0,
+            size: Some(0.0),
             layout: Default::default(),
         })
     } else if normal_handles.len() != 1 {
         return Err(UiVmError::Invalid(format!(
-            "button content must produce exactly one text, image, row, column, or spacer node, got {}",
+            "button content must produce exactly one UI node, got {}",
             normal_handles.len()
         )));
     } else {
@@ -971,103 +1009,97 @@ fn materialize_button(
         context,
         textures,
     )?;
+    let has_button_chrome = draft.layout.surface.is_some()
+        || draft.hovered_surface.is_some()
+        || draft.layout.border_width.is_some()
+        || draft.layout.padding != [0.0; 4]
+        || draft.layout.radius.is_some();
+    // P1-6: Never collapse a child `image(...)` that declares its own sizing,
+    // reactive dimensions, positioning, spacing, or transform layout into the
+    // outer button. Keeping a distinct interaction box and content subtree lets
+    // e.g. `button { image("icon").size(32, 32) }.weight(1)` validate flex
+    // ownership on the button independently and preserves child reactive dims.
+    let image_has_own_layout = |layout: &ScreenLayout| {
+        layout.width.is_some()
+            || layout.height.is_some()
+            || layout.reactive_width.is_some()
+            || layout.reactive_height.is_some()
+            || layout.min_width.is_some()
+            || layout.min_height.is_some()
+            || layout.max_width.is_some()
+            || layout.max_height.is_some()
+            || layout.aspect_ratio.is_some()
+            || layout.positioned
+            || layout.reactive_position_x.is_some()
+            || layout.reactive_position_y.is_some()
+            || layout.weight.is_some()
+            || layout.align_self.is_some()
+            || layout.place.is_some()
+            || layout.padding != [0.0; 4]
+            || layout.border_width.is_some()
+            || layout.radius.is_some()
+            || layout.surface.is_some()
+            || layout.offset != [0.0, 0.0]
+            || layout.rotation != 0.0
+            || layout.z_index.is_some()
+            || layout.clip
+            || layout.safe_area
+            || layout.hover_offset.is_some()
+            || layout.hover_active
+            || layout.reactive_hover_active.is_some()
+            || layout.hover_brightness.is_some()
+            || layout.opacity.is_some()
+            || layout.reactive_opacity.is_some()
+            || layout.hidden
+            || layout.visible_binding.is_some()
+            || layout.reactive_visibility.is_some()
+            || layout.animation.is_some()
+            || layout.phase_animation.is_some()
+    };
     let compact_image = |node: &ScreenNode| {
-        matches!(node, ScreenNode::Image(image) if image.layout.on_hover_change.is_none()
+        matches!(node, ScreenNode::Image(image) if !image_has_own_layout(&image.layout)
+            && image.layout.on_hover_change.is_none()
             && (image.placeholder.is_none() || (image.layout.shader.is_none() && image.layout.track.is_none() && image.layout.keyframes.is_empty())))
     };
-    let image_states = compact_image(&normal)
+    let image_states = !has_button_chrome
+        && compact_image(&normal)
         && hovered.as_ref().is_none_or(compact_image)
         && pressed.as_ref().is_none_or(compact_image);
+    // P2-11: Detect circular percentage/fill sizing when an intrinsic button
+    // wraps a percentage-sized content child.
+    let button_intrinsic_width = matches!(draft.layout.width, None | Some(crate::ui::Length::Fit))
+        && draft.layout.reactive_width.is_none()
+        && draft.layout.weight.is_none();
+    let button_intrinsic_height = matches!(draft.layout.height, None | Some(crate::ui::Length::Fit))
+        && draft.layout.reactive_height.is_none()
+        && draft.layout.weight.is_none();
+    if !image_states {
+        let child_layout = normal.layout();
+        if !child_layout.positioned {
+            if button_intrinsic_width
+                && matches!(child_layout.width, Some(crate::ui::Length::Fill | crate::ui::Length::Pct(_)))
+            {
+                return Err(UiVmError::Invalid(
+                    "percentage or .fill() width on button content requires an explicit width on the button (circular intrinsic sizing)".into(),
+                ));
+            }
+            if button_intrinsic_height
+                && matches!(child_layout.height, Some(crate::ui::Length::Fill | crate::ui::Length::Pct(_)))
+            {
+                return Err(UiVmError::Invalid(
+                    "percentage or .fill() height on button content requires an explicit height on the button (circular intrinsic sizing)".into(),
+                ));
+            }
+        }
+    }
     let has_states = hovered.is_some() || pressed.is_some();
-    let value = if matches!(&value, Value::Unit) {
+    let value = if matches!(&value, Value::Null | Value::Unit) {
         None
     } else {
         Some(stored_value(value)?)
     };
     match normal {
-        normal @ (ScreenNode::Text(_)
-        | ScreenNode::Column(_)
-        | ScreenNode::Row(_)
-        | ScreenNode::Spacer(_)
-        | ScreenNode::Image(_))
-            if !image_states =>
-        {
-            let mut layout = draft.layout;
-            let (text, size, align, children, text_color) = match normal {
-                content if has_states => (String::new(), 16.0, None, vec![content], None),
-                ScreenNode::Text(mut text)
-                    if text.reactive_text.is_some()
-                        || text.binding.is_some()
-                        || text.layout.on_hover_change.is_some()
-                        || text.layout.text_reveal.is_some()
-                        || text.layout.reactive_text_reveal.is_some() =>
-                {
-                    text.align = Some(text.align.or(draft.text_align).unwrap_or(0.5));
-                    (
-                        text.text.clone(),
-                        text.size,
-                        text.align,
-                        vec![ScreenNode::Text(text)],
-                        None,
-                    )
-                }
-                ScreenNode::Text(text) => {
-                    layout.line_height = text.layout.line_height;
-                    layout.text_shadow = layout.text_shadow.or(text.layout.text_shadow);
-                    layout.font_family = layout.font_family.or(text.layout.font_family);
-                    (text.text, text.size, text.align, Vec::new(), text.color)
-                }
-                content => (String::new(), 16.0, None, vec![content], None),
-            };
-            let custom_content =
-                !children.is_empty() && !matches!(children.first(), Some(ScreenNode::Text(_)));
-            Ok(ScreenNode::Button(ButtonNode {
-                hovered_when_disabled: draft.hovered_when_disabled,
-                children,
-                hovered_content: hovered.map(Box::new),
-                pressed_content: pressed.map(Box::new),
-                text,
-                value,
-                on_click,
-                enabled,
-                enabled_binding: None,
-                reactive_enabled,
-                size,
-                color: text_color,
-                hovered_color: None,
-                pressed_color: None,
-                insensitive_color: None,
-                background: draft.surface.or(custom_content.then_some([0.0; 4])),
-                border: custom_content.then_some([0.0; 4]),
-                hovered_background: draft
-                    .hovered_surface
-                    .or(draft.surface)
-                    .or(custom_content.then_some([0.0; 4])),
-                pressed_background: draft
-                    .hovered_surface
-                    .or(draft.surface)
-                    .or(custom_content.then_some([0.0; 4])),
-                background_texture: draft
-                    .button_background_texture
-                    .as_deref()
-                    .map(|name| resolve_texture(textures, name))
-                    .transpose()?,
-                hovered_background_texture: draft
-                    .button_hovered_background_texture
-                    .as_deref()
-                    .map(|name| resolve_texture(textures, name))
-                    .transpose()?,
-                hover_scale: draft.hover_scale,
-                press_scale: draft.press_scale,
-                align,
-                padding_x: custom_content.then_some(0.0),
-                padding_y: custom_content.then_some(0.0),
-                border_width: custom_content.then_some(0.0),
-                radius: custom_content.then_some(0.0),
-                layout,
-            }))
-        }
-        ScreenNode::Image(image) => {
+        ScreenNode::Image(image) if image_states => {
             let mut pressed = pressed.and_then(|node| match node {
                 ScreenNode::Image(image) => Some(image),
                 _ => None,
@@ -1076,12 +1108,19 @@ fn materialize_button(
                 Some(ScreenNode::Image(image)) => (Some(image.texture), Some(image.layout), image.placeholder),
                 _ => (None, None, None),
             };
-            let placeholders = [image.placeholder, hovered_placeholder, pressed.as_mut().and_then(|image| image.placeholder.take())];
+            let placeholders = [
+                image.placeholder,
+                hovered_placeholder,
+                pressed.as_mut().and_then(|image| image.placeholder.take()),
+            ];
             let mut layout = image_button_layout(image.layout, &draft.layout);
             layout.on_hover_change = draft.layout.on_hover_change.take();
             layout.on_pressed_change = draft.layout.on_pressed_change.take();
             Ok(ScreenNode::ImageButton(ScreenImageButtonNode {
-                placeholders: placeholders.iter().any(Option::is_some).then(|| Box::new(placeholders)),
+                placeholders: placeholders
+                    .iter()
+                    .any(Option::is_some)
+                    .then(|| Box::new(placeholders)),
                 pressed_texture: pressed.as_ref().map(|image| image.texture.clone()),
                 pressed_layout: pressed
                     .map(|image| image_button_layout(image.layout, &draft.layout)),
@@ -1100,49 +1139,157 @@ fn materialize_button(
                 layout,
             }))
         }
-        _ => Err(UiVmError::Invalid(
-            "button content must be text(...), image(...), row {...}, column {...}, or spacer(...)"
-                .into(),
-        )),
+        normal => {
+            let mut layout = draft.layout;
+            let (text, size, align, children, text_color) = match normal {
+                content if has_states => (String::new(), 16.0, None, vec![content], None),
+                ScreenNode::Text(mut text)
+                    if text.reactive_text.is_some()
+                        || text.binding.is_some()
+                        || text.layout.on_hover_change.is_some()
+                        || text.layout.text_reveal.is_some()
+                        || text.layout.reactive_text_reveal.is_some()
+                        || text.layout.width.is_some()
+                        || text.layout.height.is_some()
+                        || text.layout.surface.is_some()
+                        || text.layout.padding != [0.0; 4] =>
+                {
+                    text.align = text.align.or(draft.text_align);
+                    (
+                        text.text.clone(),
+                        text.size,
+                        text.align,
+                        vec![ScreenNode::Text(text)],
+                        None,
+                    )
+                }
+                ScreenNode::Text(text) => {
+                    layout.line_height = text.layout.line_height;
+                    layout.text_shadow = layout.text_shadow.or(text.layout.text_shadow);
+                    layout.font_family = layout.font_family.or(text.layout.font_family);
+                    (
+                        text.text,
+                        text.size,
+                        text.align.or(draft.text_align),
+                        Vec::new(),
+                        text.color,
+                    )
+                }
+                content => (String::new(), 16.0, None, vec![content], None),
+            };
+            // P1-2: Unified transparent, 0-padding, borderless button box unless explicitly styled.
+            let surface = layout.surface;
+            let hovered_bg = draft.hovered_surface.or(surface).unwrap_or([0.0; 4]);
+            let border = layout.border_color.unwrap_or([0.0; 4]);
+            let border_width = layout.border_width.unwrap_or(0.0);
+            let radius = layout.radius.unwrap_or(0.0);
+            Ok(ScreenNode::Button(ButtonNode {
+                hovered_when_disabled: draft.hovered_when_disabled,
+                children,
+                hovered_content: hovered.map(Box::new),
+                pressed_content: pressed.map(Box::new),
+                text,
+                value,
+                on_click,
+                enabled,
+                enabled_binding: None,
+                reactive_enabled,
+                size,
+                color: text_color,
+                hovered_color: None,
+                pressed_color: None,
+                insensitive_color: None,
+                background: Some(surface.unwrap_or([0.0; 4])),
+                border: Some(border),
+                hovered_background: Some(hovered_bg),
+                pressed_background: Some(hovered_bg),
+                background_texture: draft
+                    .button_background_texture
+                    .as_deref()
+                    .map(|name| resolve_texture(textures, name))
+                    .transpose()?,
+                hovered_background_texture: draft
+                    .button_hovered_background_texture
+                    .as_deref()
+                    .map(|name| resolve_texture(textures, name))
+                    .transpose()?,
+                hover_scale: draft.hover_scale,
+                press_scale: draft.press_scale,
+                align,
+                padding_x: Some(0.0),
+                padding_y: Some(0.0),
+                border_width: Some(border_width),
+                radius: Some(radius),
+                layout,
+            }))
+        }
     }
 }
 
-/// The compact image-button representation must retain the outer button's
-/// placement. Explicit button dimensions/insets override the image defaults.
+/// The compact image-button representation retains the outer button's
+/// placement, sizing, transforms, and visibility. Explicit button dimensions/insets
+/// override the image defaults.
 fn image_button_layout(mut image: ScreenLayout, button: &ScreenLayout) -> ScreenLayout {
-    if button.reactive_size.is_some() {
-        image.reactive_size = button.reactive_size.clone();
-        image.size_width_override = button.size_width_override;
+    if button.width.is_some() {
+        image.width = button.width;
+        image.reactive_width = None;
     }
-    if button.reactive_position.is_some() {
-        image.reactive_position = button.reactive_position.clone();
+    if button.height.is_some() {
+        image.height = button.height;
+        image.reactive_height = None;
     }
-    if button.fit_content {
-        image.fit_content = true;
-        image.width = None;
-        image.width_percent = None;
-        image.height = None;
-        image.height_percent = None;
+    if button.reactive_width.is_some() {
+        image.reactive_width = button.reactive_width.clone();
     }
-    macro_rules! dimension {
-        ($px:ident, $percent:ident) => {
-            if button.$px.is_some() || button.$percent.is_some() {
-                image.$px = button.$px;
-                image.$percent = button.$percent;
-            }
-        };
+    if button.reactive_height.is_some() {
+        image.reactive_height = button.reactive_height.clone();
     }
-    dimension!(width, width_percent);
-    dimension!(height, height_percent);
-    dimension!(left, left_percent);
-    dimension!(right, right_percent);
-    dimension!(top, top_percent);
-    dimension!(bottom, bottom_percent);
+    if button.positioned {
+        image.positioned = true;
+        if button.position_x.is_some() {
+            image.position_x = button.position_x;
+            image.reactive_position_x = None;
+        }
+        if button.position_y.is_some() {
+            image.position_y = button.position_y;
+            image.reactive_position_y = None;
+        }
+        image.position_anchor = button.position_anchor;
+    }
+    if button.reactive_position_x.is_some() {
+        image.reactive_position_x = button.reactive_position_x.clone();
+    }
+    if button.reactive_position_y.is_some() {
+        image.reactive_position_y = button.reactive_position_y.clone();
+    }
     image.min_width = button.min_width.or(image.min_width);
+    image.min_height = button.min_height.or(image.min_height);
+    image.max_width = button.max_width.or(image.max_width);
+    image.max_height = button.max_height.or(image.max_height);
+    image.aspect_ratio = button.aspect_ratio.or(image.aspect_ratio);
+    image.weight = button.weight.or(image.weight);
+    image.align_self = button.align_self.or(image.align_self);
+    image.place = button.place.or(image.place);
+    if button.offset != [0.0, 0.0] {
+        image.offset = button.offset;
+    }
+    image.z_index = button.z_index.or(image.z_index);
+    if button.rotation != 0.0 {
+        image.rotation = button.rotation;
+    }
+    image.hover_offset = button.hover_offset.or(image.hover_offset);
+    if button.hover_active {
+        image.hover_active = true;
+    }
+    if button.reactive_hover_active.is_some() {
+        image.reactive_hover_active = button.reactive_hover_active.clone();
+    }
+    image.animation = button.animation.or(image.animation);
+    if button.phase_animation.is_some() {
+        image.phase_animation = button.phase_animation.clone();
+    }
     image.hover_brightness = button.hover_brightness.or(image.hover_brightness);
     image.hidden |= button.hidden;
-    // `.visible(...)` on the outer button must keep driving the collapsed
-    // image button; otherwise a hidden button stays hidden (or visible) forever.
     if button.visible_binding.is_some() {
         image.visible_binding = button.visible_binding.clone();
     }

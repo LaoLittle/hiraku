@@ -425,6 +425,7 @@ pub(crate) fn promote(
         Entity,
         &mut PendingImages,
         Option<&mut ImageNode>,
+        Option<&mut crate::ui::UiImageContentFit>,
         Option<&MaterialNode<UiQuadMaterial>>,
         Option<&UiShaderSource>,
         Option<&mut ScreenUiToggle>,
@@ -457,8 +458,17 @@ pub(crate) fn promote(
                 && uploads.is_some_and(|u| u.upload_status_at(id, now) == GpuUploadStatus::TimedOut)
         })
     };
-    for (entity, mut work, mut image, material, shader, mut toggle, mut button, interaction) in
-        &mut pending
+    for (
+        entity,
+        mut work,
+        mut image,
+        mut content_fit,
+        material,
+        shader,
+        mut toggle,
+        mut button,
+        interaction,
+    ) in &mut pending
     {
         for (index, slot) in work.0.iter_mut().enumerate() {
             let Some(target) = slot else {
@@ -536,6 +546,10 @@ pub(crate) fn promote(
                 if toggle.checked != checked {
                     continue;
                 }
+            }
+            if let Some(fit) = content_fit.as_deref_mut() {
+                fit.source_rect = target.rect;
+                fit.measured_size = None;
             }
             if let Some(image) = image.as_deref_mut() {
                 image.image = target.handle;

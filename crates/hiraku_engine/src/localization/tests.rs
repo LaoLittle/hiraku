@@ -88,7 +88,7 @@ fn ui_reads_and_assigns_the_language_property_and_translates_ui_text() {
     context.update_models(&models);
     let screen = evaluate_ui_component_named_with_args("memory://lang.hks", r##"        global var number = 19
         fn slot(label: TextTemplate) -> UiNode { text(label) }
-        canvas { column {
+        box { column {
             text("#id[start]开始")
             text(localization.lang)
             slot("#id[slot]存档 #env.number")
@@ -99,26 +99,26 @@ fn ui_reads_and_assigns_the_language_property_and_translates_ui_text() {
     let mut reactive_slot = None;
     let mut callback = None;
     fn visit<'a>(
-        nodes: &'a [ScreenNode],
+        node: &'a ScreenNode,
         texts: &mut Vec<&'a str>,
         reactive_slot: &mut Option<&'a crate::ui::PropertyComputation>,
         callback: &mut Option<&'a UiCallback>,
     ) {
-        for node in nodes {
-            match node {
-                ScreenNode::Text(text) => {
-                    texts.push(text.text.as_str());
-                    if texts.len() == 3 {
-                        *reactive_slot = text.reactive_text.as_ref();
-                    }
+        match node {
+            ScreenNode::Text(text) => {
+                texts.push(text.text.as_str());
+                if texts.len() == 3 {
+                    *reactive_slot = text.reactive_text.as_ref();
                 }
-                ScreenNode::Button(button) => { *callback = button.on_click.as_ref(); visit(&button.children, texts, reactive_slot, callback) }
-                ScreenNode::Column(column) | ScreenNode::Row(column) => visit(&column.children, texts, reactive_slot, callback),
-                _ => {}
             }
+            ScreenNode::Button(button) => {
+                *callback = button.on_click.as_ref();
+            }
+            _ => {}
         }
+        node.visit_children(|child| visit(child, texts, reactive_slot, callback));
     }
-    visit(&screen.children, &mut texts, &mut reactive_slot, &mut callback);
+    visit(&screen.root, &mut texts, &mut reactive_slot, &mut callback);
     let plain = |markup: &str| hiraku_text::parse(markup).unwrap().text;
     assert_eq!(texts[0], "開始");
     assert_eq!(texts[1], "zh-TW");
@@ -192,12 +192,12 @@ fn project_localization_combines_story_and_ui_deduplicates_by_id_and_strips_id_d
     std::fs::write(
         dir.0.join("ui/menu.hks"),
         r##"
-            global fn main(close: Fn() -> Unit) -> UiNode {
-                canvas {
+            global fn main(modal: Modal<Unit, Unit>) -> UiNode {
+                box {
                     column {
                         text("你好")
                         text("#id[shared.ok]确定")
-                        button { text("#id[ui.close]关闭") }.onClick { close() }
+                        button { text("#id[ui.close]关闭") }.onClick { modal.closer.close(()) }
                     }
                 }
             }
@@ -255,8 +255,8 @@ fn project_localization_rejects_cross_boundary_story_and_ui_id_conflict() {
     std::fs::write(
         dir.0.join("ui/dialog.hks"),
         r##"
-            global fn main(close: Fn() -> Unit) -> UiNode {
-                canvas { button { text("#id[shared.btn]确定") }.onClick { close() } }
+            global fn main(modal: Modal<Unit, Unit>) -> UiNode {
+                box { button { text("#id[shared.btn]确定") }.onClick { modal.closer.close(()) } }
             }
         "##,
     )
@@ -313,7 +313,7 @@ fn colon_dialogue_collects_and_translates_string_literal_speakers_and_explicit_i
 "": "Narration"
 let dynamic: String = "Bob"
 dynamic: "FromVar"
-"${dynamic}": "FromInterp"
+f"{dynamic}": "FromInterp"
 "##;
     let (dir, vfs) = project(Some(&csv));
     std::fs::write(dir.0.join("startup.hks"), script).unwrap();
@@ -485,7 +485,7 @@ fn ui_vm_reads_system_locale_and_authoring_manifests_expose_locale_and_localizat
             if "ja-JP".startsWith("ja") { return "ok" }
             "no"
         }
-        canvas { column {
+        box { column {
             text(system.locale)
             text(checkPrefix())
         } }"#,
@@ -496,7 +496,7 @@ fn ui_vm_reads_system_locale_and_authoring_manifests_expose_locale_and_localizat
     )
     .unwrap();
     let mut texts = Vec::new();
-    for node in &screen.children {
+    for node in screen.root_children() {
         if let ScreenNode::Column(col) = node {
             for child in &col.children {
                 if let ScreenNode::Text(t) = child {
@@ -560,7 +560,8 @@ fn choice_save_and_load_preserves_translations_across_same_and_different_languag
     let source = r##"
 var item = "钥匙"
 let dynamicLabel: String = "好"
-choice("#id[q]选哪一个，#env.item？") {
+choice {
+    prompt("#id[q]选哪一个，#env.item？")
     option("好#id[yes_a]") { log("a") }
     option("好#id[yes_b]") { log("b") }
     option("带走#env.item") { log("c") }
@@ -669,7 +670,7 @@ fn legacy_v51_choice_snapshot_without_localizable_text_falls_back_to_original_la
     let loc_tw = Localization::load(&vfs, Some("zh-TW"), None).unwrap();
     let code = compile_story_bytecode(
         "legacy_choice.hks",
-        "choice(\"#id[q]去哪？\") {\n    option(\"#id[a]左边\") { log(\"left\") }\n}\n",
+        "choice {\n    prompt(\"#id[q]去哪？\")\n    option(\"#id[a]左边\") { log(\"left\") }\n}\n",
     )
     .unwrap();
     let mut runtime = StoryRuntime::new(code.clone()).unwrap();

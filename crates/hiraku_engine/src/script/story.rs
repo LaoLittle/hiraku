@@ -22,7 +22,7 @@ pub(crate) use super::project::{UNIT_UI_FIXTURE, compile_story_fixture};
 pub(crate) use super::runtime::{
     CameraEffectScope, CameraProjectionMode, RuntimeGeneration, ScriptRuntimeState,
 };
-pub(crate) use super::stdlib::{dialogue_source, profile_source};
+pub(crate) use super::stdlib::{dialogue_source, profile_source, ui_types_source};
 pub(crate) use super::story_runtime::{
     EffectInstanceId, ResponseDisposition, StoryEntrySnapshot, StoryRuntime, StoryRuntimeEvent,
 };

@@ -358,11 +358,34 @@ impl ScriptRuntimeState {
     }
 
     /// A value button answers whichever boundary owns its screen: a choice takes
-    /// the option index, a typed `ui.open` takes a portable payload.
-    pub(crate) fn button_response(&self, request: ScriptRequestId, value: &crate::state::StoredValue)
+    /// an enabled option index, a typed `ui.open` takes a portable payload matching
+    /// the expected modal result type. Validation happens before the screen consumes
+    /// `waiting` so a rejected click never strands the active story boundary.
+    pub(crate) fn button_response(&mut self, request: ScriptRequestId, value: &crate::state::StoredValue)
         -> Result<ScriptResponse, String> {
-        if self.story().is_some_and(|story| story.awaits_choice(request)) {
-            return Ok(ScriptResponse::Choice(value.clone()));
+        if let Some(story) = self.story_mut() {
+            if story.awaits_choice(request) {
+                let valid = matches!(
+                    value,
+                    crate::state::StoredValue::Int(index)
+                        if story.accepts_choice_response(&hiraku_script::Value::Int(*index))
+                );
+                if !valid {
+                    return Err(
+                        "choice button requires a valid enabled option index; the screen remains open"
+                            .into(),
+                    );
+                }
+                return Ok(ScriptResponse::Choice(value.clone()));
+            }
+            let payload = super::ui::UiPayload::from_stored(value)?;
+            if !story.prepare_ui_response(request, &payload) {
+                return Err(
+                    "button result does not match the active modal invocation; the screen remains open"
+                        .into(),
+                );
+            }
+            return Ok(ScriptResponse::UiResult(payload));
         }
         super::ui::UiPayload::from_stored(value).map(ScriptResponse::UiResult)
     }

@@ -7,14 +7,14 @@ use std::sync::{Mutex, OnceLock};
 
 use hiraku_schema::{
     ArgProjection, AssetKind, CallableKey, CallableRole, CatalogDomain, ChannelProjection,
-    ColorEncoding, ConditionExpr, DurationSyntax, EmptyContainerPolicy, EnumSchema, EnumSchemaRef,
-    EnumVariantSchema, ExpressionMode, FluentCardinality, FluentModifierSchema, InvocationSchema,
-    InvocationVariantSchema, NumericContract, NumericLiteral, NumericPolicy, NumericRange,
-    ParamDecl, ParamId, ParamNames, ParameterOmission, PluginSchemaBundle, PreviewCapability,
-    ProjectedProperty, PropertyLiteral, PropertySchema, PropertySubType, PropertyUnit,
-    QuickPickSpec, RecordSemantics, RelativePropPath, ScalarKind, ScopedCatalogQuery, ScriptDomain,
-    SignatureKey, StageElementKind, StructFieldSchema, StructSchema, StructSchemaRef, UiMeta,
-    UnionMemberSchema, ValueDomain,
+    ColorEncoding, ConditionExpr, DimensionConstraints, DurationSyntax, EmptyContainerPolicy,
+    EnumSchema, EnumSchemaRef, EnumVariantSchema, ExpressionMode, FluentCardinality,
+    FluentModifierSchema, InvocationSchema, InvocationVariantSchema, NumericContract,
+    NumericLiteral, NumericPolicy, NumericRange, ParamDecl, ParamId, ParamNames, ParameterOmission,
+    PluginSchemaBundle, PreviewCapability, ProjectedProperty, PropertyLiteral, PropertySchema,
+    PropertySubType, PropertyUnit, QuickPickSpec, RecordSemantics, RelativePropPath, ScalarKind,
+    ScopedCatalogQuery, ScriptDomain, SignatureKey, StageElementKind, StructFieldSchema,
+    StructSchema, StructSchemaRef, UiMeta, UnionMemberSchema, ValueDomain,
 };
 use hiraku_script::{
     Attribute, BuiltinId, BuiltinManifest, ConstValue, FunctionParameter,
@@ -561,7 +561,7 @@ fn harvest_manifest_enums(
 ) {
     let symbols = manifest.symbols();
 
-    // 1) `hks_define!` static members returning their owner type (`Easing`, `Point`, `CameraScope`, `UiPosition`, `UiSize`, etc.).
+    // 1) `hks_define!` static members returning their owner type (`Easing`, `Point`, `CameraScope`, `Length`, `Anchor`, etc.).
     for member in manifest.static_members() {
         let Some(owner_name) = symbols.resolve(member.owner) else {
             continue;
@@ -690,124 +690,35 @@ fn harvest_manifest_enums(
 }
 
 fn enrich_ui_coordinate_enum_schemas(bundle: &mut PluginSchemaBundle) {
-    for enum_schema in bundle.enums.values_mut() {
-        match enum_schema.public_name.as_str() {
-            "UiPosition" => {
-                for variant in &mut enum_schema.variants {
-                    match variant.name.as_str() {
-                        "abs" => {
-                            for (idx, prop) in variant.payload.iter_mut().enumerate() {
-                                prop.meta.label = if idx == 0 { "X".into() } else { "Y".into() };
-                                if prop.subtype == PropertySubType::None {
-                                    prop.subtype = PropertySubType::Pixel;
-                                }
-                                if prop.numeric.is_none() {
-                                    prop.numeric = Some(NumericPolicy::authoring_only(NumericRange {
-                                        soft_min: Some(-1920.0),
-                                        soft_max: Some(3840.0),
-                                        hard_min: Some(-100_000.0),
-                                        hard_max: Some(100_000.0),
-                                        step: 1.0,
-                                        precision: Some(1),
-                                        unit: PropertyUnit::Pixels,
-                                    }));
-                                }
-                                if prop.meta.suggested_value.is_none() {
-                                    prop.meta.suggested_value = Some(PropertyLiteral::float(0.0));
-                                }
-                            }
-                        }
-                        "rel" => {
-                            for (idx, prop) in variant.payload.iter_mut().enumerate() {
-                                prop.meta.label = if idx == 0 { "X".into() } else { "Y".into() };
-                                if prop.numeric.is_none() {
-                                    prop.numeric = Some(NumericPolicy::with_contract(
-                                        NumericRange {
-                                            soft_min: Some(0.0),
-                                            soft_max: Some(100.0),
-                                            hard_min: Some(0.0),
-                                            hard_max: Some(100.0),
-                                            step: 0.5,
-                                            precision: Some(2),
-                                            unit: PropertyUnit::Percent,
-                                        },
-                                        NumericContract::bounded(0.0, 100.0),
-                                    ));
-                                }
-                                if prop.meta.suggested_value.is_none() {
-                                    prop.meta.suggested_value = Some(PropertyLiteral::float(0.0));
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
+    if let Some(length_enum) = bundle.enums.get_mut(&EnumSchemaRef::from("Length")) {
+        for variant in &mut length_enum.variants {
+            let (label, subtype, unit) = match variant.name.as_str() {
+                "px" => ("Pixels", PropertySubType::Pixel, PropertyUnit::Pixels),
+                "pct" => ("Percent", PropertySubType::Percentage, PropertyUnit::Percent),
+                "vw" => ("Viewport Width", PropertySubType::Percentage, PropertyUnit::Percent),
+                "vh" => ("Viewport Height", PropertySubType::Percentage, PropertyUnit::Percent),
+                _ => continue,
+            };
+            if let Some(prop) = variant.payload.first_mut() {
+                prop.meta.label = label.into();
+                if prop.subtype == PropertySubType::None {
+                    prop.subtype = subtype;
+                }
+                if prop.numeric.is_none() {
+                    prop.numeric = Some(NumericPolicy::authoring_only(NumericRange {
+                        soft_min: Some(0.0),
+                        soft_max: Some(if variant.name == "px" { 1920.0 } else { 100.0 }),
+                        hard_min: Some(-100_000.0),
+                        hard_max: Some(100_000.0),
+                        step: if variant.name == "px" { 1.0 } else { 0.5 },
+                        precision: Some(1),
+                        unit,
+                    }));
+                }
+                if prop.meta.suggested_value.is_none() {
+                    prop.meta.suggested_value = Some(PropertyLiteral::float(0.0));
                 }
             }
-            "UiSize" => {
-                for variant in &mut enum_schema.variants {
-                    match variant.name.as_str() {
-                        "abs" => {
-                            for (idx, prop) in variant.payload.iter_mut().enumerate() {
-                                prop.meta.label =
-                                    if idx == 0 { "Width".into() } else { "Height".into() };
-                                if prop.subtype == PropertySubType::None {
-                                    prop.subtype = PropertySubType::Pixel;
-                                }
-                                if prop.numeric.is_none() {
-                                    prop.numeric = Some(NumericPolicy::with_contract(
-                                        NumericRange {
-                                            soft_min: Some(0.0),
-                                            soft_max: Some(3840.0),
-                                            hard_min: Some(0.0),
-                                            hard_max: Some(100_000.0),
-                                            step: 1.0,
-                                            precision: Some(1),
-                                            unit: PropertyUnit::Pixels,
-                                        },
-                                        NumericContract {
-                                            min: Some(0.0),
-                                            max: None,
-                                            allow_nan: false,
-                                        },
-                                    ));
-                                }
-                                if prop.meta.suggested_value.is_none() {
-                                    prop.meta.suggested_value = Some(PropertyLiteral::float(
-                                        if idx == 0 { 320.0 } else { 80.0 },
-                                    ));
-                                }
-                            }
-                        }
-                        "rel" => {
-                            for (idx, prop) in variant.payload.iter_mut().enumerate() {
-                                prop.meta.label =
-                                    if idx == 0 { "Width".into() } else { "Height".into() };
-                                if prop.numeric.is_none() {
-                                    prop.numeric = Some(NumericPolicy::with_contract(
-                                        NumericRange {
-                                            soft_min: Some(0.0),
-                                            soft_max: Some(100.0),
-                                            hard_min: Some(0.0),
-                                            hard_max: Some(100.0),
-                                            step: 0.5,
-                                            precision: Some(2),
-                                            unit: PropertyUnit::Percent,
-                                        },
-                                        NumericContract::bounded(0.0, 100.0),
-                                    ));
-                                }
-                                if prop.meta.suggested_value.is_none() {
-                                    prop.meta.suggested_value = Some(PropertyLiteral::float(
-                                        if idx == 0 { 50.0 } else { 20.0 },
-                                    ));
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            _ => {}
         }
     }
 }
@@ -1002,16 +913,6 @@ fn build_manifest_invocation(
     let meta = manifest.authoring_metadata(builtin_id);
     let effect = manifest.effect(builtin_id);
 
-    // Special case (Astra §9.2): UI `button` has raw signature `(Any, Optional<Callable>)` to
-    // accept both `button { ... }` and `button(value) { ... }`. Expose two clean typed overloads!
-    if domain == ScriptDomain::Ui
-        && callable.module.is_none()
-        && callable.receiver_type.is_none()
-        && callable.public_name == "button"
-    {
-        return Some(build_ui_button_invocation(meta));
-    }
-
     let role = resolve_native_callable_role(&callable, meta, effect);
     let preview = meta
         .and_then(|m| m.preview.as_deref())
@@ -1024,42 +925,22 @@ fn build_manifest_invocation(
     let doc = meta.and_then(|m| m.doc.clone());
     let icon = meta.and_then(|m| m.icon.clone());
 
-    let extra_overloads = manifest.overloads(builtin_id).unwrap_or(&[]);
-    let mut overloads = Vec::with_capacity(1 + extra_overloads.len());
+    let param_metas: &[NativeParamAuthoringMeta] = meta.map_or(&[], |m| m.parameters.as_slice());
     let mut used_sig_keys = HashSet::<SignatureKey>::new();
-
-    for (ov_idx, sig) in std::iter::once(primary_sig)
-        .chain(extra_overloads.iter())
-        .enumerate()
-    {
-        let param_metas: &[NativeParamAuthoringMeta] = if ov_idx == 0 {
-            meta.map_or(&[], |m| m.parameters.as_slice())
-        } else {
-            meta.and_then(|m| m.overload_parameters.get(ov_idx - 1))
-                .map_or_else(
-                    || meta.map_or(&[], |m| m.parameters.as_slice()),
-                    Vec::as_slice,
-                )
-        };
-        let variant = build_manifest_overload_variant(
-            domain,
-            &callable,
-            &qualified,
-            role,
-            preview,
-            sig,
-            param_metas,
-            doc.clone(),
-            manifest,
-            bundle,
-            &mut used_sig_keys,
-        );
-        overloads.push(variant);
-    }
-
-    if overloads.is_empty() {
-        return None;
-    }
+    let variant = build_manifest_overload_variant(
+        domain,
+        &callable,
+        &qualified,
+        role,
+        preview,
+        primary_sig,
+        param_metas,
+        doc.clone(),
+        manifest,
+        bundle,
+        &mut used_sig_keys,
+    );
+    let overloads = vec![variant];
 
     let primary_ret = &overloads[0].return_type;
     let is_awaitable = is_type_awaitable(primary_ret, manifest);
@@ -1082,75 +963,6 @@ fn build_manifest_invocation(
         overloads,
         fluent_modifiers: Vec::new(),
     })
-}
-
-fn build_ui_button_invocation(meta: Option<&NativeAuthoringMeta>) -> InvocationSchema {
-    let doc = meta.and_then(|m| m.doc.clone());
-    let content_param = |idx: u16| ParamDecl {
-        id: ParamId(idx),
-        names: ParamNames::new("content", "content", "Content"),
-        type_name: "() -> Unit".into(),
-        domain: ValueDomain::String,
-        omission: ParameterOmission::Required,
-        expression_modes: Vec::new(),
-        is_trailing_callable: true,
-    };
-
-    let value_param = ParamDecl {
-        id: ParamId(0),
-        names: ParamNames::new("value", "value", "Value"),
-        type_name: "Any".into(),
-        domain: ValueDomain::String,
-        omission: ParameterOmission::Required,
-        expression_modes: vec![ExpressionMode::Immediate],
-        is_trailing_callable: false,
-    };
-    let mut value_prop = PropertySchema::new("value", ValueDomain::String);
-    value_prop.meta = UiMeta {
-        label: "Value".into(),
-        section: Some("Button".into()),
-        order: 10,
-        allow_driver: true,
-        expression_modes: vec![ExpressionMode::Immediate],
-        ..UiMeta::default()
-    };
-
-    let overload_no_val = InvocationVariantSchema {
-        signature: SignatureKey::from("button(()->Unit)"),
-        params: vec![content_param(0)],
-        projections: Vec::new(),
-        return_type: "UiNode".into(),
-        doc: doc.clone(),
-    };
-    let overload_with_val = InvocationVariantSchema {
-        signature: SignatureKey::from("button(Any,()->Unit)"),
-        params: vec![value_param, content_param(1)],
-        projections: vec![ProjectedProperty::new(
-            ArgProjection::single(ParamId(0)),
-            value_prop,
-        )],
-        return_type: "UiNode".into(),
-        doc: doc.clone(),
-    };
-
-    InvocationSchema {
-        callable: CallableKey::global(ScriptDomain::Ui, "button"),
-        display_name: meta
-            .and_then(|m| m.display_label.clone())
-            .unwrap_or_else(|| "Button".into()),
-        category: Some(
-            meta.and_then(|m| m.category.clone())
-                .unwrap_or_else(|| "Widgets".into()),
-        ),
-        icon: meta.and_then(|m| m.icon.clone()),
-        doc,
-        role: CallableRole::ContentBuilder,
-        is_awaitable: false,
-        is_statement_commit: false,
-        preview: PreviewCapability::LocalOnly,
-        overloads: vec![overload_no_val, overload_with_val],
-        fluent_modifiers: Vec::new(),
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1532,14 +1344,31 @@ fn resolve_native_param_domain(
         {
             subtype = PropertySubType::CatalogSymbol(CatalogDomain::UiComponent);
         }
+        (_, Some("UiNode"), "size" | "width" | "height", _)
+            if matches!(subtype, PropertySubType::Dimension(_)) =>
+        {
+            subtype = PropertySubType::Dimension(DimensionConstraints::size());
+        }
+        (_, Some("UiNode"), "minSize" | "maxSize", _)
+            if matches!(subtype, PropertySubType::Dimension(_)) =>
+        {
+            subtype = PropertySubType::Dimension(DimensionConstraints::bounds());
+        }
+        (_, Some("UiNode"), "position", 0 | 1)
+            if matches!(subtype, PropertySubType::Dimension(_)) =>
+        {
+            subtype = PropertySubType::Dimension(DimensionConstraints::position());
+        }
         _ => {}
     }
 
     // propagate inner subtype onto `ValueDomain::Optional(inner)` when outer is Optional.
     let final_domain = match val_domain {
         ValueDomain::Optional(mut inner) => {
-            if matches!(inner.subtype, PropertySubType::None)
-                && !matches!(subtype, PropertySubType::None)
+            if matches!(
+                inner.subtype,
+                PropertySubType::None | PropertySubType::Dimension(_)
+            ) && !matches!(subtype, PropertySubType::None)
             {
                 inner.subtype = subtype.clone();
             }
@@ -1551,12 +1380,90 @@ fn resolve_native_param_domain(
     (final_domain, subtype, expr_modes)
 }
 
+fn is_dim_script_type(ty: &ScriptType, manifest: &BuiltinManifest) -> bool {
+    match ty {
+        ScriptType::Named(sym) => manifest.symbols().resolve(*sym) == Some("Dim"),
+        ScriptType::Union(arms) => {
+            let mut has_int = false;
+            let mut has_float = false;
+            let mut has_length = false;
+            let mut count = 0usize;
+            for arm in arms {
+                match arm {
+                    ScriptType::Int => has_int = true,
+                    ScriptType::Float => has_float = true,
+                    ScriptType::Enum { name, .. } | ScriptType::Named(name)
+                        if manifest.symbols().resolve(*name) == Some("Length") =>
+                    {
+                        has_length = true;
+                    }
+                    _ => return false,
+                }
+                count += 1;
+            }
+            count == 3 && has_int && has_float && has_length
+        }
+        _ => false,
+    }
+}
+
+fn is_live_dim_script_type(ty: &ScriptType, manifest: &BuiltinManifest) -> bool {
+    match ty {
+        ScriptType::Named(sym) => manifest.symbols().resolve(*sym) == Some("LiveDim"),
+        ScriptType::Union(arms) => {
+            if let Some(inner) = unwrap_hks_bindable_type(ty) {
+                return is_dim_script_type(inner, manifest);
+            }
+            // Flattened expansion of `Dim | (() -> Dim)` = `Int | Float | Length | (() -> Dim)`.
+            let mut has_int = false;
+            let mut has_float = false;
+            let mut has_length = false;
+            let mut has_getter = false;
+            let mut count = 0usize;
+            for arm in arms {
+                match arm {
+                    ScriptType::Int => has_int = true,
+                    ScriptType::Float => has_float = true,
+                    ScriptType::Enum { name, .. } | ScriptType::Named(name)
+                        if manifest.symbols().resolve(*name) == Some("Length") =>
+                    {
+                        has_length = true;
+                    }
+                    ScriptType::Callable {
+                        receiver: None,
+                        parameters,
+                        result,
+                    } if parameters.is_empty() && is_dim_script_type(result, manifest) => {
+                        has_getter = true;
+                    }
+                    _ => return false,
+                }
+                count += 1;
+            }
+            count == 4 && has_int && has_float && has_length && has_getter
+        }
+        _ => false,
+    }
+}
+
 fn script_type_to_value_domain(
     domain: ScriptDomain,
     ty: &ScriptType,
     manifest: &BuiltinManifest,
     bundle: &mut PluginSchemaBundle,
 ) -> (ValueDomain, PropertySubType, Vec<ExpressionMode>) {
+    if is_live_dim_script_type(ty, manifest) {
+        return (
+            ValueDomain::Dimension,
+            PropertySubType::Dimension(DimensionConstraints::size()),
+            vec![
+                ExpressionMode::Immediate,
+                ExpressionMode::ReactiveGetter,
+                ExpressionMode::ReactiveBinding,
+            ],
+        );
+    }
+
     // Detect `HksBindable<T>` -> `Union([T, Callable { parameters: [], result: T }])`!
     if let Some(inner_bindable) = unwrap_hks_bindable_type(ty) {
         let (inner_dom, inner_sub, _) =
@@ -1569,6 +1476,14 @@ fn script_type_to_value_domain(
                 ExpressionMode::ReactiveGetter,
                 ExpressionMode::ReactiveBinding,
             ],
+        );
+    }
+
+    if is_dim_script_type(ty, manifest) {
+        return (
+            ValueDomain::Dimension,
+            PropertySubType::Dimension(DimensionConstraints::size()),
+            vec![ExpressionMode::Immediate],
         );
     }
 
@@ -1586,11 +1501,6 @@ fn script_type_to_value_domain(
         ScriptType::Float => (
             ValueDomain::Float,
             PropertySubType::None,
-            vec![ExpressionMode::Immediate],
-        ),
-        ScriptType::Percent => (
-            ValueDomain::Float,
-            PropertySubType::Percentage,
             vec![ExpressionMode::Immediate],
         ),
         ScriptType::Duration => (
@@ -1797,10 +1707,7 @@ fn script_type_to_value_domain(
                 Some(ScalarKind::UInt)
             } else if items.iter().all(|t| matches!(t, ScriptType::Int)) {
                 Some(ScalarKind::Int)
-            } else if items
-                .iter()
-                .all(|t| matches!(t, ScriptType::Float | ScriptType::Percent))
-            {
+            } else if items.iter().all(|t| matches!(t, ScriptType::Float)) {
                 Some(ScalarKind::Float)
             } else {
                 None
@@ -2495,26 +2402,34 @@ fn resolve_native_suggested_seed(
         return None;
     }
     match (callable.public_name.as_str(), param_idx) {
-        ("at", 0) => Some(PropertyLiteral::Enum {
-            type_name: None,
-            variant: "abs".into(),
-            payload: vec![PropertyLiteral::float(0.0), PropertyLiteral::float(0.0)],
-        }),
-        ("size", 0) => Some(PropertyLiteral::Enum {
-            type_name: None,
-            variant: "abs".into(),
-            payload: vec![PropertyLiteral::float(320.0), PropertyLiteral::float(80.0)],
-        }),
-        ("width", 0) => Some(PropertyLiteral::float(320.0)),
+        ("position", 0 | 1) => Some(PropertyLiteral::dim_px(0.0)),
+        ("position", 2) => Some(PropertyLiteral::unit_enum("topLeft")),
+        ("size", 0) => Some(PropertyLiteral::dim_px(320.0)),
+        ("size", 1) => Some(PropertyLiteral::dim_px(80.0)),
+        ("width", 0) => Some(PropertyLiteral::dim_px(320.0)),
+        ("height", 0) => Some(PropertyLiteral::dim_px(80.0)),
+        ("minSize" | "maxSize", 0) => Some(PropertyLiteral::dim_px(200.0)),
+        ("minSize" | "maxSize", 1) => Some(PropertyLiteral::dim_px(48.0)),
+        ("aspectRatio", 0) => Some(PropertyLiteral::float(1.0)),
+        ("weight", 0) => Some(PropertyLiteral::float(1.0)),
+        ("align" | "alignSelf", 0) => Some(PropertyLiteral::unit_enum("center")),
+        ("justify", 0) => Some(PropertyLiteral::unit_enum("start")),
+        ("contentAlign" | "place", 0) => Some(PropertyLiteral::unit_enum("center")),
+        ("offset", 0 | 1) => Some(PropertyLiteral::float(0.0)),
+        ("zIndex", 0) => Some(PropertyLiteral::int(0)),
+        ("contentFit", 0) => Some(PropertyLiteral::unit_enum("contain")),
+        ("viewport", 0) => Some(PropertyLiteral::unit_enum("output")),
+        ("border", 0) => Some(PropertyLiteral::float(1.0)),
+        ("radius", 0) => Some(PropertyLiteral::float(8.0)),
         ("rotation", 0) => Some(PropertyLiteral::float(0.0)),
         ("range", 0) => Some(PropertyLiteral::float(0.0)),
         ("range", 1) => Some(PropertyLiteral::float(1.0)),
         ("scrollSpeed", 0) => Some(PropertyLiteral::float(48.0)),
-        ("defaultScrollAnchor", 0) => Some(PropertyLiteral::unit_enum("bottom")),
+        ("initialScroll", 0) => Some(PropertyLiteral::unit_enum("start")),
         ("skin", 0) => Some(PropertyLiteral::string("ui/track")),
         ("skin", 1) => Some(PropertyLiteral::string("ui/fill")),
         ("skin", 2) => Some(PropertyLiteral::string("ui/thumb")),
-        ("background", 0) => Some(PropertyLiteral::string("bg/placeholder")),
+        ("backgroundImage", 0) => Some(PropertyLiteral::string("bg/placeholder")),
         ("buttonImage", 0) => Some(PropertyLiteral::string("ui/button")),
         ("hoveredButtonImage", 0) => Some(PropertyLiteral::string("ui/button_hover")),
         ("hoverScale", 0) => Some(PropertyLiteral::float(1.04)),
@@ -2528,7 +2443,6 @@ fn resolve_native_suggested_seed(
         ("alphaBlend", 0) => Some(PropertyLiteral::string("inherit")),
         ("shader", 0) => Some(PropertyLiteral::string("shaders/effect.wgsl")),
         ("shaderParam", 0) => Some(PropertyLiteral::float(0.0)),
-        ("panel", 0) => Some(PropertyLiteral::bool(false)),
         ("fontFamily", 0) => Some(PropertyLiteral::string("default")),
         ("textShadow", 0) => Some(PropertyLiteral::bool(true)),
         ("reveal", 0) => Some(PropertyLiteral::int(0)),
@@ -2741,6 +2655,19 @@ fn try_build_composite_native_projections(
                 1,
                 &[("R", 1.0), ("G", 1.0), ("B", 1.0)],
                 true,
+                ColorEncoding::Float01,
+                raw_props[1].numeric,
+            ),
+        ]),
+        // `UiNode::border(width, r, g, b, a)` (`width` px + RGBA `0.0..=1.0`)
+        (ScriptDomain::Ui, _, Some("UiNode"), "border", 5) => Some(vec![
+            ProjectedProperty::new(ArgProjection::single(ParamId(0)), raw_props[0].clone()),
+            make_color_proj(
+                "color",
+                "Border Color",
+                1,
+                &[("R", 1.0), ("G", 1.0), ("B", 1.0), ("A", 1.0)],
+                false,
                 ColorEncoding::Float01,
                 raw_props[1].numeric,
             ),
@@ -3363,8 +3290,15 @@ fn harvest_ast_function_invocation(
             prop.meta.preview = preview;
         }
         prop.meta.allow_driver = !is_trailing;
+        let reactive_param = param.ty.as_ref().is_some_and(ast_type_is_live_dim);
         prop.meta.expression_modes = if is_trailing {
             Vec::new()
+        } else if reactive_param {
+            vec![
+                ExpressionMode::Immediate,
+                ExpressionMode::ReactiveGetter,
+                ExpressionMode::ReactiveBinding,
+            ]
         } else {
             vec![ExpressionMode::Immediate]
         };
@@ -3392,11 +3326,7 @@ fn harvest_ast_function_invocation(
             type_name,
             domain: val_domain,
             omission,
-            expression_modes: if is_trailing {
-                Vec::new()
-            } else {
-                vec![ExpressionMode::Immediate]
-            },
+            expression_modes: prop.meta.expression_modes.clone(),
             is_trailing_callable: is_trailing,
         });
         raw_props.push(prop);
@@ -3768,46 +3698,90 @@ fn attach_reachable_fluent_modifiers(bundle: &mut PluginSchemaBundle) {
 /// schema bundle well within HSON wire budgets.
 fn ui_modifier_applies_to_constructor(constructor: &str, method: &str) -> bool {
     if constructor == "spacer" {
-        return matches!(method, "at" | "size" | "width" | "visible");
+        return matches!(method, "size" | "width" | "height" | "weight" | "visible");
     }
 
     match method {
-        // Screen / Canvas root-only modifiers
-        "panel"
+        // Root mount metadata modifiers: exposed on `box` in constructor fluent lists to stay
+        // comfortably within HSON wire budgets; all remain canonical `UiNode::*` methods.
+        "viewport"
         | "overlay"
-        | "pauseTimers"
         | "transition"
-        | "contentTransition"
         | "allowOverlay"
         | "pauseScene"
         | "after"
         | "onUpdate"
-        | "horizontalFocus"
-        | "confirmOnFaces"
         | "onShortcut"
         | "onAdvance"
         | "onBack"
         | "dismissible"
+        | "overlayOrder"
+        | "pauseTimers"
+        | "contentTransition"
+        | "horizontalFocus"
+        | "confirmOnFaces"
         | "onTwoFingerTap"
         | "onThreeFingerPress"
         | "onSwipeUp"
         | "onSwipeDown"
         | "onSwipeLeft"
-        | "onSwipeRight"
-        | "overlayOrder" => matches!(constructor, "screen" | "canvas"),
+        | "onSwipeRight" => constructor == "box",
 
-        // Container spacing & clipping (`screen`, `canvas`, `column`, `row`, `scrollable`, `button`, `toggle`, `choiceOptions`)
-        "gap" | "padding" | "clip" => matches!(
+        // Container gap (`column`, `row`, `grid`, `scroll`, `choiceOptions`)
+        "gap" => matches!(
             constructor,
-            "screen"
-                | "canvas"
-                | "column"
-                | "row"
-                | "scrollable"
-                | "button"
-                | "toggle"
-                | "choiceOptions"
+            "column" | "row" | "grid" | "scroll" | "choiceOptions"
         ),
+
+        // Flex container alignment (`column`, `row`, `scroll`, `choiceOptions`)
+        "align" | "justify" => matches!(
+            constructor,
+            "column" | "row" | "scroll" | "choiceOptions"
+        ),
+
+        // 2D container alignment (`box`, `grid`)
+        "contentAlign" => matches!(constructor, "box" | "grid"),
+
+        // Core padding & clipping
+        "padding" | "clip" => matches!(
+            constructor,
+            "box" | "column" | "row" | "grid" | "scroll" | "button" | "text"
+        ),
+
+        // Edge/axis padding shorthands & safeArea (all remain `UiNode::*` methods)
+        "paddingXY" => matches!(constructor, "box" | "column" | "row" | "button"),
+        "paddingX"
+        | "paddingY"
+        | "paddingTop"
+        | "paddingRight"
+        | "paddingBottom"
+        | "paddingLeft" => constructor == "box",
+        "safeArea" => matches!(constructor, "box" | "column"),
+
+        // Painting chrome (`surface`, `border`, `radius`, `backgroundImage`)
+        "surface" => matches!(
+            constructor,
+            "box" | "column" | "row" | "grid" | "scroll" | "button" | "text"
+        ),
+        "border" | "radius" | "backgroundImage" => {
+            matches!(constructor, "box" | "column" | "row" | "button")
+        }
+
+        // Sizing constraints & flex/grid item modifiers (all remain `UiNode::*` methods)
+        "minSize" | "maxSize" | "aspectRatio" | "weight" | "alignSelf" | "place" | "offset"
+        | "zIndex" => matches!(
+            constructor,
+            "box" | "column" | "row" | "grid" | "scroll" | "button"
+        ),
+
+        // Zero-arg sizing shorthands (all remain `UiNode::*` methods)
+        "fill" | "fillWidth" | "fillHeight" | "fit" => constructor == "box",
+
+        // Animation & timeline modifiers
+        "keyframes" | "repeatKeyframes" => constructor == "image",
+        "animate" | "spin" | "pulse" | "bob" | "time" | "easing" | "repeatForever" => {
+            matches!(constructor, "box" | "image")
+        }
 
         // Slider-only modifiers
         "vertical" | "skin" => constructor == "slider",
@@ -3853,34 +3827,23 @@ fn ui_modifier_applies_to_constructor(constructor: &str, method: &str) -> bool {
         | "shaderParam"
         | "blend"
         | "alphaBlend"
-        | "stretch"
+        | "contentFit"
         | "tint"
         | "flipX" => constructor == "image",
 
         // Text-only modifiers
         "reveal" | "lineHeight" | "fitText" | "underlineImage" => constructor == "text",
 
-        // Typography modifiers (text-bearing widgets & inheriting containers)
+        // Typography modifiers (text-bearing widgets)
         "fontSize" | "fontFamily" | "textAlign" | "color" | "textShadow" => matches!(
             constructor,
-            "text"
-                | "term"
-                | "textInput"
-                | "button"
-                | "toggle"
-                | "column"
-                | "row"
-                | "screen"
-                | "canvas"
+            "text" | "term" | "textInput" | "button"
         ),
 
-        // Container alignment (`row`, `column`, `choiceOptions`)
-        "centered" => matches!(constructor, "row" | "column" | "choiceOptions"),
+        // Scroll-only modifiers
+        "initialScroll" | "scrollSpeed" => constructor == "scroll",
 
-        // Scrollable-only modifiers
-        "defaultScrollAnchor" | "scrollSpeed" => constructor == "scrollable",
-
-        // Universal `UiNode` layout, surface, visibility, rotation, and keyframe/phase animation modifiers
+        // Core universal `UiNode` modifiers (`position`, `size`, `width`, `height`, `visible`, `opacity`, `rotation`)
         _ => true,
     }
 }
@@ -4217,19 +4180,46 @@ fn native_fluent_table_meta(
         ("OptionBuilder", "enable") => ("Enabled", "Choice", true, Singleton, 10),
         ("OptionBuilder", "params") => ("Params", "Choice", false, Singleton, 12),
 
-        ("UiNode", "at") => ("Position", "Layout", true, Singleton, 10),
-        ("UiNode", "size") => ("Size", "Layout", true, Singleton, 12),
-        ("UiNode", "width") => ("Width", "Layout", false, Singleton, 14),
-        ("UiNode", "gap") => ("Gap", "Layout", true, Singleton, 16),
-        ("UiNode", "padding") => ("Padding", "Layout", true, Singleton, 18),
-        ("UiNode", "centered") => ("Centered", "Layout", false, Singleton, 20),
+        ("UiNode", "position") => ("Position", "Layout", true, Singleton, 9),
+        ("UiNode", "size") => ("Size", "Layout", true, Singleton, 10),
+        ("UiNode", "width") => ("Width", "Layout", false, Singleton, 11),
+        ("UiNode", "height") => ("Height", "Layout", false, Singleton, 12),
+        ("UiNode", "fill") => ("Fill", "Layout", false, Singleton, 13),
+        ("UiNode", "fillWidth") => ("Fill Width", "Layout", false, Singleton, 14),
+        ("UiNode", "fillHeight") => ("Fill Height", "Layout", false, Singleton, 15),
+        ("UiNode", "fit") => ("Fit", "Layout", false, Singleton, 16),
+        ("UiNode", "minSize") => ("Min Size", "Layout", false, Singleton, 17),
+        ("UiNode", "maxSize") => ("Max Size", "Layout", false, Singleton, 18),
+        ("UiNode", "aspectRatio") => ("Aspect Ratio", "Layout", false, Singleton, 19),
+        ("UiNode", "weight") => ("Weight", "Layout", false, Singleton, 20),
+        ("UiNode", "gap") => ("Gap", "Spacing", true, Singleton, 21),
+        ("UiNode", "padding") => ("Padding", "Spacing", true, Singleton, 22),
+        ("UiNode", "paddingXY") => ("Padding XY", "Spacing", false, Singleton, 23),
+        ("UiNode", "paddingX") => ("Padding X", "Spacing", false, Singleton, 24),
+        ("UiNode", "paddingY") => ("Padding Y", "Spacing", false, Singleton, 25),
+        ("UiNode", "paddingTop") => ("Padding Top", "Spacing", false, Singleton, 26),
+        ("UiNode", "paddingRight") => ("Padding Right", "Spacing", false, Singleton, 27),
+        ("UiNode", "paddingBottom") => ("Padding Bottom", "Spacing", false, Singleton, 28),
+        ("UiNode", "paddingLeft") => ("Padding Left", "Spacing", false, Singleton, 29),
+        ("UiNode", "align") => ("Align", "Alignment", true, Singleton, 21),
+        ("UiNode", "justify") => ("Justify", "Alignment", true, Singleton, 22),
+        ("UiNode", "alignSelf") => ("Align Self", "Alignment", false, Singleton, 23),
+        ("UiNode", "contentAlign") => ("Content Align", "Alignment", true, Singleton, 24),
+        ("UiNode", "place") => ("Place", "Alignment", false, Singleton, 25),
+        ("UiNode", "offset") => ("Offset", "Transform", false, Singleton, 26),
+        ("UiNode", "zIndex") => ("Z-Index", "Layout", false, Singleton, 27),
+        ("UiNode", "safeArea") => ("Safe Area", "Layout", false, Singleton, 29),
         ("UiNode", "surface") => ("Surface", "Appearance", true, Singleton, 30),
+        ("UiNode", "border") => ("Border", "Appearance", false, Singleton, 31),
+        ("UiNode", "radius") => ("Corner Radius", "Appearance", false, Singleton, 31),
         ("UiNode", "hoveredSurface") => ("Hovered Surface", "Appearance", false, Singleton, 32),
-        ("UiNode", "background") => ("Background Texture", "Appearance", false, Singleton, 34),
+        ("UiNode", "backgroundImage") => ("Background Image", "Appearance", false, Singleton, 34),
         ("UiNode", "buttonImage") => ("Button Image", "Appearance", false, Singleton, 36),
         ("UiNode", "hoveredButtonImage") => ("Hovered Button Image", "Appearance", false, Singleton, 38),
-        ("UiNode", "overlay") => ("Overlay Color", "Appearance", false, Singleton, 40),
+        ("UiNode", "viewport") => ("Viewport", "Mount", false, Singleton, 5),
+        ("UiNode", "overlay") => ("Overlay Color", "Mount", false, Singleton, 40),
         ("UiNode", "opacity") => ("Opacity", "Appearance", true, Singleton, 42),
+        ("UiNode", "contentFit") => ("Content Fit", "Appearance", false, Singleton, 43),
         ("UiNode", "tint") => ("Image Tint", "Appearance", false, Singleton, 44),
         ("UiNode", "skin") => ("Slider Skin", "Appearance", false, Singleton, 48),
         ("UiNode", "fontSize") => ("Font Size", "Typography", true, Singleton, 50),
@@ -4237,6 +4227,7 @@ fn native_fluent_table_meta(
         ("UiNode", "fontFamily") => ("Font Family", "Typography", false, Singleton, 54),
         ("UiNode", "textAlign") => ("Text Align", "Typography", false, Singleton, 56),
         ("UiNode", "color") => ("Text Color", "Typography", true, Singleton, 58),
+        ("UiNode", "initialScroll") => ("Initial Scroll", "Scroll", false, Singleton, 60),
         ("UiNode", "hoverBrightness") => ("Hover Brightness", "Interaction", false, Singleton, 70),
         ("UiNode", "checked") => ("Checked Content", "Content", false, Singleton, 80),
         ("UiNode", "hovered") => ("Hovered Content", "Content", false, Singleton, 82),
@@ -4961,7 +4952,7 @@ fn attr_as_schema_scalar(val: &AttrConstValue) -> Option<(f64, bool)> {
     match val {
         AttrConstValue::Int(v) => Some((*v as f64, false)),
         AttrConstValue::UInt(v) => Some((*v as f64, false)),
-        AttrConstValue::Float(v) | AttrConstValue::Percent(v) if v.is_finite() => Some((*v, false)),
+        AttrConstValue::Float(v) if v.is_finite() => Some((*v, false)),
         AttrConstValue::Duration(d) => Some(((d.as_nanos() as f64) / 1_000_000.0, true)),
         _ => None,
     }
@@ -5347,6 +5338,10 @@ fn ast_type_to_value_domain(
             )
         }
         TypeExprKind::Named(name) => match name.as_str() {
+            "Dim" | "LiveDim" => (
+                ValueDomain::Dimension,
+                PropertySubType::Dimension(DimensionConstraints::size()),
+            ),
             "Bool" => (ValueDomain::Bool, PropertySubType::None),
             "Int" | "UInt" => (ValueDomain::Int, PropertySubType::None),
             "Float" => (ValueDomain::Float, PropertySubType::None),
@@ -5404,6 +5399,12 @@ fn ast_type_to_value_domain(
             }
         }
         TypeExprKind::Union(arms) => {
+            if ast_union_is_dim(arms) || ast_union_is_live_dim(arms) {
+                return (
+                    ValueDomain::Dimension,
+                    PropertySubType::Dimension(DimensionConstraints::size()),
+                );
+            }
             let non_unit: Vec<&TypeExpr> = arms
                 .iter()
                 .filter(|a| !matches!(a.kind, TypeExprKind::Unit))
@@ -5454,7 +5455,6 @@ fn resolve_manifest_type_name(ty: &ScriptType, manifest: &BuiltinManifest) -> Op
         ScriptType::Int => Some("Int".into()),
         ScriptType::UInt => Some("UInt".into()),
         ScriptType::Float => Some("Float".into()),
-        ScriptType::Percent => Some("Percent".into()),
         ScriptType::Duration => Some("Duration".into()),
         ScriptType::String => Some("String".into()),
         ScriptType::TextTemplate => Some("TextTemplate".into()),
@@ -5490,9 +5490,87 @@ fn format_script_type_spelling(
     format_script_type_inner(ty, manifest)
 }
 
+fn ast_type_is_dim(ty: &TypeExpr) -> bool {
+    match &ty.kind {
+        TypeExprKind::Named(name) => name == "Dim",
+        TypeExprKind::Union(arms) => ast_union_is_dim(arms),
+        _ => false,
+    }
+}
+
+fn ast_union_is_dim(arms: &[TypeExpr]) -> bool {
+    let non_unit: Vec<&TypeExpr> = arms
+        .iter()
+        .filter(|a| !matches!(a.kind, TypeExprKind::Unit))
+        .collect();
+    non_unit.len() == 3
+        && non_unit
+            .iter()
+            .any(|a| matches!(&a.kind, TypeExprKind::Named(n) if n == "Int"))
+        && non_unit
+            .iter()
+            .any(|a| matches!(&a.kind, TypeExprKind::Named(n) if n == "Float"))
+        && non_unit
+            .iter()
+            .any(|a| matches!(&a.kind, TypeExprKind::Named(n) if n == "Length"))
+}
+
+fn ast_type_is_dim_getter(ty: &TypeExpr) -> bool {
+    matches!(
+        &ty.kind,
+        TypeExprKind::Function {
+            receiver: None,
+            parameters,
+            result,
+        } if parameters.is_empty() && ast_type_is_dim(result)
+    )
+}
+
+fn ast_union_is_live_dim(arms: &[TypeExpr]) -> bool {
+    let non_unit: Vec<&TypeExpr> = arms
+        .iter()
+        .filter(|a| !matches!(a.kind, TypeExprKind::Unit))
+        .collect();
+    if non_unit.len() == 2 {
+        return (ast_type_is_dim(non_unit[0]) && ast_type_is_dim_getter(non_unit[1]))
+            || (ast_type_is_dim(non_unit[1]) && ast_type_is_dim_getter(non_unit[0]));
+    }
+    if non_unit.len() == 4 {
+        return non_unit
+            .iter()
+            .any(|a| matches!(&a.kind, TypeExprKind::Named(n) if n == "Int"))
+            && non_unit
+                .iter()
+                .any(|a| matches!(&a.kind, TypeExprKind::Named(n) if n == "Float"))
+            && non_unit
+                .iter()
+                .any(|a| matches!(&a.kind, TypeExprKind::Named(n) if n == "Length"))
+            && non_unit.iter().any(|a| ast_type_is_dim_getter(a));
+    }
+    false
+}
+
+fn ast_type_is_live_dim(ty: &TypeExpr) -> bool {
+    match &ty.kind {
+        TypeExprKind::Named(name) => name == "LiveDim",
+        TypeExprKind::Nullable(inner) => ast_type_is_live_dim(inner),
+        TypeExprKind::Applied { name, arguments } if name == "Optional" && arguments.len() == 1 => {
+            ast_type_is_live_dim(&arguments[0])
+        }
+        TypeExprKind::Union(arms) => ast_union_is_live_dim(arms),
+        _ => false,
+    }
+}
+
 fn format_script_type_inner(ty: &ScriptType, manifest: &BuiltinManifest) -> String {
+    if is_live_dim_script_type(ty, manifest) {
+        return "LiveDim".into();
+    }
     if let Some(inner) = unwrap_hks_bindable_type(ty) {
         return format!("Bindable<{}>", format_script_type_inner(inner, manifest));
+    }
+    if is_dim_script_type(ty, manifest) {
+        return "Dim".into();
     }
     if let Some(simple) = resolve_manifest_type_name(ty, manifest) {
         return simple;
@@ -5616,7 +5694,7 @@ fn const_value_to_property_literal(cv: &ConstValue) -> PropertyLiteral {
         ConstValue::Bool(b) => PropertyLiteral::bool(*b),
         ConstValue::Int(n) => PropertyLiteral::int(*n),
         ConstValue::UInt(n) => PropertyLiteral::uint(*n),
-        ConstValue::Float(f) | ConstValue::Percent(f) => PropertyLiteral::float(f.get()),
+        ConstValue::Float(f) => PropertyLiteral::float(f.get()),
         ConstValue::Duration(d) => {
             PropertyLiteral::duration_ms((d.as_nanos() as f64) / 1_000_000.0)
         }
@@ -5640,7 +5718,7 @@ fn attr_const_to_numeric_literal(val: &AttrConstValue) -> Option<NumericLiteral>
     match val {
         AttrConstValue::Int(n) => Some(NumericLiteral::Int(*n)),
         AttrConstValue::UInt(n) => Some(NumericLiteral::UInt(*n)),
-        AttrConstValue::Float(v) | AttrConstValue::Percent(v) if v.is_finite() => {
+        AttrConstValue::Float(v) if v.is_finite() => {
             Some(NumericLiteral::Float(*v))
         }
         AttrConstValue::Duration(d) => {

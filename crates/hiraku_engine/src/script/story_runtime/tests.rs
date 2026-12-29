@@ -45,9 +45,9 @@ fn modal_result_loop_reopens_after_back_and_can_navigate_without_falling_through
         "system.hks",
         r#"
             while true {
-                let destination = ui.open(@ui.menu.menu)
+                let destination = ui.open(@ui.menu.menu, ())
                 if destination == "load" {
-                    ui.open(@ui.load.main)
+                    ui.open(@ui.load.main, ())
                 } else {
                     story.goto(@title, .{ reset: .presentation })
                 }
@@ -57,10 +57,10 @@ fn modal_result_loop_reopens_after_back_and_can_navigate_without_falling_through
             (
                 "ui/menu.hks",
                 r#"
-                global fn menu(close: Fn(String) -> Unit) -> UiNode {
-                    canvas {
-                        button { text("Load") }.onClick { close("load") }
-                        button { text("Title") }.onClick { close("title") }
+                global fn menu(modal: Modal<Unit, String>) -> UiNode {
+                    box {
+                        button { text("Load") }.onClick { modal.closer.close("load") }
+                        button { text("Title") }.onClick { modal.closer.close("title") }
                     }
                 }
             "#,
@@ -111,7 +111,7 @@ fn modal_result_loop_reopens_after_back_and_can_navigate_without_falling_through
 #[test]
 fn choice_prompts_and_labels_stay_original_in_the_story_and_translate_on_display() {
     let (_directory, vfs) = crate::localization::tests::project(Some("id,original,zh-TW\nq,去哪？,去哪？呢\na,左边,左邊\n"));
-    let source = "choice(\"#id[q]去哪？\") {\n    option(\"#id[a]左边\") { log(\"left\") }\n    option(\"\") { log(\"none\") }\n}\n";
+    let source = "choice {\n    prompt(\"#id[q]去哪？\")\n    option(\"#id[a]左边\") { log(\"left\") }\n    option(\"\") { log(\"none\") }\n}\n";
     let mut runtime = StoryRuntime::new(compile_story_bytecode("choice.hks", source).expect("choice compiles")).expect("runtime starts");
     let Some(StoryRuntimeEvent::Choice { prompt, options, .. }) = runtime.step().expect("choice suspends") else { panic!("expected a choice") };
     assert_eq!((prompt.as_str(), options.as_slice()), ("去哪？", &["左边".to_owned(), String::new()][..]),
@@ -183,7 +183,7 @@ fn representative_inline_stories_compile_as_whole_programs() {
             r#"
                     var count = 0
                     while count < 2 {
-                        "Iteration ${count}"
+                        f"Iteration {count}"
                         count += 1
                     }
                     if count == 2 { log("done") }
@@ -628,13 +628,15 @@ fn nested_choices_unwind_return_values_and_survive_snapshot_restore() {
     let code = compile_story_bytecode(
         "nested_choice.hks",
         r#"
-            let outer = choice("Outer?") {
+            let outer = choice {
+                prompt("Outer?")
                 option("Stay") {
                     log("outer-stay")
                 }
                 option("Deeper") {
                     log("outer-deeper-before")
-                    let inner = choice("Inner?") {
+                    let inner = choice {
+                        prompt("Inner?")
                         option("Left") {
                             log("inner-left")
                             "inner dialogue"
@@ -755,7 +757,8 @@ fn choice_branch_supports_par_seq_and_random_int() {
     let code = compile_story_bytecode(
         "choice_with_par_seq.hks",
         r#"
-            choice("Go?") {
+            choice {
+                prompt("Go?")
                 option("Yes") {
                     let roll = randomInt(1, 5)
                     log("roll:" + roll.toString())
@@ -1011,7 +1014,8 @@ fn choice_inside_par_is_rejected_with_unsupported_task_control() {
         "choice_in_par.hks",
         r#"
             par {
-                choice("Bad") {
+                choice {
+                    prompt("Bad")
                     option("A") {}
                 }
             }.await()
@@ -1043,7 +1047,8 @@ fn choice_builder_receiver_lambda_rejects_misplaced_option_at_compile_time_and_s
     let err = compile_story_bytecode(
         "leaked_option.hks",
         r#"
-            choice("Outer") {
+            choice {
+                prompt("Outer")
                 option("A") {
                     option("B") {}
                 }
@@ -1067,7 +1072,8 @@ fn choice_builder_receiver_lambda_rejects_misplaced_option_at_compile_time_and_s
             }
 
             fn commonOptions(body: ChoiceBuilder.() -> Unit) {
-                choice("Pick") {
+                choice {
+                    prompt("Pick")
                     option("Base") {
                         log("picked-base")
                     }
@@ -1103,5 +1109,75 @@ fn choice_builder_receiver_lambda_rejects_misplaced_option_at_compile_time_and_s
     assert_eq!(
         story.step().unwrap(),
         Some(StoryRuntimeEvent::Completed(Value::Unit))
+    );
+}
+
+#[test]
+fn choice_prompt_dsl_supports_branch_placement_and_enforces_at_most_once() {
+    // 1. Legacy `choice("prompt") { ... }` is rejected at compile time.
+    assert!(
+        compile_story_bytecode(
+            "legacy_choice.hks",
+            r#"choice("Legacy") { option("A") {} }"#,
+        )
+        .is_err(),
+        "legacy 2-arg choice overload must be rejected"
+    );
+
+    // 2. Omitting prompt produces empty prompt.
+    let no_prompt = compile_story_bytecode(
+        "no_prompt.hks",
+        r#"choice { option("Only") { log("only") } }"#,
+    )
+    .expect("choice without prompt compiles");
+    let mut rt = StoryRuntime::new(no_prompt).unwrap();
+    let Some(StoryRuntimeEvent::Choice { prompt, options, .. }) = rt.step().unwrap() else {
+        panic!("expected choice");
+    };
+    assert_eq!(prompt, "");
+    assert_eq!(options, vec!["Only"]);
+
+    // 3. Calling prompt(...) after options and inside a branch works cleanly.
+    let late_prompt = compile_story_bytecode(
+        "late_prompt.hks",
+        r#"
+            let urgent = true
+            choice {
+                option("Wait") { log("wait") }
+                if urgent {
+                    prompt("Act now?")
+                } else {
+                    prompt("Take your time.")
+                }
+            }
+        "#,
+    )
+    .expect("branch prompt compiles");
+    let mut rt = StoryRuntime::new(late_prompt).unwrap();
+    let Some(StoryRuntimeEvent::Choice { prompt, .. }) = rt.step().unwrap() else {
+        panic!("expected choice");
+    };
+    assert_eq!(prompt, "Act now?");
+
+    // 4. Calling prompt(...) twice in the same choice block raises a clear runtime error.
+    let dup_prompt = compile_story_bytecode(
+        "dup_prompt.hks",
+        r#"
+            choice {
+                prompt("First")
+                prompt("Second")
+                option("A") {}
+            }
+        "#,
+    )
+    .expect("duplicate prompt compiles for runtime at-most-once check");
+    let mut rt = StoryRuntime::new(dup_prompt).unwrap();
+    let err = rt
+        .step()
+        .expect_err("duplicate prompt must fail at runtime")
+        .to_string();
+    assert!(
+        err.contains("at most once"),
+        "expected clear at-most-once error, got: {err}"
     );
 }

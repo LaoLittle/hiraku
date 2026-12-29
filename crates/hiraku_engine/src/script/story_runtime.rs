@@ -337,6 +337,8 @@ enum ChoiceBuildState {
         prompt: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         prompt_text: Option<hiraku_text::template::LocalizableText>,
+        #[serde(default)]
+        prompt_set: bool,
         options: Vec<ChoiceOption>,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         pending_options: BTreeMap<u64, PendingChoiceOption>,

@@ -38,7 +38,7 @@ fn completed_body_keeps_exit_barrier_until_acceptance_and_cannot_reopen_a_dead_p
         std::env::temp_dir().join(format!("hiraku-ui-preparation-{}", uuid::Uuid::new_v4())),
     );
     std::fs::create_dir(&directory.0).unwrap();
-    std::fs::write(directory.0.join("menu.hks"), "global fn main(args: .{}) -> UiNode { canvas { text(\"old menu\") } }").unwrap();
+    std::fs::write(directory.0.join("menu.hks"), "global fn main(args: .{}) -> UiNode { box { text(\"old menu\") } }").unwrap();
     hiraku_storage::initialize_runtime("ui-preparation-fixture", vec![]);
     bevy::tasks::IoTaskPool::get_or_init(|| {
         bevy::tasks::TaskPoolBuilder::new()
@@ -142,7 +142,7 @@ fn ui_input_capture_forwards_localization_to_prepared_screens() {
     .unwrap();
     std::fs::write(
         directory.0.join("settings.hks"),
-        "global fn main() -> UiNode { canvas { text(item(localization.languages(), 1).name) } }",
+        "global fn main() -> UiNode { box { text(item(localization.languages(), 1).name) } }",
     )
     .unwrap();
     let vfs = VfsResource(

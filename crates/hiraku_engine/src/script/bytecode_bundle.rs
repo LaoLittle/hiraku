@@ -348,8 +348,8 @@ let .{ greeting } = @helpers
             src_dir.join("ui/hud.hks"),
             r#"
 global fn view() -> UiNode {
-    canvas {
-        text("HUD Ready").at(.abs(10, 10)).size(.abs(200, 40))
+    box {
+        text("HUD Ready").position(10, 10).size(200, 40)
     }
 }
 "#,

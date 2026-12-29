@@ -148,6 +148,7 @@ pub(crate) struct RuntimeMenuButton {
 pub(crate) struct RuntimeMenuContext<'w, 's> {
     host_time: Option<Res<'w, Time<Real>>>,
     pub(crate) fades: Query<'w, 's, &'static super::ui_visuals::ScreenFade>,
+    modal_instances: Query<'w, 's, &'static super::screen_ui::ModalInstanceId>,
     pub(crate) preview: Res<'w, super::save_preview::SavePreview>,
     pub(crate) local_states: Query<'w, 's, &'static mut super::widgets::UiLocalState>,
     pub(crate) commands: Commands<'w, 's>,
@@ -1089,8 +1090,32 @@ fn dispatch_ui_effects(
                         &format!("failed to open UI `{target}`"), &error),
                 }
             }
-            crate::ui::UiEffect::CloseUi { value } | crate::ui::UiEffect::CompleteUi { value } => {
+            crate::ui::UiEffect::CloseUi { value, .. }
+            | crate::ui::UiEffect::CompleteUi { value } => {
                 let complete = matches!(&effect, crate::ui::UiEffect::CompleteUi { .. });
+                let instance = match &effect {
+                    crate::ui::UiEffect::CloseUi { instance, .. } => *instance,
+                    _ => None,
+                };
+                if !complete {
+                    // P1-1: Scope CloseUi strictly to the owning modal instance so
+                    // duplicate or stale closer calls can never pop a restored parent.
+                    if let Some(source_root) = root
+                        && ctx.screen_state.active_root != Some(source_root)
+                    {
+                        continue;
+                    }
+                    if let Some(expected_instance) = instance {
+                        let Some(active_root) = ctx.screen_state.active_root else {
+                            continue;
+                        };
+                        if let Ok(active_instance) = ctx.modal_instances.get(active_root)
+                            && active_instance.0 != expected_instance
+                        {
+                            continue;
+                        }
+                    }
+                }
                 if ctx.screen_state.closing_root.is_some() { continue; }
                 ctx.script_runtime.synchronize_input_mode(&ctx.shared_state.0.input_mode);
                 let request = ctx.screen_state.waiting.or_else(|| {
@@ -1547,7 +1572,7 @@ mod tests {
         let screen = crate::script::ui::evaluate_ui_component_named_with_args(
             "memory://slots.hks",
             r#"
-                canvas {
+                box {
                     button { text("Load") }.onClick { sfx("ui/load"); storage.load("alice") }
                 }
             "#,
@@ -1557,7 +1582,7 @@ mod tests {
             &[StoredValue::Map(BTreeMap::new())],
         )
         .expect("compile load button");
-        let crate::ui::ScreenNode::Button(button) = &screen.children[0] else {
+        let crate::ui::ScreenNode::Button(button) = &screen.root_children()[0] else {
             panic!("expected button");
         };
         let (effects, _) = crate::script::ui::evaluate_ui_callback_with_args(

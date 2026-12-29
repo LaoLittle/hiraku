@@ -57,14 +57,14 @@ fn compile_fixture_with_files(entry: &str, files: &[(&str, &str)]) -> StoryProgr
 #[test]
 fn entry_snapshot_roundtrip_across_modified_script_preserves_aliases_and_mounted_ui_resets() {
     let settings = UserSettings::default();
-    let ui_file = ("ui/hud.hks", "global fn main() -> UiNode { canvas {} }");
+    let ui_file = ("ui/hud.hks", "global fn main(p: Unit) -> UiNode { box {} }");
     let shared_lib = (
         "shared.hks",
         r#"
             struct Bag { count: Int }
             global var primary: Bag = .{ count: 1 }
             global var alias: Bag = primary
-            global let hud = ui.mount(@ui.hud.main).commit()
+            global let hud = ui.mount(@ui.hud.main, ()).commit()
         "#,
     );
 

@@ -83,14 +83,14 @@ fn initially_empty_screen_recomposes_when_host_model_changes() {
     };
     let screen = evaluate_ui_component_named_with_args(
         "memory://dialogue.hks",
-        "canvas { if dialogue.visible { text(\"Alice\") } }",
+        "box { if dialogue.visible { text(\"Alice\") } }",
         UiContext::new(BTreeMap::from([("dialogue".into(), model(false))])),
         &TextureCatalog::default(),
         &TermCatalog::default(),
         &[StoredValue::Map(BTreeMap::new())],
     )
     .expect("empty UI is valid");
-    assert!(screen.children.is_empty());
+    assert!(screen.root_children().is_empty());
     let renderer = screen.composition.expect("composition");
     let mut app = App::new();
     app.add_plugins((MinimalPlugins, bevy::asset::AssetPlugin::default()))
@@ -141,16 +141,16 @@ fn initially_empty_screen_recomposes_when_host_model_changes() {
     let scroll_root = world.spawn_empty().id();
     let old_anchored = world
         .spawn((
-            ScreenUiScrollable { speed: 80.0 },
-            crate::ui::InitialScrollAnchor(crate::ui::ScrollAnchor::Bottom),
+            ScreenUiScrollable { speed: 80.0, axis: crate::ui::Axis::Vertical },
+            crate::ui::InitialScrollAnchor { anchor: crate::ui::ScrollAnchor::End, axis: crate::ui::Axis::Vertical },
             ScrollPosition::default(),
         ))
         .id();
     world.entity_mut(scroll_root).add_child(old_anchored);
     let next_anchored = world
         .spawn((
-            ScreenUiScrollable { speed: 80.0 },
-            crate::ui::InitialScrollAnchor(crate::ui::ScrollAnchor::Bottom),
+            ScreenUiScrollable { speed: 80.0, axis: crate::ui::Axis::Vertical },
+            crate::ui::InitialScrollAnchor { anchor: crate::ui::ScrollAnchor::End, axis: crate::ui::Axis::Vertical },
             ScrollPosition::default(),
         ))
         .id();
@@ -168,8 +168,8 @@ fn initially_empty_screen_recomposes_when_host_model_changes() {
         .insert(ScrollPosition(Vec2::new(0.0, 240.0)));
     let next_scrolled = world
         .spawn((
-            ScreenUiScrollable { speed: 80.0 },
-            crate::ui::InitialScrollAnchor(crate::ui::ScrollAnchor::Bottom),
+            ScreenUiScrollable { speed: 80.0, axis: crate::ui::Axis::Vertical },
+            crate::ui::InitialScrollAnchor { anchor: crate::ui::ScrollAnchor::End, axis: crate::ui::Axis::Vertical },
             ScrollPosition::default(),
         ))
         .id();
@@ -250,7 +250,7 @@ fn timed_overlay_operation_completes_only_after_its_root_is_removed() {
 fn reactive_opacity_updates_in_place_without_structural_recomposition() {
     let screen = evaluate_ui_component_named_with_args(
         "memory://opacity.hks",
-        "global var alpha: Float = 0.25\ncanvas { text(\"Hello\").opacity(alpha) }",
+        "global var alpha: Float = 0.25\nbox { text(\"Hello\").opacity(alpha) }",
         UiContext::default(),
         &TextureCatalog::default(),
         &TermCatalog::default(),
@@ -414,7 +414,7 @@ struct MyParams {
     tint: (Float, Float, Float),
     mode: Int,
 }
-canvas {
+box {
     image("panel")
         .keyframes([.rect(0s, 0.0, 0.0, 200.0, 100.0, 1.0)])
         .shader("shaders/custom.wgsl", [], [.at(0s, 0.0, 0.0, 0.0, 0.0)])
@@ -427,7 +427,7 @@ struct MyParams {
     tint: (Float, Float, Float),
     mode: Int,
 }
-canvas {
+box {
     image("panel")
         .keyframes([.rect(0s, 0.0, 0.0, 200.0, 100.0, 1.0)])
         .shaderParam(MyParams.{ mode: 3, tint: (0.25, 0.5, 0.75), intensity: 1.5 })
@@ -541,7 +541,7 @@ fn ui_shader_param_rejects_invalid_types_and_nan_without_panicking() {
     let cases = [
         (
             "string",
-            r#"canvas {
+            r#"box {
                 image("panel")
                     .keyframes([.rect(0s, 0.0, 0.0, 100.0, 100.0, 1.0)])
                     .shader("shaders/custom.wgsl", [], [.at(0s, 0.0, 0.0, 0.0, 0.0)])
@@ -551,7 +551,7 @@ fn ui_shader_param_rejects_invalid_types_and_nan_without_panicking() {
         ),
         (
             "nan",
-            r#"canvas {
+            r#"box {
                 image("panel")
                     .keyframes([.rect(0s, 0.0, 0.0, 100.0, 100.0, 1.0)])
                     .shader("shaders/custom.wgsl", [], [.at(0s, 0.0, 0.0, 0.0, 0.0)])
@@ -561,7 +561,7 @@ fn ui_shader_param_rejects_invalid_types_and_nan_without_panicking() {
         ),
         (
             "non_image_node",
-            r#"canvas {
+            r#"box {
                 text("hello").shaderParam(1.0)
             }"#,
             "image node",
@@ -601,19 +601,19 @@ fn allow_overlay_matches_canonical_function_reference_and_legacy_path() {
     package
         .add_file(
             "ui/quickmenu.hks",
-            br#"global fn main() -> UiNode { canvas { text("MENU") }.overlayOrder(15) }"#,
+            br#"global fn main() -> UiNode { box { text("MENU") }.overlayOrder(15) }"#,
         )
         .expect("quickmenu fixture");
     package
         .add_file(
             "ui/other.hks",
-            br#"global fn main() -> UiNode { canvas { text("OTHER") }.overlayOrder(5) }"#,
+            br#"global fn main() -> UiNode { box { text("OTHER") }.overlayOrder(5) }"#,
         )
         .expect("other fixture");
     package
         .add_file(
             "ui/choice.hks",
-            br#"global fn main() -> UiNode { canvas { text("CHOICE") }.allowOverlay(@quickmenu.main) }"#,
+            br#"global fn main() -> UiNode { box { text("CHOICE") }.allowOverlay(@quickmenu.main) }"#,
         )
         .expect("choice fixture");
     let bytes = package
@@ -757,7 +757,7 @@ fn mid_choice_language_switch_recomposes_choice_options_and_choice_model_screens
 
     let code = compile_story_bytecode(
         "mid_choice.hks",
-        "choice(\"#id[q]去哪？\") {\n    option(\"#id[a]左边\") { log(\"l\") }\n    option(\"#id[b]右边\") { log(\"r\") }\n}\n",
+        "choice {\n    prompt(\"#id[q]去哪？\")\n    option(\"#id[a]左边\") { log(\"l\") }\n    option(\"#id[b]右边\") { log(\"r\") }\n}\n",
     )
     .unwrap();
     let mut story = StoryRuntime::new(code).unwrap();
@@ -771,7 +771,7 @@ fn mid_choice_language_switch_recomposes_choice_options_and_choice_model_screens
     context.update_models(&models);
     let choice_options_screen = evaluate_ui_component_named_with_args(
         "memory://choice_options_ui.hks",
-        r#"canvas { choiceOptions { index: Int, label: String -> button(index) { text(label) } } }"#,
+        r#"box { choiceOptions { index: Int, label: String -> button(index) { text(label) } } }"#,
         context.clone(),
         &TextureCatalog::default(),
         &TermCatalog::default(),
@@ -780,7 +780,7 @@ fn mid_choice_language_switch_recomposes_choice_options_and_choice_model_screens
     .expect("choiceOptions screen");
     let direct_choice_screen = evaluate_ui_component_named_with_args(
         "memory://direct_choice_ui.hks",
-        r#"canvas { column { text(choice.prompt); text(item(choice.options, 0)) } }"#,
+        r#"box { column { text(choice.prompt); text(item(choice.options, 0)) } }"#,
         context.clone(),
         &TextureCatalog::default(),
         &TermCatalog::default(),
@@ -789,7 +789,7 @@ fn mid_choice_language_switch_recomposes_choice_options_and_choice_model_screens
     .expect("direct choice.options screen");
     let loop_choice_screen = evaluate_ui_component_named_with_args(
         "memory://loop_choice_ui.hks",
-        r#"canvas {
+        r#"box {
             var i: Int = 0
             while i < count(choice.options) {
                 let label = item(choice.options, i)
@@ -899,7 +899,7 @@ fn mid_choice_language_switch_recomposes_choice_options_and_choice_model_screens
 fn modal_close_retains_handoff_until_replacement_show_screen_without_blank_frame_or_recapture() {
     let screen = evaluate_ui_component_named_with_args(
         "memory://gallery.hks",
-        "canvas { text(\"gallery\") }",
+        "box { text(\"gallery\") }",
         UiContext::default(),
         &TextureCatalog::default(),
         &TermCatalog::default(),
@@ -1113,7 +1113,7 @@ fn recomposed_sliders_spawn_at_current_value_without_zero_frame_flash() {
     let screen = evaluate_ui_component_named_with_args(
         "memory://sliders.hks",
         r#"
-        canvas {
+        box {
             slider(0.75, 0.0, 1.0).skin("panel", "panel", "panel")
             slider(6.0, 0.0, 12.0).vertical().skin(null, null, "panel")
             slider(0.4, 0.0, 1.0)
@@ -1189,7 +1189,7 @@ fn slider_drag_allows_live_structural_recomposition_and_preserves_drag_tracking(
         "memory://music_list.hks",
         r#"
         global var offset: Int = 0
-        canvas {
+        box {
             if offset == 0 { text("row0") }
             if offset == 1 { text("row1") }
             if offset == 2 { text("row2") }
@@ -1375,7 +1375,7 @@ fn slider_rebuild_during_fade_commits_once() {
         global var tab: Int = 0
         global var changed: Float = 0.0
         global var committed: Float = 0.0
-        canvas {
+        box {
             if tab == 0 { text("tab0") }
             if tab == 1 { text("tab1") }
             slider(0.25, 0.0, 1.0)
@@ -1653,7 +1653,7 @@ fn replacing_dragged_slider_with_distinct_same_site_slider_during_fade_cancels_d
                 .onChange { next: Float -> lastChanged = channel }
                 .onCommit { next: Float -> lastCommitted = channel }
         }
-        canvas {
+        box {
             if activeChannel == "bgm" {
                 channelSlider("bgm", 0.25)
             } else {
@@ -1919,7 +1919,7 @@ fn slider_drag_matching_follows_item_identity_on_reorder_and_clears_ambiguous_du
                 .onChange { next: Float -> lastChannel = channel }
                 .onCommit { next: Float -> lastChannel = channel }
         }
-        canvas {
+        box {
             if !reordered {
                 rowSlider("bgm", 0.2)
                 rowSlider("sfx", 0.6)
@@ -2021,7 +2021,7 @@ fn slider_drag_matching_follows_item_identity_on_reorder_and_clears_ambiguous_du
         fn anonSlider(v: Float) -> UiNode {
             slider(v, 0.0, 1.0).onChange { next: Float -> lastVal = next }
         }
-        canvas {
+        box {
             anonSlider(0.2)
             anonSlider(0.8)
         }
@@ -2145,17 +2145,17 @@ fn consecutive_ui_opens_separated_by_async_native_io_retain_handoff_until_replac
         pkg.add_file("startup.hks", startup_source).unwrap();
         pkg.add_file(
             "ui/first.hks",
-            br#"global fn main(close: Fn() -> Unit) -> UiNode { canvas { button { text("FIRST") }.onClick { close() } } }"#,
+            br#"global fn main(modal: Modal<Unit, Unit>) -> UiNode { box { button { text("FIRST") }.onClick { modal.closer.close(()) } } }"#,
         )
         .unwrap();
         pkg.add_file(
             "ui/second.hks",
-            br#"global fn main(close: Fn() -> Unit) -> UiNode { canvas { button { text("SECOND") }.onClick { close() } } }"#,
+            br#"global fn main(modal: Modal<Unit, Unit>) -> UiNode { box { button { text("SECOND") }.onClick { modal.closer.close(()) } } }"#,
         )
         .unwrap();
         pkg.add_file(
             "ui/dialogue.hks",
-            br#"global fn main() -> UiNode { canvas { text(dialogue.text) } }"#,
+            br#"global fn main() -> UiNode { box { text(dialogue.text) } }"#,
         )
         .unwrap();
         let built = pkg.build(PackOptions::default()).unwrap();
@@ -2188,10 +2188,10 @@ fn consecutive_ui_opens_separated_by_async_native_io_retain_handoff_until_replac
     // Case A: Consecutive `ui.open` calls separated by async `profile.write(...)`.
     let vfs = build_vfs(
         br#"
-        ui.set(.dialogue, @ui.dialogue.main)
-        ui.open(@ui.first.main)
+        ui.set(roles.dialogue, @ui.dialogue.main)
+        ui.open(@ui.first.main, ())
         profile.write("lang_chosen", true)
-        ui.open(@ui.second.main)
+        ui.open(@ui.second.main, ())
         "#,
     );
     let program = compile_story_program(&vfs, "hdp://handoff_test.hdp/startup.hks").unwrap();
@@ -2359,8 +2359,8 @@ fn consecutive_ui_opens_separated_by_async_native_io_retain_handoff_until_replac
     // `handoff_root` stays alive during `profile.write`, then retires as soon as dialogue wait is reached!
     let vfs_b = build_vfs(
         br#"
-        ui.set(.dialogue, @ui.dialogue.main)
-        ui.open(@ui.first.main)
+        ui.set(roles.dialogue, @ui.dialogue.main)
+        ui.open(@ui.first.main, ())
         profile.write("after_modal", true)
         "Reached real dialogue wait"
         "#,
@@ -2442,7 +2442,7 @@ fn recomposition_preserves_unrelated_sibling_keyframe_clocks_and_finished_entran
     };
     let screen = evaluate_ui_component_named_with_args(
         "memory://title.hks",
-        r#"canvas {
+        r#"box {
             text("Logo").keyframes([.rect(0s, 0.0, 0.0, 100.0, 100.0, 0.0), .rect(1s, 100.0, 0.0, 100.0, 100.0, 1.0)])
             text("Loop").keyframes([.rect(0s, 0.0, 0.0, 10.0, 10.0, 0.0), .rect(2s, 20.0, 0.0, 10.0, 10.0, 1.0)]).repeatKeyframes()
             if dialogue.visible { text("Hover").keyframes([.rect(0s, 0.0, 0.0, 10.0, 10.0, 0.0), .rect(1s, 0.0, 50.0, 10.0, 10.0, 1.0)]) }
@@ -2560,7 +2560,7 @@ fn image_button_and_slider_preserve_reactive_visibility_and_ignore_clicks_when_h
         "memory://visibility.hks",
         r#"global var shown: Bool = false
            global var clicked: Int = 0
-           canvas {
+           box {
                button { image("panel") }.visible(shown).onClick { clicked = clicked + 1 }
                slider(0.5, 0.0, 1.0).visible(shown).onChange { v: Float -> () }
            }"#,
@@ -2571,8 +2571,8 @@ fn image_button_and_slider_preserve_reactive_visibility_and_ignore_clicks_when_h
     )
     .expect("reactive visibility on image button and slider compiles");
 
-    assert_eq!(screen.children.len(), 2);
-    let crate::ui::ScreenNode::ImageButton(img_btn) = &screen.children[0] else {
+    assert_eq!(screen.root_children().len(), 2);
+    let crate::ui::ScreenNode::ImageButton(img_btn) = &screen.root_children()[0] else {
         panic!("expected collapsed ScreenNode::ImageButton");
     };
     assert!(img_btn.layout.hidden, "initial `shown == false` hides ImageButton");
@@ -2580,7 +2580,7 @@ fn image_button_and_slider_preserve_reactive_visibility_and_ignore_clicks_when_h
         img_btn.layout.reactive_visibility.is_some(),
         "collapsing `button {{ image(...) }}` must preserve `reactive_visibility`"
     );
-    let crate::ui::ScreenNode::Input(slider_spec) = &screen.children[1] else {
+    let crate::ui::ScreenNode::Input(slider_spec) = &screen.root_children()[1] else {
         panic!("expected ScreenNode::Input for slider");
     };
     assert!(slider_spec.layout.hidden, "initial `shown == false` hides slider");

@@ -2023,7 +2023,7 @@ mod tests {
     fn called_story_accepts_only_its_boundary_while_caller_tasks_finish() {
         use crate::script::{story::{ResponseDisposition, StoryRuntimeEvent}, capabilities::StoryEffect};
         let caller = "global let callerOp = delay().time(30s)\nstory.call(@callee)\ncallerOp.await()\nlog(\"caller resumed\")";
-        let callee = "ui.open(@ui.callee.main)";
+        let callee = "ui.open(@ui.callee.main, ())";
         let mut package = hiraku_hdp::PackageBuilder::new();
         package.add_file("caller.hks", caller.as_bytes()).unwrap();
         package.add_file("callee.hks", callee.as_bytes()).unwrap();
@@ -2058,7 +2058,7 @@ mod tests {
         assert!(runtime.story().unwrap().call_paths().is_empty());
         runtime.fail("failed caller".into());
         let code = crate::script::story::compile_story_fixture(
-            "new.hks", "ui.open(@ui.fresh.main)",
+            "new.hks", "ui.open(@ui.fresh.main, ())",
             &[("ui/fresh.hks", crate::script::story::UNIT_UI_FIXTURE)],
         ).unwrap();
         runtime.start_story(StoryRuntime::new(code).unwrap());

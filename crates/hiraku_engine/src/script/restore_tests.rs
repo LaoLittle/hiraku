@@ -204,11 +204,11 @@ fn mounted_restore_seeds_before_teardown_but_never_duplicates_an_active_initial_
     let code = compile_story_fixture(
         "memory://mounted_restore.hks",
         r#"
-            let mounted = ui.mount(@ui.notice.main)
+            let mounted = ui.mount(@ui.notice.main, ())
             mounted.await()
             mounted.unmount().time(0.000000001s).await()
         "#,
-        &[("ui/notice.hks", "global fn main() -> UiNode { canvas {} }")],
+        &[("ui/notice.hks", "global fn main(p: Unit) -> UiNode { box {} }")],
     )
     .unwrap();
     for ready in [false, true] {

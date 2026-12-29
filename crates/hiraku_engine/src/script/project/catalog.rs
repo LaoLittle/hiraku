@@ -367,6 +367,7 @@ impl ProjectCatalog {
         // `story.goto(@...)` inside UI `.onClick` callbacks resolves cleanly.
         let selected = self.story.ui_sources_for(&self.sources, &entry_path)?;
         let mut sources = vec![
+            crate::script::stdlib::ui_types_source(crate::authoring::ScriptDomain::Ui),
             crate::script::ui_vm::ui_stdlib_source(),
             crate::script::stdlib::profile_source(crate::authoring::ScriptDomain::Ui),
         ];

@@ -125,10 +125,12 @@ const STAGE_Z_SPRITE: f32 = 10.0;
 const STAGE_Z_OVERLAY: f32 = 30.0;
 const SCREEN_READY_FRAMES: u8 = 0;
 const SCREEN_ACTIVE_Z: i32 = 100;
-const SCREEN_MODAL_ACTIVE_Z: i32 = 120;
-const SCREEN_MODAL_PENDING_Z: i32 = 119;
-const SCREEN_MODAL_STALE_Z: i32 = 118;
-const SCREEN_MODAL_STRIDE: i32 = 100;
+const SCREEN_OVERLAY_ORDER_MIN: i32 = -1000;
+const SCREEN_OVERLAY_ORDER_MAX: i32 = 1000;
+const SCREEN_MODAL_ACTIVE_Z: i32 = 10_000;
+const SCREEN_MODAL_PENDING_Z: i32 = 9_999;
+const SCREEN_MODAL_STALE_Z: i32 = 9_998;
+const SCREEN_MODAL_STRIDE: i32 = 10_000;
 
 const BUTTON_NORMAL: Color = Color::srgb(0.13, 0.15, 0.19);
 const BUTTON_HOVERED: Color = Color::srgb(0.22, 0.26, 0.32);
@@ -143,9 +145,7 @@ pub(crate) struct UiFonts {
 #[derive(Resource, Clone)]
 pub(crate) struct UiStyle {
     pub(crate) line_size: f32,
-    pub(crate) speaker_color: Color,
     pub(crate) line_color: Color,
-    pub(crate) choice_panel_bg: Color,
     pub(crate) choice_button_bg: Color,
     pub(crate) choice_button_hovered: Color,
     pub(crate) choice_button_pressed: Color,
@@ -157,9 +157,7 @@ impl Default for UiStyle {
     fn default() -> Self {
         Self {
             line_size: 34.0,
-            speaker_color: Color::srgb(1.0, 0.9, 0.72),
             line_color: Color::WHITE,
-            choice_panel_bg: Color::BLACK.with_alpha(0.72),
             choice_button_bg: BUTTON_NORMAL,
             choice_button_hovered: BUTTON_HOVERED,
             choice_button_pressed: BUTTON_PRESSED,
@@ -381,16 +379,6 @@ fn find_component_ancestor<T: bevy::ecs::query::QueryData, F: bevy::ecs::query::
 
 fn adjusted_volume(current: f32, delta: f32) -> f32 {
     (current + delta).clamp(0.0, 1.0)
-}
-
-fn align_items_from_align(value: f32) -> AlignItems {
-    if value <= 0.25 {
-        AlignItems::FlexStart
-    } else if value >= 0.75 {
-        AlignItems::FlexEnd
-    } else {
-        AlignItems::Center
-    }
 }
 
 fn ui_text_font(ui_fonts: &UiFonts, font_size: f32) -> TextFont {

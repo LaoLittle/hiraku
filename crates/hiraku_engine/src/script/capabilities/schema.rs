@@ -1,6 +1,6 @@
 //! Registration, compilation, and immutable native host schema.
 use crate::script::animation::register_animation_api;
-use crate::script::capabilities::ui_roles::{UiRole, UiRoleCodec};
+use crate::script::capabilities::ui_roles::UiRoleCodec;
 use crate::script::capabilities::{
     CameraProjection, CameraScope, StoryHostContext, actor_patch, async_capability_placeholder,
     clock, geometry, movie, native_api, post_process, profile_api, random_api, scene_visuals,
@@ -8,7 +8,7 @@ use crate::script::capabilities::{
 };
 use crate::script::navigation::NavigationResetValue;
 use crate::storage::UserSettings;
-use hiraku_script::native::{HksScriptType, NativeRegistry};
+use hiraku_script::native::NativeRegistry;
 use hiraku_script::{
     BuiltinId, BuiltinManifest, Bytecode, RenderOptions, ScriptType, SourceMap, Value,
     parse_program, render_diagnostics,
@@ -325,150 +325,58 @@ fn story_registry() -> NativeRegistry<StoryHostContext> {
     let mut registry = registry();
     random_api::register_hks(&mut registry).expect("random API registration");
     profile_api::register_hks(&mut registry).expect("profile API must register once");
-    ui_roles::register(&mut registry);
     let ui_node = ScriptType::Named(registry.define_type("UiNode"));
+    ui_roles::register(&mut registry, ui_node.clone());
     scoped_api::register(&mut registry, ui_node.clone());
     ui_api::register_hks(&mut registry)
         .expect("story UI API registration must be internally consistent");
     ui_overlay::register(&mut registry, ui_node.clone());
-    let role = UiRole::hks_script_type(&mut registry);
     let open_id = hiraku_script::native::stable_builtin_id("ui.open");
-    let open_r_sym = registry.define_type("__ui_open_R");
+    let open_role_id = hiraku_script::native::stable_builtin_id("ui.openRole");
     let open_p_sym = registry.define_type("__ui_open_P");
-    let open_r = ScriptType::TypeParameter(open_r_sym);
+    let open_r_sym = registry.define_type("__ui_open_R");
     let open_p = ScriptType::TypeParameter(open_p_sym);
-    // Overload 1: ui.open<R>(component: Fn(Fn(R) -> Unit) -> UiNode) -> R
+    let open_r = ScriptType::TypeParameter(open_r_sym);
+    let modal_pr = ui_roles::modal_script_type(&mut registry, open_p.clone(), open_r.clone());
+    let modal_fn = ScriptType::Callable {
+        receiver: None,
+        parameters: vec![modal_pr],
+        result: Box::new(ui_node),
+    };
+    let modal_role = ui_roles::role_script_type(&mut registry, modal_fn.clone());
+    let data_bounds = vec![
+        (open_p_sym, "Serialize".into()),
+        (open_p_sym, "Deserialize".into()),
+        (open_r_sym, "Serialize".into()),
+        (open_r_sym, "Deserialize".into()),
+    ];
+    // Single signature: ui.open<P: Data, R: Data>(component: (Modal<P, R>) -> UiNode, props: P) -> R
     registry
         .set_signature(
             open_id,
             hiraku_script::FunctionSignature {
                 receiver: None,
-                parameters: vec![ScriptType::Callable {
-                    receiver: None,
-                    parameters: vec![ScriptType::Callable {
-                        receiver: None,
-                        parameters: vec![open_r.clone()],
-                        result: Box::new(ScriptType::Unit),
-                    }],
-                    result: Box::new(ui_node.clone()),
-                }],
+                parameters: vec![modal_fn, open_p.clone()],
                 variadic: None,
                 result: open_r.clone(),
-                auto_bounds: Vec::new(),
+                auto_bounds: data_bounds.clone(),
             },
         )
-        .expect("ui.open primary signature");
-    // Overload 2: ui.open(component: Fn(Fn() -> Unit) -> UiNode) -> Unit
+        .expect("ui.open signature");
+    // Single signature: ui.openRole<P: Data, R: Data>(role: Role<(Modal<P, R>) -> UiNode>, props: P) -> R
     registry
-        .add_overload(
-            open_id,
+        .set_signature(
+            open_role_id,
             hiraku_script::FunctionSignature {
                 receiver: None,
-                parameters: vec![ScriptType::Callable {
-                    receiver: None,
-                    parameters: vec![ScriptType::Callable {
-                        receiver: None,
-                        parameters: Vec::new(),
-                        result: Box::new(ScriptType::Unit),
-                    }],
-                    result: Box::new(ui_node.clone()),
-                }],
-                variadic: None,
-                result: ScriptType::Unit,
-                auto_bounds: Vec::new(),
-            },
-        )
-        .expect("ui.open unit-close overload");
-    // Overload 3: ui.open<P: Serialize + Deserialize, R>(component: Fn(P, Fn(R) -> Unit) -> UiNode, props: P) -> R
-    registry
-        .add_overload(
-            open_id,
-            hiraku_script::FunctionSignature {
-                receiver: None,
-                parameters: vec![
-                    ScriptType::Callable {
-                        receiver: None,
-                        parameters: vec![
-                            open_p.clone(),
-                            ScriptType::Callable {
-                                receiver: None,
-                                parameters: vec![open_r.clone()],
-                                result: Box::new(ScriptType::Unit),
-                            },
-                        ],
-                        result: Box::new(ui_node.clone()),
-                    },
-                    open_p.clone(),
-                ],
+                parameters: vec![modal_role, open_p],
                 variadic: None,
                 result: open_r,
-                auto_bounds: vec![
-                    (open_p_sym, "Serialize".into()),
-                    (open_p_sym, "Deserialize".into()),
-                ],
+                auto_bounds: data_bounds,
             },
         )
-        .expect("ui.open props+result overload");
-    // Overload 4: ui.open<P: Serialize + Deserialize>(component: Fn(P, Fn() -> Unit) -> UiNode, props: P) -> Unit
-    registry
-        .add_overload(
-            open_id,
-            hiraku_script::FunctionSignature {
-                receiver: None,
-                parameters: vec![
-                    ScriptType::Callable {
-                        receiver: None,
-                        parameters: vec![
-                            open_p.clone(),
-                            ScriptType::Callable {
-                                receiver: None,
-                                parameters: Vec::new(),
-                                result: Box::new(ScriptType::Unit),
-                            },
-                        ],
-                        result: Box::new(ui_node),
-                    },
-                    open_p.clone(),
-                ],
-                variadic: None,
-                result: ScriptType::Unit,
-                auto_bounds: vec![
-                    (open_p_sym, "Serialize".into()),
-                    (open_p_sym, "Deserialize".into()),
-                ],
-            },
-        )
-        .expect("ui.open props+unit-close overload");
-    // Overload 5: ui.open(role: UiRole) -> Unit
-    registry
-        .add_overload(
-            open_id,
-            hiraku_script::FunctionSignature {
-                receiver: None,
-                parameters: vec![role.clone()],
-                variadic: None,
-                result: ScriptType::Unit,
-                auto_bounds: Vec::new(),
-            },
-        )
-        .expect("ui.open role overload");
-    // Overload 6: ui.open<P: Serialize + Deserialize>(role: UiRole, props: P) -> Unit
-    registry
-        .add_overload(
-            open_id,
-            hiraku_script::FunctionSignature {
-                receiver: None,
-                parameters: vec![role, open_p],
-                variadic: None,
-                result: ScriptType::Unit,
-                auto_bounds: vec![
-                    (open_p_sym, "Serialize".into()),
-                    (open_p_sym, "Deserialize".into()),
-                ],
-            },
-        )
-        .expect("ui.open role+props overload");
-    registry.removed_function("ui.open_any", "use ui.open(@ui.module.fn) or ui.open(@ui.module.fn, props)")
+        .expect("ui.openRole signature");
+    registry.removed_function("ui.open_any", "use ui.open(@ui.module.fn, props) or ui.openRole(roles.settings, ())")
         .expect("removed raw UI diagnostic");
     for (old, help) in [
         ("clearText", "use printer.clear()"),
@@ -550,6 +458,10 @@ fn story_registry() -> NativeRegistry<StoryHostContext> {
         hiraku_script::NativeParamAuthoringMeta::from_rust_ident("component")
             .with_display_label("Component")
     };
+    let open_role_param = || {
+        hiraku_script::NativeParamAuthoringMeta::from_rust_ident("role")
+            .with_display_label("Role")
+    };
     let open_props = || {
         hiraku_script::NativeParamAuthoringMeta::from_rust_ident("props")
             .with_display_label("Props")
@@ -560,16 +472,18 @@ fn story_registry() -> NativeRegistry<StoryHostContext> {
             hiraku_script::NativeAuthoringMeta::new()
                 .with_display_label("Open Modal UI")
                 .with_category("ui")
-                .with_parameters(vec![open_comp()])
-                .with_overload_parameters(vec![
-                    vec![open_comp()],
-                    vec![open_comp(), open_props()],
-                    vec![open_comp(), open_props()],
-                    vec![open_comp()],
-                    vec![open_comp(), open_props()],
-                ]),
+                .with_parameters(vec![open_comp(), open_props()]),
         )
         .expect("ui.open authoring metadata");
+    registry
+        .set_authoring_metadata(
+            open_role_id,
+            hiraku_script::NativeAuthoringMeta::new()
+                .with_display_label("Open Modal UI Role")
+                .with_category("ui")
+                .with_parameters(vec![open_role_param(), open_props()]),
+        )
+        .expect("ui.openRole authoring metadata");
     let builder_type = registry.define_type("ChoiceBuilder");
     let choice_builder_lambda = ScriptType::Callable {
         receiver: Some(Box::new(ScriptType::Named(builder_type))),
@@ -588,7 +502,7 @@ fn story_registry() -> NativeRegistry<StoryHostContext> {
             choice,
             hiraku_script::FunctionSignature {
                 receiver: None,
-                parameters: vec![choice_builder_lambda.clone()],
+                parameters: vec![choice_builder_lambda],
                 variadic: None,
                 result: ScriptType::Int,
                 auto_bounds: Vec::new(),
@@ -610,24 +524,43 @@ fn story_registry() -> NativeRegistry<StoryHostContext> {
                 .with_parameters(vec![choice_body_param()]),
         )
         .expect("choice authoring metadata");
+    let choice_prompt = registry
+        .register_selector_raw_fn(
+            "ChoiceBuilder",
+            "prompt",
+            hiraku_script::NativeEffect::Control,
+            async_capability_placeholder,
+        )
+        .expect("built-in `ChoiceBuilder.prompt` registration must be unique");
     registry
-        .add_overload_with_params(
-            choice,
+        .set_signature(
+            choice_prompt,
             hiraku_script::FunctionSignature {
-                receiver: None,
-                parameters: vec![ScriptType::TextTemplate, choice_builder_lambda],
+                receiver: Some(ScriptType::Named(builder_type)),
+                parameters: vec![ScriptType::TextTemplate],
                 variadic: None,
-                result: ScriptType::Int,
+                result: ScriptType::Unit,
                 auto_bounds: Vec::new(),
             },
-            vec![
-                hiraku_script::NativeParamAuthoringMeta::from_rust_ident("prompt")
-                    .with_display_label("Prompt")
-                    .with_subtype("markupText"),
-                choice_body_param(),
-            ],
         )
-        .expect("choice(prompt) { ... } overload must register cleanly");
+        .expect("ChoiceBuilder.prompt signature");
+    registry
+        .set_authoring_metadata(
+            choice_prompt,
+            hiraku_script::NativeAuthoringMeta::new()
+                .with_display_label("Prompt")
+                .with_fluent(hiraku_script::NativeFluentMeta {
+                    group: Some("Choice".into()),
+                    repeatable: false,
+                    order: Some(5),
+                })
+                .with_parameters(vec![
+                    hiraku_script::NativeParamAuthoringMeta::from_rust_ident("text")
+                        .with_display_label("Prompt")
+                        .with_subtype("markupText"),
+                ]),
+        )
+        .expect("ChoiceBuilder.prompt authoring metadata");
     let option = registry
         .register_selector_raw_fn(
             "ChoiceBuilder",
@@ -715,8 +648,10 @@ pub(crate) struct StoryControlBuiltins {
     pub(crate) sequence: BuiltinId,
     pub(crate) parallel: BuiltinId,
     pub(crate) choice: BuiltinId,
+    pub(crate) choice_prompt: BuiltinId,
     pub(crate) option: BuiltinId,
     pub(crate) open_ui: BuiltinId,
+    pub(crate) open_ui_role: BuiltinId,
     pub(crate) mount_ui: BuiltinId,
     pub(crate) set_ui: BuiltinId,
     pub(crate) with_input: BuiltinId,
@@ -749,12 +684,18 @@ impl StoryControlBuiltins {
             choice: manifest
                 .resolve("choice")
                 .expect("choice builtin is registered"),
+            choice_prompt: manifest
+                .resolve_selector("ChoiceBuilder", "prompt")
+                .expect("ChoiceBuilder.prompt builtin is registered"),
             option: manifest
                 .resolve_selector("ChoiceBuilder", "option")
                 .expect("ChoiceBuilder.option builtin is registered"),
             open_ui: manifest
                 .resolve_selector("ui", "open")
                 .expect("ui.open builtin is registered"),
+            open_ui_role: manifest
+                .resolve_selector("ui", "openRole")
+                .expect("ui.openRole builtin is registered"),
             mount_ui: manifest
                 .resolve_selector("ui", "mount")
                 .expect("UI mount is registered"),

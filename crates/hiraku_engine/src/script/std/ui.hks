@@ -3,22 +3,18 @@
 //! Projects build and replace UI components using these public wrappers without
 //! depending on internal engine primitives.
 
-/// Creates a full-screen declarative UI root container with default panel and overlay styling.
-@:label("Screen")
-@:group("Containers")
-@:role(.contentBuilder)
-global fn screen(content: () -> Unit) -> UiNode {
-    __uiScreen(content)
-}
+/// A UI dimension: bare `Int`/`Float` is interpreted as `Length.px(value)`.
+global type Dim = Int | Float | Length
 
-/// Creates a transparent, unpanelled full-root layout suitable for HUDs and overlays.
-@:label("Canvas")
-@:group("Containers")
+/// A static or reactive UI dimension: either a `Dim` or a zero-argument getter `() -> Dim`.
+global type LiveDim = Dim | (() -> Dim)
+
+/// Arranges child UI nodes in an overlapping 1x1 2D stack container.
+@:label("Box")
+@:group("Layout")
 @:role(.contentBuilder)
-global fn canvas(content: () -> Unit) -> UiNode {
-    __uiScreen(content)
-        .panel(false)
-        .overlay(0.0, 0.0, 0.0, 0.0)
+global fn box(content: () -> Unit) -> UiNode {
+    __uiBox(content)
 }
 
 /// Arranges child UI nodes vertically in a column.
@@ -37,12 +33,35 @@ global fn row(content: () -> Unit) -> UiNode {
     __uiRow(content)
 }
 
-/// Wraps child UI nodes in a vertically scrollable container.
-@:label("Scrollable")
+/// Arranges child UI nodes in a uniform `columns`-column grid.
+@:label("Grid")
 @:group("Layout")
 @:role(.contentBuilder)
-global fn scrollable(content: () -> Unit) -> UiNode {
-    __uiScrollable(content)
+global fn grid(columns: Int, content: () -> Unit) -> UiNode {
+    __uiGrid(columns, content)
+}
+
+/// Wraps child UI nodes in a clipped scrollable viewport along `axis`.
+@:label("Scroll")
+@:group("Layout")
+@:role(.contentBuilder)
+global fn scroll(axis: Axis = .vertical, content: () -> Unit) -> UiNode {
+    __uiScroll(axis, content)
+}
+
+/// Inserts flexible (no argument) or fixed pixel empty space inside a `row` or `column`.
+@:label("Spacer")
+@:group("Layout")
+global fn spacer(size: Float? = null) -> UiNode {
+    __uiSpacer(size)
+}
+
+/// Creates a clickable button wrapping a single content subtree.
+@:label("Button")
+@:group("Widgets")
+@:role(.contentBuilder)
+global fn button(value: Any? = null, content: () -> Unit) -> UiNode {
+    __uiButton(value, content)
 }
 
 /// Displays an image asset or texture identifier at `path`.
@@ -58,13 +77,6 @@ global fn image(path: String) -> UiNode {
 @:group("Widgets")
 global fn term(id: String) -> UiNode {
     __uiTerm(id)
-}
-
-/// Inserts flexible empty space inside a `row` or `column` layout.
-@:label("Spacer")
-@:group("Layout")
-global fn spacer() -> UiNode {
-    __uiSpacer()
 }
 
 // Host-provided modal close wrappers passed into modal UI component functions.

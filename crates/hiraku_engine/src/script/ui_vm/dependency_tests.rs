@@ -10,35 +10,35 @@ fn mount(source: &str) -> ScreenSpec {
 
 #[test]
 fn mount_state_remains_private_when_sources_change() {
-    let source = "global var name = \"alice\"; canvas { textInput(name).onChange { value: String -> name = value } }";
+    let source = "global var name = \"alice\"; box { textInput(name).onChange { value: String -> name = value } }";
     let first = mount(source);
     let second = mount(source);
     let left = first.composition.as_ref().unwrap();
-    let ScreenNode::Input(input) = &first.children[0] else { panic!("input") };
+    let ScreenNode::Input(input) = &first.root_children()[0] else { panic!("input") };
     let (_, local) = evaluate_ui_callback_with_args(
         input.on_change.as_ref().unwrap(), &BTreeMap::new(), &crate::ui::UiModels::default(),
         vec![Value::String("bob".into())],
     ).unwrap();
     let updated = left.render(&local, &TextureCatalog::default(), &TermCatalog::default()).unwrap();
-    let ScreenNode::Input(updated) = &updated.children[0] else { panic!("updated input") };
+    let ScreenNode::Input(updated) = &updated.root_children()[0] else { panic!("updated input") };
     assert_eq!(updated.value, StoredValue::String("bob".into()));
-    let ScreenNode::Input(untouched) = &second.children[0] else { panic!("second input") };
+    let ScreenNode::Input(untouched) = &second.root_children()[0] else { panic!("second input") };
     assert_eq!(untouched.value, StoredValue::String("alice".into()));
     let third = mount(source);
-    let ScreenNode::Input(fresh) = &third.children[0] else { panic!("fresh input") };
+    let ScreenNode::Input(fresh) = &third.root_children()[0] else { panic!("fresh input") };
     assert_eq!(fresh.value, StoredValue::String("alice".into()));
     let changed = mount(&source.replace("alice", "carol"));
-    let ScreenNode::Input(changed) = &changed.children[0] else { panic!("changed input") };
+    let ScreenNode::Input(changed) = &changed.root_children()[0] else { panic!("changed input") };
     assert_eq!(changed.value, StoredValue::String("carol".into()));
 }
 
 #[test]
 fn font_query_only_exposes_families_from_the_captured_renderer() {
-    let screen = mount(r#"        canvas {
+    let screen = mount(r#"        box {
             let families = fonts.fixedPitchFamilies("preview")
             if count(families) > 0 { text("preview").fontFamily(item(families, 0)) }
         }"#);
-    assert!(screen.children.is_empty());
+    assert!(screen.root_children().is_empty());
     let composition = screen.composition.unwrap();
     let mut models = crate::ui::UiModels::default();
     const FAMILY: &str = "Printer's \"Mono\"";
@@ -48,7 +48,7 @@ fn font_query_only_exposes_families_from_the_captured_renderer() {
     let composition = composition.with_models(&models);
     assert!(!composition.models_changed(&models));
     let rendered = composition.render(&Default::default(), &TextureCatalog::default(), &TermCatalog::default()).unwrap();
-    assert!(matches!(&rendered.children[..], [ScreenNode::Text(text)] if text.layout.font_family.as_deref() == Some(FAMILY)));
+    assert!(matches!(rendered.root_children(), [ScreenNode::Text(text)] if text.layout.font_family.as_deref() == Some(FAMILY)));
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -69,7 +69,7 @@ fn rendered_profile_subscriptions_follow_values_and_branch_keys() {
         return;
     }
     use crate::storage::profile;
-    let mut current = mount(r#"        canvas {
+    let mut current = mount(r#"        box {
             if profile.read("alternate") ?: default() {
                 if (profile.read<Int>("count") ?: default()) > 0 { text("Counted") }
             } else {
@@ -102,7 +102,7 @@ fn rendered_profile_subscriptions_follow_values_and_branch_keys() {
     publish("count", Value::Int(0), true);
 
     let initial = mount(r#"        global var alternate = false
-        canvas { if alternate { if (profile.read<Int>("visible") ?: default()) > 0 { text("Counted") } } }
+        box { if alternate { if (profile.read<Int>("visible") ?: default()) > 0 { text("Counted") } } }
     "#).composition.unwrap();
     let local = BTreeMap::from([("cache.alternate".into(), Value::Bool(true))]);
     let attempted = std::sync::Arc::new(initial.with_models(&models));
@@ -140,12 +140,12 @@ fn entries_select_only_their_dependencies_and_reuse_preparation() {
     std::fs::create_dir_all(&ui_dir).unwrap();
     std::fs::write(
         ui_dir.join("shared_menu.hks"),
-        "let labels = @labels\nglobal fn menu() -> UiNode { canvas { text(labels.label()) } }",
+        "let labels = @labels\nglobal fn menu() -> UiNode { box { text(labels.label()) } }",
     )
     .unwrap();
     std::fs::write(
         ui_dir.join("shared_title.hks"),
-        "global fn title() -> UiNode { canvas { text(\"title\") } }",
+        "global fn title() -> UiNode { box { text(\"title\") } }",
     )
     .unwrap();
     std::fs::write(
@@ -182,7 +182,7 @@ fn pure_state_ui_recomposes_in_frame_while_profile_reading_ui_uses_the_io_path()
     // The profile branches below are never taken, so no test touches storage.
     let pure = mount(r#"        global var count = 0
         global var label = "a"
-        canvas {
+        box {
             text(label)
             if count > 0 { text("counted") }
             button { text("Add") }.onClick { count = count + 1; label = "b" }
@@ -193,12 +193,12 @@ fn pure_state_ui_recomposes_in_frame_while_profile_reading_ui_uses_the_io_path()
         .expect("pure recomposition renders in-frame");
 
     let callbacks_only = mount(r#"        global var count = 0
-        canvas {
+        box {
             button { text("save") }.onClick { profile.write("count", count); count = profile.read<Int>("count") ?: 0 }
         }"#).composition.unwrap();
     assert!(!callbacks_only.requires_io(), "handler-only storage access must not gate recomposition");
 
     let reading = mount(r#"        global var show = false
-        canvas { if show { text(profile.read("language") ?: "en") } }"#).composition.unwrap();
+        box { if show { text(profile.read("language") ?: "en") } }"#).composition.unwrap();
     assert!(reading.requires_io(), "composition-time profile reads keep the I/O path");
 }

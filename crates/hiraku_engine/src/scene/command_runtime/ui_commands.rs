@@ -2,7 +2,7 @@ use crate::scene::command_runtime::{OverlayUiState, SceneSharedState, ScreenUiSt
 #[cfg(test)]
 use crate::scene::command_runtime::{BTreeMap, PendingScriptCommands, ScriptResponseMessage};
 use bevy::prelude::*;
-use crate::{script::story::UiCommand, scene::{screen_ui::{spawn_screen_ui_with_cache, screen_images_ready}, SCREEN_MODAL_ACTIVE_Z, SCREEN_MODAL_PENDING_Z, SCREEN_MODAL_STRIDE, SCREEN_READY_FRAMES, SCREEN_ACTIVE_Z}};
+use crate::{script::story::UiCommand, scene::{screen_ui::{spawn_screen_ui_with_cache, screen_images_ready}, SCREEN_MODAL_ACTIVE_Z, SCREEN_MODAL_PENDING_Z, SCREEN_MODAL_STRIDE, SCREEN_OVERLAY_ORDER_MAX, SCREEN_OVERLAY_ORDER_MIN, SCREEN_READY_FRAMES, SCREEN_ACTIVE_Z}};
 
 pub(super) fn cancel_ui_overlay(
     world: &mut World,
@@ -207,9 +207,10 @@ pub(in crate::scene) fn dispatch_ui_command(
                 false,
             );
             let order = screen.effective_overlay_order(printer);
+            let clamped = order.clamp(SCREEN_OVERLAY_ORDER_MIN, SCREEN_OVERLAY_ORDER_MAX);
             commands.entity(spawned.root).insert((
                 Visibility::Inherited,
-                GlobalZIndex(SCREEN_ACTIVE_Z.saturating_add(order)),
+                GlobalZIndex(SCREEN_ACTIVE_Z.saturating_add(clamped)),
                 crate::scene::screen_ui::OverlayOrder(order),
                 crate::render::ui_quad::UiImageAssets(spawned.image_handles),
             ));
@@ -247,7 +248,7 @@ mod tests {
     #[test]
     fn script_ui_opens_preserve_the_selected_playback_mode() {
         let screen = crate::script::ui::evaluate_ui_component_named_with_args(
-            "memory://notice.hks", "canvas { text(\"notice\") }",
+            "memory://notice.hks", "box { text(\"notice\") }",
             Default::default(), &Default::default(), &Default::default(),
             &[crate::state::StoredValue::Map(BTreeMap::new())],
         ).unwrap();
@@ -483,9 +484,7 @@ mod tests {
         });
         world.insert_resource(crate::scene::UiStyle {
             line_size: 28.0,
-            speaker_color: Color::WHITE,
             line_color: Color::WHITE,
-            choice_panel_bg: Color::BLACK,
             choice_button_bg: Color::BLACK,
             choice_button_hovered: Color::BLACK,
             choice_button_pressed: Color::BLACK,
@@ -505,9 +504,9 @@ mod tests {
             .expect("valid ui screen")
         };
 
-        let quickmenu = eval("canvas { text(\"quickmenu\") }");
-        let dialogue = eval("canvas { text(\"dialogue\") }");
-        let explicit_under = eval("canvas { text(\"under\") }.overlayOrder(-2)");
+        let quickmenu = eval("box { text(\"quickmenu\") }");
+        let dialogue = eval("box { text(\"dialogue\") }");
+        let explicit_under = eval("box { text(\"under\") }.overlayOrder(-2)");
 
         assert_eq!(quickmenu.effective_overlay_order(false), crate::ui::DEFAULT_MOUNTED_OVERLAY_ORDER);
         assert_eq!(dialogue.effective_overlay_order(true), crate::ui::DEFAULT_DIALOGUE_OVERLAY_ORDER);

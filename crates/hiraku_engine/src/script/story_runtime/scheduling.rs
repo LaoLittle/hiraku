@@ -636,14 +636,7 @@ impl StoryRuntime {
                                 return Ok(Some(event));
                             }
                         }
-                        StoryCallOutcome::Control(StoryControl::BeginChoice {
-                            prompt,
-                            prompt_is_template,
-                            closure,
-                        }) => {
-                            let prompt_text = prompt_is_template
-                                .then(|| self.execution.last_text_record_for(&prompt))
-                                .flatten();
+                        StoryCallOutcome::Control(StoryControl::BeginChoice { closure }) => {
                             let builder_handle = Value::Handle {
                                 type_id: CHOICE_BUILDER_HANDLE_TYPE,
                                 id: self.execution.next_execution_handle(),
@@ -657,8 +650,9 @@ impl StoryRuntime {
                                 caller: ExecutionId::MAIN,
                                 state: ChoiceBuildState::Collecting {
                                     builder_task,
-                                    prompt,
-                                    prompt_text,
+                                    prompt: String::new(),
+                                    prompt_text: None,
+                                    prompt_set: false,
                                     options: Vec::new(),
                                     pending_options: std::collections::BTreeMap::new(),
                                     next_pending_option: 0,
@@ -708,7 +702,8 @@ impl StoryRuntime {
                             )?;
                         }
                         StoryCallOutcome::Control(
-                            control @ (StoryControl::BeginChoiceOption { .. }
+                            control @ (StoryControl::SetChoicePrompt { .. }
+                            | StoryControl::BeginChoiceOption { .. }
                             | StoryControl::CommitChoiceOption { .. }
                             | StoryControl::SetChoiceParameters { .. }
                             | StoryControl::EnableChoiceOption { .. }

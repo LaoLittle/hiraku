@@ -38,14 +38,27 @@ fn mount(app: &mut App, screen: &ScreenSpec) -> Entity {
 
 #[test]
 fn transient_geometry_failure_recovers_on_the_next_dependency_change() {
-    let screen = evaluate("global var width: Float = 20; canvas { column {}.size(.abs(width, 30)) }");
-    let ScreenNode::Column(column) = &screen.children[0] else { panic!("column") };
+    let screen = evaluate("global var width: Float = 20; box { column {}.size(width, 30) }");
+    let ScreenNode::Column(column) = &screen.root_children()[0] else { panic!("column") };
     let mut app = App::new();
     app.init_resource::<UiModels>().add_systems(Update, update_ui_geometry);
     let root = app.world_mut().spawn(crate::scene::widgets::UiLocalState(screen.composition.as_ref().unwrap().globals.clone())).id();
     let entity = app.world_mut().spawn((
         ChildOf(root), Node::default(),
-        UiReactiveGeometry { properties: vec![(true, *column.layout.reactive_size.clone().unwrap(), u64::MAX)], preserve_width: false },
+        UiReactiveGeometry {
+            base_node: Node::default(),
+            layout: column.layout.clone(),
+            parent_ctx: Default::default(),
+            is_authored_root: false,
+            scroll_viewport: None,
+            placement_visual: None,
+            text_leaf: None,
+            slots: vec![(
+                crate::scene::screen_ui::bindings::ReactiveGeoSlot::Width,
+                *column.layout.reactive_width.clone().unwrap(),
+                u64::MAX,
+            )],
+        },
     )).id();
     app.update();
     assert_eq!(app.world().get::<Node>(entity).unwrap().width, px(20));
@@ -59,15 +72,16 @@ fn transient_geometry_failure_recovers_on_the_next_dependency_change() {
 
 #[test]
 fn generic_button_states_and_root_modifiers_reach_the_mounted_ui() {
-    let screen = evaluate("canvas { button { row { text(\"idle\") } }.hovered { column { text(\"hover\") } }.pressed { text(\"down\") } }.padding(9).gap(7).size(.abs(640, 480)).at(.abs(12, 16))");
+    let screen = evaluate("column { button { row { text(\"idle\") } }.hovered { column { text(\"hover\") } }.pressed { text(\"down\") } }.padding(9).gap(7).size(640, 480).position(12, 16)");
     let mut app = app();
     app.add_systems(Update, handle_screen_buttons);
     let root = mount(&mut app, &screen);
-    let content = app.world().get::<Children>(root).unwrap()[0];
+    let viewport = app.world().get::<Children>(root).unwrap()[0];
+    let content = app.world().get::<Children>(viewport).unwrap()[0];
     let layout = app.world().get::<Node>(content).unwrap();
     assert_eq!((layout.width, layout.height, layout.left, layout.top), (px(640), px(480), px(12), px(16)));
     assert_eq!(layout.padding, UiRect::all(px(9)));
-    assert_eq!((layout.row_gap, layout.column_gap), (px(7), px(7)));
+    assert_eq!(layout.row_gap, px(7));
     let button = app.world_mut().query_filtered::<Entity, With<UiButtonContent>>().single(app.world()).unwrap();
     app.world_mut().entity_mut(button).insert(PickingInteraction::None);
     for interaction in [PickingInteraction::None, PickingInteraction::Hovered, PickingInteraction::Pressed] {
@@ -80,14 +94,18 @@ fn generic_button_states_and_root_modifiers_reach_the_mounted_ui() {
             PickingInteraction::Pressed => content.pressed.unwrap(),
         };
         for group in [Some(content.normal), content.hovered, content.pressed].into_iter().flatten() {
-            assert_eq!(app.world().get::<Node>(group).unwrap().display, if group == expected { Display::Flex } else { Display::None });
+            assert_eq!(*app.world().get::<Visibility>(group).unwrap(), if group == expected { Visibility::Inherited } else { Visibility::Hidden });
+            assert_eq!(app.world().get::<Node>(group).unwrap().display, Display::Flex);
         }
+        assert_eq!(app.world().get::<Node>(content.normal).unwrap().position_type, PositionType::Relative);
+        assert_eq!(app.world().get::<Node>(content.hovered.unwrap()).unwrap().position_type, PositionType::Absolute);
+        assert_eq!(app.world().get::<Node>(content.pressed.unwrap()).unwrap().position_type, PositionType::Absolute);
     }
     app.world_mut().get_mut::<ScreenUiButton>(button).unwrap().enabled = false;
     app.update();
     let content = app.world().get::<UiButtonContent>(button).unwrap();
-    assert_eq!(app.world().get::<Node>(content.normal).unwrap().display, Display::Flex);
-    assert_eq!(app.world().get::<Node>(content.pressed.unwrap()).unwrap().display, Display::None);
+    assert_eq!(*app.world().get::<Visibility>(content.normal).unwrap(), Visibility::Inherited);
+    assert_eq!(*app.world().get::<Visibility>(content.pressed.unwrap()).unwrap(), Visibility::Hidden);
 }
 
 #[test]
@@ -96,7 +114,7 @@ fn hover_tracks_the_picked_subtree_across_recomposition_without_capturing_clicks
     use crate::{scene::widgets::UiCallbackRequest, ui::HoverHandler};
     let screen = evaluate(r#"        global var extra = false
         global var inside = false
-        canvas {
+        box {
             if extra { text("heading") }
             column { button { text("child") } }.onHoverChange { hovered: Bool -> inside = hovered }
         }"#);
@@ -151,7 +169,7 @@ fn clock_observers_schedule_a_deadline_but_keep_exact_duration_samples() {
         ("unixSeconds".into(), StoredValue::Duration(hiraku_script::ScriptDuration::from_nanos(0))),
     ]));
     let screen = crate::script::ui::evaluate_ui_component_named_with_args(
-        "memory://clock.hks", "canvas { text(time.elapsedSeconds.toString()) }",
+        "memory://clock.hks", "box { text(time.elapsedSeconds.toString()) }",
         crate::script::ui::UiContext::new(BTreeMap::from([("time".into(), clock)])),
         &TextureCatalog::default(), &TermCatalog::default(), &[StoredValue::Map(BTreeMap::new())],
     ).unwrap();
@@ -191,7 +209,7 @@ fn fast_forward_button_applies_its_displayed_action_after_press_interrupts_playb
             "memory://printer.hks",
             r#"            global fn main(args: .{}) -> UiNode {
                 let start = dialogue.fastForwardEnabled == false
-                canvas { button {
+                box { button {
                     if dialogue.fastForwardEnabled { text("stop") } else { text("start") }
                 }.onClick { preferences.setFastForward(start) } }
             }"#,

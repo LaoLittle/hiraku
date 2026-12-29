@@ -59,7 +59,7 @@ fn expect_role_modal(
         Some(StoryRuntimeEvent::OpenUi { target, origin, arguments }) => {
             assert_eq!(target, UiTarget::Role(role));
             assert_eq!(target.resolve(registry, origin.as_deref()).unwrap(), component);
-            assert!(arguments.is_empty());
+            assert_eq!(arguments.len(), 1);
         }
         event => panic!("expected scoped role UI, got {event:?}"),
     }
@@ -129,7 +129,7 @@ fn input_scope_survives_ui_and_operation_bhson_checkpoints_and_returns_owned_val
         type Disabled = .{ enabled: Bool }
         global let answer: .{ label: String, count: Int } = story.withInput(Disabled.{ enabled: false }) {
             captured = captured + ":ui"
-            ui.open(@root.ui.gate.main)
+            ui.open(@root.ui.gate.main, ())
             let operation = delay().time(0.000000001s)
             operation.await()
             captured = captured + ":operation"
@@ -188,7 +188,7 @@ fn input_scope_survives_ui_and_operation_bhson_checkpoints_and_returns_owned_val
 #[test]
 fn early_return_and_terminal_goto_or_failure_restore_all_scoped_state() {
     let code = compile_story_fixture("early.hks", r#"
-        global let answer: Int = ui.withRole(.menu, @ui.gate.main) {
+        global let answer: Int = ui.withRole(roles.menu, @ui.gate.main) {
             story.withInput(.{ enabled: false }) {
                 if true { return 23 }
                 99
@@ -215,7 +215,7 @@ fn early_return_and_terminal_goto_or_failure_restore_all_scoped_state() {
         let source = format!(r#"
             fn exitScope() -> Never {{
                 story.withInput(.{{ enabled: false }}) {{
-                    ui.withRole(.menu, @ui.gate.main) {{ {terminal} }}
+                    ui.withRole(roles.menu, @ui.gate.main) {{ {terminal} }}
                 }}
             }}
             exitScope()
@@ -257,7 +257,7 @@ fn early_return_and_terminal_goto_or_failure_restore_all_scoped_state() {
     expect_input(&mut previous, &restricted);
     expect_input(&mut previous, &InputMode { enabled: false, ..restricted });
     assert!(matches!(previous.step().unwrap(), Some(StoryRuntimeEvent::Effect(StoryEffect::Navigate(_)))));
-    let code = compile_story_fixture("next.hks", "ui.open(@ui.gate.main)", &[("ui/gate.hks", UNIT_UI_FIXTURE)]).unwrap();
+    let code = compile_story_fixture("next.hks", "ui.open(@ui.gate.main, ())", &[("ui/gate.hks", UNIT_UI_FIXTURE)]).unwrap();
     let mut next = StoryRuntime::new(code).unwrap();
     assert!(next.adopt_session(&mut previous, true).is_empty());
     next.initialize_input_mode(&base);
@@ -269,7 +269,7 @@ fn early_return_and_terminal_goto_or_failure_restore_all_scoped_state() {
 fn ui_playback_cancellation_survives_partial_input_without_cancelling_queued_author_modes() {
     let code = compile_story_fixture("playback.hks", r#"
         story.withInput(.{ fastForward: true, auto: true }) {
-            ui.open(@root.ui.gate.main)
+            ui.open(@root.ui.gate.main, ())
             story.input(.{ permissions: .{ history: false } })
             log("cancelled")
             story.input(.{ fastForward: true, auto: true })
@@ -316,19 +316,19 @@ fn role_scopes_restore_source_relative_bindings_and_write_back_nested_mutable_ca
     let sources = [
         ("chapters/entry.hks", r#"
             let .{ swap } = @root.libraries.bindings
-            ui.set(.menu, @ui.original.main)
+            ui.set(roles.menu, @ui.original.main)
             global let answer: Int = swap()
             log(answer.toString())
         "#),
         ("libraries/bindings.hks", r#"
             global fn swap() -> Int {
                 var visits = 1
-                let answer: Int = ui.withRole(.menu, @ui.temporary.main) {
+                let answer: Int = ui.withRole(roles.menu, @ui.temporary.main) {
                     visits += 1
-                    ui.open(.menu)
-                    ui.withRole(.history, @ui.history.main) {
+                    ui.openRole(roles.menu, ())
+                    ui.withRole(roles.history, @ui.history.main) {
                         visits += 2
-                        ui.open(.history)
+                        ui.openRole(roles.history, ())
                         ()
                     }
                     visits

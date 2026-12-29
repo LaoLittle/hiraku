@@ -1,7 +1,7 @@
 //! Story entry points share a statically checked set of script modules.
 use super::{
     capabilities::story_manifest, execution_runtime::ExecutionRuntimeError,
-    ui_contracts::{UiRoleSignaturePass, is_ui_module_source, story_stub_for_ui_module},
+    ui_contracts::{is_ui_module_source, story_stub_for_ui_module},
 };
 use hiraku_script::{Bytecode, LinkedProgram, ModuleId, ScriptSource};
 
@@ -128,8 +128,8 @@ impl Widening {
 
 #[cfg(test)]
 pub(crate) const UNIT_UI_FIXTURE: &str = r#"
-    global fn main(close: Fn() -> Unit) -> UiNode {
-        canvas { button { text("Continue") }.onClick { close() } }
+    global fn main(modal: Modal<Unit, Unit>) -> UiNode {
+        box { button { text("Continue") }.onClick { modal.closer.close(()) } }
     }
 "#;
 
@@ -160,6 +160,7 @@ pub(super) fn compile_library_project(
     let mut source_map = hiraku_script::SourceMap::new();
     for source in sources.iter().chain(
         [
+            super::stdlib::ui_types_source(crate::authoring::ScriptDomain::Story),
             super::stdlib::dialogue_source(),
             super::stdlib::profile_source(crate::authoring::ScriptDomain::Story),
         ]
@@ -189,33 +190,6 @@ pub(crate) fn compile_library_project_checked(
     compile_library_project_with_pass(sources, None)
 }
 
-struct ChainedPass<'a> {
-    roles: UiRoleSignaturePass,
-    inner: Option<&'a mut dyn hiraku_script::hir::HirPass>,
-}
-
-impl hiraku_script::hir::HirPass for ChainedPass<'_> {
-    fn begin_module(&mut self, path: &str) {
-        self.roles.begin_module(path);
-        if let Some(inner) = self.inner.as_deref_mut() {
-            inner.begin_module(path);
-        }
-    }
-
-    fn run<'hir>(
-        &mut self,
-        arena: &'hir hiraku_script::hir::HirArena,
-        program: &mut hiraku_script::hir::HirProgram<'hir>,
-        manifest: &hiraku_script::BuiltinManifest,
-    ) -> Result<(), Vec<hiraku_script::CompileError>> {
-        self.roles.run(arena, program, manifest)?;
-        if let Some(inner) = self.inner.as_deref_mut() {
-            inner.run(arena, program, manifest)?;
-        }
-        Ok(())
-    }
-}
-
 pub(crate) fn compile_library_project_with_pass(
     sources: Vec<ScriptSource>,
     pass: Option<&mut dyn hiraku_script::hir::HirPass>,
@@ -233,11 +207,7 @@ pub(crate) fn compile_library_project_with_pass(
             }
         })
         .collect();
-    let mut chained = ChainedPass {
-        roles: UiRoleSignaturePass,
-        inner: pass,
-    };
-    compile_library_project_with_manifest(story_sources, Some(&mut chained), &manifest)
+    compile_library_project_with_manifest(story_sources, pass, &manifest)
 }
 
 pub(super) fn compile_library_project_with_manifest(
@@ -246,6 +216,7 @@ pub(super) fn compile_library_project_with_manifest(
     manifest: &hiraku_script::BuiltinManifest,
 ) -> Result<hiraku_script::CompiledProject, Vec<hiraku_script::ProjectError>> {
     for library in [
+        super::stdlib::ui_types_source(crate::authoring::ScriptDomain::Story),
         super::stdlib::dialogue_source(),
         super::stdlib::profile_source(crate::authoring::ScriptDomain::Story),
     ] {

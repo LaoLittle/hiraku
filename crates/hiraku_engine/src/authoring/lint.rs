@@ -326,6 +326,9 @@ impl<'a> SourceLiteralChecker<'a> {
                     }
                 }
             }
+            Stmt::LetTuple { value, .. } => {
+                let _ = self.check_expr(value);
+            }
             Stmt::Assign { target, value, .. } => {
                 let _ = self.check_expr(target);
                 let _ = self.check_expr(value);
@@ -334,6 +337,7 @@ impl<'a> SourceLiteralChecker<'a> {
                 value: Some(value), ..
             }
             | Stmt::Expr(value) => {
+                self.check_ui_intrinsic_button_cycle(value);
                 let _ = self.check_expr(value);
             }
             Stmt::While {
@@ -393,7 +397,9 @@ impl<'a> SourceLiteralChecker<'a> {
                 trailing_block,
                 ..
             } => self.check_call_expr(callee, arguments, trailing_block.as_ref()),
-            ExprKind::Member { object, .. } | ExprKind::SafeMember { object, .. } => {
+            ExprKind::Member { object, .. }
+            | ExprKind::SafeMember { object, .. }
+            | ExprKind::TupleIndex { object, .. } => {
                 let _ = self.check_expr(object);
                 None
             }
@@ -511,7 +517,12 @@ impl<'a> SourceLiteralChecker<'a> {
         // Always recurse into arguments and trailing block so nested calls are checked too.
         let mut return_type = None;
         if let Some(invocation) = resolved_inv {
-            return_type = self.validate_invocation_arguments(invocation, arguments, trailing_block);
+            return_type = self.validate_invocation_arguments(
+                invocation,
+                callee.span,
+                arguments,
+                trailing_block,
+            );
         }
 
         for arg in arguments {
@@ -547,10 +558,32 @@ impl<'a> SourceLiteralChecker<'a> {
     fn validate_invocation_arguments(
         &mut self,
         invocation: &InvocationSchema,
+        call_span: Span,
         arguments: &[Argument],
         trailing_block: Option<&Block>,
     ) -> Option<String> {
         let (paren_args, trailing_syntax) = split_call_arguments(arguments, trailing_block);
+
+        // P2-11: Invocation-level diagnostic for empty `.size()` / `.minSize()` / `.maxSize()`.
+        if invocation.callable.receiver_type.as_deref() == Some("UiNode")
+            && matches!(
+                invocation.callable.public_name.as_str(),
+                "size" | "minSize" | "maxSize"
+            )
+            && paren_args.is_empty()
+        {
+            let name = &invocation.callable.public_name;
+            self.diagnostics.push(
+                Diagnostic::error(format!(
+                    "`UiNode.{name}()` requires at least one of `width` or `height`"
+                ))
+                .with_code(CODE_RUNTIME_CONTRACT_VIOLATION)
+                .with_label(DiagnosticLabel::primary(
+                    self.source_id.clone(),
+                    call_span.range(),
+                )),
+            );
+        }
 
         // Select the best matching overload via `bind_call_shape` (preferring an overload where
         // literal argument categories also match formal parameter domains when multiple arities tie).
@@ -626,6 +659,136 @@ impl<'a> SourceLiteralChecker<'a> {
         }
 
         Some(variant.return_type.clone())
+    }
+
+    /// P2-11: Detect obvious circular percentage/fill sizing when an intrinsic
+    /// `button { ... }` contains a child with `.fill()`, `.fillWidth()`,
+    /// `.fillHeight()`, or `.pct(...)` on an unconstrained button axis.
+    fn check_ui_intrinsic_button_cycle(&mut self, expr: &Expr) {
+        let (root_call, button_mods) = unwrap_fluent_chain(expr);
+        let ExprKind::Call {
+            callee,
+            trailing_block: Some(body),
+            ..
+        } = &root_call.kind
+        else {
+            return;
+        };
+        if !matches!(&callee.kind, ExprKind::Ident(name) if name == "button") {
+            return;
+        }
+        let mut button_has_w = false;
+        let mut button_has_h = false;
+        for (name, args, _) in &button_mods {
+            match *name {
+                "width" | "fillWidth" => button_has_w = true,
+                "height" | "fillHeight" => button_has_h = true,
+                "fill" | "weight" => {
+                    button_has_w = true;
+                    button_has_h = true;
+                }
+                "size" => {
+                    if args.iter().any(|a| a.label.as_deref() == Some("width"))
+                        || args.first().is_some_and(|a| a.label.is_none())
+                    {
+                        button_has_w = true;
+                    }
+                    if args.iter().any(|a| a.label.as_deref() == Some("height"))
+                        || args.get(1).is_some_and(|a| a.label.is_none())
+                    {
+                        button_has_h = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if button_has_w && button_has_h {
+            return;
+        }
+        let child_exprs: Vec<&Expr> = body
+            .statements
+            .iter()
+            .filter_map(|stmt| match stmt {
+                Stmt::Expr(e) => Some(e),
+                _ => None,
+            })
+            .collect();
+        let [child_expr] = child_exprs.as_slice() else {
+            return;
+        };
+        let (_, child_mods) = unwrap_fluent_chain(child_expr);
+        if child_mods.iter().any(|(name, _, _)| *name == "position") {
+            return;
+        }
+        let mut pct_w_span = None;
+        let mut pct_h_span = None;
+        for (name, args, span) in &child_mods {
+            match *name {
+                "fill" => {
+                    pct_w_span = Some(*span);
+                    pct_h_span = Some(*span);
+                }
+                "fillWidth" => pct_w_span = Some(*span),
+                "fillHeight" => pct_h_span = Some(*span),
+                "width" => {
+                    pct_w_span = args
+                        .first()
+                        .is_some_and(|a| expr_is_pct_or_fill(&a.value))
+                        .then_some(*span);
+                }
+                "height" => {
+                    pct_h_span = args
+                        .first()
+                        .is_some_and(|a| expr_is_pct_or_fill(&a.value))
+                        .then_some(*span);
+                }
+                "size" => {
+                    if let Some(w) = args
+                        .iter()
+                        .find(|a| a.label.as_deref() == Some("width"))
+                        .or_else(|| args.first().filter(|a| a.label.is_none()))
+                    {
+                        pct_w_span = expr_is_pct_or_fill(&w.value).then_some(*span);
+                    }
+                    if let Some(h) = args
+                        .iter()
+                        .find(|a| a.label.as_deref() == Some("height"))
+                        .or_else(|| args.get(1).filter(|a| a.label.is_none()))
+                    {
+                        pct_h_span = expr_is_pct_or_fill(&h.value).then_some(*span);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !button_has_w
+            && let Some(span) = pct_w_span
+        {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "percentage or `.fill()` width inside an intrinsic `button` creates a circular sizing dependency; give the button an explicit width",
+                )
+                .with_code(CODE_RUNTIME_CONTRACT_VIOLATION)
+                .with_label(DiagnosticLabel::primary(
+                    self.source_id.clone(),
+                    span.range(),
+                )),
+            );
+        }
+        if !button_has_h
+            && let Some(span) = pct_h_span
+        {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "percentage or `.fill()` height inside an intrinsic `button` creates a circular sizing dependency; give the button an explicit height",
+                )
+                .with_code(CODE_RUNTIME_CONTRACT_VIOLATION)
+                .with_label(DiagnosticLabel::primary(
+                    self.source_id.clone(),
+                    span.range(),
+                )),
+            );
+        }
     }
 
     fn validate_arg_against_property(
@@ -840,7 +1003,6 @@ fn extract_static_numeric_literal(expr: &Expr) -> Option<(NumericLiteral, String
         ExprKind::Number { value, unit } if value.is_finite() => {
             let display = match unit {
                 NumberUnit::Scalar => format!("{value}"),
-                NumberUnit::Percent => format!("{value}%"),
             };
             Some((NumericLiteral::Float(*value), display, expr.span))
         }
@@ -867,7 +1029,6 @@ fn extract_static_numeric_literal(expr: &Expr) -> Option<(NumericLiteral, String
                 let neg = -*value;
                 let display = match unit {
                     NumberUnit::Scalar => format!("{neg}"),
-                    NumberUnit::Percent => format!("{neg}%"),
                 };
                 Some((NumericLiteral::Float(neg), display, expr.span))
             }
@@ -986,6 +1147,39 @@ fn overload_literals_compatible(
     true
 }
 
+fn unwrap_fluent_chain<'a>(mut expr: &'a Expr) -> (&'a Expr, Vec<(&'a str, &'a [Argument], Span)>) {
+    let mut modifiers = Vec::new();
+    while let ExprKind::Call {
+        callee,
+        arguments,
+        trailing_block: None,
+        ..
+    } = &expr.kind
+    {
+        if let ExprKind::Member { object, name } = &callee.kind {
+            modifiers.push((name.as_str(), arguments.as_slice(), callee.span));
+            expr = object;
+        } else {
+            break;
+        }
+    }
+    modifiers.reverse();
+    (expr, modifiers)
+}
+
+fn expr_is_pct_or_fill(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Symbol(sym) => sym == "fill",
+        ExprKind::Member { name, .. } => name == "fill",
+        ExprKind::Call { callee, .. } => match &callee.kind {
+            ExprKind::Symbol(sym) => sym == "pct",
+            ExprKind::Member { name, .. } => name == "pct",
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1061,7 +1255,7 @@ global fn pulseGlow(
 
     #[test]
     fn ui_modifier_runtime_contracts_and_hard_ranges_align_in_authoring_lint() {
-        let bad_contract_src = "global fn view() -> UiNode {\n    canvas {\n        button { text(\"Go\") }.hoverScale(-1.0).pressScale(0.0).scrollSpeed(-5.0)\n    }\n}\n";
+        let bad_contract_src = "global fn view() -> UiNode {\n    box {\n        button { text(\"Go\") }.hoverScale(-1.0).pressScale(0.0).scrollSpeed(-5.0)\n    }\n}\n";
         let diags = check_authoring_literals(
             ScriptDomain::Ui,
             &[ScriptSource {
@@ -1080,7 +1274,7 @@ global fn pulseGlow(
             "expected Error severity for positive() runtime contract violations: {diags:?}"
         );
 
-        let soft_exceed_src = "global fn view() -> UiNode {\n    canvas {\n        button { text(\"Go\") }.hoverScale(3.5).hoverScale(15.0)\n    }\n}\n";
+        let soft_exceed_src = "global fn view() -> UiNode {\n    box {\n        button { text(\"Go\") }.hoverScale(3.5).hoverScale(15.0)\n    }\n}\n";
         let soft_diags = check_authoring_literals(
             ScriptDomain::Ui,
             &[ScriptSource {

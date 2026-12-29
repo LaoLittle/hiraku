@@ -272,7 +272,7 @@ mod tests {
 
     #[test]
     fn save_roundtrip_preserves_exact_vm_wait_state() {
-        let source = "let name = \"guest\"\n\"save ${name} 🚀\"";
+        let source = "let name = \"guest\"\nf\"save {name} 🚀\"";
         let bytecode =
             compile_story_bytecode("save_story.hks", source).expect("save story must compile");
         let mut runtime = StoryRuntime::new(bytecode).expect("runtime must initialize");

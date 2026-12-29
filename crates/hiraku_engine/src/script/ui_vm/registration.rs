@@ -1,11 +1,11 @@
 use crate::script::animation::{AnimationPhase, AnimationSpec, register_animation_api};
 use crate::script::navigation::NavigationResetValue;
 use crate::script::ui::UiContext;
-use crate::script::ui_vm::{UiEffectHandle, UiPosition, UiSize, UiTransition, UiVmContext, audio};
+use crate::script::ui_vm::{UiEffectHandle, UiTransition, UiVmContext, audio};
 use crate::state::StoredValue;
-use crate::ui::{ScreenLayout, UiEffect};
+use crate::ui::{Align, Anchor, Axis, ContentFit, Dim, Justify, Length, UiEffect, UiViewport};
 use hiraku_script::native::{
-    FromHksValue, HksScriptType, IntoHksValue, NativeError, NativeRegistry,
+    FromHksValue, IntoHksValue, NativeError, NativeRegistry,
 };
 use hiraku_script::{ScriptType, Value};
 use std::collections::BTreeMap;
@@ -16,29 +16,30 @@ mod native_ui {
         script::{
             animation::{AnimationPhase, AnimationSpec},
             ui_vm::{
-                UiDraft, UiDraftKind, UiInputCallable, UiNodeHandle, UiPosition, UiScalarCallable,
-                UiSize, UiTimingTarget, UiTransition, UiVmContext, UiVoidCallable,
+                UiDraft, UiDraftKind, UiInputCallable, UiNodeHandle, UiScalarCallable,
+                UiTimingTarget, UiTransition, UiVmContext, UiVoidCallable,
                 registration::{
-                    assign_ui_position, assign_ui_size, color_component, finite_f32, non_negative,
-                    positive, resolve_ui_asset_path, validate_phase_animation,
+                    color_component, finite_f32, non_negative, positive, resolve_ui_asset_path,
+                    validate_phase_animation,
                 },
             },
         },
-        ui::{ScreenTexture, UiPhaseAnimation},
+        ui::{
+            Align, Anchor, Axis, ContentFit, Dim, Justify, Length, ScreenTexture,
+            UiPhaseAnimation, UiViewport,
+        },
     };
     use hiraku_script::{
         ScriptDuration, TextTemplate, Value,
         native::{FromHksValue, HksBindable, HksCallable, IntoHksValue, NativeError},
     };
 
-    #[hks(name = "__uiScreen")]
-    fn ui_screen(
+    #[hks(name = "__uiBox")]
+    fn ui_box(
         context: &mut UiVmContext,
         content: UiVoidCallable,
     ) -> Result<UiNodeHandle, NativeError> {
-        let mut draft = UiDraft::new(UiDraftKind::Screen, Some(content));
-        draft.padding = 24.0;
-        Ok(context.insert(draft))
+        Ok(context.insert(UiDraft::new(UiDraftKind::Box, Some(content))))
     }
 
     #[hks(name = "__uiColumn")]
@@ -57,12 +58,33 @@ mod native_ui {
         Ok(context.insert(UiDraft::new(UiDraftKind::Row, Some(content))))
     }
 
-    #[hks(name = "__uiScrollable")]
-    fn ui_scrollable(
+    #[hks(name = "__uiGrid")]
+    fn ui_grid(
         context: &mut UiVmContext,
+        columns: i64,
         content: UiVoidCallable,
     ) -> Result<UiNodeHandle, NativeError> {
-        Ok(context.insert(UiDraft::new(UiDraftKind::Scrollable, Some(content))))
+        if columns < 1 || columns > u16::MAX as i64 {
+            return Err(NativeError::message(
+                "grid requires a positive column count (>= 1)",
+            ));
+        }
+        Ok(context.insert(UiDraft::new(
+            UiDraftKind::Grid(columns as u16),
+            Some(content),
+        )))
+    }
+
+    #[hks(name = "__uiScroll")]
+    fn ui_scroll(
+        context: &mut UiVmContext,
+        axis: Axis,
+        content: UiVoidCallable,
+    ) -> Result<UiNodeHandle, NativeError> {
+        Ok(context.insert(UiDraft::new(
+            UiDraftKind::Scrollable(axis),
+            Some(content),
+        )))
     }
 
     #[hks(name = "toggle", label = "Toggle", category = "Widgets", role = "contentBuilder")]
@@ -176,6 +198,27 @@ mod native_ui {
         Ok(node)
     }
 
+    #[hks(name = "viewport", receiver, label = "Viewport", fluent(group = "Mount", order = 5))]
+    fn ui_viewport(
+        context: &mut UiVmContext,
+        node: UiNodeHandle,
+        #[hks(label = "Viewport")] value: UiViewport,
+    ) -> Result<UiNodeHandle, NativeError> {
+        let draft = context.node_mut(node)?;
+        draft.mark_root_metadata("viewport");
+        draft.viewport = value;
+        Ok(node)
+    }
+
+    #[hks(name = "safeArea", receiver, label = "Safe Area", fluent(group = "Layout", order = 29))]
+    fn ui_safe_area(
+        context: &mut UiVmContext,
+        node: UiNodeHandle,
+    ) -> Result<UiNodeHandle, NativeError> {
+        context.node_mut(node)?.layout.safe_area = true;
+        Ok(node)
+    }
+
     #[hks(name = "pauseTimers", receiver)]
     fn pause_timers(
         context: &mut UiVmContext,
@@ -183,11 +226,7 @@ mod native_ui {
         paused: bool,
     ) -> Result<UiNodeHandle, NativeError> {
         let draft = context.node_mut(node)?;
-        if !matches!(draft.kind, UiDraftKind::Screen) {
-            return Err(NativeError::message(
-                "pauseTimers requires a screen or canvas",
-            ));
-        }
+        draft.mark_root_metadata("pauseTimers");
         draft.timers_paused = paused;
         Ok(node)
     }
@@ -199,11 +238,7 @@ mod native_ui {
         _transition: UiTransition,
     ) -> Result<UiNodeHandle, NativeError> {
         let draft = context.node_mut(node)?;
-        if !matches!(draft.kind, UiDraftKind::Screen) {
-            return Err(NativeError::message(
-                "transition requires a screen or canvas",
-            ));
-        }
+        draft.mark_root_metadata("transition");
         draft.timing_target = UiTimingTarget::ScreenTransition;
         Ok(node)
     }
@@ -215,11 +250,7 @@ mod native_ui {
         _transition: UiTransition,
     ) -> Result<UiNodeHandle, NativeError> {
         let draft = context.node_mut(node)?;
-        if !matches!(draft.kind, UiDraftKind::Screen) {
-            return Err(NativeError::message(
-                "contentTransition requires a screen or canvas",
-            ));
-        }
+        draft.mark_root_metadata("contentTransition");
         draft.timing_target = UiTimingTarget::ContentTransition;
         Ok(node)
     }
@@ -474,37 +505,14 @@ mod native_ui {
                 context.program.as_ref(),
                 &target.value,
             )?,
-            Value::String(path) => crate::script::ui_contracts::component_path(
-                context.navigation_origin.as_deref().unwrap_or(""),
-                path,
-            ),
             _ => return Err(NativeError::TypeMismatch("UI component function reference")),
         };
         let draft = context.node_mut(node)?;
-        if !matches!(draft.kind, UiDraftKind::Screen) {
-            return Err(NativeError::message(
-                "allowOverlay requires a screen or canvas",
-            ));
-        }
+        draft.mark_root_metadata("allowOverlay");
         if !draft.allowed_overlays.contains(&component) {
             draft.allowed_overlays.push(component);
         }
         Ok(node.into_hks_value())
-    }
-
-    /// Constrain wrapping without fixing the text's content-driven height.
-    #[hks(name = "width", receiver)]
-    fn width(
-        context: &mut UiVmContext,
-        node: UiNodeHandle,
-        width: f64,
-    ) -> Result<UiNodeHandle, NativeError> {
-        let draft = context.node_mut(node)?;
-        draft.size_width_override = true;
-        let layout = &mut draft.layout;
-        layout.width = Some(non_negative(width, "UI width")?);
-        layout.width_percent = None;
-        Ok(node)
     }
 
     #[hks(name = "pauseScene", receiver)]
@@ -514,11 +522,7 @@ mod native_ui {
         paused: bool,
     ) -> Result<UiNodeHandle, NativeError> {
         let draft = context.node_mut(node)?;
-        if !matches!(draft.kind, UiDraftKind::Screen) {
-            return Err(NativeError::message(
-                "pauseScene requires a screen or canvas",
-            ));
-        }
+        draft.mark_root_metadata("pauseScene");
         draft.pauses_scene = paused;
         Ok(node)
     }
@@ -530,9 +534,7 @@ mod native_ui {
         handler: UiVoidCallable,
     ) -> Result<UiNodeHandle, NativeError> {
         let draft = context.node_mut(node)?;
-        if !matches!(draft.kind, UiDraftKind::Screen) {
-            return Err(NativeError::message("after requires a screen or canvas"));
-        }
+        draft.mark_root_metadata("after");
         draft.timing_target = UiTimingTarget::Timer(draft.timers.len());
         draft.timers.push((ScriptDuration::ZERO, handler.0));
         Ok(node)
@@ -545,9 +547,7 @@ mod native_ui {
         handler: UiScalarCallable<ScriptDuration>,
     ) -> Result<UiNodeHandle, NativeError> {
         let draft = context.node_mut(node)?;
-        if !matches!(draft.kind, UiDraftKind::Screen) {
-            return Err(NativeError::message("onUpdate requires a screen or canvas"));
-        }
+        draft.mark_root_metadata("onUpdate");
         draft.on_update = Some(handler.0);
         Ok(node)
     }
@@ -555,9 +555,7 @@ mod native_ui {
     #[hks(name = "horizontalFocus", receiver)]
     fn horizontal_focus(context: &mut UiVmContext, node: UiNodeHandle) -> Result<UiNodeHandle, NativeError> {
         let draft = context.node_mut(node)?;
-        if !matches!(draft.kind, UiDraftKind::Screen) {
-            return Err(NativeError::message("horizontalFocus requires a screen or canvas"));
-        }
+        draft.mark_root_metadata("horizontalFocus");
         draft.horizontal_focus = true;
         Ok(node)
     }
@@ -565,9 +563,7 @@ mod native_ui {
     #[hks(name = "confirmOnFaces", receiver)]
     fn confirm_on_faces(context: &mut UiVmContext, node: UiNodeHandle) -> Result<UiNodeHandle, NativeError> {
         let draft = context.node_mut(node)?;
-        if !matches!(draft.kind, UiDraftKind::Screen) {
-            return Err(NativeError::message("confirmOnFaces requires a screen or canvas"));
-        }
+        draft.mark_root_metadata("confirmOnFaces");
         draft.confirm_on_faces = true;
         Ok(node)
     }
@@ -580,9 +576,7 @@ mod native_ui {
         handler: UiVoidCallable,
     ) -> Result<UiNodeHandle, NativeError> {
         let draft = context.node_mut(node)?;
-        if !matches!(draft.kind, UiDraftKind::Screen) {
-            return Err(NativeError::message("onShortcut requires a screen or canvas"));
-        }
+        draft.mark_root_metadata("onShortcut");
         let chord = crate::input::shortcut::Chord::parse(&key)
             .ok_or_else(|| NativeError::message(format!("unknown shortcut `{key}`")))?;
         if draft.shortcuts.iter().any(|(bound, _)| *bound == chord) {
@@ -599,11 +593,7 @@ mod native_ui {
         handler: UiVoidCallable,
     ) -> Result<UiNodeHandle, NativeError> {
         let draft = context.node_mut(node)?;
-        if !matches!(draft.kind, UiDraftKind::Screen) {
-            return Err(NativeError::message(
-                "onAdvance requires a screen or canvas",
-            ));
-        }
+        draft.mark_root_metadata("onAdvance");
         draft.on_advance = Some(handler.0);
         Ok(node)
     }
@@ -615,9 +605,7 @@ mod native_ui {
         handler: UiVoidCallable,
     ) -> Result<UiNodeHandle, NativeError> {
         let draft = context.node_mut(node)?;
-        if !matches!(draft.kind, UiDraftKind::Screen) {
-            return Err(NativeError::message("onBack requires a screen or canvas"));
-        }
+        draft.mark_root_metadata("onBack");
         draft.on_back = Some(handler.0);
         Ok(node)
     }
@@ -628,11 +616,7 @@ mod native_ui {
         node: UiNodeHandle,
     ) -> Result<UiNodeHandle, NativeError> {
         let draft = context.node_mut(node)?;
-        if !matches!(draft.kind, UiDraftKind::Screen) {
-            return Err(NativeError::message(
-                "dismissible requires a screen or canvas",
-            ));
-        }
+        draft.mark_root_metadata("dismissible");
         draft.dismissible = true;
         Ok(node)
     }
@@ -644,9 +628,7 @@ mod native_ui {
         handler: UiVoidCallable,
     ) -> Result<UiNodeHandle, NativeError> {
         let draft = context.node_mut(node)?;
-        if !matches!(draft.kind, UiDraftKind::Screen) {
-            return Err(NativeError::message("onTwoFingerTap requires a screen or canvas"));
-        }
+        draft.mark_root_metadata("onTwoFingerTap");
         draft.on_two_finger_tap = Some(handler.0);
         Ok(node)
     }
@@ -658,9 +640,7 @@ mod native_ui {
         handler: UiVoidCallable,
     ) -> Result<UiNodeHandle, NativeError> {
         let draft = context.node_mut(node)?;
-        if !matches!(draft.kind, UiDraftKind::Screen) {
-            return Err(NativeError::message("onThreeFingerPress requires a screen or canvas"));
-        }
+        draft.mark_root_metadata("onThreeFingerPress");
         draft.on_three_finger_press = Some(handler.0);
         Ok(node)
     }
@@ -668,9 +648,7 @@ mod native_ui {
     fn bind_swipe(context: &mut UiVmContext, node: UiNodeHandle, handler: UiVoidCallable,
                   direction: crate::input::multi_touch::Swipe) -> Result<UiNodeHandle, NativeError> {
         let draft = context.node_mut(node)?;
-        if !matches!(draft.kind, UiDraftKind::Screen) {
-            return Err(NativeError::message("swipe handlers require a screen or canvas"));
-        }
+        draft.mark_root_metadata("onSwipe");
         draft.on_swipe.get_or_insert_with(Default::default)[direction as usize] = Some(handler.0);
         Ok(node)
     }
@@ -793,28 +771,14 @@ mod native_ui {
         Ok(context.insert(UiDraft::new(UiDraftKind::Term(term), None)))
     }
 
-    #[hks(name = "button", raw, label = "Button", category = "Widgets", role = "contentBuilder", params("value", "content"))]
+    #[hks(name = "__uiButton")]
     fn ui_button(
         context: &mut UiVmContext,
-        call: &hiraku_script::BuiltinCall,
-    ) -> Result<Value, NativeError> {
-        let (value, content) = match call.arguments.as_slice() {
-            [content] => (Value::Unit, UiVoidCallable::from_hks_value(&content.value)?),
-            [value, content] => (
-                value.value.clone(),
-                Option::<UiVoidCallable>::from_hks_value(&content.value)?
-                    .ok_or_else(|| NativeError::message("button requires content"))?,
-            ),
-            arguments => {
-                return Err(NativeError::Arity {
-                    expected: 2,
-                    actual: arguments.len(),
-                });
-            }
-        };
-        Ok(context
-            .insert(UiDraft::new(UiDraftKind::Button(value), Some(content)))
-            .into_hks_value())
+        value: Option<Value>,
+        content: UiVoidCallable,
+    ) -> Result<UiNodeHandle, NativeError> {
+        let value = value.unwrap_or(Value::Null);
+        Ok(context.insert(UiDraft::new(UiDraftKind::Button(value), Some(content))))
     }
 
     #[hks(name = "__uiCloseRaw", raw)]
@@ -827,6 +791,11 @@ mod native_ui {
                 "modal close callback can only be called inside an event callback (such as .onClick), not during UI render",
             ));
         }
+        // A modal closer is a single-shot capability bound to one modal invocation.
+        if context.modal_close_consumed {
+            return Ok(Value::Unit);
+        }
+        context.modal_close_consumed = true;
         let value = call
             .arguments
             .first()
@@ -835,13 +804,20 @@ mod native_ui {
         let payload = crate::script::ui::UiPayload::encode(value, &context.symbols)
             .map_err(NativeError::message)?;
         Ok(context
-            .insert_effect(crate::ui::UiEffect::CloseUi { value: payload })
+            .insert_effect(crate::ui::UiEffect::CloseUi {
+                value: payload,
+                instance: context.modal_instance_id,
+            })
             .into_hks_value())
     }
 
     #[hks(name = "__uiSpacer")]
-    fn ui_spacer(context: &mut UiVmContext) -> Result<UiNodeHandle, NativeError> {
-        Ok(context.insert(UiDraft::new(UiDraftKind::Spacer, None)))
+    fn ui_spacer(
+        context: &mut UiVmContext,
+        size: Option<f64>,
+    ) -> Result<UiNodeHandle, NativeError> {
+        let size = size.map(|v| non_negative(v, "spacer size")).transpose()?;
+        Ok(context.insert(UiDraft::new(UiDraftKind::Spacer(size), None)))
     }
 
     #[hks(name = "progress")]
@@ -859,62 +835,423 @@ mod native_ui {
         )))
     }
 
-    #[hks(name = "at", receiver, label = "Position", preview = "localOnly", fluent(group = "Layout", order = 10))]
-    fn ui_at(
-        context: &mut UiVmContext,
-        node: UiNodeHandle,
-        #[hks(label = "Position")] position: HksBindable<UiPosition>,
-    ) -> Result<UiNodeHandle, NativeError> {
-        let draft = context.node_mut(node)?;
-        match position {
-            HksBindable::Binding(binding) => draft.position_binding = Some(binding),
-            HksBindable::Value(position) => {
-                draft.position_binding = None;
-                assign_ui_position(&mut draft.layout, position)?;
-            }
-        }
-        Ok(node)
-    }
+    // --- Sizing & Flex Modifiers ---
 
-    #[hks(name = "size", receiver, label = "Size", preview = "localOnly", fluent(group = "Layout", order = 12))]
+    #[hks(name = "size", receiver, label = "Size", preview = "localOnly", fluent(group = "Layout", order = 10))]
     fn ui_size(
         context: &mut UiVmContext,
         node: UiNodeHandle,
-        #[hks(label = "Size")] size: HksBindable<UiSize>,
+        #[hks(label = "Width")] width: Option<HksBindable<Dim>>,
+        #[hks(label = "Height")] height: Option<HksBindable<Dim>>,
     ) -> Result<UiNodeHandle, NativeError> {
+        if width.is_none() && height.is_none() {
+            return Err(NativeError::message(
+                "size() requires at least one of `width` or `height`",
+            ));
+        }
         let draft = context.node_mut(node)?;
-        match size {
-            HksBindable::Binding(binding) => draft.size_binding = Some(binding),
-            HksBindable::Value(size) => {
-                draft.size_binding = None;
-                assign_ui_size(&mut draft.layout, size)?;
+        if let Some(width) = width {
+            match width {
+                HksBindable::Binding(binding) => draft.width_binding = Some(binding),
+                HksBindable::Value(Dim(len)) => {
+                    draft.width_binding = None;
+                    draft.layout.width = Some(len.validate_size("UI width")?);
+                }
             }
         }
-        draft.size_width_override = false;
+        if let Some(height) = height {
+            match height {
+                HksBindable::Binding(binding) => draft.height_binding = Some(binding),
+                HksBindable::Value(Dim(len)) => {
+                    draft.height_binding = None;
+                    draft.layout.height = Some(len.validate_size("UI height")?);
+                }
+            }
+        }
         Ok(node)
     }
 
-    #[hks(name = "gap", receiver, label = "Gap", preview = "localOnly", fluent(group = "Layout", order = 16))]
+    #[hks(name = "width", receiver, label = "Width", preview = "localOnly", fluent(group = "Layout", order = 11))]
+    fn ui_width(
+        context: &mut UiVmContext,
+        node: UiNodeHandle,
+        #[hks(label = "Width")] value: HksBindable<Dim>,
+    ) -> Result<UiNodeHandle, NativeError> {
+        let draft = context.node_mut(node)?;
+        match value {
+            HksBindable::Binding(binding) => draft.width_binding = Some(binding),
+            HksBindable::Value(Dim(len)) => {
+                draft.width_binding = None;
+                draft.layout.width = Some(len.validate_size("UI width")?);
+            }
+        }
+        Ok(node)
+    }
+
+    #[hks(name = "height", receiver, label = "Height", preview = "localOnly", fluent(group = "Layout", order = 12))]
+    fn ui_height(
+        context: &mut UiVmContext,
+        node: UiNodeHandle,
+        #[hks(label = "Height")] value: HksBindable<Dim>,
+    ) -> Result<UiNodeHandle, NativeError> {
+        let draft = context.node_mut(node)?;
+        match value {
+            HksBindable::Binding(binding) => draft.height_binding = Some(binding),
+            HksBindable::Value(Dim(len)) => {
+                draft.height_binding = None;
+                draft.layout.height = Some(len.validate_size("UI height")?);
+            }
+        }
+        Ok(node)
+    }
+
+    #[hks(name = "fill", receiver, label = "Fill", preview = "localOnly", fluent(group = "Layout", order = 13))]
+    fn ui_fill(context: &mut UiVmContext, node: UiNodeHandle) -> Result<UiNodeHandle, NativeError> {
+        let draft = context.node_mut(node)?;
+        draft.width_binding = None;
+        draft.height_binding = None;
+        draft.layout.width = Some(Length::Fill);
+        draft.layout.height = Some(Length::Fill);
+        Ok(node)
+    }
+
+    #[hks(name = "fillWidth", receiver, label = "Fill Width", preview = "localOnly", fluent(group = "Layout", order = 14))]
+    fn ui_fill_width(
+        context: &mut UiVmContext,
+        node: UiNodeHandle,
+    ) -> Result<UiNodeHandle, NativeError> {
+        let draft = context.node_mut(node)?;
+        draft.width_binding = None;
+        draft.layout.width = Some(Length::Fill);
+        Ok(node)
+    }
+
+    #[hks(name = "fillHeight", receiver, label = "Fill Height", preview = "localOnly", fluent(group = "Layout", order = 15))]
+    fn ui_fill_height(
+        context: &mut UiVmContext,
+        node: UiNodeHandle,
+    ) -> Result<UiNodeHandle, NativeError> {
+        let draft = context.node_mut(node)?;
+        draft.height_binding = None;
+        draft.layout.height = Some(Length::Fill);
+        Ok(node)
+    }
+
+    #[hks(name = "fit", receiver, label = "Fit", preview = "localOnly", fluent(group = "Layout", order = 16))]
+    fn ui_fit(context: &mut UiVmContext, node: UiNodeHandle) -> Result<UiNodeHandle, NativeError> {
+        let draft = context.node_mut(node)?;
+        draft.width_binding = None;
+        draft.height_binding = None;
+        draft.layout.width = Some(Length::Fit);
+        draft.layout.height = Some(Length::Fit);
+        Ok(node)
+    }
+
+    #[hks(name = "minSize", receiver, label = "Min Size", preview = "localOnly", fluent(group = "Layout", order = 17))]
+    fn ui_min_size(
+        context: &mut UiVmContext,
+        node: UiNodeHandle,
+        #[hks(label = "Width")] width: Option<Dim>,
+        #[hks(label = "Height")] height: Option<Dim>,
+    ) -> Result<UiNodeHandle, NativeError> {
+        if width.is_none() && height.is_none() {
+            return Err(NativeError::message(
+                "minSize() requires at least one of `width` or `height`",
+            ));
+        }
+        let draft = context.node_mut(node)?;
+        if let Some(Dim(w)) = width {
+            draft.layout.min_width = Some(w.validate_bound("UI minSize width")?);
+        }
+        if let Some(Dim(h)) = height {
+            draft.layout.min_height = Some(h.validate_bound("UI minSize height")?);
+        }
+        Ok(node)
+    }
+
+    #[hks(name = "maxSize", receiver, label = "Max Size", preview = "localOnly", fluent(group = "Layout", order = 18))]
+    fn ui_max_size(
+        context: &mut UiVmContext,
+        node: UiNodeHandle,
+        #[hks(label = "Width")] width: Option<Dim>,
+        #[hks(label = "Height")] height: Option<Dim>,
+    ) -> Result<UiNodeHandle, NativeError> {
+        if width.is_none() && height.is_none() {
+            return Err(NativeError::message(
+                "maxSize() requires at least one of `width` or `height`",
+            ));
+        }
+        let draft = context.node_mut(node)?;
+        if let Some(Dim(w)) = width {
+            draft.layout.max_width = Some(w.validate_bound("UI maxSize width")?);
+        }
+        if let Some(Dim(h)) = height {
+            draft.layout.max_height = Some(h.validate_bound("UI maxSize height")?);
+        }
+        Ok(node)
+    }
+
+    #[hks(name = "aspectRatio", receiver, label = "Aspect Ratio", preview = "localOnly", fluent(group = "Layout", order = 19))]
+    fn ui_aspect_ratio(
+        context: &mut UiVmContext,
+        node: UiNodeHandle,
+        #[hks(label = "Ratio", range(0.01, 100.0, step = 0.05, soft_min = 0.25, soft_max = 4.0, decimals = 3), seed = 1.0)] ratio: f64,
+    ) -> Result<UiNodeHandle, NativeError> {
+        context.node_mut(node)?.layout.aspect_ratio =
+            Some(positive(ratio, "UI aspectRatio")?);
+        Ok(node)
+    }
+
+    #[hks(name = "weight", receiver, label = "Weight", preview = "localOnly", fluent(group = "Layout", order = 20))]
+    fn ui_weight(
+        context: &mut UiVmContext,
+        node: UiNodeHandle,
+        #[hks(label = "Weight", range(0.01, 1000.0, step = 0.1, soft_min = 0.5, soft_max = 10.0, decimals = 2), seed = 1.0)] value: f64,
+    ) -> Result<UiNodeHandle, NativeError> {
+        context.node_mut(node)?.layout.weight = Some(positive(value, "UI weight")?);
+        Ok(node)
+    }
+
+    // --- Spacing Modifiers (pixel Float >= 0) ---
+
+    #[hks(name = "gap", receiver, label = "Gap", preview = "localOnly", fluent(group = "Spacing", order = 21))]
     fn ui_gap(
         context: &mut UiVmContext,
         node: UiNodeHandle,
-        #[hks(label = "Gap", subtype = "pixel", range(0.0, 10000.0, step = 1.0, soft_min = 0.0, soft_max = 128.0, decimals = 1), seed = 12.0)] gap: f64,
+        #[hks(label = "Gap", subtype = "pixel", range(0.0, 10000.0, step = 1.0, soft_min = 0.0, soft_max = 128.0, decimals = 1), seed = 12.0)] value: f64,
     ) -> Result<UiNodeHandle, NativeError> {
-        let draft = context.node_mut(node)?;
-        draft.gap = non_negative(gap, "UI gap")?;
-        draft.gap_explicit = true;
+        context.node_mut(node)?.layout.gap = non_negative(value, "UI gap")?;
         Ok(node)
     }
 
-    #[hks(name = "padding", receiver, label = "Padding", preview = "localOnly", fluent(group = "Layout", order = 18))]
+    #[hks(name = "padding", receiver, label = "Padding", preview = "localOnly", fluent(group = "Spacing", order = 22))]
     fn ui_padding(
         context: &mut UiVmContext,
         node: UiNodeHandle,
-        #[hks(label = "Padding", subtype = "pixel", range(0.0, 10000.0, step = 1.0, soft_min = 0.0, soft_max = 128.0, decimals = 1), seed = 16.0)] padding: f64,
+        #[hks(label = "All", subtype = "pixel", range(0.0, 10000.0, step = 1.0, soft_min = 0.0, soft_max = 128.0, decimals = 1), seed = 16.0)] all: f64,
+    ) -> Result<UiNodeHandle, NativeError> {
+        let v = non_negative(all, "UI padding")?;
+        context.node_mut(node)?.layout.padding = [v, v, v, v];
+        Ok(node)
+    }
+
+    #[hks(name = "paddingXY", receiver, label = "Padding XY", preview = "localOnly", fluent(group = "Spacing", order = 23))]
+    fn ui_padding_xy(
+        context: &mut UiVmContext,
+        node: UiNodeHandle,
+        #[hks(label = "X", subtype = "pixel", range(0.0, 10000.0, step = 1.0, soft_min = 0.0, soft_max = 128.0, decimals = 1), seed = 16.0)] x: f64,
+        #[hks(label = "Y", subtype = "pixel", range(0.0, 10000.0, step = 1.0, soft_min = 0.0, soft_max = 128.0, decimals = 1), seed = 12.0)] y: f64,
+    ) -> Result<UiNodeHandle, NativeError> {
+        let x = non_negative(x, "UI paddingX")?;
+        let y = non_negative(y, "UI paddingY")?;
+        context.node_mut(node)?.layout.padding = [y, x, y, x];
+        Ok(node)
+    }
+
+    #[hks(name = "paddingX", receiver, label = "Padding X", preview = "localOnly", fluent(group = "Spacing", order = 24))]
+    fn ui_padding_x(
+        context: &mut UiVmContext,
+        node: UiNodeHandle,
+        #[hks(label = "X", subtype = "pixel", range(0.0, 10000.0, step = 1.0, soft_min = 0.0, soft_max = 128.0, decimals = 1), seed = 16.0)] value: f64,
+    ) -> Result<UiNodeHandle, NativeError> {
+        let v = non_negative(value, "UI paddingX")?;
+        let p = &mut context.node_mut(node)?.layout.padding;
+        p[1] = v;
+        p[3] = v;
+        Ok(node)
+    }
+
+    #[hks(name = "paddingY", receiver, label = "Padding Y", preview = "localOnly", fluent(group = "Spacing", order = 25))]
+    fn ui_padding_y(
+        context: &mut UiVmContext,
+        node: UiNodeHandle,
+        #[hks(label = "Y", subtype = "pixel", range(0.0, 10000.0, step = 1.0, soft_min = 0.0, soft_max = 128.0, decimals = 1), seed = 12.0)] value: f64,
+    ) -> Result<UiNodeHandle, NativeError> {
+        let v = non_negative(value, "UI paddingY")?;
+        let p = &mut context.node_mut(node)?.layout.padding;
+        p[0] = v;
+        p[2] = v;
+        Ok(node)
+    }
+
+    #[hks(name = "paddingTop", receiver, label = "Padding Top", preview = "localOnly", fluent(group = "Spacing", order = 26))]
+    fn ui_padding_top(
+        context: &mut UiVmContext,
+        node: UiNodeHandle,
+        #[hks(label = "Top", subtype = "pixel", range(0.0, 10000.0, step = 1.0, soft_min = 0.0, soft_max = 128.0, decimals = 1), seed = 16.0)] value: f64,
+    ) -> Result<UiNodeHandle, NativeError> {
+        context.node_mut(node)?.layout.padding[0] = non_negative(value, "UI paddingTop")?;
+        Ok(node)
+    }
+
+    #[hks(name = "paddingRight", receiver, label = "Padding Right", preview = "localOnly", fluent(group = "Spacing", order = 27))]
+    fn ui_padding_right(
+        context: &mut UiVmContext,
+        node: UiNodeHandle,
+        #[hks(label = "Right", subtype = "pixel", range(0.0, 10000.0, step = 1.0, soft_min = 0.0, soft_max = 128.0, decimals = 1), seed = 16.0)] value: f64,
+    ) -> Result<UiNodeHandle, NativeError> {
+        context.node_mut(node)?.layout.padding[1] = non_negative(value, "UI paddingRight")?;
+        Ok(node)
+    }
+
+    #[hks(name = "paddingBottom", receiver, label = "Padding Bottom", preview = "localOnly", fluent(group = "Spacing", order = 28))]
+    fn ui_padding_bottom(
+        context: &mut UiVmContext,
+        node: UiNodeHandle,
+        #[hks(label = "Bottom", subtype = "pixel", range(0.0, 10000.0, step = 1.0, soft_min = 0.0, soft_max = 128.0, decimals = 1), seed = 16.0)] value: f64,
+    ) -> Result<UiNodeHandle, NativeError> {
+        context.node_mut(node)?.layout.padding[2] = non_negative(value, "UI paddingBottom")?;
+        Ok(node)
+    }
+
+    #[hks(name = "paddingLeft", receiver, label = "Padding Left", preview = "localOnly", fluent(group = "Spacing", order = 29))]
+    fn ui_padding_left(
+        context: &mut UiVmContext,
+        node: UiNodeHandle,
+        #[hks(label = "Left", subtype = "pixel", range(0.0, 10000.0, step = 1.0, soft_min = 0.0, soft_max = 128.0, decimals = 1), seed = 16.0)] value: f64,
+    ) -> Result<UiNodeHandle, NativeError> {
+        context.node_mut(node)?.layout.padding[3] = non_negative(value, "UI paddingLeft")?;
+        Ok(node)
+    }
+
+    // --- Alignment, Placement, Position, Offset & Layering ---
+
+    #[hks(name = "align", receiver, label = "Align", preview = "localOnly", fluent(group = "Alignment", order = 21))]
+    fn ui_align(
+        context: &mut UiVmContext,
+        node: UiNodeHandle,
+        #[hks(label = "Align")] value: Align,
     ) -> Result<UiNodeHandle, NativeError> {
         let draft = context.node_mut(node)?;
-        draft.padding = non_negative(padding, "UI padding")?;
-        draft.padding_explicit = true;
+        if !matches!(
+            draft.kind,
+            UiDraftKind::Row
+                | UiDraftKind::Column
+                | UiDraftKind::ChoiceOptions(_)
+                | UiDraftKind::Scrollable(_)
+        ) {
+            return Err(NativeError::message(
+                "align requires row, column, scroll, or choiceOptions",
+            ));
+        }
+        draft.layout.align = Some(value);
+        Ok(node)
+    }
+
+    #[hks(name = "justify", receiver, label = "Justify", preview = "localOnly", fluent(group = "Alignment", order = 22))]
+    fn ui_justify(
+        context: &mut UiVmContext,
+        node: UiNodeHandle,
+        #[hks(label = "Justify")] value: Justify,
+    ) -> Result<UiNodeHandle, NativeError> {
+        let draft = context.node_mut(node)?;
+        if !matches!(
+            draft.kind,
+            UiDraftKind::Row
+                | UiDraftKind::Column
+                | UiDraftKind::ChoiceOptions(_)
+                | UiDraftKind::Scrollable(_)
+        ) {
+            return Err(NativeError::message(
+                "justify requires row, column, scroll, or choiceOptions",
+            ));
+        }
+        draft.layout.justify = Some(value);
+        Ok(node)
+    }
+
+    #[hks(name = "alignSelf", receiver, label = "Align Self", preview = "localOnly", fluent(group = "Alignment", order = 23))]
+    fn ui_align_self(
+        context: &mut UiVmContext,
+        node: UiNodeHandle,
+        #[hks(label = "Align Self")] value: Align,
+    ) -> Result<UiNodeHandle, NativeError> {
+        context.node_mut(node)?.layout.align_self = Some(value);
+        Ok(node)
+    }
+
+    #[hks(name = "contentAlign", receiver, label = "Content Align", preview = "localOnly", fluent(group = "Alignment", order = 24))]
+    fn ui_content_align(
+        context: &mut UiVmContext,
+        node: UiNodeHandle,
+        #[hks(label = "Content Align")] value: Anchor,
+    ) -> Result<UiNodeHandle, NativeError> {
+        let draft = context.node_mut(node)?;
+        if !matches!(draft.kind, UiDraftKind::Box | UiDraftKind::Grid(_)) {
+            return Err(NativeError::message("contentAlign requires box or grid"));
+        }
+        draft.layout.content_align = Some(value);
+        Ok(node)
+    }
+
+    #[hks(name = "place", receiver, label = "Place", preview = "localOnly", fluent(group = "Alignment", order = 25))]
+    fn ui_place(
+        context: &mut UiVmContext,
+        node: UiNodeHandle,
+        #[hks(label = "Place")] value: Anchor,
+    ) -> Result<UiNodeHandle, NativeError> {
+        context.node_mut(node)?.layout.place = Some(value);
+        Ok(node)
+    }
+
+    #[hks(name = "position", receiver, label = "Position", preview = "localOnly", fluent(group = "Layout", order = 9))]
+    fn ui_position(
+        context: &mut UiVmContext,
+        node: UiNodeHandle,
+        #[hks(label = "X")] x: Option<HksBindable<Dim>>,
+        #[hks(label = "Y")] y: Option<HksBindable<Dim>>,
+        #[hks(label = "Anchor")] anchor: Option<Anchor>,
+    ) -> Result<UiNodeHandle, NativeError> {
+        let draft = context.node_mut(node)?;
+        draft.layout.positioned = true;
+        if let Some(x) = x {
+            match x {
+                HksBindable::Binding(binding) => draft.pos_x_binding = Some(binding),
+                HksBindable::Value(Dim(len)) => {
+                    draft.pos_x_binding = None;
+                    draft.layout.position_x = Some(len.validate_position("UI position x")?);
+                }
+            }
+        }
+        if let Some(y) = y {
+            match y {
+                HksBindable::Binding(binding) => draft.pos_y_binding = Some(binding),
+                HksBindable::Value(Dim(len)) => {
+                    draft.pos_y_binding = None;
+                    draft.layout.position_y = Some(len.validate_position("UI position y")?);
+                }
+            }
+        }
+        if let Some(anchor) = anchor {
+            draft.layout.position_anchor = anchor;
+        }
+        Ok(node)
+    }
+
+    #[hks(name = "offset", receiver, label = "Offset", preview = "localOnly", fluent(group = "Transform", order = 26))]
+    fn ui_offset(
+        context: &mut UiVmContext,
+        node: UiNodeHandle,
+        #[hks(label = "X", subtype = "pixel", range(-10000.0, 10000.0, step = 1.0, soft_min = -400.0, soft_max = 400.0, decimals = 1), seed = 0.0)] x: Option<f64>,
+        #[hks(label = "Y", subtype = "pixel", range(-10000.0, 10000.0, step = 1.0, soft_min = -400.0, soft_max = 400.0, decimals = 1), seed = 0.0)] y: Option<f64>,
+    ) -> Result<UiNodeHandle, NativeError> {
+        let draft = context.node_mut(node)?;
+        if let Some(x) = x {
+            draft.layout.offset[0] = finite_f32(x, "UI offset x")?;
+        }
+        if let Some(y) = y {
+            draft.layout.offset[1] = finite_f32(y, "UI offset y")?;
+        }
+        Ok(node)
+    }
+
+    #[hks(name = "zIndex", receiver, label = "Z-Index", preview = "localOnly", fluent(group = "Layout", order = 27))]
+    fn ui_z_index(
+        context: &mut UiVmContext,
+        node: UiNodeHandle,
+        #[hks(label = "Z-Index", range(-10000.0, 10000.0, step = 1.0, soft_min = -10.0, soft_max = 100.0), seed = 0)] value: i32,
+    ) -> Result<UiNodeHandle, NativeError> {
+        context.node_mut(node)?.layout.z_index = Some(value);
         Ok(node)
     }
 
@@ -927,12 +1264,43 @@ mod native_ui {
         #[hks(label = "Blue", range(0.0, 1.0, step = 0.01, decimals = 2), seed = 0.12)] blue: f64,
         #[hks(label = "Alpha", range(0.0, 1.0, step = 0.01, decimals = 2), seed = 0.9)] alpha: f64,
     ) -> Result<UiNodeHandle, NativeError> {
-        context.node_mut(node)?.surface = Some([
+        context.node_mut(node)?.layout.surface = Some([
             color_component(red)?,
             color_component(green)?,
             color_component(blue)?,
             color_component(alpha)?,
         ]);
+        Ok(node)
+    }
+
+    #[hks(name = "border", receiver, label = "Border", preview = "localOnly", fluent(group = "Appearance", order = 31))]
+    fn ui_border(
+        context: &mut UiVmContext,
+        node: UiNodeHandle,
+        #[hks(label = "Width", subtype = "pixel", range(0.0, 128.0, step = 1.0, soft_min = 0.0, soft_max = 16.0, decimals = 1), seed = 1.0)] width: f64,
+        #[hks(label = "Red", range(0.0, 1.0, step = 0.01, decimals = 2), seed = 1.0)] red: f64,
+        #[hks(label = "Green", range(0.0, 1.0, step = 0.01, decimals = 2), seed = 1.0)] green: f64,
+        #[hks(label = "Blue", range(0.0, 1.0, step = 0.01, decimals = 2), seed = 1.0)] blue: f64,
+        #[hks(label = "Alpha", range(0.0, 1.0, step = 0.01, decimals = 2), seed = 1.0)] alpha: f64,
+    ) -> Result<UiNodeHandle, NativeError> {
+        let draft = context.node_mut(node)?;
+        draft.layout.border_width = Some(non_negative(width, "UI border width")?);
+        draft.layout.border_color = Some([
+            color_component(red)?,
+            color_component(green)?,
+            color_component(blue)?,
+            color_component(alpha)?,
+        ]);
+        Ok(node)
+    }
+
+    #[hks(name = "radius", receiver, label = "Corner Radius", preview = "localOnly", fluent(group = "Appearance", order = 31))]
+    fn ui_radius(
+        context: &mut UiVmContext,
+        node: UiNodeHandle,
+        #[hks(label = "Radius", subtype = "pixel", range(0.0, 1000.0, step = 1.0, soft_min = 0.0, soft_max = 64.0, decimals = 1), seed = 8.0)] value: f64,
+    ) -> Result<UiNodeHandle, NativeError> {
+        context.node_mut(node)?.layout.radius = Some(non_negative(value, "UI radius")?);
         Ok(node)
     }
 
@@ -1027,24 +1395,6 @@ mod native_ui {
         Ok(node)
     }
 
-    #[hks(name = "centered", receiver)]
-    fn centered(
-        context: &mut UiVmContext,
-        node: UiNodeHandle,
-    ) -> Result<UiNodeHandle, NativeError> {
-        let draft = context.node_mut(node)?;
-        if !matches!(
-            draft.kind,
-            UiDraftKind::Row | UiDraftKind::Column | UiDraftKind::ChoiceOptions(_)
-        ) {
-            return Err(NativeError::message(
-                "centered requires row, column or choiceOptions",
-            ));
-        }
-        draft.centered = true;
-        Ok(node)
-    }
-
     #[hks(name = "rotation", receiver)]
     fn rotation(
         context: &mut UiVmContext,
@@ -1058,30 +1408,13 @@ mod native_ui {
         Ok(node)
     }
 
-    #[hks(name = "panel", receiver)]
-    fn ui_panel(
+    #[hks(name = "backgroundImage", receiver, label = "Background Image", fluent(group = "Appearance", order = 34))]
+    fn ui_background_image(
         context: &mut UiVmContext,
         node: UiNodeHandle,
-        panel: bool,
+        #[hks(label = "Texture", asset = "texture")] path: String,
     ) -> Result<UiNodeHandle, NativeError> {
-        let draft = context.node_mut(node)?;
-        draft.panel = panel;
-        if matches!(draft.kind, UiDraftKind::Screen) && !draft.padding_explicit {
-            draft.padding = if panel { 24.0 } else { 0.0 };
-        }
-        if matches!(draft.kind, UiDraftKind::Screen) && !draft.gap_explicit {
-            draft.gap = if panel { 12.0 } else { 0.0 };
-        }
-        Ok(node)
-    }
-
-    #[hks(name = "background", receiver, label = "Background Texture", fluent(group = "Appearance", order = 34))]
-    fn ui_background(
-        context: &mut UiVmContext,
-        node: UiNodeHandle,
-        #[hks(label = "Texture", asset = "texture")] texture: String,
-    ) -> Result<UiNodeHandle, NativeError> {
-        context.node_mut(node)?.background_texture = Some(texture);
+        context.node_mut(node)?.background_texture = Some(path);
         Ok(node)
     }
 
@@ -1105,7 +1438,7 @@ mod native_ui {
         Ok(node)
     }
 
-    #[hks(name = "overlay", receiver, label = "Overlay Color", fluent(group = "Appearance", order = 40))]
+    #[hks(name = "overlay", receiver, label = "Overlay Color", fluent(group = "Mount", order = 40))]
     fn ui_overlay(
         context: &mut UiVmContext,
         node: UiNodeHandle,
@@ -1114,7 +1447,9 @@ mod native_ui {
         #[hks(label = "Blue", range(0.0, 1.0, step = 0.01, decimals = 2), seed = 0.0)] blue: f64,
         #[hks(label = "Alpha", range(0.0, 1.0, step = 0.01, decimals = 2), seed = 0.5)] alpha: f64,
     ) -> Result<UiNodeHandle, NativeError> {
-        context.node_mut(node)?.overlay = Some([
+        let draft = context.node_mut(node)?;
+        draft.mark_root_metadata("overlay");
+        draft.overlay = Some([
             color_component(red)?,
             color_component(green)?,
             color_component(blue)?,
@@ -1130,11 +1465,7 @@ mod native_ui {
         order: i32,
     ) -> Result<UiNodeHandle, NativeError> {
         let draft = context.node_mut(node)?;
-        if !matches!(draft.kind, UiDraftKind::Screen) {
-            return Err(NativeError::message(
-                "overlayOrder requires a screen or canvas root",
-            ));
-        }
+        draft.mark_root_metadata("overlayOrder");
         draft.overlay_order = Some(order);
         Ok(node)
     }
@@ -1203,16 +1534,17 @@ mod native_ui {
         Ok(node)
     }
 
-    #[hks(name = "stretch", receiver)]
-    fn ui_stretch(
+    #[hks(name = "contentFit", receiver, label = "Content Fit", preview = "localOnly", fluent(group = "Appearance", order = 43))]
+    fn ui_content_fit(
         context: &mut UiVmContext,
         node: UiNodeHandle,
+        #[hks(label = "Fit")] value: ContentFit,
     ) -> Result<UiNodeHandle, NativeError> {
         let draft = context.node_mut(node)?;
         if !matches!(draft.kind, UiDraftKind::Image(_)) {
-            return Err(NativeError::message("stretch requires an image node"));
+            return Err(NativeError::message("contentFit requires an image node"));
         }
-        draft.layout.image_stretch = true;
+        draft.layout.content_fit = value;
         Ok(node)
     }
 
@@ -1393,19 +1725,19 @@ mod native_ui {
         Ok(node)
     }
 
-    #[hks(name = "defaultScrollAnchor", receiver)]
-    fn default_scroll_anchor(
+    #[hks(name = "initialScroll", receiver, label = "Initial Scroll", fluent(group = "Scroll", order = 60))]
+    fn initial_scroll(
         context: &mut UiVmContext,
         node: UiNodeHandle,
-        anchor: crate::ui::ScrollAnchor,
+        #[hks(label = "Anchor")] value: crate::ui::ScrollAnchor,
     ) -> Result<UiNodeHandle, NativeError> {
         let draft = context.node_mut(node)?;
-        if !matches!(draft.kind, UiDraftKind::Scrollable) {
+        if !matches!(draft.kind, UiDraftKind::Scrollable(_)) {
             return Err(NativeError::message(
-                "defaultScrollAnchor requires scrollable",
+                "initialScroll requires scroll",
             ));
         }
-        draft.default_scroll_anchor = anchor;
+        draft.default_scroll_anchor = value;
         Ok(node)
     }
 
@@ -1667,43 +1999,63 @@ mod ui_actions {
                 "ui.open can only be called inside an event callback (such as .onClick), not during UI render",
             ));
         }
-        let Some(first) = call.arguments.first() else {
+        let [component_arg, props_arg] = call.arguments.as_slice() else {
             return Err(NativeError::message(
-                "ui.open requires a component function or role",
+                "ui.open requires a component function and props argument",
             ));
         };
-        if call.arguments.len() > 2 {
-            return Err(NativeError::message(
-                "ui.open accepts at most one component and one props argument",
-            ));
+        if !matches!(component_arg.value, Value::Function { .. }) {
+            return Err(NativeError::TypeMismatch("UI component function reference"));
         }
-        let target =
-            UiTarget::decode_with_program(&first.value, context.role_codec, context.program.as_ref())?;
+        let target = UiTarget::decode_with_program(
+            &component_arg.value,
+            context.role_codec,
+            context.program.as_ref(),
+        )?;
         if matches!(&target, UiTarget::Component(path) if path.trim().is_empty()) {
             return Err(NativeError::message("UI component must not be empty"));
         }
-        let origin = if matches!(&target, UiTarget::Component(_)) {
-            context
-                .ui_call_origin
-                .take()
-                .or_else(|| context.navigation_origin.clone())
-        } else {
-            None
-        };
-        let arguments = call
-            .arguments
-            .iter()
-            .skip(1)
-            .map(|argument| {
-                crate::script::ui::UiPayload::encode(&argument.value, &context.symbols)
-                    .map_err(NativeError::message)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+        let origin = context
+            .ui_call_origin
+            .take()
+            .or_else(|| context.navigation_origin.clone());
+        let payload = crate::script::ui::UiPayload::encode(&props_arg.value, &context.symbols)
+            .map_err(NativeError::message)?;
         Ok(context
             .insert_effect(UiEffect::OpenUi {
                 target,
                 origin,
-                arguments,
+                arguments: vec![payload],
+            })
+            .into_hks_value())
+    }
+
+    #[hks(name = "openRole", raw)]
+    fn native_open_role(
+        context: &mut UiVmContext,
+        call: &hiraku_script::BuiltinCall,
+    ) -> Result<Value, NativeError> {
+        if !context.in_callback {
+            return Err(NativeError::message(
+                "ui.openRole can only be called inside an event callback (such as .onClick), not during UI render",
+            ));
+        }
+        let [role_arg, props_arg] = call.arguments.as_slice() else {
+            return Err(NativeError::message(
+                "ui.openRole requires a Role and props argument",
+            ));
+        };
+        let role = context
+            .role_codec
+            .ok_or(NativeError::TypeMismatch("Role"))?
+            .decode(&role_arg.value)?;
+        let payload = crate::script::ui::UiPayload::encode(&props_arg.value, &context.symbols)
+            .map_err(NativeError::message)?;
+        Ok(context
+            .insert_effect(UiEffect::OpenUi {
+                target: UiTarget::Role(role),
+                origin: None,
+                arguments: vec![payload],
             })
             .into_hks_value())
     }
@@ -1787,11 +2139,20 @@ fn ui_result(
         .unwrap_or(&Value::Unit);
     let value = crate::script::ui::UiPayload::encode(argument, &context.symbols)
         .map_err(NativeError::message)?;
+    if !complete {
+        if context.modal_close_consumed {
+            return Ok(Value::Unit);
+        }
+        context.modal_close_consumed = true;
+    }
     Ok(context
         .insert_effect(if complete {
             UiEffect::CompleteUi { value }
         } else {
-            UiEffect::CloseUi { value }
+            UiEffect::CloseUi {
+                value,
+                instance: context.modal_instance_id,
+            }
         })
         .into_hks_value())
 }
@@ -2296,55 +2657,14 @@ fn validate_phase_animation(
     Ok(())
 }
 
-pub(crate) fn assign_ui_position(
-    layout: &mut ScreenLayout,
-    position: UiPosition,
-) -> Result<(), NativeError> {
-    layout.left = None;
-    layout.top = None;
-    layout.left_percent = None;
-    layout.top_percent = None;
-    match position {
-        UiPosition::Absolute(x, y) => {
-            layout.left = Some(finite_f32(x, "absolute UI x")?);
-            layout.top = Some(finite_f32(y, "absolute UI y")?);
-        }
-        UiPosition::Relative(x, y) => {
-            layout.left_percent = Some(percent(x, "relative UI x")?);
-            layout.top_percent = Some(percent(y, "relative UI y")?);
-        }
-    }
-    Ok(())
+pub(crate) fn decode_reactive_size_dim(value: &Value, label: &str) -> Result<Length, NativeError> {
+    let Dim(len) = Dim::from_hks_value(value)?;
+    len.validate_size(label)
 }
 
-pub(crate) fn assign_ui_size(layout: &mut ScreenLayout, size: UiSize) -> Result<(), NativeError> {
-    layout.fit_content = matches!(size, UiSize::Fit);
-    layout.width = None;
-    layout.height = None;
-    layout.width_percent = None;
-    layout.height_percent = None;
-    match size {
-        UiSize::Fit => layout.fit_content = true,
-        UiSize::Absolute(width, height) => {
-            layout.width = Some(non_negative(width, "absolute UI width")?);
-            layout.height = Some(non_negative(height, "absolute UI height")?);
-        }
-        UiSize::Relative(width, height) => {
-            layout.width_percent = Some(percent(width, "relative UI width")?);
-            layout.height_percent = Some(percent(height, "relative UI height")?);
-        }
-    }
-    Ok(())
-}
-
-pub(crate) fn ui_geometry(value: &Value, size: bool) -> Result<ScreenLayout, NativeError> {
-    let mut layout = ScreenLayout::default();
-    if size {
-        assign_ui_size(&mut layout, UiSize::from_hks_value(value)?)?;
-    } else {
-        assign_ui_position(&mut layout, UiPosition::from_hks_value(value)?)?;
-    }
-    Ok(layout)
+pub(crate) fn decode_reactive_position_dim(value: &Value, label: &str) -> Result<Length, NativeError> {
+    let Dim(len) = Dim::from_hks_value(value)?;
+    len.validate_position(label)
 }
 
 pub(crate) fn finite_f32(value: f64, label: &str) -> Result<f32, NativeError> {
@@ -2377,15 +2697,6 @@ pub(crate) fn positive(value: f64, label: &str) -> Result<f32, NativeError> {
         )));
     }
     Ok(value)
-}
-
-pub(crate) fn percent(value: f64, label: &str) -> Result<f32, NativeError> {
-    if !value.is_finite() || !(0.0..=100.0).contains(&value) {
-        return Err(NativeError::message(format!(
-            "{label} must be between 0 and 100"
-        )));
-    }
-    Ok(value as f32)
 }
 
 fn color_component(value: f64) -> Result<f32, NativeError> {
@@ -2465,17 +2776,20 @@ pub(super) fn ui_registry(values: &UiContext) -> NativeRegistry<UiVmContext> {
 
 pub(super) fn registry_with_models(values: &UiContext, expose: impl Fn(&str) -> bool) -> NativeRegistry<UiVmContext> {
     let mut registry = NativeRegistry::new();
-    let role = crate::script::capabilities::ui_roles::UiRole::hks_script_type(&mut registry);
     registry
         .define_global(
             "input",
             crate::input::policy::InputPermissions::model_type(),
         )
         .expect("built-in input model must be defined once");
+    Length::register_hks(&mut registry).expect("Length registration");
+    Align::register_hks(&mut registry).expect("Align registration");
+    Justify::register_hks(&mut registry).expect("Justify registration");
+    Anchor::register_hks(&mut registry).expect("Anchor registration");
+    Axis::register_hks(&mut registry).expect("Axis registration");
+    ContentFit::register_hks(&mut registry).expect("ContentFit registration");
+    UiViewport::register_hks(&mut registry).expect("UiViewport registration");
     crate::ui::ScrollAnchor::register_hks(&mut registry).expect("scroll anchor registration");
-    UiPosition::register_hks(&mut registry)
-        .expect("UiPosition registration must be internally consistent");
-    UiSize::register_hks(&mut registry).expect("UiSize registration must be internally consistent");
     UiTransition::register_hks(&mut registry).expect("UI transition registration");
     crate::ui::UiKeyframe::register_hks(&mut registry).expect("UI keyframe registration");
     crate::ui::UiHoverRect::register_hks(&mut registry).expect("hover rectangle registration");
@@ -2558,183 +2872,68 @@ pub(super) fn registry_with_models(values: &UiContext, expose: impl Fn(&str) -> 
     application_actions::register_hks(&mut registry).expect("application UI actions register once");
     profile_api::register_hks(&mut registry).expect("profile API must register once");
     let ui_node_ty = ScriptType::Named(ui_node);
+    crate::script::capabilities::ui_roles::register_roles(&mut registry, ui_node_ty.clone());
     let allow_overlay_id = hiraku_script::native::stable_builtin_id("allowOverlay");
-    let overlay_p_sym = registry.define_type("__ui_overlay_P");
-    let overlay_p = ScriptType::TypeParameter(overlay_p_sym);
     registry
         .set_signature(
             allow_overlay_id,
             hiraku_script::FunctionSignature {
                 receiver: Some(ui_node_ty.clone()),
-                parameters: vec![ScriptType::Callable {
-                    receiver: None,
-                    parameters: Vec::new(),
-                    result: Box::new(ui_node_ty.clone()),
-                }],
+                parameters: vec![ScriptType::Function],
                 variadic: None,
                 result: ui_node_ty.clone(),
                 auto_bounds: Vec::new(),
             },
         )
-        .expect("UiNode.allowOverlay fn() signature");
-    registry
-        .add_overload(
-            allow_overlay_id,
-            hiraku_script::FunctionSignature {
-                receiver: Some(ui_node_ty.clone()),
-                parameters: vec![ScriptType::Callable {
-                    receiver: None,
-                    parameters: vec![overlay_p],
-                    result: Box::new(ui_node_ty.clone()),
-                }],
-                variadic: None,
-                result: ui_node_ty.clone(),
-                auto_bounds: Vec::new(),
-            },
-        )
-        .expect("UiNode.allowOverlay fn(P) signature");
-    registry
-        .add_overload(
-            allow_overlay_id,
-            hiraku_script::FunctionSignature {
-                receiver: Some(ui_node_ty.clone()),
-                parameters: vec![ScriptType::String],
-                variadic: None,
-                result: ui_node_ty.clone(),
-                auto_bounds: Vec::new(),
-            },
-        )
-        .expect("UiNode.allowOverlay string signature");
+        .expect("UiNode.allowOverlay signature");
     let ui_open_id = hiraku_script::native::stable_builtin_id("ui.open");
-    let open_r_sym = registry.define_type("__ui_vm_open_R");
+    let ui_open_role_id = hiraku_script::native::stable_builtin_id("ui.openRole");
     let open_p_sym = registry.define_type("__ui_vm_open_P");
-    let open_r = ScriptType::TypeParameter(open_r_sym);
+    let open_r_sym = registry.define_type("__ui_vm_open_R");
     let open_p = ScriptType::TypeParameter(open_p_sym);
+    let open_r = ScriptType::TypeParameter(open_r_sym);
+    let modal_pr = crate::script::capabilities::ui_roles::modal_script_type(
+        &mut registry,
+        open_p.clone(),
+        open_r.clone(),
+    );
+    let modal_fn = ScriptType::Callable {
+        receiver: None,
+        parameters: vec![modal_pr],
+        result: Box::new(ui_node_ty),
+    };
+    let modal_role =
+        crate::script::capabilities::ui_roles::role_script_type(&mut registry, modal_fn.clone());
+    let open_bounds = vec![
+        (open_p_sym, "Serialize".into()),
+        (open_p_sym, "Deserialize".into()),
+        (open_r_sym, "Serialize".into()),
+        (open_r_sym, "Deserialize".into()),
+    ];
     registry
         .set_signature(
             ui_open_id,
             hiraku_script::FunctionSignature {
                 receiver: None,
-                parameters: vec![ScriptType::Callable {
-                    receiver: None,
-                    parameters: vec![ScriptType::Callable {
-                        receiver: None,
-                        parameters: vec![open_r.clone()],
-                        result: Box::new(ScriptType::Unit),
-                    }],
-                    result: Box::new(ui_node_ty.clone()),
-                }],
+                parameters: vec![modal_fn, open_p.clone()],
                 variadic: None,
                 result: ScriptType::Named(ui_effect),
-                auto_bounds: Vec::new(),
+                auto_bounds: open_bounds.clone(),
             },
         )
-        .expect("UI open primary signature");
+        .expect("UI open signature");
     registry
-        .add_overload(
-            ui_open_id,
+        .set_signature(
+            ui_open_role_id,
             hiraku_script::FunctionSignature {
                 receiver: None,
-                parameters: vec![ScriptType::Callable {
-                    receiver: None,
-                    parameters: vec![ScriptType::Callable {
-                        receiver: None,
-                        parameters: Vec::new(),
-                        result: Box::new(ScriptType::Unit),
-                    }],
-                    result: Box::new(ui_node_ty.clone()),
-                }],
+                parameters: vec![modal_role, open_p],
                 variadic: None,
                 result: ScriptType::Named(ui_effect),
-                auto_bounds: Vec::new(),
+                auto_bounds: open_bounds,
             },
         )
-        .expect("UI open unit-close overload");
-    registry
-        .add_overload(
-            ui_open_id,
-            hiraku_script::FunctionSignature {
-                receiver: None,
-                parameters: vec![
-                    ScriptType::Callable {
-                        receiver: None,
-                        parameters: vec![
-                            open_p.clone(),
-                            ScriptType::Callable {
-                                receiver: None,
-                                parameters: vec![open_r],
-                                result: Box::new(ScriptType::Unit),
-                            },
-                        ],
-                        result: Box::new(ui_node_ty.clone()),
-                    },
-                    open_p.clone(),
-                ],
-                variadic: None,
-                result: ScriptType::Named(ui_effect),
-                auto_bounds: vec![
-                    (open_p_sym, "Serialize".into()),
-                    (open_p_sym, "Deserialize".into()),
-                ],
-            },
-        )
-        .expect("UI open props+result overload");
-    registry
-        .add_overload(
-            ui_open_id,
-            hiraku_script::FunctionSignature {
-                receiver: None,
-                parameters: vec![
-                    ScriptType::Callable {
-                        receiver: None,
-                        parameters: vec![
-                            open_p.clone(),
-                            ScriptType::Callable {
-                                receiver: None,
-                                parameters: Vec::new(),
-                                result: Box::new(ScriptType::Unit),
-                            },
-                        ],
-                        result: Box::new(ui_node_ty),
-                    },
-                    open_p.clone(),
-                ],
-                variadic: None,
-                result: ScriptType::Named(ui_effect),
-                auto_bounds: vec![
-                    (open_p_sym, "Serialize".into()),
-                    (open_p_sym, "Deserialize".into()),
-                ],
-            },
-        )
-        .expect("UI open props+unit-close overload");
-    registry
-        .add_overload(
-            ui_open_id,
-            hiraku_script::FunctionSignature {
-                receiver: None,
-                parameters: vec![role.clone()],
-                variadic: None,
-                result: ScriptType::Named(ui_effect),
-                auto_bounds: Vec::new(),
-            },
-        )
-        .expect("UI open role overload");
-    registry
-        .add_overload(
-            ui_open_id,
-            hiraku_script::FunctionSignature {
-                receiver: None,
-                parameters: vec![role, open_p],
-                variadic: None,
-                result: ScriptType::Named(ui_effect),
-                auto_bounds: vec![
-                    (open_p_sym, "Serialize".into()),
-                    (open_p_sym, "Deserialize".into()),
-                ],
-            },
-        )
-        .expect("UI open role+props overload");
+        .expect("UI openRole signature");
     let state_t_sym = registry.define_type("__ui_state_T");
     let state_t = ScriptType::TypeParameter(state_t_sym);
     registry
@@ -2817,42 +3016,6 @@ pub(super) fn registry_with_models(values: &UiContext, expose: impl Fn(&str) -> 
     story_actions::register_hks(&mut registry)
         .expect("story actions must be internally consistent");
     registry
-        .set_signature(
-            hiraku_script::native::stable_builtin_id("button"),
-            hiraku_script::FunctionSignature {
-                receiver: None,
-                parameters: vec![
-                    ScriptType::Any,
-                    ScriptType::Optional(Box::new(ScriptType::Callable {
-                        receiver: None,
-                        parameters: Vec::new(),
-                        result: Box::new(ScriptType::Unit),
-                    })),
-                ],
-                variadic: None,
-                result: ScriptType::Named(ui_node),
-                auto_bounds: Vec::new(),
-            },
-        )
-        .expect("button signature must target its raw native implementation");
-    registry
-        .set_authoring_metadata(
-            hiraku_script::native::stable_builtin_id("button"),
-            hiraku_script::NativeAuthoringMeta::new()
-                .with_display_label("Button")
-                .with_category("Widgets")
-                .with_role("contentBuilder")
-                .with_parameters(vec![
-                    hiraku_script::NativeParamAuthoringMeta::from_rust_ident("value")
-                        .with_display_label("Value"),
-                    hiraku_script::NativeParamAuthoringMeta::from_rust_ident("content")
-                        .with_is_option(true)
-                        .with_display_label("Content")
-                        .with_role("contentBuilder"),
-                ]),
-        )
-        .expect("button authoring metadata");
-    registry
         .set_raw_param_names(hiraku_script::native::stable_builtin_id("item"), ["list", "index"])
         .expect("item param names");
     registry
@@ -2886,13 +3049,16 @@ pub(super) fn registry_with_models(values: &UiContext, expose: impl Fn(&str) -> 
                     repeatable: true,
                     order: Some(90),
                 })
-                .with_parameters(overlay_target_param())
-                .with_overload_parameters(vec![overlay_target_param(), overlay_target_param()]),
+                .with_parameters(overlay_target_param()),
         )
         .expect("allowOverlay authoring metadata");
     let ui_open_comp = || {
         hiraku_script::NativeParamAuthoringMeta::from_rust_ident("component")
             .with_display_label("Component")
+    };
+    let ui_open_role_param = || {
+        hiraku_script::NativeParamAuthoringMeta::from_rust_ident("role")
+            .with_display_label("Role")
     };
     let ui_open_props = || {
         hiraku_script::NativeParamAuthoringMeta::from_rust_ident("props")
@@ -2904,16 +3070,18 @@ pub(super) fn registry_with_models(values: &UiContext, expose: impl Fn(&str) -> 
             hiraku_script::NativeAuthoringMeta::new()
                 .with_display_label("Open UI")
                 .with_category("ui")
-                .with_parameters(vec![ui_open_comp()])
-                .with_overload_parameters(vec![
-                    vec![ui_open_comp()],
-                    vec![ui_open_comp(), ui_open_props()],
-                    vec![ui_open_comp(), ui_open_props()],
-                    vec![ui_open_comp()],
-                    vec![ui_open_comp(), ui_open_props()],
-                ]),
+                .with_parameters(vec![ui_open_comp(), ui_open_props()]),
         )
         .expect("ui.open authoring metadata");
+    registry
+        .set_authoring_metadata(
+            ui_open_role_id,
+            hiraku_script::NativeAuthoringMeta::new()
+                .with_display_label("Open UI Role")
+                .with_category("ui")
+                .with_parameters(vec![ui_open_role_param(), ui_open_props()]),
+        )
+        .expect("ui.openRole authoring metadata");
     registry
         .define_global(
             "time",

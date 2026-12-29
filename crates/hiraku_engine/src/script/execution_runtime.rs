@@ -681,6 +681,13 @@ impl ExecutionRuntime {
         };
         let sig = &module.bytecode.functions()[fn_idx].signature;
         let expected = match sig.parameters.last() {
+            Some(hiraku_script::ScriptType::Struct {
+                name, arguments, ..
+            }) if module.bytecode.symbols.resolve(*name) == Some("Modal")
+                && arguments.len() == 2 =>
+            {
+                arguments[1].clone()
+            }
             Some(hiraku_script::ScriptType::Callable { parameters, .. }) => match parameters.as_slice() {
                 [] => hiraku_script::ScriptType::Unit,
                 [arg] => arg.clone(),
@@ -966,7 +973,6 @@ fn scan_value_graph(
             | Value::Int(_)
             | Value::UInt(_)
             | Value::Number(_)
-            | Value::Percent(_)
             | Value::Duration(_)
             | Value::String(_)
             | Value::Symbol(_)

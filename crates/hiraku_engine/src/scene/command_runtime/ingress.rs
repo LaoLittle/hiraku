@@ -520,7 +520,7 @@ pub(crate) fn drive_story_runtime(
     mut shared_state: ResMut<SceneSharedState>,
     mut history: ResMut<DialogueHistoryState>,
     mut playback: Option<ResMut<DialogueState>>,
-    (save_captures, exit, stage, mut host_seek, host_pause, scene_clock, fast_forward): (
+    (save_captures, exit, stage, mut host_seek, host_pause, scene_clock, fast_forward, mut screen_state): (
         Query<(), With<crate::scene::save_preview::PendingSlotMutation>>,
         Option<Res<crate::runtime_control::ExitDrain>>,
         Option<Res<crate::scene::StageState>>,
@@ -528,6 +528,7 @@ pub(crate) fn drive_story_runtime(
         Option<Res<crate::stage_inspect::HostPauseState>>,
         Option<Res<Time<crate::scene::clock::SceneClock>>>,
         Option<Res<crate::scene::playback::FastForward>>,
+        Option<ResMut<crate::scene::ScreenUiState>>,
     ),
 ) {
     if runtime.is_failed() || runtime.needs_failure_cleanup() {
@@ -601,6 +602,21 @@ pub(crate) fn drive_story_runtime(
                     runtime.pending_ui_screen = None;
                     runtime.pending_ui_arguments.clear();
                     record_replay_response(&mut runtime, &response);
+                }
+                Ok(crate::script::story::ResponseDisposition::Rejected) => {
+                    crate::script::emit_script_diagnostic(
+                        "UI response rejected",
+                        "response did not satisfy the active story boundary; waiting request remains active",
+                    );
+                    if matches!(response, ScriptResponse::Choice(_) | ScriptResponse::UiResult(_))
+                        && runtime.owns_request(request)
+                        && let Some(screen) = screen_state.as_deref_mut()
+                        && screen.active_root.is_some()
+                        && screen.waiting.is_none()
+                        && screen.stack.iter().all(|(_, waiting)| *waiting != Some(request))
+                    {
+                        screen.waiting = Some(request);
+                    }
                 }
                 Ok(_) => (),
                 Err(error) => {
@@ -1721,9 +1737,10 @@ mod batch_tests {
 
     #[test]
     fn a_deadline_is_dispatched_while_the_host_wait_has_no_response() {
-        let code = crate::script::story::compile_story_bytecode(
+        let code = crate::script::story::compile_story_fixture(
             "alice.hks",
-            "clock.countdown().time(1s).onExpire(\"bob.hks\")\ndelay().time(30s).await()\n\"must not execute\"",
+            "clock.countdown().time(1s).onExpire(@bob)\ndelay().time(30s).await()\n\"must not execute\"",
+            &[("bob.hks", "")],
         )
         .expect("deadline story");
         let mut runtime = ScriptRuntimeState::default();

@@ -3,7 +3,7 @@ use super::*;
 #[test]
 fn ui_storage_author_grants_cover_checkers_and_callbacks() {
     let path = "memory://storage_policy.hks";
-    let source = r#"            canvas { button { text("Save") }.onClick {
+    let source = r#"            box { button { text("Save") }.onClick {
                 storage.save("policy-test")
                 storage.load("policy-test")
                 storage.delete("policy-test")
@@ -26,7 +26,7 @@ fn ui_storage_author_grants_cover_checkers_and_callbacks() {
         &TermCatalog::default(),
     )
     .expect("UI callbacks compile with host-granted queued storage authority");
-    let ScreenNode::Button(button) = &screen.children[0] else {
+    let ScreenNode::Button(button) = &screen.root_children()[0] else {
         panic!("storage button")
     };
     let (effects, _) = evaluate_ui_callback(
@@ -69,7 +69,7 @@ fn check_ui_entry_ignores_unrelated_story_and_ui_modules() {
             namespace: None,
             source: r#"
                 global fn main() -> UiNode {
-                    canvas {
+                    box {
                         button { @common.label("Start") }.onClick { story.goto(@super.startup) }
                     }
                 }
@@ -100,7 +100,7 @@ fn reactive_name_fallback_clears_ids_when_custom_names_are_shown() {
                     if name == "bob" { return "" }
                     return name
                 }
-                canvas { text(fallback(speaker)) }
+                box { text(fallback(speaker)) }
             "#,
         UiContext::default(),
         &TextureCatalog::default(),
@@ -108,7 +108,7 @@ fn reactive_name_fallback_clears_ids_when_custom_names_are_shown() {
         &[StoredValue::Map(BTreeMap::new())],
     )
     .expect("name UI compiles");
-    let ScreenNode::Text(text) = &screen.children[0] else {
+    let ScreenNode::Text(text) = &screen.root_children()[0] else {
         panic!("expected text")
     };
     assert_eq!(text.text, "");
@@ -135,7 +135,7 @@ fn input_callback_shapes_are_checked_during_offline_compilation() {
         "textInput(\"alice\").onCommit { value: String -> value }",
         "slider(0.5, 0.0, 1.0).onCommit { value: Float -> 1 }",
     ] {
-        let source = format!("screen {{ {source} }}");
+        let source = format!("box {{ {source} }}");
         assert!(
             validate_ui_source("memory://input_callback.hks", &source).is_err(),
             "invalid input callback compiled: {source}"
@@ -146,7 +146,7 @@ fn input_callback_shapes_are_checked_during_offline_compilation() {
         "textInput(\"alice\").onChange { value: String -> () }.onCommit { value: String -> () }",
         "slider(0.5, 0.0, 1.0).onChange { value: Float -> () }.onCommit { value: Float -> () }",
     ] {
-        let source = format!("screen {{ {source} }}");
+        let source = format!("box {{ {source} }}");
         validate_ui_source("memory://input_callback.hks", &source)
             .unwrap_or_else(|error| panic!("valid callback failed: {source}\n{error}"));
     }
@@ -156,13 +156,13 @@ fn input_callback_shapes_are_checked_during_offline_compilation() {
 fn nonterminating_click_does_not_execute_during_mount() {
     let screen = evaluate_ui_component_named(
         "memory://callback.hks",
-        "screen { button { text(\"Run\") }.onClick { while true {} } }",
+        "box { button { text(\"Run\") }.onClick { while true {} } }",
         UiContext::default(),
         &TextureCatalog::default(),
         &TermCatalog::default(),
     )
     .expect("mount does not evaluate onClick");
-    let ScreenNode::Button(button) = &screen.children[0] else {
+    let ScreenNode::Button(button) = &screen.root_children()[0] else {
         panic!("expected button")
     };
     let error = evaluate_ui_callback(
@@ -177,7 +177,7 @@ fn nonterminating_click_does_not_execute_during_mount() {
 #[test]
 fn story_text_templates_cross_the_ui_boundary_and_render_in_the_ui_language() {
     let (_directory, vfs) = crate::localization::tests::project(Some("id,original,zh-TW\ncard,你好，#env.name,妳好，#env.name！\n"));
-    let ui_source = "global fn card(args: .{ label: TextTemplate }, close: Fn() -> Unit) -> UiNode { screen { text(args.label); button { text(\"OK\") }.onClick { close() } } }";
+    let ui_source = "global fn card(modal: Modal<.{ label: TextTemplate }, Unit>) -> UiNode { column { text(modal.props.label); button { text(\"OK\") }.onClick { modal.closer.close(()) } } }";
     let story = crate::script::project::compile_library_project(vec![
         hiraku_script::ScriptSource { path: "card.hks".into(), namespace: None, source: ui_source.into() },
         hiraku_script::ScriptSource {
@@ -199,7 +199,7 @@ fn story_text_templates_cross_the_ui_boundary_and_render_in_the_ui_language() {
     context.update_models(&models);
     let screen = evaluate_ui_sources_with_args("card.hks", &sources.sources, context,
         &TextureCatalog::default(), &TermCatalog::default(), &arguments, &manifest).unwrap();
-    let ScreenNode::Text(text) = &screen.children[0] else { panic!("{:?}", screen.children) };
+    let ScreenNode::Text(text) = &screen.root_children()[0] else { panic!("{:?}", screen.root_children()) };
     assert_eq!(hiraku_text::parse(&text.text).unwrap().text, "妳好，爱丽丝！");
 }
 
@@ -208,24 +208,24 @@ fn direct_ui_helper_with_close_callback_executes_body_while_ui_open_targets_stay
     let shared_grid = r#"
 global var page: Int = 3
 
-global fn renderGrid(initialPage: Int, close: Fn(Unit) -> Unit) -> UiNode {
+global fn renderGrid(initialPage: Int, closer: Closer<Unit>) -> UiNode {
     var shown = initialPage
     if shown == 0 { shown = page }
-    screen {
+    column {
         text("Page #env.shown")
         button { text("Delete") }.onClick {
             ui.open(@confirm.ask, .{ label: "Delete?" })
             ()
         }
-        button { text("Back") }.onClick { close(()) }
+        button { text("Back") }.onClick { closer.close(()) }
     }
 }
 "#;
     let load_screen = r#"
 let .{ renderGrid } = @shared_grid
 
-global fn main(close: Fn(Unit) -> Unit) -> UiNode {
-    renderGrid(0, close)
+global fn main(modal: Modal<Unit, Unit>) -> UiNode {
+    renderGrid(0, modal.closer)
 }
 "#;
     // Referenced ONLY via `ui.open(@confirm.ask, ...)` from `shared-grid.hks`:
@@ -233,19 +233,19 @@ global fn main(close: Fn(Unit) -> Unit) -> UiNode {
     let confirm_screen = r#"
 global var must_not_init: Int = panic("ui.open target initializer must stay stubbed")
 
-global fn ask(args: .{ label: String }, close: Fn(Bool) -> Unit) -> UiNode {
-    screen {
-        text(args.label)
-        button { text("Yes") }.onClick { close(true) }
-        button { text("No") }.onClick { close(false) }
+global fn ask(modal: Modal<.{ label: String }, Bool>) -> UiNode {
+    column {
+        text(modal.props.label)
+        button { text("Yes") }.onClick { modal.closer.close(true) }
+        button { text("No") }.onClick { modal.closer.close(false) }
     }
 }
 "#;
     let title_screen = r#"
-global fn main(close: Fn() -> Unit) -> UiNode {
-    screen {
-        button { text("Load") }.onClick { ui.open(@load.main) }
-        button { text("Close") }.onClick { close() }
+global fn main(modal: Modal<Unit, Unit>) -> UiNode {
+    column {
+        button { text("Load") }.onClick { ui.open(@load.main, ()) }
+        button { text("Close") }.onClick { modal.closer.close(()) }
     }
 }
 "#;
@@ -296,14 +296,14 @@ global fn main(close: Fn() -> Unit) -> UiNode {
         &manifest,
     )
     .expect("ui/load.hks::main must execute imported renderGrid without hitting unreachable()");
-    let ScreenNode::Text(text) = &screen.children[0] else {
-        panic!("expected rendered text node from renderGrid, got {:?}", screen.children);
+    let ScreenNode::Text(text) = &screen.root_children()[0] else {
+        panic!("expected rendered text node from renderGrid, got {:?}", screen.root_children());
     };
     assert_eq!(hiraku_text::parse(&text.text).unwrap().text, "Page 3");
 }
 
 #[test]
-fn centered_column_propagates_horizontal_centering_to_unsized_choice_options() {
+fn choice_options_respects_explicit_align_and_defaults_to_stretch() {
     let mut choice_model = BTreeMap::new();
     choice_model.insert("prompt".into(), crate::state::StoredValue::String("Pick one".into()));
     choice_model.insert(
@@ -318,12 +318,12 @@ fn centered_column_propagates_horizontal_centering_to_unsized_choice_options() {
     let ctx = UiContext::new(story);
 
     let centered_src = r#"
-canvas {
+box {
     column {
         choiceOptions { index: Int, label: String ->
-            button(index) { text(label) }.size(.abs(720, 72))
-        }.gap(18)
-    }.gap(28).size(.rel(100, 100)).centered()
+            button(index) { text(label) }.size(720, 72)
+        }.gap(18).align(.center)
+    }.gap(28).fill().align(.center).justify(.center)
 }
 "#;
     let screen = evaluate_ui_component_named(
@@ -334,21 +334,21 @@ canvas {
         &TermCatalog::default(),
     )
     .expect("centered choice screen evaluates");
-    let ScreenNode::Column(outer) = &screen.children[0] else {
+    let ScreenNode::Column(outer) = &screen.root_children()[0] else {
         panic!("expected outer column");
     };
     let ScreenNode::Column(choice_col) = &outer.children[0] else {
         panic!("expected choiceOptions column");
     };
-    assert_eq!(choice_col.align_items.as_deref(), Some("center"));
+    assert_eq!(choice_col.layout.align, Some(crate::ui::Align::Center));
 
     let uncentered_src = r#"
-canvas {
+box {
     column {
         choiceOptions { index: Int, label: String ->
             button(index) { text(label) }
         }.gap(18)
-    }.size(.abs(960, 520))
+    }.size(960, 520)
 }
 "#;
     let uncentered_screen = evaluate_ui_component_named(
@@ -359,11 +359,11 @@ canvas {
         &TermCatalog::default(),
     )
     .expect("uncentered choice screen evaluates");
-    let ScreenNode::Column(outer2) = &uncentered_screen.children[0] else {
+    let ScreenNode::Column(outer2) = &uncentered_screen.root_children()[0] else {
         panic!("expected outer column");
     };
     let ScreenNode::Column(choice_col2) = &outer2.children[0] else {
         panic!("expected choiceOptions column");
     };
-    assert_eq!(choice_col2.align_items.as_deref(), Some("stretch"));
+    assert_eq!(choice_col2.layout.align, Some(crate::ui::Align::Stretch));
 }

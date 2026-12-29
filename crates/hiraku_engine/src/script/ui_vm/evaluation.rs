@@ -143,6 +143,11 @@ pub(crate) fn evaluate_ui_sources_with_args(
     evaluate_ui_document(path, document, values, textures, terms, arguments)
 }
 
+fn next_modal_instance_id() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 fn evaluate_ui_document(
     path: &str,
     document: std::sync::Arc<hiraku_ui::UiDocument>,
@@ -164,6 +169,7 @@ fn evaluate_ui_document(
         library_globals: BTreeMap::new(),
         initialized_modules: Default::default(),
         profile: Default::default(),
+        modal_instance_id: next_modal_instance_id(),
     };
     composition.render(&BTreeMap::new(), textures, terms)
 }
@@ -257,12 +263,12 @@ struct ProfileExpectation {
 
 fn profile_scalar(value: &Value) -> bool {
     matches!(value, Value::Bool(_) | Value::Int(_) | Value::UInt(_) | Value::String(_)
-        | Value::Duration(_) | Value::Number(_) | Value::Percent(_))
+        | Value::Duration(_) | Value::Number(_))
 }
 
 fn same_profile_scalar(left: &Value, right: &Value) -> bool {
     match (left, right) {
-        (Value::Number(a), Value::Number(b)) | (Value::Percent(a), Value::Percent(b)) => a.to_bits() == b.to_bits(),
+        (Value::Number(a), Value::Number(b)) => a.to_bits() == b.to_bits(),
         _ => profile_scalar(left) && left == right,
     }
 }
@@ -363,6 +369,7 @@ pub(crate) struct UiComposition {
     pub(crate) library_globals: BTreeMap<String, Value>,
     pub(crate) initialized_modules: std::collections::BTreeSet<String>,
     pub(super) profile: ProfileSubscription,
+    pub(crate) modal_instance_id: u64,
 }
 
 impl UiComposition {
@@ -564,18 +571,37 @@ impl UiComposition {
             .map(|payload| payload.decode(symbols, &self.document.program))
             .collect::<Result<Vec<_>, _>>()
             .map_err(UiVmError::Invalid)?;
-        let invocation_args = match self.document.entry_mode {
-            hiraku_ui::UiEntryMode::TopLevel | hiraku_ui::UiEntryMode::NoArgs => Vec::new(),
-            hiraku_ui::UiEntryMode::PropsOnly => decoded_arguments,
-            hiraku_ui::UiEntryMode::Modal {
-                close_takes_value, ..
-            } => vec![modal_close_callable(&self.document, close_takes_value)?],
-            hiraku_ui::UiEntryMode::ModalWithProps {
-                close_takes_value, ..
-            } => {
-                let mut args = decoded_arguments;
-                args.push(modal_close_callable(&self.document, close_takes_value)?);
-                args
+        let bytecode_symbols = &self.document.program.modules[self.document.entry.0 as usize]
+            .bytecode
+            .symbols;
+        let modal_info = modal_entry_info(self.document.entry_signature(), bytecode_symbols);
+        let invocation_args = if modal_info.is_some() {
+            let props = decoded_arguments.into_iter().next().unwrap_or(Value::Unit);
+            vec![build_modal_context_value(&self.document, symbols, props)?]
+        } else {
+            match self.document.entry_mode {
+                hiraku_ui::UiEntryMode::TopLevel | hiraku_ui::UiEntryMode::NoArgs => Vec::new(),
+                hiraku_ui::UiEntryMode::PropsOnly => {
+                    if decoded_arguments.is_empty()
+                        && self.document.entry_signature().is_some_and(|sig| {
+                            matches!(sig.parameters.as_slice(), [ScriptType::Unit])
+                        })
+                    {
+                        vec![Value::Unit]
+                    } else {
+                        decoded_arguments
+                    }
+                }
+                hiraku_ui::UiEntryMode::Modal {
+                    close_takes_value, ..
+                } => vec![modal_close_callable(&self.document, close_takes_value)?],
+                hiraku_ui::UiEntryMode::ModalWithProps {
+                    close_takes_value, ..
+                } => {
+                    let mut args = decoded_arguments;
+                    args.push(modal_close_callable(&self.document, close_takes_value)?);
+                    args
+                }
             }
         };
         let vm = self
@@ -591,6 +617,7 @@ impl UiComposition {
         context.manifest = Some(self.document.program.native_manifest.clone());
         context.program = Some(self.document.program.clone());
         context.in_callback = false;
+        context.modal_instance_id = Some(self.modal_instance_id);
         context.role_codec = Some(self.role_codec);
         context.owned_globals = self.document.owned_globals.clone();
         context.local_globals = self.globals.clone();
@@ -645,26 +672,36 @@ impl UiComposition {
             textures,
         )?;
         if screen.on_back.is_none() {
-            let default_back = match self.document.entry_mode {
-                hiraku_ui::UiEntryMode::Modal {
-                    result_is_unit,
-                    result_is_optional,
-                    ..
+            let default_back = if let Some((result_is_unit, result_is_optional)) = modal_info {
+                if result_is_unit {
+                    Some("__uiModalCloseUnit")
+                } else if screen.dismissible && result_is_optional {
+                    Some("__uiModalCloseNull")
+                } else {
+                    None
                 }
-                | hiraku_ui::UiEntryMode::ModalWithProps {
-                    result_is_unit,
-                    result_is_optional,
-                    ..
-                } => {
-                    if result_is_unit {
-                        Some("__uiModalCloseUnit")
-                    } else if screen.dismissible && result_is_optional {
-                        Some("__uiModalCloseNull")
-                    } else {
-                        None
+            } else {
+                match self.document.entry_mode {
+                    hiraku_ui::UiEntryMode::Modal {
+                        result_is_unit,
+                        result_is_optional,
+                        ..
                     }
+                    | hiraku_ui::UiEntryMode::ModalWithProps {
+                        result_is_unit,
+                        result_is_optional,
+                        ..
+                    } => {
+                        if result_is_unit {
+                            Some("__uiModalCloseUnit")
+                        } else if screen.dismissible && result_is_optional {
+                            Some("__uiModalCloseNull")
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
                 }
-                _ => None,
             };
             if let Some(helper) = default_back {
                 let value = modal_helper_callable(&self.document, helper)?;
@@ -682,6 +719,7 @@ impl UiComposition {
         next.library_globals = context.library_globals;
         next.initialized_modules = context.initialized_modules;
         next.profile = context.profile_reads.expect("composition records profile reads").into();
+        screen.modal_instance_id = Some(self.modal_instance_id);
         screen.composition = Some(std::sync::Arc::new(next));
         Ok(screen)
     }
@@ -693,6 +731,53 @@ pub(crate) fn ui_stdlib_source() -> hiraku_script::ScriptSource {
         namespace: None,
         source: UI_STDLIB_SOURCE.into(),
     }
+}
+
+fn modal_entry_info(
+    signature: Option<&hiraku_script::FunctionSignature>,
+    symbols: &hiraku_script::SymbolManifest,
+) -> Option<(bool, bool)> {
+    let sig = signature?;
+    let [ScriptType::Struct { name, arguments, .. }] = sig.parameters.as_slice() else {
+        return None;
+    };
+    if symbols.resolve(*name) != Some("Modal") || arguments.len() != 2 {
+        return None;
+    }
+    let result_is_unit = matches!(arguments[1], ScriptType::Unit);
+    let result_is_optional = matches!(arguments[1], ScriptType::Optional(_));
+    Some((result_is_unit, result_is_optional))
+}
+
+fn build_modal_context_value(
+    document: &hiraku_ui::UiDocument,
+    symbols: &hiraku_script::SymbolManifest,
+    props: Value,
+) -> Result<Value, UiVmError> {
+    let close_fn = modal_helper_callable(document, "__uiModalClose")?;
+    let closer_sym = symbols
+        .find("Closer")
+        .or_else(|| document.program.native_manifest.symbols().find("Closer"))
+        .ok_or_else(|| UiVmError::Invalid("missing `Closer` symbol in UI program".into()))?;
+    let modal_sym = symbols
+        .find("Modal")
+        .or_else(|| document.program.native_manifest.symbols().find("Modal"))
+        .ok_or_else(|| UiVmError::Invalid("missing `Modal` symbol in UI program".into()))?;
+    let closer = Value::Typed {
+        type_id: closer_sym,
+        value: Box::new(Value::Map(hiraku_script::IndexMap::from([(
+            "close".to_string(),
+            close_fn.clone(),
+        )]))),
+    };
+    Ok(Value::Typed {
+        type_id: modal_sym,
+        value: Box::new(Value::Map(hiraku_script::IndexMap::from([
+            ("props".to_string(), props),
+            ("closer".to_string(), closer),
+            ("close".to_string(), close_fn),
+        ]))),
+    })
 }
 
 fn modal_close_callable(
@@ -752,6 +837,7 @@ pub(crate) fn ui_project_policy(
 
 pub(crate) fn ui_sources(path: &str, source: &str) -> Vec<hiraku_script::ScriptSource> {
     vec![
+        crate::script::stdlib::ui_types_source(crate::authoring::ScriptDomain::Ui),
         ui_stdlib_source(),
         crate::script::stdlib::profile_source(crate::authoring::ScriptDomain::Ui),
         hiraku_script::ScriptSource {
@@ -801,6 +887,7 @@ pub(crate) fn ui_project_sources(
     let selected = crate::script::project::index::StoryIndex::new(&sources)
         .and_then(|idx| idx.ui_sources_for(&sources, path));
     let mut ui_sources = vec![
+        crate::script::stdlib::ui_types_source(crate::authoring::ScriptDomain::Ui),
         ui_stdlib_source(),
         crate::script::stdlib::profile_source(crate::authoring::ScriptDomain::Ui),
     ];
@@ -885,6 +972,7 @@ pub(crate) fn compile_project_ui_documents(
     let values = UiContext::default();
     let mut ui_entries: Vec<(String, Option<String>, Option<String>)> = Vec::new();
     let mut compiled_sources = vec![
+        crate::script::stdlib::ui_types_source(crate::authoring::ScriptDomain::Ui),
         ui_stdlib_source(),
         crate::script::stdlib::profile_source(crate::authoring::ScriptDomain::Ui),
     ];
@@ -943,7 +1031,7 @@ pub(crate) fn compile_project_ui_documents(
     let index = crate::script::project::index::StoryIndex::new(sources)?;
     let prepared_by_path: BTreeMap<String, hiraku_script::ScriptSource> = compiled_sources
         .iter()
-        .skip(2)
+        .filter(|src| !src.path.starts_with("embedded://"))
         .map(|src| (src.path.clone(), src.clone()))
         .collect();
     let ui_stubs: BTreeMap<String, hiraku_script::ScriptSource> = compiled_sources
@@ -971,6 +1059,7 @@ pub(crate) fn compile_project_ui_documents(
         }
         let selected = index.ui_sources_for(sources, &entry_path)?;
         let mut entry_sources = vec![
+            crate::script::stdlib::ui_types_source(crate::authoring::ScriptDomain::Ui),
             ui_stdlib_source(),
             crate::script::stdlib::profile_source(crate::authoring::ScriptDomain::Ui),
         ];
@@ -1059,6 +1148,7 @@ pub(crate) fn check_ui_project_sources(
     let values = UiContext::default();
     let mut ui_entries = Vec::new();
     let mut compiled_sources = vec![
+        crate::script::stdlib::ui_types_source(crate::authoring::ScriptDomain::Ui),
         ui_stdlib_source(),
         crate::script::stdlib::profile_source(crate::authoring::ScriptDomain::Ui),
     ];
@@ -1105,7 +1195,7 @@ pub(crate) fn check_ui_project_sources(
     let index = crate::script::project::index::StoryIndex::new(&sources).ok();
     let prepared_by_path: BTreeMap<String, hiraku_script::ScriptSource> = compiled_sources
         .iter()
-        .skip(2)
+        .filter(|src| !src.path.starts_with("embedded://"))
         .map(|src| (src.path.clone(), src.clone()))
         .collect();
     let ui_stubs: BTreeMap<String, hiraku_script::ScriptSource> = compiled_sources
@@ -1124,6 +1214,7 @@ pub(crate) fn check_ui_project_sources(
             .and_then(|idx| idx.ui_sources_for(&sources, &entry_path).ok())
         {
             let mut list = vec![
+                crate::script::stdlib::ui_types_source(crate::authoring::ScriptDomain::Ui),
                 ui_stdlib_source(),
                 crate::script::stdlib::profile_source(crate::authoring::ScriptDomain::Ui),
             ];
@@ -1188,6 +1279,7 @@ pub(crate) fn check_ui_entry_project_source(
         }
     };
     let mut entry_sources = vec![
+        crate::script::stdlib::ui_types_source(crate::authoring::ScriptDomain::Ui),
         ui_stdlib_source(),
         crate::script::stdlib::profile_source(crate::authoring::ScriptDomain::Ui),
     ];
@@ -1258,6 +1350,7 @@ pub(crate) fn collect_ui_texts(
     let values = UiContext::default();
     let mut ui_paths = Vec::new();
     let mut compiled_sources = vec![
+        crate::script::stdlib::ui_types_source(crate::authoring::ScriptDomain::Ui),
         ui_stdlib_source(),
         crate::script::stdlib::profile_source(crate::authoring::ScriptDomain::Ui),
     ];
@@ -1700,7 +1793,7 @@ mod sync_cached_recompose_tests {
 
     #[test]
     fn can_try_sync_cached_recompose_matches_only_readonly_profile_reads() {
-        let pure = mount(r#"global var n = 0; canvas { if n > 0 { text("hi") } }"#)
+        let pure = mount(r#"global var n = 0; box { if n > 0 { text("hi") } }"#)
             .composition
             .unwrap();
         assert!(!pure.requires_io());
@@ -1709,7 +1802,7 @@ mod sync_cached_recompose_tests {
         let callback_only = mount(
             r#"
             global var n = 0
-            canvas {
+            box {
                 button { text("save") }.onClick { profile.write("n", n) }
             }
             "#,
@@ -1722,7 +1815,7 @@ mod sync_cached_recompose_tests {
         let readonly_profile = mount(
             r#"
             global var show = false
-            canvas { if show { text(profile.read("lang") ?: "en") } }
+            box { if show { text(profile.read("lang") ?: "en") } }
             "#,
         )
         .composition
@@ -1733,7 +1826,7 @@ mod sync_cached_recompose_tests {
         let mutating_profile = mount(
             r#"
             global var show = false
-            canvas {
+            box {
                 if show {
                     profile.write("lang", "ja")
                     text(profile.read("lang") ?: "en")
@@ -1755,7 +1848,7 @@ mod sync_cached_recompose_tests {
             let source = format!(
                 r#"
                 global var show = false
-                canvas {{
+                box {{
                     if show {{
                         let _ = profile.read("lang") ?: "en"
                         if {storage_expr} {{ text("yes") }}
@@ -1797,7 +1890,7 @@ mod sync_cached_recompose_tests {
         let initial = mount(
             r#"
             global var show = false
-            canvas {
+            box {
                 if show {
                     text(profile.read("greeting") ?: "fallback")
                 }
@@ -1833,9 +1926,9 @@ mod sync_cached_recompose_tests {
             .render_cached(&local, &TextureCatalog::default(), &TermCatalog::default())
             .expect("warm profile cache must render synchronously");
         assert!(
-            matches!(&warm.children[..], [ScreenNode::Text(node)] if node.text == "hello-cached"),
+            matches!(warm.root_children(), [ScreenNode::Text(node)] if node.text == "hello-cached"),
             "unexpected children: {:?}",
-            warm.children
+            warm.root_children()
         );
     }
 

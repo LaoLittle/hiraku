@@ -198,10 +198,10 @@ const SAVE_PAGE: &str = r#"fn slot(key: String) -> UiNode {
     }
 }
 global fn main(args: .{}) -> UiNode {
-    canvas {
+    box {
         var index = 0
         while index < 12 {
-            slot("benchmark-${index}")
+            slot(f"benchmark-{index}")
             index += 1
         }
     }
@@ -313,8 +313,8 @@ fn save_page_composition() {
                 .render(&globals, &textures, &terms)
                 .expect("compose save page")
         });
-        assert_eq!(screen.children.len(), 12);
-        for (index, node) in screen.children.iter().enumerate() {
+        assert_eq!(screen.root_children().len(), 12);
+        for (index, node) in screen.root_children().iter().enumerate() {
             let crate::ui::ScreenNode::Column(column) = node else {
                 panic!("slot container")
             };

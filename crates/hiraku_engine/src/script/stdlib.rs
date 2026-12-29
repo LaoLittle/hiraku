@@ -5,6 +5,19 @@ pub(super) const DIALOGUE_PATH: &str = "embedded://hiraku_engine/std/dialogue.hk
 pub(super) const DIALOGUE_CAPABILITY: &str = "dialogue.write";
 pub(super) const ACTOR_CAPABILITY: &str = "scene.actor";
 const DIALOGUE_SOURCE: &str = include_str!("std/dialogue.hks");
+const UI_TYPES_SOURCE: &str = include_str!("std/ui_types.hks");
+
+pub(crate) fn ui_types_source(domain: crate::authoring::ScriptDomain) -> ScriptSource {
+    let path = match domain {
+        crate::authoring::ScriptDomain::Story => "embedded://hiraku_engine/std/ui_types.hks",
+        crate::authoring::ScriptDomain::Ui => "embedded://hiraku_engine/std/ui/ui_types.hks",
+    };
+    ScriptSource {
+        path: path.into(),
+        namespace: None,
+        source: UI_TYPES_SOURCE.into(),
+    }
+}
 
 pub(crate) fn profile_source(domain: crate::authoring::ScriptDomain) -> ScriptSource {
     let path = match domain {

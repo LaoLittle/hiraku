@@ -438,7 +438,7 @@ impl Encoder {
             Value::Optional(Some(inner)) => {
                 self.encode_hks(inner, heap, visiting, depth + 1, is_top_level)
             }
-            Value::Number(v) | Value::Percent(v) => self.write_f32(*v),
+            Value::Number(v) => self.write_f32(*v),
             Value::Int(v) => self.write_i32(*v),
             Value::UInt(v) => self.write_u32(*v),
             Value::Bool(v) => self.write_bool(*v),
@@ -591,6 +591,7 @@ impl Encoder {
             }
             HsonValue::Null => Err(Std140Error::UnsupportedType("Null")),
             HsonValue::String(_) => Err(Std140Error::UnsupportedType("String")),
+            HsonValue::Enum { .. } => Err(Std140Error::UnsupportedType("Enum")),
         }
     }
 
@@ -714,7 +715,7 @@ fn extract_hks_numeric_scalar(
         Value::Optional(Some(inner)) => {
             extract_hks_numeric_scalar(inner, heap, visiting, depth + 1)
         }
-        Value::Number(v) | Value::Percent(v) => Ok(Some(NumericScalar::Float(*v))),
+        Value::Number(v) => Ok(Some(NumericScalar::Float(*v))),
         Value::Duration(d) => Ok(Some(NumericScalar::Float(d.as_seconds()))),
         Value::Int(v) => Ok(Some(NumericScalar::Int(*v))),
         Value::UInt(v) => Ok(Some(NumericScalar::UInt(*v))),
@@ -807,7 +808,6 @@ fn hks_value_kind_name(value: &Value) -> &'static str {
         Value::Int(_) => "Int",
         Value::UInt(_) => "UInt",
         Value::Number(_) => "Float",
-        Value::Percent(_) => "Percent",
         Value::Duration(_) => "Duration",
         Value::String(_) => "String",
         Value::TextTemplate(_) => "TextTemplate",
@@ -1332,7 +1332,7 @@ mod tests {
     fn encodes_heap_objects_duration_percent_and_rejects_invalid_inputs() {
         let mut heap = ObjectHeap::default();
         let inner_ref = heap
-            .allocate(Value::Tuple(vec![Value::Percent(0.5), Value::Int(2)]))
+            .allocate(Value::Tuple(vec![Value::Number(0.5), Value::Int(2)]))
             .expect("alloc tuple");
         let root_ref = heap
             .allocate(Value::Map(IndexMap::from([

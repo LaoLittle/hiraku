@@ -188,7 +188,7 @@ mod tests {
     fn component(body: &str) -> Result<crate::ui::ScreenSpec, crate::script::ui_vm::UiVmError> {
         crate::script::ui_vm::evaluate_ui_component_named_with_args(
             "memory://audio.hks", &format!(
-                "canvas {{}}.onUpdate {{ delta: Duration -> {body} }}"),
+                "box {{}}.onUpdate {{ delta: Duration -> {body} }}"),
             UiContext::default(), &TextureCatalog::default(), &TermCatalog::default(), &[crate::state::StoredValue::Map(BTreeMap::new())],
         )
     }
@@ -245,7 +245,7 @@ mod tests {
             "memory://audio_factory.hks",
             r#"global var calls: Int = 0
 fn sound() -> UiSfxBuilder { calls += 1; sfx("click").volume(0.5) }
-canvas {}.onUpdate { delta: Duration ->
+box {}.onUpdate { delta: Duration ->
     sound().channel("ambient").looped(true)
 }"#,
             UiContext::default(), &TextureCatalog::default(), &TermCatalog::default(), &[crate::state::StoredValue::Map(BTreeMap::new())],

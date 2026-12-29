@@ -209,12 +209,23 @@ pub(crate) fn preserve_ui_animations(world: &mut World, root: Entity, next: &[En
         };
         used[index] = true;
         let old = &old_animations[index];
-        if let Some(transform) = world.get::<UiTransform>(old.entity).cloned()
-            && let Ok(mut entity) = world.get_entity_mut(fresh.entity)
+        let old_state = world.get::<crate::ui::UiTransformState>(old.entity).copied();
+        let old_transform = world.get::<UiTransform>(old.entity).cloned();
+        let Ok(mut entity) = world.get_entity_mut(fresh.entity) else { continue };
+        // P2-5: Preserve animation channels inside the fresh `UiTransformState`
+        // (while keeping newly authored offset/rotation/hover channels) so
+        // `compose_ui_transforms` never erases a completed non-repeating pose.
+        if let Some(old_state) = old_state
+            && let Some(mut fresh_state) = entity.get_mut::<crate::ui::UiTransformState>()
         {
+            fresh_state.anim_offset = old_state.anim_offset;
+            fresh_state.anim_rotation = old_state.anim_rotation;
+            fresh_state.anim_scale = old_state.anim_scale;
+            let composed = fresh_state.compose();
+            entity.insert(composed);
+        } else if let Some(transform) = old_transform {
             entity.insert(transform);
         }
-        let Ok(mut entity) = world.get_entity_mut(fresh.entity) else { continue };
         match old.elapsed {
             Some(elapsed) => {
                 if let Some(mut player) = entity.get_mut::<crate::ui::UiAnimationPlayer>() {

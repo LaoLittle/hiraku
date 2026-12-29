@@ -95,6 +95,8 @@ impl UiCallbackContinuation {
         context.manifest = Some(callback.program.native_manifest.clone());
         context.program = Some(callback.program.clone());
         context.in_callback = true;
+        context.modal_instance_id = callback.modal_instance_id;
+        context.modal_close_consumed = false;
         context.role_codec = callback.role_codec;
         context.navigation_origin = callback.origin.clone();
         for (name, value) in globals {
@@ -172,6 +174,7 @@ impl UiCallbackContinuation {
                         name,
                         Some(
                             "ui.open"
+                                | "ui.openRole"
                                 | "ui.close"
                                 | "ui.complete"
                                 | "__uiCloseRaw"

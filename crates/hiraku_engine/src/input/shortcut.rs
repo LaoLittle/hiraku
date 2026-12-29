@@ -154,7 +154,7 @@ mod tests {
     fn physical_chords_dispatch_only_to_the_admitted_owner() {
         let screen = evaluate_ui_component_named_with_args(
             "memory://keyboard.hks",
-            r#"canvas {}.onShortcut("Shift+KeyJ") { if inputEvent.hasModifier("Shift") { audio.stopVoice() }; () }"#,
+            r#"box {}.onShortcut("Shift+KeyJ") { if inputEvent.hasModifier("Shift") { audio.stopVoice() }; () }"#,
             UiContext::default(), &Default::default(), &Default::default(),
             &[crate::state::StoredValue::Map(Default::default())],
         ).unwrap();

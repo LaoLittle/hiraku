@@ -120,7 +120,7 @@ fn standalone_library_frame_restores_and_ellipsis_appends() {
         r#"
             let name = "bob"
             char("alice"): "Hello"
-            ...: " ${name}"
+            ...: f" {name}"
         "#,
     )
     .expect("standalone story compiles with library");

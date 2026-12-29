@@ -95,7 +95,6 @@ pub(crate) struct Controls<'w, 's> {
     choices: Res<'w, SceneChoiceState>,
     overlays: Res<'w, OverlayUiState>,
     scene: Res<'w, SceneSharedState>,
-    runtime: Res<'w, ScriptRuntimeState>,
     dependencies: Option<Res<'w, crate::dependencies::ScriptDependencies>>,
     preparing: Option<Res<'w, super::PendingScriptCommands>>,
     exit: Option<Res<'w, crate::runtime_control::ExitDrain>>,
@@ -206,7 +205,8 @@ fn slider_value(input: &InputControl, default: f64) -> f64 {
 
 pub(crate) fn route(
     mut input: MessageMutator<HirakuActionInput>, mut pointers: MessageReader<HirakuPointerInput>,
-    mut scroll: MessageReader<HirakuScrollInput>, controls: Controls, mut screen: ResMut<ScreenUiState>,
+    mut scroll: MessageReader<HirakuScrollInput>, controls: Controls,
+    mut runtime: ResMut<ScriptRuntimeState>, mut screen: ResMut<ScreenUiState>,
     mut text: ResMut<HirakuTextFocus>, mut selection: ResMut<Selection>, mut candidates: Local<Vec<Candidate>>,
     mut callbacks: MessageWriter<UiCallbackRequest>, mut responses: MessageWriter<ScriptResponseMessage>,
     mut redraw: crate::redraw::Redraw,
@@ -219,11 +219,11 @@ pub(crate) fn route(
     // Pointer activity relinquishes keyboard hover and any ongoing slider
     // edit. Commit only to a control which is still admitted.
     if old.target.is_none() && input.is_empty() { return; }
-    let admitted = controls.scene.0.input_mode.enabled && !controls.runtime.restore_pending
-        && !controls.runtime.is_failed() && !controls.dependencies.as_ref().is_some_and(|d| d.loading)
+    let admitted = controls.scene.0.input_mode.enabled && !runtime.restore_pending
+        && !runtime.is_failed() && !controls.dependencies.as_ref().is_some_and(|d| d.loading)
         && !controls.preparing.as_ref().is_some_and(|p| p.is_preparing())
         && !controls.exit.as_ref().is_some_and(|e| e.is_pending())
-        && !controls.runtime.story().is_some_and(|s| s.blocks_ui_input()) && crate::storage::storage_ready();
+        && !runtime.story().is_some_and(|s| s.blocks_ui_input()) && crate::storage::storage_ready();
     let live = |entity, screen: &ScreenUiState| controls.targets.get(entity).ok().and_then(|c| controls.candidate(&c, screen));
     if pointer {
         if admitted && let (Some(entity), Some(value)) = (old.target, old.slider)
@@ -307,7 +307,7 @@ pub(crate) fn route(
         }
         if let Some((root, value)) = target.button.and_then(|b| b.value.as_ref().map(|v| (b.root,v))).or_else(|| target.image.and_then(|b| b.value.as_ref().map(|v| (b.root,v))))
             && Some(root) == screen.active_root {
-            super::screen_ui::respond_to_button(value, &controls.runtime, &mut screen, &mut responses);
+            super::screen_ui::respond_to_button(value, &mut runtime, &mut screen, &mut responses);
         }
     }
     if next != old { *selection = next; redraw.request(); }
@@ -347,7 +347,7 @@ pub(crate) fn invalidate_visuals(mut commands: Commands, selection: Res<Selectio
                 || button.is_some_and(|b| b.hover_scale != 1.0 || b.hovered_texture.is_some()
                     || b.hovered_background != b.normal_background || b.hovered_text_color != b.normal_text_color)
                 || image.is_some_and(|b| b.hover_scale != 1.0 || b.hovered_texture.is_some()
-                    || b.hovered_rect.is_some() || b.hovered_node.is_some())
+                    || b.hovered_rect.is_some())
         });
         if !has_visual && !outlines.contains(entity) {
             commands.entity(entity).insert((Outline::new(px(2), px(0), Color::WHITE), KeyboardOutline));

@@ -550,15 +550,7 @@ pub(super) fn preserve_slider_drags(world: &mut World, root: Entity, next: &[Ent
     }
 }
 
-pub(super) fn spawn_input(
-    commands: &mut Commands,
-    root: Entity,
-    spec: &InputNode,
-    fonts: &UiFonts,
-    assets: &AssetServer,
-    mut preview_cache: Option<&mut super::save_preview::SavePreviewCache>,
-    image_handles: &mut Vec<Handle<Image>>,
-) -> Entity {
+pub(super) fn input_base_node(spec: &InputNode) -> Node {
     let vertical = matches!(spec.kind, InputKind::Slider { vertical: true, .. });
     let mut node = Node {
         width: px(if vertical { 48 } else { 320 }),
@@ -568,11 +560,25 @@ pub(super) fn spawn_input(
         overflow: Overflow::clip(),
         ..default()
     };
-    super::screen_ui::apply_screen_layout(&mut node, &spec.layout);
     if spec.slider_skin.is_some() {
         node.overflow = Overflow::visible();
         node.padding = UiRect::ZERO;
     }
+    node
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn spawn_input(
+    commands: &mut Commands,
+    root: Entity,
+    spec: &InputNode,
+    node: Node,
+    fonts: &UiFonts,
+    assets: &AssetServer,
+    mut preview_cache: Option<&mut super::save_preview::SavePreviewCache>,
+    image_handles: &mut Vec<Handle<Image>>,
+) -> Entity {
+    let vertical = matches!(spec.kind, InputKind::Slider { vertical: true, .. });
     let entity = commands
         .spawn((
             ScreenUiNode,
@@ -714,7 +720,6 @@ pub(super) fn spawn_input(
         rendered_story_revision: None,
         had_local_state: false,
     });
-    super::screen_ui::apply_live_layout_bindings(commands, entity, &spec.layout);
     entity
 }
 
@@ -1223,10 +1228,10 @@ mod tests {
     fn text_input_app() -> (App, Entity, Entity) {
         let screen = crate::script::ui::evaluate_ui_component_named_with_args(
             "memory://text_input.hks",
-            "screen { textInput(\"alice\").onChange { value: String -> () }.onCommit { value: String -> () } }",
+            "box { textInput(\"alice\").onChange { value: String -> () }.onCommit { value: String -> () } }",
             crate::script::ui::UiContext::default(), &TextureCatalog::default(), &TermCatalog::default(), &[StoredValue::Map(BTreeMap::new())],
         ).expect("synthetic text input mounts");
-        let ScreenNode::Input(spec) = screen.children.into_iter().next().expect("one input") else {
+        let ScreenNode::Input(spec) = screen.root_children().first().cloned().expect("one input") else {
             panic!("expected input")
         };
         let mut app = App::new();
@@ -1404,10 +1409,10 @@ mod tests {
         }
         let screen = crate::script::ui::evaluate_ui_component_named_with_args(
             "memory://slider.hks",
-            &format!("screen {{ slider(0.5, 0.0, 1.0){modifier}.onChange {{ value: Float -> () }}.onCommit {{ value: Float -> () }} }}"),
+            &format!("box {{ slider(0.5, 0.0, 1.0){modifier}.onChange {{ value: Float -> () }}.onCommit {{ value: Float -> () }} }}"),
             crate::script::ui::UiContext::default(), &TextureCatalog::default(), &TermCatalog::default(), &[StoredValue::Map(BTreeMap::new())],
         ).expect("slider mounts");
-        let ScreenNode::Input(spec) = screen.children.into_iter().next().expect("one slider")
+        let ScreenNode::Input(spec) = screen.root_children().first().cloned().expect("one slider")
         else {
             panic!("expected slider")
         };
@@ -1495,14 +1500,14 @@ mod tests {
         app.add_message::<PointerInput>();
         let screen = crate::script::ui::evaluate_ui_component_named_with_args(
             "memory://slider_dedup.hks",
-            "global var a: Float = 0.0\nglobal var b: Float = 0.0\nscreen { slider(0.5, 0.0, 1.0).onChange { v: Float -> a = v }.onCommit { v: Float -> b = v } }",
+            "global var a: Float = 0.0\nglobal var b: Float = 0.0\nbox { slider(0.5, 0.0, 1.0).onChange { v: Float -> a = v }.onCommit { v: Float -> b = v } }",
             crate::script::ui::UiContext::default(),
             &TextureCatalog::default(),
             &TermCatalog::default(),
             &[StoredValue::Map(BTreeMap::new())],
         )
         .expect("slider mounts");
-        let ScreenNode::Input(spec) = screen.children.into_iter().next().expect("one slider")
+        let ScreenNode::Input(spec) = screen.root_children().first().cloned().expect("one slider")
         else {
             panic!("expected slider")
         };
@@ -1604,14 +1609,14 @@ mod tests {
         app.add_message::<PointerInput>();
         let screen = crate::script::ui::evaluate_ui_component_named_with_args(
             "memory://slider_cancel.hks",
-            "global var a: Float = 0.0\nglobal var b: Float = 0.0\nscreen { slider(0.4, 0.0, 1.0).onChange { v: Float -> a = v }.onCommit { v: Float -> b = v } }",
+            "global var a: Float = 0.0\nglobal var b: Float = 0.0\nbox { slider(0.4, 0.0, 1.0).onChange { v: Float -> a = v }.onCommit { v: Float -> b = v } }",
             crate::script::ui::UiContext::default(),
             &TextureCatalog::default(),
             &TermCatalog::default(),
             &[StoredValue::Map(BTreeMap::new())],
         )
         .expect("slider mounts");
-        let ScreenNode::Input(spec) = screen.children.into_iter().next().expect("one slider")
+        let ScreenNode::Input(spec) = screen.root_children().first().cloned().expect("one slider")
         else {
             panic!("expected slider")
         };
@@ -1761,7 +1766,7 @@ mod tests {
         .unwrap();
         std::fs::write(
             root_dir.join("bound_input.hks"),
-            "let .{ player } = @widgets\nglobal fn main() -> UiNode { screen { textInput(player.name) } }",
+            "let .{ player } = @widgets\nglobal fn main() -> UiNode { box { textInput(player.name) } }",
         )
         .unwrap();
         let vfs = crate::vfs::HdpVfs::new_with_config(&root_dir, "settings.hson", "widgets.hks");
@@ -1775,7 +1780,7 @@ mod tests {
         )
         .expect("bound input mounts");
         let _ = std::fs::remove_dir_all(&root_dir);
-        let ScreenNode::Input(spec) = screen.children.into_iter().next().expect("input") else {
+        let ScreenNode::Input(spec) = screen.root_children().first().cloned().expect("input") else {
             panic!("expected input")
         };
         app.world_mut().get_mut::<InputControl>(entity).unwrap().spec = spec;
