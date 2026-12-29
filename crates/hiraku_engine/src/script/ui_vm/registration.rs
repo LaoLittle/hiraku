@@ -2874,12 +2874,21 @@ pub(super) fn registry_with_models(values: &UiContext, expose: impl Fn(&str) -> 
     let ui_node_ty = ScriptType::Named(ui_node);
     crate::script::capabilities::ui_roles::register_roles(&mut registry, ui_node_ty.clone());
     let allow_overlay_id = hiraku_script::native::stable_builtin_id("allowOverlay");
+    let allow_overlay_target = ScriptType::Union(vec![
+        ScriptType::Function,
+        ScriptType::Callable {
+            contexts: vec![ScriptType::Never],
+            receiver: None,
+            parameters: Vec::new(),
+            result: Box::new(ui_node_ty.clone()),
+        },
+    ]);
     registry
         .set_signature(
             allow_overlay_id,
             hiraku_script::FunctionSignature {
                 receiver: Some(ui_node_ty.clone()),
-                parameters: vec![ScriptType::Function],
+                parameters: vec![allow_overlay_target],
                 variadic: None,
                 result: ui_node_ty.clone(),
                 auto_bounds: Vec::new(),
@@ -2898,8 +2907,9 @@ pub(super) fn registry_with_models(values: &UiContext, expose: impl Fn(&str) -> 
         open_r.clone(),
     );
     let modal_fn = ScriptType::Callable {
+        contexts: vec![modal_pr],
         receiver: None,
-        parameters: vec![modal_pr],
+        parameters: Vec::new(),
         result: Box::new(ui_node_ty),
     };
     let modal_role =

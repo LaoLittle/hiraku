@@ -1021,12 +1021,14 @@ fn changed_dialogue_choice_and_ui_result_soft_release_safely_while_strict_reject
 
     // 3. Changed UI result type opens current UI without consuming obsolete response.
     let ui_int = r#"
-        global fn main(modal: Modal<Unit, Int>) -> UiNode {
+        @:context(modal: Modal<Unit, Int>)
+        global fn main() -> UiNode {
             box { button { text("One") }.onClick { modal.closer.close(1) } }
         }
     "#;
     let ui_str = r#"
-        global fn main(modal: Modal<Unit, String>) -> UiNode {
+        @:context(modal: Modal<Unit, String>)
+        global fn main() -> UiNode {
             box { button { text("One") }.onClick { modal.closer.close("one") } }
         }
     "#;
@@ -2610,7 +2612,7 @@ fn deleted_inherited_ui_rejects_destination_and_only_rewinds_to_safe_dialogue() 
         option("One") { "First" }
         option("Two") { "Second" }
     }"#;
-    let screen = r#"global fn main(modal: Modal<Unit, Unit>) -> UiNode { box { text("Screen") }.onBack { modal.closer.close(()) } }"#;
+    let screen = r#"@:context(modal: Modal<Unit, Unit>) global fn main() -> UiNode { box { text("Screen") }.onBack { modal.closer.close(()) } }"#;
     let settings = UserSettings::default();
     for (role, interaction) in [("choice", choice), ("menu", "ui.openRole(roles.menu, ())")] {
         for component in ["screen::main", "hdp://fixture.hdp/screen.hks"] {
@@ -2684,7 +2686,7 @@ fn renamed_ui_entry_rejects_first_interaction_or_rewinds_to_safe_dialogue() {
             "ui.openRole(roles.menu, ())"
         };
         let project = |name: &str| {
-            let screen = format!(r#"global fn {name}(modal: Modal<Unit, Unit>) -> UiNode {{ box {{ text("Screen") }}.onBack {{ modal.closer.close(()) }} }}"#);
+            let screen = format!(r#"@:context(modal: Modal<Unit, Unit>) global fn {name}() -> UiNode {{ box {{ text("Screen") }}.onBack {{ modal.closer.close(()) }} }}"#);
             fixture(&[("main.hks", script), ("screen.hks", &screen)])
         };
         let mut driver = SessionDriver::start(project("main"), entry);

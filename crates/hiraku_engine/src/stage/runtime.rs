@@ -725,7 +725,7 @@ pub(crate) fn prepare_surfaces(
                     light.spawn(&mut commands, entity, definition.shading, name.as_str());
                     runtime.spawned_lights.insert(name.as_str().to_owned());
                     redraw.request();
-                    commands.entity(entity).insert(StageLightMarker);
+                    commands.entity(entity).try_insert(StageLightMarker);
                 }
             }
         }
@@ -776,7 +776,7 @@ pub(crate) fn prepare_surfaces(
             }
             commands
                 .entity(entity)
-                .insert((StageSurface, super::views::spatial_layer()));
+                .try_insert((StageSurface, super::views::spatial_layer()));
             redraw.request();
         }
     }
@@ -834,14 +834,14 @@ pub(crate) fn prepare_surfaces(
             };
             commands
                 .entity(entity)
-                .remove::<MeshMaterial3d<StandardMaterial>>()
-                .insert(MeshMaterial3d(handle));
+                .try_remove::<MeshMaterial3d<StandardMaterial>>()
+                .try_insert(MeshMaterial3d(handle));
         } else if adapted != material.0 {
-            commands.entity(entity).insert(MeshMaterial3d(adapted));
+            commands.entity(entity).try_insert(MeshMaterial3d(adapted));
         }
         commands
             .entity(entity)
-            .insert((StageSurface, super::views::spatial_layer()));
+            .try_insert((StageSurface, super::views::spatial_layer()));
         redraw.request();
     }
 }

@@ -559,7 +559,8 @@ mod tests {
     fn timers_pause_under_modals_fire_once_and_die_with_the_mount() {
         let spec = crate::script::ui::evaluate_ui_component_named_with_args(
             "memory://timer.hks",
-            r#"                global fn main(modal: Modal<Unit, String>) -> UiNode {
+            r#"                @:context(modal: Modal<Unit, String>)
+                global fn main() -> UiNode {
                     box { column { text("Alice") }.align(.center).justify(.center).rotation(15) }
                         .after { modal.closer.close("bob") }.time(1s)
                 }

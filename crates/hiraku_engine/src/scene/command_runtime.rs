@@ -864,7 +864,7 @@ pub(crate) fn process_script_commands(mut redraw: crate::redraw::Redraw, mut ctx
 
                 if let Some(previous) = stage.background.replace(background) {
                     if let Some(duration) = fade {
-                        commands.entity(previous).insert(VisualTween {
+                        commands.entity(previous).try_insert(VisualTween {
                             from_alpha: Some(1.0),
                             to_alpha: Some(0.0),
                             from_translation: None,

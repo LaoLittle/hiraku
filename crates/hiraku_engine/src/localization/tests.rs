@@ -192,7 +192,8 @@ fn project_localization_combines_story_and_ui_deduplicates_by_id_and_strips_id_d
     std::fs::write(
         dir.0.join("ui/menu.hks"),
         r##"
-            global fn main(modal: Modal<Unit, Unit>) -> UiNode {
+            @:context(modal: Modal<Unit, Unit>)
+            global fn main() -> UiNode {
                 box {
                     column {
                         text("你好")
@@ -255,7 +256,8 @@ fn project_localization_rejects_cross_boundary_story_and_ui_id_conflict() {
     std::fs::write(
         dir.0.join("ui/dialog.hks"),
         r##"
-            global fn main(modal: Modal<Unit, Unit>) -> UiNode {
+            @:context(modal: Modal<Unit, Unit>)
+            global fn main() -> UiNode {
                 box { button { text("#id[shared.btn]确定") }.onClick { modal.closer.close(()) } }
             }
         "##,

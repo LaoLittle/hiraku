@@ -177,7 +177,7 @@ fn nonterminating_click_does_not_execute_during_mount() {
 #[test]
 fn story_text_templates_cross_the_ui_boundary_and_render_in_the_ui_language() {
     let (_directory, vfs) = crate::localization::tests::project(Some("id,original,zh-TW\ncard,你好，#env.name,妳好，#env.name！\n"));
-    let ui_source = "global fn card(modal: Modal<.{ label: TextTemplate }, Unit>) -> UiNode { column { text(modal.props.label); button { text(\"OK\") }.onClick { modal.closer.close(()) } } }";
+    let ui_source = "@:context(modal: Modal<.{ label: TextTemplate }, Unit>) global fn card() -> UiNode { column { text(modal.props.label); button { text(\"OK\") }.onClick { modal.closer.close(()) } } }";
     let story = crate::script::project::compile_library_project(vec![
         hiraku_script::ScriptSource { path: "card.hks".into(), namespace: None, source: ui_source.into() },
         hiraku_script::ScriptSource {
@@ -224,7 +224,8 @@ global fn renderGrid(initialPage: Int, closer: Closer<Unit>) -> UiNode {
     let load_screen = r#"
 let .{ renderGrid } = @shared_grid
 
-global fn main(modal: Modal<Unit, Unit>) -> UiNode {
+@:context(modal: Modal<Unit, Unit>)
+global fn main() -> UiNode {
     renderGrid(0, modal.closer)
 }
 "#;
@@ -233,7 +234,8 @@ global fn main(modal: Modal<Unit, Unit>) -> UiNode {
     let confirm_screen = r#"
 global var must_not_init: Int = panic("ui.open target initializer must stay stubbed")
 
-global fn ask(modal: Modal<.{ label: String }, Bool>) -> UiNode {
+@:context(modal: Modal<.{ label: String }, Bool>)
+global fn ask() -> UiNode {
     column {
         text(modal.props.label)
         button { text("Yes") }.onClick { modal.closer.close(true) }
@@ -242,7 +244,8 @@ global fn ask(modal: Modal<.{ label: String }, Bool>) -> UiNode {
 }
 "#;
     let title_screen = r#"
-global fn main(modal: Modal<Unit, Unit>) -> UiNode {
+@:context(modal: Modal<Unit, Unit>)
+global fn main() -> UiNode {
     column {
         button { text("Load") }.onClick { ui.open(@load.main, ()) }
         button { text("Close") }.onClick { modal.closer.close(()) }

@@ -35,7 +35,14 @@ pub(crate) fn materialize_screen(
     if let Some(handler) = &draft.on_update {
         validate_input_handler(handler, &ScriptType::Duration, program)?;
     }
-    let root_node = materialize_node_inner(root, true, program, registry, context, textures)?;
+    let root_node = materialize_node_inner(
+        root,
+        crate::ui::ButtonParentAxisConstraint::AuthoredRoot,
+        program,
+        registry,
+        context,
+        textures,
+    )?;
     Ok(ScreenSpec {
         root: root_node,
         viewport: draft.viewport,
@@ -462,7 +469,14 @@ fn materialize_node(
     context: &mut UiVmContext,
     textures: &TextureCatalog,
 ) -> Result<ScreenNode, UiVmError> {
-    materialize_node_inner(handle, false, program, registry, context, textures)
+    materialize_node_inner(
+        handle,
+        crate::ui::ButtonParentAxisConstraint::Other,
+        program,
+        registry,
+        context,
+        textures,
+    )
 }
 
 fn validate_flex_children_weights(children: &[ScreenNode], horizontal: bool) -> Result<(), UiVmError> {
@@ -487,12 +501,13 @@ fn validate_flex_children_weights(children: &[ScreenNode], horizontal: bool) -> 
 
 fn materialize_node_inner(
     handle: UiNodeHandle,
-    is_root: bool,
+    parent: crate::ui::ButtonParentAxisConstraint,
     program: &hiraku_script::LinkedProgram,
     registry: &NativeRegistry<UiVmContext>,
     context: &mut UiVmContext,
     textures: &TextureCatalog,
 ) -> Result<ScreenNode, UiVmError> {
+    let is_root = parent == crate::ui::ButtonParentAxisConstraint::AuthoredRoot;
     let mut draft = context
         .nodes
         .get(&handle.0)
@@ -888,7 +903,14 @@ fn materialize_node_inner(
                         "choice option renderer must return exactly one UiNode".into(),
                     ));
                 }
-                let mut node = materialize_node(rendered[0], program, registry, context, textures)?;
+                let mut node = materialize_node_inner(
+                    rendered[0],
+                    crate::ui::ButtonParentAxisConstraint::Column,
+                    program,
+                    registry,
+                    context,
+                    textures,
+                )?;
                 if enabled.as_ref().and_then(|values| values.get(index))
                     == Some(&StoredValue::Bool(false))
                 {
@@ -907,10 +929,17 @@ fn materialize_node_inner(
         }
         UiDraftKind::Column | UiDraftKind::Row => {
             let row = matches!(draft.kind, UiDraftKind::Row);
+            let child_parent = if row {
+                crate::ui::ButtonParentAxisConstraint::Row
+            } else {
+                crate::ui::ButtonParentAxisConstraint::Column
+            };
             let child_handles = closure_children(draft.content, program, registry, context)?;
             let children = child_handles
                 .into_iter()
-                .map(|child| materialize_node(child, program, registry, context, textures))
+                .map(|child| {
+                    materialize_node_inner(child, child_parent, program, registry, context, textures)
+                })
                 .collect::<Result<Vec<_>, _>>()?;
             validate_flex_children_weights(&children, row)?;
             let container = ContainerNode {
@@ -923,7 +952,9 @@ fn materialize_node_inner(
                 ScreenNode::Column(container)
             })
         }
-        UiDraftKind::Button(_) => materialize_button(draft, program, registry, context, textures),
+        UiDraftKind::Button(_) => {
+            materialize_button(draft, parent, program, registry, context, textures)
+        }
     }
 }
 
@@ -954,6 +985,7 @@ fn materialize_button_state(
 #[inline(never)]
 fn materialize_button(
     mut draft: UiDraft,
+    parent: crate::ui::ButtonParentAxisConstraint,
     program: &hiraku_script::LinkedProgram,
     registry: &NativeRegistry<UiVmContext>,
     context: &mut UiVmContext,
@@ -1065,25 +1097,29 @@ fn materialize_button(
         && compact_image(&normal)
         && hovered.as_ref().is_none_or(compact_image)
         && pressed.as_ref().is_none_or(compact_image);
-    // P2-11: Detect circular percentage/fill sizing when an intrinsic button
-    // wraps a percentage-sized content child.
-    let button_intrinsic_width = matches!(draft.layout.width, None | Some(crate::ui::Length::Fit))
-        && draft.layout.reactive_width.is_none()
-        && draft.layout.weight.is_none();
-    let button_intrinsic_height = matches!(draft.layout.height, None | Some(crate::ui::Length::Fit))
-        && draft.layout.reactive_height.is_none()
-        && draft.layout.weight.is_none();
+    // R2-P1-3: Evaluate per-axis definite and non-zero sizing constraints using
+    // the button's actual flex/root parent context, positive `.minSize(...)`, and
+    // already-resolved reactive dimensions (never treating reactive `.fit` as definite).
+    let button_sizing = crate::ui::ButtonAxisSizing::from_layout(&draft.layout);
     if !image_states {
         let child_layout = normal.layout();
-        if !child_layout.positioned {
-            if button_intrinsic_width
+        if child_layout.positioned {
+            let (nonzero_w, nonzero_h) = button_sizing.nonzero_for_positioned(parent);
+            if !nonzero_w || !nonzero_h {
+                return Err(UiVmError::Invalid(
+                    "positioned content inside an unsized button collapses the button hit box to 0x0; move .position(...) and .size(...) onto the outer button".into(),
+                ));
+            }
+        } else {
+            let (definite_w, definite_h) = button_sizing.effective_definite(parent);
+            if !definite_w
                 && matches!(child_layout.width, Some(crate::ui::Length::Fill | crate::ui::Length::Pct(_)))
             {
                 return Err(UiVmError::Invalid(
                     "percentage or .fill() width on button content requires an explicit width on the button (circular intrinsic sizing)".into(),
                 ));
             }
-            if button_intrinsic_height
+            if !definite_h
                 && matches!(child_layout.height, Some(crate::ui::Length::Fill | crate::ui::Length::Pct(_)))
             {
                 return Err(UiVmError::Invalid(
@@ -1141,18 +1177,137 @@ fn materialize_button(
         }
         normal => {
             let mut layout = draft.layout;
+            // R2-P2-4: Only compact a plain text child into the button's synthetic
+            // label when it carries NO own layout, positioning, transform, chrome,
+            // visibility, or interaction attributes. Destructure `ScreenLayout`
+            // exhaustively so future layout fields cannot silently be dropped.
+            let text_layout_is_neutral = |l: &ScreenLayout| -> bool {
+                let ScreenLayout {
+                    width,
+                    height,
+                    min_width,
+                    min_height,
+                    max_width,
+                    max_height,
+                    aspect_ratio,
+                    weight,
+                    padding,
+                    gap,
+                    align,
+                    justify,
+                    align_self,
+                    content_align,
+                    place,
+                    positioned,
+                    position_x,
+                    position_y,
+                    position_anchor,
+                    offset,
+                    z_index,
+                    reactive_width,
+                    reactive_height,
+                    reactive_position_x,
+                    reactive_position_y,
+                    clip,
+                    safe_area,
+                    content_fit,
+                    surface,
+                    background_texture,
+                    border_width,
+                    border_color,
+                    radius,
+                    text_underline,
+                    line_height: _,
+                    on_pressed_change,
+                    on_hover_change,
+                    hover_brightness,
+                    keyframes,
+                    repeat_keyframes,
+                    track,
+                    shader,
+                    rotation,
+                    font_family: _,
+                    text_reveal,
+                    reactive_text_reveal,
+                    image_tint,
+                    text_shadow: _,
+                    text_fit,
+                    flip_x,
+                    hover_offset,
+                    hover_active,
+                    reactive_hover_active,
+                    hidden,
+                    opacity,
+                    reactive_opacity,
+                    visible_binding,
+                    reactive_visibility,
+                    animation,
+                    phase_animation,
+                } = l;
+                width.is_none()
+                    && height.is_none()
+                    && min_width.is_none()
+                    && min_height.is_none()
+                    && max_width.is_none()
+                    && max_height.is_none()
+                    && aspect_ratio.is_none()
+                    && weight.is_none()
+                    && *padding == [0.0; 4]
+                    && *gap == 0.0
+                    && align.is_none()
+                    && justify.is_none()
+                    && align_self.is_none()
+                    && content_align.is_none()
+                    && place.is_none()
+                    && !*positioned
+                    && position_x.is_none()
+                    && position_y.is_none()
+                    && *position_anchor == crate::ui::Anchor::default()
+                    && *offset == [0.0, 0.0]
+                    && z_index.is_none()
+                    && reactive_width.is_none()
+                    && reactive_height.is_none()
+                    && reactive_position_x.is_none()
+                    && reactive_position_y.is_none()
+                    && !*clip
+                    && !*safe_area
+                    && *content_fit == crate::ui::ContentFit::default()
+                    && surface.is_none()
+                    && background_texture.is_none()
+                    && border_width.is_none()
+                    && border_color.is_none()
+                    && radius.is_none()
+                    && text_underline.is_none()
+                    && on_pressed_change.is_none()
+                    && on_hover_change.is_none()
+                    && hover_brightness.is_none()
+                    && keyframes.is_empty()
+                    && !*repeat_keyframes
+                    && track.is_none()
+                    && shader.is_none()
+                    && *rotation == 0.0
+                    && text_reveal.is_none()
+                    && reactive_text_reveal.is_none()
+                    && image_tint.is_none()
+                    && !*text_fit
+                    && !*flip_x
+                    && hover_offset.is_none()
+                    && !*hover_active
+                    && reactive_hover_active.is_none()
+                    && !*hidden
+                    && opacity.is_none()
+                    && reactive_opacity.is_none()
+                    && visible_binding.is_none()
+                    && reactive_visibility.is_none()
+                    && animation.is_none()
+                    && phase_animation.is_none()
+            };
             let (text, size, align, children, text_color) = match normal {
                 content if has_states => (String::new(), 16.0, None, vec![content], None),
                 ScreenNode::Text(mut text)
                     if text.reactive_text.is_some()
                         || text.binding.is_some()
-                        || text.layout.on_hover_change.is_some()
-                        || text.layout.text_reveal.is_some()
-                        || text.layout.reactive_text_reveal.is_some()
-                        || text.layout.width.is_some()
-                        || text.layout.height.is_some()
-                        || text.layout.surface.is_some()
-                        || text.layout.padding != [0.0; 4] =>
+                        || !text_layout_is_neutral(&text.layout) =>
                 {
                     text.align = text.align.or(draft.text_align);
                     (

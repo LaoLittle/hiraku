@@ -16,7 +16,8 @@ use bevy::{
 fn text_and_image_value_buttons_resume_typed_ui_and_navigate_once() {
     for content in ["text(\"New Game\")", "image(\"save-thumbnail://new-game\")"] {
         let ui = format!(
-            r#"            global fn main(modal: Modal<Unit, String>) -> UiNode {{
+            r#"            @:context(modal: Modal<Unit, String>)
+            global fn main() -> UiNode {{
                 box {{ button("newGame") {{ {content} }} }}.onBack {{ modal.closer.close("") }}
             }}"#
         );
@@ -276,7 +277,8 @@ fn choice_option_button_resumes_the_selected_branch() {
 #[test]
 fn p0_2_rejected_modal_value_button_preserves_waiting_and_allows_subsequent_valid_click() {
     let ui = r#"
-        global fn main(modal: Modal<Unit, String>) -> UiNode {
+        @:context(modal: Modal<Unit, String>)
+        global fn main() -> UiNode {
             row {
                 button(1) { text("Wrong Int") }
                 button("ok") { text("Valid String") }

@@ -208,20 +208,20 @@ pub(crate) fn sync(
                 if has_hdr != render_settings.hdr {
                     redraw.request();
                     if render_settings.hdr {
-                        commands.entity(entities.camera).insert(bevy::camera::Hdr);
+                        commands.entity(entities.camera).try_insert(bevy::camera::Hdr);
                     } else {
-                        commands.entity(entities.camera).remove::<bevy::camera::Hdr>();
+                        commands.entity(entities.camera).try_remove::<bevy::camera::Hdr>();
                     }
                 }
                 if current_ambient.map(|light| light.brightness) != ambient {
                     redraw.request();
                     if let Some(brightness) = ambient {
-                        commands.entity(entities.camera).insert(AmbientLight {
+                        commands.entity(entities.camera).try_insert(AmbientLight {
                             brightness,
                             ..default()
                         });
                     } else {
-                        commands.entity(entities.camera).remove::<AmbientLight>();
+                        commands.entity(entities.camera).try_remove::<AmbientLight>();
                     }
                 }
                 if current_exposure.ev100 != exposure.ev100 {

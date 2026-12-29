@@ -82,6 +82,7 @@ pub fn check_authoring_literals_with_bundles(
             local_module: inferred_ns.as_deref(),
             catalog: &catalog,
             scopes: vec![ScopeBindings::default()],
+            ui_parent_stack: Vec::new(),
             diagnostics: &mut diagnostics,
         };
         checker.check_program(program);
@@ -198,6 +199,7 @@ struct SourceLiteralChecker<'a> {
     local_module: Option<&'a str>,
     catalog: &'a MergedSchemaCatalog,
     scopes: Vec<ScopeBindings>,
+    ui_parent_stack: Vec<crate::ui::ButtonParentAxisConstraint>,
     diagnostics: &'a mut Vec<Diagnostic>,
 }
 
@@ -244,10 +246,14 @@ impl<'a> SourceLiteralChecker<'a> {
     fn check_stmt(&mut self, stmt: &Stmt, extend_receiver: Option<&str>) {
         match stmt {
             Stmt::Function {
-                parameters, body, ..
+                context_parameters,
+                parameters,
+                body,
+                ..
             } => {
+                let saved_ui_parents = std::mem::take(&mut self.ui_parent_stack);
                 self.push_scope();
-                for param in parameters {
+                for param in context_parameters.iter().chain(parameters.iter()) {
                     if param.name == "self" {
                         if let Some(receiver) = extend_receiver {
                             self.bind_local(
@@ -265,6 +271,7 @@ impl<'a> SourceLiteralChecker<'a> {
                     self.check_stmt(inner, extend_receiver);
                 }
                 self.pop_scope();
+                self.ui_parent_stack = saved_ui_parents;
             }
             Stmt::Extend {
                 target, methods, ..
@@ -529,7 +536,14 @@ impl<'a> SourceLiteralChecker<'a> {
             let _ = self.check_expr(&arg.value);
         }
         if let Some(block) = trailing_block {
+            let pushed_ui_parent = ui_container_parent_for_callee(callee);
+            if let Some(parent) = pushed_ui_parent {
+                self.ui_parent_stack.push(parent);
+            }
             self.check_block(block);
+            if pushed_ui_parent.is_some() {
+                self.ui_parent_stack.pop();
+            }
         }
 
         return_type.or_else(|| {
@@ -661,9 +675,10 @@ impl<'a> SourceLiteralChecker<'a> {
         Some(variant.return_type.clone())
     }
 
-    /// P2-11: Detect obvious circular percentage/fill sizing when an intrinsic
-    /// `button { ... }` contains a child with `.fill()`, `.fillWidth()`,
-    /// `.fillHeight()`, or `.pct(...)` on an unconstrained button axis.
+    /// P2-11 & R2-P1-3: Detect positioned-child collapse and circular percentage/fill
+    /// sizing inside `button { ... }` using the same per-axis constraint model as runtime
+    /// materialization (respecting flex parent main axis, authored-root fill, positive
+    /// `.minSize(...)`, `.width(.fit)` overrides, and reactive `.fit` getters).
     fn check_ui_intrinsic_button_cycle(&mut self, expr: &Expr) {
         let (root_call, button_mods) = unwrap_fluent_chain(expr);
         let ExprKind::Call {
@@ -677,33 +692,81 @@ impl<'a> SourceLiteralChecker<'a> {
         if !matches!(&callee.kind, ExprKind::Ident(name) if name == "button") {
             return;
         }
-        let mut button_has_w = false;
-        let mut button_has_h = false;
+        let parent = self
+            .ui_parent_stack
+            .last()
+            .copied()
+            .unwrap_or(crate::ui::ButtonParentAxisConstraint::AuthoredRoot);
+        let mut sizing = crate::ui::ButtonAxisSizing {
+            width: crate::ui::AxisSizeState::Omitted,
+            height: crate::ui::AxisSizeState::Omitted,
+            has_weight: false,
+            positive_min_width: false,
+            positive_min_height: false,
+            positive_aspect_ratio: false,
+        };
         for (name, args, _) in &button_mods {
             match *name {
-                "width" | "fillWidth" => button_has_w = true,
-                "height" | "fillHeight" => button_has_h = true,
-                "fill" | "weight" => {
-                    button_has_w = true;
-                    button_has_h = true;
+                "fill" => {
+                    sizing.width = crate::ui::AxisSizeState::Definite;
+                    sizing.height = crate::ui::AxisSizeState::Definite;
+                }
+                "fillWidth" => sizing.width = crate::ui::AxisSizeState::Definite,
+                "fillHeight" => sizing.height = crate::ui::AxisSizeState::Definite,
+                "weight" => sizing.has_weight = true,
+                "width" => {
+                    sizing.width = args
+                        .first()
+                        .map_or(crate::ui::AxisSizeState::Definite, |a| {
+                            expr_to_axis_size_state(&a.value)
+                        });
+                }
+                "height" => {
+                    sizing.height = args
+                        .first()
+                        .map_or(crate::ui::AxisSizeState::Definite, |a| {
+                            expr_to_axis_size_state(&a.value)
+                        });
                 }
                 "size" => {
-                    if args.iter().any(|a| a.label.as_deref() == Some("width"))
-                        || args.first().is_some_and(|a| a.label.is_none())
+                    if let Some(w) = args
+                        .iter()
+                        .find(|a| a.label.as_deref() == Some("width"))
+                        .or_else(|| args.first().filter(|a| a.label.is_none()))
                     {
-                        button_has_w = true;
+                        sizing.width = expr_to_axis_size_state(&w.value);
                     }
-                    if args.iter().any(|a| a.label.as_deref() == Some("height"))
-                        || args.get(1).is_some_and(|a| a.label.is_none())
+                    if let Some(h) = args
+                        .iter()
+                        .find(|a| a.label.as_deref() == Some("height"))
+                        .or_else(|| args.get(1).filter(|a| a.label.is_none()))
                     {
-                        button_has_h = true;
+                        sizing.height = expr_to_axis_size_state(&h.value);
                     }
+                }
+                "minSize" => {
+                    if let Some(w) = args
+                        .iter()
+                        .find(|a| a.label.as_deref() == Some("width"))
+                        .or_else(|| args.first().filter(|a| a.label.is_none()))
+                    {
+                        sizing.positive_min_width = expr_is_positive_min_dim(&w.value);
+                    }
+                    if let Some(h) = args
+                        .iter()
+                        .find(|a| a.label.as_deref() == Some("height"))
+                        .or_else(|| args.get(1).filter(|a| a.label.is_none()))
+                    {
+                        sizing.positive_min_height = expr_is_positive_min_dim(&h.value);
+                    }
+                }
+                "aspectRatio" => {
+                    sizing.positive_aspect_ratio = args
+                        .first()
+                        .is_some_and(|a| expr_is_positive_scalar(&a.value));
                 }
                 _ => {}
             }
-        }
-        if button_has_w && button_has_h {
-            return;
         }
         let child_exprs: Vec<&Expr> = body
             .statements
@@ -717,7 +780,24 @@ impl<'a> SourceLiteralChecker<'a> {
             return;
         };
         let (_, child_mods) = unwrap_fluent_chain(child_expr);
-        if child_mods.iter().any(|(name, _, _)| *name == "position") {
+        if let Some((_, _, pos_span)) = child_mods.iter().find(|(name, _, _)| *name == "position") {
+            let (nonzero_w, nonzero_h) = sizing.nonzero_for_positioned(parent);
+            if !nonzero_w || !nonzero_h {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "positioned content inside an unsized `button` collapses the button hit box to 0x0; move `.position(...)` and `.size(...)` onto the outer `button`",
+                    )
+                    .with_code(CODE_RUNTIME_CONTRACT_VIOLATION)
+                    .with_label(DiagnosticLabel::primary(
+                        self.source_id.clone(),
+                        pos_span.range(),
+                    )),
+                );
+            }
+            return;
+        }
+        let (button_has_w, button_has_h) = sizing.effective_definite(parent);
+        if button_has_w && button_has_h {
             return;
         }
         let mut pct_w_span = None;
@@ -811,6 +891,27 @@ impl<'a> SourceLiteralChecker<'a> {
                 return;
             }
             self.validate_arg_against_property(invocation, param_decl, inner, expr);
+            return;
+        }
+
+        if matches!(
+            property.subtype,
+            hiraku_schema::PropertySubType::CatalogSymbol(
+                hiraku_schema::CatalogDomain::UiComponent
+            )
+        ) && matches!(expr.kind, ExprKind::String { .. })
+        {
+            self.diagnostics.push(
+                Diagnostic::error(format!(
+                    "`{}` expects a UI component reference (`@module.fn`), not a String literal",
+                    invocation.callable.qualified_name()
+                ))
+                .with_code(CODE_RUNTIME_CONTRACT_VIOLATION)
+                .with_label(DiagnosticLabel::primary(
+                    self.source_id.clone(),
+                    expr.span.range(),
+                )),
+            );
             return;
         }
 
@@ -1152,7 +1253,6 @@ fn unwrap_fluent_chain<'a>(mut expr: &'a Expr) -> (&'a Expr, Vec<(&'a str, &'a [
     while let ExprKind::Call {
         callee,
         arguments,
-        trailing_block: None,
         ..
     } = &expr.kind
     {
@@ -1165,6 +1265,88 @@ fn unwrap_fluent_chain<'a>(mut expr: &'a Expr) -> (&'a Expr, Vec<(&'a str, &'a [
     }
     modifiers.reverse();
     (expr, modifiers)
+}
+
+fn ui_container_parent_for_callee(callee: &Expr) -> Option<crate::ui::ButtonParentAxisConstraint> {
+    match &callee.kind {
+        ExprKind::Ident(name) => match name.as_str() {
+            "row" => Some(crate::ui::ButtonParentAxisConstraint::Row),
+            "column" | "choiceOptions" => Some(crate::ui::ButtonParentAxisConstraint::Column),
+            "box" | "grid" | "scroll" | "button" | "toggle" => {
+                Some(crate::ui::ButtonParentAxisConstraint::Other)
+            }
+            _ => None,
+        },
+        ExprKind::Member { name, .. } if matches!(name.as_str(), "hovered" | "pressed" | "checked") => {
+            Some(crate::ui::ButtonParentAxisConstraint::Other)
+        }
+        _ => None,
+    }
+}
+
+fn expr_is_fit_literal(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Symbol(sym) => sym == "fit",
+        ExprKind::Member { name, .. } => name == "fit",
+        ExprKind::Block(block) => block_returns_fit_literal(block),
+        ExprKind::Lambda { parameters, body } if parameters.is_empty() => {
+            block_returns_fit_literal(body)
+        }
+        _ => false,
+    }
+}
+
+fn block_returns_fit_literal(block: &Block) -> bool {
+    match block.statements.as_slice() {
+        [Stmt::Expr(inner)] | [Stmt::Return { value: Some(inner), .. }] => {
+            expr_is_fit_literal(inner)
+        }
+        _ => false,
+    }
+}
+
+fn expr_to_axis_size_state(expr: &Expr) -> crate::ui::AxisSizeState {
+    if expr_is_fit_literal(expr) {
+        crate::ui::AxisSizeState::Fit
+    } else {
+        crate::ui::AxisSizeState::Definite
+    }
+}
+
+fn expr_is_positive_scalar(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Integer(n) => *n > 0,
+        ExprKind::Number { value, .. } => value.is_finite() && *value > 0.0,
+        ExprKind::UnaryMinus(_) => false,
+        _ => true,
+    }
+}
+
+fn expr_is_positive_min_dim(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Integer(n) => *n > 0,
+        ExprKind::Number { value, .. } => value.is_finite() && *value > 0.0,
+        ExprKind::UnaryMinus(_) => false,
+        ExprKind::Call {
+            callee, arguments, ..
+        } => {
+            let ctor = match &callee.kind {
+                ExprKind::Symbol(sym) => Some(sym.as_str()),
+                ExprKind::Member { name, .. } => Some(name.as_str()),
+                _ => None,
+            };
+            if matches!(ctor, Some("px" | "pct" | "vw" | "vh")) {
+                arguments
+                    .first()
+                    .is_some_and(|arg| expr_is_positive_scalar(&arg.value))
+            } else {
+                true
+            }
+        }
+        ExprKind::Symbol(sym) if matches!(sym.as_str(), "fit" | "fill") => false,
+        ExprKind::Member { name, .. } if matches!(name.as_str(), "fit" | "fill") => false,
+        _ => true,
+    }
 }
 
 fn expr_is_pct_or_fill(expr: &Expr) -> bool {

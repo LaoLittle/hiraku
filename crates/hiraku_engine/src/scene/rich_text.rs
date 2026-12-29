@@ -458,13 +458,13 @@ pub(crate) fn update(
             || shadow.as_ref().is_some_and(|s| s.is_changed())
         {
             for ((index, ch), &span) in rich.document.text.chars().enumerate().zip(&rich.spans) {
-                commands.entity(span).insert((
+                commands.entity(span).try_insert((
                     span_font(&rich.document, index, ch, &font),
                     span_color(&rich.document, index as u32, *color),
                 ));
             }
             for (&label, range) in rich.labels.iter().zip(&rich.document.ruby) {
-                commands.entity(label).insert((
+                commands.entity(label).try_insert((
                     ruby_font(&rich.document, range, &font),
                     span_color(&rich.document, range.start, *color),
                     shadow.as_deref().copied().unwrap_or_default(),

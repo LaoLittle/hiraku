@@ -53,6 +53,7 @@ fn transient_geometry_failure_recovers_on_the_next_dependency_change() {
             scroll_viewport: None,
             placement_visual: None,
             text_leaf: None,
+            button_normal_group: None,
             slots: vec![(
                 crate::scene::screen_ui::bindings::ReactiveGeoSlot::Width,
                 *column.layout.reactive_width.clone().unwrap(),

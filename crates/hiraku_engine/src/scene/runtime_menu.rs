@@ -562,19 +562,21 @@ pub(crate) fn handle_runtime_menu_buttons(
                     image_button.normal_rect,
                 );
             }
-            ctx.commands.entity(button_entity).insert((
+            ctx.commands.entity(button_entity).try_insert((
                 BackgroundColor(Color::NONE),
                 UiTransform::IDENTITY,
                 image_button.normal_node.clone(),
             ));
         } else if let Some(screen_button) = screen_button {
-            ctx.commands.entity(button_entity).insert((
+            ctx.commands.entity(button_entity).try_insert((
                 BackgroundColor(screen_button.normal_background),
                 UiTransform::IDENTITY,
             ));
-            ctx.commands
-                .entity(screen_button.text_entity)
-                .insert(TextColor(screen_button.normal_text_color));
+            if let Some(text_entity) = screen_button.text_entity {
+                ctx.commands
+                    .entity(text_entity)
+                    .try_insert(TextColor(screen_button.normal_text_color));
+            }
             if let Some(texture) = screen_button.normal_texture.as_ref() {
                 if let Ok(mut image) = ctx.images.get_mut(button_entity) {
                     restore_image_source(
@@ -588,7 +590,7 @@ pub(crate) fn handle_runtime_menu_buttons(
         } else {
             ctx.commands
                 .entity(button_entity)
-                .insert(BackgroundColor(ctx.ui_style.choice_button_bg));
+                .try_insert(BackgroundColor(ctx.ui_style.choice_button_bg));
         }
         let mut callback = button.callback.clone();
         if let Some(mods) = &ctx.click_modifiers {

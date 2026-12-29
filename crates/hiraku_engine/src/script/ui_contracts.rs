@@ -110,10 +110,14 @@ fn collect_script_type_names(
             }
         }
         ScriptType::Callable {
+            contexts,
             receiver,
             parameters,
             result,
         } => {
+            for ctx in contexts {
+                collect_script_type_names(ctx, symbols, out);
+            }
             if let Some(receiver) = receiver {
                 collect_script_type_names(receiver, symbols, out);
             }
@@ -340,13 +344,17 @@ fn type_expr_uses_domain_api(
             .iter()
             .any(|item| type_expr_uses_domain_api(item, api, locals)),
         TypeExprKind::Function {
+            contexts,
             receiver,
             parameters,
             result,
         } => {
-            receiver
-                .as_ref()
-                .is_some_and(|r| type_expr_uses_domain_api(r, api, locals))
+            contexts
+                .iter()
+                .any(|c| type_expr_uses_domain_api(c, api, locals))
+                || receiver
+                    .as_ref()
+                    .is_some_and(|r| type_expr_uses_domain_api(r, api, locals))
                 || parameters
                     .iter()
                     .any(|p| type_expr_uses_domain_api(p, api, locals))
@@ -411,6 +419,7 @@ fn stmt_uses_domain_api(
             type_parameters,
             bounds,
             witnesses,
+            context_parameters,
             parameters,
             return_type,
             body,
@@ -430,7 +439,7 @@ fn stmt_uses_domain_api(
                         .any(|param| type_expr_uses_domain_api(param, api, &fn_locals))
                         || type_expr_uses_domain_api(&witness.result, api, &fn_locals)
                 })
-                || parameters.iter().any(|param| {
+                || context_parameters.iter().chain(parameters.iter()).any(|param| {
                     param
                         .ty
                         .as_ref()
@@ -442,7 +451,7 @@ fn stmt_uses_domain_api(
             {
                 return true;
             }
-            for param in parameters {
+            for param in context_parameters.iter().chain(parameters.iter()) {
                 fn_locals.insert(param.name.clone());
             }
             block_uses_domain_api(body, api, &fn_locals)
@@ -813,10 +822,14 @@ fn collect_type_expr_roots(ty: &hiraku_script::TypeExpr, out: &mut std::collecti
             }
         }
         TypeExprKind::Function {
+            contexts,
             receiver,
             parameters,
             result,
         } => {
+            for ctx in contexts {
+                collect_type_expr_roots(ctx, out);
+            }
             if let Some(receiver) = receiver {
                 collect_type_expr_roots(receiver, out);
             }
@@ -884,11 +897,12 @@ pub(crate) fn story_stub_for_ui_module(source: &ScriptSource) -> ScriptSource {
             Stmt::Function {
                 exported: true,
                 return_type: Some(ret),
+                context_parameters,
                 parameters,
                 ..
             } if hiraku_ui::is_ui_node_type(ret) => {
                 collect_type_expr_roots(ret, &mut needed_names);
-                for param in parameters {
+                for param in context_parameters.iter().chain(parameters.iter()) {
                     if let Some(ty) = &param.ty {
                         collect_type_expr_roots(ty, &mut needed_names);
                     }
@@ -957,10 +971,19 @@ pub(crate) fn story_stub_for_ui_module(source: &ScriptSource) -> ScriptSource {
             Stmt::Function {
                 exported: true,
                 return_type: Some(ret),
+                attributes,
                 body,
                 span,
                 ..
             } if hiraku_ui::is_ui_node_type(ret) => {
+                for attr in attributes {
+                    if attr.name == "context"
+                        && let Some(attr_slice) = source.source.get(attr.span.start..attr.span.end)
+                    {
+                        out.push_str(attr_slice);
+                        out.push('\n');
+                    }
+                }
                 if let Some(header) = source.source.get(span.start..body.span.start) {
                     let trimmed = header.trim();
                     if !trimmed.starts_with("global ") {
@@ -1013,14 +1036,16 @@ mod tests {
     #[test]
     fn first_class_module_navigation_and_typed_ui_open_end_to_end() {
         let title_ui = r#"
-            global fn title(modal: Modal<Unit, String>) -> UiNode {
+            @:context(modal: Modal<Unit, String>)
+            global fn title() -> UiNode {
                 box {
                     button { text("Start") }.onClick { modal.closer.close("new_game") }
                 }
             }
         "#;
         let confirm_ui = r#"
-            global fn confirm(modal: Modal<String, Bool>) -> UiNode {
+            @:context(modal: Modal<String, Bool>)
+            global fn confirm() -> UiNode {
                 box {
                     text(modal.props)
                     button { text("Yes") }.onClick { modal.closer.close(true) }
@@ -1127,7 +1152,7 @@ mod tests {
             "ui.mount(@ui.ask.ask, ())",
             &[(
                 "ui/ask.hks",
-                "global fn ask(modal: Modal<Unit, Bool>) -> UiNode { box { button { text(\"Ok\") }.onClick { modal.closer.close(true) } } }",
+                "@:context(modal: Modal<Unit, Bool>) global fn ask() -> UiNode { box { button { text(\"Ok\") }.onClick { modal.closer.close(true) } } }",
             )],
         )
         .expect_err("ui.mount must reject Modal components at compile time");
@@ -1168,7 +1193,8 @@ mod tests {
         std::fs::write(
             root.join("ui/counter.hks"),
             r#"
-                global fn counter(modal: Modal<Unit, Int?>) -> UiNode {
+                @:context(modal: Modal<Unit, Int?>)
+                global fn counter() -> UiNode {
                     let count: Int = ui.state("count", 0)
                     box {
                         text(f"Count: {count}")
@@ -1182,7 +1208,8 @@ mod tests {
         std::fs::write(
             root.join("ui/unit_modal.hks"),
             r#"
-                global fn notice(modal: Modal<Unit, Unit>) -> UiNode {
+                @:context(modal: Modal<Unit, Unit>)
+                global fn notice() -> UiNode {
                     box {
                         button { text("OK") }.onClick { modal.closer.close(()) }
                     }
@@ -1193,7 +1220,8 @@ mod tests {
         std::fs::write(
             root.join("ui/required_modal.hks"),
             r#"
-                global fn pick(modal: Modal<Unit, String>) -> UiNode {
+                @:context(modal: Modal<Unit, String>)
+                global fn pick() -> UiNode {
                     box {
                         button { text("Pick") }.onClick { modal.closer.close("a") }
                     }
@@ -1204,7 +1232,8 @@ mod tests {
         std::fs::write(
             root.join("ui/impure.hks"),
             r#"
-                global fn bad(modal: Modal<Unit, Unit>) -> UiNode {
+                @:context(modal: Modal<Unit, Unit>)
+                global fn bad() -> UiNode {
                     ui.setState("x", 1)
                     box { button { text("OK") }.onClick { modal.closer.close(()) } }
                 }
@@ -1428,7 +1457,8 @@ mod tests {
         std::fs::write(
             root.join("ui/modal.hks"),
             r#"let .{ Reply } = @root.common.results
-global fn ask(modal: Modal<.{ label: String }, Reply>) -> UiNode {
+@:context(modal: Modal<.{ label: String }, Reply>)
+global fn ask() -> UiNode {
     box {
         button { text(modal.props.label) }.onClick { modal.closer.close(Reply.{ selection: "yes", spent: 1.5 }) }
     }
@@ -1507,14 +1537,21 @@ picked = reply.selection
         )
         .unwrap();
         std::fs::write(
+            root.join("ui/settings.hks"),
+            "@:context(modal: Modal<Unit, Unit>)\n\
+             global fn main() -> UiNode { box { button { text(\"Close\") }.onClick { modal.closer.close(()) } } }\n",
+        )
+        .unwrap();
+        std::fs::write(
             root.join("ui/rename.hks"),
             r#"
-global fn rename(modal: Modal<String, Outcome<String>>) -> UiNode {
+@:context(modal: Modal<String, Outcome<String>>)
+global fn rename() -> UiNode {
     column {
         text(modal.props)
         button { text("Save") }.onClick { modal.closer.close(.commit("Bob")) }
         button { text("Cancel") }.onClick { modal.closer.close(.cancel) }
-    }.allowOverlay(@hud.banner).allowOverlay(@hud.badge)
+    }.allowOverlay(@hud.banner).allowOverlay(@hud.badge).allowOverlay(@settings.main)
 }
 "#,
         )
@@ -1546,7 +1583,11 @@ when result {
         .expect("Outcome<String> modal with allowOverlay compiles and renders");
         assert_eq!(
             screen.allowed_overlays,
-            vec!["ui.hud::banner".to_string(), "ui.hud::badge".to_string()]
+            vec![
+                "ui.hud::banner".to_string(),
+                "ui.hud::badge".to_string(),
+                "ui.settings::main".to_string(),
+            ]
         );
         let ScreenNode::Button(save_btn) = &screen.root_children()[1] else {
             panic!("expected Save button");
@@ -1605,5 +1646,117 @@ when result {
             "allowOverlay must reject String arguments at compile time"
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn context_modal_propagates_to_nested_helpers_and_rejects_non_modal_slots() {
+        let root = std::env::temp_dir().join(format!(
+            "hiraku-context-modal-helper-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(root.join("ui")).unwrap();
+        std::fs::write(
+            root.join("ui/nested.hks"),
+            r#"
+@:context(modal: Modal<String, Bool>)
+fn sub() -> UiNode {
+    column {
+        text(modal.props)
+        button { text("Accept") }.onClick { modal.closer.close(true) }
+    }
+}
+
+@:context(modal: Modal<String, Bool>)
+global fn view() -> UiNode {
+    box {
+        sub()
+    }
+}
+"#,
+        )
+        .unwrap();
+        let vfs = crate::vfs::HdpVfs::new_with_config(&root, "settings.hson", "startup.hks");
+        let textures = TextureCatalog::default();
+        let terms = TermCatalog::default();
+
+        // 1. Nested `@:context(modal: Modal<String, Bool>) fn sub()` works automatically inside
+        //    `@:context(modal: Modal<String, Bool>) global fn view()` without explicit `withContext`.
+        let screen = evaluate_ui_project_with_args(
+            &vfs,
+            "ui.nested::view",
+            UiContext::default(),
+            &textures,
+            &terms,
+            &[crate::script::ui::UiPayload::plain(&Value::String("Proceed?".into())).unwrap()],
+        )
+        .expect("nested @:context(modal) helper compiles and renders without withContext");
+        let ScreenNode::Column(col) = &screen.root_children()[0] else {
+            panic!("expected column from sub(), got {:?}", screen.root_children());
+        };
+        let ScreenNode::Text(prompt) = &col.children[0] else {
+            panic!("expected prompt text");
+        };
+        assert_eq!(prompt.text, "Proceed?");
+        let ScreenNode::Button(btn) = &col.children[1] else {
+            panic!("expected Accept button");
+        };
+        let (effects, _) = evaluate_ui_callback_with_args(
+            btn.on_click.as_ref().expect("Accept onClick"),
+            &BTreeMap::new(),
+            &crate::ui::UiModels::default(),
+            Vec::new(),
+        )
+        .expect("nested helper closer callback executes");
+        assert!(
+            matches!(effects.as_slice(), [UiEffect::CloseUi { value, .. }] if value.test_value() == Value::Bool(true)),
+            "expected CloseUi(true) from nested helper, got {effects:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+
+        // 2. Passing a `@:context(Modal<...>)` view to `ui.mount` is rejected at compile time.
+        let modal_src = "@:context(modal: Modal<Unit, Unit>) global fn view() -> UiNode { box { button { text(\"OK\") }.onClick { modal.closer.close(()) } } }";
+        let bad_mount = compile_story_fixture(
+            "main.hks",
+            "ui.mount(@ui.modal.view, ())",
+            &[("ui/modal.hks", modal_src)],
+        )
+        .expect_err("ui.mount must reject @:context(Modal<...>) views at compile time");
+        assert!(!bad_mount.is_empty());
+
+        // 3. Passing a `@:context(Modal<...>)` view to `roles.dialogue` is rejected at compile time.
+        let bad_dialogue = compile_story_fixture(
+            "main.hks",
+            "ui.set(roles.dialogue, @ui.modal.view)",
+            &[("ui/modal.hks", modal_src)],
+        )
+        .expect_err("roles.dialogue must reject @:context(Modal<...>) views at compile time");
+        assert!(!bad_dialogue.is_empty());
+
+        // 4. Passing a legacy explicit-param `fn view(modal: Modal<Unit, Unit>)` to `ui.open`
+        //    or `roles.settings` is rejected now that Modal is a first-class context parameter.
+        let legacy_src = "global fn view(modal: Modal<Unit, Unit>) -> UiNode { box { button { text(\"OK\") }.onClick { modal.closer.close(()) } } }";
+        let bad_legacy_open = compile_story_fixture(
+            "main.hks",
+            "ui.open(@ui.legacy.view, ())",
+            &[("ui/legacy.hks", legacy_src)],
+        )
+        .expect_err("ui.open must reject explicit-param Modal views now that context is required");
+        assert!(!bad_legacy_open.is_empty());
+
+        let bad_legacy_role = compile_story_fixture(
+            "main.hks",
+            "ui.set(roles.settings, @ui.legacy.view)",
+            &[("ui/legacy.hks", legacy_src)],
+        )
+        .expect_err("roles.settings must reject explicit-param Modal views");
+        assert!(!bad_legacy_role.is_empty());
+
+        // 5. Passing a `@:context(Modal<Unit, Unit>)` view to `roles.settings` + `ui.openRole` succeeds!
+        compile_story_fixture(
+            "main.hks",
+            "ui.set(roles.settings, @ui.modal.view)\nui.openRole(roles.settings, ())",
+            &[("ui/modal.hks", modal_src)],
+        )
+        .expect("roles.settings + ui.openRole must accept @:context(Modal<Unit, Unit>) () -> UiNode");
     }
 }

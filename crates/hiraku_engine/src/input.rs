@@ -223,7 +223,7 @@ fn retire_touch_pointer(
     commands: &mut Commands,
 ) {
     if let Some((_, entity)) = pointers.remove(&pointer) {
-        commands.entity(entity).insert(RetiredTouchPointer(false));
+        commands.entity(entity).try_insert(RetiredTouchPointer(false));
     }
 }
 
@@ -790,7 +790,7 @@ pub(crate) fn bridge_virtual_pointers(
                     .find(|(_, pointer)| **pointer == id)
                     .map(|(entity, _)| entity);
                 let entity = if let Some(entity) = entity {
-                    commands.entity(entity).remove::<RetiredTouchPointer>();
+                    commands.entity(entity).try_remove::<RetiredTouchPointer>();
                     entity
                 } else {
                     commands.spawn(id).id()

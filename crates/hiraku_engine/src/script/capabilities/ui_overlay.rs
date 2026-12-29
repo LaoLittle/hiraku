@@ -321,6 +321,7 @@ pub(crate) fn register(registry: &mut NativeRegistry<StoryHostContext>, ui_node:
                 receiver: None,
                 parameters: vec![
                     ScriptType::Callable {
+                        contexts: Vec::new(),
                         receiver: None,
                         parameters: vec![props.clone()],
                         result: Box::new(ui_node.clone()),
@@ -340,6 +341,7 @@ pub(crate) fn register(registry: &mut NativeRegistry<StoryHostContext>, ui_node:
     let role_no_args = super::ui_roles::role_script_type(
         registry,
         ScriptType::Callable {
+            contexts: Vec::new(),
             receiver: None,
             parameters: Vec::new(),
             result: Box::new(ui_node),

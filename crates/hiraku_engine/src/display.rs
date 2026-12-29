@@ -87,16 +87,16 @@ fn update_aspect(
         output.size.y = extent.height;
     }
     if let Some(ext) = extended {
-        commands.entity(ext.camera).despawn();
-        commands.entity(ext.sprite).despawn();
+        commands.entity(ext.camera).try_despawn();
+        commands.entity(ext.sprite).try_despawn();
         commands.remove_resource::<ExtendedCanvas>();
-        commands.entity(world).remove::<ExtendedStage>().insert(IsDefaultUiCamera);
+        commands.entity(world).try_remove::<ExtendedStage>().try_insert(IsDefaultUiCamera);
         *target = RenderTarget::Image(output.image.clone().into());
         camera.order += 1;
     } else {
         let image = images.add(crate::render::camera::new_canvas_target_image(wide.x, wide.y));
         *target = RenderTarget::Image(image.clone().into());
-        commands.entity(world).remove::<IsDefaultUiCamera>().insert(ExtendedStage);
+        commands.entity(world).try_remove::<IsDefaultUiCamera>().try_insert(ExtendedStage);
         let layer = RenderLayers::layer(30);
         let scene_sprite = commands.spawn((Sprite::from_image(image.clone()), layer.clone(), Pickable::IGNORE,
             Transform::from_xyz(0.0, (height-wide.y) as f32 * 0.5, 0.0))).id();
@@ -123,9 +123,9 @@ fn sync_composite_effects(
     final_effects.set_if_neq(crate::PostProcessSettings { ui: source.ui, canvas: source.canvas, ..default() });
     if let Some(shaders) = shaders.filter(|p| p.ui.is_some() || p.canvas.is_some()) {
         if !had_shaders || shaders.is_changed() {
-            commands.entity(entity).insert(LayerEffectShaders { ui: shaders.ui.clone(), canvas: shaders.canvas.clone(), ..default() });
+            commands.entity(entity).try_insert(LayerEffectShaders { ui: shaders.ui.clone(), canvas: shaders.canvas.clone(), ..default() });
         }
-    } else if had_shaders { commands.entity(entity).remove::<LayerEffectShaders>(); }
+    } else if had_shaders { commands.entity(entity).try_remove::<LayerEffectShaders>(); }
 }
 
 pub(crate) fn sync_design_viewport_regions(

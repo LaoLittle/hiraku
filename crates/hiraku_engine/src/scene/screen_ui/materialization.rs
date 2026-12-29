@@ -423,7 +423,7 @@ fn finalize_entity_with_placement(
     is_authored_root: bool,
     scroll_viewport: Option<Axis>,
 ) -> Entity {
-    finalize_entity_with_placement_and_leaf(
+    finalize_entity_with_placement_targets(
         commands,
         visual_entity,
         base_node,
@@ -431,6 +431,7 @@ fn finalize_entity_with_placement(
         ctx,
         is_authored_root,
         scroll_viewport,
+        None,
         None,
     )
 }
@@ -445,6 +446,31 @@ fn finalize_entity_with_placement_and_leaf(
     is_authored_root: bool,
     scroll_viewport: Option<Axis>,
     text_leaf: Option<Entity>,
+) -> Entity {
+    finalize_entity_with_placement_targets(
+        commands,
+        visual_entity,
+        base_node,
+        layout,
+        ctx,
+        is_authored_root,
+        scroll_viewport,
+        text_leaf,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_entity_with_placement_targets(
+    commands: &mut Commands,
+    visual_entity: Entity,
+    base_node: Node,
+    layout: &ScreenLayout,
+    ctx: ParentLayoutContext,
+    is_authored_root: bool,
+    scroll_viewport: Option<Axis>,
+    text_leaf: Option<Entity>,
+    button_normal_group: Option<Entity>,
 ) -> Entity {
     let split = layout.needs_placement_split();
     if split {
@@ -475,6 +501,7 @@ fn finalize_entity_with_placement_and_leaf(
             scroll_viewport,
             Some(visual_entity),
             text_leaf,
+            button_normal_group,
         );
         commands.entity(placement_entity).add_child(visual_entity);
         apply_live_layout_bindings_inner(commands, visual_entity, layout, false, false);
@@ -493,6 +520,7 @@ fn finalize_entity_with_placement_and_leaf(
             scroll_viewport,
             None,
             text_leaf,
+            button_normal_group,
         );
         apply_live_layout_bindings_inner(commands, visual_entity, layout, true, false);
         visual_entity
@@ -1529,6 +1557,17 @@ pub(crate) fn spawn_screen_node_in_context(
             }
             let overlay_justify = button_node.justify_content;
             let overlay_align = button_node.align_items;
+            let overlay_padding = button_node.padding;
+            let normal_parent_width = if button_node.width != Val::Auto {
+                percent(100.0)
+            } else {
+                Val::Auto
+            };
+            let normal_parent_height = if button_node.height != Val::Auto {
+                percent(100.0)
+            } else {
+                Val::Auto
+            };
             let initial_background = if *enabled {
                 normal_background
             } else {
@@ -1539,41 +1578,39 @@ pub(crate) fn spawn_screen_node_in_context(
             } else {
                 insensitive_text_color
             };
-            let label_source = if children.is_empty() {
-                text.clone()
-            } else {
-                String::new()
-            };
-            let text_entity = commands
-                .spawn((
-                    ScreenUiNode,
-                    ScreenUiButtonText,
-                    Pickable::IGNORE,
-                    Text::new(screen_text_initial(&label_source, layout)),
-                    screen_text_font(ui_fonts, *size, layout),
-                    layout
-                        .line_height
-                        .map(bevy::text::LineHeight::Px)
-                        .unwrap_or_default(),
-                    TextColor(initial_text_color),
-                    TextLayout {
-                        justify: justify_text_from_align(align.unwrap_or(0.5)),
-                        ..default()
-                    },
-                    if layout.text_shadow == Some(false) {
-                        TextShadow {
-                            offset: Vec2::ZERO,
-                            color: Color::NONE,
-                        }
-                    } else {
-                        default_text_outline()
-                    },
-                ))
-                .id();
-            commands.entity(text_entity).insert((
-                crate::scene::rich_text::RichTextSource::new(label_source, layout),
-                crate::scene::rich_text::RichGlyphs::default(),
-            ));
+            let text_entity = children.is_empty().then(|| {
+                let entity = commands
+                    .spawn((
+                        ScreenUiNode,
+                        ScreenUiButtonText,
+                        Pickable::IGNORE,
+                        Text::new(screen_text_initial(text, layout)),
+                        screen_text_font(ui_fonts, *size, layout),
+                        layout
+                            .line_height
+                            .map(bevy::text::LineHeight::Px)
+                            .unwrap_or_default(),
+                        TextColor(initial_text_color),
+                        TextLayout {
+                            justify: justify_text_from_align(align.unwrap_or(0.5)),
+                            ..default()
+                        },
+                        if layout.text_shadow == Some(false) {
+                            TextShadow {
+                                offset: Vec2::ZERO,
+                                color: Color::NONE,
+                            }
+                        } else {
+                            default_text_outline()
+                        },
+                    ))
+                    .id();
+                commands.entity(entity).insert((
+                    crate::scene::rich_text::RichTextSource::new(text.clone(), layout),
+                    crate::scene::rich_text::RichGlyphs::default(),
+                ));
+                entity
+            });
             let button = commands
                 .spawn((
                     ScreenUiNode,
@@ -1651,7 +1688,14 @@ pub(crate) fn spawn_screen_node_in_context(
                     .spawn((
                         ScreenUiNode,
                         Pickable::IGNORE,
-                        Node::default(),
+                        Node {
+                            display: Display::Flex,
+                            width: normal_parent_width,
+                            height: normal_parent_height,
+                            justify_content: overlay_justify,
+                            align_items: overlay_align,
+                            ..default()
+                        },
                         Visibility::Inherited,
                     ))
                     .id();
@@ -1660,10 +1704,8 @@ pub(crate) fn spawn_screen_node_in_context(
             } else {
                 button
             };
-            if children.is_empty() {
+            if let Some(text_entity) = text_entity {
                 commands.entity(normal_parent).add_child(text_entity);
-            } else {
-                commands.entity(text_entity).despawn();
             }
             let child_ctx = ParentLayoutContext {
                 kind: ParentContainerKind::Button,
@@ -1686,9 +1728,10 @@ pub(crate) fn spawn_screen_node_in_context(
                 commands.entity(normal_parent).add_child(child);
             }
             if has_states {
-                // P1-7: Alternate button state layers are layout-independent
-                // absolute overlays toggled via `Visibility`, so normal content
-                // alone determines intrinsic size and siblings never shift.
+                // P1-7 & R2-P2-3: Alternate button state layers are layout-independent
+                // absolute overlays toggled via `Visibility`, inset by the button's
+                // padding so every state layer shares the exact content-box geometry
+                // of `normal_parent` while normal content alone owns intrinsic sizing.
                 let mut states = [None, None];
                 for (index, content) in [hovered_content, pressed_content].into_iter().enumerate() {
                     if let Some(content) = content.as_deref() {
@@ -1698,10 +1741,10 @@ pub(crate) fn spawn_screen_node_in_context(
                                 Pickable::IGNORE,
                                 Node {
                                     position_type: PositionType::Absolute,
-                                    left: px(0.0),
-                                    right: px(0.0),
-                                    top: px(0.0),
-                                    bottom: px(0.0),
+                                    left: overlay_padding.left,
+                                    right: overlay_padding.right,
+                                    top: overlay_padding.top,
+                                    bottom: overlay_padding.bottom,
                                     display: Display::Flex,
                                     justify_content: overlay_justify,
                                     align_items: overlay_align,
@@ -1733,7 +1776,7 @@ pub(crate) fn spawn_screen_node_in_context(
                     pressed: states[1],
                 });
             }
-            finalize_entity_with_placement(
+            finalize_entity_with_placement_targets(
                 commands,
                 button,
                 base,
@@ -1741,6 +1784,8 @@ pub(crate) fn spawn_screen_node_in_context(
                 ctx,
                 is_authored_root,
                 None,
+                None,
+                has_states.then_some(normal_parent),
             )
         }
         ScreenNode::Image(crate::scene::ScreenImageNode {
@@ -2275,6 +2320,7 @@ fn attach_reactive_geometry(
     scroll_viewport: Option<Axis>,
     placement_visual: Option<Entity>,
     text_leaf: Option<Entity>,
+    button_normal_group: Option<Entity>,
 ) {
     let slots = [
         (ReactiveGeoSlot::Width, layout.reactive_width.as_deref()),
@@ -2304,6 +2350,7 @@ fn attach_reactive_geometry(
             scroll_viewport,
             placement_visual,
             text_leaf,
+            button_normal_group,
             slots,
         });
     }
@@ -2348,6 +2395,7 @@ pub(crate) fn apply_live_layout_bindings_inner(
             layout,
             ParentLayoutContext::default(),
             false,
+            None,
             None,
             None,
             None,

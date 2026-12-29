@@ -534,7 +534,7 @@ fn sync_outline_companions(
             source_morph,
         )) = linked
         else {
-            commands.entity(entity).despawn();
+            commands.entity(entity).try_despawn();
             synced = true;
             continue;
         };
@@ -549,7 +549,7 @@ fn sync_outline_companions(
             synced = true;
         }
         if mesh != source_mesh {
-            commands.entity(entity).insert(source_mesh.clone());
+            commands.entity(entity).try_insert(source_mesh.clone());
             synced = true;
         }
         if let Some(source_morph) = source_morph
@@ -560,18 +560,18 @@ fn sync_outline_companions(
                     *own_morph = (*source_morph).clone();
                 }
                 None => {
-                    commands.entity(entity).insert((*source_morph).clone());
+                    commands.entity(entity).try_insert((*source_morph).clone());
                 }
             }
         }
         match (source_layers, layers) {
             (Some(src), Some(own)) if src == own => {}
             (Some(src), _) => {
-                commands.entity(entity).insert(src.clone());
+                commands.entity(entity).try_insert(src.clone());
                 synced = true;
             }
             (None, Some(_)) => {
-                commands.entity(entity).remove::<RenderLayers>();
+                commands.entity(entity).try_remove::<RenderLayers>();
                 synced = true;
             }
             (None, None) => {}

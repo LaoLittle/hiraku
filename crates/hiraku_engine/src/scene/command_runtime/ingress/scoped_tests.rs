@@ -20,13 +20,15 @@ fn prepare_ui(mut pending: ResMut<PendingScriptCommands>, mut runtime: ResMut<Sc
 }
 
 const PERMANENT_UI: &str = r#"
-    global fn main(modal: Modal<Unit, Unit>) -> UiNode {
+    @:context(modal: Modal<Unit, Unit>)
+    global fn main() -> UiNode {
         box { text("Permanent menu") }.onBack { modal.closer.close(()) }
     }
 "#;
 
 const TEMPORARY_UI: &str = r#"
-    global fn main(modal: Modal<Unit, Unit>) -> UiNode {
+    @:context(modal: Modal<Unit, Unit>)
+    global fn main() -> UiNode {
         box { text("Temporary menu") }.onBack { modal.closer.close(()) }
     }
 "#;
@@ -200,12 +202,14 @@ fn terminal_scope_failure_restores_existing_and_absent_live_bindings() {
 fn library_ui_open_renders_the_definition_neighbor_not_the_story_neighbor() {
     if !isolated("library_ui_open_renders_the_definition_neighbor_not_the_story_neighbor") { return; }
     const HELPER_UI: &str = r#"
-        global fn main(modal: Modal<Unit, Unit>) -> UiNode {
+        @:context(modal: Modal<Unit, Unit>)
+    global fn main() -> UiNode {
             box { text("Library neighbor") }.onBack { modal.closer.close(()) }
         }
     "#;
     const CALLER_UI: &str = r#"
-        global fn main(modal: Modal<Unit, Unit>) -> UiNode {
+        @:context(modal: Modal<Unit, Unit>)
+    global fn main() -> UiNode {
             box { text("Wrong story neighbor") }.onBack { modal.closer.close(()) }
         }
     "#;

@@ -419,7 +419,7 @@ pub(crate) fn retire_unclaimed_handoff_screen_ui(
 pub(super) fn close_screen_ui(commands: &mut Commands, screen_state: &mut ScreenUiState) {
     clear_current_screen(commands, screen_state);
     if let Some((root, waiting)) = screen_state.stack.pop() {
-        commands.entity(root).insert((
+        commands.entity(root).try_insert((
             Visibility::Inherited,
             GlobalZIndex(SCREEN_MODAL_ACTIVE_Z + screen_state.stack.len() as i32 * SCREEN_MODAL_STRIDE),
         ));
@@ -449,9 +449,31 @@ pub(super) fn clear_overlay_ui(commands: &mut Commands, overlay_state: &mut Over
     });
 }
 
+fn restore_live_stacked_screen(
+    commands: &mut Commands,
+    screen_state: &mut ScreenUiState,
+    entities: &bevy::ecs::entity::Entities,
+) {
+    while let Some((root, waiting)) = screen_state.stack.pop() {
+        if !entities.contains(root) {
+            continue;
+        }
+        commands.entity(root).try_insert((
+            Visibility::Inherited,
+            GlobalZIndex(
+                SCREEN_MODAL_ACTIVE_Z + screen_state.stack.len() as i32 * SCREEN_MODAL_STRIDE,
+            ),
+        ));
+        screen_state.active_root = Some(root);
+        screen_state.waiting = waiting;
+        return;
+    }
+}
+
 pub(crate) fn cleanup_stale_screen_ui(
     mut redraw: crate::redraw::Redraw,
     mut commands: Commands,
+    entities: &bevy::ecs::entity::Entities,
     server: Res<AssetServer>,
     compositions: Query<&ScreenComposition>,
     mut runtime: ResMut<ScriptRuntimeState>,
@@ -479,63 +501,111 @@ pub(crate) fn cleanup_stale_screen_ui(
         }
         warn!("save thumbnail capture timed out; opening UI without a preview");
     }
+    // R2-P2-1: Never retain a dead active_root; clear it and recover any owned request.
+    if let Some(active) = screen_state.active_root
+        && !entities.contains(active)
+    {
+        screen_state.active_root = None;
+        let orphaned_wait = screen_state.waiting.take();
+        if let Some(request) = orphaned_wait
+            && runtime.owns_request(request)
+        {
+            super::command_runtime::fail_runtime(
+                &mut runtime,
+                &mut queue,
+                "Active UI root disappeared",
+                "active screen root was despawned while awaiting modal completion",
+            );
+        }
+        if screen_state.pending_root.is_none() {
+            restore_live_stacked_screen(&mut commands, &mut screen_state, entities);
+        }
+    }
     let depth_offset = screen_state.stack.len() as i32 * SCREEN_MODAL_STRIDE;
     if let Some(mut pending) = screen_state.pending_root.take() {
-        let ready = pending_images_ready(&server, &images, uploads.as_deref(), &pending.wait_images).and_then(|images_ready| {
-            let Ok(deps) = shader_dependencies.get(pending.entity) else { return Ok(images_ready); };
-            pending_assets_ready(&server, shaders.as_deref(), &deps.0).map(|shaders_ready| images_ready && shaders_ready)
-        });
-        let ready = match ready {
-            Ok(ready) => ready,
-            Err(error) => {
-                let context = compositions.get(pending.entity).map_or_else(
-                    |_| "Failed to open UI".to_owned(),
-                    |screen| format!("Failed to open UI `{}`", screen.renderer.path),
+        // R2-P2-1: Guard pending root promotion so a dead pending entity is
+        // NEVER promoted to `active_root` / `waiting`.
+        if !entities.contains(pending.entity) {
+            if let Some(previous) = pending.previous
+                && entities.contains(previous)
+            {
+                commands.entity(previous).try_despawn();
+            }
+            if let Some(request) = pending.done
+                && runtime.owns_request(request)
+            {
+                super::command_runtime::fail_runtime(
+                    &mut runtime,
+                    &mut queue,
+                    "Failed to open UI",
+                    "pending screen root was despawned before activation",
                 );
-                let request = pending.done;
-                screen_state.pending_root = Some(pending);
-                close_screen_ui(&mut commands, &mut screen_state);
-                if let Some(request) = request {
-                    if runtime.owns_request(request) {
-                        super::command_runtime::fail_runtime(&mut runtime, &mut queue, &context, &error);
-                    }
-                } else {
-                    crate::script::emit_script_diagnostic(&context, &error);
-                }
-                return;
             }
-        };
-        if ready && pending.ready_frames_remaining == 0 {
-            commands.entity(pending.entity).insert((
-                Visibility::Inherited,
-                GlobalZIndex(SCREEN_MODAL_ACTIVE_Z + depth_offset),
-            ));
-            if let Some(previous) = pending.previous {
-                commands
-                    .entity(previous)
-                    .insert(GlobalZIndex(SCREEN_MODAL_STALE_Z + depth_offset));
-                screen_state.stale_roots.push(StaleScreenRoot {
-                    entity: previous,
-                    frames_remaining: 2,
-                    wait_images: Vec::new(),
-                });
+            if screen_state.active_root.is_none() {
+                restore_live_stacked_screen(&mut commands, &mut screen_state, entities);
             }
-            screen_state.active_root = Some(pending.entity);
-            screen_state.waiting = pending.done;
         } else {
-            if ready {
-                commands.entity(pending.entity).insert((
+            let ready = pending_images_ready(&server, &images, uploads.as_deref(), &pending.wait_images).and_then(|images_ready| {
+                let Ok(deps) = shader_dependencies.get(pending.entity) else { return Ok(images_ready); };
+                pending_assets_ready(&server, shaders.as_deref(), &deps.0).map(|shaders_ready| images_ready && shaders_ready)
+            });
+            let ready = match ready {
+                Ok(ready) => ready,
+                Err(error) => {
+                    let context = compositions.get(pending.entity).map_or_else(
+                        |_| "Failed to open UI".to_owned(),
+                        |screen| format!("Failed to open UI `{}`", screen.renderer.path),
+                    );
+                    let request = pending.done;
+                    screen_state.pending_root = Some(pending);
+                    close_screen_ui(&mut commands, &mut screen_state);
+                    if let Some(request) = request {
+                        if runtime.owns_request(request) {
+                            super::command_runtime::fail_runtime(&mut runtime, &mut queue, &context, &error);
+                        }
+                    } else {
+                        crate::script::emit_script_diagnostic(&context, &error);
+                    }
+                    return;
+                }
+            };
+            if ready && pending.ready_frames_remaining == 0 {
+                commands.entity(pending.entity).try_insert((
                     Visibility::Inherited,
-                    GlobalZIndex(SCREEN_MODAL_PENDING_Z + depth_offset),
+                    GlobalZIndex(SCREEN_MODAL_ACTIVE_Z + depth_offset),
                 ));
-                pending.ready_frames_remaining = pending.ready_frames_remaining.saturating_sub(1);
+                if let Some(previous) = pending.previous
+                    && entities.contains(previous)
+                {
+                    commands
+                        .entity(previous)
+                        .try_insert(GlobalZIndex(SCREEN_MODAL_STALE_Z + depth_offset));
+                    screen_state.stale_roots.push(StaleScreenRoot {
+                        entity: previous,
+                        frames_remaining: 2,
+                        wait_images: Vec::new(),
+                    });
+                }
+                screen_state.active_root = Some(pending.entity);
+                screen_state.waiting = pending.done;
+            } else {
+                if ready {
+                    commands.entity(pending.entity).try_insert((
+                        Visibility::Inherited,
+                        GlobalZIndex(SCREEN_MODAL_PENDING_Z + depth_offset),
+                    ));
+                    pending.ready_frames_remaining = pending.ready_frames_remaining.saturating_sub(1);
+                }
+                screen_state.pending_root = Some(pending);
             }
-            screen_state.pending_root = Some(pending);
         }
     }
 
     let mut survivors = Vec::new();
     for mut stale in screen_state.stale_roots.drain(..) {
+        if !entities.contains(stale.entity) {
+            continue;
+        }
         stale.frames_remaining = stale.frames_remaining.saturating_sub(1);
         let images_ready = screen_images_ready(&images, uploads.as_deref(), &stale.wait_images);
         if stale.frames_remaining == 0 && images_ready {
@@ -790,7 +860,7 @@ pub(crate) fn recompose_screen_ui(
         }
         let models_changed = composition.renderer.models_changed(&models);
         if !pending && !models_changed && !structure_changed(&composition.rendered) {
-            if retained { commands.entity(root).remove::<RetainedProjection>(); }
+            if retained { commands.entity(root).try_remove::<RetainedProjection>(); }
             continue;
         }
         let belongs_to_root = |mut entity: Entity| {
@@ -827,7 +897,7 @@ pub(crate) fn recompose_screen_ui(
             || has_non_slider_press
             || (has_active_slider_drag && !structural)
         {
-            if !retained { commands.entity(root).insert(RetainedProjection); }
+            if !retained { commands.entity(root).try_insert(RetainedProjection); }
             continue;
         }
         let mut screen = if let Some(job) = jobs.pending.get_mut(&root) {
@@ -885,7 +955,7 @@ pub(crate) fn recompose_screen_ui(
                 if let Some(screen) = cached_screen {
                     screen
                 } else {
-                    if !retained { commands.entity(root).insert(RetainedProjection); }
+                    if !retained { commands.entity(root).try_insert(RetainedProjection); }
                     if !crate::storage::storage_ready() { continue; }
                     match recomposition::PendingRecomposition::start(
                         generation, &local.0, renderer.clone(), textures.clone(), terms.clone(),
@@ -913,7 +983,7 @@ pub(crate) fn recompose_screen_ui(
             }
         };
         composition.renderer = screen.composition.take().expect("rendered screen carries its composition");
-        if retained { commands.entity(root).remove::<RetainedProjection>(); }
+        if retained { commands.entity(root).try_remove::<RetainedProjection>(); }
         redraw.request();
         let mut handles = Vec::new();
         let next = build_screen_ui_children(
@@ -949,16 +1019,38 @@ pub(crate) fn recompose_screen_ui(
                     },
                 ))
                 .id();
-    if let Some(instance_id) = screen.modal_instance_id {
-        commands.entity(root).insert(ModalInstanceId(instance_id));
-    }
-            commands.entity(wrapper).add_children(&next);
-            commands.entity(root).add_child(wrapper);
+            if let Some(instance_id) = screen.modal_instance_id {
+                commands.entity(root).try_insert(ModalInstanceId(instance_id));
+            }
+            let next_for_attach = next.clone();
+            commands.queue(move |world: &mut World| {
+                let live_next: Vec<_> = next_for_attach
+                    .into_iter()
+                    .filter(|&child| world.get_entity(child).is_ok())
+                    .collect();
+                if world.get_entity(root).is_ok() {
+                    if let Ok(mut wrapper_entity) = world.get_entity_mut(wrapper) {
+                        wrapper_entity.add_children(&live_next);
+                    }
+                    if let Ok(mut root_entity) = world.get_entity_mut(root) {
+                        root_entity.add_child(wrapper);
+                    }
+                } else {
+                    if let Ok(wrapper_entity) = world.get_entity_mut(wrapper) {
+                        wrapper_entity.despawn();
+                    }
+                    for child in live_next {
+                        if let Ok(child_entity) = world.get_entity_mut(child) {
+                            child_entity.despawn();
+                        }
+                    }
+                }
+            });
             for &child in &previous {
-                commands.entity(child).insert(UiRetiredContent);
+                commands.entity(child).try_insert(UiRetiredContent);
                 commands
                     .entity(child)
-                    .remove::<super::ui_visuals::ContentTransition>();
+                    .try_remove::<super::ui_visuals::ContentTransition>();
             }
             commands.queue(move |world: &mut World| {
                 let mut pending = previous;
@@ -976,11 +1068,26 @@ pub(crate) fn recompose_screen_ui(
             for child in previous {
                 commands.entity(child).try_despawn();
             }
-            commands.entity(root).add_children(&next);
+            let next_for_attach = next.clone();
+            commands.queue(move |world: &mut World| {
+                let live_next: Vec<_> = next_for_attach
+                    .into_iter()
+                    .filter(|&child| world.get_entity(child).is_ok())
+                    .collect();
+                if let Ok(mut root_entity) = world.get_entity_mut(root) {
+                    root_entity.add_children(&live_next);
+                } else {
+                    for child in live_next {
+                        if let Ok(child_entity) = world.get_entity_mut(child) {
+                            child_entity.despawn();
+                        }
+                    }
+                }
+            });
         }
         commands
             .entity(root)
-            .insert(crate::render::ui_quad::UiImageAssets(handles.clone()));
+            .try_insert(crate::render::ui_quad::UiImageAssets(handles.clone()));
         if let Some(callback) = &screen.on_advance {
             commands
                 .entity(root)
@@ -988,34 +1095,34 @@ pub(crate) fn recompose_screen_ui(
         } else {
             commands
                 .entity(root)
-                .remove::<super::ui_timers::UiAdvance>();
+                .try_remove::<super::ui_timers::UiAdvance>();
         }
         if let Some(callback) = &screen.on_back {
             commands
                 .entity(root)
                 .try_insert(super::ui_timers::UiBack(callback.clone()));
         } else {
-            commands.entity(root).remove::<super::ui_timers::UiBack>();
+            commands.entity(root).try_remove::<super::ui_timers::UiBack>();
         }
         crate::input::multi_touch::mount(&mut commands, root, &screen);
         crate::input::shortcut::mount(&mut commands, root, &screen);
-        if screen.horizontal_focus { commands.entity(root).insert(super::focus::HorizontalFocus); }
-        else { commands.entity(root).remove::<super::focus::HorizontalFocus>(); }
+        if screen.horizontal_focus { commands.entity(root).try_insert(super::focus::HorizontalFocus); }
+        else { commands.entity(root).try_remove::<super::focus::HorizontalFocus>(); }
         if let Some(callback) = &screen.on_update {
-            commands.entity(root).insert((
+            commands.entity(root).try_insert((
                 super::ui_timers::UiUpdate(callback.clone()),
                 crate::render::ui_quad::UiImageAssets(handles.clone()),
             ));
         } else {
-            commands.entity(root).remove::<super::ui_timers::UiUpdate>();
+            commands.entity(root).try_remove::<super::ui_timers::UiUpdate>();
         }
         commands
             .entity(root)
-            .insert(super::ui_timers::UiTimersPaused(screen.timers_paused));
+            .try_insert(super::ui_timers::UiTimersPaused(screen.timers_paused));
         commands
             .entity(root)
-            .insert(super::clock::ScenePausePolicy(screen.pauses_scene));
-        commands.entity(root).insert((
+            .try_insert(super::clock::ScenePausePolicy(screen.pauses_scene));
+        commands.entity(root).try_insert((
             screen_root_node(),
             BackgroundColor(Color::NONE),
             AllowedOverlays(screen.allowed_overlays.clone()),
@@ -1036,9 +1143,9 @@ pub(crate) struct ModalInstanceId(pub(crate) u64);
 
 #[derive(Component)]
 pub(crate) struct UiButtonContent {
-    normal: Entity,
+    pub(super) normal: Entity,
     pub(super) hovered: Option<Entity>,
-    pressed: Option<Entity>,
+    pub(super) pressed: Option<Entity>,
 }
 
 impl UiButtonContent {
@@ -1053,22 +1160,38 @@ impl UiButtonContent {
 
 /// Retain mounted overlay entities across modal replacements; only overlays
 /// whose component the active modal admits are lifted above it and receive input.
+/// Retiring/closing overlays are also Z-synchronized so they drop below restored
+/// unadmitting modals while fading out (R2-P2-2).
 pub(crate) fn sync_allowed_overlays(
     mut state: ResMut<ScreenUiState>,
     overlays: Res<OverlayUiState>,
     policies: Query<&AllowedOverlays>,
     components: Query<&ScreenComposition>,
+    closing_overlays: Query<Entity, With<super::ui_visuals::ClosingOverlay>>,
     mut layers: Query<(&mut GlobalZIndex, Option<&OverlayOrder>)>,
     mut nodes: Query<&mut Node>,
 ) {
     let policy = state.active_root.and_then(|root| policies.get(root).ok());
     let mut allowed = Vec::new();
-    for &root in overlays.roots.values() {
+    let sync_overlay_root = |root: Entity,
+                             policy: Option<&AllowedOverlays>,
+                             components: &Query<&ScreenComposition>,
+                             layers: &mut Query<(&mut GlobalZIndex, Option<&OverlayOrder>)>,
+                             nodes: &mut Query<&mut Node>,
+                             interface_hidden: bool,
+                             stack_len: usize|
+     -> bool {
         // Use layout display, not Visibility: authored printer fades and retirement
         // exclusively own the latter. Keep roots, local state and composition alive.
         if let Ok(mut node) = nodes.get_mut(root) {
-            let display = if state.interface_hidden { Display::None } else { Display::Flex };
-            if node.display != display { node.display = display; }
+            let display = if interface_hidden {
+                Display::None
+            } else {
+                Display::Flex
+            };
+            if node.display != display {
+                node.display = display;
+            }
         }
         let admitted = policy.is_some_and(|policy| {
             components.get(root).is_ok_and(|composition| {
@@ -1078,9 +1201,6 @@ pub(crate) fn sync_allowed_overlays(
                     .any(|allowed| composition.renderer.matches_allowed_overlay(allowed))
             })
         });
-        if admitted {
-            allowed.push(root);
-        }
         if let Ok((mut layer, order)) = layers.get_mut(root) {
             let overlay_offset = order
                 .map_or(crate::ui::DEFAULT_MOUNTED_OVERLAY_ORDER, |order| order.0)
@@ -1090,7 +1210,7 @@ pub(crate) fn sync_allowed_overlays(
             // admitted overlays sit in a disjoint band above the active modal.
             let z = if admitted {
                 SCREEN_MODAL_ACTIVE_Z
-                    + state.stack.len() as i32 * SCREEN_MODAL_STRIDE
+                    + stack_len as i32 * SCREEN_MODAL_STRIDE
                     + 1_100
                     + overlay_offset
             } else {
@@ -1100,6 +1220,44 @@ pub(crate) fn sync_allowed_overlays(
                 layer.0 = z;
             }
         }
+        admitted
+    };
+    let mut visited = Vec::new();
+    for &root in overlays.roots.values() {
+        visited.push(root);
+        if sync_overlay_root(
+            root,
+            policy,
+            &components,
+            &mut layers,
+            &mut nodes,
+            state.interface_hidden,
+            state.stack.len(),
+        ) {
+            allowed.push(root);
+        }
+    }
+    // R2-P2-2: Keep retiring/fading overlays synchronized against the active
+    // modal policy without ever re-admitting them for input.
+    for root in overlays
+        .retiring
+        .values()
+        .copied()
+        .chain(closing_overlays.iter())
+    {
+        if visited.contains(&root) {
+            continue;
+        }
+        visited.push(root);
+        let _ = sync_overlay_root(
+            root,
+            policy,
+            &components,
+            &mut layers,
+            &mut nodes,
+            state.interface_hidden,
+            state.stack.len(),
+        );
     }
     if state.allowed_overlay_roots != allowed {
         state.allowed_overlay_roots = allowed;
@@ -1257,13 +1415,14 @@ pub(crate) fn safe_area_padding(
 /// Applies `UiSafeAreaInsets` to nodes that opted into `.safeArea()` (at most once per branch).
 pub(crate) fn sync_safe_area_insets(
     insets: Option<Res<crate::ui::UiSafeAreaInsets>>,
-    mut targets: Query<(&UiSafeAreaTarget, &mut Node)>,
+    mut targets: Query<(&UiSafeAreaTarget, &mut Node, Option<&UiButtonContent>)>,
+    mut state_layers: Query<&mut Node, Without<UiSafeAreaTarget>>,
     mut last_insets: Local<Option<crate::ui::UiSafeAreaInsets>>,
 ) {
     let current = insets.as_deref().copied().unwrap_or_default();
     let changed = *last_insets != Some(current);
     *last_insets = Some(current);
-    for (target, mut node) in &mut targets {
+    for (target, mut node, button_content) in &mut targets {
         if !changed && !node.is_changed() {
             continue;
         }
@@ -1271,32 +1430,61 @@ pub(crate) fn sync_safe_area_insets(
         if node.padding != next {
             node.padding = next;
         }
+        if let Some(content) = button_content {
+            for layer in [content.hovered, content.pressed].into_iter().flatten() {
+                if let Ok(mut layer_node) = state_layers.get_mut(layer) {
+                    if layer_node.left != next.left {
+                        layer_node.left = next.left;
+                    }
+                    if layer_node.right != next.right {
+                        layer_node.right = next.right;
+                    }
+                    if layer_node.top != next.top {
+                        layer_node.top = next.top;
+                    }
+                    if layer_node.bottom != next.bottom {
+                        layer_node.bottom = next.bottom;
+                    }
+                }
+            }
+        }
     }
 }
 
-/// P1-8: Non-contain images use `NodeImageMode::Stretch` for drawing, which
-/// disables Bevy's built-in `ImageMeasure`. Provide an independent intrinsic
-/// measure from the original uncropped texture / atlas-region dimensions before
-/// `UiSystems::Layout` so unsized images in intrinsic containers never collapse to 0x0.
+/// P1-8 & R2-P1-2: Non-contain images use `NodeImageMode::Stretch` for drawing,
+/// which disables Bevy's built-in `ImageMeasure`, and compact stateful image
+/// buttons swap `ImageNode.image` on hover/press. Provide an independent
+/// intrinsic measure before `UiSystems::Layout` pinned to the uncropped source
+/// (and always to normal artwork for `ScreenUiImageButton`) so unsized images
+/// never collapse to 0x0 and hover/press artwork never shifts layout.
 pub(crate) fn sync_ui_image_intrinsic_measure(
     images: Res<Assets<Image>>,
+    mut image_events: MessageReader<AssetEvent<Image>>,
     atlases: Option<Res<Assets<TextureAtlasLayout>>>,
     materials: Option<Res<Assets<crate::render::ui_quad::UiQuadMaterial>>>,
-    mut query: Query<(
-        &mut crate::ui::UiImageContentFit,
-        &mut bevy::ui::ContentSize,
-        Option<Ref<bevy::ui::ComputedUiRenderTargetInfo>>,
-        Option<Ref<ImageNode>>,
-        Option<&MaterialNode<crate::render::ui_quad::UiQuadMaterial>>,
-    )>,
+    mut query: Query<
+        (
+            Option<&mut crate::ui::UiImageContentFit>,
+            &mut bevy::ui::ContentSize,
+            Option<Ref<bevy::ui::ComputedUiRenderTargetInfo>>,
+            Option<Ref<ImageNode>>,
+            Option<&MaterialNode<crate::render::ui_quad::UiQuadMaterial>>,
+            Option<Ref<ScreenUiImageButton>>,
+        ),
+        Or<(With<crate::ui::UiImageContentFit>, With<ScreenUiImageButton>)>,
+    >,
 ) {
-    for (mut fit, mut content_size, target, image_node, material_node) in &mut query {
-        let src_size = fit
-            .source_rect
-            .map(|r| r.size())
-            .or_else(|| {
-                image_node.as_ref().and_then(|img| {
-                    img.texture_atlas
+    let any_image_event = image_events.read().count() > 0;
+    for (mut fit, mut content_size, target, image_node, material_node, image_button) in &mut query {
+        let src_size = if let Some(button) = image_button.as_ref() {
+            // R2-P1-2: Normal artwork permanently owns intrinsic measurement for
+            // compact image buttons, even while hovered or pressed art is active.
+            button
+                .normal_rect
+                .map(|r| r.size())
+                .or_else(|| {
+                    button
+                        .normal_atlas
                         .as_ref()
                         .and_then(|atlas| {
                             atlases
@@ -1304,17 +1492,33 @@ pub(crate) fn sync_ui_image_intrinsic_measure(
                                 .and_then(|a| atlas.texture_rect(a))
                                 .map(|r| r.size().as_vec2())
                         })
-                        .or_else(|| images.get(&img.image).map(Image::size_f32))
+                        .or_else(|| images.get(&button.normal_texture).map(Image::size_f32))
                 })
-            })
-            .or_else(|| {
-                material_node.and_then(|mat| {
-                    materials
-                        .as_deref()
-                        .and_then(|mats| mats.get(&mat.0))
-                        .and_then(|m| images.get(&m.image).map(Image::size_f32))
+        } else {
+            fit.as_ref()
+                .and_then(|fit| fit.source_rect.map(|r| r.size()))
+                .or_else(|| {
+                    image_node.as_ref().and_then(|img| {
+                        img.texture_atlas
+                            .as_ref()
+                            .and_then(|atlas| {
+                                atlases
+                                    .as_deref()
+                                    .and_then(|a| atlas.texture_rect(a))
+                                    .map(|r| r.size().as_vec2())
+                            })
+                            .or_else(|| images.get(&img.image).map(Image::size_f32))
+                    })
                 })
-            });
+                .or_else(|| {
+                    material_node.and_then(|mat| {
+                        materials
+                            .as_deref()
+                            .and_then(|mats| mats.get(&mat.0))
+                            .and_then(|m| images.get(&m.image).map(Image::size_f32))
+                    })
+                })
+        };
         let Some(src_size) = src_size else {
             continue;
         };
@@ -1324,17 +1528,30 @@ pub(crate) fn sync_ui_image_intrinsic_measure(
         let scale_factor = target.as_ref().map_or(1.0, |t| t.scale_factor());
         let physical_size = src_size * scale_factor;
         let image_changed = image_node.as_ref().is_some_and(|i| i.is_changed());
+        let button_changed = image_button.as_ref().is_some_and(|b| b.is_changed());
         let target_changed = target.as_ref().is_some_and(|t| t.is_changed());
-        if fit.measured_size != Some(physical_size)
+        let stateful_image_button = image_button
+            .as_ref()
+            .is_some_and(|b| b.hovered_texture.is_some() || b.pressed_texture.is_some());
+        let measured_differs = fit
+            .as_ref()
+            .is_some_and(|fit| fit.measured_size != Some(physical_size));
+        if measured_differs
             || content_size.is_added()
             || image_changed
+            || button_changed
             || target_changed
+            || (stateful_image_button && any_image_event)
         {
-            fit.measured_size = Some(physical_size);
-            let visual_box = if fit.fit == crate::ui::ContentFit::None {
+            if let Some(fit) = fit.as_deref_mut() {
+                fit.measured_size = Some(physical_size);
+            }
+            let visual_box = if fit.as_ref().is_some_and(|f| f.fit == crate::ui::ContentFit::None) {
                 VisualBox::BorderBox
             } else {
-                image_node.as_ref().map_or(VisualBox::BorderBox, |i| i.visual_box)
+                image_node
+                    .as_ref()
+                    .map_or(VisualBox::BorderBox, |i| i.visual_box)
             };
             content_size.set(bevy::ui::NodeMeasure::Image(
                 bevy::ui::widget::ImageMeasure {
@@ -1487,7 +1704,14 @@ pub(crate) fn sync_ui_image_content_fit(
             let src = fit
                 .source_rect
                 .unwrap_or_else(|| Rect::from_corners(Vec2::ZERO, tex_size));
-            let (crop, dest_size) = compute_content_fit_crop(fit.fit, src, avail_box);
+            // R2-P2-8: Compute cropping against the projected quad's local edge
+            // lengths rather than the rotated axis-aligned bounding box.
+            let local_box = crate::render::ui_quad::projected_local_size(
+                avail_box,
+                current.uv_u,
+                current.uv_v,
+            );
+            let (crop, dest_size) = compute_content_fit_crop(fit.fit, src, local_box);
             let effective = crop.or(fit.source_rect);
             let next_uv = crate::render::ui_quad::image_uv_rect(effective, tex_size);
             if current.image_pixel_rect != effective || current.image_uv_rect != next_uv {
@@ -1681,12 +1905,45 @@ pub(super) fn respond_to_button(
     responses.write(ScriptResponseMessage { request, response });
 }
 
+/// Centralized user-input gate shared across value buttons, choice buttons,
+/// scroll containers, and callbacks (R2-P1-1).
+pub(crate) fn screen_ui_user_input_allowed(
+    scene: Option<&super::SceneSharedState>,
+    runtime: Option<&ScriptRuntimeState>,
+    pending: Option<&super::PendingScriptCommands>,
+) -> bool {
+    scene.is_none_or(|scene| scene.0.input_mode.enabled)
+        && !runtime
+            .and_then(|runtime| runtime.story())
+            .is_some_and(|story| story.blocks_ui_input())
+        && !pending.is_some_and(|pending| pending.is_preparing())
+}
+
+/// Enforces `ScreenUiState::accepts_input` (including closing-screen, hidden-interface,
+/// and transition guards) even in minimal environments without `OverlayUiState`.
+pub(crate) fn screen_root_accepts_input(
+    screen_state: &ScreenUiState,
+    overlays: Option<&OverlayUiState>,
+    root: Entity,
+) -> bool {
+    if let Some(overlays) = overlays {
+        screen_state.accepts_input(root, overlays)
+    } else {
+        !screen_state.interface_hidden
+            && screen_state.closing_root.is_none()
+            && !screen_state.is_transitioning()
+            && screen_state.active_root == Some(root)
+    }
+}
+
 pub(crate) fn handle_screen_buttons(
     mut runtime: ResMut<ScriptRuntimeState>,
     mut screen_state: ResMut<ScreenUiState>,
     mut responses: MessageWriter<ScriptResponseMessage>,
     mut clicks: MessageReader<PointerClick>,
     focus: Option<Res<super::focus::Selection>>,
+    scene: Option<Res<super::SceneSharedState>>,
+    pending: Option<Res<super::PendingScriptCommands>>,
     mut interaction_query: Query<
         (
             Entity,
@@ -1704,14 +1961,20 @@ pub(crate) fn handle_screen_buttons(
     contents: Query<(Entity, Ref<PickingInteraction>, Ref<ScreenUiButton>, &UiButtonContent)>,
     (mut visibility, parents): (Query<&mut Visibility>, Query<&ChildOf>),
 ) {
+    let user_input = screen_ui_user_input_allowed(
+        scene.as_deref(),
+        Some(&runtime),
+        pending.as_deref(),
+    );
     let routing_changed = screen_state.is_changed()
-        || overlays.as_ref().is_some_and(|overlays| overlays.is_changed());
+        || overlays.as_ref().is_some_and(|overlays| overlays.is_changed())
+        || scene.as_ref().is_some_and(|scene| scene.is_changed())
+        || pending.as_ref().is_some_and(|pending| pending.is_changed())
+        || runtime.is_changed();
     for (entity, interaction, button, content) in &contents {
         if !routing_changed && !interaction.is_changed() && !button.is_changed() { continue; }
-        let active = overlays.as_ref().map_or(
-            screen_state.active_root == Some(button.root),
-            |overlays| screen_state.accepts_input(button.root, overlays),
-        );
+        let active = user_input
+            && screen_root_accepts_input(&screen_state, overlays.as_deref(), button.root);
         let selected = content.selected(
             if active { super::focus::interaction(focus.as_deref(), entity, *interaction) } else { PickingInteraction::None },
             button.enabled, button.hovered_when_disabled,
@@ -1727,10 +1990,8 @@ pub(crate) fn handle_screen_buttons(
     }
     for (entity, interaction, mut color, mut transform, mut state, image, button) in &mut interaction_query {
         if !routing_changed && !interaction.is_changed() && !button.is_changed() { continue; }
-        let active = overlays.as_ref().map_or(
-            screen_state.active_root == Some(button.root),
-            |overlays| screen_state.accepts_input(button.root, overlays),
-        );
+        let active = user_input
+            && screen_root_accepts_input(&screen_state, overlays.as_deref(), button.root);
         let interaction = if active { super::focus::interaction(focus.as_deref(), entity, *interaction) } else { PickingInteraction::None };
 
         let mut set_scale = |scale: f32| {
@@ -1747,7 +2008,9 @@ pub(crate) fn handle_screen_buttons(
         {
             set_scale(1.0);
             *color = button.insensitive_background.into();
-            if let Ok(mut text_color) = text_query.get_mut(button.text_entity) {
+            if let Some(text_entity) = button.text_entity
+                && let Ok(mut text_color) = text_query.get_mut(text_entity)
+            {
                 *text_color = button.insensitive_text_color.into();
             }
             apply_screen_button_image(image, &button, false);
@@ -1758,7 +2021,9 @@ pub(crate) fn handle_screen_buttons(
             PickingInteraction::Pressed => {
                 set_scale(button.press_scale);
                 *color = button.pressed_background.into();
-                if let Ok(mut text_color) = text_query.get_mut(button.text_entity) {
+                if let Some(text_entity) = button.text_entity
+                    && let Ok(mut text_color) = text_query.get_mut(text_entity)
+                {
                     *text_color = button.pressed_text_color.into();
                 }
                 apply_screen_button_image(image, &button, true);
@@ -1766,7 +2031,9 @@ pub(crate) fn handle_screen_buttons(
             PickingInteraction::Hovered => {
                 set_scale(button.hover_scale);
                 *color = button.hovered_background.into();
-                if let Ok(mut text_color) = text_query.get_mut(button.text_entity) {
+                if let Some(text_entity) = button.text_entity
+                    && let Ok(mut text_color) = text_query.get_mut(text_entity)
+                {
                     *text_color = button.hovered_text_color.into();
                 }
                 apply_screen_button_image(image, &button, true);
@@ -1774,12 +2041,19 @@ pub(crate) fn handle_screen_buttons(
             PickingInteraction::None => {
                 set_scale(1.0);
                 *color = button.normal_background.into();
-                if let Ok(mut text_color) = text_query.get_mut(button.text_entity) {
+                if let Some(text_entity) = button.text_entity
+                    && let Ok(mut text_color) = text_query.get_mut(text_entity)
+                {
                     *text_color = button.normal_text_color.into();
                 }
                 apply_screen_button_image(image, &button, false);
             }
         }
+    }
+
+    if !user_input {
+        clicks.clear();
+        return;
     }
 
     for click in clicks.read() {
@@ -1790,6 +2064,7 @@ pub(crate) fn handle_screen_buttons(
             continue;
         };
         if Some(button.root) != screen_state.active_root
+            || !screen_root_accepts_input(&screen_state, overlays.as_deref(), button.root)
             || !button.enabled
             || super::widgets::hidden_in_hierarchy(click.entity, &visibility.as_readonly(), &parents)
         {
@@ -1899,31 +2174,50 @@ pub(crate) fn handle_screen_image_buttons(
     mut responses: MessageWriter<ScriptResponseMessage>,
     mut clicks: MessageReader<PointerClick>,
     focus: Option<Res<super::focus::Selection>>,
-    mut interaction_query: Query<
-        (
-            Entity,
-            &PickingInteraction,
-            &mut ImageNode,
-            Option<&mut crate::ui::UiImageContentFit>,
-            &mut UiTransform,
-            Option<&mut crate::ui::UiTransformState>,
-            &ScreenUiImageButton,
-        ),
-        Or<(Changed<PickingInteraction>, Changed<ScreenUiImageButton>)>,
-    >,
+    overlays: Option<Res<OverlayUiState>>,
+    scene: Option<Res<super::SceneSharedState>>,
+    pending: Option<Res<super::PendingScriptCommands>>,
+    mut interaction_query: Query<(
+        Entity,
+        Ref<PickingInteraction>,
+        &mut ImageNode,
+        Option<&mut crate::ui::UiImageContentFit>,
+        &mut UiTransform,
+        Option<&mut crate::ui::UiTransformState>,
+        Ref<ScreenUiImageButton>,
+    )>,
     button_query: Query<&ScreenUiImageButton>,
     (visibility, parents): (Query<&Visibility>, Query<&ChildOf>),
 ) {
-    for (entity, interaction, mut image, mut content_fit, mut transform, mut state, button) in &mut interaction_query {
-        if Some(button.root) != screen_state.active_root && button.value.is_some() {
+    let user_input = screen_ui_user_input_allowed(
+        scene.as_deref(),
+        Some(&runtime),
+        pending.as_deref(),
+    );
+    let routing_changed = screen_state.is_changed()
+        || overlays.as_ref().is_some_and(|overlays| overlays.is_changed())
+        || scene.as_ref().is_some_and(|scene| scene.is_changed())
+        || pending.as_ref().is_some_and(|pending| pending.is_changed())
+        || runtime.is_changed();
+    for (entity, interaction, mut image, mut content_fit, mut transform, mut state, button) in
+        &mut interaction_query
+    {
+        if !routing_changed && !interaction.is_changed() && !button.is_changed() {
             continue;
         }
-
-        let interaction = super::focus::interaction(focus.as_deref(), entity, *interaction);
+        let active = user_input
+            && screen_root_accepts_input(&screen_state, overlays.as_deref(), button.root);
+        let interaction = if active {
+            super::focus::interaction(focus.as_deref(), entity, *interaction)
+        } else {
+            PickingInteraction::None
+        };
 
         let scale = match interaction {
             PickingInteraction::Pressed if button.enabled => button.press_scale,
-            PickingInteraction::Hovered if button.enabled || button.hovered_when_disabled => button.hover_scale,
+            PickingInteraction::Hovered if button.enabled || button.hovered_when_disabled => {
+                button.hover_scale
+            }
             _ => 1.0,
         };
         if let Some(state) = state.as_deref_mut() {
@@ -1932,17 +2226,42 @@ pub(crate) fn handle_screen_image_buttons(
         } else {
             transform.scale = Vec2::splat(scale);
         }
-        let (texture, atlas, rect) = match image_button_art_state(button, interaction) {
-            2 => (button.pressed_texture.as_ref().expect("pressed artwork"), None, button.pressed_rect),
-            1 => (button.hovered_texture.as_ref().expect("hover artwork"), button.hovered_atlas.clone(), button.hovered_rect),
-            _ => (&button.normal_texture, button.normal_atlas.clone(), button.normal_rect),
+        let (texture, atlas, rect) = match image_button_art_state(&button, interaction) {
+            2 => (
+                button.pressed_texture.as_ref().expect("pressed artwork"),
+                None,
+                button.pressed_rect,
+            ),
+            1 => (
+                button.hovered_texture.as_ref().expect("hover artwork"),
+                button.hovered_atlas.clone(),
+                button.hovered_rect,
+            ),
+            _ => (
+                &button.normal_texture,
+                button.normal_atlas.clone(),
+                button.normal_rect,
+            ),
         };
-        image.image = texture.clone();
-        image.texture_atlas = atlas;
-        image.rect = rect;
-        if let Some(fit) = content_fit.as_deref_mut() {
+        if image.image != *texture {
+            image.image = texture.clone();
+        }
+        if image.texture_atlas != atlas {
+            image.texture_atlas = atlas;
+        }
+        if image.rect != rect {
+            image.rect = rect;
+        }
+        if let Some(fit) = content_fit.as_deref_mut()
+            && fit.source_rect != rect
+        {
             fit.source_rect = rect;
         }
+    }
+
+    if !user_input {
+        clicks.clear();
+        return;
     }
 
     for click in clicks.read() {
@@ -1952,7 +2271,8 @@ pub(crate) fn handle_screen_image_buttons(
         let Ok(button) = button_query.get(click.entity) else {
             continue;
         };
-        if (Some(button.root) != screen_state.active_root && button.value.is_some())
+        if Some(button.root) != screen_state.active_root
+            || !screen_root_accepts_input(&screen_state, overlays.as_deref(), button.root)
             || !button.enabled
             || super::widgets::hidden_in_hierarchy(click.entity, &visibility, &parents)
         {
@@ -2028,6 +2348,9 @@ pub(crate) fn handle_screen_scroll(
     mut scrolls: MessageReader<PointerScroll>,
     screen_state: Option<Res<ScreenUiState>>,
     overlays: Option<Res<OverlayUiState>>,
+    scene: Option<Res<super::SceneSharedState>>,
+    runtime: Option<Res<ScriptRuntimeState>>,
+    pending: Option<Res<super::PendingScriptCommands>>,
     roots: Query<(), With<ScreenUiRoot>>,
     mut scrollables: Query<(
         &ScreenUiScrollable,
@@ -2037,6 +2360,14 @@ pub(crate) fn handle_screen_scroll(
     )>,
     parents: Query<&ChildOf>,
 ) {
+    if !screen_ui_user_input_allowed(
+        scene.as_deref(),
+        runtime.as_deref(),
+        pending.as_deref(),
+    ) {
+        scrolls.clear();
+        return;
+    }
     let find_screen_root = |mut entity: Entity| -> Option<Entity> {
         loop {
             if roots.contains(entity) {
@@ -2052,13 +2383,10 @@ pub(crate) fn handle_screen_scroll(
         let mut entity = scroll.entity;
         loop {
             if let Ok((scrollable, computed, node, mut position)) = scrollables.get_mut(entity) {
-                // P1-2: Enforce modal overlay admission on scroll routing so
-                // unadmitted overlays or covered modals never steal scroll events.
-                if let (Some(root), Some(screen), Some(overlays)) = (
-                    find_screen_root(entity),
-                    screen_state.as_deref(),
-                    overlays.as_deref(),
-                ) && !screen.accepts_input(root, overlays)
+                // P1-2 & R2-P1-1: Enforce modal overlay admission on scroll routing so
+                // unadmitted overlays or covered/closing modals never steal scroll events.
+                if let (Some(root), Some(screen)) = (find_screen_root(entity), screen_state.as_deref())
+                    && !screen_root_accepts_input(screen, overlays.as_deref(), root)
                 {
                     break;
                 }

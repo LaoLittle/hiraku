@@ -1736,8 +1736,9 @@ pub(crate) struct ScreenUiButton {
     pub(crate) value: Option<StoredValue>,
     /// Whether press interactions should produce a value.
     pub(crate) enabled: bool,
-    /// Text child whose color changes with interaction state.
-    pub(crate) text_entity: Entity,
+    /// Text child whose color changes with interaction state, when the button
+    /// renders a built-in label rather than custom child nodes.
+    pub(crate) text_entity: Option<Entity>,
     /// Idle background color.
     pub(crate) normal_background: Color,
     /// Hover background color.
@@ -1851,4 +1852,114 @@ fn default_bar_height() -> f32 {
 /// Converts an HKS `[r, g, b, a]` color into Bevy's sRGB color type.
 pub(crate) fn color_from_rgba(rgba: [f32; 4]) -> Color {
     Color::srgba(rgba[0], rgba[1], rgba[2], rgba[3])
+}
+
+/// Parent container axis constraint context shared by runtime button materialization
+/// and static UI authoring lint (R2-P1-3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ButtonParentAxisConstraint {
+    /// Authored root fills any omitted (`None`) axis to 100% of the viewport.
+    AuthoredRoot,
+    /// Direct child of `row`: `.weight(...)` constrains width only.
+    Row,
+    /// Direct child of `column` / `choiceOptions`: `.weight(...)` constrains height only.
+    Column,
+    /// Inside `box`, `grid`, `scroll`, `button`, etc.: `.weight(...)` constrains neither axis.
+    Other,
+}
+
+/// Effective single-axis size classification for button constraint analysis.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AxisSizeState {
+    /// Axis was omitted (`None`).
+    Omitted,
+    /// Axis was explicitly set (or resolved) to `.fit`.
+    Fit,
+    /// Axis has a definite non-fit size (`px`, `pct`, `vw`, `vh`, `fill`).
+    Definite,
+}
+
+impl AxisSizeState {
+    pub(crate) fn from_length(length: Option<Length>) -> Self {
+        match length {
+            None => Self::Omitted,
+            Some(Length::Fit) => Self::Fit,
+            Some(_) => Self::Definite,
+        }
+    }
+}
+
+/// Per-axis definite and non-zero sizing evaluator for `button` validation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ButtonAxisSizing {
+    pub(crate) width: AxisSizeState,
+    pub(crate) height: AxisSizeState,
+    pub(crate) has_weight: bool,
+    pub(crate) positive_min_width: bool,
+    pub(crate) positive_min_height: bool,
+    pub(crate) positive_aspect_ratio: bool,
+}
+
+impl ButtonAxisSizing {
+    pub(crate) fn is_positive_min(length: Option<Length>) -> bool {
+        matches!(
+            length,
+            Some(Length::Px(v) | Length::Pct(v) | Length::Vw(v) | Length::Vh(v)) if v > 0.0
+        )
+    }
+
+    pub(crate) fn from_layout(layout: &ScreenLayout) -> Self {
+        Self {
+            width: AxisSizeState::from_length(layout.width),
+            height: AxisSizeState::from_length(layout.height),
+            has_weight: layout.weight.is_some(),
+            positive_min_width: Self::is_positive_min(layout.min_width),
+            positive_min_height: Self::is_positive_min(layout.min_height),
+            positive_aspect_ratio: layout.aspect_ratio.is_some_and(|ar| ar.is_finite() && ar > 0.0),
+        }
+    }
+
+    /// Returns `(definite_width, definite_height)` for resolving percentage / `.fill()` children.
+    pub(crate) fn effective_definite(&self, parent: ButtonParentAxisConstraint) -> (bool, bool) {
+        let mut def_w = match self.width {
+            AxisSizeState::Definite => true,
+            AxisSizeState::Fit => false,
+            AxisSizeState::Omitted => {
+                parent == ButtonParentAxisConstraint::AuthoredRoot
+                    || (self.has_weight && parent == ButtonParentAxisConstraint::Row)
+            }
+        };
+        let mut def_h = match self.height {
+            AxisSizeState::Definite => true,
+            AxisSizeState::Fit => false,
+            AxisSizeState::Omitted => {
+                parent == ButtonParentAxisConstraint::AuthoredRoot
+                    || (self.has_weight && parent == ButtonParentAxisConstraint::Column)
+            }
+        };
+        if self.positive_aspect_ratio {
+            if def_w {
+                def_h = true;
+            } else if def_h {
+                def_w = true;
+            }
+        }
+        (def_w, def_h)
+    }
+
+    /// Returns `(nonzero_width, nonzero_height)` for positioned-only button content,
+    /// also recognizing explicit positive `.minSize(...)` bounds.
+    pub(crate) fn nonzero_for_positioned(&self, parent: ButtonParentAxisConstraint) -> (bool, bool) {
+        let (def_w, def_h) = self.effective_definite(parent);
+        let mut nz_w = def_w || self.positive_min_width;
+        let mut nz_h = def_h || self.positive_min_height;
+        if self.positive_aspect_ratio {
+            if nz_w {
+                nz_h = true;
+            } else if nz_h {
+                nz_w = true;
+            }
+        }
+        (nz_w, nz_h)
+    }
 }

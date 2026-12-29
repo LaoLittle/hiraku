@@ -102,11 +102,11 @@ pub(crate) fn sync_toggles(
                             if enabled {
                                 commands
                                     .entity(entity)
-                                    .remove::<bevy::ui::InteractionDisabled>();
+                                    .try_remove::<bevy::ui::InteractionDisabled>();
                             } else {
                                 commands
                                     .entity(entity)
-                                    .insert(bevy::ui::InteractionDisabled);
+                                    .try_insert(bevy::ui::InteractionDisabled);
                             }
                         }
                     }
@@ -121,7 +121,7 @@ pub(crate) fn sync_toggles(
                         model.enabled = false;
                         commands
                             .entity(entity)
-                            .insert(bevy::ui::InteractionDisabled);
+                            .try_insert(bevy::ui::InteractionDisabled);
                     }
                 }
         }

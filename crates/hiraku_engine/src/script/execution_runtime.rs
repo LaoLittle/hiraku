@@ -688,7 +688,11 @@ impl ExecutionRuntime {
             {
                 arguments[1].clone()
             }
-            Some(hiraku_script::ScriptType::Callable { parameters, .. }) => match parameters.as_slice() {
+            Some(hiraku_script::ScriptType::Callable {
+                contexts,
+                parameters,
+                ..
+            }) if contexts.is_empty() => match parameters.as_slice() {
                 [] => hiraku_script::ScriptType::Unit,
                 [arg] => arg.clone(),
                 _ => return false,

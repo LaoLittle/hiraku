@@ -596,7 +596,8 @@ fn astra_p1_1_modal_closer_scoped_to_instance_never_closes_restored_parent() {
     // 1. Invoking both `modal.close(())` and `modal.closer.close(())` inside a single
     //    callback produces at most ONE scoped `CloseUi` effect carrying `modal_instance_id`.
     let child_src = r#"
-        global fn child(modal: Modal<Unit, Unit>) -> UiNode {
+        @:context(modal: Modal<Unit, Unit>)
+        global fn child() -> UiNode {
             box {
                 button { text("Close twice") }.onClick {
                     modal.close(())
@@ -648,7 +649,8 @@ fn astra_p1_1_modal_closer_scoped_to_instance_never_closes_restored_parent() {
     let parent_spec = evaluate_ui_component_named_with_args(
         "memory://parent_modal.hks",
         r#"
-        global fn parent(modal: Modal<Unit, Unit>) -> UiNode {
+        @:context(modal: Modal<Unit, Unit>)
+        global fn parent() -> UiNode {
             box { text("Parent") }
         }
         "#,
@@ -1219,7 +1221,8 @@ fn astra_p1_8_p2_6_p2_7_non_contain_measure_none_centering_and_material_crop() {
         "#,
     );
     let mut app = make_app();
-    app.init_asset::<crate::render::ui_quad::UiQuadMaterial>()
+    app.init_asset::<TextureAtlasLayout>()
+        .init_asset::<crate::render::ui_quad::UiQuadMaterial>()
         .add_systems(
             Update,
             (sync_ui_image_intrinsic_measure, sync_ui_image_content_fit).chain(),
@@ -1466,5 +1469,879 @@ fn astra_p2_4_p2_5_p2_11_p2_12_position_recompose_diagnostics_and_live_dim() {
             .contains(&hiraku_schema::ExpressionMode::ReactiveBinding),
         "LiveDim parameter must advertise ReactiveBinding mode, got {:?}",
         param.expression_modes
+    );
+}
+
+#[test]
+fn stateful_explicitly_sized_button_normal_parent_fills_button_bounds() {
+    let screen = eval(
+        r#"box {
+            button { box {}.fill() }
+                .hovered { box {}.position(x: .pct(-10), y: .pct(-10)).size(.pct(120), .pct(120)) }
+                .position(x: .pct(10), y: .pct(20))
+                .size(.pct(20), .pct(10))
+        }"#,
+    );
+    let mut app = make_app();
+    let _ = mount_spec(&mut app, &screen, false);
+
+    let (button_node, content) = {
+        let mut q = app
+            .world_mut()
+            .query::<(&Node, &crate::scene::screen_ui::UiButtonContent)>();
+        let (node, content) = q.single(app.world()).expect("stateful button with UiButtonContent");
+        (node.clone(), content.normal)
+    };
+    assert_eq!(button_node.width, Val::Percent(20.0));
+    assert_eq!(button_node.height, Val::Percent(10.0));
+    let normal_parent_node = app
+        .world()
+        .get::<Node>(content)
+        .expect("normal_parent group node");
+    assert_eq!(normal_parent_node.display, Display::Flex);
+    assert_eq!(normal_parent_node.width, Val::Percent(100.0));
+    assert_eq!(normal_parent_node.height, Val::Percent(100.0));
+}
+
+#[test]
+fn unsized_button_with_positioned_sole_child_errors_at_runtime_and_lint() {
+    let bad = r#"box { button { column {}.position(x: .pct(10), y: .pct(20)).size(.pct(30), .pct(10)) } }"#;
+    let err = eval_result(bad, UiContext::default(), &TextureCatalog::default())
+        .expect_err("runtime must reject positioned child inside unsized button")
+        .to_string();
+    assert!(
+        err.contains("position") && err.contains("button"),
+        "expected helpful diagnostic, got: {err}"
+    );
+    let diags = crate::authoring::lint::check_authoring_literals(
+        hiraku_schema::ScriptDomain::Ui,
+        &[hiraku_script::ScriptSource {
+            path: "ui/bad_pos_button.hks".into(),
+            namespace: None,
+            source: format!("global fn view() -> UiNode {{ {bad} }}"),
+        }],
+    );
+    assert!(
+        diags
+            .iter()
+            .any(|d| d.severity == hiraku_script::Severity::Error && d.message.contains("0x0")),
+        "static lint must emit an error for positioned child inside unsized button, got {diags:?}"
+    );
+
+    // Explicitly sized outer button with a positioned child must remain valid.
+    let good = r#"box { button { column {}.position(x: 4, y: 4).size(20, 20) }.size(100, 40) }"#;
+    eval_result(good, UiContext::default(), &TextureCatalog::default())
+        .expect("sized button with positioned child must succeed");
+    let good_diags = crate::authoring::lint::check_authoring_literals(
+        hiraku_schema::ScriptDomain::Ui,
+        &[hiraku_script::ScriptSource {
+            path: "ui/good_pos_button.hks".into(),
+            namespace: None,
+            source: format!("global fn view() -> UiNode {{ {good} }}"),
+        }],
+    );
+    assert!(
+        good_diags
+            .iter()
+            .all(|d| d.severity != hiraku_script::Severity::Error),
+        "sized button must have no lint errors, got {good_diags:?}"
+    );
+}
+
+#[test]
+fn r2_p1_1_value_buttons_and_scroll_respect_input_mode_closing_and_preparing_guards() {
+    let screen = eval(
+        r#"
+        column {
+            button(value: "text_ok") { text("Text OK") }.size(120, 40)
+            button(value: "img_ok") { image("save-thumbnail://btn_art") }.size(120, 40)
+            scroll { box {}.size(100, 500) }.size(100, 100)
+        }
+        "#,
+    );
+    let mut app = make_app();
+    app.init_resource::<crate::scene::SceneSharedState>()
+        .init_resource::<crate::scene::PendingScriptCommands>()
+        .add_systems(
+            Update,
+            (
+                handle_screen_buttons,
+                handle_screen_image_buttons,
+                handle_screen_scroll,
+            )
+                .chain(),
+        );
+
+    let (root, _, col_e) = mount_spec(&mut app, &screen, true);
+    let children: Vec<Entity> = app.world().get::<Children>(col_e).unwrap().iter().collect();
+    let text_btn = children[0];
+    let img_btn = children[1];
+    let scroll_e = children[2];
+    app.world_mut().entity_mut(scroll_e).insert(ComputedNode {
+        size: Vec2::new(100.0, 100.0),
+        content_size: Vec2::new(100.0, 500.0),
+        inverse_scale_factor: 1.0,
+        ..default()
+    });
+    let req = ScriptRequestId(42);
+    {
+        let mut state = app.world_mut().resource_mut::<ScreenUiState>();
+        state.active_root = Some(root);
+        state.waiting = Some(req);
+    }
+
+    let send_click = |app: &mut App, entity: Entity| {
+        app.world_mut().write_message(PointerClick {
+            entity,
+            pointer: Pointer::new(
+                bevy::picking::pointer::PointerId::Mouse,
+                bevy::picking::pointer::Location {
+                    target: bevy::camera::NormalizedRenderTarget::None {
+                        width: 1280,
+                        height: 720,
+                    },
+                    position: Vec2::new(10.0, 10.0),
+                },
+            ),
+            button: PointerButton::Primary,
+            hit: bevy::picking::backend::HitData {
+                camera: root,
+                depth: 0.0,
+                position: None,
+                normal: None,
+                extra: None,
+            },
+            duration: Duration::from_millis(16),
+            count: 1,
+        });
+    };
+    let send_scroll = |app: &mut App, entity: Entity| {
+        app.world_mut().write_message(PointerScroll {
+            entity,
+            pointer: Pointer::new(
+                bevy::picking::pointer::PointerId::Mouse,
+                bevy::picking::pointer::Location {
+                    target: bevy::camera::NormalizedRenderTarget::None {
+                        width: 1280,
+                        height: 720,
+                    },
+                    position: Vec2::new(10.0, 10.0),
+                },
+            ),
+            unit: MouseScrollUnit::Pixel,
+            x: 0.0,
+            y: -40.0,
+            hit: bevy::picking::backend::HitData {
+                camera: root,
+                depth: 0.0,
+                position: None,
+                normal: None,
+                extra: None,
+            },
+            phase: bevy::input::touch::TouchPhase::Moved,
+        });
+    };
+    let response_count = |app: &mut App| {
+        let mut cursor = app
+            .world()
+            .resource::<Messages<ScriptResponseMessage>>()
+            .get_cursor();
+        cursor
+            .read(app.world().resource::<Messages<ScriptResponseMessage>>())
+            .count()
+    };
+
+    // 1. Story input disabled: neither text value button, image value button, nor scroll fires.
+    app.world_mut()
+        .resource_mut::<crate::scene::SceneSharedState>()
+        .0
+        .input_mode
+        .enabled = false;
+    send_click(&mut app, text_btn);
+    send_click(&mut app, img_btn);
+    send_scroll(&mut app, scroll_e);
+    app.update();
+    assert_eq!(response_count(&mut app), 0);
+    assert_eq!(app.world().resource::<ScreenUiState>().waiting, Some(req));
+    assert_eq!(app.world().get::<ScrollPosition>(scroll_e).unwrap().y, 0.0);
+
+    // 2. Re-enable input, but mark modal as closing (`closing_root = Some(root)`): clicks must be ignored.
+    app.world_mut()
+        .resource_mut::<crate::scene::SceneSharedState>()
+        .0
+        .input_mode
+        .enabled = true;
+    app.world_mut().resource_mut::<ScreenUiState>().closing_root = Some(root);
+    send_click(&mut app, text_btn);
+    send_click(&mut app, img_btn);
+    app.update();
+    assert_eq!(response_count(&mut app), 0);
+    assert_eq!(app.world().resource::<ScreenUiState>().waiting, Some(req));
+
+    // 3. Clear closing_root, hide interface: clicks must still be ignored.
+    {
+        let mut state = app.world_mut().resource_mut::<ScreenUiState>();
+        state.closing_root = None;
+        state.interface_hidden = true;
+    }
+    send_click(&mut app, text_btn);
+    send_click(&mut app, img_btn);
+    app.update();
+    assert_eq!(response_count(&mut app), 0);
+    assert_eq!(app.world().resource::<ScreenUiState>().waiting, Some(req));
+
+    // 4. Restore normal admission: value button click now succeeds and emits response.
+    app.world_mut()
+        .resource_mut::<ScreenUiState>()
+        .interface_hidden = false;
+    send_click(&mut app, img_btn);
+    app.update();
+    assert_eq!(response_count(&mut app), 1);
+    assert_eq!(app.world().resource::<ScreenUiState>().waiting, None);
+}
+
+#[test]
+fn r2_p1_2_compact_image_button_keeps_normal_intrinsic_measure_across_hover_and_press() {
+    use bevy::app::{HierarchyPropagatePlugin, PropagateSet};
+    use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
+    use bevy::ui::{ComputedUiRenderTargetInfo, ComputedUiTargetCamera, UiSystems};
+    let make_image = |w: u32, h: u32| {
+        Image::new_fill(
+            Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            TextureDimension::D2,
+            &[255, 255, 255, 255],
+            TextureFormat::Rgba8UnormSrgb,
+            bevy::asset::RenderAssetUsages::MAIN_WORLD,
+        )
+    };
+
+    // Cover both default `.contain` (no `UiImageContentFit`) AND `.cover` (with `UiImageContentFit`),
+    // plus a sibling box whose laid-out X coordinate must never shift during hover/press.
+    let screen = eval(
+        r#"
+        row {
+            button { image("save-thumbnail://norm") }
+                .hovered { image("save-thumbnail://hov") }
+                .pressed { image("save-thumbnail://prs") }
+            button { image("save-thumbnail://norm").contentFit(.cover) }
+                .hovered { image("save-thumbnail://hov").contentFit(.cover) }
+                .pressed { image("save-thumbnail://prs").contentFit(.cover) }
+            box {}.size(50, 20)
+        }
+        "#,
+    );
+
+    let mut app = make_app();
+    app.add_plugins(bevy::text::TextPlugin)
+        .init_asset::<TextureAtlasLayout>()
+        .init_asset::<crate::render::ui_quad::UiQuadMaterial>()
+        .init_resource::<crate::scene::SceneSharedState>()
+        .init_resource::<bevy::ui::UiScale>()
+        .init_resource::<bevy::ui::ui_surface::UiSurface>()
+        .add_plugins(HierarchyPropagatePlugin::<ComputedUiTargetCamera>::new(
+            PostUpdate,
+        ))
+        .add_plugins(HierarchyPropagatePlugin::<ComputedUiRenderTargetInfo>::new(
+            PostUpdate,
+        ))
+        .configure_sets(
+            PostUpdate,
+            (
+                UiSystems::Prepare,
+                UiSystems::Propagate,
+                UiSystems::Content,
+                UiSystems::Layout,
+            )
+                .chain(),
+        )
+        .configure_sets(
+            PostUpdate,
+            PropagateSet::<ComputedUiTargetCamera>::default().in_set(UiSystems::Propagate),
+        )
+        .configure_sets(
+            PostUpdate,
+            PropagateSet::<ComputedUiRenderTargetInfo>::default().in_set(UiSystems::Propagate),
+        )
+        .add_systems(Update, handle_screen_image_buttons)
+        .add_systems(
+            PostUpdate,
+            (
+                bevy::ui::update::propagate_ui_target_cameras.in_set(UiSystems::Prepare),
+                bevy::ui::widget::update_image_content_size_system.in_set(UiSystems::Content),
+                sync_ui_image_intrinsic_measure
+                    .after(UiSystems::Content)
+                    .before(UiSystems::Layout),
+                bevy::ui::ui_layout_system.in_set(UiSystems::Layout),
+            ),
+        );
+    app.world_mut().spawn((
+        Camera2d,
+        Camera {
+            computed: bevy::camera::ComputedCameraValues {
+                target_info: Some(bevy::camera::RenderTargetInfo {
+                    physical_size: UVec2::new(1280, 720),
+                    scale_factor: 1.0,
+                }),
+                ..default()
+            },
+            ..default()
+        },
+    ));
+    let norm_handle = app
+        .world_mut()
+        .resource_mut::<Assets<Image>>()
+        .add(make_image(40, 40));
+    let hov_handle = app
+        .world_mut()
+        .resource_mut::<Assets<Image>>()
+        .add(make_image(80, 80));
+    let prs_handle = app
+        .world_mut()
+        .resource_mut::<Assets<Image>>()
+        .add(make_image(100, 60));
+
+    let (root, _, row_e) = mount_spec(&mut app, &screen, true);
+    app.world_mut().resource_mut::<ScreenUiState>().active_root = Some(root);
+    let children: Vec<Entity> = app.world().get::<Children>(row_e).unwrap().iter().collect();
+    assert_eq!(children.len(), 3);
+    let btns = [children[0], children[1]];
+    let sibling = children[2];
+
+    for btn in btns {
+        {
+            let mut img_btn = app.world_mut().get_mut::<ScreenUiImageButton>(btn).unwrap();
+            img_btn.normal_texture = norm_handle.clone();
+            img_btn.hovered_texture = Some(hov_handle.clone());
+            img_btn.pressed_texture = Some(prs_handle.clone());
+        }
+        app.world_mut().get_mut::<ImageNode>(btn).unwrap().image = norm_handle.clone();
+        app.world_mut().entity_mut(btn).insert(PickingInteraction::None);
+    }
+
+    // Settle initial layout so target camera / render info propagate.
+    app.update();
+    app.update();
+    let baseline_sibling_pos = app
+        .world()
+        .get::<UiGlobalTransform>(sibling)
+        .unwrap()
+        .translation;
+
+    for (interaction, expected_handle) in [
+        (PickingInteraction::None, &norm_handle),
+        (PickingInteraction::Hovered, &hov_handle),
+        (PickingInteraction::Pressed, &prs_handle),
+        (PickingInteraction::None, &norm_handle),
+    ] {
+        for btn in btns {
+            *app.world_mut().get_mut::<PickingInteraction>(btn).unwrap() = interaction;
+        }
+        app.update();
+        for btn in btns {
+            assert_eq!(
+                &app.world().get::<ImageNode>(btn).unwrap().image,
+                expected_handle,
+                "active displayed artwork should match interaction state"
+            );
+            assert_eq!(
+                app.world().get::<ComputedNode>(btn).unwrap().size(),
+                Vec2::new(40.0, 40.0),
+                "compact image button laid-out size must stay pinned to normal 40x40 artwork across {interaction:?}"
+            );
+        }
+        assert_eq!(
+            app.world()
+                .get::<UiGlobalTransform>(sibling)
+                .unwrap()
+                .translation,
+            baseline_sibling_pos,
+            "sibling position in row must never shift across {interaction:?}"
+        );
+        assert_eq!(
+            app.world()
+                .get::<UiImageContentFit>(btns[1])
+                .unwrap()
+                .measured_size,
+            Some(Vec2::new(40.0, 40.0))
+        );
+    }
+}
+
+#[test]
+fn r2_p1_3_positioned_button_validation_checks_per_axis_weight_min_size_root_and_fit() {
+    let lint_errors = |source: &str| {
+        crate::authoring::lint::check_authoring_literals(
+            hiraku_schema::ScriptDomain::Ui,
+            &[hiraku_script::ScriptSource {
+                path: "ui/r2_p1_3.hks".into(),
+                namespace: None,
+                source: source.to_owned(),
+            }],
+        )
+        .into_iter()
+        .filter(|d| d.severity == hiraku_script::Severity::Error)
+        .collect::<Vec<_>>()
+    };
+
+    // Must be REJECTED at BOTH runtime and lint:
+    for (desc, body) in [
+        (
+            "row weighted button has unconstrained cross-axis height",
+            r#"row { button { box {}.position(4, 4).size(32, 32) }.weight(1) }"#,
+        ),
+        (
+            "column weighted button has unconstrained cross-axis width",
+            r#"column { button { box {}.position(4, 4).size(32, 32) }.weight(1) }"#,
+        ),
+        (
+            "size overridden back to .fit on width",
+            r#"box { button { box {}.position(4, 4).size(32, 32) }.size(100, 40).width(.fit) }"#,
+        ),
+        (
+            "circular .fill() width when button explicitly sets .width(.fit)",
+            r#"box { button { box {}.fill() }.width(.fit).height(40) }"#,
+        ),
+        (
+            "minSize with zero height does not constrain height",
+            r#"box { button { box {}.position(4, 4).size(32, 32) }.minSize(100, 0) }"#,
+        ),
+        (
+            "authored root button with explicit .width(.fit) does not fill width",
+            r#"button { box {}.position(4, 4).size(32, 32) }.width(.fit)"#,
+        ),
+    ] {
+        assert!(
+            eval_result(body, UiContext::default(), &TextureCatalog::default()).is_err(),
+            "runtime must reject `{desc}`: {body}"
+        );
+        let errs = lint_errors(&format!("global fn view() -> UiNode {{ {body} }}"));
+        assert!(
+            !errs.is_empty(),
+            "lint must reject `{desc}`: {body}"
+        );
+    }
+
+    // Must be ACCEPTED at BOTH runtime and lint (no false positives):
+    for (desc, body) in [
+        (
+            "row weighted button with explicit height",
+            r#"row { button { box {}.position(4, 4).size(32, 32) }.weight(1).height(40) }"#,
+        ),
+        (
+            "column weighted button with explicit width",
+            r#"column { button { box {}.position(4, 4).size(32, 32) }.weight(1).width(100) }"#,
+        ),
+        (
+            "button with positive minSize on both axes",
+            r#"box { button { box {}.position(4, 4).size(32, 32) }.minSize(100, 40) }"#,
+        ),
+        (
+            "authored root button fills omitted axes",
+            r#"button { box {}.position(4, 4).size(32, 32) }"#,
+        ),
+    ] {
+        eval_result(body, UiContext::default(), &TextureCatalog::default())
+            .unwrap_or_else(|e| panic!("runtime must accept `{desc}`: {e}"));
+        let errs = lint_errors(&format!("global fn view() -> UiNode {{ {body} }}"));
+        assert!(
+            errs.is_empty(),
+            "lint must accept `{desc}`, got: {errs:?}"
+        );
+    }
+
+    // Reactive width resolving to `.fit` must be rejected at runtime, while definite reactive width passes.
+    let reactive_fit = r#"
+        global var w: Dim = .fit
+        box { button { box {}.position(4, 4).size(32, 32) }.width(w).height(40) }
+    "#;
+    assert!(
+        eval_result(reactive_fit, UiContext::default(), &TextureCatalog::default()).is_err(),
+        "runtime must reject reactive width that resolves to .fit"
+    );
+    let reactive_px = r#"
+        global var w: Dim = 120
+        box { button { box {}.position(4, 4).size(32, 32) }.width(w).height(40) }
+    "#;
+    eval_result(reactive_px, UiContext::default(), &TextureCatalog::default())
+        .expect("runtime must accept reactive width resolving to 120px");
+    let lint_reactive_fit = lint_errors(
+        r#"global fn view() -> UiNode { box { button { box {}.position(4, 4).size(32, 32) }.width({ .fit }).height(40) } }"#,
+    );
+    assert!(
+        !lint_reactive_fit.is_empty(),
+        "lint must reject reactive getter returning literal .fit"
+    );
+}
+
+#[test]
+fn r2_p2_2_retiring_fading_overlay_drops_below_restored_unadmitting_modal() {
+    let overlay_spec = eval(r#"box { text("HUD") }.overlayOrder(50)"#);
+    let modal_a_spec = eval(r#"box { text("Modal A") }"#);
+    let modal_b_spec = eval(r#"box { text("Modal B") }"#);
+
+    let mut app = make_app();
+    app.add_systems(Update, sync_allowed_overlays);
+
+    let (modal_a, _, _) = mount_spec(&mut app, &modal_a_spec, true);
+    let (modal_b, _, _) = mount_spec(&mut app, &modal_b_spec, true);
+    let (overlay_root, _, _) = mount_spec(&mut app, &overlay_spec, false);
+
+    app.world_mut()
+        .entity_mut(modal_a)
+        .insert((GlobalZIndex(SCREEN_MODAL_ACTIVE_Z), AllowedOverlays(vec![])));
+    app.world_mut().entity_mut(modal_b).insert((
+        GlobalZIndex(SCREEN_MODAL_ACTIVE_Z + SCREEN_MODAL_STRIDE),
+        AllowedOverlays(vec!["hud.hks".into()]),
+    ));
+    app.world_mut()
+        .entity_mut(overlay_root)
+        .insert(OverlayOrder(50));
+    app.world_mut()
+        .get_mut::<ScreenComposition>(overlay_root)
+        .unwrap()
+        .renderer = {
+        let mut r = (*app
+            .world()
+            .get::<ScreenComposition>(overlay_root)
+            .unwrap()
+            .renderer)
+            .clone();
+        r.path = "hud.hks".into();
+        std::sync::Arc::new(r)
+    };
+
+    // Modal B (depth 1) is active over Modal A (depth 0) and admits `hud.hks`.
+    {
+        let mut state = app.world_mut().resource_mut::<ScreenUiState>();
+        state.stack.push((modal_a, None));
+        state.active_root = Some(modal_b);
+    }
+    app.world_mut()
+        .resource_mut::<OverlayUiState>()
+        .roots
+        .insert("hud".into(), overlay_root);
+
+    app.update();
+    let elevated_z = app.world().get::<GlobalZIndex>(overlay_root).unwrap().0;
+    assert!(elevated_z > SCREEN_MODAL_ACTIVE_Z + SCREEN_MODAL_STRIDE);
+
+    // Start retiring the overlay with a fade, then close Modal B to restore unadmitting Modal A.
+    {
+        let mut overlays = app.world_mut().resource_mut::<OverlayUiState>();
+        overlays.roots.remove("hud");
+        overlays.retiring.insert("hud".into(), overlay_root);
+    }
+    app.world_mut()
+        .entity_mut(overlay_root)
+        .insert(crate::scene::ui_visuals::ClosingOverlay);
+    {
+        let mut state = app.world_mut().resource_mut::<ScreenUiState>();
+        state.stack.clear();
+        state.active_root = Some(modal_a);
+    }
+
+    app.update();
+    let demoted_z = app.world().get::<GlobalZIndex>(overlay_root).unwrap().0;
+    assert!(
+        demoted_z < SCREEN_MODAL_STALE_Z,
+        "retiring overlay must drop below restored unadmitting modal (got {demoted_z}, modal={SCREEN_MODAL_ACTIVE_Z})"
+    );
+    assert!(
+        !app.world()
+            .resource::<ScreenUiState>()
+            .allowed_overlay_roots
+            .contains(&overlay_root),
+        "retiring overlay must not remain in allowed_overlay_roots"
+    );
+}
+
+#[test]
+fn r2_p2_3_stateful_button_reactive_normal_group_and_padded_state_layers() {
+    let screen = eval(
+        r#"
+        global var fitW: Bool = false
+        global var fitH: Bool = false
+        fn dimW(f: Bool) -> Dim { if f { .fit } else { 200 } }
+        fn dimH(f: Bool) -> Dim { if f { .fit } else { 60 } }
+        box {
+            button { box {}.fill() }
+                .hovered { box {}.fill() }
+                .pressed { box {}.fill() }
+                .paddingTop(10)
+                .paddingRight(20)
+                .paddingBottom(12)
+                .paddingLeft(16)
+                .width(dimW(fitW))
+                .height(dimH(fitH))
+        }
+        "#,
+    );
+    let mut app = make_app();
+    app.add_systems(Update, update_ui_geometry);
+    let (root, _, box_e) = mount_spec(&mut app, &screen, false);
+    app.world_mut()
+        .entity_mut(root)
+        .insert(crate::scene::widgets::UiLocalState(
+            screen.composition.as_ref().unwrap().globals.clone(),
+        ));
+    let btn_e = app.world().get::<Children>(box_e).unwrap()[0];
+    let content = app.world().get::<UiButtonContent>(btn_e).unwrap();
+    let normal_e = content.normal;
+    let hovered_e = content.hovered.unwrap();
+    let pressed_e = content.pressed.unwrap();
+
+    // Alternate state layers must honor the button's asymmetric padding.
+    for layer in [hovered_e, pressed_e] {
+        let layer_node = app.world().get::<Node>(layer).unwrap();
+        assert_eq!(layer_node.position_type, PositionType::Absolute);
+        assert_eq!(layer_node.top, px(10.0));
+        assert_eq!(layer_node.right, px(20.0));
+        assert_eq!(layer_node.bottom, px(12.0));
+        assert_eq!(layer_node.left, px(16.0));
+    }
+
+    // Initial definite size: normal_parent fills 100% x 100%.
+    assert_eq!(app.world().get::<Node>(normal_e).unwrap().width, percent(100.0));
+    assert_eq!(app.world().get::<Node>(normal_e).unwrap().height, percent(100.0));
+
+    // Switch fitW -> true (.fit): normal_parent width must drop to Val::Auto while height stays 100%.
+    let globals = app
+        .world()
+        .get::<crate::scene::widgets::UiLocalState>(root)
+        .unwrap()
+        .0
+        .clone();
+    let bw_key = globals
+        .keys()
+        .find(|k| k.ends_with(".fitW") || k.as_str() == "fitW")
+        .unwrap()
+        .clone();
+    let bh_key = globals
+        .keys()
+        .find(|k| k.ends_with(".fitH") || k.as_str() == "fitH")
+        .unwrap()
+        .clone();
+
+    app.world_mut()
+        .get_mut::<crate::scene::widgets::UiLocalState>(root)
+        .unwrap()
+        .0
+        .insert(bw_key.clone(), hiraku_script::Value::Bool(true));
+    app.update();
+    assert_eq!(app.world().get::<Node>(btn_e).unwrap().width, Val::Auto);
+    assert_eq!(app.world().get::<Node>(normal_e).unwrap().width, Val::Auto);
+    assert_eq!(app.world().get::<Node>(normal_e).unwrap().height, percent(100.0));
+
+    // Switch fitW -> false (200px) and fitH -> true (.fit): normal_parent updates in both directions.
+    {
+        let mut local = app
+            .world_mut()
+            .get_mut::<crate::scene::widgets::UiLocalState>(root)
+            .unwrap();
+        local.0.insert(bw_key, hiraku_script::Value::Bool(false));
+        local.0.insert(bh_key, hiraku_script::Value::Bool(true));
+    }
+    app.update();
+    assert_eq!(app.world().get::<Node>(btn_e).unwrap().width, px(200.0));
+    assert_eq!(app.world().get::<Node>(btn_e).unwrap().height, Val::Auto);
+    assert_eq!(app.world().get::<Node>(normal_e).unwrap().width, percent(100.0));
+    assert_eq!(app.world().get::<Node>(normal_e).unwrap().height, Val::Auto);
+}
+
+#[test]
+fn r2_p2_4_sized_button_preserves_positioned_and_styled_text_child_layout() {
+    let screen = eval(
+        r#"
+        box {
+            button { text("Play").position(12, 8).offset(2, -3).zIndex(5) }.size(200, 60)
+            button { text("Plain") }.size(200, 60)
+        }
+        "#,
+    );
+    let children = screen.root_children();
+    assert_eq!(children.len(), 2);
+
+    let ScreenNode::Button(positioned_btn) = &children[0] else {
+        panic!("expected Button node");
+    };
+    assert_eq!(
+        positioned_btn.children.len(),
+        1,
+        "text with position/offset/zIndex must NOT be compacted into synthetic label"
+    );
+    let ScreenNode::Text(text_child) = &positioned_btn.children[0] else {
+        panic!("expected preserved Text child");
+    };
+    assert!(text_child.layout.positioned);
+    assert_eq!(text_child.layout.position_x, Some(Length::Px(12.0)));
+    assert_eq!(text_child.layout.position_y, Some(Length::Px(8.0)));
+    assert_eq!(text_child.layout.offset, [2.0, -3.0]);
+    assert_eq!(text_child.layout.z_index, Some(5));
+
+    // Plain layout-neutral text still compacts cleanly.
+    let ScreenNode::Button(plain_btn) = &children[1] else {
+        panic!("expected plain Button node");
+    };
+    assert!(plain_btn.children.is_empty());
+    assert_eq!(plain_btn.text, "Plain");
+
+    // Mounted positioned text button has no synthetic label and preserves absolute child positioning.
+    let mut app = make_app();
+    let (_, _, box_e) = mount_spec(&mut app, &screen, false);
+    let pos_btn_e = app.world().get::<Children>(box_e).unwrap()[0];
+    assert!(app.world().get::<ScreenUiButton>(pos_btn_e).unwrap().text_entity.is_none());
+    let text_child_e = app.world().get::<Children>(pos_btn_e).unwrap()[0];
+    let text_node = app.world().get::<Node>(text_child_e).unwrap();
+    assert_eq!(text_node.position_type, PositionType::Absolute);
+    assert_eq!(text_node.left, px(12.0));
+    assert_eq!(text_node.top, px(8.0));
+}
+
+#[test]
+fn r2_p2_8_rotated_projected_quad_cover_crop_uses_local_edges_not_aabb() {
+    use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
+    let sq_image = Image::new_fill(
+        Extent3d {
+            width: 100,
+            height: 100,
+            depth_or_array_layers: 1,
+        },
+        TextureDimension::D2,
+        &[255, 255, 255, 255],
+        TextureFormat::Rgba8UnormSrgb,
+        bevy::asset::RenderAssetUsages::MAIN_WORLD,
+    );
+    let mut app = make_app();
+    app.init_asset::<TextureAtlasLayout>()
+        .init_asset::<crate::render::ui_quad::UiQuadMaterial>()
+        .add_systems(Update, sync_ui_image_content_fit);
+
+    let tex_handle = app
+        .world_mut()
+        .resource_mut::<Assets<Image>>()
+        .add(sq_image);
+    // 200x100 quad rotated 45 degrees -> square AABB (~212.13 x 212.13), local aspect 2:1.
+    let angle = std::f32::consts::FRAC_PI_4;
+    let (s, c) = angle.sin_cos();
+    let (bounds, uv_u, uv_v) = crate::render::ui_quad::projection(
+        Vec2::ZERO,
+        Vec2::new(200.0 * c, 200.0 * s),
+        Vec2::new(-100.0 * s, 100.0 * c),
+    );
+    let mat_handle = app
+        .world_mut()
+        .resource_mut::<Assets<crate::render::ui_quad::UiQuadMaterial>>()
+        .add(crate::render::ui_quad::UiQuadMaterial {
+            image_uv_rect: Vec4::new(0.0, 0.0, 1.0, 1.0),
+            image_pixel_rect: None,
+            sampling: UVec4::ZERO,
+            color: LinearRgba::WHITE,
+            uv_u,
+            uv_v,
+            image: tex_handle.clone(),
+            parameters: Vec4::ZERO,
+            clock: Vec4::ZERO,
+            texture1: tex_handle.clone(),
+            texture2: tex_handle.clone(),
+            texture3: tex_handle,
+            custom_uniform: None,
+            shader: None,
+            blend: crate::ui::UiShaderBlend::Alpha,
+            alpha_blend: crate::ui::UiShaderAlphaBlend::Inherit,
+        });
+    app.world_mut().spawn((
+        Node::default(),
+        ComputedNode {
+            size: bounds.size(),
+            inverse_scale_factor: 1.0,
+            ..default()
+        },
+        UiImageContentFit {
+            fit: ContentFit::Cover,
+            source_rect: None,
+            base_padding: [0.0; 4],
+            measured_size: None,
+        },
+        MaterialNode(mat_handle.clone()),
+    ));
+
+    app.update();
+
+    let mat = app
+        .world()
+        .resource::<Assets<crate::render::ui_quad::UiQuadMaterial>>()
+        .get(&mat_handle)
+        .unwrap();
+    let crop = mat
+        .image_pixel_rect
+        .expect("rotated projected quad must compute cover crop");
+    // 100x100 source cropped for 2:1 local quad -> 100x50 centered at y=25..75 (NOT 100x100!).
+    assert!(
+        (crop.width() - 100.0).abs() < 1e-2 && (crop.height() - 50.0).abs() < 1e-2,
+        "expected 100x50 cover crop for 2:1 rotated quad, got {:?}",
+        crop.size()
+    );
+    assert!(
+        (mat.image_uv_rect.y - 0.25).abs() < 1e-3 && (mat.image_uv_rect.w - 0.75).abs() < 1e-3,
+        "expected vertical UV 0.25..0.75, got {:?}",
+        mat.image_uv_rect
+    );
+}
+
+#[test]
+fn r2_p2_9_allow_overlay_schema_and_lint_expect_component_ref_not_string_literal() {
+    let bundle = crate::authoring::universal_schema_bundle(hiraku_schema::ScriptDomain::Ui);
+    let inv = bundle
+        .invocation(&hiraku_schema::CallableKey::method(
+            hiraku_schema::ScriptDomain::Ui,
+            "UiNode",
+            "allowOverlay",
+        ))
+        .expect("UiNode.allowOverlay schema must exist");
+    let prop = &inv.overloads[0].projections[0].property;
+    assert_eq!(
+        prop.subtype,
+        hiraku_schema::PropertySubType::CatalogSymbol(hiraku_schema::CatalogDomain::UiComponent)
+    );
+    let Some(hiraku_schema::PropertyLiteral::String(seed)) = &prop.meta.suggested_value else {
+        panic!("expected suggested_value seed on allowOverlay");
+    };
+    assert!(
+        seed.starts_with('@') && !seed.ends_with(".hks"),
+        "allowOverlay suggested_value must be a `@module.fn` reference, got `{seed}`"
+    );
+
+    let bad_diags = crate::authoring::lint::check_authoring_literals(
+        hiraku_schema::ScriptDomain::Ui,
+        &[hiraku_script::ScriptSource {
+            path: "ui/bad_overlay.hks".into(),
+            namespace: None,
+            source: r#"global fn view() -> UiNode { box {}.allowOverlay("ui/hud.hks") }"#.into(),
+        }],
+    );
+    assert!(
+        bad_diags
+            .iter()
+            .any(|d| d.severity == hiraku_script::Severity::Error && d.message.contains("@module.fn")),
+        "lint must reject String literal in allowOverlay, got {bad_diags:?}"
+    );
+
+    let good_diags = crate::authoring::lint::check_authoring_literals(
+        hiraku_schema::ScriptDomain::Ui,
+        &[hiraku_script::ScriptSource {
+            path: "ui/good_overlay.hks".into(),
+            namespace: None,
+            source: r#"global fn view() -> UiNode { box {}.allowOverlay(@hud.banner) }"#.into(),
+        }],
+    );
+    assert!(
+        good_diags
+            .iter()
+            .all(|d| d.severity != hiraku_script::Severity::Error),
+        "lint must accept @module.fn in allowOverlay, got {good_diags:?}"
     );
 }

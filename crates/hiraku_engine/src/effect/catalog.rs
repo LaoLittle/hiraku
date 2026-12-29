@@ -446,10 +446,10 @@ pub(crate) fn sync_layer_shaders(
                 *current = resolved.clone();
             }
             (Some(resolved), None) => {
-                commands.entity(entity).insert(resolved.clone());
+                commands.entity(entity).try_insert(resolved.clone());
             }
             (None, Some(_)) => {
-                commands.entity(entity).remove::<LayerEffectShaders>();
+                commands.entity(entity).try_remove::<LayerEffectShaders>();
             }
             (None, None) => {}
         }

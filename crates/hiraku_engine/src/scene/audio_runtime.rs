@@ -75,7 +75,7 @@ pub(crate) fn prepare_voices(
     for (entity, pending, tempo) in &voices {
         if let Some(file) = files.get(&pending.0) {
             let source = audio.add(VoiceAudio { file: file.clone(), tempo: tempo.clone() });
-            commands.entity(entity).insert(bevy::audio::AudioPlayer(source)).remove::<PendingVoice>();
+            commands.entity(entity).try_insert(bevy::audio::AudioPlayer(source)).try_remove::<PendingVoice>();
         }
     }
 }

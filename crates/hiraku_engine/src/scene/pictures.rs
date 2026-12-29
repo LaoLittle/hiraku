@@ -1049,7 +1049,7 @@ pub(crate) fn sync_pictures(
         if let Some(index) = backing
             && previous.map(|p| p.0) != Some(index)
         {
-            commands.entity(entity).insert(PreviousPicture(index));
+            commands.entity(entity).try_insert(PreviousPicture(index));
         }
         let key = (marker.0.clone(), backing);
         if existing.contains(&key) {

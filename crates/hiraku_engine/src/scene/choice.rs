@@ -1,4 +1,4 @@
-use crate::scene::{ChoiceOption, PickingInteraction, PointerButton, SceneSharedState, ScriptRequestId, ScriptResponse, ScriptResponseMessage, UiStyle};
+use crate::scene::{ChoiceOption, PendingScriptCommands, PickingInteraction, PointerButton, SceneSharedState, ScriptRequestId, ScriptResponse, ScriptResponseMessage, ScriptRuntimeState, UiStyle};
 use bevy::prelude::*;
 
 #[derive(Resource, Default)]
@@ -28,8 +28,14 @@ pub(crate) fn handle_choice_buttons(
     button_query: Query<&ChoiceButton>,
     choice_ui: Query<Entity, (With<ChoiceUi>, Without<ChildOf>)>,
     scene: Option<Res<SceneSharedState>>,
+    runtime: Option<Res<ScriptRuntimeState>>,
+    pending: Option<Res<PendingScriptCommands>>,
 ) {
-    if scene.is_some_and(|scene| !scene.0.input_mode.enabled) {
+    if !super::screen_ui::screen_ui_user_input_allowed(
+        scene.as_deref(),
+        runtime.as_deref(),
+        pending.as_deref(),
+    ) {
         clicks.clear();
         return;
     }
@@ -58,6 +64,8 @@ pub(crate) fn handle_choice_action_input(
     choice_ui: Query<Entity, (With<ChoiceUi>, Without<ChildOf>)>,
     text_focus: Option<Res<crate::input::HirakuTextFocus>>,
     scene: Option<Res<SceneSharedState>>,
+    runtime: Option<Res<ScriptRuntimeState>>,
+    pending: Option<Res<PendingScriptCommands>>,
 ) {
     let selected = actions.read().fold(None, |selected, action| {
         selected.or(match action.0 {
@@ -65,8 +73,11 @@ pub(crate) fn handle_choice_action_input(
             _ => None,
         })
     });
-    if scene.is_some_and(|scene| !scene.0.input_mode.enabled)
-        || !crate::storage::storage_ready()
+    if !super::screen_ui::screen_ui_user_input_allowed(
+        scene.as_deref(),
+        runtime.as_deref(),
+        pending.as_deref(),
+    ) || !crate::storage::storage_ready()
         || choice_state.waiting.is_none()
         || text_focus.is_some_and(|focus| focus.0.is_some())
     {

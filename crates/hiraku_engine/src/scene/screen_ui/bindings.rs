@@ -413,7 +413,9 @@ pub(crate) fn update_ui_text_bindings(
                 button.insensitive_background
             }
             .into();
-            if let Ok(mut color) = button_texts.get_mut(button.text_entity) {
+            if let Some(text_entity) = button.text_entity
+                && let Ok(mut color) = button_texts.get_mut(text_entity)
+            {
                 *color = if enabled {
                     button.normal_text_color
                 } else {
@@ -463,6 +465,7 @@ pub(crate) struct UiReactiveGeometry {
     pub(crate) scroll_viewport: Option<crate::ui::Axis>,
     pub(crate) placement_visual: Option<Entity>,
     pub(crate) text_leaf: Option<Entity>,
+    pub(crate) button_normal_group: Option<Entity>,
     pub(crate) slots: Vec<(ReactiveGeoSlot, crate::ui::PropertyComputation, u64)>,
 }
 
@@ -481,6 +484,7 @@ pub(crate) fn update_ui_geometry(
         &mut Node,
         Option<&mut ScreenUiImageButton>,
         Option<&super::UiSafeAreaTarget>,
+        Option<&super::UiButtonContent>,
     )>,
     mut visual_nodes: Query<&mut Node, Without<UiReactiveGeometry>>,
     mut redraw: crate::redraw::Redraw,
@@ -497,7 +501,7 @@ pub(crate) fn update_ui_geometry(
             entity = parent.parent();
         }
     };
-    for (entity, mut geometry, mut node, mut button, safe_area_target) in &mut nodes {
+    for (entity, mut geometry, mut node, mut button, safe_area_target, button_content) in &mut nodes {
         let retained_composition = retained_structural(entity);
         let mut updated = false;
         let geometry = &mut *geometry;
@@ -606,6 +610,46 @@ pub(crate) fn update_ui_geometry(
             // geometry rebuilds the node's padding.
             if let Some(target) = safe_area_target {
                 next.padding = super::safe_area_padding(target, current_insets);
+                if let Some(content) = button_content {
+                    for layer in [content.hovered, content.pressed].into_iter().flatten() {
+                        if let Ok(mut layer_node) = visual_nodes.get_mut(layer) {
+                            if layer_node.left != next.padding.left {
+                                layer_node.left = next.padding.left;
+                            }
+                            if layer_node.right != next.padding.right {
+                                layer_node.right = next.padding.right;
+                            }
+                            if layer_node.top != next.padding.top {
+                                layer_node.top = next.padding.top;
+                            }
+                            if layer_node.bottom != next.padding.bottom {
+                                layer_node.bottom = next.padding.bottom;
+                            }
+                        }
+                    }
+                }
+            }
+            // R2-P2-3: Recompute stateful button `normal_parent` Auto/100% sizing
+            // whenever reactive width/height switches between `.fit` and definite sizes.
+            if let Some(normal_group) = geometry.button_normal_group
+                && let Ok(mut normal_node) = visual_nodes.get_mut(normal_group)
+            {
+                let target_w = if next.width != Val::Auto {
+                    percent(100.0)
+                } else {
+                    Val::Auto
+                };
+                let target_h = if next.height != Val::Auto {
+                    percent(100.0)
+                } else {
+                    Val::Auto
+                };
+                if normal_node.width != target_w {
+                    normal_node.width = target_w;
+                }
+                if normal_node.height != target_h {
+                    normal_node.height = target_h;
+                }
             }
             // P1-4: Sync inner text leaf sizing whenever reactive width constraints change.
             if let Some(leaf_entity) = geometry.text_leaf
@@ -786,7 +830,9 @@ pub(crate) fn update_ui_reactive_bindings(
                     button.insensitive_background
                 }
                 .into();
-                if let Ok(mut color) = button_texts.get_mut(button.text_entity) {
+                if let Some(text_entity) = button.text_entity
+                    && let Ok(mut color) = button_texts.get_mut(text_entity)
+                {
                     *color = if enabled {
                         button.normal_text_color
                     } else {
@@ -800,7 +846,9 @@ pub(crate) fn update_ui_reactive_bindings(
                 error.report_property("reactive UI enabled expression failed");
                 button.enabled = false;
                 *background = button.insensitive_background.into();
-                if let Ok(mut color) = button_texts.get_mut(button.text_entity) {
+                if let Some(text_entity) = button.text_entity
+                    && let Ok(mut color) = button_texts.get_mut(text_entity)
+                {
                     *color = button.insensitive_text_color.into();
                 }
             }

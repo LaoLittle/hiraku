@@ -57,7 +57,8 @@ fn modal_result_loop_reopens_after_back_and_can_navigate_without_falling_through
             (
                 "ui/menu.hks",
                 r#"
-                global fn menu(modal: Modal<Unit, String>) -> UiNode {
+                @:context(modal: Modal<Unit, String>)
+                global fn menu() -> UiNode {
                     box {
                         button { text("Load") }.onClick { modal.closer.close("load") }
                         button { text("Title") }.onClick { modal.closer.close("title") }

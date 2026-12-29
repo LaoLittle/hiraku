@@ -188,6 +188,7 @@ pub(crate) fn register(registry: &mut NativeRegistry<StoryHostContext>, _ui_node
     let patch = InputPatch::hks_script_type(registry);
     let result = ScriptType::TypeParameter(registry.define_type("__scope_result"));
     let body = ScriptType::Callable {
+        contexts: Vec::new(),
         receiver: None,
         parameters: Vec::new(),
         result: Box::new(result.clone()),

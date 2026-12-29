@@ -339,8 +339,9 @@ fn story_registry() -> NativeRegistry<StoryHostContext> {
     let open_r = ScriptType::TypeParameter(open_r_sym);
     let modal_pr = ui_roles::modal_script_type(&mut registry, open_p.clone(), open_r.clone());
     let modal_fn = ScriptType::Callable {
+        contexts: vec![modal_pr],
         receiver: None,
-        parameters: vec![modal_pr],
+        parameters: Vec::new(),
         result: Box::new(ui_node),
     };
     let modal_role = ui_roles::role_script_type(&mut registry, modal_fn.clone());
@@ -350,7 +351,7 @@ fn story_registry() -> NativeRegistry<StoryHostContext> {
         (open_r_sym, "Serialize".into()),
         (open_r_sym, "Deserialize".into()),
     ];
-    // Single signature: ui.open<P: Data, R: Data>(component: (Modal<P, R>) -> UiNode, props: P) -> R
+    // Single signature: ui.open<P: Data, R: Data>(component: @:context(Modal<P, R>) () -> UiNode, props: P) -> R
     registry
         .set_signature(
             open_id,
@@ -363,7 +364,7 @@ fn story_registry() -> NativeRegistry<StoryHostContext> {
             },
         )
         .expect("ui.open signature");
-    // Single signature: ui.openRole<P: Data, R: Data>(role: Role<(Modal<P, R>) -> UiNode>, props: P) -> R
+    // Single signature: ui.openRole<P: Data, R: Data>(role: Role<@:context(Modal<P, R>) () -> UiNode>, props: P) -> R
     registry
         .set_signature(
             open_role_id,
@@ -486,6 +487,7 @@ fn story_registry() -> NativeRegistry<StoryHostContext> {
         .expect("ui.openRole authoring metadata");
     let builder_type = registry.define_type("ChoiceBuilder");
     let choice_builder_lambda = ScriptType::Callable {
+        contexts: Vec::new(),
         receiver: Some(Box::new(ScriptType::Named(builder_type))),
         parameters: Vec::new(),
         result: Box::new(ScriptType::Unit),
@@ -622,6 +624,7 @@ fn story_registry() -> NativeRegistry<StoryHostContext> {
                 parameters: vec![
                     ScriptType::Named(option_type),
                     ScriptType::Callable {
+                        contexts: Vec::new(),
                         receiver: None,
                         parameters: Vec::new(),
                         result: Box::new(ScriptType::Unit),

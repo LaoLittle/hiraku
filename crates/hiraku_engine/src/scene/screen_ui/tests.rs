@@ -2145,12 +2145,12 @@ fn consecutive_ui_opens_separated_by_async_native_io_retain_handoff_until_replac
         pkg.add_file("startup.hks", startup_source).unwrap();
         pkg.add_file(
             "ui/first.hks",
-            br#"global fn main(modal: Modal<Unit, Unit>) -> UiNode { box { button { text("FIRST") }.onClick { modal.closer.close(()) } } }"#,
+            br#"@:context(modal: Modal<Unit, Unit>) global fn main() -> UiNode { box { button { text("FIRST") }.onClick { modal.closer.close(()) } } }"#,
         )
         .unwrap();
         pkg.add_file(
             "ui/second.hks",
-            br#"global fn main(modal: Modal<Unit, Unit>) -> UiNode { box { button { text("SECOND") }.onClick { modal.closer.close(()) } } }"#,
+            br#"@:context(modal: Modal<Unit, Unit>) global fn main() -> UiNode { box { button { text("SECOND") }.onClick { modal.closer.close(()) } } }"#,
         )
         .unwrap();
         pkg.add_file(
@@ -2735,4 +2735,338 @@ fn image_button_and_slider_preserve_reactive_visibility_and_ignore_clicks_when_h
 
     click_button(&mut app);
     assert_eq!(clicked_count(&app), hiraku_script::Value::Int(1));
+}
+
+#[test]
+fn clicking_button_with_custom_children_does_not_panic_on_despawned_text_entity() {
+    use bevy::{
+        camera::NormalizedRenderTarget,
+        picking::{
+            backend::HitData,
+            pointer::{Location, PointerId},
+        },
+    };
+    let screen = evaluate_ui_component_named_with_args(
+        "memory://custom_child_button_click.hks",
+        r#"global var clicked: Int = 0
+           box {
+               button { row { text("Start") } }.onClick { clicked = clicked + 1 }
+           }"#,
+        UiContext::default(),
+        &TextureCatalog::default(),
+        &TermCatalog::default(),
+        &[StoredValue::Map(BTreeMap::new())],
+    )
+    .expect("custom-child button screen compiles");
+
+    let mut app = App::new();
+    app.add_plugins((MinimalPlugins, bevy::asset::AssetPlugin::default()))
+        .init_asset::<Image>()
+        .init_asset::<hiraku_video::VideoAsset>()
+        .init_resource::<hiraku_video::VideoPlayer>()
+        .init_resource::<crate::scene::PendingMovieWaits>()
+        .init_resource::<TextureCatalog>()
+        .init_resource::<TermCatalog>()
+        .init_resource::<crate::scene::save_preview::SavePreview>()
+        .insert_resource(crate::vfs::VfsResource(
+            crate::vfs::HdpVfs::new_with_config_and_store(
+                std::path::PathBuf::new(),
+                "settings.hson",
+                "startup.hks",
+                crate::vfs::HdpArchiveStore::default(),
+            )
+            .into(),
+        ))
+        .init_resource::<crate::scene::SceneSharedState>()
+        .init_resource::<ScriptRuntimeState>()
+        .init_resource::<crate::scene::FrontendState>()
+        .init_resource::<UserSettings>()
+        .init_resource::<UiModels>()
+        .init_resource::<UiStyle>()
+        .init_resource::<crate::scene::DialogueHistoryState>()
+        .init_resource::<crate::scene::StageState>()
+        .init_resource::<crate::scene::PendingWaits>()
+        .init_resource::<crate::scene::PendingScriptCommands>()
+        .init_resource::<crate::scene::DialogueState>()
+        .init_resource::<crate::scene::SceneChoiceState>()
+        .init_resource::<ScreenUiState>()
+        .init_resource::<OverlayUiState>()
+        .init_resource::<crate::scene::AnimationState>()
+        .init_resource::<crate::scene::VoiceState>()
+        .init_resource::<crate::scene::PendingCharacterShows>()
+        .insert_resource(UiFonts {
+            regular: Handle::default(),
+            _fonts: vec![],
+        })
+        .add_message::<bevy::window::RequestRedraw>()
+        .add_message::<UiEffectMessage>()
+        .add_message::<ScriptResponseMessage>()
+        .add_message::<PointerClick>()
+        .add_message::<crate::scene::widgets::UiCallbackRequest>()
+        .add_systems(
+            Update,
+            (
+                handle_screen_buttons,
+                crate::scene::runtime_menu::handle_runtime_menu_buttons,
+                update_ui_reactive_bindings,
+            )
+                .chain(),
+        );
+
+    let spawned = {
+        let world = app.world_mut();
+        let asset_server = world.resource::<AssetServer>().clone();
+        let ui_fonts = world.resource::<UiFonts>().clone();
+        let ui_style = world.resource::<UiStyle>().clone();
+        let mut commands = world.commands();
+        let spawned = spawn_screen_ui(
+            &mut commands,
+            &asset_server,
+            &ui_fonts,
+            &ui_style,
+            &screen,
+            false,
+        );
+        world.flush();
+        spawned
+    };
+    app.world_mut().resource_mut::<ScreenUiState>().active_root = Some(spawned.root);
+
+    let (btn_entity, text_entity) = {
+        let mut q = app.world_mut().query::<(Entity, &ScreenUiButton)>();
+        let (entity, button) = q.single(app.world()).expect("spawned ScreenUiButton");
+        (entity, button.text_entity)
+    };
+    assert!(
+        text_entity.is_none(),
+        "button with custom children must not retain a despawned synthetic text_entity"
+    );
+
+    let pointer = Pointer::new(
+        PointerId::Custom(uuid::Uuid::from_u128(42)),
+        Location {
+            target: NormalizedRenderTarget::None {
+                width: 100,
+                height: 100,
+            },
+            position: Vec2::new(10.0, 10.0),
+        },
+    );
+    app.world_mut().write_message(PointerClick {
+        entity: btn_entity,
+        pointer,
+        button: PointerButton::Primary,
+        hit: HitData {
+            camera: btn_entity,
+            depth: 0.0,
+            position: None,
+            normal: None,
+            extra: None,
+        },
+        duration: Duration::from_millis(16),
+        count: 1,
+    });
+    app.update();
+
+    let clicked = app
+        .world()
+        .get::<crate::scene::widgets::UiLocalState>(spawned.root)
+        .expect("local state")
+        .0
+        .iter()
+        .find(|(k, _)| k.ends_with("clicked"))
+        .map(|(_, v)| v.clone())
+        .expect("clicked global");
+    assert_eq!(clicked, hiraku_script::Value::Int(1));
+}
+
+#[test]
+fn same_frame_despawn_and_ui_commands_do_not_panic() {
+    let mut app = App::new();
+    app.init_resource::<Time>()
+        .add_plugins((
+            TaskPoolPlugin::default(),
+            bevy::asset::AssetPlugin::default(),
+        ))
+        .init_asset::<Image>()
+        .init_resource::<ScreenUiState>()
+        .init_resource::<OverlayUiState>()
+        .init_resource::<ScriptRuntimeState>()
+        .init_resource::<crate::scene::PendingScriptCommands>()
+        .init_resource::<crate::scene::focus::Selection>()
+        .add_message::<ScriptResponseMessage>()
+        .add_message::<bevy::window::RequestRedraw>()
+        .add_systems(
+            Update,
+            (
+                // Despawn tracked entities in the same schedule before/concurrently with
+                // UI maintenance systems that queue commands against them.
+                cleanup_stale_screen_ui,
+                crate::scene::focus::invalidate_visuals,
+                expire_overlays,
+                crate::scene::ui_visuals::tick,
+            ),
+        );
+
+    // 1) Overlay root expiring on the exact same tick its ContentTransition finishes.
+    let old_child = app.world_mut().spawn_empty().id();
+    let next_child = app.world_mut().spawn_empty().id();
+    let transition_wrapper = app
+        .world_mut()
+        .spawn((
+            crate::scene::ui_visuals::ScreenFade::new(Duration::from_millis(10)),
+            crate::scene::ui_visuals::ContentTransition {
+                previous: vec![old_child],
+                images: Vec::new(),
+            },
+        ))
+        .add_child(next_child)
+        .id();
+    let overlay_root = app
+        .world_mut()
+        .spawn((
+            ScreenUiRoot,
+            OverlayLifetime(Timer::new(Duration::from_millis(10), TimerMode::Once)),
+        ))
+        .add_children(&[old_child, transition_wrapper])
+        .id();
+    app.world_mut()
+        .resource_mut::<OverlayUiState>()
+        .roots
+        .insert("toast".to_owned(), overlay_root);
+
+    // 2) Pending + previous + focus targets already despawned before command flush.
+    let dead_pending = app.world_mut().spawn(ScreenUiRoot).id();
+    let dead_previous = app.world_mut().spawn(ScreenUiRoot).id();
+    let dead_focus = app
+        .world_mut()
+        .spawn((Button, Outline::new(px(2), px(0), Color::WHITE), crate::scene::focus::KeyboardOutline))
+        .id();
+    app.world_mut().entity_mut(dead_pending).despawn();
+    app.world_mut().entity_mut(dead_previous).despawn();
+    app.world_mut().entity_mut(dead_focus).despawn();
+    app.world_mut().resource_mut::<ScreenUiState>().pending_root = Some(crate::ui::PendingScreenRoot {
+        entity: dead_pending,
+        previous: Some(dead_previous),
+        wait_images: Vec::new(),
+        ready_frames_remaining: 0,
+        done: None,
+    });
+    app.world_mut().resource_mut::<crate::scene::focus::Selection>().target = Some(dead_focus);
+
+    // Advance time so both OverlayLifetime and ContentTransition finish on this tick.
+    app.world_mut()
+        .resource_mut::<Time>()
+        .advance_by(Duration::from_millis(20));
+    app.update();
+    assert!(app.world().get_entity(overlay_root).is_err());
+    assert!(app.world().get_entity(transition_wrapper).is_err());
+    // R2-P2-1: Dead pending root must NEVER be promoted to active_root / waiting,
+    // and dead previous root must not remain in stale_roots.
+    let screen_state = app.world().resource::<ScreenUiState>();
+    assert_eq!(screen_state.active_root, None);
+    assert!(screen_state.pending_root.is_none());
+    assert_eq!(screen_state.waiting, None);
+    assert!(screen_state.stale_roots.is_empty());
+}
+
+#[test]
+fn r2_p2_1_dead_pending_root_is_never_promoted_and_restores_live_stacked_modal() {
+    let mut app = App::new();
+    app.init_resource::<Time>()
+        .add_plugins((
+            TaskPoolPlugin::default(),
+            bevy::asset::AssetPlugin::default(),
+        ))
+        .init_asset::<Image>()
+        .init_resource::<ScreenUiState>()
+        .init_resource::<OverlayUiState>()
+        .init_resource::<ScriptRuntimeState>()
+        .init_resource::<crate::scene::PendingScriptCommands>()
+        .add_message::<bevy::window::RequestRedraw>()
+        .add_systems(Update, cleanup_stale_screen_ui);
+
+    let stacked_live = app
+        .world_mut()
+        .spawn((ScreenUiRoot, Visibility::Hidden, GlobalZIndex(0)))
+        .id();
+    let dead_pending = app.world_mut().spawn(ScreenUiRoot).id();
+    let live_previous = app.world_mut().spawn(ScreenUiRoot).id();
+    app.world_mut().entity_mut(dead_pending).despawn();
+
+    let stacked_req = ScriptRequestId(10);
+    let pending_req = ScriptRequestId(11);
+    {
+        let mut state = app.world_mut().resource_mut::<ScreenUiState>();
+        state.stack.push((stacked_live, Some(stacked_req)));
+        state.pending_root = Some(crate::ui::PendingScreenRoot {
+            entity: dead_pending,
+            previous: Some(live_previous),
+            wait_images: Vec::new(),
+            ready_frames_remaining: 0,
+            done: Some(pending_req),
+        });
+    }
+
+    app.update();
+
+    let state = app.world().resource::<ScreenUiState>();
+    assert_eq!(
+        state.active_root,
+        Some(stacked_live),
+        "live stacked modal should be restored instead of promoting dead pending root"
+    );
+    assert_eq!(state.waiting, Some(stacked_req));
+    assert!(state.pending_root.is_none());
+    assert!(state.stale_roots.is_empty());
+    assert!(
+        app.world().get_entity(live_previous).is_err(),
+        "live previous root replaced by dead pending should be despawned cleanly"
+    );
+    assert_eq!(
+        *app.world().get::<Visibility>(stacked_live).unwrap(),
+        Visibility::Inherited
+    );
+}
+
+#[test]
+fn same_frame_despawn_of_keyframe_and_widget_targets_does_not_panic() {
+    let mut app = App::new();
+    app.init_resource::<Time>()
+        .add_plugins((
+            TaskPoolPlugin::default(),
+            bevy::asset::AssetPlugin::default(),
+        ))
+        .init_asset::<Image>()
+        .init_asset::<crate::render::ui_quad::UiQuadMaterial>()
+        .init_resource::<UiModels>()
+        .init_resource::<ScriptRuntimeState>()
+        .add_message::<bevy::window::RequestRedraw>();
+
+    let keyframe_entity = app
+        .world_mut()
+        .spawn((
+            Node::default(),
+            crate::scene::ui_keyframes::Opacity(1.0),
+            ImageNode::default(),
+            crate::scene::ui_keyframes::UiKeyframes::test_projected(vec![
+                crate::ui::UiKeyframe::Quad(0.0, 0.0, 0.0, 100.0, 0.0, 0.0, 50.0, 1.0),
+            ]),
+        ))
+        .id();
+    let despawn_target = keyframe_entity;
+    app.add_systems(
+        Update,
+        (
+            crate::scene::ui_keyframes::tick,
+            move |mut commands: Commands| {
+                commands.entity(despawn_target).try_despawn();
+            },
+        )
+            .chain(),
+    );
+    // Despawn BEFORE flush while `ui_keyframes::tick` queued remove::<ImageNode> + insert(MaterialNode).
+    app.world_mut().entity_mut(keyframe_entity).despawn();
+    app.update();
+    assert!(app.world().get_entity(keyframe_entity).is_err());
 }

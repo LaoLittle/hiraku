@@ -1288,6 +1288,34 @@ fn resolve_native_param_domain(
         }
     }
 
+    if domain == ScriptDomain::Ui
+        && callable.receiver_type.as_deref() == Some("UiNode")
+        && callable.public_name == "shaderParam"
+        && idx == 0
+    {
+        return (
+            ValueDomain::Float,
+            PropertySubType::None,
+            vec![ExpressionMode::Immediate],
+        );
+    }
+
+    // R2-P2-9: `UiNode.allowOverlay` accepts a `@module.fn` UI component reference
+    // (never a String file path). Map it to `CatalogDomain::UiComponent` so the
+    // inspector renders a UI component picker that serializes unquoted `@module.fn`
+    // references, matching `ui.mount`/`open`/`set`/`withRole`.
+    if domain == ScriptDomain::Ui
+        && callable.receiver_type.as_deref() == Some("UiNode")
+        && callable.public_name == "allowOverlay"
+        && idx == 0
+    {
+        return (
+            ValueDomain::String,
+            PropertySubType::CatalogSymbol(CatalogDomain::UiComponent),
+            vec![ExpressionMode::Immediate],
+        );
+    }
+
     let (val_domain, mut subtype, expr_modes) =
         script_type_to_value_domain(domain, param_ty, manifest, bundle);
 
@@ -1430,10 +1458,14 @@ fn is_live_dim_script_type(ty: &ScriptType, manifest: &BuiltinManifest) -> bool 
                         has_length = true;
                     }
                     ScriptType::Callable {
+                        contexts,
                         receiver: None,
                         parameters,
                         result,
-                    } if parameters.is_empty() && is_dim_script_type(result, manifest) => {
+                    } if contexts.is_empty()
+                        && parameters.is_empty()
+                        && is_dim_script_type(result, manifest) =>
+                    {
                         has_getter = true;
                     }
                     _ => return false,
@@ -1747,11 +1779,12 @@ fn unwrap_hks_bindable_type(ty: &ScriptType) -> Option<&ScriptType> {
         (
             val,
             ScriptType::Callable {
+                contexts,
                 receiver: None,
                 parameters,
                 result,
             },
-        ) if parameters.is_empty() && result.as_ref() == val => Some(val),
+        ) if contexts.is_empty() && parameters.is_empty() && result.as_ref() == val => Some(val),
         _ => None,
     }
 }
@@ -2449,7 +2482,7 @@ fn resolve_native_suggested_seed(
         ("placeholder", 0) => Some(PropertyLiteral::string("Enter text...")),
         ("visible" | "enabled" | "hoveredWhenDisabled", 0) => Some(PropertyLiteral::bool(true)),
         ("pauseScene" | "pauseTimers", 0) => Some(PropertyLiteral::bool(true)),
-        ("allowOverlay", 0) => Some(PropertyLiteral::string("ui/hud.hks")),
+        ("allowOverlay", 0) => Some(PropertyLiteral::string("@ui.overlay.view")),
         ("overlayOrder", 0) => Some(PropertyLiteral::int(10)),
         ("time", 0) => Some(PropertyLiteral::Number(NumericLiteral::DurationMs(300.0))),
         ("easing", 0) => Some(PropertyLiteral::unit_enum("easeOut")),
@@ -5519,10 +5552,11 @@ fn ast_type_is_dim_getter(ty: &TypeExpr) -> bool {
     matches!(
         &ty.kind,
         TypeExprKind::Function {
+            contexts,
             receiver: None,
             parameters,
             result,
-        } if parameters.is_empty() && ast_type_is_dim(result)
+        } if contexts.is_empty() && parameters.is_empty() && ast_type_is_dim(result)
     )
 }
 
@@ -5598,6 +5632,7 @@ fn format_script_type_inner(ty: &ScriptType, manifest: &BuiltinManifest) -> Stri
             .collect::<Vec<_>>()
             .join(" | "),
         ScriptType::Callable {
+            contexts,
             receiver,
             parameters,
             result,
@@ -5608,15 +5643,26 @@ fn format_script_type_inner(ty: &ScriptType, manifest: &BuiltinManifest) -> Stri
                 .collect::<Vec<_>>()
                 .join(", ");
             let ret_str = format_script_type_inner(result, manifest);
+            let ctx_prefix = if contexts.is_empty() {
+                String::new()
+            } else {
+                let ctx_str = contexts
+                    .iter()
+                    .map(|c| format_script_type_inner(c, manifest))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("@:context({ctx_str}) ")
+            };
             if let Some(rx) = receiver {
                 format!(
-                    "{}.({}) -> {}",
+                    "{}{}.({}) -> {}",
+                    ctx_prefix,
                     format_script_type_inner(rx, manifest),
                     params_str,
                     ret_str
                 )
             } else {
-                format!("({params_str}) -> {ret_str}")
+                format!("{ctx_prefix}({params_str}) -> {ret_str}")
             }
         }
         ScriptType::Record(_) | ScriptType::PartialRecord(_) => "Record".into(),
@@ -5659,6 +5705,7 @@ fn format_ast_type_spelling(ty: &TypeExpr) -> String {
             }
         }
         TypeExprKind::Function {
+            contexts,
             receiver,
             parameters,
             result,
@@ -5669,15 +5716,26 @@ fn format_ast_type_spelling(ty: &TypeExpr) -> String {
                 .collect::<Vec<_>>()
                 .join(", ");
             let ret_str = format_ast_type_spelling(result);
+            let ctx_prefix = if contexts.is_empty() {
+                String::new()
+            } else {
+                let ctx_str = contexts
+                    .iter()
+                    .map(format_ast_type_spelling)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("@:context({ctx_str}) ")
+            };
             if let Some(rx) = receiver {
                 format!(
-                    "{}.({}) -> {}",
+                    "{}{}.({}) -> {}",
+                    ctx_prefix,
                     format_ast_type_spelling(rx),
                     params_str,
                     ret_str
                 )
             } else {
-                format!("({params_str}) -> {ret_str}")
+                format!("{ctx_prefix}({params_str}) -> {ret_str}")
             }
         }
         TypeExprKind::Member { object, name } => {

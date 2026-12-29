@@ -549,7 +549,10 @@ pub(crate) fn promote(
             }
             if let Some(fit) = content_fit.as_deref_mut() {
                 fit.source_rect = target.rect;
-                fit.measured_size = None;
+                // R2-P1-2: Only normal artwork (slot 0) owns intrinsic button measurement.
+                if button.is_none() || index == 0 {
+                    fit.measured_size = None;
+                }
             }
             if let Some(image) = image.as_deref_mut() {
                 image.image = target.handle;

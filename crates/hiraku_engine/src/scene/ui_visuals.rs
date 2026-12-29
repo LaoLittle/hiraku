@@ -154,12 +154,22 @@ pub(crate) fn tick(
                     commands.entity(previous).try_despawn();
                 }
                 if let Ok((parent, children)) = hierarchy.get(root) {
-                    commands
-                        .entity(parent.parent())
-                        .add_children(&children.iter().collect::<Vec<_>>());
+                    let parent = parent.parent();
+                    let children: Vec<_> = children.iter().collect();
+                    commands.queue(move |world: &mut World| {
+                        let live: Vec<_> = children
+                            .into_iter()
+                            .filter(|&child| world.get_entity(child).is_ok())
+                            .collect();
+                        if !live.is_empty()
+                            && let Ok(mut parent_entity) = world.get_entity_mut(parent)
+                        {
+                            parent_entity.add_children(&live);
+                        }
+                    });
                     commands.entity(root).try_despawn();
                 } else {
-                    commands.entity(root).remove::<ContentTransition>();
+                    commands.entity(root).try_remove::<ContentTransition>();
                 }
             }
             continue;

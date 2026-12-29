@@ -53,12 +53,12 @@ impl Handlers {
 
 pub(crate) fn mount(commands: &mut Commands, root: Entity, screen: &ScreenSpec) {
     if screen.on_two_finger_tap.is_some() || screen.on_three_finger_press.is_some() || screen.on_swipe.is_some() {
-        commands.entity(root).insert(Handlers {
+        commands.entity(root).try_insert(Handlers {
             two: screen.on_two_finger_tap.clone(), three: screen.on_three_finger_press.clone(),
             swipes: screen.on_swipe.clone(),
         });
     } else {
-        commands.entity(root).remove::<Handlers>();
+        commands.entity(root).try_remove::<Handlers>();
     }
 }
 

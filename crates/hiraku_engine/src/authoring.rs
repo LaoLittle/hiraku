@@ -1559,7 +1559,8 @@ mod tests {
                 namespace: None,
                 source: r#"
                     let .{ renderClose } = @shared_unit
-                    global fn main(modal: Modal<Unit, Unit>) -> UiNode {
+                    @:context(modal: Modal<Unit, Unit>)
+                    global fn main() -> UiNode {
                         renderClose(modal.closer)
                     }
                 "#
@@ -1569,7 +1570,8 @@ mod tests {
                 path: "ui/string_screen.hks".into(),
                 namespace: None,
                 source: r#"
-                    global fn pick(modal: Modal<Unit, String>) -> UiNode {
+                    @:context(modal: Modal<Unit, String>)
+                    global fn pick() -> UiNode {
                         box {
                             button { text("Pick") }.onClick { modal.closer.close("picked") }
                         }.onBack { modal.closer.close("") }

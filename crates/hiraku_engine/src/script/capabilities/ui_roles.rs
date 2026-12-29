@@ -102,6 +102,7 @@ pub(crate) fn closer_script_type<C>(
 ) -> ScriptType {
     let closer_sym = registry.define_type("Closer");
     let close_fn = ScriptType::Callable {
+        contexts: Vec::new(),
         receiver: None,
         parameters: vec![result_ty.clone()],
         result: Box::new(ScriptType::Unit),
@@ -123,6 +124,7 @@ pub(crate) fn modal_script_type<C>(
     let modal_sym = registry.define_type("Modal");
     let closer_ty = closer_script_type(registry, result_ty.clone());
     let close_fn = ScriptType::Callable {
+        contexts: Vec::new(),
         receiver: None,
         parameters: vec![result_ty.clone()],
         result: Box::new(ScriptType::Unit),
@@ -162,11 +164,13 @@ impl UiRole {
     ) -> ScriptType {
         match self {
             Self::Loading => ScriptType::Callable {
+                contexts: Vec::new(),
                 receiver: None,
                 parameters: vec![ScriptType::Float],
                 result: Box::new(ui_node),
             },
             Self::Dialogue | Self::Choice => ScriptType::Callable {
+                contexts: Vec::new(),
                 receiver: None,
                 parameters: Vec::new(),
                 result: Box::new(ui_node),
@@ -181,8 +185,9 @@ impl UiRole {
             | Self::Gallery => {
                 let modal = modal_script_type(registry, ScriptType::Unit, ScriptType::Unit);
                 ScriptType::Callable {
+                    contexts: vec![modal],
                     receiver: None,
-                    parameters: vec![modal],
+                    parameters: Vec::new(),
                     result: Box::new(ui_node),
                 }
             }

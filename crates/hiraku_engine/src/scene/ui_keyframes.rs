@@ -92,6 +92,18 @@ impl UiKeyframes {
     pub(crate) fn elapsed(&self) -> f64 {
         self.elapsed
     }
+
+    #[cfg(test)]
+    pub(crate) fn test_projected(frames: Vec<UiKeyframe>) -> Self {
+        let end = end_time(&frames);
+        Self {
+            frames,
+            elapsed: 0.0,
+            end,
+            repeat: false,
+            projected: true,
+        }
+    }
 }
 
 struct KeyframeClock {
@@ -348,8 +360,8 @@ pub(crate) fn tick(
                     });
                     commands
                         .entity(entity)
-                        .remove::<ImageNode>()
-                        .insert(MaterialNode(handle));
+                        .try_remove::<ImageNode>()
+                        .try_insert(MaterialNode(handle));
                 }
             }
         }

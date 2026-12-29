@@ -83,9 +83,9 @@ fn configure_extracted_blend_space_views(
         let entity = render_entity.id();
         if srgb_blend && !hdr {
             main_pass_formats.0.insert(entity, TextureFormat::Rgba8Unorm);
-            commands.entity(entity).insert(SrgbBlendView);
+            commands.entity(entity).try_insert(SrgbBlendView);
         } else {
-            commands.entity(entity).remove::<SrgbBlendView>();
+            commands.entity(entity).try_remove::<SrgbBlendView>();
         }
     }
 }

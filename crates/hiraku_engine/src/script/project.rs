@@ -128,7 +128,8 @@ impl Widening {
 
 #[cfg(test)]
 pub(crate) const UNIT_UI_FIXTURE: &str = r#"
-    global fn main(modal: Modal<Unit, Unit>) -> UiNode {
+    @:context(modal: Modal<Unit, Unit>)
+    global fn main() -> UiNode {
         box { button { text("Continue") }.onClick { modal.closer.close(()) } }
     }
 "#;

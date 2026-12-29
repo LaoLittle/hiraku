@@ -774,7 +774,7 @@ pub(crate) fn poll_pending_character_shows(
                         &mut multiply_materials,
                         0.0,
                     );
-                    commands.entity(entity).insert(VisualTween {
+                    commands.entity(entity).try_insert(VisualTween {
                         from_alpha: Some(0.0),
                         to_alpha: Some(1.0),
                         from_translation: None,
@@ -799,7 +799,7 @@ pub(crate) fn poll_pending_character_shows(
                     {
                         commands
                             .entity(entity)
-                            .insert(super::character_composite::ReplacementFadeIn);
+                            .try_insert(super::character_composite::ReplacementFadeIn);
                     }
                 }
             }
@@ -981,7 +981,7 @@ pub(super) fn queue_character_show(
             }
         }
         // A re-entry has no visible source pose to interpolate from.
-        commands.entity(root).remove::<ActorPlacement>();
+        commands.entity(root).try_remove::<ActorPlacement>();
         let retained = stage
             .sprites
             .iter()
@@ -989,7 +989,7 @@ pub(super) fn queue_character_show(
             .map(|(_, entity)| *entity)
             .collect::<Vec<_>>();
         for entity in retained {
-            commands.entity(entity).remove::<CharacterPlacementTween>();
+            commands.entity(entity).try_remove::<CharacterPlacementTween>();
         }
     }
     // A newer statement may replace the initial show before its atlas loads.

@@ -89,10 +89,10 @@ impl Bindings {
 }
 
 pub(crate) fn mount(commands: &mut Commands, root: Entity, screen: &ScreenSpec) {
-    if screen.confirm_on_faces { commands.entity(root).insert(ConfirmOnFaces); }
-    else { commands.entity(root).remove::<ConfirmOnFaces>(); }
-    if let Some(bindings) = &screen.shortcuts { commands.entity(root).insert(bindings.clone()); }
-    else { commands.entity(root).remove::<Bindings>(); }
+    if screen.confirm_on_faces { commands.entity(root).try_insert(ConfirmOnFaces); }
+    else { commands.entity(root).try_remove::<ConfirmOnFaces>(); }
+    if let Some(bindings) = &screen.shortcuts { commands.entity(root).try_insert(bindings.clone()); }
+    else { commands.entity(root).try_remove::<Bindings>(); }
 }
 
 #[derive(SystemParam)]

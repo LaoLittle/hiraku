@@ -329,6 +329,24 @@ pub(crate) fn projection(origin: Vec2, u: Vec2, v: Vec2) -> (Rect, Vec4, Vec4) {
     )
 }
 
+/// Recovers the projected quad's local edge lengths `(|u|, |v|)` from its AABB
+/// size and `UiQuadMaterial`'s `(uv_u, uv_v)` affine UV rows so `.contentFit`
+/// cropping uses quad-local aspect rather than the rotated AABB aspect (R2-P2-8).
+pub(crate) fn projected_local_size(avail_box: Vec2, uv_u: Vec4, uv_v: Vec4) -> Vec2 {
+    let matrix = Mat2::from_cols(Vec2::new(uv_u.x, uv_v.x), Vec2::new(uv_u.y, uv_v.y));
+    let det = matrix.determinant();
+    if !det.is_finite() || det.abs() < 1e-6 {
+        return avail_box;
+    }
+    let local = Mat2::from_diagonal(avail_box) * matrix.inverse();
+    let size = Vec2::new(local.x_axis.length(), local.y_axis.length());
+    if size.x.is_finite() && size.y.is_finite() && size.x > 0.0 && size.y > 0.0 {
+        size
+    } else {
+        avail_box
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -403,6 +421,39 @@ mod tests {
         }
         let (_, a, _) = projection(Vec2::ZERO, Vec2::ZERO, Vec2::Y);
         assert_eq!(a.z, -1.);
+    }
+
+    #[test]
+    fn r2_p2_8_projected_local_size_recovers_rotated_edge_lengths_from_square_aabb() {
+        // A 200x100 quad rotated by 45 degrees has a square AABB (~212.13x212.13),
+        // yet `projected_local_size` must recover the local 200x100 dimensions.
+        let angle = std::f32::consts::FRAC_PI_4;
+        let (s, c) = angle.sin_cos();
+        let u = Vec2::new(200.0 * c, 200.0 * s);
+        let v = Vec2::new(-100.0 * s, 100.0 * c);
+        let (bounds, uv_u, uv_v) = projection(Vec2::new(10.0, 20.0), u, v);
+        assert!(
+            (bounds.width() - bounds.height()).abs() < 1e-3,
+            "expected square AABB for 45-deg rotated rectangle, got {:?}",
+            bounds.size()
+        );
+        let local = projected_local_size(bounds.size(), uv_u, uv_v);
+        assert!(
+            local.abs_diff_eq(Vec2::new(200.0, 100.0), 1e-3),
+            "expected local (200, 100), got {local:?}"
+        );
+
+        // Identity mapping returns avail_box unchanged.
+        let id = projected_local_size(
+            Vec2::new(320.0, 180.0),
+            Vec4::new(1.0, 0.0, 0.0, 0.0),
+            Vec4::new(0.0, 1.0, 0.0, 0.0),
+        );
+        assert!(id.abs_diff_eq(Vec2::new(320.0, 180.0), 1e-4));
+
+        // Degenerate zero-determinant UV falls back to avail_box without NaN/Inf.
+        let fallback = projected_local_size(Vec2::new(64.0, 32.0), Vec4::ZERO, Vec4::ZERO);
+        assert_eq!(fallback, Vec2::new(64.0, 32.0));
     }
 
     #[test]

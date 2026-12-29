@@ -41,7 +41,11 @@ pub(super) fn cancel_ui_overlay(
             !remove
         });
     }
-    for entity in roots.into_iter().chain(waits) { world.despawn(entity); }
+    for entity in roots.into_iter().chain(waits) {
+        if let Ok(entity) = world.get_entity_mut(entity) {
+            entity.despawn();
+        }
+    }
     if removed_current {
         if let Some(mut runtime) = world.get_resource_mut::<ScriptRuntimeState>() {
             runtime.mounted_ui_overlays.remove(name);
@@ -58,7 +62,7 @@ fn overlay_wait(
 ) {
     if let Some(done) = done {
         if let Some(root) = root {
-            commands.entity(root).insert(crate::scene::screen_ui::OverlayOperationOwner(done));
+            commands.entity(root).try_insert(crate::scene::screen_ui::OverlayOperationOwner(done));
         }
         commands.spawn(crate::scene::screen_ui::OverlayOperationWait { root, done, until_removed });
     }
@@ -78,7 +82,7 @@ fn hide_overlay(
     overlay_state.retiring.insert(name.clone(), root);
     // Explicit teardown replaces the lifetime, rather than allowing its timer
     // to cut a longer authored fade short.
-    commands.entity(root).remove::<crate::scene::screen_ui::OverlayLifetime>();
+    commands.entity(root).try_remove::<crate::scene::screen_ui::OverlayLifetime>();
     if !duration.is_zero() {
         commands.queue(move |world: &mut World| {
             if let Ok(mut entity) = world.get_entity_mut(root) {
@@ -153,7 +157,7 @@ pub(in crate::scene) fn dispatch_ui_command(
                 for (index, (root, _)) in screen_state.stack.iter().enumerate() {
                     commands
                         .entity(*root)
-                        .insert(GlobalZIndex(SCREEN_MODAL_ACTIVE_Z + index as i32 * SCREEN_MODAL_STRIDE));
+                        .try_insert(GlobalZIndex(SCREEN_MODAL_ACTIVE_Z + index as i32 * SCREEN_MODAL_STRIDE));
                 }
             }
             let depth_offset = screen_state.stack.len() as i32 * SCREEN_MODAL_STRIDE;

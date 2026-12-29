@@ -336,7 +336,7 @@ pub(crate) fn invalidate_visuals(mut commands: Commands, selection: Res<Selectio
         }
     }
     if let Some(entity) = old.target && Some(entity) != selection.target && outlines.get(entity).is_ok_and(|owned| owned) {
-        commands.entity(entity).remove::<(Outline, KeyboardOutline)>();
+        commands.entity(entity).try_remove::<(Outline, KeyboardOutline)>();
     }
     if let Some(entity) = selection.target {
         if !physical.contains(entity) { commands.entity(entity).try_insert(PickingInteraction::None); }
@@ -350,7 +350,7 @@ pub(crate) fn invalidate_visuals(mut commands: Commands, selection: Res<Selectio
                     || b.hovered_rect.is_some())
         });
         if !has_visual && !outlines.contains(entity) {
-            commands.entity(entity).insert((Outline::new(px(2), px(0), Color::WHITE), KeyboardOutline));
+            commands.entity(entity).try_insert((Outline::new(px(2), px(0), Color::WHITE), KeyboardOutline));
         }
     }
     *old = *selection;

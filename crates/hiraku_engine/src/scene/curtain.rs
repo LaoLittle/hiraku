@@ -93,8 +93,8 @@ pub(crate) fn update_curtains(
                     error!("failed to load curtain dissolve mask `{}`", mask.path);
                     commands
                         .entity(entity)
-                        .remove::<PendingCurtain>()
-                        .insert(CurtainFailed(format!(
+                        .try_remove::<PendingCurtain>()
+                        .try_insert(CurtainFailed(format!(
                             "failed to load dissolve mask `{}`",
                             mask.path
                         )));
@@ -111,7 +111,7 @@ pub(crate) fn update_curtains(
             mask.reversed = pending.opacity < from;
         }
         if let Some(duration) = pending.duration {
-            commands.entity(entity).insert(VisualTween {
+            commands.entity(entity).try_insert(VisualTween {
                 from_alpha: Some(from),
                 to_alpha: Some(pending.opacity),
                 from_translation: None,
@@ -124,9 +124,9 @@ pub(crate) fn update_curtains(
             });
         } else {
             sprite.color = sprite.color.with_alpha(pending.opacity);
-            commands.entity(entity).remove::<VisualTween>();
+            commands.entity(entity).try_remove::<VisualTween>();
         }
-        commands.entity(entity).remove::<PendingCurtain>();
+        commands.entity(entity).try_remove::<PendingCurtain>();
     }
 }
 

@@ -29,7 +29,8 @@ fn elapsed_timer_closes_a_waiting_modal_while_story_input_is_disabled() {
         return;
     }
     hiraku_storage::initialize_runtime("scheduled-callback-fixture", vec![]);
-    let ui = r#"        global fn main(modal: Modal<Unit, Unit>) -> UiNode {
+    let ui = r#"        @:context(modal: Modal<Unit, Unit>)
+        global fn main() -> UiNode {
             box { text("cut-in") }.overlay(0, 0, 0, 0).after { modal.closer.close(()) }.time(1ms)
         }"#;
     let program = crate::script::story::compile_story_fixture(
