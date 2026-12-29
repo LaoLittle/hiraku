@@ -5,7 +5,10 @@ cfg_select! {
         mod indexed_db;
         pub use indexed_db::AsyncPlatformStorage;
         mod buffered_web;
-        pub use buffered_web::{BufferedStorage, initialize_runtime, runtime_status, wait_for_durability};
+        pub use buffered_web::{
+            BufferedStorage, initialize_runtime, live_runtime_status, runtime_status,
+            wait_for_durability,
+        };
         pub(crate) use buffered_web::WriteTicket;
     },
     _ => {
@@ -16,6 +19,9 @@ cfg_select! {
         mod native_queue;
         pub(crate) use native_queue::WriteTicket;
         mod buffered_native;
-        pub use buffered_native::{BufferedStorage, initialize_runtime, runtime_status, wait_for_durability};
+        pub use buffered_native::{
+            BufferedStorage, initialize_runtime, live_runtime_status, runtime_status,
+            wait_for_durability,
+        };
     }
 }

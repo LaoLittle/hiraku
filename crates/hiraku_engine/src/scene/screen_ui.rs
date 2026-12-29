@@ -2876,4 +2876,90 @@ mod sync_profile_recompose_tests {
             },
         );
     }
+
+    #[test]
+    fn dialogue_style_storage_queries_recompose_synchronously_after_warmup() {
+        run_isolated(
+            "HIRAKU_SYNC_STORAGE_QUERIES_CHILD",
+            "dialogue_style_storage_queries_recompose_synchronously_after_warmup",
+            || {
+                let mut app = setup_recompose_app();
+                // Populate an actual occupied "quick" slot with a PNG thumbnail
+                // so exists/problem/thumbnail/details all resolve against real metadata.
+                let save = crate::state::SaveGameData {
+                    thumbnail_png: vec![137, 80, 78, 71],
+                    ..Default::default()
+                };
+                crate::storage::write_save_data_to_root(
+                    &crate::storage::save_root_path(),
+                    "quick",
+                    &save,
+                )
+                .expect("write quick slot");
+                futures_lite::future::block_on(hiraku_storage::wait_for_durability())
+                    .expect("quick slot durable");
+
+                let root = spawn_screen(
+                    &mut app,
+                    r#"
+                    global var line = 0
+                    box {
+                        let hasQuick = storage.exists("quick")
+                        let quickErr = storage.problem("quick")
+                        let quickThumb = storage.thumbnail("quick")
+                        let quickTitle = storage.details("quick").title
+                        if line >= 0 {
+                            text(f"L{line}:{hasQuick}:{quickErr == null}:{quickThumb != null}:{quickTitle}")
+                        }
+                    }
+                    "#,
+                );
+
+                // First recomposition after slot write warms the slot caches via async fallback
+                // (or synchronously if already warmed during initial mount).
+                app.world_mut()
+                    .get_mut::<crate::scene::widgets::UiLocalState>(root)
+                    .unwrap()
+                    .0
+                    .insert("profile_sync.line".into(), hiraku_script::Value::Int(1));
+                let mut warmed = false;
+                for _ in 0..200 {
+                    app.update();
+                    if app.world().get::<RetainedProjection>(root).is_none()
+                        && texts_for_root(&mut app) == vec!["L1:true:true:true:".to_string()]
+                    {
+                        warmed = true;
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                assert!(warmed, "initial warmup must complete");
+                assert!(crate::storage::storage_ready());
+
+                // Every subsequent recomposition (10 consecutive dialogue lines) must run
+                // synchronously in 0 worker frames: RetainedProjection stays None and
+                // storage_ready() stays true without spawning PendingRecomposition.
+                for step in 2..=11_i64 {
+                    app.world_mut()
+                        .get_mut::<crate::scene::widgets::UiLocalState>(root)
+                        .unwrap()
+                        .0
+                        .insert("profile_sync.line".into(), hiraku_script::Value::Int(step));
+                    app.update();
+                    assert!(
+                        app.world().get::<RetainedProjection>(root).is_none(),
+                        "warm storage.* UI must recompose synchronously on step {step} without RetainedProjection"
+                    );
+                    assert!(
+                        crate::storage::storage_ready(),
+                        "sync cached storage.* recomposition must not acquire RuntimeActivity leases (step {step})"
+                    );
+                    assert_eq!(
+                        texts_for_root(&mut app),
+                        vec![format!("L{step}:true:true:true:")]
+                    );
+                }
+            },
+        );
+    }
 }

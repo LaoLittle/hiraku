@@ -7,9 +7,18 @@ use std::{path::PathBuf, sync::{Arc, LazyLock}};
 pub struct BufferedStorage {
     store: PlatformStorage,
     backend: Arc<Backend>,
+    background_writes: bool,
 }
 
 impl BufferedStorage {
+    /// Marks queued writes on this store as background flushes whose in-memory
+    /// cache remains authoritative during live gameplay. Failures, cold init,
+    /// [`runtime_status`], and [`wait_for_durability`] remain unchanged.
+    pub fn with_background_writes(mut self) -> Self {
+        self.background_writes = true;
+        self
+    }
+
     pub fn cache_stamp(&self) -> crate::CacheStamp { self.store.cache_stamp() }
     pub fn invalidate_cache(&self) { self.store.invalidate_cache(); }
     pub fn check_available(&self) -> Result<(), StorageError> { self.backend.check_available() }
@@ -38,7 +47,7 @@ impl BufferedStorage {
     pub fn new(root: impl Into<PathBuf>, namespace: impl Into<String>, extension: impl Into<String>) -> Self {
         let store = PlatformStorage::new(root, namespace, extension);
         let backend = native_queue::backend(&store);
-        Self { store, backend }
+        Self { store, backend, background_writes: false }
     }
 
     pub fn read(&self, key: &str) -> Result<Option<Vec<u8>>, StorageError> {
@@ -78,15 +87,28 @@ impl BufferedStorage {
     }
 }
 
-static RUNTIME: LazyLock<ArcSwap<Vec<Arc<Backend>>>> =
+struct RuntimeBackend {
+    backend: Arc<Backend>,
+    background_writes: bool,
+}
+
+static RUNTIME: LazyLock<ArcSwap<Vec<RuntimeBackend>>> =
     LazyLock::new(|| ArcSwap::from_pointee(Vec::new()));
 
 pub fn initialize_runtime(_project: &str, stores: Vec<BufferedStorage>) {
-    let mut backends = Vec::<Arc<Backend>>::new();
+    let mut backends = Vec::<RuntimeBackend>::new();
     for store in stores {
-        if !backends.iter().any(|backend| Arc::ptr_eq(backend, &store.backend)) {
+        if let Some(existing) = backends
+            .iter_mut()
+            .find(|entry| Arc::ptr_eq(&entry.backend, &store.backend))
+        {
+            existing.background_writes &= store.background_writes;
+        } else {
             store.backend.reset();
-            backends.push(store.backend);
+            backends.push(RuntimeBackend {
+                backend: store.backend,
+                background_writes: store.background_writes,
+            });
         }
     }
     RUNTIME.store(Arc::new(backends));
@@ -96,10 +118,25 @@ pub fn initialize_runtime(_project: &str, stores: Vec<BufferedStorage>) {
 pub fn runtime_status() -> RuntimeStorageStatus {
     let backends = RUNTIME.load();
     let mut status = RuntimeStorageStatus::Ready;
-    for backend in backends.iter() {
-        match backend.status() {
+    for entry in backends.iter() {
+        match entry.backend.status() {
             RuntimeStorageStatus::Failed(error) => return RuntimeStorageStatus::Failed(error),
             RuntimeStorageStatus::Writing => status = RuntimeStorageStatus::Writing,
+            _ => {}
+        }
+    }
+    status
+}
+
+pub fn live_runtime_status() -> RuntimeStorageStatus {
+    let backends = RUNTIME.load();
+    let mut status = RuntimeStorageStatus::Ready;
+    for entry in backends.iter() {
+        match entry.backend.status() {
+            RuntimeStorageStatus::Failed(error) => return RuntimeStorageStatus::Failed(error),
+            RuntimeStorageStatus::Writing if !entry.background_writes => {
+                status = RuntimeStorageStatus::Writing;
+            }
             _ => {}
         }
     }
@@ -110,7 +147,7 @@ pub async fn wait_for_durability() -> Result<(), StorageError> {
     let tickets: Vec<_> = RUNTIME
         .load_full()
         .iter()
-        .map(Backend::checkpoint)
+        .map(|entry| entry.backend.checkpoint())
         .collect();
     let mut failure = None;
     for ticket in tickets {

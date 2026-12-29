@@ -7,7 +7,10 @@ const MAX_PENDING_JOBS: usize = 256;
 const MAX_PENDING_BYTES: usize = 256 * 1024 * 1024;
 
 #[derive(Clone, Debug)]
-pub struct BufferedStorage { namespace: Arc<str> }
+pub struct BufferedStorage {
+    namespace: Arc<str>,
+    background_writes: bool,
+}
 
 #[derive(Clone, Debug)]
 pub(crate) struct WriteTicket {
@@ -39,6 +42,7 @@ struct Domain {
     durable: u64,
     pending: usize,
     bytes: usize,
+    background_writes: bool,
     failure: Option<String>,
     cache: BTreeMap<String, CachedBytes>,
     visible: BTreeMap<String, Overlay>,
@@ -47,7 +51,7 @@ impl Domain {
     fn new() -> Self {
         Self { identity: crate::next_cache_revision(), revision: crate::next_cache_revision(),
             marker: Arc::default(),
-            accepted: 0, durable: 0, pending: 0, bytes: 0, failure: None,
+            accepted: 0, durable: 0, pending: 0, bytes: 0, background_writes: false, failure: None,
             cache: BTreeMap::new(), visible: BTreeMap::new() }
     }
     fn stamp(&self) -> CacheStamp { CacheStamp { identity: self.identity, revision: self.revision } }
@@ -103,9 +107,13 @@ impl BufferedStorage {
     pub fn check_available(&self) -> Result<(), StorageError> {
         STATE.with(|state| available(&state.borrow(), &self.namespace))
     }
+    pub fn with_background_writes(mut self) -> Self {
+        self.background_writes = true;
+        self
+    }
     pub fn new(root: impl Into<PathBuf>, namespace: impl Into<String>, extension: impl Into<String>) -> Self {
         let _ = (root.into(), extension.into());
-        Self { namespace: Arc::from(namespace.into()) }
+        Self { namespace: Arc::from(namespace.into()), background_writes: false }
     }
     pub fn read(&self, key: &str) -> Result<Option<Vec<u8>>, StorageError> {
         self.read_with_limit(key, crate::MAX_READ_BYTES)
@@ -225,7 +233,18 @@ impl WriteTicket {
 pub fn initialize_runtime(project: &str, stores: Vec<BufferedStorage>) {
     let project: Arc<str> = Arc::from(project);
     let epoch = crate::next_cache_revision();
-    let namespaces: Vec<_> = stores.into_iter().map(|store| store.namespace).collect();
+    let mut domains = BTreeMap::<Arc<str>, Domain>::new();
+    let mut namespaces = Vec::new();
+    for store in stores {
+        if let Some(existing) = domains.get_mut(store.namespace.as_ref()) {
+            existing.background_writes &= store.background_writes;
+        } else {
+            let mut domain = Domain::new();
+            domain.background_writes = store.background_writes;
+            namespaces.push(store.namespace.clone());
+            domains.insert(store.namespace, domain);
+        }
+    }
     STATE.with(|state| {
         let mut state = state.borrow_mut();
         let waiters = std::mem::take(&mut state.waiters);
@@ -233,7 +252,7 @@ pub fn initialize_runtime(project: &str, stores: Vec<BufferedStorage>) {
             domain.marker.retire(domain.durable, domain.failure.as_deref().unwrap_or("storage session reset before durability"));
         }
         *state = State { status: RuntimeStorageStatus::Loading, project: project.clone(),
-            domains: namespaces.iter().map(|namespace| (namespace.clone(), Domain::new())).collect(),
+            domains,
             jobs: VecDeque::new(), epoch, flushing: false, waiters };
     });
     changed();
@@ -322,6 +341,19 @@ pub fn runtime_status() -> RuntimeStorageStatus {
         if state.status != RuntimeStorageStatus::Ready { return state.status.clone(); }
         if let Some(error) = state.domains.values().find_map(|domain| domain.failure.as_ref()) { return RuntimeStorageStatus::Failed(error.clone()); }
         if state.flushing { RuntimeStorageStatus::Writing } else { RuntimeStorageStatus::Ready }
+    })
+}
+
+pub fn live_runtime_status() -> RuntimeStorageStatus {
+    STATE.with(|state| {
+        let state = state.borrow();
+        if state.status != RuntimeStorageStatus::Ready { return state.status.clone(); }
+        if let Some(error) = state.domains.values().find_map(|domain| domain.failure.as_ref()) { return RuntimeStorageStatus::Failed(error.clone()); }
+        if state.domains.values().any(|domain| !domain.background_writes && domain.pending != 0) {
+            RuntimeStorageStatus::Writing
+        } else {
+            RuntimeStorageStatus::Ready
+        }
     })
 }
 

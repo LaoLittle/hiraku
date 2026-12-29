@@ -329,16 +329,15 @@ fn cold_profile_and_every_write_suspend_the_exact_story_without_replaying_its_pr
         .execution
         .unpause(ExecutionId::MAIN)
         .unwrap();
+    // Profile RAM cache is now warm from the preceding reads, so all three
+    // `profile.write` calls complete synchronously in RAM without blocking on
+    // IoTaskPool or suspending the Story VM, then flush durably on durability wait.
     app.update();
-    app.update();
-    assert_eq!(app.world().resource::<Observed>().logs, ["before", "read"]);
-    assert_eq!(crate::storage::profile::read_int("counter").unwrap(), 41);
-    assert_eq!(global(&app, "after"), Value::Bool(false));
-    writes_blocked.release();
-    until(&mut app, &wakes, |world| {
-        world.resource::<Observed>().completions == 1
-    });
-    futures_lite::future::block_on(hiraku_storage::wait_for_durability()).unwrap();
+    assert_eq!(app.world().resource::<Observed>().completions, 1);
+    assert_eq!(
+        app.world().resource::<Observed>().logs,
+        ["before", "read", "done"]
+    );
     assert_eq!(global(&app, "runs"), Value::Int(1));
     assert_eq!(global(&app, "value"), Value::Int(41));
     assert_eq!(global(&app, "after"), Value::Bool(true));
@@ -351,13 +350,44 @@ fn cold_profile_and_every_write_suspend_the_exact_story_without_replaying_its_pr
             Value::Int(9)
         )])))
     );
-    assert_eq!(
-        app.world().resource::<Observed>().logs,
-        ["before", "read", "done"]
-    );
+    writes_blocked.release();
+    futures_lite::future::block_on(hiraku_storage::wait_for_durability()).unwrap();
     assert_eq!(app.world().resource::<Observed>().inputs.len(), 3);
     app.update();
     assert_eq!(app.world().resource::<Observed>().completions, 1);
+
+    // Cold `profile.write` (when RAM cache is cold) still suspends via IoTaskPool
+    // without replaying its prefix.
+    workspace.profile.invalidate_cache();
+    let cold_write_code = crate::script::project::compile_story_fixture(
+        "cold_write.hks",
+        r#"
+        global var runs = 0
+        global var done = false
+        runs += 1
+        profile.write("counter", 43)
+        done = true
+    "#,
+        &[],
+    )
+    .unwrap();
+    let (mut cold_app, cold_wakes) = self::app(cold_write_code);
+    let cold_blocker = Blocker::new();
+    cold_app.update();
+    cold_app.update();
+    assert_eq!(global(&cold_app, "runs"), Value::Int(1));
+    assert_eq!(global(&cold_app, "done"), Value::Bool(false));
+    cold_blocker.release();
+    until(&mut cold_app, &cold_wakes, |world| {
+        world.resource::<Observed>().completions == 1
+    });
+    futures_lite::future::block_on(hiraku_storage::wait_for_durability()).unwrap();
+    assert_eq!(global(&cold_app, "runs"), Value::Int(1));
+    assert_eq!(global(&cold_app, "done"), Value::Bool(true));
+    assert_eq!(crate::storage::profile::read_int("counter").unwrap(), 43);
+    // Restore counter to 42 for the polling ingress check below.
+    crate::storage::profile::write_int("counter", 42).unwrap();
+    futures_lite::future::block_on(hiraku_storage::wait_for_durability()).unwrap();
     // Exercise the production ingress gate as well: no runtime waker may be
     // installed, and a pending activity reports Writing before its VM resumes.
     workspace.profile.invalidate_cache();
@@ -787,6 +817,9 @@ fn profile_continuations_keep_main_seq_par_save_boundaries_and_replay_skips_dura
             .insert(request, receipt);
         requests.push(request);
     }
+    // Force a cold profile cache so the first resumed branch suspends on IO
+    // while retaining the sibling continuation's completion.
+    _workspace.profile.invalidate_cache();
     let blocker = Blocker::new();
     {
         let mut runtime = app.world_mut().resource_mut::<ScriptRuntimeState>();

@@ -419,22 +419,30 @@ impl UiComposition {
             .any(|name| Self::is_io_native_call(name))
     }
 
-    /// True when composition-time I/O consists solely of read-only `profile.read_raw`
-    /// queries, which can be satisfied synchronously from `profile`'s RAM cache
+    /// True when composition-time I/O consists solely of read-only queries backed
+    /// by in-memory caches (`profile.read_raw`, `storage.exists`, `storage.thumbnail`,
+    /// `storage.problem`, `storage.details`), which can be satisfied synchronously
     /// without waiting for background write durability or spawning an async worker.
     pub(crate) fn can_try_sync_cached_recompose(&self) -> bool {
-        let mut saw_profile_read = false;
+        let mut saw_cached_read = false;
         for name in &self.document.plan.composition_native_calls {
             if !Self::is_io_native_call(name) {
                 continue;
             }
-            if name == "profile.read_raw" {
-                saw_profile_read = true;
+            if matches!(
+                name.as_str(),
+                "profile.read_raw"
+                    | "storage.exists"
+                    | "storage.thumbnail"
+                    | "storage.problem"
+                    | "storage.details"
+            ) {
+                saw_cached_read = true;
             } else {
                 return false;
             }
         }
-        saw_profile_read
+        saw_cached_read
     }
 
     pub(crate) fn observes_service(&self, service: &str) -> bool {
@@ -1792,7 +1800,7 @@ mod sync_cached_recompose_tests {
     }
 
     #[test]
-    fn can_try_sync_cached_recompose_matches_only_readonly_profile_reads() {
+    fn can_try_sync_cached_recompose_matches_readonly_profile_and_storage_reads() {
         let pure = mount(r#"global var n = 0; box { if n > 0 { text("hi") } }"#)
             .composition
             .unwrap();
@@ -1859,8 +1867,8 @@ mod sync_cached_recompose_tests {
             let comp = mount(&source).composition.unwrap();
             assert!(comp.requires_io(), "{storage_expr} requires IO");
             assert!(
-                !comp.can_try_sync_cached_recompose(),
-                "{storage_expr} must stay on async IO path"
+                comp.can_try_sync_cached_recompose(),
+                "{storage_expr} must support sync RAM-cached recomposition"
             );
         }
     }

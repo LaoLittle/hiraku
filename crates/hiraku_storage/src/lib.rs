@@ -35,6 +35,39 @@ pub fn runtime_status() -> RuntimeStorageStatus {
     }
 }
 
+/// Like [`runtime_status`], except queued writes on stores configured with
+/// [`BufferedStorage::with_background_writes`] do not hold live gameplay in
+/// `Writing`. Initialization, failures, non-background stores, and active
+/// [`RuntimeActivity`] leases continue to gate readiness identically.
+pub fn live_runtime_status() -> RuntimeStorageStatus {
+    match platform::live_runtime_status() {
+        RuntimeStorageStatus::Ready if activity::pending() => RuntimeStorageStatus::Writing,
+        status => status,
+    }
+}
+
+struct PreDurabilityFlush(std::sync::Arc<dyn Fn() -> Result<(), StorageError> + Send + Sync>);
+
+static PRE_DURABILITY_FLUSH: arc_swap::ArcSwapOption<PreDurabilityFlush> =
+    arc_swap::ArcSwapOption::const_empty();
+
+/// Installs a hook invoked before [`wait_for_durability`] snapshots pending
+/// queues, allowing coalesced in-memory buffers (such as profile data) to
+/// enqueue their final generation before durability barriers wait.
+pub fn set_pre_durability_flush(
+    flush: Option<std::sync::Arc<dyn Fn() -> Result<(), StorageError> + Send + Sync>>,
+) {
+    PRE_DURABILITY_FLUSH.store(flush.map(|flush| std::sync::Arc::new(PreDurabilityFlush(flush))));
+}
+
+pub(crate) fn run_pre_durability_flush() -> Result<(), StorageError> {
+    let flush = PRE_DURABILITY_FLUSH.load().as_ref().map(|hook| hook.0.clone());
+    if let Some(flush) = flush {
+        flush()?;
+    }
+    Ok(())
+}
+
 struct RuntimeWaker(std::sync::Arc<dyn Fn() + Send + Sync>);
 
 static RUNTIME_WAKER: arc_swap::ArcSwapOption<RuntimeWaker> =

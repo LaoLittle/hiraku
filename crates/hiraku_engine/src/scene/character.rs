@@ -415,25 +415,24 @@ pub(super) fn update_actor_placement_with_animation(
                 complete_missing_animation(&mut world.resource_mut::<AnimationState>(), Some(id));
             }
         }
-        if !at_target(current) {
+        let duration = animation
+            .map(|a| Duration::from_secs_f32(a.duration()))
+            .unwrap_or(Duration::from_millis(300));
+        if !at_target(current) && !duration.is_zero() {
             Some(CharacterPlacementTween {
                 animation,
                 animation_ids: animation_id.into_iter().collect(),
                 from: current,
                 to: target,
-                timer: Timer::new(
-                    animation
-                        .map(|a| Duration::from_secs_f32(a.duration()))
-                        .unwrap_or(Duration::from_millis(300)),
-                    TimerMode::Once,
-                ),
+                timer: Timer::new(duration, TimerMode::Once),
             })
         } else {
             complete_missing_animation(&mut world.resource_mut::<AnimationState>(), animation_id);
             None
         }
     };
-    install_placement(world, root, current, trajectory, target);
+    let effective_current = if trajectory.is_some() { current } else { target };
+    install_placement(world, root, effective_current, trajectory, target);
 }
 
 fn install_placement(
@@ -711,6 +710,7 @@ pub(crate) fn poll_pending_character_shows(
 
     let mut visuals = visual_queries.p1();
     for (actor_id, reveal, entities, outgoing, fade, animation_id) in completed {
+        let effective_fade = fade.filter(|duration| !duration.is_zero());
         let whole_actor = reveal != CharacterReveal::Parts;
         if reveal == CharacterReveal::Initial {
             // Another batch for this actor can still be loading, but the
@@ -764,7 +764,7 @@ pub(crate) fn poll_pending_character_shows(
                         &mut multiply_materials,
                         1.0,
                     );
-                } else if let Some(fade) = fade {
+                } else if let Some(fade) = effective_fade {
                     set_character_part_alpha(
                         visual,
                         sprite,
@@ -801,6 +801,16 @@ pub(crate) fn poll_pending_character_shows(
                             .entity(entity)
                             .try_insert(super::character_composite::ReplacementFadeIn);
                     }
+                } else {
+                    set_character_part_alpha(
+                        visual,
+                        sprite,
+                        alpha_mask,
+                        multiply,
+                        &mut alpha_mask_materials,
+                        &mut multiply_materials,
+                        1.0,
+                    );
                 }
             }
         }
@@ -814,7 +824,7 @@ pub(crate) fn poll_pending_character_shows(
             {
                 continue;
             }
-            if let Some(fade) = fade {
+            if let Some(fade) = effective_fade {
                 let replaced = part_definitions
                     .get(entity)
                     .ok()
@@ -859,7 +869,7 @@ pub(crate) fn poll_pending_character_shows(
             }
         }
 
-        if fade.is_none() {
+        if effective_fade.is_none() {
             complete_missing_animation(&mut animations, pending_animation);
         }
     }
@@ -1042,6 +1052,9 @@ pub(super) fn queue_character_show(
             complete_missing_animation(animations, item.animation_id.take());
             false
         } else {
+            if fade.is_some_and(|d| d.is_zero()) {
+                item.fade = Some(Duration::ZERO);
+            }
             true
         }
     });
@@ -1073,20 +1086,29 @@ pub(super) fn queue_character_show(
             outgoing.push((id, entity));
             continue;
         }
-        commands.entity(entity).try_insert((
-            HideAfterTween,
-            VisualTween {
-                from_alpha: Some(1.0),
-                to_alpha: Some(0.0),
-                from_translation: None,
-                to_translation: None,
-                from_scale: None,
-                to_scale: None,
-                timer: Timer::new(fade.expect("character fade is always set"), TimerMode::Once),
-                animation_id: pending_animation.take(),
-                despawn_on_finish: false,
-            },
-        ));
+        let outgoing_fade = fade.expect("character fade is always set");
+        if outgoing_fade.is_zero() {
+            commands
+                .entity(entity)
+                .try_remove::<(VisualTween, HideAfterTween)>()
+                .try_insert(Visibility::Hidden);
+            complete_missing_animation(animations, pending_animation.take());
+        } else {
+            commands.entity(entity).try_insert((
+                HideAfterTween,
+                VisualTween {
+                    from_alpha: Some(1.0),
+                    to_alpha: Some(0.0),
+                    from_translation: None,
+                    to_translation: None,
+                    from_scale: None,
+                    to_scale: None,
+                    timer: Timer::new(outgoing_fade, TimerMode::Once),
+                    animation_id: pending_animation.take(),
+                    despawn_on_finish: false,
+                },
+            ));
+        }
     }
 
     let mut entities = Vec::new();

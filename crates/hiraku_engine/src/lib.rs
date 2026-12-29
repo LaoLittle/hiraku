@@ -920,6 +920,7 @@ fn register_runtime_frame(app: &mut App) {
         process_script_commands,
         scene::screen_ui::retire_unclaimed_handoff_screen_ui,
         apply_animation_cancellations,
+        scene::fast_forward_extra_lines_in_frame.run_if(scene::clock::foreground),
         localization::Localization::follow_preference.run_if(resource_exists::<storage::UserSettings>),
     )
         .chain().in_set(RuntimePhase::Dispatch).in_set(HirakuRuntimeSystems));

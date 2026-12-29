@@ -75,11 +75,14 @@ fn guard_exit(mut messages: ResMut<Messages<AppExit>>, mut state: ResMut<ExitDra
     }
     if state.session_drained_grace > 0 && state.pending.is_none() && !state.pending_session_exit {
         state.session_drained_grace = 0;
-        if matches!(
-            hiraku_storage::runtime_status(),
-            hiraku_storage::RuntimeStorageStatus::Ready
-                | hiraku_storage::RuntimeStorageStatus::Uninitialized
-        ) {
+        let _ = crate::storage::profile::flush();
+        if !crate::storage::profile::is_dirty()
+            && matches!(
+                hiraku_storage::runtime_status(),
+                hiraku_storage::RuntimeStorageStatus::Ready
+                    | hiraku_storage::RuntimeStorageStatus::Uninitialized
+            )
+        {
             state.released = true;
             #[cfg(target_arch = "wasm32")]
             crate::storage_worker::shutdown();
@@ -111,6 +114,7 @@ fn complete_exit(
         return;
     }
     if state.task.is_none() && state.suspend.is_none() {
+        let _ = crate::storage::profile::flush();
         // Capture synchronously at Last after scene reconciliation; don't let
         // another frame advance the story or dispose a pending dialogue/choice.
         let allow_suspend = !state.skip_suspend

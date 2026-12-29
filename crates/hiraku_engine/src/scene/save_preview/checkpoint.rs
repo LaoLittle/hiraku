@@ -29,6 +29,7 @@ fn request(
     done: Option<ScriptRequestId>,
     thumbnail: Thumbnail,
 ) -> Result<(), StorageError> {
+    let _ = crate::storage::profile::flush();
     let mut pending = PendingSlotMutation::admit(slot, crate::storage::save_root_path(), done)?;
     pending.title = title;
     pending.snapshot = Some(SnapshotRequest {

@@ -964,6 +964,7 @@ fn dispatch_ui_effects(
                     .write(super::screen_ui::UiEffectMessage(effect.clone(), root));
             }
             crate::ui::UiEffect::Save { slot } | crate::ui::UiEffect::SaveTitled { slot, .. } => {
+                let _ = crate::storage::profile::flush();
                 let title = match &effect {
                     crate::ui::UiEffect::SaveTitled { title, .. } => title.clone(),
                     _ => String::new(),
@@ -985,6 +986,7 @@ fn dispatch_ui_effects(
                 }
             }
             crate::ui::UiEffect::SetSlotComment { slot, comment } => {
+                let _ = crate::storage::profile::flush();
                 if let Err(error) = super::save_preview::queue_comment(&mut ctx.commands, slot.clone(), comment.clone()) {
                     let message = format!("Failed to update comment on slot {slot}: {error}");
                     crate::script::emit_script_diagnostic("UI save comment failed", &message);
@@ -993,6 +995,7 @@ fn dispatch_ui_effects(
                 }
             }
             crate::ui::UiEffect::DeleteSave { slot } => {
+                let _ = crate::storage::profile::flush();
                 let result = super::save_preview::queue_delete(&mut ctx.commands, slot.to_owned(), None);
                 if let Err(error) = result {
                     crate::script::emit_script_diagnostic(&format!("UI failed to delete slot `{slot}`"), &error.to_string());
@@ -1001,6 +1004,7 @@ fn dispatch_ui_effects(
                 }
             }
             crate::ui::UiEffect::TransferSave { operation, source, destination } => {
+                let _ = crate::storage::profile::flush();
                 if let Err(error) = super::save_preview::queue_transfer(
                     &mut ctx.commands, *operation, source.to_owned(), destination.to_owned(),
                 ) {
@@ -1041,6 +1045,7 @@ fn dispatch_ui_effects(
             }
             effect @ (crate::ui::UiEffect::Load { .. }
             | crate::ui::UiEffect::HistoryRollback { .. }) => {
+                let _ = crate::storage::profile::flush();
                 if matches!(effect, crate::ui::UiEffect::HistoryRollback { .. })
                     && (!ctx.shared_state.0.input_mode.permissions.rollback
                         || !ctx.shared_state.0.input_mode.enabled)
@@ -1076,11 +1081,29 @@ fn dispatch_ui_effects(
                         continue;
                     }
                 };
+                let mut extra: BTreeMap<String, crate::state::StoredValue> = ctx
+                    .models
+                    .roots()
+                    .map(|(name, value)| (name.to_owned(), value.clone()))
+                    .collect();
+                // Populate a fresh history snapshot on UI open so opening a
+                // history screen after idle skips starts up-to-date on frame 0.
+                let seek = ctx.dialogue_history.seek.available(
+                    &ctx.script_runtime,
+                    &ctx.shared_state.0,
+                    &ctx.user_settings,
+                );
+                let history_model = ctx.dialogue_history.ui_model(
+                    &ctx.shared_state.0,
+                    seek,
+                    &ctx.models.localization,
+                );
+                extra.insert("history".into(), history_model);
                 match super::command_runtime::UiInput::capture(
                     &target, &ctx.script_runtime, &ctx.vfs, &ctx.user_settings,
                     &ctx.models,
                     Some(&ctx.textures), Some(&ctx.terms),
-                    ctx.models.roots().map(|(name, value)| (name.to_owned(), value.clone())).collect(),
+                    extra,
                     Some(arguments.clone()),
                 ) {
                     Ok(input) => {
@@ -1177,6 +1200,7 @@ fn dispatch_ui_effects(
                 );
             }
             crate::ui::UiEffect::Navigate(navigation) => {
+                let _ = crate::storage::profile::flush();
                 if navigation.reset != crate::script::navigation::NavigationReset::Session
                     && let Some(journal) = ctx.script_runtime.replay.as_mut()
                     && journal.destination.is_none()

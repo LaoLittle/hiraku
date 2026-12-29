@@ -376,6 +376,28 @@ fn try_short_circuit_task_command(
             *animation_id = None;
             true
         }
+        ScriptCommand::Character(CharacterCommand::Show {
+            actor_id,
+            fade,
+            dissolve,
+            animation_id,
+            placement_animation,
+            placement_animation_id,
+            ..
+        }) => {
+            *fade = Some(std::time::Duration::ZERO);
+            *dissolve = None;
+            *animation_id = None;
+            *placement_animation = Some(crate::script::animation::AnimationSpec::Linear(0.0, false));
+            *placement_animation_id = None;
+            let actor = actor_id.clone();
+            commands.queue(move |world: &mut World| {
+                if let Some(mut owners) = world.get_resource_mut::<SceneEffectOwners>() {
+                    owners.1.remove(&actor);
+                }
+            });
+            true
+        }
         ScriptCommand::Character(CharacterCommand::Hide {
             actor_id, duration, ..
         }) if !pending_has_scene_effect_wait(pending_script_commands) => {
@@ -1087,6 +1109,7 @@ pub(crate) fn drive_story_runtime(
                     enabled,
                     parameters,
                 } => {
+                    let _ = crate::storage::profile::flush();
                     let Some(request) = register_request(&mut runtime, &mut pending_script_commands, None) else { return; };
                     let Some(target) = runtime.ui_registry.get("choice").cloned() else {
                         fail_runtime(&mut runtime, &mut pending_script_commands, "choice UI missing", "configure the choice UI before use");
@@ -2663,6 +2686,146 @@ mod batch_tests {
                 .timer
                 .duration(),
             Duration::from_millis(600)
+        );
+    }
+
+    #[test]
+    fn character_show_short_circuits_during_instant_skip_and_preserves_final_pose() {
+        use crate::character::{
+            CharacterBlendMode, CharacterDefinition, CharacterKind, CharacterPartDefinition,
+        };
+        let fixture = TempFixtureDir::new("char_show_skip");
+        let source = r#"
+            let alice = char("alice")
+            alice.pose("happy").at(.pos(-120, 0)).show().time(300ms).await()
+            alice.pose("sad").at(.pos(40, 10)).show().time(250ms).await()
+            alice.pose("surprised").at(.pos(180, -20)).show().time(200ms).await()
+            "Alice": "Final pose reached in one frame!"
+        "#;
+        let mut app = build_visual_chain_app(&fixture.0, "char_show.hks", source);
+
+        // Register layered character `alice` with 3 distinct expression parts.
+        use crate::character::CharacterExpressionDefinition;
+        let make_part = |id: &str, layer: f32| CharacterPartDefinition {
+            id: id.into(),
+            slot: Some(if layer == 0.0 { 0 } else { 1 }),
+            path: format!("characters/alice/{id}.png"),
+            pack_source: false,
+            offset: Vec2::ZERO,
+            layer,
+            rect: None,
+            mask: None,
+            blend: CharacterBlendMode::Normal,
+            color: [255, 255, 255, 255],
+        };
+        let mut expressions = BTreeMap::new();
+        for expr in ["happy", "sad", "surprised"] {
+            expressions.insert(
+                expr.into(),
+                CharacterExpressionDefinition {
+                    slot: None,
+                    parts: vec!["body".into(), expr.into()],
+                    expressions: Vec::new(),
+                },
+            );
+        }
+        let def = CharacterDefinition {
+            name: "alice".into(),
+            kind: CharacterKind::Layered2d,
+            slots: BTreeMap::from([("body".into(), 0), ("face".into(), 1)]),
+            parts: vec![
+                make_part("body", 0.0),
+                make_part("happy", 1.0),
+                make_part("sad", 1.0),
+                make_part("surprised", 1.0),
+            ],
+            part_texture_ids: BTreeMap::new(),
+            expressions,
+            basis: Vec::new(),
+            default_expression: Some("happy".into()),
+            motions: BTreeMap::new(),
+            transitions: Vec::new(),
+            default_motion: None,
+            default_fade: Duration::from_millis(120),
+            video: None,
+            gltf: None,
+        };
+        app.world_mut()
+            .resource_mut::<crate::character::CharacterCatalog>()
+            .characters
+            .insert("alice".into(), def);
+
+        app.insert_resource(crate::scene::playback::FastForward {
+            active: true,
+            duration_scale: 0.0,
+            ..Default::default()
+        });
+
+        app.update();
+
+        assert!(
+            app.world().resource::<DialogueState>().waiting.is_some(),
+            "all 3 CharacterCommand::Show calls must short-circuit in 1 frame during instant_skip"
+        );
+        assert!(
+            app.world().resource::<crate::scene::AnimationState>().waits.is_empty(),
+            "short-circuited CharacterCommand::Show must not register AnimationCommand::Wait"
+        );
+        let stage = app.world().resource::<crate::scene::StageState>();
+        assert_eq!(
+            stage.character_positions.get("alice").copied(),
+            Some(Vec2::new(180.0, -20.0)),
+            "final character position must match the last Show"
+        );
+        let active = stage
+            .character_active_parts
+            .get("alice")
+            .expect("alice active parts");
+        assert!(
+            active.iter().any(|id| id.contains("body")),
+            "body part must remain active: {active:?}"
+        );
+        assert!(
+            active.iter().any(|id| id.contains("surprised")),
+            "final expression `surprised` must be active: {active:?}"
+        );
+        assert!(
+            !active.iter().any(|id| id.contains("happy") || id.contains("sad")),
+            "superseded expressions must not remain in active parts: {active:?}"
+        );
+
+        let pending = app.world().resource::<crate::scene::PendingCharacterShows>();
+        for item in &pending.items {
+            assert_eq!(
+                item.fade,
+                Some(Duration::ZERO),
+                "all surviving pending shows after instant_skip must have zero fade"
+            );
+            assert!(
+                !item
+                    .entity_ids
+                    .iter()
+                    .any(|id| id.contains("happy") || id.contains("sad")),
+                "stale superseded parts must be purged from PendingCharacterShows: {:?}",
+                item.entity_ids
+            );
+        }
+
+        // Verify snapped ActorPlacement has no lingering 300ms tween.
+        let root = *stage.character_roots.get("alice").expect("alice root");
+        let placement = app
+            .world()
+            .get::<crate::scene::character::ActorPlacement>(root)
+            .expect("alice ActorPlacement");
+        assert!(!placement.is_animating(), "short-circuited Show must snap placement immediately");
+        assert!(
+            placement
+                .current
+                .translation
+                .truncate()
+                .abs_diff_eq(Vec2::new(180.0, -20.0), 1e-3),
+            "ActorPlacement current translation must snap to final position: {:?}",
+            placement.current.translation
         );
     }
 

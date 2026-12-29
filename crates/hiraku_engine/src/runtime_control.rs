@@ -1063,6 +1063,7 @@ pub(crate) fn request_exit(
     requests: &mut MessageWriter<HirakuExit>,
     application: &mut MessageWriter<AppExit>,
 ) {
+    let _ = crate::storage::profile::flush();
     if let Some(drain) = drain {
         drain.request_session_exit(*policy);
         return;

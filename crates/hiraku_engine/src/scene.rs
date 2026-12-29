@@ -92,7 +92,7 @@ pub use dialogue::DialogueHistoryState;
 pub(crate) use dialogue::{
     DialogueAdvanceSurface, DialogueCharSpan, DialogueRoot, DialogueState,
     DialogueTextEffect, HintText, LineText, SpeakerText,
-    advance_dialogue_on_input, animate_dialogue_text_reveal,
+    advance_dialogue_on_input, animate_dialogue_text_reveal, fast_forward_extra_lines_in_frame,
 };
 #[cfg(test)]
 pub(crate) use dialogue::PendingDialogueAdvance;

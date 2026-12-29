@@ -1,5 +1,15 @@
 use bevy::prelude::*;
 use hiraku_storage::RuntimeStorageStatus;
+use std::time::Duration;
+
+const PROFILE_FLUSH_DEBOUNCE: Duration = Duration::from_millis(350);
+
+#[derive(Default)]
+pub(crate) struct ProfileFlushState {
+    last_mutation_seq: u64,
+    elapsed_since_mutation: Duration,
+    was_fast_forward_held: bool,
+}
 
 pub(crate) fn initialize_runtime_storage(config: Res<crate::RuntimeLaunchConfig>) {
     if let Some(root) = &config.storage_root {
@@ -10,27 +20,67 @@ pub(crate) fn initialize_runtime_storage(config: Res<crate::RuntimeLaunchConfig>
 }
 
 pub(crate) fn initialize_runtime_storage_for_namespace(namespace: &str) {
+    super::profile::install_pre_durability_flush();
     hiraku_storage::initialize_runtime(
         namespace,
         vec![
             super::save_storage(&super::save_root_path()),
             super::user_settings::settings_storage(),
-            super::profile::backend(),
+            super::profile::backend().with_background_writes(),
         ],
     );
 }
 
 pub(crate) fn storage_ready() -> bool {
-    hiraku_storage::runtime_status() == RuntimeStorageStatus::Ready
+    hiraku_storage::live_runtime_status() == RuntimeStorageStatus::Ready
 }
 
 pub(crate) fn poll_runtime_storage(
     mut redraw: crate::redraw::Redraw,
     mut previous: Local<Option<RuntimeStorageStatus>>,
+    mut flush_state: Local<ProfileFlushState>,
+    time: Option<Res<Time>>,
+    dialogue_state: Option<Res<crate::scene::DialogueState>>,
     frontend: Option<ResMut<crate::scene::FrontendState>>,
     mut pending_commands: Option<ResMut<crate::scene::PendingScriptCommands>>,
     mut host_control: Option<ResMut<crate::runtime_control::RuntimeControlStatus>>,
 ) {
+    let fast_forward_held = dialogue_state
+        .as_deref()
+        .is_some_and(|state| state.fast_forward_held);
+    let released_fast_forward = flush_state.was_fast_forward_held && !fast_forward_held;
+    flush_state.was_fast_forward_held = fast_forward_held;
+
+    if super::profile::is_dirty() {
+        let seq = super::profile::mutation_seq();
+        if flush_state.last_mutation_seq != seq {
+            flush_state.last_mutation_seq = seq;
+            flush_state.elapsed_since_mutation = Duration::ZERO;
+        } else if !fast_forward_held {
+            let delta = time.as_deref().map_or(Duration::ZERO, Time::delta);
+            flush_state.elapsed_since_mutation =
+                flush_state.elapsed_since_mutation.saturating_add(delta);
+        }
+
+        if fast_forward_held {
+            flush_state.elapsed_since_mutation = Duration::ZERO;
+        } else if released_fast_forward
+            || flush_state.elapsed_since_mutation >= PROFILE_FLUSH_DEBOUNCE
+        {
+            flush_state.elapsed_since_mutation = Duration::ZERO;
+            if let Err(error) = super::profile::flush() {
+                warn!("failed to flush coalesced profile edits: {error}");
+            }
+        } else {
+            let remaining = PROFILE_FLUSH_DEBOUNCE
+                .saturating_sub(flush_state.elapsed_since_mutation);
+            redraw.request_after(remaining);
+        }
+    } else {
+        flush_state.elapsed_since_mutation = Duration::ZERO;
+        flush_state.last_mutation_seq = super::profile::mutation_seq();
+    }
+
     let preparing_queries = super::ui_queries::poll();
     let status = hiraku_storage::runtime_status();
     if (preparing_queries || !matches!(status, RuntimeStorageStatus::Ready | RuntimeStorageStatus::Failed(_)))

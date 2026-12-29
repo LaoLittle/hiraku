@@ -575,6 +575,7 @@ pub(crate) fn process_script_commands(mut redraw: crate::redraw::Redraw, mut ctx
         match command {
             ScriptCommand::Runtime(RuntimeCommand::SaveSlot { slot, done }) => {
                 if !script_runtime.owns_request(done) { continue; }
+                let _ = crate::storage::profile::flush();
                 match crate::scene::save_preview::request_story_save(
                     &mut commands, render_assets.canvas.output(), slot, &script_runtime, done,
                 ) {
@@ -589,6 +590,7 @@ pub(crate) fn process_script_commands(mut redraw: crate::redraw::Redraw, mut ctx
             }
             ScriptCommand::Runtime(RuntimeCommand::DeleteSlot { slot, done }) => {
                 if !script_runtime.owns_request(done) { continue; }
+                let _ = crate::storage::profile::flush();
                 match super::save_preview::queue_delete(&mut commands, slot, Some(done)) {
                     Ok(()) => break,
                     Err(error) => {
@@ -601,6 +603,7 @@ pub(crate) fn process_script_commands(mut redraw: crate::redraw::Redraw, mut ctx
             }
             ScriptCommand::Runtime(RuntimeCommand::LoadSlot { slot, done }) => {
                 if !script_runtime.owns_request(done) { continue; }
+                let _ = crate::storage::profile::flush();
                 script_runtime.synchronize_input_mode(&shared_state.0.input_mode);
                 script_runtime.storage_load_pending = Some((slot, done));
                 script_runtime.restore_pending = true;
@@ -1568,6 +1571,7 @@ pub(crate) fn process_script_commands(mut redraw: crate::redraw::Redraw, mut ctx
                 request: navigation,
                 program,
             }) => {
+                let _ = crate::storage::profile::flush();
                 let host_restart = program.is_some();
                 let target = crate::script::navigation::resolve_navigation_path(
                     &vfs.0,

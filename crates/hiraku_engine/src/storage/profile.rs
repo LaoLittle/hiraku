@@ -58,6 +58,7 @@ struct CachedProfile {
     store: PlatformStorage,
     stamp: hiraku_storage::CacheStamp,
     publishing: std::sync::atomic::AtomicBool,
+    dirty: bool,
     document: Result<std::sync::Arc<ProfileDocument>, String>,
 }
 
@@ -131,6 +132,36 @@ static LOAD_GATE: std::sync::LazyLock<std::sync::Mutex<()>> =
     std::sync::LazyLock::new(Default::default);
 static BACKEND: arc_swap::ArcSwapOption<(std::path::PathBuf, PlatformStorage)> =
     arc_swap::ArcSwapOption::const_empty();
+static RAM_REVISION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static MUTATION_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PRE_DURABILITY_REGISTERED: std::sync::Once = std::sync::Once::new();
+#[cfg(test)]
+static DISK_FLUSH_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn install_pre_durability_flush() {
+    PRE_DURABILITY_REGISTERED.call_once(|| {
+        hiraku_storage::set_pre_durability_flush(Some(std::sync::Arc::new(flush_all_dirty)));
+    });
+}
+
+#[cfg(test)]
+pub(crate) fn disk_flush_count_for_test() -> u64 {
+    DISK_FLUSH_COUNT.load(std::sync::atomic::Ordering::Acquire)
+}
+
+pub(crate) fn is_dirty() -> bool {
+    let Some(cache) = CACHE.load_full() else {
+        return false;
+    };
+    cache
+        .entries
+        .iter()
+        .any(|entry| entry.dirty && entry.stamp == entry.store.cache_stamp())
+}
+
+pub(crate) fn mutation_seq() -> u64 {
+    MUTATION_SEQ.load(std::sync::atomic::Ordering::Acquire)
+}
 
 pub(crate) fn clear_cache() {
     let _gate = LOAD_GATE.lock().unwrap_or_else(|error| error.into_inner());
@@ -162,6 +193,7 @@ fn load_under_gate(
             store: store.clone(),
             stamp,
             publishing: std::sync::atomic::AtomicBool::new(false),
+            dirty: false,
             document,
         });
         let next_cache = ProfileCache::with_upserted(snapshot.as_deref(), installed.clone());
@@ -265,10 +297,13 @@ pub(super) fn warm_backend(store: PlatformStorage) -> Result<(), StorageError> {
     Ok(())
 }
 
-/// Observers compare the backend's visible revision, not individual callback
-/// names. Both Story and UI writes pass through the same decoded document.
-pub(crate) fn revision() -> hiraku_storage::CacheStamp {
-    backend().cache_stamp()
+/// Observers compare both the backend stamp and the in-memory mutation revision
+/// so coalesced RAM writes notify UI observers immediately before disk flush.
+pub(crate) fn revision() -> (hiraku_storage::CacheStamp, u64) {
+    (
+        backend().cache_stamp(),
+        RAM_REVISION.load(std::sync::atomic::Ordering::Acquire),
+    )
 }
 
 fn read_record(id: &str) -> Result<Option<HsonValue>, StorageError> {
@@ -290,7 +325,13 @@ fn write_cached_locked(
     value: HsonValue,
 ) -> Result<(), StorageError> {
     let key = key(id)?;
-    if document.entries.get(key) == Some(&value) {
+    let snapshot = CACHE.load_full();
+    let publishing_entry = snapshot
+        .as_deref()
+        .and_then(|cache| cache.find_identity(stamp.identity))
+        .filter(|entry| entry.stamp == *stamp);
+    let was_dirty = publishing_entry.is_some_and(|entry| entry.dirty);
+    if !was_dirty && document.entries.get(key) == Some(&value) {
         return Ok(());
     }
     let mut updated = (**document).clone();
@@ -298,11 +339,6 @@ fn write_cached_locked(
     // Keep the prior stamp on encoding or queue failure: uncertain publication
     // must reload the actual backend, never bless the speculative decoded document.
     let payload = updated.encode()?;
-    let snapshot = CACHE.load_full();
-    let publishing_entry = snapshot
-        .as_deref()
-        .and_then(|cache| cache.find_identity(stamp.identity))
-        .filter(|entry| entry.stamp == *stamp);
     if let Some(entry) = publishing_entry {
         entry
             .publishing
@@ -316,17 +352,182 @@ fn write_cached_locked(
             payload,
         }])?
         .cache_stamp();
+    #[cfg(test)]
+    DISK_FLUSH_COUNT.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     let updated = std::sync::Arc::new(updated);
     let next_entry = std::sync::Arc::new(CachedProfile {
         store: store.clone(),
         stamp: accepted_stamp,
         publishing: std::sync::atomic::AtomicBool::new(false),
+        dirty: false,
         document: Ok(updated.clone()),
     });
     let next_cache = ProfileCache::with_upserted(snapshot.as_deref(), next_entry);
     CACHE.store(Some(std::sync::Arc::new(next_cache)));
+    RAM_REVISION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     *document = updated;
     *stamp = accepted_stamp;
+    Ok(())
+}
+
+fn mark_dirty_in_cache_locked(
+    _gate: &std::sync::MutexGuard<'_, ()>,
+    store: &PlatformStorage,
+    stamp: hiraku_storage::CacheStamp,
+    updated: ProfileDocument,
+) {
+    install_pre_durability_flush();
+    let snapshot = CACHE.load_full();
+    let next_entry = std::sync::Arc::new(CachedProfile {
+        store: store.clone(),
+        stamp,
+        publishing: std::sync::atomic::AtomicBool::new(false),
+        dirty: true,
+        document: Ok(std::sync::Arc::new(updated)),
+    });
+    let next_cache = ProfileCache::with_upserted(snapshot.as_deref(), next_entry);
+    CACHE.store(Some(std::sync::Arc::new(next_cache)));
+    RAM_REVISION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    MUTATION_SEQ.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+}
+
+fn flush_store_locked(
+    _gate: &std::sync::MutexGuard<'_, ()>,
+    store: &PlatformStorage,
+) -> Result<Option<hiraku_storage::WriteQueued>, StorageError> {
+    store.check_available()?;
+    let stamp = store.cache_stamp();
+    let snapshot = CACHE.load_full();
+    let Some(entry) = snapshot
+        .as_deref()
+        .and_then(|cache| cache.find_exact(stamp))
+    else {
+        return Ok(None);
+    };
+    if !entry.dirty {
+        return Ok(None);
+    }
+    let document = entry
+        .document
+        .as_ref()
+        .map_err(|error| StorageError::Corrupt(error.clone()))?
+        .clone();
+    let payload = match document.encode() {
+        Ok(payload) => payload,
+        Err(error) => {
+            store.invalidate_cache();
+            return Err(error);
+        }
+    };
+    entry
+        .publishing
+        .store(true, std::sync::atomic::Ordering::Release);
+    let _publishing_guard = PublishingGuard(Some(&entry.publishing));
+    let queued = store.enqueue_generation(vec![hiraku_storage::GenerationRecord {
+        key: DOCUMENT_KEY.into(),
+        extension: "bhson".into(),
+        payload,
+    }])?;
+    #[cfg(test)]
+    DISK_FLUSH_COUNT.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    let accepted_stamp = queued.cache_stamp();
+    let next_entry = std::sync::Arc::new(CachedProfile {
+        store: store.clone(),
+        stamp: accepted_stamp,
+        publishing: std::sync::atomic::AtomicBool::new(false),
+        dirty: false,
+        document: Ok(document),
+    });
+    let next_cache = ProfileCache::with_upserted(snapshot.as_deref(), next_entry);
+    CACHE.store(Some(std::sync::Arc::new(next_cache)));
+    Ok(Some(queued))
+}
+
+/// Flushes any coalesced dirty profile edits for the active backend to disk.
+pub(crate) fn flush() -> Result<Option<hiraku_storage::WriteQueued>, StorageError> {
+    if !is_dirty() {
+        return Ok(None);
+    }
+    let store = backend();
+    let gate = LOAD_GATE.lock().unwrap_or_else(|error| error.into_inner());
+    flush_store_locked(&gate, &store)
+}
+
+/// Flushes every cached profile backend that currently holds dirty RAM edits.
+pub(crate) fn flush_all_dirty() -> Result<(), StorageError> {
+    if !is_dirty() {
+        return Ok(());
+    }
+    let gate = LOAD_GATE.lock().unwrap_or_else(|error| error.into_inner());
+    let stores: Vec<PlatformStorage> = CACHE
+        .load_full()
+        .map(|cache| {
+            cache
+                .entries
+                .iter()
+                .filter(|entry| entry.dirty)
+                .map(|entry| entry.store.clone())
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut first_error = None;
+    for store in stores {
+        if let Err(error) = flush_store_locked(&gate, &store)
+            && first_error.is_none()
+        {
+            first_error = Some(error);
+        }
+    }
+    first_error.map_or(Ok(()), Err)
+}
+
+/// Synchronous RAM fast-path for Story VM `profile.write_any`.
+///
+/// - If the profile is not yet warm in RAM, returns `Err(NativeError::WouldBlock)`
+///   so the Story VM falls back to the async `StorageTask` loader/writer.
+/// - If warm and the key already equals `value`, returns `Ok(())` with zero
+///   suspension, zero allocation, and zero disk write.
+/// - If warm and the value changed, updates RAM immediately, marks dirty for
+///   coalesced disk flush, and returns `Ok(())` without suspending the VM.
+pub(crate) fn try_write_object_cached(
+    id: &str,
+    value: &Value,
+    symbols: &SymbolManifest,
+) -> Result<(), hiraku_script::native::NativeError> {
+    use hiraku_script::native::NativeError;
+    let key = key(id).map_err(|error| NativeError::message(error.to_string()))?;
+    let value = hiraku_script::persistence::to_value(value, symbols).map_err(NativeError::message)?;
+    let store = backend();
+    store
+        .check_available()
+        .map_err(|error| NativeError::message(error.to_string()))?;
+    let Some(existing) = find_live_entry(&store) else {
+        return Err(NativeError::WouldBlock);
+    };
+    let doc = existing
+        .document
+        .as_ref()
+        .map_err(|error| NativeError::message(StorageError::Corrupt(error.clone()).to_string()))?;
+    if doc.entries.get(key) == Some(&value) {
+        return Ok(());
+    }
+    let gate = LOAD_GATE.lock().unwrap_or_else(|error| error.into_inner());
+    store
+        .check_available()
+        .map_err(|error| NativeError::message(error.to_string()))?;
+    let Some(existing) = find_live_entry(&store) else {
+        return Err(NativeError::WouldBlock);
+    };
+    let doc = existing
+        .document
+        .as_ref()
+        .map_err(|error| NativeError::message(StorageError::Corrupt(error.clone()).to_string()))?;
+    if doc.entries.get(key) == Some(&value) {
+        return Ok(());
+    }
+    let mut updated = (**doc).clone();
+    updated.entries.insert(key.to_owned(), value);
+    mark_dirty_in_cache_locked(&gate, &store, existing.stamp, updated);
     Ok(())
 }
 
@@ -423,6 +624,40 @@ pub(crate) fn write_int(id: &str, value: i64) -> Result<(), StorageError> {
 /// One integer holds 64 flags. Replaying a page does not enqueue another write.
 pub(crate) fn reading_progress(section: &str, index: u32, complete: bool) -> Result<bool, StorageError> {
     reading_progress_in(backend(), section, index, complete)
+}
+
+/// Coalesced/deferred reading-progress commit for live dialogue advancement.
+/// Updates the authoritative in-RAM profile bitset immediately and marks the
+/// profile dirty so rapid page advances share one debounced/boundary disk flush.
+pub(crate) fn mark_reading_progress_deferred(section: &str, index: u32) -> Result<bool, StorageError> {
+    let store = backend();
+    let index = index.checked_sub(1).ok_or(StorageError::InvalidKey)?;
+    let id = format!("hiraku/read/{section}/{}", index / 64);
+    let mask = 1_i64 << (index % 64);
+    let fast_cache = load_cached_or_warm(&store)?;
+    let fast_doc = fast_cache
+        .document
+        .as_ref()
+        .map_err(|error| StorageError::Corrupt(error.clone()))?;
+    if decode_int(fast_doc.entries.get(&id).cloned())? & mask != 0 {
+        return Ok(true);
+    }
+    let gate = LOAD_GATE.lock().unwrap_or_else(|error| error.into_inner());
+    let cache = load_under_gate(&gate, &store)?;
+    let doc = cache
+        .document
+        .as_ref()
+        .map_err(|error| StorageError::Corrupt(error.clone()))?;
+    let bits = decode_int(doc.entries.get(&id).cloned())?;
+    if bits & mask != 0 {
+        return Ok(true);
+    }
+    let mut updated = (**doc).clone();
+    updated
+        .entries
+        .insert(id, scalar_record(&Value::Int(bits | mask))?);
+    mark_dirty_in_cache_locked(&gate, &cache.store, cache.stamp, updated);
+    Ok(false)
 }
 
 fn reading_progress_in(store: PlatformStorage, section: &str, index: u32, complete: bool) -> Result<bool, StorageError> {
@@ -864,5 +1099,156 @@ mod tests {
 
         let _ = futures_lite::future::block_on(store.wait_for_durability());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn fast_forward_burst_coalesces_reading_progress_and_profile_writes_and_flushes_durably() {
+        const CHILD: &str = "HIRAKU_PROFILE_COALESCE_BURST_CHILD";
+        let test_name = format!(
+            "{}::fast_forward_burst_coalesces_reading_progress_and_profile_writes_and_flushes_durably",
+            module_path!().split_once("::").unwrap().1
+        );
+        if std::env::var(CHILD).ok().as_deref() != Some(test_name.as_str()) {
+            let root = std::env::temp_dir()
+                .join(format!("hiraku-profile-burst-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&root).unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &test_name, "--nocapture", "--test-threads=1"])
+                .current_dir(&root)
+                .env(CHILD, &test_name)
+                .status()
+                .unwrap();
+            let _ = std::fs::remove_dir_all(&root);
+            assert!(status.success(), "coalesced burst subprocess failed");
+            return;
+        }
+
+        use bevy::prelude::*;
+        use std::time::Duration;
+
+        crate::storage::runtime::initialize_runtime_storage_for_namespace("burst-test");
+        warm().expect("warm profile cache");
+        assert!(crate::storage::storage_ready());
+
+        let mut app = App::new();
+        app.init_resource::<Time>()
+            .init_resource::<crate::scene::DialogueState>()
+            .add_message::<bevy::window::RequestRedraw>()
+            .add_systems(Update, crate::storage::runtime::poll_runtime_storage);
+
+        // Hold Ctrl fast-forward and burst 200 unread lines + 100 unique profile writes
+        // + 50 duplicate no-op profile writes across multiple frames.
+        app.world_mut()
+            .resource_mut::<crate::scene::DialogueState>()
+            .fast_forward_held = true;
+        let flushes_before = disk_flush_count_for_test();
+        let symbols = SymbolManifest::default();
+
+        for i in 1..=200_u32 {
+            let was_read = mark_reading_progress_deferred("b101", i).expect("deferred read");
+            assert!(!was_read);
+        }
+        for i in 0..100_u32 {
+            let key = format!("atri/source/cg_{i:03}");
+            try_write_object_cached(&key, &Value::Bool(true), &symbols)
+                .expect("warm RAM fast-path must not return WouldBlock");
+        }
+        let seq_after_unique = mutation_seq();
+        for i in 0..50_u32 {
+            let key = format!("atri/source/cg_{i:03}");
+            try_write_object_cached(&key, &Value::Bool(true), &symbols)
+                .expect("no-op repeat must return Ok immediately");
+        }
+        assert_eq!(
+            mutation_seq(),
+            seq_after_unique,
+            "no-op profile.write must not bump mutation_seq"
+        );
+
+        // Advance >1s while Ctrl fast-forward is still held: debounce must stay paused.
+        for _ in 0..5 {
+            app.world_mut()
+                .resource_mut::<Time>()
+                .advance_by(Duration::from_millis(250));
+            app.update();
+            assert!(crate::storage::storage_ready());
+        }
+        assert_eq!(
+            disk_flush_count_for_test(),
+            flushes_before,
+            "300 mutations during held Ctrl fast-forward must trigger 0 intermediate sync_all flushes"
+        );
+        assert!(is_dirty());
+
+        // Release Ctrl fast-forward: next poll flushes all 300 mutations in 1 coalesced write.
+        app.world_mut()
+            .resource_mut::<crate::scene::DialogueState>()
+            .fast_forward_held = false;
+        app.world_mut()
+            .resource_mut::<Time>()
+            .advance_by(Duration::from_millis(16));
+        app.update();
+
+        assert_eq!(
+            disk_flush_count_for_test(),
+            flushes_before + 1,
+            "releasing Ctrl fast-forward must flush all 300 mutations in exactly 1 coalesced write"
+        );
+        assert!(!is_dirty());
+        assert!(
+            crate::storage::storage_ready(),
+            "background profile flush must not freeze live storage_ready()"
+        );
+
+        futures_lite::future::block_on(hiraku_storage::wait_for_durability())
+            .expect("coalesced profile flush durable");
+
+        // Clear RAM cache and reload strictly from disk to prove 100% durability.
+        clear_cache();
+        for i in 1..=200_u32 {
+            assert!(
+                reading_progress("b101", i, false).expect("read bit from disk"),
+                "reading progress line #{i} must survive disk reload"
+            );
+        }
+        for i in 0..100_u32 {
+            let key = format!("atri/source/cg_{i:03}");
+            assert_eq!(
+                read_object(&key, &symbols).expect("read cg key from disk"),
+                Some(Value::Bool(true)),
+                "profile key `{key}` must survive disk reload"
+            );
+        }
+
+        // Verify no-op write on clean cache leaves dirty == false and flushes == 0.
+        let flushes_clean = disk_flush_count_for_test();
+        try_write_object_cached("atri/source/cg_000", &Value::Bool(true), &symbols)
+            .expect("no-op write");
+        assert!(!is_dirty());
+        assert_eq!(disk_flush_count_for_test(), flushes_clean);
+
+        // Verify debounce flush after 350ms when not fast-forwarding.
+        try_write_object_cached("debounced_key", &Value::Int(77), &symbols)
+            .expect("debounced RAM write");
+        assert!(is_dirty());
+        app.world_mut()
+            .resource_mut::<Time>()
+            .advance_by(Duration::from_millis(100));
+        app.update();
+        assert!(is_dirty(), "first frame observes new mutation_seq and starts debounce");
+        app.world_mut()
+            .resource_mut::<Time>()
+            .advance_by(Duration::from_millis(400));
+        app.update();
+        assert!(!is_dirty(), "debounce window >=350ms must flush dirty profile");
+        assert_eq!(disk_flush_count_for_test(), flushes_clean + 1);
+        futures_lite::future::block_on(hiraku_storage::wait_for_durability())
+            .expect("debounced write durable");
+        clear_cache();
+        assert_eq!(
+            read_object("debounced_key", &symbols).unwrap(),
+            Some(Value::Int(77))
+        );
     }
 }

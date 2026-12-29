@@ -1023,7 +1023,7 @@ pub(super) fn finish_dialogue_advance(
     clear_on_advance: bool,
 ) {
     if let Some((section, index)) = scene.as_deref().and_then(|s| s.0.reading_identity.as_ref()) {
-        if let Err(error) = crate::storage::profile::reading_progress(section, *index, true) {
+        if let Err(error) = crate::storage::profile::mark_reading_progress_deferred(section, *index) {
             warn!("failed to record reading progress for `{section}` #{index}: {error}");
         }
     }
@@ -1040,6 +1040,245 @@ pub(super) fn finish_dialogue_advance(
         if let Some(story) = runtime.as_deref_mut().and_then(|r| r.story_mut()) {
             story.clear_dialogue_buffer();
         }
+    }
+}
+
+/// Up to 5 extra lines after the frame's primary advance (6 lines/frame max).
+const CTRL_FAST_FORWARD_MAX_EXTRA_LINES: usize = 5;
+#[cfg(not(target_arch = "wasm32"))]
+const CTRL_FAST_FORWARD_FRAME_BUDGET: std::time::Duration = std::time::Duration::from_millis(4);
+
+fn can_step_extra_fast_forward_line(world: &mut World) -> bool {
+    if !crate::storage::storage_ready() {
+        return false;
+    }
+    if world
+        .get_resource::<crate::runtime_control::ExitDrain>()
+        .is_some_and(|exit| exit.is_pending())
+    {
+        return false;
+    }
+    if world
+        .get_resource::<crate::dependencies::ScriptDependencies>()
+        .is_some_and(|deps| deps.loading)
+    {
+        return false;
+    }
+    if world
+        .get_resource::<crate::stage_inspect::HostPauseState>()
+        .is_some_and(|pause| pause.paused)
+    {
+        return false;
+    }
+    if world
+        .get_resource::<Time<super::clock::SceneClock>>()
+        .is_some_and(|clock| clock.context().paused)
+    {
+        return false;
+    }
+    if world
+        .get_resource::<crate::runtime_control::HostSeekTarget>()
+        .is_some_and(|seek| seek.current.is_some())
+    {
+        return false;
+    }
+    if world
+        .get_resource::<crate::input::HirakuTextFocus>()
+        .is_some_and(|focus| focus.0.is_some())
+    {
+        return false;
+    }
+    if world
+        .get_resource::<super::SceneChoiceState>()
+        .is_some_and(|choice| choice.waiting.is_some())
+    {
+        return false;
+    }
+    if world
+        .get_resource::<super::ScreenUiState>()
+        .is_some_and(|screens| screens.has_modal() || screens.interface_hidden)
+    {
+        return false;
+    }
+    if world
+        .get_resource::<super::PendingScriptCommands>()
+        .is_none_or(|pending| !pending.is_settled())
+    {
+        return false;
+    }
+    if world
+        .get_resource::<super::DialogueHistoryState>()
+        .is_some_and(|history| history.seek.forward.is_some())
+    {
+        return false;
+    }
+    let Some(pacing) = world.get_resource::<super::playback::FastForward>() else {
+        return false;
+    };
+    if !pacing.active || pacing.capturing_world || pacing.duration_scale != 0.0 {
+        return false;
+    }
+    let Some(dialogue) = world.get_resource::<DialogueState>() else {
+        return false;
+    };
+    if !dialogue.fast_forward_held {
+        return false;
+    }
+    let Some(waiting_request) = dialogue.waiting.as_ref().and_then(|wait| wait.request) else {
+        return false;
+    };
+    let Some(scene) = world.get_resource::<SceneSharedState>() else {
+        return false;
+    };
+    if !scene.0.input_mode.enabled
+        || !scene.0.input_mode.permissions.advance
+        || !scene.0.input_mode.permissions.fast_forward
+        || scene.0.exit_crossfade_pending
+    {
+        return false;
+    }
+    let policy = world
+        .get_resource::<UserSettings>()
+        .map(|settings| settings.reading)
+        .unwrap_or_default();
+    if !policy.skip_unread
+        && !policy.force_skip_unread
+        && scene.0.reading.is_some_and(|page| !page.previously_read)
+    {
+        return false;
+    }
+    let Some(runtime) = world.get_resource::<ScriptRuntimeState>() else {
+        return false;
+    };
+    if runtime.restore_pending
+        || runtime.is_failed()
+        || runtime.needs_failure_cleanup()
+        || runtime.entry_capture_pending()
+        || runtime.composition.active()
+        || runtime.pending_request() != Some(waiting_request)
+    {
+        return false;
+    }
+    if world
+        .get_resource::<super::PendingMovieWaits>()
+        .is_some_and(|movies| movies.is_waiting(runtime))
+    {
+        return false;
+    }
+    let Some(story) = runtime.story() else {
+        return false;
+    };
+    if story.navigation_pending()
+        || story.has_pending_native_io()
+        || story.awaits_choice(waiting_request)
+        || !story.at_snapshot_boundary()
+    {
+        return false;
+    }
+    let mut save_captures = world.query_filtered::<(), With<super::save_preview::PendingSlotMutation>>();
+    if save_captures.iter(world).next().is_some() {
+        return false;
+    }
+    true
+}
+
+fn advance_dialogue_for_fast_forward(
+    mut commands: Commands,
+    mut dialogue_state: ResMut<DialogueState>,
+    mut animations: ResMut<AnimationState>,
+    mut dialogue_chars: Query<&mut DialogueCharSpan>,
+    mut scene: Option<ResMut<SceneSharedState>>,
+    mut runtime: Option<ResMut<ScriptRuntimeState>>,
+    preferences: Res<UserSettings>,
+    printer_settings: Option<Res<crate::vfs::settings::PrinterSettings>>,
+    mut voices: Option<ResMut<VoiceState>>,
+) -> bool {
+    reveal_all_dialogue_chars(&mut dialogue_state, &mut dialogue_chars);
+    dialogue_state.auto_elapsed = 0.0;
+    dialogue_state.auto_waiting_voice = false;
+    let mut accepted = Vec::new();
+    dialogue_state.release_reveal_waits(None, |message| accepted.push(message));
+    let kept = dialogue_state.keep_on_advance;
+    let advanced = if let Some(waiting) = dialogue_state.waiting.take() {
+        dialogue_state.speech.stop();
+        if let Some(animation_id) = waiting.animation_id {
+            animations.completed.insert(animation_id);
+        }
+        if let Some(request) = waiting.request {
+            accepted.push(ScriptResponseMessage {
+                request,
+                response: ScriptResponse::Continue,
+            });
+        }
+        true
+    } else {
+        false
+    };
+    if let Some(runtime) = runtime.as_deref_mut() {
+        for message in accepted {
+            runtime.accept_response(message);
+        }
+    }
+    if advanced {
+        let clear_on_advance = printer_settings
+            .as_deref()
+            .is_some_and(|settings| settings.clear_on_advance);
+        finish_dialogue_advance(
+            &mut commands,
+            &mut dialogue_state,
+            scene.as_deref_mut(),
+            runtime.as_deref_mut(),
+            clear_on_advance,
+        );
+        if !kept
+            && cut_page_voice(&preferences, dialogue_state.auto_enabled)
+            && let Some(voices) = voices.as_deref_mut()
+        {
+            super::audio_runtime::finish_all_voices(&mut commands, &mut animations, voices);
+        }
+    }
+    advanced
+}
+
+/// During held Ctrl fast-forward (`delay == 0.0`), step up to a bounded number
+/// of additional dialogue lines within the same frame before UI recomposition
+/// and rendering, capturing rollback checkpoints for every intermediate line
+/// and stopping immediately at any choice, modal, movie, unread gate, or wait.
+pub(crate) fn fast_forward_extra_lines_in_frame(world: &mut World) {
+    #[cfg(not(target_arch = "wasm32"))]
+    let start = std::time::Instant::now();
+    let mut stepped_any = false;
+    for _ in 0..CTRL_FAST_FORWARD_MAX_EXTRA_LINES {
+        #[cfg(not(target_arch = "wasm32"))]
+        if start.elapsed() >= CTRL_FAST_FORWARD_FRAME_BUDGET {
+            break;
+        }
+        if !can_step_extra_fast_forward_line(world) {
+            break;
+        }
+        // Snapshot the current settled line before advancing past it so every
+        // intermediate line preserves its exact rollback checkpoint & history.
+        let _ = world.run_system_cached(super::poll_pending_character_shows);
+        let _ = world.run_system_cached(super::sync_scene_snapshot);
+        let _ = world.run_system_cached(super::story_loops::capture);
+        let _ = world.run_system_cached(crate::script::entry_baseline::capture_script_entry_baseline);
+        let _ = world.run_system_cached(super::history::capture_checkpoint);
+
+        let advanced = world
+            .run_system_cached(advance_dialogue_for_fast_forward)
+            .unwrap_or(false);
+        if !advanced {
+            break;
+        }
+        stepped_any = true;
+
+        let _ = world.run_system_cached(super::drive_story_runtime);
+        let _ = world.run_system_cached(super::process_script_commands);
+        let _ = world.run_system_cached(super::screen_ui::retire_unclaimed_handoff_screen_ui);
+        let _ = world.run_system_cached(super::apply_animation_cancellations);
+    }
+    if stepped_any {
+        world.write_message(bevy::window::RequestRedraw);
     }
 }
 
@@ -1647,5 +1886,312 @@ mod preference_tests {
                 "held fast-forward must advance every frame (failed on frame {req_id})"
             );
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn ctrl_fast_forward_advances_multiple_lines_per_frame_and_stops_at_choice_and_unread() {
+        const CHILD: &str = "HIRAKU_CTRL_FF_MULTILINE_CHILD";
+        let test_name = format!(
+            "{}::ctrl_fast_forward_advances_multiple_lines_per_frame_and_stops_at_choice_and_unread",
+            module_path!().split_once("::").unwrap().1
+        );
+        if std::env::var(CHILD).ok().as_deref() != Some(test_name.as_str()) {
+            let root = std::env::temp_dir()
+                .join(format!("hiraku-ctrl-ff-multi-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&root).unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &test_name, "--nocapture", "--test-threads=1"])
+                .current_dir(&root)
+                .env(CHILD, &test_name)
+                .status()
+                .unwrap();
+            let _ = std::fs::remove_dir_all(&root);
+            assert!(status.success(), "ctrl multi-line fast-forward subprocess failed");
+            return;
+        }
+
+        use crate::input::{HirakuAction, HirakuActionInput};
+        use crate::scene::playback::{FastForward, update_fast_forward};
+        use crate::scene::{
+            PendingAnimationCancels, PendingCharacterShows, PendingMovieWaits,
+            PendingScriptCommands, PendingWaits, StageState,
+        };
+        use crate::script::story::{StoryRuntime, compile_story_bytecode};
+        use std::time::Duration;
+
+        crate::storage::initialize_runtime_storage_for_namespace("ctrl-ff-multi");
+        crate::storage::profile::warm().expect("warm profile");
+
+        let build_app = |root: &std::path::Path, script_name: &str, source: &str, force_skip_unread: bool| {
+            std::fs::write(root.join("dialogue.hks"), r#"box { text(dialogue.text) }"#).unwrap();
+            std::fs::write(
+                root.join("choice.hks"),
+                r#"box { text("choice") }"#,
+            )
+            .unwrap();
+            let code = compile_story_bytecode(script_name, source).expect("compile story");
+            let mut runtime = ScriptRuntimeState::default();
+            runtime.ui_registry.insert("dialogue".into(), "dialogue.hks".into());
+            runtime.ui_registry.insert("choice".into(), "choice.hks".into());
+            runtime.start_story(StoryRuntime::new(code).expect("story runtime"));
+            runtime.current_script = Some(script_name.into());
+
+            let mut settings = UserSettings::default();
+            settings.reading.skip_unread = false;
+            settings.reading.force_skip_unread = force_skip_unread;
+            settings.reading.skip_time_scale = 0.0;
+
+            let mut app = App::new();
+            app.add_plugins((
+                MinimalPlugins,
+                bevy::asset::AssetPlugin::default(),
+                bevy::image::ImagePlugin::default(),
+            ))
+            .init_asset::<Mesh>()
+            .init_asset::<crate::render::character_part::AlphaMaskMaterial>()
+            .init_asset::<crate::render::character_part::MultiplyMaterial>()
+            .init_asset::<crate::render::world_sprite::WorldSpriteMaterial>()
+            .insert_resource(crate::HirakuCanvas {
+                image: Handle::default(),
+                size: UVec2::new(1920, 1080),
+            })
+            .init_resource::<crate::stage::runtime::StageRuntime>()
+            .init_resource::<Time>()
+            .init_resource::<Time<crate::scene::clock::SceneClock>>()
+            .init_resource::<crate::dependencies::ScriptDependencies>()
+            .insert_resource(runtime)
+            .init_resource::<PendingScriptCommands>()
+            .insert_resource(crate::vfs::VfsResource(std::sync::Arc::new(
+                crate::vfs::HdpVfs::new(root),
+            )))
+            .insert_resource(settings)
+            .init_resource::<crate::ui::UiModels>()
+            .init_resource::<SceneSharedState>()
+            .init_resource::<DialogueHistoryState>()
+            .init_resource::<DialogueState>()
+            .init_resource::<FastForward>()
+            .init_resource::<SceneChoiceState>()
+            .init_resource::<ScreenUiState>()
+            .init_resource::<crate::ui::OverlayUiState>()
+            .init_resource::<crate::scene::UiStyle>()
+            .insert_resource(crate::scene::UiFonts {
+                regular: Handle::default(),
+                _fonts: vec![],
+            })
+            .init_resource::<crate::scene::FrontendState>()
+            .init_resource::<AnimationState>()
+            .init_resource::<PendingAnimationCancels>()
+            .init_resource::<hiraku_video::VideoPlayer>()
+            .init_resource::<PendingMovieWaits>()
+            .init_resource::<crate::runtime_control::RuntimeControlStatus>()
+            .init_resource::<crate::runtime_control::RuntimeExitPolicy>()
+            .init_resource::<crate::scene::save_preview::SavePreview>()
+            .init_resource::<crate::character::CharacterCatalog>()
+            .init_resource::<crate::render::camera::CameraState>()
+            .init_resource::<crate::render::camera::CameraTweenState>()
+            .init_resource::<crate::render::camera::CameraShakeState>()
+            .init_resource::<VoiceState>()
+            .init_resource::<PendingCharacterShows>()
+            .init_resource::<PendingWaits>()
+            .init_resource::<StageState>()
+            .init_resource::<crate::input::HirakuTextFocus>()
+            .init_resource::<crate::texture::TextureCatalog>()
+            .init_resource::<crate::glossary::TermCatalog>()
+            .add_message::<HirakuActionInput>()
+            .add_message::<crate::input::HirakuPointerInput>()
+            .add_message::<crate::input::HirakuScrollInput>()
+            .add_message::<crate::input::HirakuTextInput>()
+            .add_message::<PointerClick>()
+            .add_message::<ScriptResponseMessage>()
+            .add_message::<bevy::window::RequestRedraw>()
+            .add_message::<bevy::app::AppExit>()
+            .add_message::<crate::runtime_control::RuntimeExitRequested>()
+            .add_systems(
+                PreUpdate,
+                (update_fast_forward, crate::scene::clock::advance).chain(),
+            )
+            .add_systems(
+                Update,
+                (
+                    advance_dialogue_on_input,
+                    crate::scene::poll_story_completions,
+                    crate::scene::drive_story_runtime,
+                    crate::scene::process_script_commands,
+                    crate::scene::apply_animation_cancellations,
+                    fast_forward_extra_lines_in_frame,
+                )
+                    .chain(),
+            )
+            .add_systems(
+                PostUpdate,
+                (
+                    crate::scene::sync_scene_snapshot,
+                    crate::scene::story_loops::capture,
+                    crate::script::entry_baseline::capture_script_entry_baseline,
+                    crate::scene::history::capture_checkpoint,
+                )
+                    .chain(),
+            );
+
+            // Pre-mount dialogue overlay so Say does not queue async UI preparation.
+            let printer_root = app
+                .world_mut()
+                .spawn((
+                    crate::scene::screen_ui::printer_visibility::PrinterUiRoot::default(),
+                    crate::scene::ui_keyframes::Opacity(1.0),
+                    Visibility::Inherited,
+                ))
+                .id();
+            app.world_mut()
+                .resource_mut::<crate::ui::OverlayUiState>()
+                .roots
+                .insert(
+                    crate::scene::screen_ui::printer_visibility::DIALOGUE_OVERLAY.into(),
+                    printer_root,
+                );
+            app.world_mut()
+                .resource_mut::<ScriptRuntimeState>()
+                .mounted_ui_overlays
+                .insert(
+                    crate::scene::screen_ui::printer_visibility::DIALOGUE_OVERLAY.into(),
+                    crate::state::MountedUiOverlay {
+                        component: "dialogue.hks".into(),
+                        arguments: Vec::new(),
+                    },
+                );
+            app
+        };
+
+        let root = std::env::current_dir().unwrap();
+
+        // Case A: 12 lines + choice + post-choice line with `force_skip_unread = true`.
+        let mut script_a = String::new();
+        for i in 1..=12 {
+            script_a.push_str(&format!("\"Alice\": \"Line {i}\"\n"));
+        }
+        script_a.push_str(
+            r#"
+            let pick = choice {
+                option("Left") {}
+                option("Right") {}
+            }
+            "Alice": "After choice"
+            "#,
+        );
+        let mut app_a = build_app(&root, "multi_choice.hks", &script_a, true);
+        // Frame 1: reach Line 1.
+        app_a.update();
+        assert_eq!(
+            app_a.world().resource::<DialogueHistoryState>().entries.len(),
+            1
+        );
+
+        // Hold Ctrl fast-forward and run 1 frame: must advance > 1 line in a single tick!
+        app_a
+            .world_mut()
+            .write_message(HirakuActionInput(HirakuAction::FastForwardHeld(true)));
+        app_a
+            .world_mut()
+            .resource_mut::<Time>()
+            .advance_by(Duration::from_millis(16));
+        app_a.update();
+
+        let entries_after_one_tick = app_a
+            .world()
+            .resource::<DialogueHistoryState>()
+            .entries
+            .len();
+        assert!(
+            entries_after_one_tick > 2,
+            "Ctrl fast-forward must advance multiple dialogue lines in a single frame (got {entries_after_one_tick} total entries)"
+        );
+        // Every intermediate skipped line must retain its rollback checkpoint!
+        {
+            let history = app_a.world().resource::<DialogueHistoryState>();
+            for (idx, record) in history.records.iter().enumerate() {
+                assert!(
+                    record.checkpoint.is_some(),
+                    "intermediate line #{idx} must preserve its rollback checkpoint"
+                );
+            }
+        }
+
+        // Pump remaining frames until choice UI is prepared and waiting.
+        for _ in 0..200 {
+            app_a
+                .world_mut()
+                .resource_mut::<Time>()
+                .advance_by(Duration::from_millis(16));
+            app_a.update();
+            if app_a.world().resource::<SceneChoiceState>().waiting.is_some()
+                || app_a
+                    .world()
+                    .resource::<ScriptRuntimeState>()
+                    .story()
+                    .is_some_and(|story| {
+                        app_a
+                            .world()
+                            .resource::<ScriptRuntimeState>()
+                            .pending_request()
+                            .is_some_and(|req| story.awaits_choice(req))
+                    })
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        // Must have stopped accurately at the choice after Line 12, never reaching "After choice".
+        let history_a = app_a.world().resource::<DialogueHistoryState>();
+        assert_eq!(history_a.entries.len(), 12);
+        assert_eq!(history_a.entries.last().unwrap().text, "Line 12");
+        assert!(
+            !history_a.entries.iter().any(|e| e.text == "After choice"),
+            "Ctrl fast-forward must never skip past a choice"
+        );
+        assert!(
+            app_a.world().resource::<ScriptRuntimeState>().pending_request().is_some_and(|req| {
+                app_a
+                    .world()
+                    .resource::<ScriptRuntimeState>()
+                    .story()
+                    .is_some_and(|story| story.awaits_choice(req))
+            }),
+            "story must be stopped cleanly on the choice boundary"
+        );
+        // Drop Case A's app (and any in-flight choice UI preparation lease) before starting Case B.
+        drop(app_a);
+        futures_lite::future::block_on(hiraku_storage::wait_for_durability())
+            .expect("case A storage settled");
+
+        // Case B: Unread gate when `!skip_unread && !force_skip_unread`.
+        let script_b = "\"Alice\": \"Unread 1\"\n\"Alice\": \"Unread 2\"\n\"Alice\": \"Unread 3\"\n";
+        let mut app_b = build_app(&root, "unread_gate.hks", script_b, false);
+        app_b.update();
+        assert_eq!(
+            app_b.world().resource::<DialogueHistoryState>().entries.len(),
+            1
+        );
+
+        app_b
+            .world_mut()
+            .write_message(HirakuActionInput(HirakuAction::FastForwardHeld(true)));
+        for _ in 0..5 {
+            app_b
+                .world_mut()
+                .resource_mut::<Time>()
+                .advance_by(Duration::from_millis(16));
+            app_b.update();
+        }
+        assert_eq!(
+            app_b.world().resource::<DialogueHistoryState>().entries.len(),
+            1,
+            "Ctrl fast-forward must stop at unread line 1 when forceSkipUnread is false"
+        );
+        assert!(
+            !app_b.world().resource::<DialogueState>().fast_forward_held,
+            "unread gate must clear fast_forward_held when forceSkipUnread is false"
+        );
     }
 }

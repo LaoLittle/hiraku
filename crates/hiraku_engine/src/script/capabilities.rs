@@ -1621,7 +1621,9 @@ mod profile_api {
     }
     #[hks(name = "write_any", replay = skip)]
     fn write_any(context: &mut StoryHostContext, key: String, value: Value) -> Result<(), NativeError> {
-        if !context.storage_blocking { return Err(NativeError::WouldBlock); }
+        if !context.storage_blocking {
+            return crate::storage::profile::try_write_object_cached(&key, &value, &context.symbols);
+        }
         crate::storage::profile::write_object(&key, &value, &context.symbols)
             .map_err(NativeError::message)
     }

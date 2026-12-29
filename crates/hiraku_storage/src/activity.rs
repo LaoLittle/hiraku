@@ -160,9 +160,11 @@ pub(crate) fn pending() -> bool {
 }
 
 pub async fn wait_for_durability() -> Result<(), StorageError> {
+    crate::run_pre_durability_flush()?;
     let epoch = CURRENT.load_full();
     loop {
         epoch.wait_idle().await?;
+        crate::run_pre_durability_flush()?;
         crate::platform::wait_for_durability().await?;
         epoch.check_current()?;
         if epoch.pending.load(Ordering::Acquire) == 0 {

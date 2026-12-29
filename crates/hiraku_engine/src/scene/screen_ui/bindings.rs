@@ -68,9 +68,10 @@ pub(crate) struct BuiltinUiModelInputs {
     localization_revision: u64,
     choice: Option<StoredValue>,
     choice_localization_revision: (u64, u64),
-    profile: Option<hiraku_storage::CacheStamp>,
+    profile: Option<(hiraku_storage::CacheStamp, u64)>,
     storage: Option<hiraku_storage::CacheStamp>,
     slot_view: Option<(hiraku_storage::CacheStamp, u64)>,
+    history_dirty: bool,
 }
 
 pub(crate) fn update_builtin_ui_models(
@@ -283,15 +284,53 @@ pub(crate) fn update_builtin_ui_models(
     }
 
     // History changes per utterance, not per frame or revealed character.
-    // Avoid cloning and joining the entire log while rendering an unchanged UI.
-    let seek = runtime.as_deref().map_or([false; 4], |runtime|
-        dialogue_history.seek.available(runtime, &scene.0, &user_settings));
+    // Skip rebuilding the history model entirely when no mounted screen
+    // observes `history`, and immediately refresh once one mounts.
+    let observes_history = compositions.iter().any(|composition| {
+        composition
+            .renderer
+            .document
+            .plan
+            .read_globals
+            .contains("history")
+            || composition
+                .renderer
+                .document
+                .plan
+                .structural_paths
+                .iter()
+                .any(|path| path == "history" || path.starts_with("history."))
+    });
     let localization_revision = models.localization.revision;
-    if previous.seek == seek && !dialogue_history.is_changed() && models.get("history").is_some()
-        && previous.localization_revision == localization_revision
-        && previous.scene_titles.as_ref().is_some_and(|titles| std::sync::Arc::ptr_eq(titles, &scene.0.scene_titles)) {
+    let scene_titles_unchanged = previous
+        .scene_titles
+        .as_ref()
+        .is_some_and(|titles| std::sync::Arc::ptr_eq(titles, &scene.0.scene_titles));
+    if !observes_history {
+        if dialogue_history.is_changed()
+            || previous.localization_revision != localization_revision
+            || !scene_titles_unchanged
+            || models.get("history").is_none()
+        {
+            previous.history_dirty = true;
+        }
         return;
     }
+    let seek = runtime.as_deref().map_or([false; 4], |runtime| {
+        dialogue_history
+            .seek
+            .available(runtime, &scene.0, &user_settings)
+    });
+    if !previous.history_dirty
+        && previous.seek == seek
+        && !dialogue_history.is_changed()
+        && models.get("history").is_some()
+        && previous.localization_revision == localization_revision
+        && scene_titles_unchanged
+    {
+        return;
+    }
+    previous.history_dirty = false;
     previous.seek = seek;
     previous.scene_titles = Some(scene.0.scene_titles.clone());
     previous.localization_revision = localization_revision;
@@ -1016,5 +1055,142 @@ mod tests {
         assert_eq!(secondary_revealed_characters(Some(&appended), 10, 50, 30), 40);
         // Completed or instant reveal exposes the entire secondary line.
         assert_eq!(secondary_revealed_characters(None, 0, 60, 0), 60);
+    }
+
+    #[test]
+    fn idle_history_model_skips_rebuild_until_history_screen_mounts() {
+        use super::*;
+        use crate::glossary::TermCatalog;
+        use crate::script::ui::{UiContext, evaluate_ui_component_named_with_args};
+        use crate::state::DialogueSnapshot;
+        use crate::texture::TextureCatalog;
+
+        let compile_composition = |source: &str| {
+            let context = UiContext::new(BTreeMap::from([
+                ("dialogue".into(), crate::scene::initial_dialogue_model(None)),
+                ("history".into(), crate::scene::initial_history_model(None)),
+            ]));
+            let screen = evaluate_ui_component_named_with_args(
+                "memory://history_idle.hks",
+                source,
+                context,
+                &TextureCatalog::default(),
+                &TermCatalog::default(),
+                &[StoredValue::Map(BTreeMap::new())],
+            )
+            .expect("compile test UI screen");
+            ScreenComposition {
+                renderer: screen
+                    .composition
+                    .expect("compiled screen carries composition"),
+                rendered: BTreeMap::new(),
+            }
+        };
+
+        let mut app = App::new();
+        app.init_resource::<Time>()
+            .init_resource::<SceneSharedState>()
+            .init_resource::<DialogueState>()
+            .init_resource::<DialogueHistoryState>()
+            .init_resource::<UserSettings>()
+            .init_resource::<UiModels>()
+            .add_message::<bevy::window::RequestRedraw>()
+            .add_systems(Update, update_builtin_ui_models);
+
+        // Mount a dialogue-only screen that does NOT observe `history`.
+        app.world_mut()
+            .spawn(compile_composition(r#"box { text(dialogue.text) }"#));
+
+        for i in 1..=5 {
+            app.world_mut()
+                .resource_mut::<DialogueHistoryState>()
+                .push(DialogueSnapshot {
+                    speaker: "Alice".into(),
+                    text: format!("Line {i}"),
+                    ..Default::default()
+                });
+            app.update();
+            assert!(
+                app.world().resource::<UiModels>().get("history").is_none(),
+                "history model must not be built while no mounted screen observes `history` (line {i})"
+            );
+        }
+
+        // Mount a screen observing `history`: `models["history"]` populates immediately.
+        let history_screen = app
+            .world_mut()
+            .spawn(compile_composition(r#"box { text(history.text) }"#))
+            .id();
+        app.update();
+
+        assert_eq!(
+            app.world()
+                .resource::<UiModels>()
+                .get("history.text")
+                .cloned(),
+            Some(StoredValue::String(
+                "Alice\nLine 1\n\nAlice\nLine 2\n\nAlice\nLine 3\n\nAlice\nLine 4\n\nAlice\nLine 5"
+                    .into()
+            ))
+        );
+
+        // While the history screen remains mounted, a new utterance refreshes `models["history"]`.
+        app.world_mut()
+            .resource_mut::<DialogueHistoryState>()
+            .push(DialogueSnapshot {
+                speaker: "Bob".into(),
+                text: "Line 6".into(),
+                ..Default::default()
+            });
+        app.update();
+        let updated_text = app
+            .world()
+            .resource::<UiModels>()
+            .get("history.text")
+            .and_then(|v| match v {
+                StoredValue::String(s) => Some(s.clone()),
+                _ => None,
+            })
+            .expect("updated history text");
+        assert!(updated_text.contains("Bob\nLine 6"));
+
+        // Unmount history screen -> subsequent utterances skip rebuilding `models["history"]` again.
+        app.world_mut().despawn(history_screen);
+        app.world_mut()
+            .resource_mut::<DialogueHistoryState>()
+            .push(DialogueSnapshot {
+                speaker: "Bob".into(),
+                text: "Line 7".into(),
+                ..Default::default()
+            });
+        app.update();
+        let frozen_text = app
+            .world()
+            .resource::<UiModels>()
+            .get("history.text")
+            .and_then(|v| match v {
+                StoredValue::String(s) => Some(s.clone()),
+                _ => None,
+            })
+            .expect("previously populated history text");
+        assert!(
+            !frozen_text.contains("Line 7"),
+            "history model must stop rebuilding after history screen unmounts"
+        );
+
+        // Remount history screen -> Line 7 appears immediately.
+        app.world_mut()
+            .spawn(compile_composition(r#"box { text(history.text) }"#));
+        app.update();
+        let refreshed_text = app
+            .world()
+            .resource::<UiModels>()
+            .get("history.text")
+            .and_then(|v| match v {
+                StoredValue::String(s) => Some(s.clone()),
+                _ => None,
+            })
+            .expect("refreshed history text");
+        assert!(refreshed_text.contains("Line 7"));
     }
 }
