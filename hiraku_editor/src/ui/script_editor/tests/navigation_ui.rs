@@ -119,7 +119,7 @@ use hiraku_lsp::{DocumentHighlightKind, DocumentKind, LanguageService, Severity}
 char(\"hero\").pose(\"smile\").at(.center)
 say(\"Hero\", \"Hello!\")
 let v = profile.read<Int>(\"cleared\")
-let ui = screen {}
+let ui = box {}
 panic(\"fatal\")
 ";
         svc.update_for_editor("scripts/test.hks", DocumentKind::Hks, Some("scripts.test"), src);
@@ -147,7 +147,7 @@ panic(\"fatal\")
         check(&mut svc, "pose", "fn pose(self, value: String)", "pose or expression");
         check(&mut svc, "say", "fn say(speaker: TextTemplate", "dialogue");
         check(&mut svc, "read", "fn read<T: Deserialize>", "profile storage");
-        check(&mut svc, "screen", "fn screen(content: () -> Unit)", "UI root");
+        check(&mut svc, "box", "fn box(content: () -> Unit)", "container");
         check(&mut svc, "panic", "fn panic(message: String)", "Aborts script execution");
     }
 
@@ -211,7 +211,7 @@ panic(\"fatal\")
             "hero.pose(\"smile\")\n",
             "say(\"Hero\", \"Hello\")\n",
             "let seen = profile.read<Int>(\"seen\")\n",
-            "let root = screen {}\n",
+            "let root = box {}\n",
             "scene.hideCharacters()\n",
             "story.goto(@entry)\n",
             "bg(\"forest\")\n",
@@ -219,7 +219,7 @@ panic(\"fatal\")
             "sfx(\"click\")\n",
             "voice(\"v01\")\n",
             "delay(1s)\n",
-            "choice(\"Pick\") { option(\"A\") {} }\n",
+            "choice() { option(\"A\") {} }\n",
             "par { seq {} }\n",
             "panic(\"halt\")\n",
         );
@@ -263,7 +263,7 @@ panic(\"fatal\")
         let dialogue_def = assert_builtin_def(&state, "hero.pose(\"smile\")", "pose", "builtin://dialogue.hks");
         assert_builtin_def(&state, "say(\"Hero\"", "say", "builtin://dialogue.hks");
         assert_builtin_def(&state, "profile.read<Int>", "read", "builtin://profile.hks");
-        assert_builtin_def(&state, "screen {}", "screen", "builtin://ui.hks");
+        assert_builtin_def(&state, "box {}", "box", "builtin://ui.hks");
         let scene_def = assert_builtin_def(&state, "scene.hideCharacters()", "hideCharacters", "builtin://scene.hks");
         assert_builtin_def(&state, "story.goto(@entry)", "goto", "builtin://story.hks");
         assert_builtin_def(&state, "bg(\"forest\")", "bg", "builtin://scene.hks");
@@ -271,7 +271,7 @@ panic(\"fatal\")
         assert_builtin_def(&state, "sfx(\"click\")", "sfx", "builtin://audio.hks");
         assert_builtin_def(&state, "voice(\"v01\")", "voice", "builtin://audio.hks");
         assert_builtin_def(&state, "delay(1s)", "delay", "builtin://story.hks");
-        assert_builtin_def(&state, "choice(\"Pick\")", "choice", "builtin://story.hks");
+        assert_builtin_def(&state, "choice() { option", "choice", "builtin://story.hks");
         assert_builtin_def(&state, "option(\"A\")", "option", "builtin://story.hks");
         assert_builtin_def(&state, "par { seq {} }", "par", "builtin://story.hks");
         assert_builtin_def(&state, "par { seq {} }", "seq", "builtin://story.hks");

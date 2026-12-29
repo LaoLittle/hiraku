@@ -39,7 +39,7 @@ fn compile_schema_defaults() {
         ("SceneFadeBuilder", "scene.hideCharacters()"),
         ("SceneTimedBuilder", "scene.shake(8, 8, 50ms)"),
         ("SfxBuilder", "sfx(\"click\")"),
-        ("UiMountBuilder", "let h = ui.mount(@ui.hud.view)"),
+        ("UiMountBuilder", "let h = ui.mount(@ui.hud.view, ())"),
         ("VoiceBuilder", "voice(\"v001\")"),
     ];
     let mut errors = Vec::new();

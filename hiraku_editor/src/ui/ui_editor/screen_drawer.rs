@@ -7,8 +7,8 @@ use super::inspector::{init_seeded_input, spawn_section_title};
 use super::state::{UiEditorState, apply_ui_source_edit};
 use crate::model::EditorProject;
 use crate::model::ui_document::{
-    add_helper_function, add_module_import, add_module_state_var, remove_entry_param,
-    remove_outline_span, set_entry_close_callback, upsert_entry_param,
+    add_helper_function, add_module_import, add_module_state_var, parse_modal_record_props_fields,
+    remove_entry_param, remove_outline_span, set_entry_close_callback, upsert_entry_param,
 };
 use crate::theme::colors;
 use crate::ui::widgets::{
@@ -327,11 +327,33 @@ pub(super) fn spawn_screen_outline_drawer(
             }
         });
 
-        // Existing params (excluding `close`, which has its own picker above)
-        for p in entry.params.iter().filter(|p| p.name != "close") {
-            let txt = match &p.ty_raw {
-                Some(t) => format!("{}: {t}", p.name),
-                None => p.name.clone(),
+        // Existing params (or modal `P` prop fields inside `Modal<P, R>`).
+        let is_modal_entry = entry.close_return_type.is_some();
+        let display_params: Vec<(String, String)> = if is_modal_entry {
+            match entry.modal_props_type.as_deref().map(str::trim) {
+                None | Some("") | Some("Unit") | Some("()") => Vec::new(),
+                Some(raw_p) => {
+                    if let Some(fields) = parse_modal_record_props_fields(raw_p) {
+                        fields
+                    } else {
+                        vec![("props".to_string(), raw_p.to_string())]
+                    }
+                }
+            }
+        } else {
+            entry
+                .params
+                .iter()
+                .filter(|p| p.name != "modal" && p.name != "close")
+                .map(|p| (p.name.clone(), p.ty_raw.clone().unwrap_or_default()))
+                .collect()
+        };
+
+        for (pname, pty) in display_params {
+            let txt = if pty.is_empty() {
+                pname.clone()
+            } else {
+                format!("{pname}: {pty}")
             };
             let row = commands
                 .spawn_scene(bsn! {
@@ -354,7 +376,7 @@ pub(super) fn spawn_screen_outline_drawer(
                             padding: UiRect::axes(px(4), px(1)),
                             border_radius: BorderRadius::all(px(2)),
                         }
-                        RemoveEntryParamBtn({p.name.clone()})
+                        RemoveEntryParamBtn({pname})
                         EntityCursor::System(SystemCursorIcon::Pointer)
                         on(on_remove_entry_param_press)
                         Children [
@@ -369,14 +391,14 @@ pub(super) fn spawn_screen_outline_drawer(
             commands.entity(card).add_child(row);
         }
 
-        // Add param row
+        // Add param / modal prop row
         let add_param_row = spawn_compact_two_draft_add_row(
             commands,
             UiDraftField::ParamName,
             state.draft_param_name.clone(),
             UiDraftField::ParamType,
             state.draft_param_type.clone(),
-            "+ Param",
+            if is_modal_entry { "+ Prop" } else { "+ Param" },
         );
         commands
             .entity(add_param_row.1)

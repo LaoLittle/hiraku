@@ -1,12 +1,13 @@
 global fn view() -> UiNode {
-    canvas {
+    box {
         column {
             text(dialogue.speaker).fontSize(24).color(0.45, 0.78, 1.0, 1.0)
                 .visible(dialogue.speaker != "")
-            text(dialogue.text).reveal(dialogue.revealedCharacters)
+            text(dialogue.text).fillWidth().reveal(dialogue.revealedCharacters)
                 .fontSize(26).color(0.95, 0.96, 0.98, 1.0)
-        }.at(.rel(6, 66)).size(.rel(88, 28))
+        }.width(.pct(88)).minSize(height: 180)
             .padding(20).gap(10).surface(0.10, 0.11, 0.13, 0.94)
+            .place(.bottomCenter)
             .visible(dialogue.visible)
-    }
+    }.paddingBottom(24).safeArea()
 }

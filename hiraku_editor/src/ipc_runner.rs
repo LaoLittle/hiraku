@@ -2765,13 +2765,13 @@ mod tests {
         .unwrap();
         std::fs::write(
             proj_a.join("ui/title.hks"),
-            "global fn main(close: Fn(String) -> Unit) -> UiNode {\n\
-                 canvas {\n\
-                     image(\"images/red_bg\").at(.rel(0, 0)).size(.rel(100, 100))\n\
+            "global fn main(modal: Modal<Unit, String>) -> UiNode {\n\
+                 box {\n\
+                     image(\"images/red_bg\").fill()\n\
                      button { text(\"Start\").fontSize(18).color(1.0, 1.0, 1.0, 1.0) }\n\
-                         .at(.rel(5, 5))\n\
-                         .size(.abs(80, 28))\n\
-                         .onClick { close(\"start\"); () }\n\
+                         .position(.pct(5), .pct(5))\n\
+                         .size(80, 28)\n\
+                         .onClick { modal.close(\"start\"); () }\n\
                  }\n\
              }\n",
         )
@@ -2784,7 +2784,7 @@ mod tests {
              scene.picture(\"bg\", \"images/red_bg\").at(.rel(50, 50)).size(320, 180).layer(1).tint(255, 255, 255, 255).time(0ms)\n\
              scene.waitPictureReady(\"bg\").await()\n\
              scene.revealComposition().time(500ms).await()\n\
-             let _choice = ui.open(@ui.title.main)\n",
+             let _choice = ui.open(@ui.title.main, ())\n",
         )
         .unwrap();
 

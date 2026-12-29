@@ -62,7 +62,6 @@ fn format_const_default(val: &ConstValue) -> String {
                 v.to_string()
             }
         }
-        ConstValue::Percent(f) => format!("{}%", f.get()),
         ConstValue::Duration(d) => format!("{}ms", d.as_nanos() / 1_000_000),
         ConstValue::String(s) => format!("{s:?}"),
         ConstValue::EnumUnit(v) => {
@@ -93,7 +92,6 @@ pub(super) fn format_script_type(ty: &ScriptType, syms: &SymbolManifest) -> Stri
         ScriptType::Int => "Int".into(),
         ScriptType::UInt => "UInt".into(),
         ScriptType::Float => "Float".into(),
-        ScriptType::Percent => "Percent".into(),
         ScriptType::Duration => "Duration".into(),
         ScriptType::String => "String".into(),
         ScriptType::TextTemplate => "TextTemplate".into(),
@@ -261,7 +259,7 @@ fn format_catalog_signature(name: &str, sig: &SignatureSpec, trailing_block: boo
 
 pub(super) fn build_host_builtin_sources() -> Vec<BuiltinLibraryFile> {
     let mut seen: BTreeSet<String> = BTreeSet::new();
-    let mut out = Vec::new();
+    let mut explicit = Vec::new();
     for is_ui in [false, true] {
         let api = script_api(is_ui);
         for src in api.sources {
@@ -271,11 +269,24 @@ pub(super) fn build_host_builtin_sources() -> Vec<BuiltinLibraryFile> {
                 builtin_uri_for_name(&src.path)
             };
             if seen.insert(uri.clone()) {
-                out.push(BuiltinLibraryFile::new(uri, src.namespace, src.source));
+                explicit.push(BuiltinLibraryFile::new(uri, src.namespace, src.source));
             }
         }
     }
-    out
+    // Synthesize virtual builtin modules now and ensure `builtin://story.hks` precedes
+    // `builtin://roles.hks` so unqualified global `choice { ... }` resolves to `story.hks`
+    // while qualified `roles.choice` resolves to `roles.hks`.
+    let host_syms = build_host_completion_symbols();
+    let mut all = hiraku_lsp::synthesize_builtin_files(&host_syms, &explicit);
+    if let (Some(roles_pos), Some(story_pos)) = (
+        all.iter().position(|f| f.uri == "builtin://roles.hks"),
+        all.iter().position(|f| f.uri == "builtin://story.hks"),
+    ) && roles_pos < story_pos
+    {
+        let story_file = all.remove(story_pos);
+        all.insert(roles_pos, story_file);
+    }
+    all
 }
 
 pub(super) fn build_host_completion_symbols() -> Vec<CompletionSymbol> {

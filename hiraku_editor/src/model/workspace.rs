@@ -818,12 +818,12 @@ pub fn scaffold_new_project_at(
     // 4. Starter scripts (`startup.hks` + `scripts/entry.hks`) & default UI screens
     fs::write(
         assets_dir.join("startup.hks"),
-        "// Startup entry script.\nui.set(.dialogue, @ui.dialogue.view)\nui.set(.choice, @ui.choice.view)\nstory.goto(@scripts.entry)\n",
+        "// Startup entry script.\nui.set(roles.dialogue, @ui.dialogue.view)\nui.set(roles.choice, @ui.choice.view)\nstory.goto(@scripts.entry)\n",
     )
     .map_err(|e| format!("Failed writing startup.hks: {e}"))?;
 
     let entry_body = format!(
-        "// Opening scene for {clean_name}.\n\"Narrator\": \"Welcome to {escaped_name}!\"\n\"Narrator\": \"Edit this script in the left Command List or double-click nodes in the Story Graph.\"\n\nchoice(\"What happens next?\") {{\n    option(\"Begin Adventure\") {{\n        \"Narrator\": \"Your story begins here.\"\n    }}\n    option(\"Replay Opening\") {{\n        story.goto(@entry)\n    }}\n}}\n"
+        "// Opening scene for {clean_name}.\n\"Narrator\": \"Welcome to {escaped_name}!\"\n\"Narrator\": \"Edit this script in the left Command List or double-click nodes in the Story Graph.\"\n\nchoice {{\n    prompt(\"What happens next?\")\n    option(\"Begin Adventure\") {{\n        \"Narrator\": \"Your story begins here.\"\n    }}\n    option(\"Replay Opening\") {{\n        story.goto(@entry)\n    }}\n}}\n"
     );
     fs::write(scripts_dir.join("entry.hks"), entry_body)
         .map_err(|e| format!("Failed writing scripts/entry.hks: {e}"))?;
@@ -1226,18 +1226,21 @@ fn default_dialogue_ui_hks(canvas_size: (u32, u32)) -> String {
     let body_size = (36.0 * scale).round() as u32;
     let pad = (30.0 * scale).round() as u32;
     let gap = (14.0 * scale).round() as u32;
+    let min_h = (220.0 * scale).round() as u32;
+    let bottom_pad = (36.0 * scale).round() as u32;
     format!(
         "global fn view() -> UiNode {{\n\
-             canvas {{\n\
+             box {{\n\
                  column {{\n\
                      text(dialogue.speaker).fontSize({speaker_size}).color(0.55, 0.80, 1.0, 1.0)\n\
                          .visible(dialogue.speaker != \"\")\n\
-                     text(dialogue.text).reveal(dialogue.revealedCharacters)\n\
+                     text(dialogue.text).fillWidth().reveal(dialogue.revealedCharacters)\n\
                          .fontSize({body_size}).color(0.96, 0.97, 0.99, 1.0)\n\
-                 }}.at(.rel(6, 68)).size(.rel(88, 27))\n\
+                 }}.width(.pct(88)).minSize(height: {min_h})\n\
                      .padding({pad}).gap({gap}).surface(0.08, 0.09, 0.12, 0.92)\n\
+                     .place(.bottomCenter)\n\
                      .visible(dialogue.visible)\n\
-             }}\n\
+             }}.paddingBottom({bottom_pad}).safeArea()\n\
          }}\n"
     )
 }
@@ -1246,13 +1249,15 @@ fn default_choice_ui_hks(canvas_size: (u32, u32)) -> String {
     let scale = (canvas_size.1.max(720) as f32 / 1080.0).clamp(0.67, 2.0);
     let prompt_size = (36.0 * scale).round() as u32;
     let option_size = (30.0 * scale).round() as u32;
-    let btn_w = (720.0 * scale).round() as u32;
+    let max_w = (720.0 * scale).round() as u32;
     let btn_h = (72.0 * scale).round() as u32;
+    let pad_x = (24.0 * scale).round() as u32;
+    let pad_y = (14.0 * scale).round() as u32;
     let gap = (18.0 * scale).round() as u32;
     let outer_gap = (28.0 * scale).round() as u32;
     format!(
         "global fn view() -> UiNode {{\n\
-             canvas {{\n\
+             box {{\n\
                  column {{\n\
                      if choice.prompt != \"\" {{\n\
                          text(choice.prompt)\n\
@@ -1261,11 +1266,11 @@ fn default_choice_ui_hks(canvas_size: (u32, u32)) -> String {
                      }}\n\
                      choiceOptions {{ index: Int, label: String ->\n\
                          button(index) {{ text(label).fontSize({option_size}).color(0.96, 0.97, 0.99, 1.0) }}\n\
-                             .size(.abs({btn_w}, {btn_h}))\n\
+                             .fillWidth().minSize(height: {btn_h}).paddingXY({pad_x}, {pad_y})\n\
                              .surface(0.14, 0.16, 0.21, 0.95)\n\
-                     }}.gap({gap}).centered()\n\
-                 }}.gap({outer_gap}).size(.rel(100, 100)).centered()\n\
-             }}.overlay(0, 0, 0, 0.48)\n\
+                     }}.fillWidth().gap({gap})\n\
+                 }}.width(.pct(80)).maxSize(width: {max_w}).align(.center).gap({outer_gap}).place(.center)\n\
+             }}.surface(0, 0, 0, 0.48).safeArea()\n\
          }}\n"
     )
 }
@@ -1402,7 +1407,7 @@ mod tests {
     fn choice_scaffolds_and_templates_explicitly_center_choice_options() {
         let scaffold = default_choice_ui_hks((1920, 1080));
         assert!(
-            scaffold.contains("}.gap(18).centered()"),
+            scaffold.contains(".align(.center)") && scaffold.contains(".place(.center)"),
             "default_choice_ui_hks should center choiceOptions:\n{scaffold}"
         );
         let template = crate::model::ui_document::ui_screen_template(
@@ -1410,7 +1415,7 @@ mod tests {
             (1920, 1080),
         );
         assert!(
-            template.contains("}.gap(20).centered()"),
+            template.contains(".align(.center)") && template.contains(".place(.center)"),
             "UiScreenTemplate::Choice should center choiceOptions:\n{template}"
         );
     }

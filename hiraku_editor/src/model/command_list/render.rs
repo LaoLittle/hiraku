@@ -632,15 +632,91 @@ pub fn render_command_replacement(
                 s
             }
         },
-        CommandFields::Choice { prompt } => {
+        CommandFields::Choice {
+            prompt,
+            prompt_is_expr,
+            prompt_span,
+            has_dynamic_prompt_branch,
+        } => {
             let old = &source[item.span.clone()];
-            let body = find_top_level_open_brace(old)
-                .map(|pos| &old[pos..])
-                .unwrap_or("{}");
-            if prompt.trim().is_empty() {
-                format!("choice {body}")
+            let brace_pos = find_top_level_open_brace(old).unwrap_or(old.len());
+            let body = old.get(brace_pos..).unwrap_or("{}");
+            let trimmed_prompt = prompt.trim();
+            let rendered_prompt = if trimmed_prompt.is_empty() {
+                None
+            } else if *prompt_is_expr {
+                Some(format!("prompt({trimmed_prompt})"))
             } else {
-                format!("choice(\"{}\") {body}", escape_hks_string(prompt.trim()))
+                Some(format!(
+                    "prompt(\"{}\")",
+                    escape_hks_string(trimmed_prompt)
+                ))
+            };
+
+            if let Some(ps) = prompt_span
+                && ps.start >= item.span.start + brace_pos
+                && ps.end <= item.span.end
+            {
+                let rel_start = ps.start - (item.span.start + brace_pos);
+                let rel_end = ps.end - (item.span.start + brace_pos);
+                let next_body = if let Some(stmt_text) = rendered_prompt {
+                    format!("{}{}{}", &body[..rel_start], stmt_text, &body[rel_end..])
+                } else {
+                    // Remove the prompt statement cleanly (dropping its whole line when standalone).
+                    let line_start = body[..rel_start].rfind('\n').map_or(0, |i| i + 1);
+                    let line_end = body[rel_end..]
+                        .find('\n')
+                        .map_or(body.len(), |i| rel_end + i + 1);
+                    if body[line_start..rel_start].trim().is_empty()
+                        && body[rel_end..line_end].trim().is_empty()
+                    {
+                        format!("{}{}", &body[..line_start], &body[line_end..])
+                    } else {
+                        format!("{}{}", &body[..rel_start], &body[rel_end..])
+                    }
+                };
+                format!("choice {next_body}")
+            } else if *has_dynamic_prompt_branch && rendered_prompt.is_none() {
+                format!("choice {body}")
+            } else if let Some(stmt_text) = rendered_prompt {
+                if let Some(inner) = body.strip_prefix('{') {
+                    let choice_line_start = source[..item.span.start]
+                        .rfind('\n')
+                        .map_or(0, |i| i + 1);
+                    let base_indent: String = source[choice_line_start..item.span.start]
+                        .chars()
+                        .take_while(|c| *c == ' ' || *c == '\t')
+                        .collect();
+                    let inner_indent = inner
+                        .lines()
+                        .find(|l| !l.trim().is_empty() && l.trim() != "}")
+                        .map(|l| {
+                            l.chars()
+                                .take_while(|c| *c == ' ' || *c == '\t')
+                                .collect::<String>()
+                        })
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| format!("{base_indent}    "));
+                    if inner.starts_with('\n') || inner.starts_with("\r\n") {
+                        let nl_len = if inner.starts_with("\r\n") { 2 } else { 1 };
+                        let nl = &inner[..nl_len];
+                        format!(
+                            "choice {{{nl}{inner_indent}{stmt_text}{nl}{}",
+                            &inner[nl_len..]
+                        )
+                    } else {
+                        let trimmed_inner = inner.trim();
+                        if trimmed_inner == "}" {
+                            format!("choice {{\n{inner_indent}{stmt_text}\n{base_indent}}}")
+                        } else {
+                            format!("choice {{ {stmt_text}; {inner}")
+                        }
+                    }
+                } else {
+                    format!("choice {{\n    {stmt_text}\n}}")
+                }
+            } else {
+                format!("choice {body}")
             }
         }
         CommandFields::ChoiceOption {

@@ -160,8 +160,9 @@ const HKS_CODE_SNIPPETS: &[(&str, &str, &str, usize)] = &[
     ("storage.load", "storage.load(\"\")", "Load checkpoint from slot", 2),
     ("storage.delete", "storage.delete(\"\")", "Delete save slot", 2),
     ("storage.exists", "storage.exists(\"\")", "Check whether save slot exists", 2),
-    ("ui.open", "ui.open(@)", "Open UI modal screen or role", 1),
-    ("ui.set", "ui.set(.dialogue, @)", "Bind UI screen to built-in role", 1),
+    ("ui.open", "ui.open(@, ())", "Open UI modal screen with props", 5),
+    ("ui.openRole", "ui.openRole(roles.settings, ())", "Open built-in UI role modal", 0),
+    ("ui.set", "ui.set(roles.dialogue, @)", "Bind UI screen to built-in role", 1),
     ("bg", "bg(\"\")", "Set background texture", 2),
     ("cg", "cg(\"\")", "Set CG texture", 2),
     ("scene.clearPictures", "scene.clearPictures()", "Clear active pictures", 0),
@@ -184,14 +185,17 @@ const HKS_CODE_SNIPPETS: &[(&str, &str, &str, usize)] = &[
 ];
 
 const UI_ROLE_SYMBOLS: &[(&str, &str)] = &[
-    (".dialogue", "Built-in dialogue UI role"),
-    (".choice", "Built-in choice UI role"),
-    (".title", "Built-in title screen UI role"),
-    (".menu", "Built-in pause menu UI role"),
-    (".save", "Built-in save screen UI role"),
-    (".load", "Built-in load screen UI role"),
-    (".history", "Built-in backlog UI role"),
-    (".settings", "Built-in settings UI role"),
+    ("roles.dialogue", "Built-in dialogue UI role"),
+    ("roles.choice", "Built-in choice UI role"),
+    ("roles.title", "Built-in title screen UI role"),
+    ("roles.menu", "Built-in pause menu UI role"),
+    ("roles.save", "Built-in save screen UI role"),
+    ("roles.load", "Built-in load screen UI role"),
+    ("roles.history", "Built-in backlog UI role"),
+    ("roles.settings", "Built-in settings UI role"),
+    ("roles.gallery", "Built-in gallery UI role"),
+    ("roles.loading", "Built-in loading UI role"),
+    ("roles.book", "Built-in book UI role"),
 ];
 
 fn resolve_authoring_index<'a>(
@@ -516,33 +520,39 @@ fn compute_ui_target_arg_suggestions(
         return Vec::new();
     };
     let head = prefix[..open_paren].trim_end();
-    let is_ui_open = head.ends_with("ui.open");
-    let is_ui_set = head.ends_with("ui.set");
-    if !is_ui_open && !is_ui_set {
+    let is_role_call =
+        head.ends_with("ui.openRole") || head.ends_with("ui.set") || head.ends_with("ui.withRole");
+    let is_direct_open = head.ends_with("ui.open");
+    if !is_role_call && !is_direct_open {
         return Vec::new();
     }
     let inside = prefix[open_paren + 1..].trim_start();
     if inside.contains(',') || inside.starts_with('@') {
         return Vec::new();
     }
-    if !inside.is_empty() && !inside.starts_with('.') {
-        return Vec::new();
-    }
+
     let replace_chars = inside.chars().count();
     let lower = inside.to_ascii_lowercase();
     let mut out = Vec::new();
-    for &(role, detail) in UI_ROLE_SYMBOLS {
-        if (lower.is_empty() || role.starts_with(&lower)) && role != inside {
-            out.push(CompletionSuggestion {
-                label: role.to_string(),
-                insert_text: role.to_string(),
-                detail: detail.to_string(),
-                caret_back_chars: 0,
-                replace_chars,
-            });
+
+    if is_role_call {
+        for &(role, detail) in UI_ROLE_SYMBOLS {
+            let role_lower = role.to_ascii_lowercase();
+            let short = role_lower.strip_prefix("roles.").unwrap_or(&role_lower);
+            let matches = lower.is_empty()
+                || role_lower.starts_with(&lower)
+                || short.starts_with(&lower);
+            if matches && role != inside {
+                out.push(CompletionSuggestion {
+                    label: role.to_string(),
+                    insert_text: role.to_string(),
+                    detail: detail.to_string(),
+                    caret_back_chars: 0,
+                    replace_chars,
+                });
+            }
         }
-    }
-    if is_ui_open && inside.is_empty() {
+    } else if is_direct_open && inside.is_empty() {
         let active = project.active_tab.as_deref().unwrap_or("startup.hks");
         for screen in index.ui_screens.values() {
             let mod_ref = EditorProject::format_relative_script_target(active, &screen.path);
@@ -559,7 +569,7 @@ fn compute_ui_target_arg_suggestions(
             });
         }
     }
-    out.truncate(10);
+    out.truncate(12);
     out
 }
 
@@ -1224,8 +1234,9 @@ mod tests {
         for &(label, insert, _, caret_back) in HKS_CODE_SNIPPETS {
             let source = match label {
                 "story.goto" | "story.call" => insert.replace("(@)", "(@root.route)"),
-                "ui.open" => insert.replace("(@)", "(@ui.title.view)"),
-                "ui.set" => insert.replace("(.dialogue, @)", "(.dialogue, @ui.dialogue.view)"),
+                "ui.open" => insert.replace("(@, ())", "(@ui.title.view, ())"),
+                "ui.openRole" => insert.to_string(),
+                "ui.set" => insert.replace("(roles.dialogue, @)", "(roles.dialogue, @ui.dialogue.view)"),
                 "if" | "while" => insert.replace("()", "(true)"),
                 "@root." => "let x = @root.route\n".to_string(),
                 "global" => "global var flag = false\n".to_string(),
@@ -1311,7 +1322,7 @@ mod tests {
         assert!(all.iter().any(|s| s.label == "@scripts.entry"));
         assert!(all.iter().any(|s| s.label == "@ui.dialogue.view"));
 
-        let filtered = compute_at_module_suggestions("ui.set(.dialogue, @ui.d", &project);
+        let filtered = compute_at_module_suggestions("ui.set(roles.dialogue, @ui.d", &project);
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].label, "@ui.dialogue.view");
         assert_eq!(filtered[0].replace_chars, 5);
@@ -1328,7 +1339,7 @@ mod tests {
             crate::model::project::ScriptDocument::from_source_lazy(
                 "startup.hks".into(),
                 "global var routeTrust: Int = 3\n\
-                 ui.set(.settings, @ui.settings.view)\n\
+                 ui.set(roles.settings, @ui.settings.view)\n\
                  profile.write(\"gallery/cg_01\", true)\n\
                  storage.setSuspendSlot(\"continue_main\")\n"
                     .into(),
@@ -1351,8 +1362,8 @@ mod tests {
             crate::model::project::ScriptDocument::from_source_lazy(
                 "ui/settings.hks".into(),
                 "global var askExitPref: Bool = true\n\
-                 global fn view(close: Fn() -> Unit) -> UiNode {\n\
-                     canvas {\n\
+                 global fn view(modal: Modal<Unit, Unit>) -> UiNode {\n\
+                     box {\n\
                          button { text(\"Save\") }.onClick { profile.write(\"prefs/ask_exit\", false); storage.save(\"quick_ui\") }\n\
                      }\n\
                  }\n"
@@ -1398,8 +1409,9 @@ mod tests {
         assert!(slot_hits.iter().any(|s| s.label == "continue_main"));
         assert!(slot_hits.iter().any(|s| s.label == "quick_ui"));
 
-        // 3. `ui.open(.` offers built-in UI role symbols, and `@ui.settings` carries bound `.settings` role!
-        let role_code = "ui.open(.s";
+        // 3. `ui.openRole(roles.s` / `ui.set(roles.s` offer 0.5.0 typed `roles.*` symbols;
+        //    `ui.open(` offers direct UI components ONLY (never legacy `.settings` role symbols).
+        let role_code = "ui.openRole(roles.s";
         let role_hits = compute_suggestions(
             AutocompleteContext::HksCode,
             role_code,
@@ -1408,8 +1420,26 @@ mod tests {
             &[],
             &[],
         );
-        assert!(role_hits.iter().any(|s| s.label == ".save"));
-        assert!(role_hits.iter().any(|s| s.label == ".settings"));
+        assert!(role_hits.iter().any(|s| s.label == "roles.save"));
+        assert!(role_hits.iter().any(|s| s.label == "roles.settings"));
+        assert!(!role_hits.iter().any(|s| s.label == ".settings"));
+
+        let direct_open_hits = compute_suggestions(
+            AutocompleteContext::HksCode,
+            "ui.open(",
+            "ui.open(".len(),
+            &project,
+            &[],
+            &[],
+        );
+        assert!(
+            direct_open_hits.iter().any(|s| s.label == "@ui.settings.view"),
+            "expected direct UI component in `ui.open(`, got {direct_open_hits:?}"
+        );
+        assert!(
+            !direct_open_hits.iter().any(|s| s.label.starts_with('.') || s.label.starts_with("roles.")),
+            "ui.open( must not suggest role symbols: {direct_open_hits:?}"
+        );
 
         let at_code = "ui.open(@ui.s";
         let at_hits = compute_suggestions(
@@ -1423,7 +1453,7 @@ mod tests {
         assert!(
             at_hits
                 .iter()
-                .any(|s| s.label == "@ui.settings.view" && s.detail.contains(".settings")),
+                .any(|s| s.label == "@ui.settings.view" && s.detail.contains("settings")),
             "expected bound role in `@ui.settings.view` detail, got {at_hits:?}"
         );
 

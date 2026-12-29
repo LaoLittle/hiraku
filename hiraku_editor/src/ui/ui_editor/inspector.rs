@@ -385,10 +385,21 @@ pub(super) fn reconcile_right_inspector_in_world(world: &mut World, insp_ent: En
                 clear_entity_children(world, slots.block_modifiers_slot);
                 let block_slot = slots.block_modifiers_slot;
                 let node_clone = node.clone();
+                let modal_param = world
+                    .resource::<UiEditorState>()
+                    .model
+                    .outline
+                    .active_entry()
+                    .and_then(|e| e.modal_param_name.clone());
                 let mut cmd_queue = bevy::ecs::world::CommandQueue::default();
                 {
                     let mut commands = Commands::new(&mut cmd_queue, world);
-                    spawn_trailing_block_modifiers_section(&mut commands, block_slot, &node_clone);
+                    spawn_trailing_block_modifiers_section(
+                        &mut commands,
+                        block_slot,
+                        &node_clone,
+                        modal_param.as_deref(),
+                    );
                 }
                 cmd_queue.apply(world);
                 slots.block_modifiers_fp = want_btn_or_block_fp(want_block_fp);

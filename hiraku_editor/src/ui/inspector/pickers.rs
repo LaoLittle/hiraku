@@ -215,7 +215,7 @@ pub(super) fn default_expr_for_kind(
                 .map(|m| format!("\"{}\"", m.id))
                 .unwrap_or_else(|| "\"intro\"".to_string()),
             AssetHint::Stage => "\"room_3d\"".to_string(),
-            AssetHint::Script => "\"startup.hks\"".to_string(),
+            AssetHint::Script => "@root.route".to_string(),
             AssetHint::Effect => "\"bloom\"".to_string(),
             AssetHint::None => "\"\"".to_string(),
         },

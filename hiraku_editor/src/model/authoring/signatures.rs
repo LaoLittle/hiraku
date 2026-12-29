@@ -156,7 +156,7 @@ pub(super) fn presentation_from_schema(
             "Music, voices and sound effects",
             [248, 183, 123],
         ),
-        "ui" | "screen" | "canvas" | "row" | "column" | "scrollable" | "image" | "spacer"
+        "ui" | "box" | "row" | "column" | "grid" | "scroll" | "image" | "spacer"
         | "term" | "button" | "text" | "close" => (
             C::Ui,
             Icon::LayoutPanelTop,
@@ -512,19 +512,14 @@ pub(super) fn fallback_manifest_signature(
         return None;
     }
     let meta = manifest.authoring_metadata(id);
-    let variants = || std::iter::once(sig).chain(manifest.overloads(id).unwrap_or_default());
-    let required = variants()
-        .map(|s| {
-            s.parameters
-                .iter()
-                .rposition(|t| !matches!(t, ScriptType::Optional(_)))
-                .map_or(0, |i| i + 1)
-        })
-        .min()?;
-    let count = variants().map(|s| s.parameters.len()).max()?;
+    let required = sig
+        .parameters
+        .iter()
+        .rposition(|t| !matches!(t, ScriptType::Optional(_)))
+        .map_or(0, |i| i + 1);
+    let count = sig.parameters.len();
     let mut params = Vec::with_capacity(count);
-    for i in 0..count {
-        let ty = variants().find_map(|s| s.parameters.get(i))?;
+    for (i, ty) in sig.parameters.iter().enumerate() {
         let ty_ref = TypeRef(native_type(ty, manifest));
         let pmeta = meta.and_then(|m| m.parameters.get(i));
         let name = pmeta
@@ -550,8 +545,7 @@ pub(super) fn fallback_manifest_signature(
             ty: ty_ref,
             asset_hint: AssetHint::None,
             optional: i >= required,
-            nullable: variants()
-                .any(|s| matches!(s.parameters.get(i), Some(ScriptType::Optional(_)))),
+            nullable: matches!(ty, ScriptType::Optional(_)),
         });
     }
     Some(SignatureSpec {

@@ -1,5 +1,5 @@
 global fn view() -> UiNode {
-    canvas {
+    box {
         column {
             if choice.prompt != "" {
                 text(choice.prompt)
@@ -8,9 +8,11 @@ global fn view() -> UiNode {
             }
             choiceOptions { index: Int, label: String ->
                 button(index) { text(label).fontSize(24).color(0.95, 0.96, 0.98, 1.0) }
-                    .size(.abs(560, 56))
+                    .fillWidth()
+                    .minSize(height: 56)
+                    .paddingXY(20, 12)
                     .surface(0.15, 0.17, 0.21, 0.95)
-            }.gap(14)
-        }.gap(20).size(.rel(100, 100)).centered()
-    }.overlay(0, 0, 0, 0.45)
+            }.fillWidth().gap(14)
+        }.width(.pct(80)).maxSize(width: 560).align(.center).gap(20).place(.center)
+    }.surface(0, 0, 0, 0.45).safeArea()
 }

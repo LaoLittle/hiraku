@@ -24,12 +24,12 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use hiraku_schema::{
-    ArgProjection, CallableKey, ChannelProjection, ColorEncoding, DurationSyntax,
-    EmptyContainerPolicy, EnumSchema, EnumSchemaRef, ExpressionMode, FluentCardinality,
-    FluentModifierSchema, InvocationSchema, InvocationVariantSchema, NumericLiteral, ParamDecl,
-    ParamId, ParameterOmission as SchemaOmission, PluginSchemaBundle, ProjectedProperty,
-    PropertyLiteral, PropertySchema, PropertySubType, RecordSemantics, ScalarKind, SignatureKey,
-    StructFieldSchema, StructSchema, StructSchemaRef, ValueDomain,
+    ArgProjection, CallableKey, ChannelProjection, ColorEncoding, DimensionUnit, DimensionValue,
+    DurationSyntax, EmptyContainerPolicy, EnumSchema, EnumSchemaRef, ExpressionMode,
+    FluentCardinality, FluentModifierSchema, InvocationSchema, InvocationVariantSchema,
+    NumericLiteral, ParamDecl, ParamId, ParameterOmission as SchemaOmission, PluginSchemaBundle,
+    ProjectedProperty, PropertyLiteral, PropertySchema, PropertySubType, RecordSemantics,
+    ScalarKind, SignatureKey, StructFieldSchema, StructSchema, StructSchemaRef, ValueDomain,
 };
 use hiraku_script::{
     Argument, AuthoringFloat, Block, BoundCall, BoundSlot, CallParamSpec, CallShapeSignature,
@@ -1762,6 +1762,16 @@ fn property_literal_to_const_value(lit: &PropertyLiteral) -> ConstValue {
         PropertyLiteral::List(items) => {
             ConstValue::Tuple(items.iter().map(property_literal_to_const_value).collect())
         }
+        PropertyLiteral::Dimension(dim) => match dim {
+            DimensionValue::Px(v) => {
+                ConstValue::Float(AuthoringFloat::new(*v).unwrap_or(AuthoringFloat(0.0)))
+            }
+            DimensionValue::Fit => ConstValue::EnumUnit("fit".into()),
+            DimensionValue::Fill => ConstValue::EnumUnit("fill".into()),
+            DimensionValue::Pct(_) | DimensionValue::Vw(_) | DimensionValue::Vh(_) => {
+                ConstValue::Unit
+            }
+        },
         PropertyLiteral::Record(_) => ConstValue::Unit,
     }
 }
@@ -1850,15 +1860,43 @@ fn score_overload_match(
 fn expr_matches_domain_hint(expr: &Expr, domain: &ValueDomain) -> bool {
     match (&expr.kind, domain) {
         (ExprKind::Bool(_), ValueDomain::Bool) => true,
-        (ExprKind::Integer(_), ValueDomain::Int | ValueDomain::Float) => true,
-        (ExprKind::Number { .. } | ExprKind::Duration(_), ValueDomain::Float) => true,
-        (ExprKind::UnaryMinus(inner), ValueDomain::Int | ValueDomain::Float) => {
-            expr_matches_domain_hint(inner, domain)
+        (ExprKind::Integer(_), ValueDomain::Int | ValueDomain::Float | ValueDomain::Dimension) => {
+            true
         }
+        (ExprKind::Number { .. }, ValueDomain::Float | ValueDomain::Dimension) => true,
+        (ExprKind::Duration(_), ValueDomain::Float) => true,
+        (
+            ExprKind::UnaryMinus(inner),
+            ValueDomain::Int | ValueDomain::Float | ValueDomain::Dimension,
+        ) => expr_matches_domain_hint(inner, domain),
         (ExprKind::String { .. }, ValueDomain::String) => true,
         (ExprKind::Symbol(_), ValueDomain::Enum(_) | ValueDomain::Union { .. }) => true,
+        (ExprKind::Symbol(sym), ValueDomain::Dimension)
+            if matches!(sym.as_str(), "fit" | "fill") =>
+        {
+            true
+        }
+        (ExprKind::Member { object, name }, ValueDomain::Dimension)
+            if matches!(&object.kind, ExprKind::Ident(ty) if ty == "Length")
+                && matches!(name.as_str(), "fit" | "fill") =>
+        {
+            true
+        }
         (ExprKind::Call { callee, .. }, ValueDomain::Enum(_) | ValueDomain::Union { .. })
             if matches!(callee.kind, ExprKind::Symbol(_)) =>
+        {
+            true
+        }
+        (ExprKind::Call { callee, .. }, ValueDomain::Dimension)
+            if matches!(
+                &callee.kind,
+                ExprKind::Symbol(sym) if matches!(sym.as_str(), "px" | "pct" | "vw" | "vh")
+            ) || matches!(
+                &callee.kind,
+                ExprKind::Member { object, name }
+                    if matches!(&object.kind, ExprKind::Ident(ty) if ty == "Length")
+                        && matches!(name.as_str(), "px" | "pct" | "vw" | "vh")
+            ) =>
         {
             true
         }
@@ -6528,6 +6566,7 @@ fn seed_required_param_expr(
             let _ = dummy;
             Ok("(255, 255, 255, 255)".into())
         }
+        ValueDomain::Dimension => Ok("0".into()),
         ValueDomain::Union { .. } => Err(SessionError::InvalidWrite(format!(
             "cannot auto-seed required union parameter `{}` without suggested_value",
             p_decl.names.external_label
@@ -7043,12 +7082,25 @@ fn is_static_literal_expr(expr: &Expr) -> bool {
         ExprKind::StructLiteral(fields) | ExprKind::TypedStructLiteral { fields, .. } => {
             fields.iter().all(|f| is_static_literal_expr(&f.value))
         }
+        ExprKind::Member { object, name }
+            if matches!(&object.kind, ExprKind::Ident(ty) if ty == "Length")
+                && matches!(name.as_str(), "fit" | "fill") =>
+        {
+            true
+        }
         ExprKind::Call {
             callee,
             arguments,
             trailing_block: None,
             ..
-        } if matches!(callee.kind, ExprKind::Symbol(_)) => {
+        } if matches!(callee.kind, ExprKind::Symbol(_))
+            || matches!(
+                &callee.kind,
+                ExprKind::Member { object, name }
+                    if matches!(&object.kind, ExprKind::Ident(ty) if ty == "Length")
+                        && matches!(name.as_str(), "px" | "pct" | "vw" | "vh")
+            ) =>
+        {
             arguments.iter().all(|a| is_static_literal_expr(&a.value))
         }
         _ => false,
@@ -7079,39 +7131,68 @@ fn eval_static_numeric_expr(expr: &Expr) -> Option<NumericLiteral> {
     }
 }
 
+fn is_dimension_domain(domain: &ValueDomain) -> bool {
+    match domain {
+        ValueDomain::Dimension => true,
+        ValueDomain::Optional(inner) => is_dimension_domain(&inner.domain),
+        _ => false,
+    }
+}
+
 fn decode_static_literal_expr(
     expr: &Expr,
     property_schema: &PropertySchema,
     schemas: &[PluginSchemaBundle],
 ) -> Option<PropertyLiteral> {
+    let want_dimension = is_dimension_domain(&property_schema.domain);
     if let Some(num) = eval_static_numeric_expr(expr) {
-        // Normalize HKS `%` percent literals or durations transparently.
+        if want_dimension {
+            return (!matches!(num, NumericLiteral::DurationMs(_)))
+                .then(|| PropertyLiteral::Dimension(DimensionValue::px(num.to_lossy_f64())));
+        }
         return Some(PropertyLiteral::Number(num));
     }
     match &expr.kind {
         ExprKind::Null => Some(PropertyLiteral::Null),
         ExprKind::Bool(b) => Some(PropertyLiteral::Bool(*b)),
         ExprKind::String { .. } => extract_constant_hks_string(expr).map(PropertyLiteral::String),
-        ExprKind::Symbol(name) => Some(PropertyLiteral::Enum {
-            type_name: None,
-            variant: name.clone(),
-            payload: Vec::new(),
-        }),
-        // Qualified unit enum `Easing.quadOut` when domain is `ValueDomain::Enum`!
+        ExprKind::Symbol(name) => {
+            if want_dimension {
+                let unit = DimensionUnit::from_variant_name(name)?;
+                return unit
+                    .is_keyword()
+                    .then(|| PropertyLiteral::Dimension(DimensionValue::from_unit(unit, 0.0)));
+            }
+            Some(PropertyLiteral::Enum {
+                type_name: None,
+                variant: name.clone(),
+                payload: Vec::new(),
+            })
+        }
+        // Qualified unit enum `Easing.quadOut` or `Length.fit` / `Length.fill`!
         ExprKind::Member { object, name }
-            if matches!(property_schema.domain, ValueDomain::Enum(_))
+            if (matches!(property_schema.domain, ValueDomain::Enum(_)) || want_dimension)
                 && matches!(object.kind, ExprKind::Ident(_)) =>
         {
             let ExprKind::Ident(ty_name) = &object.kind else {
                 return None;
             };
+            if want_dimension {
+                if ty_name != "Length" {
+                    return None;
+                }
+                let unit = DimensionUnit::from_variant_name(name)?;
+                return unit
+                    .is_keyword()
+                    .then(|| PropertyLiteral::Dimension(DimensionValue::from_unit(unit, 0.0)));
+            }
             Some(PropertyLiteral::Enum {
                 type_name: Some(ty_name.clone()),
                 variant: name.clone(),
                 payload: Vec::new(),
             })
         }
-        // Payload enum constructor `.abs(120, 340)` or `UiOffset.abs(120, 340)`!
+        // Payload enum constructor `.pct(80)` / `Length.vw(50)` or `.abs(120, 340)`!
         ExprKind::Call {
             callee,
             arguments,
@@ -7124,7 +7205,7 @@ fn decode_static_literal_expr(
                     if matches!(
                         property_schema.domain,
                         ValueDomain::Enum(_) | ValueDomain::Union { .. }
-                    ) =>
+                    ) || want_dimension =>
                 {
                     let ExprKind::Ident(t) = &object.kind else {
                         return None;
@@ -7138,11 +7219,16 @@ fn decode_static_literal_expr(
             for arg in arguments {
                 payload.push(decode_static_literal_expr(&arg.value, &dummy, schemas)?);
             }
-            Some(PropertyLiteral::Enum {
+            let enum_lit = PropertyLiteral::Enum {
                 type_name: ty_name,
                 variant: variant_name,
                 payload,
-            })
+            };
+            if want_dimension {
+                DimensionValue::from_property_literal(&enum_lit).map(PropertyLiteral::Dimension)
+            } else {
+                Some(enum_lit)
+            }
         }
         ExprKind::Tuple(items) | ExprKind::List(items) => {
             if matches!(
@@ -7256,6 +7342,7 @@ fn format_hks_literal(
     match lit {
         PropertyLiteral::Null => "null".into(),
         PropertyLiteral::Bool(b) => b.to_string(),
+        PropertyLiteral::Dimension(dim) => dim.to_hks_preserving_raw(existing_raw),
         PropertyLiteral::Number(num) => {
             // Preserve `0.5s` vs `300ms` unit preference when editing an existing duration literal!
             if let NumericLiteral::DurationMs(ms) = num

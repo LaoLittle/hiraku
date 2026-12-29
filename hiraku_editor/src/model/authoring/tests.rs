@@ -44,7 +44,7 @@ fn domains_filter_private_and_removed_names() {
             domain == Story
         );
         assert_eq!(catalog.is_engine_symbol(domain, "char"), domain == Story);
-        assert_eq!(catalog.is_engine_symbol(domain, "screen"), domain == Ui);
+        assert_eq!(catalog.is_engine_symbol(domain, "box"), domain == Ui);
         for name in [
             "storage.peekSlot",
             "storage.details",

@@ -2794,3 +2794,334 @@ fn p1_04_detached_color_and_picker_overlays_are_dismissed_and_rejected_on_tier5_
     assert!(!doc_a_after.dirty);
     assert_eq!(doc_a_after.undo_stack.len(), MAX_DOCUMENT_UNDO_ENTRIES);
 }
+
+#[test]
+fn single_row_dimension_drawer_respects_constraints_raw_spelling_optional_and_fx_revert() {
+    use hiraku_petals::{
+        DimensionInputState, PetalsDimensionParts, PetalsDimensionUnit, ScalarInputConfig,
+        set_dimension_unit,
+    };
+    use hiraku_schema::{DimensionConstraints, DimensionValue};
+
+    let (mut app, root) = setup_app();
+    let registry = app.world().resource::<PropertyDrawerRegistry>().clone();
+    let schemas = SchemaCatalog::default();
+
+    let size_schema = PropertySchema::dimension_size("width");
+    let bounds_schema = PropertySchema::dimension_bounds("minWidth");
+    let pos_schema = PropertySchema::dimension_position("x");
+    let mut opt_size_schema = PropertySchema::new(
+        "height",
+        ValueDomain::Optional(Box::new(PropertySchema::dimension_size("height"))),
+    );
+    opt_size_schema.subtype = PropertySubType::Dimension(DimensionConstraints::size());
+
+    // 1. Registry routes all Dimension & Optional<Dimension> schemas to Tier 2 Dimension Drawer.
+    let size_snap = literal_snapshot(PropertyLiteral::dim_pct(80.0), Some(".pct(80.0)"));
+    assert_eq!(
+        registry.resolve(&size_schema, &size_snap, &schemas),
+        DrawerTier::Tier2Semantic(SemanticDrawerKind::Dimension {
+            constraints: DimensionConstraints::size(),
+            optional: false,
+        })
+    );
+    assert_eq!(
+        registry.resolve(
+            &bounds_schema,
+            &literal_snapshot(PropertyLiteral::dim_px(120.0), Some("120")),
+            &schemas
+        ),
+        DrawerTier::Tier2Semantic(SemanticDrawerKind::Dimension {
+            constraints: DimensionConstraints::bounds(),
+            optional: false,
+        })
+    );
+    assert_eq!(
+        registry.resolve(
+            &pos_schema,
+            &literal_snapshot(PropertyLiteral::dim_px(-16.0), Some("-16")),
+            &schemas
+        ),
+        DrawerTier::Tier2Semantic(SemanticDrawerKind::Dimension {
+            constraints: DimensionConstraints::position(),
+            optional: false,
+        })
+    );
+    let mut omitted_snap = literal_snapshot(PropertyLiteral::Null, None);
+    omitted_snap.presence = Presence::Absent;
+    assert_eq!(
+        registry.resolve(&opt_size_schema, &omitted_snap, &schemas),
+        DrawerTier::Tier2Semantic(SemanticDrawerKind::Dimension {
+            constraints: DimensionConstraints::size(),
+            optional: true,
+        })
+    );
+
+    // 2. Mount all four rows in one form and verify constraints, raw display text, and Optional distinction.
+    let mk_addr = |name: &str| {
+        PropertyAddress::new(
+            DocumentId::new("ui/dim_test.hks"),
+            TargetId::hks_invocation(CallableKey::global(ScriptDomain::Ui, "box"), 0..10),
+            PropertyPath::modifier(name),
+        )
+    };
+    let addr_w = mk_addr("width");
+    let addr_min = mk_addr("minWidth");
+    let addr_x = mk_addr("x");
+    let addr_opt_h = mk_addr("height");
+
+    let form = UniversalFormSpec {
+        form_generation: 1,
+        sections: vec![UniversalSectionSpec::flat(
+            "layout",
+            vec![
+                UniversalRowSpec::new(addr_w.clone(), size_schema, size_snap),
+                UniversalRowSpec::new(
+                    addr_min.clone(),
+                    bounds_schema,
+                    literal_snapshot(PropertyLiteral::dim_px(120.0), Some(".px(120.0)")),
+                ),
+                UniversalRowSpec::new(
+                    addr_x.clone(),
+                    pos_schema,
+                    literal_snapshot(PropertyLiteral::dim_px(-16.0), Some("-16")),
+                ),
+                UniversalRowSpec::new(addr_opt_h.clone(), opt_size_schema, omitted_snap),
+            ],
+        )],
+        schemas,
+    };
+    mount_or_reconcile_universal_form(app.world_mut(), root, form);
+    app.world_mut().flush();
+
+    let find_dim_in_row = |world: &World, addr: &PropertyAddress| -> Entity {
+        let form_state = world.get::<UniversalFormState>(root).unwrap();
+        let row = form_state.rows[addr];
+        collect_descendants(world, row)
+            .into_iter()
+            .find(|&e| world.get::<PetalsDimensionParts>(e).is_some())
+            .expect("mounted PetalsDimensionInput")
+    };
+
+    let dim_w = find_dim_in_row(app.world(), &addr_w);
+    let dim_min = find_dim_in_row(app.world(), &addr_min);
+    let dim_x = find_dim_in_row(app.world(), &addr_x);
+    let dim_opt_h = find_dim_in_row(app.world(), &addr_opt_h);
+
+    // Check raw display text preservation & unit constraints!
+    {
+        let w = app.world();
+        let parts_w = *w.get::<PetalsDimensionParts>(dim_w).unwrap();
+        let state_w = w.get::<DimensionInputState>(dim_w).unwrap();
+        let cfg_w = w.get::<ScalarInputConfig>(parts_w.scalar.root).unwrap();
+        assert_eq!(state_w.unit, PetalsDimensionUnit::Pct);
+        assert_eq!(state_w.allowed_units.len(), 6);
+        assert_eq!(cfg_w.raw_display_text.as_deref(), Some("80.0"));
+        assert_eq!(cfg_w.hard_min, Some(0.0));
+
+        let parts_min = *w.get::<PetalsDimensionParts>(dim_min).unwrap();
+        let state_min = w.get::<DimensionInputState>(dim_min).unwrap();
+        let cfg_min = w.get::<ScalarInputConfig>(parts_min.scalar.root).unwrap();
+        assert_eq!(state_min.allowed_units, PetalsDimensionUnit::NUMERIC_ONLY);
+        assert_eq!(cfg_min.raw_display_text.as_deref(), Some("120.0"));
+        assert_eq!(cfg_min.hard_min, Some(0.0));
+
+        let parts_x = *w.get::<PetalsDimensionParts>(dim_x).unwrap();
+        let state_x = w.get::<DimensionInputState>(dim_x).unwrap();
+        let cfg_x = w.get::<ScalarInputConfig>(parts_x.scalar.root).unwrap();
+        assert_eq!(state_x.allowed_units, PetalsDimensionUnit::NUMERIC_ONLY);
+        assert_eq!(cfg_x.hard_min, None, ".position must allow negative values");
+
+        // Omitted `Optional<Dimension>` is unassigned (`assigned: false`, distinct from explicit `.fit`!).
+        let parts_opt = *w.get::<PetalsDimensionParts>(dim_opt_h).unwrap();
+        let state_opt = w.get::<DimensionInputState>(dim_opt_h).unwrap();
+        let cfg_opt = w.get::<ScalarInputConfig>(parts_opt.scalar.root).unwrap();
+        assert!(!cfg_opt.assigned);
+        assert_eq!(state_opt.unit, PetalsDimensionUnit::Px);
+    }
+
+    // 3. Switching `width` to `.fit` collapses scalar field and emits `PropertyLiteral::Dimension(DimensionValue::Fit)`!
+    assert!(set_dimension_unit(
+        app.world_mut(),
+        dim_w,
+        PetalsDimensionUnit::Fit
+    ));
+    app.world_mut().flush();
+    {
+        let parts_w = *app.world().get::<PetalsDimensionParts>(dim_w).unwrap();
+        assert_eq!(
+            app.world().get::<Node>(parts_w.scalar.root).unwrap().display,
+            Display::None,
+            "scalar field must collapse when unit is .fit"
+        );
+        let edits = &app.world().resource::<RecordedEdits>().0;
+        assert!(
+            edits.iter().any(|e| {
+                e.address == addr_w
+                    && e.action
+                        == UniversalPropertyAction::Write(LeafWrite::SetLiteral(
+                            PropertyLiteral::Dimension(DimensionValue::Fit),
+                        ))
+                    && e.committed
+            }),
+            "expected DimensionValue::Fit commit, got {edits:?}"
+        );
+    }
+
+    // 4. Attempting to switch `minWidth` (bounds) to `.fit` is rejected by allowed_units!
+    assert!(!set_dimension_unit(
+        app.world_mut(),
+        dim_min,
+        PetalsDimensionUnit::Fit
+    ));
+
+    // 5. Switching `width` back to `Vw` restores remembered numeric `80.0`!
+    assert!(set_dimension_unit(
+        app.world_mut(),
+        dim_w,
+        PetalsDimensionUnit::Vw
+    ));
+    app.world_mut().flush();
+    {
+        let edits = &app.world().resource::<RecordedEdits>().0;
+        assert!(
+            edits.iter().any(|e| {
+                e.address == addr_w
+                    && e.action
+                        == UniversalPropertyAction::Write(LeafWrite::SetLiteral(
+                            PropertyLiteral::Dimension(DimensionValue::Vw(80.0)),
+                        ))
+                    && e.committed
+            }),
+            "expected DimensionValue::Vw(80.0) restoring last numeric value, got {edits:?}"
+        );
+    }
+}
+
+#[test]
+fn p2_9_external_driven_literal_switch_preserves_active_focused_edit_until_blur() {
+    let (mut app, root) = setup_app();
+    let schemas = test_schema_catalog();
+    let addr = test_address("label");
+
+    let driven_snap = PropertySnapshot {
+        value: ReadValue::Driven {
+            expr_source: "heroName".into(),
+            mode: ExpressionMode::ReactiveGetter,
+            inferred_type_ok: true,
+        },
+        presence: Presence::Explicit,
+        override_state: OverrideState::ExplicitOverride {
+            revert: RevertSemantics::RemoveFluentModifier {
+                method: "label".into(),
+            },
+        },
+        capabilities: PropertyCapabilities {
+            can_write: true,
+            can_revert: true,
+            allow_driver: true,
+            expression_modes: vec![ExpressionMode::ReactiveGetter],
+            ..Default::default()
+        },
+        diagnostics: vec![],
+        anchor: None,
+    };
+
+    let form_driven = |gen_num: u64| UniversalFormSpec {
+        form_generation: gen_num,
+        sections: vec![UniversalSectionSpec::flat(
+            "main",
+            vec![UniversalRowSpec::new(
+                addr.clone(),
+                PropertySchema::new("label", ValueDomain::String),
+                driven_snap.clone(),
+            )],
+        )],
+        schemas: schemas.clone(),
+    };
+    let form_literal = |gen_num: u64, val: &str| UniversalFormSpec {
+        form_generation: gen_num,
+        sections: vec![UniversalSectionSpec::flat(
+            "main",
+            vec![UniversalRowSpec::new(
+                addr.clone(),
+                PropertySchema::new("label", ValueDomain::String),
+                literal_snapshot(PropertyLiteral::string(val), None),
+            )],
+        )],
+        schemas: schemas.clone(),
+    };
+
+    // 1. Mount in `[fx]` driven mode and focus its driven input.
+    mount_or_reconcile_universal_form(app.world_mut(), root, form_driven(1));
+    app.world_mut().flush();
+    let row_ent = app.world().get::<UniversalFormState>(root).unwrap().rows[&addr];
+    let driven_input = app
+        .world()
+        .get::<UniversalRowChromeState>(row_ent)
+        .unwrap()
+        .driven_input
+        .expect("driven input mounted");
+    app.world_mut()
+        .resource_mut::<InputFocus>()
+        .set(driven_input, FocusCause::Navigated);
+    app.world_mut()
+        .get_mut::<EditableText>(driven_input)
+        .unwrap()
+        .editor_mut()
+        .set_text("uncommitted_expr");
+
+    // 2. External update switches the same writable property to Literal while focused!
+    //    The active driven input MUST NOT be despawned or overwritten mid-edit.
+    mount_or_reconcile_universal_form(app.world_mut(), root, form_literal(2, "External"));
+    app.world_mut().flush();
+    assert!(
+        app.world().get_entity(driven_input).is_ok(),
+        "focused [fx] input must not be despawned on external driven->literal switch"
+    );
+    assert_eq!(
+        app.world()
+            .get::<EditableText>(driven_input)
+            .unwrap()
+            .value()
+            .to_string(),
+        "uncommitted_expr"
+    );
+    assert!(
+        app.world().get::<PendingUniversalReconcile>(root).is_some(),
+        "deferred reconcile must be queued until blur"
+    );
+
+    // 3. Blur focus and reconcile again -> now cleanly transitions to Literal mode!
+    app.world_mut().resource_mut::<InputFocus>().clear();
+    mount_or_reconcile_universal_form(app.world_mut(), root, form_literal(3, "External"));
+    app.world_mut().flush();
+    let chrome = app.world().get::<UniversalRowChromeState>(row_ent).unwrap();
+    assert!(!chrome.is_whole_driven);
+    assert!(chrome.driven_container.is_none());
+
+    // 4. Now focus the literal input and externally switch Literal -> Driven!
+    //    The active literal value slot MUST NOT be hidden (`Display::None`) mid-edit.
+    let lit_input = {
+        let w = app.world();
+        collect_descendants(w, chrome.value_slot)
+            .into_iter()
+            .find(|&e| w.get::<EditableText>(e).is_some())
+            .expect("literal text input")
+    };
+    app.world_mut()
+        .resource_mut::<InputFocus>()
+        .set(lit_input, FocusCause::Navigated);
+    mount_or_reconcile_universal_form(app.world_mut(), root, form_driven(4));
+    app.world_mut().flush();
+    let chrome_after = app.world().get::<UniversalRowChromeState>(row_ent).unwrap();
+    assert!(
+        !chrome_after.is_whole_driven,
+        "focused literal row must defer switching to driven mode until blur"
+    );
+    assert_eq!(
+        app.world().get::<Node>(chrome_after.value_slot).unwrap().display,
+        Display::Flex,
+        "focused literal value slot must stay visible mid-edit"
+    );
+}

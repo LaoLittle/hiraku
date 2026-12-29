@@ -993,24 +993,43 @@ pub(super) fn build_command_inspector_schema(
                 }],
             )
         }
-        CommandFields::Choice { prompt } => (
-            default_header,
-            vec![PropertySection {
-                id: "choice",
-                title: None,
-                collapsible: None,
-                rows: vec![row(
-                    InspectorField::ChoicePrompt,
-                    "Prompt",
-                    PropertyControl::Text {
-                        value: prompt.clone(),
-                        mono: false,
-                        placeholder: "Optional choice prompt...".into(),
-                        autocomplete: None,
+        CommandFields::Choice {
+            prompt,
+            prompt_is_expr,
+            prompt_span,
+            has_dynamic_prompt_branch,
+        } => {
+            let mut prompt_row = row(
+                InspectorField::ChoicePrompt,
+                if *prompt_is_expr {
+                    "Prompt (Expr)"
+                } else {
+                    "Prompt"
+                },
+                PropertyControl::Text {
+                    value: prompt.clone(),
+                    mono: *prompt_is_expr,
+                    placeholder: if *has_dynamic_prompt_branch && prompt_span.is_none() {
+                        "Conditional prompt in branch (edit inside branch)".into()
+                    } else {
+                        "Optional choice prompt...".into()
                     },
-                )],
-            }],
-        ),
+                    autocomplete: None,
+                },
+            );
+            if *has_dynamic_prompt_branch && prompt_span.is_none() {
+                prompt_row.state.read_only = true;
+            }
+            (
+                default_header,
+                vec![PropertySection {
+                    id: "choice",
+                    title: None,
+                    collapsible: None,
+                    rows: vec![prompt_row],
+                }],
+            )
+        }
         CommandFields::ChoiceOption {
             label,
             enable,

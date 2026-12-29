@@ -3,7 +3,7 @@ use crate::layout::WorkbenchWorkspaceTab;
 use crate::model::EditorProject;
 use crate::model::authoring::AuthoringIndex;
 use crate::model::ui_document::{
-    UiDocumentModel, UiModifierCategory, UiWidgetKind, parse_ui_document_entry,
+    FlowMainAxis, UiDocumentModel, UiModifierCategory, parse_ui_document_entry,
 };
 use crate::ui::multi_window::{DetachablePanel, MultiWindowManager};
 use crate::ui::start_screen::AppViewMode;
@@ -46,9 +46,14 @@ pub(super) enum UiDragKind {
 pub(super) struct ActiveUiDrag {
     pub(super) widget_id: usize,
     pub(super) kind: UiDragKind,
+    pub(super) is_flow_child: bool,
+    pub(super) entry_name: Option<String>,
+    pub(super) callee_name: String,
+    pub(super) invocation_span: std::ops::Range<usize>,
+    pub(super) weighted_axis: Option<FlowMainAxis>,
+    pub(super) layout_snapshot: UiDocumentModel,
     pub(super) start_cursor: Vec2,
     pub(super) start_rect: [f32; 4],
-    pub(super) parent_rect: [f32; 4],
     pub(super) current_rect: [f32; 4],
 }
 
@@ -393,7 +398,7 @@ pub(super) fn sync_ui_editor_model(
                         .model
                         .nodes
                         .iter()
-                        .find(|n| !matches!(n.kind, UiWidgetKind::Canvas))
+                        .find(|n| !n.is_root_widget())
                         .or_else(|| state.model.nodes.first())
                         .map(|n| n.id);
                 }

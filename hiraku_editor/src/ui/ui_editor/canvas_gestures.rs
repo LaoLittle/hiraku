@@ -2,7 +2,10 @@ use super::components::{UiCanvasWidgetBox, UiCodeEditorInput, UiDraftField, UiDr
 use super::state::{UiDragKind, UiEditorState, apply_ui_source_edit};
 use crate::layout::WorkbenchWorkspaceTab;
 use crate::model::EditorProject;
-use crate::model::ui_document::update_widget_rect;
+use crate::model::ui_document::{
+    FlowMainAxis, UiWidgetKind, apply_canvas_move_via_hks_in_entry,
+    apply_canvas_resize_via_hks_in_entry, reorder_widget_to_sibling_index,
+};
 use crate::ui::multi_window::{DetachablePanel, PanelWindowQuery};
 use crate::ui::widgets::{FieldSync, should_emit_text_edit};
 use bevy::input::mouse::MouseMotion;
@@ -137,12 +140,19 @@ pub(super) fn handle_ui_canvas_drag(
                     drag.current_rect[1] = (drag.start_rect[1] + delta.y).round();
                 }
                 UiDragKind::Resize => {
-                    drag.current_rect[2] = (drag.start_rect[2] + delta.x).round().max(16.0);
-                    drag.current_rect[3] = (drag.start_rect[3] + delta.y).round().max(16.0);
+                    // Protect weighted flow main axis (P1-13): lock main axis to start_rect so
+                    // corner resize only mutates the cross axis.
+                    if drag.weighted_axis != Some(FlowMainAxis::Horizontal) {
+                        drag.current_rect[2] = (drag.start_rect[2] + delta.x).round().max(16.0);
+                    } else {
+                        drag.current_rect[2] = drag.start_rect[2];
+                    }
+                    if drag.weighted_axis != Some(FlowMainAxis::Vertical) {
+                        drag.current_rect[3] = (drag.start_rect[3] + delta.y).round().max(16.0);
+                    } else {
+                        drag.current_rect[3] = drag.start_rect[3];
+                    }
                 }
-            }
-            if let Some(n) = state.model.nodes.get_mut(drag.widget_id) {
-                n.resolved_rect = drag.current_rect;
             }
             for (wbox, mut node) in &mut q_boxes {
                 if wbox.0 == drag.widget_id {
@@ -160,22 +170,156 @@ pub(super) fn handle_ui_canvas_drag(
     }
 
     state.drag = None;
+    let entry_name = drag
+        .entry_name
+        .as_deref()
+        .or(state.active_entry.as_deref());
+    let expected_identity = Some((drag.callee_name.as_str(), &drag.invocation_span));
+
     if drag.current_rect != drag.start_rect
         && let Some(path) = state.active_doc.clone()
         && let Some(source) = project.documents.get(&path).map(|d| d.source.clone())
-        && let Some(node) = state.model.node(drag.widget_id).cloned()
     {
-        let updated = update_widget_rect(
-            &source,
-            &node,
-            drag.parent_rect,
-            drag.current_rect[0],
-            drag.current_rect[1],
-            drag.current_rect[2],
-            drag.current_rect[3],
-        );
-        if updated != source {
-            apply_ui_source_edit(&mut project, &mut state, updated);
+        match drag.kind {
+            UiDragKind::Move if drag.is_flow_child => {
+                // Flow children ONLY reorder among siblings — never silently converted to `.position`.
+                // Evaluate target slot against the immutable pre-drag layout snapshot (P1-14).
+                if let Some(target_idx) = compute_flow_drop_sibling_index(
+                    &drag.layout_snapshot,
+                    drag.widget_id,
+                    drag.current_rect,
+                ) && let Some((updated, new_id)) = reorder_widget_to_sibling_index(
+                    &source,
+                    &drag.layout_snapshot,
+                    drag.widget_id,
+                    target_idx,
+                    project.canvas_size,
+                ) && updated != source
+                {
+                    state.selected_widget = Some(new_id);
+                    apply_ui_source_edit(&mut project, &mut state, updated);
+                } else {
+                    // Restore authoritative Taffy preview rect if dropped in place or failed.
+                    state.model = drag.layout_snapshot;
+                    state.canvas_dirty = true;
+                }
+            }
+            UiDragKind::Move => {
+                if let Ok(updated) = apply_canvas_move_via_hks_in_entry(
+                    &source,
+                    &path,
+                    entry_name,
+                    drag.widget_id,
+                    expected_identity,
+                    project.canvas_size,
+                    drag.current_rect[0],
+                    drag.current_rect[1],
+                ) && updated != source
+                {
+                    apply_ui_source_edit(&mut project, &mut state, updated);
+                } else {
+                    state.model = drag.layout_snapshot;
+                    state.canvas_dirty = true;
+                }
+            }
+            UiDragKind::Resize => {
+                let changed_w = (drag.current_rect[2] - drag.start_rect[2]).abs() >= 0.5;
+                let changed_h = (drag.current_rect[3] - drag.start_rect[3]).abs() >= 0.5;
+                if let Ok(updated) = apply_canvas_resize_via_hks_in_entry(
+                    &source,
+                    &path,
+                    entry_name,
+                    drag.widget_id,
+                    expected_identity,
+                    project.canvas_size,
+                    changed_w.then_some(drag.current_rect[2]),
+                    changed_h.then_some(drag.current_rect[3]),
+                ) && updated != source
+                {
+                    apply_ui_source_edit(&mut project, &mut state, updated);
+                } else {
+                    state.model = drag.layout_snapshot;
+                    state.canvas_dirty = true;
+                }
+            }
+        }
+    } else {
+        // Restore visual box if mouse was dragged and returned to start_rect.
+        state.canvas_dirty = true;
+    }
+}
+
+pub(crate) fn compute_flow_drop_sibling_index(
+    snapshot: &crate::model::ui_document::UiDocumentModel,
+    widget_id: usize,
+    dragged_rect: [f32; 4],
+) -> Option<usize> {
+    let node = snapshot.node(widget_id)?;
+    let parent_id = node.parent_id?;
+    let parent = snapshot.node(parent_id)?;
+    if parent.children.len() < 2 {
+        return None;
+    }
+    let cx = dragged_rect[0] + dragged_rect[2] * 0.5;
+    let cy = dragged_rect[1] + dragged_rect[3] * 0.5;
+    let is_row = parent.kind == UiWidgetKind::Row;
+    let is_grid = parent.kind == UiWidgetKind::Grid;
+
+    if is_grid {
+        let orig_r = node.resolved_rect;
+        let ox = orig_r[0] + orig_r[2] * 0.5;
+        let oy = orig_r[1] + orig_r[3] * 0.5;
+        let orig_dist = (cx - ox).powi(2) + (cy - oy).powi(2);
+
+        let mut best_idx: Option<usize> = None;
+        let mut best_dist = f32::INFINITY;
+        for (idx, &sid) in parent.children.iter().enumerate() {
+            if sid == widget_id {
+                continue;
+            }
+            let Some(sib) = snapshot.node(sid) else {
+                continue;
+            };
+            if sib.kind.is_control_flow() || sib.layout.position.is_some() {
+                continue;
+            }
+            let sr = sib.resolved_rect;
+            let sx = sr[0] + sr[2] * 0.5;
+            let sy = sr[1] + sr[3] * 0.5;
+            let d = (cx - sx).powi(2) + (cy - sy).powi(2);
+            if d < best_dist {
+                best_dist = d;
+                best_idx = Some(idx);
+            }
+        }
+        return best_idx.filter(|_| best_dist < orig_dist);
+    }
+
+    let mut target = 0usize;
+    for (idx, &sid) in parent.children.iter().enumerate() {
+        if sid == widget_id {
+            continue;
+        }
+        let Some(sib) = snapshot.node(sid) else {
+            continue;
+        };
+        if sib.kind.is_control_flow() || sib.layout.position.is_some() {
+            continue;
+        }
+        let sr = sib.resolved_rect;
+        let mid = if is_row {
+            sr[0] + sr[2] * 0.5
+        } else {
+            sr[1] + sr[3] * 0.5
+        };
+        let drag_coord = if is_row { cx } else { cy };
+        if drag_coord > mid {
+            target = idx + 1;
         }
     }
+    let cur_idx = parent.children.iter().position(|&id| id == widget_id)?;
+    if target > cur_idx {
+        target = target.saturating_sub(1);
+    }
+    Some(target.min(parent.children.len().saturating_sub(1)))
 }

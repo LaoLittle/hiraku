@@ -337,7 +337,7 @@ pub(super) fn rebuild_center_canvas(
                     .as_ref()
                     .and_then(|b| b.literal.as_deref()),
             },
-            UiWidgetKind::Canvas => w
+            UiWidgetKind::Box | UiWidgetKind::Column | UiWidgetKind::Row | UiWidgetKind::Grid => w
                 .background_image
                 .as_ref()
                 .and_then(|b| b.literal.as_deref()),
@@ -359,7 +359,7 @@ pub(super) fn rebuild_center_canvas(
             Color::NONE
         } else {
             match w.kind {
-                UiWidgetKind::Canvas => Color::NONE,
+                UiWidgetKind::Box if w.is_root_widget() => Color::NONE,
                 UiWidgetKind::Button => match preview_state {
                     UiPreviewState::Hovered => Color::srgba(0.24, 0.34, 0.48, 0.85),
                     UiPreviewState::Pressed => Color::srgba(0.12, 0.17, 0.26, 0.90),
@@ -367,8 +367,10 @@ pub(super) fn rebuild_center_canvas(
                     UiPreviewState::Normal => Color::srgba(0.18, 0.24, 0.34, 0.72),
                 },
                 UiWidgetKind::Image => Color::srgba(0.24, 0.19, 0.30, 0.38),
-                UiWidgetKind::Column
+                UiWidgetKind::Box
+                | UiWidgetKind::Column
                 | UiWidgetKind::Row
+                | UiWidgetKind::Grid
                 | UiWidgetKind::ChoiceOptions
                 | UiWidgetKind::Scroll => Color::srgba(0.14, 0.17, 0.22, 0.22),
                 UiWidgetKind::TextInput => Color::srgba(0.09, 0.11, 0.15, 0.88 * alpha_mult),
@@ -390,7 +392,7 @@ pub(super) fn rebuild_center_canvas(
 
         let border_col = if is_sel {
             colors::GRAPH_NODE_SELECTED_BORDER
-        } else if w.kind == UiWidgetKind::Canvas {
+        } else if w.is_root_widget() {
             Color::NONE
         } else if w.kind == UiWidgetKind::Button && preview_state == UiPreviewState::Hovered {
             colors::CALL_CYAN.with_alpha(0.75)
@@ -434,7 +436,7 @@ pub(super) fn rebuild_center_canvas(
             BorderColor::all(border_col),
             UiCanvasWidgetBox(w.id),
             EntityCursor::System(
-                if w.kind == UiWidgetKind::Canvas || w.kind.is_control_flow() {
+                if w.is_root_widget() || w.kind.is_control_flow() {
                     SystemCursorIcon::Default
                 } else {
                     SystemCursorIcon::Grab
@@ -600,8 +602,8 @@ pub(super) fn rebuild_center_canvas(
             commands.entity(w_ent).add_child(tag);
         }
 
-        // Bottom-right corner resize handle on the currently selected non-canvas, non-control-flow widget
-        if is_sel && w.kind != UiWidgetKind::Canvas && !w.kind.is_control_flow() {
+        // Bottom-right corner resize handle on the currently selected non-root, non-control-flow widget
+        if is_sel && !w.is_root_widget() && !w.kind.is_control_flow() {
             let handle_ent = commands
                 .spawn((
                     Node {
@@ -671,9 +673,10 @@ pub(super) fn seed_ui_editor_inputs(
 
 pub(super) fn widget_icon_and_color(kind: UiWidgetKind) -> (Icon, Color) {
     match kind {
-        UiWidgetKind::Canvas => (Icon::Monitor, colors::GRAPH_NODE_SELECTED_BORDER),
+        UiWidgetKind::Box => (Icon::Monitor, colors::GRAPH_NODE_SELECTED_BORDER),
         UiWidgetKind::Column => (Icon::Rows2, colors::TEXT_MUTED),
         UiWidgetKind::Row => (Icon::Columns2, colors::TEXT_MUTED),
+        UiWidgetKind::Grid => (Icon::LayoutGrid, colors::TEXT_MUTED),
         UiWidgetKind::Image => (Icon::Image, Color::srgb(0.58, 0.80, 1.0)),
         UiWidgetKind::Text => (Icon::Type, Color::srgb(0.95, 0.80, 0.45)),
         UiWidgetKind::Button => (Icon::MousePointerClick, Color::srgb(0.55, 0.90, 0.65)),

@@ -349,6 +349,7 @@ impl Walker<'_> {
                 exported,
                 name,
                 type_parameters,
+                context_parameters,
                 parameters,
                 return_type,
                 body,
@@ -435,6 +436,15 @@ impl Walker<'_> {
                         return_type: ty,
                     });
                 }
+                for cp in context_parameters {
+                    self.binding(
+                        &cp.name,
+                        false,
+                        cp.ty.as_ref().map(|t| source_type(self.source, t)),
+                        cp.span,
+                        Some(body.span),
+                    );
+                }
                 self.block(body, parameters);
             }
             Stmt::Property {
@@ -480,6 +490,18 @@ impl Walker<'_> {
                     *span,
                     after(*span),
                 );
+            }
+            Stmt::LetTuple {
+                mutable,
+                pattern,
+                value,
+                span,
+                ..
+            } => {
+                self.expr(value, None, None);
+                pattern.for_each_binding(|name, pat_mut, pat_span| {
+                    self.binding(name, *mutable || pat_mut, None, pat_span, after(*span));
+                });
             }
             Stmt::LetDestructure { names, value, span } => {
                 self.expr(value, None, None);
@@ -573,6 +595,7 @@ impl Walker<'_> {
             E::NonNull(value) => self.expr(value, expected, fallback),
             E::Member { object, .. }
             | E::SafeMember { object, .. }
+            | E::TupleIndex { object, .. }
             | E::UnaryMinus(object)
             | E::Not(object) => self.expr(object, None, None),
             E::If {
@@ -658,29 +681,37 @@ impl Walker<'_> {
         let callee = format!("{owner}.{name}");
         let labels: &[&str] = match (owner, name) {
             ("ui", "set") => {
-                if let Some(Expr {
-                    kind: E::Symbol(role),
-                    ..
-                }) = bound_call_argument(
+                let role_arg = bound_call_argument(
                     self.facts.domain,
                     &callee,
                     args,
                     trailing_block,
                     0,
                     "role",
-                ) && let Some(target) = bound_call_argument(
-                    self.facts.domain,
-                    &callee,
-                    args,
-                    trailing_block,
-                    1,
-                    "component",
-                )
-                .and_then(|arg| module_reference(&self.facts.path, arg))
+                );
+                let role_name = role_arg.and_then(|arg| match &arg.kind {
+                    E::Symbol(role) => Some(role.clone()),
+                    E::Member { object, name }
+                        if matches!(&object.kind, E::Ident(id) if id == "roles") =>
+                    {
+                        Some(name.clone())
+                    }
+                    _ => None,
+                });
+                if let Some(role) = role_name
+                    && let Some(target) = bound_call_argument(
+                        self.facts.domain,
+                        &callee,
+                        args,
+                        trailing_block,
+                        1,
+                        "component",
+                    )
+                    .and_then(|arg| module_reference(&self.facts.path, arg))
                 {
                     self.facts
                         .ui_roles
-                        .push((role.clone(), format!("@root.{target}")));
+                        .push((role, format!("@root.{target}")));
                 }
                 return;
             }

@@ -29,8 +29,8 @@ use crate::model::ui_document::{
 use crate::model::universal_inspector::{InteractionToken, PathSegment};
 use crate::ui::universal_inspector::{
     UniversalAddModifierRequested, UniversalAddPropertyButton, UniversalDrivenInput,
-    UniversalFormState, UniversalInspectorPlugin, UniversalOverloadSelected,
-    UniversalRowChromeState, UniversalStatementHeader,
+    UniversalFormState, UniversalInspectorPlugin, UniversalRowChromeState,
+    UniversalStatementHeader,
 };
 use crate::ui::widgets::{
     BoundaryPolicy, ColorPanelChange, ColorPanelPopover, EditorWidgetsPlugin, FieldSync,
@@ -54,8 +54,8 @@ use hiraku_petals::{
     QuickPickActivated, TextFieldCommitted,
 };
 use hiraku_schema::{
-    CallableKey, CallableRole, ColorEncoding, NumericLiteral, ParameterOmission, PropertyUnit,
-    ScriptDomain, SignatureKey, StructSchemaRef,
+    CallableKey, CallableRole, ColorEncoding, NumericLiteral, ParameterOmission, ScriptDomain,
+    StructSchemaRef,
 };
 
 #[test]
@@ -73,26 +73,26 @@ fn on_change_presets_pass_engine_ui_type_validation() {
     for (_label, handler) in ON_CHANGE_PRESETS {
         if handler.contains("v: Bool") {
             widgets.push_str(&format!(
-                "        checkbox(false).size(.abs(36, 36)).onChange {handler}\n"
+                "        checkbox(false).size(36, 36).onChange {handler}\n"
             ));
         } else if handler.contains("v: String") {
             widgets.push_str(&format!(
-                "        textInput(\"\").size(.abs(240, 40)).onChange {handler}\n"
+                "        textInput(\"\").size(240, 40).onChange {handler}\n"
             ));
         } else {
             widgets.push_str(&format!(
-                "        slider(0.5, 0.0, 1.0).size(.abs(240, 32)).onChange {handler}\n"
+                "        slider(0.5, 0.0, 1.0).size(240, 32).onChange {handler}\n"
             ));
         }
     }
     let settings_hks = format!(
-        "global fn view(close: Fn() -> Unit) -> UiNode {{\n    canvas {{\n{widgets}    }}.onBack {{ close() }}\n}}\n"
+        "global fn view(modal: Modal<Unit, Unit>) -> UiNode {{\n    box {{\n{widgets}    }}.onBack {{ modal.close(()) }}\n}}\n"
     );
     std::fs::create_dir_all(assets.join("ui")).unwrap();
     std::fs::write(assets.join("ui/settings.hks"), settings_hks).unwrap();
     std::fs::write(
         assets.join("startup.hks"),
-        "ui.open(.settings)\n\"Narrator\": \"ok\"\n",
+        "ui.set(roles.settings, @ui.settings.view)\nui.openRole(roles.settings, ())\n\"Narrator\": \"ok\"\n",
     )
     .unwrap();
 
@@ -106,14 +106,14 @@ fn on_change_presets_pass_engine_ui_type_validation() {
 fn on_click_presets_and_custom_extra_gallery_pass_engine_validation() {
     let idx = AuthoringIndex::default();
 
-    let close_act = parse_ui_action("close(\"extra\")", "ui/title.hks", &idx);
+    let close_act = parse_ui_action("modal.close(\"extra\")", "ui/title.hks", &idx);
     assert_eq!(
         close_act,
         UiCallbackAction::CloseModal {
             result: Some(ValueExpr::string("extra")),
         }
     );
-    assert_eq!(render_ui_callback_action(&close_act), "close(\"extra\")");
+    assert_eq!(render_ui_callback_action(&close_act), "modal.close(\"extra\")");
 
     let bgm_act = parse_ui_action("audio.playBgm(\"bgm/theme\"); ()", "ui/extra.hks", &idx);
     assert!(matches!(
@@ -166,34 +166,34 @@ fn on_click_presets_and_custom_extra_gallery_pass_engine_validation() {
 
     let extra_hks = r#"global var viewing: String = ""
 
-global fn view(close: Fn() -> Unit) -> UiNode {
-    canvas {
+global fn view(modal: Modal<Unit, Unit>) -> UiNode {
+    box {
         column {
-            button { text("CG 1") }.size(.abs(200, 60)).visible(profile.read<Bool>("cg_01") ?: false).enabled(profile.read<Bool>("cg_01") ?: false).onClick { viewing = "bg/default" }
-            button { text("Close CG") }.size(.abs(200, 60)).visible(viewing != "").onClick { viewing = "" }
-            button { text("Play BGM") }.size(.abs(200, 60)).onClick { audio.playBgm("theme"); () }
-            button { text("Stop BGM") }.size(.abs(200, 60)).onClick { audio.stopBgm(); () }
-            button { text("Save") }.size(.abs(200, 60)).onClick { storage.save("slot_1") }
-            button { text("Load") }.size(.abs(200, 60)).onClick { storage.load("slot_1") }
-            button { text("Delete") }.size(.abs(200, 60)).onClick { storage.delete("slot_1") }
-            button { text("Ask Exit") }.size(.abs(200, 60)).onClick { profile.write("prefs/ask_exit", false) }
-            button { text("Auto") }.size(.abs(200, 60)).onClick { preferences.setAutoDialogue(!dialogue.autoEnabled); () }
-            button { text("Skip") }.size(.abs(200, 60)).onClick { preferences.setFastForward(!dialogue.fastForwardEnabled); () }
-            button { text("Hide") }.size(.abs(200, 60)).onClick { story.hideInterface(); () }
-            button { text("Voice") }.size(.abs(200, 60)).onClick { audio.playVoice(dialogue.voice); () }
-            button { text("Exit") }.size(.abs(200, 60)).onClick { exit() }
-            button { text("Back") }.size(.abs(200, 60)).onClick { close() }
+            button { text("CG 1") }.size(200, 60).visible(profile.read<Bool>("cg_01") ?: false).enabled(profile.read<Bool>("cg_01") ?: false).onClick { viewing = "bg/default" }
+            button { text("Close CG") }.size(200, 60).visible(viewing != "").onClick { viewing = "" }
+            button { text("Play BGM") }.size(200, 60).onClick { audio.playBgm("theme"); () }
+            button { text("Stop BGM") }.size(200, 60).onClick { audio.stopBgm(); () }
+            button { text("Save") }.size(200, 60).onClick { storage.save("slot_1") }
+            button { text("Load") }.size(200, 60).onClick { storage.load("slot_1") }
+            button { text("Delete") }.size(200, 60).onClick { storage.delete("slot_1") }
+            button { text("Ask Exit") }.size(200, 60).onClick { profile.write("prefs/ask_exit", false) }
+            button { text("Auto") }.size(200, 60).onClick { preferences.setAutoDialogue(!dialogue.autoEnabled); () }
+            button { text("Skip") }.size(200, 60).onClick { preferences.setFastForward(!dialogue.fastForwardEnabled); () }
+            button { text("Hide") }.size(200, 60).onClick { story.hideInterface(); () }
+            button { text("Voice") }.size(200, 60).onClick { audio.playVoice(dialogue.voice); () }
+            button { text("Exit") }.size(200, 60).onClick { exit() }
+            button { text("Back") }.size(200, 60).onClick { modal.close(()) }
         }
-    }.onBack { close() }
+    }.onBack { modal.close(()) }
 }
 "#;
-    let title_hks = r#"global fn view(close: Fn(String) -> Unit) -> UiNode {
-    canvas {
+    let title_hks = r#"global fn view(modal: Modal<Unit, String>) -> UiNode {
+    box {
         column {
             text("CLEARED").visible(profile.read<Bool>("end_true") ?: false)
-            button { text("Start") }.size(.abs(200, 60)).onClick { close("newGame") }
-            button { text("Extra Direct") }.size(.abs(200, 60)).onClick { ui.open(@root.ui.extra.view) }
-            button { text("Extra Via Close") }.size(.abs(200, 60)).onClick { close("extra") }
+            button { text("Start") }.size(200, 60).onClick { modal.close("newGame") }
+            button { text("Extra Direct") }.size(200, 60).onClick { ui.open(@root.ui.extra.view, ()) }
+            button { text("Extra Via Close") }.size(200, 60).onClick { modal.close("extra") }
         }
     }
 }
@@ -202,7 +202,7 @@ global fn view(close: Fn() -> Unit) -> UiNode {
     std::fs::write(assets.join("ui/title.hks"), title_hks).unwrap();
     std::fs::write(
         assets.join("startup.hks"),
-        "let action = ui.open(@root.ui.title.view)\nif action == \"extra\" {\n    ui.open(@root.ui.extra.view)\n}\n\"Narrator\": \"ok\"\n",
+        "let action = ui.open(@root.ui.title.view, ())\nif action == \"extra\" {\n    ui.open(@root.ui.extra.view, ())\n}\n\"Narrator\": \"ok\"\n",
     )
     .unwrap();
 
@@ -284,13 +284,12 @@ fn semantic_ui_domain_actions_roundtrip_ast_and_project_functions_without_string
         assert_eq!(render_ui_callback_action(&parsed), raw);
     }
 
-    // 3. ui.open (both @ui module selector and built-in .role) & close()
+    // 3. ui.open (both @ui module selector and built-in role) & modal.close(...)
     for raw in [
         "ui.open(@ui.settings.view)",
-        "ui.open(.settings)",
         "ui.open(@ui.confirm.view, .{ prompt: \"Exit?\" })",
-        "close()",
-        "close(true)",
+        "modal.close(())",
+        "modal.close(true)",
     ] {
         let parsed = parse_ui_action(raw, "ui/menu.hks", &index);
         assert!(matches!(
@@ -629,19 +628,19 @@ fn ui_schema_domain_parity_content_builders_color_encodings_and_numeric_policies
         );
     }
     // Non-existent phantom modifier names from legacy ad-hoc tables must NOT exist.
-    for phantom in ["borderColor", "borderRadius", "borderWidth", "height"] {
+    for phantom in ["borderColor", "borderRadius", "borderWidth", "at", "centered", "stretch"] {
         assert!(ui_modifier_spec(phantom).is_none());
         assert_eq!(ui_color_encoding_for_modifier(phantom), None);
         assert!(ui_numeric_policy_for_modifier(phantom).is_none());
     }
 
-    // 2. `CallableRole::ContentBuilder` constructors vs leaf constructors (Astra §9.2).
+    // 2. `CallableRole::ContentBuilder` constructors vs leaf constructors (0.5.0 clean-slate).
     for builder in [
-        "screen",
-        "canvas",
+        "box",
         "column",
         "row",
-        "scrollable",
+        "grid",
+        "scroll",
         "button",
         "toggle",
         "choiceOptions",
@@ -686,7 +685,7 @@ fn ui_schema_domain_parity_content_builders_color_encodings_and_numeric_policies
     }
 
     // 4. Soft/hard `NumericRange` parity with `universal_schema_bundle(ScriptDomain::Ui)` +
-    //    `UiPosition` / `UiSize` `px` vs `%` bounds.
+    //    0.5.0 `Length` / `DimensionConstraints` bounds.
     let opacity_range = ui_numeric_range_for_modifier("opacity").expect("opacity range");
     assert_eq!(opacity_range.soft_min, Some(0.0));
     assert_eq!(opacity_range.soft_max, Some(1.0));
@@ -718,18 +717,34 @@ fn ui_schema_domain_parity_content_builders_color_encodings_and_numeric_policies
     }
 
     let ui_bundle = ui_universal_schema_bundle();
-    let ui_size_enum = ui_bundle
+    let length_enum = ui_bundle
         .enums
         .values()
-        .find(|e| e.public_name == "UiSize")
-        .expect("UiSize enum");
-    let abs_w = &ui_size_enum.variant("abs").unwrap().payload[0];
-    let rel_w = &ui_size_enum.variant("rel").unwrap().payload[0];
-    assert_eq!(abs_w.numeric.unwrap().authoring.unit, PropertyUnit::Pixels);
-    assert_eq!(abs_w.numeric.unwrap().authoring.hard_min, Some(0.0));
-    assert_eq!(rel_w.numeric.unwrap().authoring.unit, PropertyUnit::Percent);
-    assert_eq!(rel_w.numeric.unwrap().authoring.hard_min, Some(0.0));
-    assert_eq!(rel_w.numeric.unwrap().authoring.hard_max, Some(100.0));
+        .find(|e| e.public_name == "Length")
+        .expect("Length enum");
+    assert!(length_enum.variant("fit").is_some());
+    assert!(length_enum.variant("fill").is_some());
+    assert!(length_enum.variant("px").is_some());
+    assert!(length_enum.variant("pct").is_some());
+    assert!(length_enum.variant("vw").is_some());
+    assert!(length_enum.variant("vh").is_some());
+
+    let size_inv = ui_bundle
+        .invocation(&CallableKey::method(ScriptDomain::Ui, "UiNode", "size"))
+        .expect("UiNode::size schema");
+    let size_w = &size_inv.overloads[0].projections[0].property;
+    assert_eq!(
+        size_w.subtype,
+        hiraku_schema::PropertySubType::Dimension(hiraku_schema::DimensionConstraints::size())
+    );
+    let pos_inv = ui_bundle
+        .invocation(&CallableKey::method(ScriptDomain::Ui, "UiNode", "position"))
+        .expect("UiNode::position schema");
+    let pos_x = &pos_inv.overloads[0].projections[0].property;
+    assert_eq!(
+        pos_x.subtype,
+        hiraku_schema::PropertySubType::Dimension(hiraku_schema::DimensionConstraints::position())
+    );
 }
 
 #[test]
@@ -994,7 +1009,7 @@ fn modifier_revert_button_removes_padding_cleanly_and_supports_reactive_getter_f
 
 #[test]
 fn soft_hard_scalar_bounds_raw_spelling_preservation_focus_safety_and_80_undo_cancel() {
-    let initial_hks = "global fn view() -> UiNode {\n    canvas {\n        button { text(\"Go\") }.size(.rel(50, 20)).padding(16).opacity(0.850)\n    }\n}\n";
+    let initial_hks = "global fn view() -> UiNode {\n    box {\n        button { text(\"Go\") }.size(.pct(50), 20).padding(16).opacity(0.850)\n    }\n}\n";
     let (mut app, insp_body) =
         setup_ui_inspector_test_app("ui/bounds.hks", initial_hks, |n| n.callee_name == "button");
 
@@ -1044,28 +1059,33 @@ fn soft_hard_scalar_bounds_raw_spelling_preservation_focus_safety_and_80_undo_ca
     );
 
     let size_row = find_mounted_modifier_row(app.world(), insp_body, "size");
-    let rel_width_scalar = collect_descendants(app.world(), size_row)
+    let dim_root = collect_descendants(app.world(), size_row)
         .into_iter()
-        .find(|&e| app.world().get::<PetalsScalarParts>(e).is_some())
-        .expect("mounted .size(.rel(50, 20)) Width PetalsScalarInput");
+        .find(|&e| app.world().get::<hiraku_petals::PetalsDimensionParts>(e).is_some())
+        .expect("mounted .size(.pct(50), 20) Width PetalsDimensionInput");
+    let dim_parts = *app
+        .world()
+        .get::<hiraku_petals::PetalsDimensionParts>(dim_root)
+        .unwrap();
     assert_eq!(
         app.world()
-            .get::<ScalarInputConfig>(rel_width_scalar)
+            .get::<ScalarInputConfig>(dim_parts.scalar.root)
             .unwrap()
-            .hard_max,
-        Some(100.0)
+            .hard_min,
+        Some(0.0)
     );
-    app.world_mut().trigger(ScalarValueChange {
-        entity: rel_width_scalar,
-        value: 150.0,
-        formatted: "150".into(),
+    app.world_mut().trigger(hiraku_petals::DimensionValueChange {
+        entity: dim_root,
+        unit: hiraku_petals::PetalsDimensionUnit::Pct,
+        value: Some(-25.0),
+        formatted_number: "-25".into(),
         committed: true,
     });
     app.world_mut().flush();
     assert_eq!(
         app.world().resource::<EditorProject>().documents["ui/bounds.hks"].source,
         initial_hks,
-        "relative UI width > 100% must be rejected by NumericContract::bounded(0.0, 100.0)!"
+        "negative UI size dimension must be rejected without mutating `.hks` source!"
     );
 
     // 3. Scrub + Cancel (`Escape`) at 80 Undo entries: restores pre-scrub source with ZERO history eviction!
@@ -1173,10 +1193,12 @@ fn soft_hard_scalar_bounds_raw_spelling_preservation_focus_safety_and_80_undo_ca
 
 #[test]
 fn button_overload_switch_handles_explicit_empty_parens_comments_and_stale_tokens_safely() {
-    // 1. `button() { text("Save") }` (explicit empty parens!) -> `button(0) { text("Save") }`
-    //    (NEVER `button(0)() { ... }`!) -> back to `button { text("Save") }`, plus stale token rejection!
+    // Hiraku 0.5.0 converged `button` to a single zero-overload signature
+    // `button(value: Any? = null, content: () -> Unit) -> UiNode`.
+    // Verify single-overload schema parity, stale token rejection on `AddModifier`, and clean
+    // lossless `.padding` editing on `button() { text("Save") }.padding(12)`.
     let initial_empty_parens =
-        "global fn view() -> UiNode {\n    canvas {\n        button() { text(\"Save\") }.padding(12)\n    }\n}\n";
+        "global fn view() -> UiNode {\n    box {\n        button() { text(\"Save\") }.padding(12)\n    }\n}\n";
     let (mut app, insp_body) = setup_ui_inspector_test_app(
         "ui/overload.hks",
         initial_empty_parens,
@@ -1196,13 +1218,16 @@ fn button_overload_switch_handles_explicit_empty_parens_comments_and_stale_token
         )
     };
 
-    // Stale/zero `InteractionToken::default()` MUST be rejected for both OverloadSelected and AddModifier!
-    app.world_mut().trigger(UniversalOverloadSelected {
-        entity: event_target,
-        target_address: target_address.clone(),
-        signature: SignatureKey::new("button(Any,()->Unit)"),
-        token: InteractionToken::default(),
-    });
+    // Single canonical overload in 0.5.0.
+    {
+        let sess = &app.world().resource::<UiEditorInspectorSession>().session;
+        let inv = sess
+            .resolve_invocation_schema(&CallableKey::global(ScriptDomain::Ui, "button"))
+            .expect("button schema");
+        assert_eq!(inv.overloads.len(), 1, "0.5.0 button must have a single canonical signature");
+    }
+
+    // Stale/zero `InteractionToken::default()` MUST be rejected for AddModifier!
     app.world_mut().trigger(UniversalAddModifierRequested {
         entity: event_target,
         target_address: target_address.clone(),
@@ -1216,211 +1241,35 @@ fn button_overload_switch_handles_explicit_empty_parens_comments_and_stale_token
         "stale InteractionToken::default() must be rejected without mutating source"
     );
 
-    // Valid overload switch `button() { text("Save") }` -> `button(0) { text("Save") }`!
-    let pre_switch_valid_token = valid_token;
-    app.world_mut().trigger(UniversalOverloadSelected {
-        entity: event_target,
-        target_address: target_address.clone(),
-        signature: SignatureKey::new("button(Any,()->Unit)"),
-        token: pre_switch_valid_token,
-    });
-    app.world_mut().flush();
-    reconcile_right_inspector_in_world(app.world_mut(), insp_body);
-    app.update();
-
-    let after_switch_to_1arg =
-        "global fn view() -> UiNode {\n    canvas {\n        button(0) { text(\"Save\") }.padding(12)\n    }\n}\n";
-    assert_eq!(
-        app.world().resource::<EditorProject>().documents["ui/overload.hks"].source,
-        after_switch_to_1arg,
-        "switching `button() {{ ... }}` to `button(Any,()->Unit)` must NEVER emit `button(0)() {{ ... }}`"
-    );
-
-    // P1-E (a): A FORMERLY VALID, delayed event carrying `pre_switch_valid_token` MUST be rejected
-    // after the overload switch retired the session form generation and immutable anchor!
-    app.world_mut().trigger(UniversalOverloadSelected {
-        entity: event_target,
-        target_address: target_address.clone(),
-        signature: SignatureKey::new("button(()->Unit)"),
-        token: pre_switch_valid_token,
-    });
+    // Valid AddModifier succeeds and bumps generation, retiring `valid_token`.
     app.world_mut().trigger(UniversalAddModifierRequested {
         entity: event_target,
         target_address: target_address.clone(),
         method_name: "opacity".into(),
-        token: pre_switch_valid_token,
+        token: valid_token,
     });
     app.world_mut().flush();
-    assert_eq!(
-        app.world().resource::<EditorProject>().documents["ui/overload.hks"].source,
-        after_switch_to_1arg,
-        "formerly valid delayed token from pre-switch generation must be rejected without mutating source"
+    let after_add = app.world().resource::<EditorProject>().documents["ui/overload.hks"]
+        .source
+        .clone();
+    assert!(after_add.contains(".opacity("), "expected .opacity added: {after_add}");
+    assert!(
+        hiraku_engine::authoring::check_ui_source("ui/overload.hks", &after_add).is_empty(),
+        "button() with added modifier must compile cleanly:\n{after_add}"
     );
 
-    // Capture a real live token while at `button(0) { ... }`, verify 1 root parameter row (`Value`)
-    // is mounted, then perform `Cmd+Z` Undo back to `button() { text("Save") }.padding(12)`!
-    let token_before_undo = collect_descendants(app.world(), insp_body)
-        .into_iter()
-        .find_map(|e| app.world().get::<UniversalAddPropertyButton>(e))
-        .unwrap()
-        .token;
-    {
-        let w = app.world();
-        let root_param_rows_before: usize = collect_descendants(w, insp_body)
-            .into_iter()
-            .filter_map(|e| w.get::<UniversalFormState>(e))
-            .map(|fs| {
-                fs.rows
-                    .keys()
-                    .filter(|addr| matches!(addr.path.segments(), [PathSegment::RootProp(_)]))
-                    .count()
-            })
-            .sum();
-        assert_eq!(
-            root_param_rows_before, 1,
-            "at `button(0)` the 1-arg `button(Any,()->Unit)` overload must mount 1 root parameter row"
-        );
-    }
-    {
-        let mut proj = app.world_mut().resource_mut::<EditorProject>();
-        assert!(proj.documents.get_mut("ui/overload.hks").unwrap().undo());
-    }
-    {
-        let src = app.world().resource::<EditorProject>().documents["ui/overload.hks"]
-            .source
-            .clone();
-        let mut st = app.world_mut().resource_mut::<UiEditorState>();
-        st.model = parse_ui_document(&src, (1920, 1080));
-    }
-    reconcile_right_inspector_in_world(app.world_mut(), insp_body);
-    app.update();
-
-    // P1-E (b): After `Cmd+Z` Undo back to `button() { ... }`, `selected_overloads` MUST NOT
-    // override the 0-arg parsed call shape — the mounted inspector immediately reflects
-    // `button(()->Unit)` (zero root parameter rows mounted!), AND firing the formerly valid
-    // `token_before_undo` after reconciliation MUST be rejected because its immutable
-    // `origin_anchor.source_generation` is stale!
-    {
-        let w = app.world();
-        let root_param_rows: usize = collect_descendants(w, insp_body)
-            .into_iter()
-            .filter_map(|e| w.get::<UniversalFormState>(e))
-            .map(|fs| {
-                fs.rows
-                    .keys()
-                    .filter(|addr| {
-                        matches!(addr.path.segments(), [PathSegment::RootProp(_)])
-                    })
-                    .count()
-            })
-            .sum();
-        assert_eq!(
-            root_param_rows, 0,
-            "Cmd+Z Undo from `button(0)` back to `button()` must immediately display 0-arg `button(()->Unit)`"
-        );
-    }
-    app.world_mut().trigger(UniversalOverloadSelected {
-        entity: event_target,
-        target_address: target_address.clone(),
-        signature: SignatureKey::new("button(Any,()->Unit)"),
-        token: token_before_undo,
-    });
+    // Delayed event carrying retired `valid_token` MUST be rejected!
     app.world_mut().trigger(UniversalAddModifierRequested {
-        entity: event_target,
-        target_address: target_address.clone(),
-        method_name: "opacity".into(),
-        token: token_before_undo,
-    });
-    app.world_mut().flush();
-    assert_eq!(
-        app.world().resource::<EditorProject>().documents["ui/overload.hks"].source,
-        initial_empty_parens,
-        "formerly valid token minted before Cmd+Z Undo must be rejected via immutable origin_anchor generation check"
-    );
-
-    // Switch forward again to `button(0)` and then back to `button { text("Save") }.padding(12)`!
-    let token_after_undo = collect_descendants(app.world(), insp_body)
-        .into_iter()
-        .find_map(|e| app.world().get::<UniversalAddPropertyButton>(e))
-        .unwrap()
-        .token;
-    app.world_mut().trigger(UniversalOverloadSelected {
-        entity: event_target,
-        target_address: target_address.clone(),
-        signature: SignatureKey::new("button(Any,()->Unit)"),
-        token: token_after_undo,
-    });
-    app.world_mut().flush();
-    reconcile_right_inspector_in_world(app.world_mut(), insp_body);
-    app.update();
-
-    let token2 = collect_descendants(app.world(), insp_body)
-        .into_iter()
-        .find_map(|e| app.world().get::<UniversalAddPropertyButton>(e))
-        .unwrap()
-        .token;
-    app.world_mut().trigger(UniversalOverloadSelected {
         entity: event_target,
         target_address,
-        signature: SignatureKey::new("button(()->Unit)"),
-        token: token2,
+        method_name: "clip".into(),
+        token: valid_token,
     });
     app.world_mut().flush();
-    reconcile_right_inspector_in_world(app.world_mut(), insp_body);
-    app.update();
     assert_eq!(
         app.world().resource::<EditorProject>().documents["ui/overload.hks"].source,
-        "global fn view() -> UiNode {\n    canvas {\n        button { text(\"Save\") }.padding(12)\n    }\n}\n"
-    );
-
-    // 2. Comment inside call-head parens: `button(/* keep */) { text("Save") }` <->
-    //    `button(/* keep */ 0) { text("Save") }` preserves `/* keep */` in BOTH directions!
-    let initial_comment_parens =
-        "global fn view() -> UiNode {\n    canvas {\n        button(/* keep */) { text(\"Save\") }\n    }\n}\n";
-    let (mut app_c, insp_c) = setup_ui_inspector_test_app(
-        "ui/comment_btn.hks",
-        initial_comment_parens,
-        |n| n.callee_name == "button",
-    );
-    let (ev_target_c, addr_c, tok_c1) = {
-        let w = app_c.world();
-        let b = collect_descendants(w, insp_c)
-            .into_iter()
-            .find_map(|e| w.get::<UniversalAddPropertyButton>(e))
-            .unwrap();
-        (b.event_target, b.target_address.clone(), b.token)
-    };
-    app_c.world_mut().trigger(UniversalOverloadSelected {
-        entity: ev_target_c,
-        target_address: addr_c.clone(),
-        signature: SignatureKey::new("button(Any,()->Unit)"),
-        token: tok_c1,
-    });
-    app_c.world_mut().flush();
-    reconcile_right_inspector_in_world(app_c.world_mut(), insp_c);
-    app_c.update();
-    assert_eq!(
-        app_c.world().resource::<EditorProject>().documents["ui/comment_btn.hks"].source,
-        "global fn view() -> UiNode {\n    canvas {\n        button(/* keep */ 0) { text(\"Save\") }\n    }\n}\n"
-    );
-
-    let tok_c2 = collect_descendants(app_c.world(), insp_c)
-        .into_iter()
-        .find_map(|e| app_c.world().get::<UniversalAddPropertyButton>(e))
-        .unwrap()
-        .token;
-    app_c.world_mut().trigger(UniversalOverloadSelected {
-        entity: ev_target_c,
-        target_address: addr_c,
-        signature: SignatureKey::new("button(()->Unit)"),
-        token: tok_c2,
-    });
-    app_c.world_mut().flush();
-    reconcile_right_inspector_in_world(app_c.world_mut(), insp_c);
-    app_c.update();
-    assert_eq!(
-        app_c.world().resource::<EditorProject>().documents["ui/comment_btn.hks"].source,
-        initial_comment_parens
+        after_add,
+        "retired InteractionToken must be rejected without mutating source"
     );
 }
 
@@ -1434,7 +1283,7 @@ global struct BadgeTheme {
 }
 
 global fn view() -> UiNode {
-    canvas {
+    box {
         image("ui/old_btn").padding(16)
     }
 }
@@ -1578,7 +1427,7 @@ fn quick_texture_enforces_driver_and_token_protection_and_overload_switch_handle
 
     // 1. `P0-02` (a): `image(currentTexture)` — Quick Texture chips MUST be disabled with a driven
     //    notice, and firing `QuickPickActivated` MUST NOT overwrite `currentTexture`!
-    let driven_image_hks = "global fn view(currentTexture: String) -> UiNode {\n    canvas {\n        image(currentTexture).padding(16)\n    }\n}\n";
+    let driven_image_hks = "global fn view(currentTexture: String) -> UiNode {\n    box {\n        image(currentTexture).padding(16)\n    }\n}\n";
     let (mut app_img, insp_img) = setup_ui_inspector_test_app(
         "ui/driven_img.hks",
         driven_image_hks,
@@ -1631,7 +1480,7 @@ fn quick_texture_enforces_driver_and_token_protection_and_overload_switch_handle
 
     // 2. `P0-02` (b): `button { text("Play") }.buttonImage(resolveTexture())` — Quick Texture chips
     //    MUST be disabled and reject `QuickPickActivated`!
-    let driven_btn_hks = "fn resolveTexture() -> String { \"ui/a\" }\nglobal fn view() -> UiNode {\n    canvas {\n        button { text(\"Play\") }.buttonImage(resolveTexture())\n    }\n}\n";
+    let driven_btn_hks = "fn resolveTexture() -> String { \"ui/a\" }\nglobal fn view() -> UiNode {\n    box {\n        button { text(\"Play\") }.buttonImage(resolveTexture())\n    }\n}\n";
     let (mut app_btn, insp_btn) = setup_ui_inspector_test_app(
         "ui/driven_btn.hks",
         driven_btn_hks,
@@ -1666,7 +1515,7 @@ fn quick_texture_enforces_driver_and_token_protection_and_overload_switch_handle
     );
 
     // 3. `P0-02` (c): Stale Quick Texture token & changed selection rejection on writable `image`!
-    let lit_two_imgs_hks = "global fn view() -> UiNode {\n    canvas {\n        image(\"ui/first\").opacity(0.8)\n        image(\"ui/second\")\n    }\n}\n";
+    let lit_two_imgs_hks = "global fn view() -> UiNode {\n    box {\n        image(\"ui/first\").opacity(0.8)\n        image(\"ui/second\")\n    }\n}\n";
     let (mut app_lit, insp_lit) = setup_ui_inspector_test_app(
         "ui/lit_imgs.hks",
         lit_two_imgs_hks,
@@ -1829,34 +1678,61 @@ fn quick_texture_enforces_driver_and_token_protection_and_overload_switch_handle
         "stale-token or mismatched-address CancelScrub must NEVER cancel an active scrub!"
     );
 
-    // 5. §4.3 `P2`: `button(/* keep */ 0,) { text("Save") }` (with trailing comma!) switches
-    //    cleanly to 0-arg `button(/* keep */) { text("Save") }` while preserving `/* keep */`!
+    // 5. `button(/* keep */ 0,) { text("Save") }` parses cleanly under 0.5.0 single-sig `button`!
     let trailing_comma_hks =
-        "global fn view() -> UiNode {\n    canvas {\n        button(/* keep */ 0,) { text(\"Save\") }\n    }\n}\n";
-    let (mut app_tc, insp_tc) = setup_ui_inspector_test_app(
+        "global fn view() -> UiNode {\n    box {\n        button(/* keep */ 0,) { text(\"Save\") }\n    }\n}\n";
+    let (app_tc, _insp_tc) = setup_ui_inspector_test_app(
         "ui/trailing_comma_btn.hks",
         trailing_comma_hks,
         |n| n.callee_name == "button",
     );
-    let (ev_target_tc, addr_tc, tok_tc) = {
-        let w = app_tc.world();
-        let b = collect_descendants(w, insp_tc)
-            .into_iter()
-            .find_map(|e| w.get::<UniversalAddPropertyButton>(e))
-            .unwrap();
-        (b.event_target, b.target_address.clone(), b.token)
-    };
-    app_tc.world_mut().trigger(UniversalOverloadSelected {
-        entity: ev_target_tc,
-        target_address: addr_tc,
-        signature: SignatureKey::new("button(()->Unit)"),
-        token: tok_tc,
-    });
-    app_tc.world_mut().flush();
-    reconcile_right_inspector_in_world(app_tc.world_mut(), insp_tc);
-    app_tc.update();
-    assert_eq!(
-        app_tc.world().resource::<EditorProject>().documents["ui/trailing_comma_btn.hks"].source,
-        "global fn view() -> UiNode {\n    canvas {\n        button(/* keep */) { text(\"Save\") }\n    }\n}\n"
+    assert!(
+        hiraku_engine::authoring::check_ui_source(
+            "ui/trailing_comma_btn.hks",
+            &app_tc.world().resource::<EditorProject>().documents["ui/trailing_comma_btn.hks"].source
+        )
+        .is_empty()
     );
+}
+
+#[test]
+fn p1_14_grid_drag_reorder_excludes_self_and_evaluates_pre_drag_sibling_slots() {
+    let grid_src = r#"global fn view() -> UiNode {
+    box {
+        grid(2) {
+            box {}.size(200, 100)
+            box {}.size(200, 100)
+            box {}.size(200, 100)
+            box {}.size(200, 100)
+        }.width(420).gap(20)
+    }
+}
+"#;
+    let snapshot = parse_ui_document(grid_src, (1920, 1080));
+    let grid = snapshot
+        .nodes
+        .iter()
+        .find(|n| n.kind == crate::model::ui_document::UiWidgetKind::Grid)
+        .expect("grid node");
+    assert_eq!(grid.children.len(), 4);
+    let item0_id = grid.children[0];
+    let item3_rect = snapshot.node(grid.children[3]).unwrap().resolved_rect;
+    let item0_rect = snapshot.node(item0_id).unwrap().resolved_rect;
+
+    // Dragging item 0 onto item 3's cell must select target index 3 (NOT itself at index 0!).
+    let target = super::canvas_gestures::compute_flow_drop_sibling_index(
+        &snapshot,
+        item0_id,
+        item3_rect,
+    );
+    assert_eq!(target, Some(3), "expected grid drop onto cell 3, got {target:?}");
+
+    // Tiny nudge inside item 0's own cell must return None (no-op).
+    let tiny_nudge = [item0_rect[0] + 4.0, item0_rect[1] + 4.0, item0_rect[2], item0_rect[3]];
+    let noop = super::canvas_gestures::compute_flow_drop_sibling_index(
+        &snapshot,
+        item0_id,
+        tiny_nudge,
+    );
+    assert_eq!(noop, None, "tiny nudge inside original cell must be a no-op");
 }

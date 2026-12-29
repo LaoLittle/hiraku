@@ -407,7 +407,22 @@ impl PropertyRowShell {
         // Tier-5 safe fallback ALWAYS mounts the read-only fallback widget + Jump to Source (never an editable Driven input).
         let is_whole_driven =
             !is_tier5_fallback && matches!(spec.snapshot.value, ReadValue::Driven { .. });
-        if is_whole_driven {
+        let defer_representation_switch = preserve_active_value_controls
+            && existing_row.is_some()
+            && chrome.is_whole_driven != is_whole_driven;
+
+        if defer_representation_switch {
+            // P2-9: External `[fx]` <-> literal switch while the user is actively editing a
+            // writable row defers teardown/hiding until commit or cancellation (replayed via
+            // `PendingUniversalReconcile`), preserving focus and uncommitted text.
+            if chrome.is_whole_driven {
+                if let Some(driven_ent) = chrome.driven_container {
+                    refresh_bindings_in_subtree(world, driven_ent, &binding);
+                }
+            } else {
+                refresh_bindings_in_subtree(world, chrome.value_slot, &binding);
+            }
+        } else if is_whole_driven {
             if !preserve_active_value_controls {
                 clear_children(world, chrome.value_slot);
                 chrome.active_tier = None;
@@ -496,7 +511,7 @@ impl PropertyRowShell {
                 row.root,
                 spec,
                 &binding,
-                controls_enabled && !is_whole_driven,
+                controls_enabled && !chrome.is_whole_driven,
                 &mut chrome,
             );
         }
@@ -976,11 +991,11 @@ fn reconcile_whole_driven_overlay(
         {
             seed_text_field(&mut editable, &mut sync, expr_source.clone());
         }
-    }
-    if let Some(tf) = world.get::<TextField>(input).copied()
-        && let Some(mut ph_node) = world.get_mut::<Node>(tf.placeholder)
-    {
-        ph_node.display = visible(expr_source.is_empty());
+        if let Some(tf) = world.get::<TextField>(input).copied()
+            && let Some(mut ph_node) = world.get_mut::<Node>(tf.placeholder)
+        {
+            ph_node.display = visible(expr_source.is_empty());
+        }
     }
     let rw_mode = if controls_enabled {
         TextReadWriteMode::Editable

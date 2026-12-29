@@ -257,6 +257,9 @@ pub enum CommandFields {
     },
     Choice {
         prompt: String,
+        prompt_is_expr: bool,
+        prompt_span: Option<Range<usize>>,
+        has_dynamic_prompt_branch: bool,
     },
     ChoiceOption {
         label: String,

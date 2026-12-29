@@ -19,8 +19,9 @@ use std::sync::Arc;
 
 use bevy::prelude::*;
 use hiraku_schema::{
-    AssetKind, CatalogDomain, ColorEncoding, DurationSyntax, EnumSchemaRef, EnumVariantSchema,
-    PropertySchema, PropertySubType, ScalarKind, ScopedCatalogQuery, StructSchemaRef, ValueDomain,
+    AssetKind, CatalogDomain, ColorEncoding, DimensionConstraints, DurationSyntax, EnumSchemaRef,
+    EnumVariantSchema, PropertySchema, PropertySubType, ScalarKind, ScopedCatalogQuery,
+    StructSchemaRef, ValueDomain,
 };
 
 use crate::model::universal_inspector::{PropertySnapshot, ReadValue};
@@ -31,6 +32,7 @@ use super::context::{
 use super::drawers::{
     atomic::mount_or_reconcile_atomic_drawer,
     color::mount_or_reconcile_color_drawer,
+    dimension::mount_or_reconcile_dimension_drawer,
     fallback::mount_or_reconcile_tier5_fallback,
     picker::mount_or_reconcile_catalog_picker_drawer,
     semantic::{
@@ -74,6 +76,10 @@ pub enum SemanticDrawerKind {
     Easing,
     MarkupText,
     UnitScalar,
+    Dimension {
+        constraints: DimensionConstraints,
+        optional: bool,
+    },
 }
 
 /// Tier-3 `ValueDomain` atomic drawer descriptor.
@@ -387,6 +393,20 @@ impl PropertyDrawerRegistry {
                 SemanticDrawerKind::UnitScalar => {
                     mount_or_reconcile_unit_scalar_drawer(world, slot, spec, binding, ctx);
                 }
+                SemanticDrawerKind::Dimension {
+                    constraints,
+                    optional,
+                } => {
+                    mount_or_reconcile_dimension_drawer(
+                        world,
+                        slot,
+                        *constraints,
+                        *optional,
+                        spec,
+                        binding,
+                        ctx.controls_enabled,
+                    );
+                }
             },
             DrawerTier::Tier3Atomic(kind) => {
                 mount_or_reconcile_atomic_drawer(world, slot, kind, spec, binding, ctx);
@@ -489,6 +509,26 @@ fn resolve_tier2_semantic(
         }
         (ValueDomain::String, PropertySubType::MarkupText) => {
             Some(SemanticDrawerKind::MarkupText)
+        }
+        (ValueDomain::Dimension, PropertySubType::Dimension(constraints)) => {
+            Some(SemanticDrawerKind::Dimension {
+                constraints: *constraints,
+                optional: false,
+            })
+        }
+        (ValueDomain::Dimension, _) => Some(SemanticDrawerKind::Dimension {
+            constraints: DimensionConstraints::size(),
+            optional: false,
+        }),
+        (ValueDomain::Optional(inner), _) if matches!(inner.domain, ValueDomain::Dimension) => {
+            let constraints = match (&inner.subtype, subtype) {
+                (PropertySubType::Dimension(c), _) | (_, PropertySubType::Dimension(c)) => *c,
+                _ => DimensionConstraints::size(),
+            };
+            Some(SemanticDrawerKind::Dimension {
+                constraints,
+                optional: true,
+            })
         }
         (
             ValueDomain::Float | ValueDomain::Int,

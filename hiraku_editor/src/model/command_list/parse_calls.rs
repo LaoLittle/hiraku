@@ -9,7 +9,7 @@ use super::source_patch::slice;
 use super::summaries::format_action_summary;
 use super::types::{CommandFields, CommandItem, CommandKind};
 use super::values::{callee_name, expr_as_string};
-use hiraku_script::ast::{Expr, ExprKind};
+use hiraku_script::ast::{Expr, ExprKind, Stmt};
 
 pub(super) fn collect_ui_call(
     ctx: ExprContext<'_>,
@@ -133,7 +133,7 @@ pub(super) fn collect_container(
         handle_env,
     } = ctx;
     let span = expr.span.start..expr.span.end;
-    // 2. Choice block (`choice { ... }` or `choice("Prompt") { ... }`)
+    // 2. Choice block (`choice { prompt("...") option("Label") { ... } }`)
     //    and ChoiceOption (`option("Label") { ... }`, optionally chained with `.enable(cond)` / `.params(val)`).
     if let ExprKind::Call {
         callee,
@@ -143,14 +143,79 @@ pub(super) fn collect_container(
     } = &expr.kind
         && callee_name(callee) == "choice"
     {
-        let prompt = arguments
-            .first()
-            .and_then(|a| expr_as_string(&a.value))
-            .unwrap_or_default();
-        let summary = if prompt.is_empty() {
-            format!("choice ({} options)", block.statements.len())
+        let mut prompt = String::new();
+        let mut prompt_is_expr = false;
+        let mut prompt_span: Option<std::ops::Range<usize>> = None;
+        let mut direct_prompt_stmt_idx: Option<usize> = None;
+
+        for (idx, child) in block.statements.iter().enumerate() {
+            if let Stmt::Expr(call_expr) = child
+                && let ExprKind::Call {
+                    callee: inner_callee,
+                    arguments: inner_args,
+                    trailing_block: None,
+                    ..
+                } = &call_expr.kind
+                && callee_name(inner_callee.as_ref()) == "prompt"
+                && inner_args.len() == 1
+            {
+                prompt_span = Some(call_expr.span.start..call_expr.span.end);
+                direct_prompt_stmt_idx = Some(idx);
+                if let Some(lit) = expr_as_string(&inner_args[0].value) {
+                    prompt = lit;
+                    prompt_is_expr = false;
+                } else {
+                    prompt = source
+                        .get(inner_args[0].value.span.start..inner_args[0].value.span.end)
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    prompt_is_expr = true;
+                }
+                break;
+            }
+        }
+
+        // Check for conditional/nested `prompt(...)` inside branches when no direct top-level
+        // `prompt(...)` statement is present.
+        let has_dynamic_prompt_branch = prompt_span.is_none()
+            && block
+                .statements
+                .iter()
+                .any(|s| stmt_contains_prompt_call(s));
+
+        // Fallback for reading legacy `choice("Prompt") { ... }` if no in-body prompt exists.
+        if prompt_span.is_none()
+            && !has_dynamic_prompt_branch
+            && let Some(first_arg) = arguments.first()
+        {
+            if let Some(lit) = expr_as_string(&first_arg.value) {
+                prompt = lit;
+            } else {
+                prompt = source
+                    .get(first_arg.value.span.start..first_arg.value.span.end)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                prompt_is_expr = !prompt.is_empty();
+            }
+        }
+
+        let option_count = block
+            .statements
+            .iter()
+            .filter(|s| matches!(s, Stmt::Expr(e) if extract_option_chain(e).is_some()))
+            .count();
+        let summary = if !prompt.is_empty() {
+            if prompt_is_expr {
+                format!("choice ({prompt})")
+            } else {
+                format!("choice \"{prompt}\"")
+            }
+        } else if has_dynamic_prompt_branch {
+            format!("choice (conditional prompt, {option_count} options)")
         } else {
-            format!("choice \"{prompt}\"")
+            format!("choice ({option_count} options)")
         };
         out.push(CommandItem {
             id: 0,
@@ -160,10 +225,18 @@ pub(super) fn collect_container(
             line: line_idx.line_at(expr.span.start),
             summary,
             raw_source: raw,
-            fields: CommandFields::Choice { prompt },
+            fields: CommandFields::Choice {
+                prompt,
+                prompt_is_expr,
+                prompt_span,
+                has_dynamic_prompt_branch,
+            },
         });
         let mut child_env = handle_env.clone();
-        for child in &block.statements {
+        for (idx, child) in block.statements.iter().enumerate() {
+            if direct_prompt_stmt_idx == Some(idx) {
+                continue;
+            }
             collect_stmt(source, line_idx, child, indent + 1, &mut child_env, out);
         }
         return None;
@@ -452,4 +525,41 @@ pub(super) fn try_parse_invocation(
             }),
         }),
     ))
+}
+
+fn stmt_contains_prompt_call(stmt: &Stmt) -> bool {
+    match stmt {
+        Stmt::Expr(expr) => expr_contains_prompt_call(expr),
+        Stmt::While { body, .. } => body.statements.iter().any(stmt_contains_prompt_call),
+        _ => false,
+    }
+}
+
+fn expr_contains_prompt_call(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Call {
+            callee,
+            trailing_block,
+            ..
+        } => {
+            if callee_name(callee.as_ref()) == "prompt" {
+                return true;
+            }
+            trailing_block
+                .as_ref()
+                .is_some_and(|b| b.statements.iter().any(stmt_contains_prompt_call))
+        }
+        ExprKind::Block(b) => b.statements.iter().any(stmt_contains_prompt_call),
+        ExprKind::If {
+            then_block,
+            else_block,
+            ..
+        } => {
+            then_block.statements.iter().any(stmt_contains_prompt_call)
+                || else_block
+                    .as_ref()
+                    .is_some_and(|b| b.statements.iter().any(stmt_contains_prompt_call))
+        }
+        _ => false,
+    }
 }

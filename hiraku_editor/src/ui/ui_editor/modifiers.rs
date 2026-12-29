@@ -893,13 +893,9 @@ fn on_ui_universal_add_modifier_requested(
                     && let Some(node) = state.model.node(sel)
                 {
                     let w = f64::from(node.resolved_rect[2].round().max(8.0));
-                    let h = f64::from(node.resolved_rect[3].round().max(8.0));
                     (
                         proj.property.clone(),
-                        LeafWrite::SelectVariant {
-                            variant: "abs".into(),
-                            payload: vec![PropertyLiteral::float(w), PropertyLiteral::float(h)],
-                        },
+                        LeafWrite::SetLiteral(PropertyLiteral::dim_px(w)),
                     )
                 } else if let Some(PropertyLiteral::Enum {
                     variant, payload, ..
@@ -1788,6 +1784,7 @@ pub(super) fn spawn_trailing_block_modifiers_section(
     commands: &mut Commands,
     slot_ent: Entity,
     node: &UiWidgetNode,
+    modal_param: Option<&str>,
 ) {
     let skip_onclick = node.kind == UiWidgetKind::Button || node.on_click_raw.is_some();
     let block_mods: Vec<(usize, &crate::model::ui_document::UiModifier)> = node
@@ -1952,25 +1949,40 @@ pub(super) fn spawn_trailing_block_modifiers_section(
             .add_children(&[header_row, control_host])
             .id();
 
-        let presets: &[(&str, &str)] = match m.method.as_str() {
-            "onBack" => &[
-                ("close()", "{ close() }"),
-                ("ui.close", "{ ui.close(()) }"),
-                ("Hide UI", "{ story.hideInterface() }"),
+        let mp = modal_param
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "close")
+            .unwrap_or("modal");
+        let presets: Vec<(String, String)> = match m.method.as_str() {
+            "onBack" => vec![
+                (format!("{mp}.close(())"), format!("{{ {mp}.close(()) }}")),
+                ("Hide UI".into(), "{ story.hideInterface() }".into()),
             ],
-            "onShortcut" => &[
-                ("Esc -> close", "(\"Escape\") { close() }"),
-                ("RightClick", "(\"MouseRight\") { close() }"),
-                ("H -> History", "(\"KeyH\") { ui.open(.history) }"),
+            "onShortcut" => vec![
+                (
+                    "Esc -> close".into(),
+                    format!("(\"Escape\") {{ {mp}.close(()) }}"),
+                ),
+                (
+                    "RightClick".into(),
+                    format!("(\"MouseRight\") {{ {mp}.close(()) }}"),
+                ),
+                (
+                    "H -> History".into(),
+                    "(\"KeyH\") { ui.openRole(roles.history, ()) }".into(),
+                ),
             ],
-            "onHoverChange" => &[("No-op", "{ h: Bool -> () }")],
-            "onChange" => ON_CHANGE_PRESETS,
-            "onCommit" => &[
-                ("Float", "{ v: Float -> () }"),
-                ("String", "{ v: String -> () }"),
+            "onHoverChange" => vec![("No-op".into(), "{ h: Bool -> () }".into())],
+            "onChange" => ON_CHANGE_PRESETS
+                .iter()
+                .map(|(l, v)| ((*l).to_string(), (*v).to_string()))
+                .collect(),
+            "onCommit" => vec![
+                ("Float".into(), "{ v: Float -> () }".into()),
+                ("String".into(), "{ v: String -> () }".into()),
             ],
-            "after" => &[("close()", "{ close() }"), ("ui.close", "{ ui.close(()) }")],
-            _ => &[],
+            "after" => vec![(format!("{mp}.close(())"), format!("{{ {mp}.close(()) }}"))],
+            _ => Vec::new(),
         };
         if !presets.is_empty() {
             let p_row = commands
@@ -1985,9 +1997,7 @@ pub(super) fn spawn_trailing_block_modifiers_section(
                     }
                 })
                 .id();
-            for (plbl, pval) in presets {
-                let p_label = (*plbl).to_string();
-                let p_val = (*pval).to_string();
+            for (p_label, p_val) in presets {
                 let chip = commands
                     .spawn_scene(bsn! {
                         Node {

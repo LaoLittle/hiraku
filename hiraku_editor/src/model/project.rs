@@ -3653,62 +3653,102 @@ impl EditorProject {
         self.bump();
     }
 
-    /// Binds a UI `.hks` component screen to a Hiraku UI role (`.title`, `.dialogue`, `.choice`, etc.)
-    /// inside `startup.hks`. For `.title`, also wires the title-screen launcher loop before the
-    /// first `story.goto(...)` when `startup.hks` does not yet call `ui.open(...)` for the title.
+    /// Binds a UI `.hks` component screen to a Hiraku UI role (`roles.title`, `roles.dialogue`,
+    /// `roles.choice`, etc.) inside `startup.hks`. For `title`, matches the 0.5.0 `roles.title`
+    /// (`Modal<Unit, Unit>`) contract when compatible, or wires a direct `ui.open(...)` loop
+    /// handling `"newGame"` and `"settings"` for `Modal<Unit, String>` title screens.
     pub fn bind_ui_screen_in_startup(&mut self, ui_path: &str, role: &str) -> bool {
         let Some(current_src) = self.documents.get("startup.hks").map(|d| d.source.clone()) else {
             self.log_error("startup.hks not found in project");
             return false;
         };
-        let fn_name = self
+        let ui_doc_src = self
             .documents
             .get(ui_path)
-            .and_then(|d| hiraku_script::parse_program(&d.source).ok())
-            .and_then(|p| hiraku_ui::exported_ui_functions(&p).into_iter().next())
+            .map(|d| d.source.clone())
+            .unwrap_or_default();
+        let ui_model = super::ui_document::parse_ui_document(&ui_doc_src, self.canvas_size);
+        let entry = ui_model.outline.active_entry();
+        let fn_name = entry
+            .map(|e| e.name.clone())
+            .or_else(|| {
+                hiraku_script::parse_program(&ui_doc_src)
+                    .ok()
+                    .and_then(|p| hiraku_ui::exported_ui_functions(&p).into_iter().next())
+            })
             .unwrap_or_else(|| role.to_string());
         let mod_ref = Self::format_relative_script_target("startup.hks", ui_path);
         let fn_ref = format!("{mod_ref}.{fn_name}");
-        let binding_line = format!("ui.set(.{role}, {fn_ref})");
         let mut lines: Vec<String> = current_src.lines().map(ToString::to_string).collect();
-        let role_prefix = format!("ui.set(.{role},");
-        if let Some(idx) = lines.iter().position(|l| l.trim_start().starts_with(&role_prefix)) {
-            lines[idx] = binding_line;
-        } else {
-            let insert_at = lines
-                .iter()
-                .rposition(|l| l.trim_start().starts_with("ui.set("))
-                .map(|i| i + 1)
-                .unwrap_or_else(|| {
-                    lines
-                        .iter()
-                        .position(|l| !l.trim_start().starts_with("//") && !l.trim().is_empty())
-                        .unwrap_or(0)
-                });
-            lines.insert(insert_at, binding_line);
+
+        // `roles.title` requires `(Modal<Unit, Unit>) -> UiNode`. If a custom Title component
+        // returns a non-Unit payload (e.g. `Modal<Unit, String>`), open it directly via `ui.open`
+        // instead of emitting an invalid `ui.set(roles.title, ...)` binding.
+        let title_matches_unit_role = role != "title"
+            || entry.is_none_or(|e| {
+                let p_unit = matches!(
+                    e.modal_props_type.as_deref().map(str::trim),
+                    Some("Unit" | "()")
+                );
+                let r_unit = matches!(
+                    e.close_return_type.as_deref().map(str::trim),
+                    Some("Unit" | "()")
+                );
+                e.params.len() == 1 && p_unit && r_unit
+            });
+
+        if title_matches_unit_role {
+            let binding_line = format!("ui.set(roles.{role}, {fn_ref})");
+            let role_prefix = format!("ui.set(roles.{role},");
+            let legacy_role_prefix = format!("ui.set(.{role},");
+            if let Some(idx) = lines.iter().position(|l| {
+                let t = l.trim_start();
+                t.starts_with(&role_prefix) || t.starts_with(&legacy_role_prefix)
+            }) {
+                lines[idx] = binding_line;
+            } else {
+                let insert_at = lines
+                    .iter()
+                    .rposition(|l| l.trim_start().starts_with("ui.set("))
+                    .map(|i| i + 1)
+                    .unwrap_or_else(|| {
+                        lines
+                            .iter()
+                            .position(|l| !l.trim_start().starts_with("//") && !l.trim().is_empty())
+                            .unwrap_or(0)
+                    });
+                lines.insert(insert_at, binding_line);
+            }
         }
 
-        let any_doc_opens_title = self
-            .documents
-            .values()
-            .any(|d| d.source.contains("ui.open(.title") || d.source.contains(&format!("ui.open({fn_ref}")));
+        let any_doc_opens_title = self.documents.values().any(|d| {
+            d.source.contains("ui.openRole(roles.title")
+                || d.source.contains("ui.open(.title")
+                || d.source.contains(&format!("ui.open({fn_ref}"))
+        });
         if role == "title" && !any_doc_opens_title {
-            // Wrap the first top-level `story.goto(...)` inside a clean title menu loop.
             if let Some(goto_idx) = lines
                 .iter()
                 .position(|l| l.trim_start().starts_with("story.goto("))
             {
-                let goto_stmt = lines.remove(goto_idx).trim().to_string();
-                let block = vec![
-                    "while true {".to_string(),
-                    format!("    let action = ui.open({fn_ref})"),
-                    "    if action == \"newGame\" {".to_string(),
-                    format!("        {goto_stmt}"),
-                    "    }".to_string(),
-                    "}".to_string(),
-                ];
-                for (offset, l) in block.into_iter().enumerate() {
-                    lines.insert(goto_idx + offset, l);
+                if title_matches_unit_role {
+                    lines.insert(goto_idx, "ui.openRole(roles.title, ())".to_string());
+                } else {
+                    // Direct `ui.open(...)` title loop handling `"newGame"` and `"settings"`.
+                    let goto_stmt = lines.remove(goto_idx).trim().to_string();
+                    let block = vec![
+                        "while true {".to_string(),
+                        format!("    let action = ui.open({fn_ref}, ())"),
+                        "    if action == \"newGame\" {".to_string(),
+                        format!("        {goto_stmt}"),
+                        "    } else if action == \"settings\" {".to_string(),
+                        "        ui.openRole(roles.settings, ())".to_string(),
+                        "    }".to_string(),
+                        "}".to_string(),
+                    ];
+                    for (offset, l) in block.into_iter().enumerate() {
+                        lines.insert(goto_idx + offset, l);
+                    }
                 }
             }
         }
@@ -3716,7 +3756,13 @@ impl EditorProject {
         let mut next = lines.join("\n");
         next.push('\n');
         self.update_raw_source("startup.hks", next);
-        self.log_info(format!("Bound `.{role}` -> `{fn_ref}` in startup.hks"));
+        if title_matches_unit_role {
+            self.log_info(format!("Bound `roles.{role}` -> `{fn_ref}` in startup.hks"));
+        } else {
+            self.log_info(format!(
+                "Wired direct `ui.open({fn_ref}, ())` title launcher in startup.hks"
+            ));
+        }
         true
     }
 
@@ -4315,7 +4361,7 @@ impl EditorProject {
 
         let source = initial_source.unwrap_or_else(|| {
             if rel.starts_with("ui/") {
-                "global fn view(close: Fn() -> Unit) -> UiNode {\n    canvas {\n        text(\"New Screen\")\n    }\n}\n"
+                "global fn view(modal: Modal<Unit, Unit>) -> UiNode {\n    box {\n        text(\"New Screen\")\n    }\n}\n"
                     .to_string()
             } else {
                 "// Created in Hiraku Editor.\n\"Narrator\": \"New scene.\"\n".to_string()
@@ -4369,7 +4415,7 @@ impl EditorProject {
         };
         let starter_source = if is_ui_folder {
             Some(
-                "global fn view(close: Fn() -> Unit) -> UiNode {\n    canvas {\n        text(\"New Screen\")\n    }\n}\n"
+                "global fn view(modal: Modal<Unit, Unit>) -> UiNode {\n    box {\n        text(\"New Screen\")\n    }\n}\n"
                     .to_string(),
             )
         } else {
@@ -7909,8 +7955,13 @@ fn find_ui_set_choice_in_expr(expr: &hiraku_script::ast::Expr) -> Option<String>
         && matches!(&object.kind, ExprKind::Ident(n) if n == "ui")
         && name == "set"
         && arguments.len() == 2
-        && let ExprKind::Symbol(role) = &arguments[0].value.kind
-        && role == "choice"
+        && (matches!(&arguments[0].value.kind, ExprKind::Symbol(role) if role == "choice")
+            || matches!(
+                &arguments[0].value.kind,
+                ExprKind::Member { object, name }
+                    if matches!(&object.kind, ExprKind::Ident(id) if id == "roles")
+                        && name == "choice"
+            ))
     {
         if let Some((anchor, segments)) = super::graph::flatten_at_module_ref(&arguments[1].value)
             && segments.len() >= 2
@@ -8430,14 +8481,14 @@ mod tests {
         // Switch choice UI to require a 3rd parameter `danger: Bool`.
         fs::write(
             ws.join("project/ui/choice.hks"),
-            "global fn view() -> UiNode {\n    canvas {\n        choiceOptions { index: Int, label: String, danger: Bool ->\n            button(index) { text(label) }\n        }\n    }\n}\n",
+            "global fn view() -> UiNode {\n    box {\n        choiceOptions { index: Int, label: String, danger: Bool ->\n            button(index) { text(label) }\n        }\n    }\n}\n",
         )
         .unwrap();
 
         // Author entry.hks with one valid bg, one missing bg, and one choice option missing `.params(...)`.
         fs::write(
             ws.join("project/scripts/entry.hks"),
-            "bg(\"bg/019/002\").frame(50, 50, 1.125, 0, 1).time(300ms)\nbg(\"bg/default\").time(500ms)\nchoice(\"Pick\") {\n    option(\"One\") {\n        \"Narrator\": \"Hi\"\n    }\n    option(\"Two\").params(false) {\n        \"Narrator\": \"Bye\"\n    }\n}\n",
+            "bg(\"bg/019/002\").frame(50, 50, 1.125, 0, 1).time(300ms)\nbg(\"bg/default\").time(500ms)\nchoice {\n    prompt(\"Pick\")\n    option(\"One\") {\n        \"Narrator\": \"Hi\"\n    }\n    option(\"Two\").params(false) {\n        \"Narrator\": \"Bye\"\n    }\n}\n",
         )
         .unwrap();
 
@@ -8473,13 +8524,13 @@ mod tests {
         );
         assert!(
             project.diagnostics.iter().any(|d| d.path == "scripts/entry.hks"
-                && d.line == Some(4)
+                && d.line == Some(5)
                 && d.message.contains("danger: Bool")),
-            "expected missing .params(danger: Bool) at line 4, got: {:?}",
+            "expected missing .params(danger: Bool) at line 5, got: {:?}",
             project.diagnostics
         );
         assert!(
-            !project.diagnostics.iter().any(|d| d.line == Some(7)),
+            !project.diagnostics.iter().any(|d| d.line == Some(8)),
             "option with .params(false) must not be flagged"
         );
 
@@ -8489,7 +8540,7 @@ mod tests {
             .get_mut("ui/choice.hks")
             .unwrap()
             .apply_new_source(
-                "global fn view() -> UiNode {\n    canvas {\n        choiceOptions { index: Int, label: String ->\n            button(index) { text(label) }\n        }\n    }\n}\n"
+                "global fn view() -> UiNode {\n    box {\n        choiceOptions { index: Int, label: String ->\n            button(index) { text(label) }\n        }\n    }\n}\n"
                     .into(),
             );
         assert!(project.detect_choice_param_requirement().is_none());

@@ -1947,6 +1947,23 @@ pub(crate) fn validate_literal_against_numeric_policy(
 ) -> Result<(), SessionError> {
     match lit {
         PropertyLiteral::Number(num) => validate_single_numeric(*num, property_schema),
+        PropertyLiteral::Dimension(dim) => {
+            let constraints = match (&property_schema.subtype, &property_schema.domain) {
+                (PropertySubType::Dimension(c), _) => Some(*c),
+                (_, ValueDomain::Optional(inner)) => match inner.subtype {
+                    PropertySubType::Dimension(c) => Some(c),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(c) = constraints {
+                c.validate_value(*dim)
+                    .map_err(|e| SessionError::InvalidWrite(e.to_string()))
+            } else {
+                dim.validate()
+                    .map_err(|e| SessionError::InvalidWrite(e.to_string()))
+            }
+        }
         PropertyLiteral::Vector(nums) => {
             for &n in nums {
                 validate_single_numeric(n, property_schema)?;
@@ -2120,6 +2137,7 @@ fn format_hson_literal(
     match lit {
         PropertyLiteral::Null => "null".into(),
         PropertyLiteral::Bool(b) => b.to_string(),
+        PropertyLiteral::Dimension(dim) => dim.to_hks_canonical(),
         PropertyLiteral::Number(num) => {
             let want_int = property_schema.domain.is_integer_only();
             format_numeric_for_hson(*num, want_int, property_schema)

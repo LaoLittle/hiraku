@@ -12,6 +12,7 @@ pub mod project;
 pub mod psd;
 pub mod settings_doc;
 pub mod ui_document;
+pub mod ui_preview_layout;
 pub mod universal_inspector;
 pub mod workspace;
 

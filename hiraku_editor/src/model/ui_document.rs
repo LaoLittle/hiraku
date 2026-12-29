@@ -1,25 +1,26 @@
-//! Structured AST model and lossless span-based editor for Hiraku UI component documents (`ui/*.hks`).
+//! Structured AST model, authoritative Bevy/Taffy preview geometry, and lossless editors for
+//! Hiraku 0.5.0 UI component documents (`ui/*.hks`).
 //!
 //! Parses any UI `.hks` file via `hiraku_script::parse_program`, extracts its module outline
 //! (imports, module `global var`/`let` state, helper functions, and all exported `global fn` UI
-//! entry points), walks its visual widget hierarchy (`canvas`, `screen`, `column`, `row`, `image`,
-//! `art`, `text`, `button`, `choiceOptions`, `slider`, `toggle`, `checkbox`, `textInput`,
-//! `scroll`/`scrollable`, `progress`, `spacer`, plus structural `if`/`else`/`while` blocks),
-//! captures all engine UI modifiers with lossless spans, resolves logical canvas rectangles for
-//! both `.abs(x, y)` and `.rel(px, py)` coordinates, and applies lossless span edits back to the
-//! HKS source while preserving surrounding helpers, imports, shaders, comments, and reactive
-//! bindings.
+//! entry points), walks its 0.5.0 visual widget hierarchy (`box`, `column`, `row`, `grid`,
+//! `scroll`, `image`, `text`, `button`, `choiceOptions`, `slider`, `toggle`, `checkbox`,
+//! `textInput`, `progress`, `spacer`, plus structural `if`/`else`/`while` blocks), solves
+//! authoritative preview rectangles via Bevy 0.20 / Taffy 0.14 (`UiSurface`), tracks
+//! last-write-wins `EffectivePropertyOwners`, and routes canvas move/resize edits through
+//! `HksSourceBackend`.
 
 use std::hash::{BuildHasher, Hash, Hasher};
 use std::ops::Range;
 use std::sync::LazyLock;
 
 use hiraku_schema::{
-    ArgProjection, AssetKind, CallableKey, CallableRole, ColorEncoding, ExpressionMode,
-    FluentModifierSchema, InvocationSchema, InvocationVariantSchema, NumericLiteral, NumericPolicy,
-    NumericRange, ParamDecl, ParamId, ParamNames, ParameterOmission, PluginSchemaBundle,
-    PreviewCapability, ProjectedProperty, PropertyLiteral, PropertySchema, PropertySubType,
-    ScriptDomain, SignatureKey, UiMeta, ValueDomain,
+    ArgProjection, AssetKind, CallableKey, CallableRole, ColorEncoding, DimensionUnit,
+    DimensionValue, ExpressionMode, FluentModifierSchema, InvocationSchema,
+    InvocationVariantSchema, NumericLiteral, NumericPolicy, NumericRange, ParamDecl, ParamId,
+    ParamNames, ParameterOmission, PluginSchemaBundle, PreviewCapability, ProjectedProperty,
+    PropertyLiteral, PropertySchema, PropertySubType, ScriptDomain, SignatureKey, UiMeta,
+    ValueDomain,
 };
 use hiraku_script::{
     Span,
@@ -27,11 +28,22 @@ use hiraku_script::{
     cst::SyntaxTree,
 };
 
+pub use super::ui_preview_layout::{
+    AxisPropertyOwner, EffectivePropertyOwners, FlowMainAxis, PositionPropertyOwner,
+    SizeAxisOwnerKind, UiAbsolutePositionSpec, UiAlign, UiAnchor, UiJustify, UiNodeLayoutSpec,
+    UiPaddingSpec, UiPreviewEnvironment, UiScrollAxis, apply_canvas_move_via_hks,
+    apply_canvas_move_via_hks_in_entry, apply_canvas_resize_via_hks,
+    apply_canvas_resize_via_hks_in_entry, convert_widget_to_absolute_placement,
+    convert_widget_to_absolute_placement_in_entry, solve_ui_preview_layout,
+    solve_ui_preview_layout_with_env, weighted_main_axis,
+};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UiWidgetKind {
-    Canvas,
+    Box,
     Column,
     Row,
+    Grid,
     Image,
     Text,
     Button,
@@ -52,9 +64,10 @@ pub enum UiWidgetKind {
 impl UiWidgetKind {
     pub fn display_name(self) -> &'static str {
         match self {
-            Self::Canvas => "Canvas",
+            Self::Box => "Box",
             Self::Column => "Column",
             Self::Row => "Row",
+            Self::Grid => "Grid",
             Self::Image => "Image",
             Self::Text => "Text",
             Self::Button => "Button",
@@ -63,7 +76,7 @@ impl UiWidgetKind {
             Self::Toggle => "Toggle",
             Self::Checkbox => "Checkbox",
             Self::TextInput => "TextInput",
-            Self::Scroll => "Scrollable",
+            Self::Scroll => "Scroll",
             Self::Progress => "Progress",
             Self::Spacer => "Spacer",
             Self::IfBranch => "If",
@@ -76,9 +89,10 @@ impl UiWidgetKind {
     pub fn is_container(self) -> bool {
         matches!(
             self,
-            Self::Canvas
+            Self::Box
                 | Self::Column
                 | Self::Row
+                | Self::Grid
                 | Self::Button
                 | Self::ChoiceOptions
                 | Self::Scroll
@@ -89,29 +103,32 @@ impl UiWidgetKind {
         )
     }
 
+    pub fn is_flow_container(self) -> bool {
+        matches!(
+            self,
+            Self::Column | Self::Row | Self::Grid | Self::Scroll | Self::ChoiceOptions
+        )
+    }
+
     pub fn is_control_flow(self) -> bool {
         matches!(self, Self::IfBranch | Self::ElseBranch | Self::LoopBlock)
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum UiCoordUnit {
-    Abs,
-    Rel,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UiInsertWidgetKind {
+    Box,
+    Column,
+    Row,
+    Grid,
+    Scroll,
     Image,
     Text,
     Button,
     ImageButton,
-    Column,
-    Row,
     Slider,
     Toggle,
     Checkbox,
-    Scrollable,
     Progress,
     TextInput,
     Spacer,
@@ -268,13 +285,12 @@ pub fn ui_exact_widget_invocation_schema(callee: &str) -> Option<&'static Invoca
 }
 
 /// Resolves the `ScriptDomain::Ui` widget constructor [`InvocationSchema`] for `callee`
-/// (supporting project helper aliases `"scroll"` -> `"scrollable"` and `"art"` -> `"image"`).
+/// (supporting project helper alias `"art"` -> `"image"`).
 pub fn ui_widget_invocation_schema(callee: &str) -> Option<&'static InvocationSchema> {
     if let Some(exact) = ui_exact_widget_invocation_schema(callee) {
         return Some(exact);
     }
     let alias = match callee {
-        "scroll" => "scrollable",
         "art" => "image",
         _ => return None,
     };
@@ -282,8 +298,8 @@ pub fn ui_widget_invocation_schema(callee: &str) -> Option<&'static InvocationSc
 }
 
 /// Returns `true` when `callee` is declared with [`CallableRole::ContentBuilder`] in
-/// `universal_schema_bundle(ScriptDomain::Ui)` (`screen`, `canvas`, `column`, `row`,
-/// `scrollable`, `button`, `toggle`, `choiceOptions`).
+/// `universal_schema_bundle(ScriptDomain::Ui)` (`box`, `column`, `row`, `grid`,
+/// `scroll`, `button`, `toggle`, `choiceOptions`).
 pub fn ui_widget_is_content_builder(callee: &str) -> bool {
     ui_widget_invocation_schema(callee)
         .is_some_and(|inv| inv.role == CallableRole::ContentBuilder)
@@ -522,6 +538,7 @@ fn stmt_full_span_start(stmt: &Stmt) -> usize {
         | Stmt::Protocol { span, .. }
         | Stmt::TypeAlias { span, .. }
         | Stmt::Let { span, .. }
+        | Stmt::LetTuple { span, .. }
         | Stmt::LetDestructure { span, .. }
         | Stmt::Global { span, .. }
         | Stmt::Assign { span, .. }
@@ -543,6 +560,7 @@ fn stmt_full_span_end(stmt: &Stmt) -> usize {
         | Stmt::TypeAlias { span, .. }
         | Stmt::Function { span, .. }
         | Stmt::Let { span, .. }
+        | Stmt::LetTuple { span, .. }
         | Stmt::LetDestructure { span, .. }
         | Stmt::Global { span, .. }
         | Stmt::Assign { span, .. }
@@ -722,7 +740,7 @@ fn is_ident_byte(b: u8) -> bool {
 }
 
 fn classify_schema_modifier_category(
-    bundle: &PluginSchemaBundle,
+    _bundle: &PluginSchemaBundle,
     inv: &InvocationSchema,
     fluent: Option<&FluentModifierSchema>,
 ) -> UiModifierCategory {
@@ -770,24 +788,33 @@ fn classify_schema_modifier_category(
         return UiModifierCategory::Animation;
     }
 
-    // Check constructor applicability in `bundle`: if applicable ONLY to `screen` / `canvas`,
-    // classify as `UiModifierCategory::Screen` (except `panel`, which toggles panel chrome style).
-    let applicable_constructors: Vec<&str> = bundle
-        .invocations
-        .iter()
-        .filter(|c| {
-            c.callable.domain == ScriptDomain::Ui
-                && c.callable.receiver_type.is_none()
-                && c.fluent_modifier(method).is_some()
-        })
-        .map(|c| c.callable.public_name.as_str())
-        .collect();
-    if !applicable_constructors.is_empty()
-        && applicable_constructors
-            .iter()
-            .all(|&c| matches!(c, "screen" | "canvas"))
-        && method != "panel"
-    {
+    // Root-only screen/mount metadata modifiers (Hiraku 0.5.0 P0-5).
+    if matches!(
+        method,
+        "overlay"
+            | "overlayOrder"
+            | "onBack"
+            | "dismissible"
+            | "pauseScene"
+            | "pauseTimers"
+            | "onAdvance"
+            | "onUpdate"
+            | "onShortcut"
+            | "horizontalFocus"
+            | "confirmOnFaces"
+            | "after"
+            | "allowOverlay"
+            | "viewport"
+            | "safeArea"
+            | "onTwoFingerTap"
+            | "onThreeFingerPress"
+            | "onSwipeLeft"
+            | "onSwipeRight"
+            | "onSwipeUp"
+            | "onSwipeDown"
+            | "transition"
+            | "contentTransition"
+    ) {
         return UiModifierCategory::Screen;
     }
 
@@ -796,7 +823,42 @@ fn classify_schema_modifier_category(
     }
     if matches!(
         method,
-        "clip" | "stretch" | "flipX" | "rotation" | "vertical" | "range" | "scrollSpeed" | "defaultScrollAnchor"
+        "size"
+            | "width"
+            | "height"
+            | "fill"
+            | "fillWidth"
+            | "fillHeight"
+            | "fit"
+            | "minSize"
+            | "maxSize"
+            | "aspectRatio"
+            | "weight"
+            | "padding"
+            | "paddingXY"
+            | "paddingX"
+            | "paddingY"
+            | "paddingTop"
+            | "paddingRight"
+            | "paddingBottom"
+            | "paddingLeft"
+            | "gap"
+            | "align"
+            | "justify"
+            | "alignSelf"
+            | "contentAlign"
+            | "place"
+            | "position"
+            | "offset"
+            | "zIndex"
+            | "clip"
+            | "contentFit"
+            | "flipX"
+            | "rotation"
+            | "vertical"
+            | "range"
+            | "scrollSpeed"
+            | "initialScroll"
     ) {
         return UiModifierCategory::Layout;
     }
@@ -873,7 +935,7 @@ fn synthesize_default_modifier_syntax(
         let arg_src = if let Some(lit) = seed_lit {
             format_seed_property_literal(lit)
         } else {
-            format_fallback_param_seed(bundle, param)
+            format_fallback_param_seed(bundle, inv.callable.public_name.as_str(), param)
         };
         paren_args.push(arg_src);
     }
@@ -889,6 +951,7 @@ fn synthesize_default_modifier_syntax(
 fn format_seed_property_literal(lit: &PropertyLiteral) -> String {
     match lit {
         PropertyLiteral::Bool(b) => b.to_string(),
+        PropertyLiteral::Dimension(dim) => dim.to_hks_canonical(),
         PropertyLiteral::Number(NumericLiteral::Int(i)) => i.to_string(),
         PropertyLiteral::Number(NumericLiteral::UInt(u)) => u.to_string(),
         PropertyLiteral::Number(NumericLiteral::Float(f)) => {
@@ -943,18 +1006,30 @@ fn format_seed_property_literal(lit: &PropertyLiteral) -> String {
     }
 }
 
-fn format_fallback_param_seed(bundle: &PluginSchemaBundle, param: &ParamDecl) -> String {
+fn format_fallback_param_seed(
+    bundle: &PluginSchemaBundle,
+    method: &str,
+    param: &ParamDecl,
+) -> String {
     if param.type_name.contains("Duration") {
         return "300ms".into();
+    }
+    if matches!(method, "aspectRatio" | "weight") {
+        return "1.0".into();
+    }
+    if method == "allowOverlay" {
+        return "@ui.overlay.view".into();
     }
     match &param.domain {
         ValueDomain::Bool => "true".into(),
         ValueDomain::Int => "0".into(),
         ValueDomain::Float => "0.0".into(),
+        ValueDomain::Dimension => "100".into(),
         ValueDomain::String => "\"\"".into(),
         ValueDomain::List { .. } => "[]".into(),
         ValueDomain::Optional(inner) => match &inner.domain {
             ValueDomain::String => "\"ui/placeholder\"".into(),
+            ValueDomain::Dimension => "100".into(),
             _ => "null".into(),
         },
         ValueDomain::Enum(eref) => {
@@ -1078,17 +1153,6 @@ impl UiModifier {
 }
 
 #[derive(Clone, Debug)]
-pub struct UiPairProp {
-    pub unit: UiCoordUnit,
-    pub a: f32,
-    pub b: f32,
-    /// Span of the modifier call (e.g. `.at(.abs(x, y))` or the helper argument span).
-    pub call_span: Range<usize>,
-    /// Span of the inner argument expression (e.g. `.abs(x, y)`).
-    pub arg_span: Range<usize>,
-}
-
-#[derive(Clone, Debug)]
 pub struct UiColorProp {
     pub r: f32,
     pub g: f32,
@@ -1145,8 +1209,10 @@ pub struct UiWidgetNode {
     pub content_raw: Option<String>,
     pub content_literal: Option<String>,
     pub content_span: Option<Range<usize>>,
-    pub position: Option<UiPairProp>,
-    pub size: Option<UiPairProp>,
+    /// Parsed 0.5.0 layout specification (last-write-wins across all sizing/spacing/alignment/position modifiers).
+    pub layout: UiNodeLayoutSpec,
+    /// Last-write-wins modifier ownership per axis (`width`, `height`, `position`) for `HksSourceBackend` edits.
+    pub effective_owners: EffectivePropertyOwners,
     pub font_size: Option<UiScalarProp>,
     pub color: Option<UiColorProp>,
     pub overlay_color: Option<UiColorProp>,
@@ -1160,17 +1226,48 @@ pub struct UiWidgetNode {
     pub hovered_image_literal: Option<String>,
     pub pressed_image_literal: Option<String>,
     pub background_image: Option<UiExprProp>,
-    pub gap: f32,
-    pub padding: f32,
-    pub centered: bool,
     pub on_click_raw: Option<String>,
     pub on_click_span: Option<Range<usize>>,
     pub on_click_call_span: Option<Range<usize>>,
     pub modifiers: Vec<UiModifier>,
     pub helper_art: Option<UiHelperArtSpans>,
-    /// Resolved logical canvas rectangle `[x, y, width, height]` in project canvas coordinates.
+    /// Authoritative Bevy/Taffy logical canvas rectangle `[x, y, width, height]`.
     pub resolved_rect: [f32; 4],
+    /// Authoritative Taffy border-deducted parent containing block `[x, y, width, height]`
+    /// (used for absolute `.position(...)` and absolute-child `%` sizing).
+    pub containing_block_rect: [f32; 4],
+    /// Authoritative sizing reference rectangle `[x, y, width, height]` for `%` sizing
+    /// (border+padding-deducted flow content area, resolved Grid track cell, or border-deducted
+    /// containing block for positioned widgets).
+    pub sizing_reference_rect: [f32; 4],
     pub children: Vec<usize>,
+}
+
+impl UiWidgetNode {
+    /// Returns `true` when this node is the authored root widget of the UI entry function.
+    pub fn is_root_widget(&self) -> bool {
+        self.parent_id.is_none()
+    }
+
+    /// Returns `true` when this node participates in a flow container (`column`, `row`, `grid`,
+    /// `scroll`, `choiceOptions`) without `.position(...)`.
+    pub fn is_flow_child(&self, model: &UiDocumentModel) -> bool {
+        if self.kind.is_control_flow() || self.layout.position.is_some() {
+            return false;
+        }
+        let mut cur = self.parent_id;
+        while let Some(pid) = cur {
+            let Some(p) = model.nodes.get(pid) else {
+                break;
+            };
+            if p.kind.is_control_flow() {
+                cur = p.parent_id;
+                continue;
+            }
+            return p.kind.is_flow_container();
+        }
+        false
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1215,7 +1312,11 @@ pub struct UiHelperFnDecl {
 pub struct UiEntryPointDecl {
     pub name: String,
     pub params: Vec<UiParamDecl>,
-    /// `None` = non-modal; `Some("Unit")` = `close: Fn() -> Unit`; `Some(T)` = `close: Fn(T) -> Unit`.
+    /// Name of the single `Modal<P, R>` parameter when this entry is a modal (e.g. `"modal"`).
+    pub modal_param_name: Option<String>,
+    /// Raw props type `P` from `Modal<P, R>` when this entry is a modal (e.g. `"Unit"`, `"String"`, `".{ page: Int }"`).
+    pub modal_props_type: Option<String>,
+    /// `None` = non-modal; `Some("Unit")` = `Modal<P, Unit>`; `Some(R)` = `Modal<P, R>`.
     pub close_return_type: Option<String>,
     /// Byte span strictly inside `(...)` of the entry parameter list.
     pub params_span: Range<usize>,
@@ -1264,24 +1365,12 @@ impl UiDocumentModel {
             .or_else(|| self.nodes.iter().find(|n| n.kind.is_container()).map(|n| n.id))
     }
 
-    /// Coordinate-space reference rectangle for a widget's `.at(...)` / `.size(...)` modifiers.
-    /// Transparent wrapper buttons (without explicit `.at`/`.size`) and structural control-flow
-    /// blocks (`IfBranch`, `ElseBranch`, `LoopBlock`) pass through their enclosing sized
-    /// container's bounds.
+    /// Authoritative Taffy border-deducted containing block rectangle for `node_id`.
     pub fn coord_reference_rect(&self, node_id: usize, canvas_size: (u32, u32)) -> [f32; 4] {
-        let mut cur = self.nodes.get(node_id).and_then(|n| n.parent_id);
-        while let Some(pid) = cur {
-            let Some(p) = self.nodes.get(pid) else {
-                break;
-            };
-            let is_transparent_wrapper = p.kind.is_control_flow()
-                || (p.kind == UiWidgetKind::Button && p.position.is_none() && p.size.is_none());
-            if !is_transparent_wrapper {
-                return p.resolved_rect;
-            }
-            cur = p.parent_id;
-        }
-        [0.0, 0.0, canvas_size.0.max(1) as f32, canvas_size.1.max(1) as f32]
+        self.nodes
+            .get(node_id)
+            .map(|n| n.containing_block_rect)
+            .unwrap_or([0.0, 0.0, canvas_size.0.max(1) as f32, canvas_size.1.max(1) as f32])
     }
 }
 
@@ -1298,8 +1387,20 @@ pub fn parse_ui_document_entry(
     canvas_size: (u32, u32),
     entry_name: Option<&str>,
 ) -> UiDocumentModel {
-    let cw = canvas_size.0.max(1) as f32;
-    let ch = canvas_size.1.max(1) as f32;
+    parse_ui_document_entry_with_env(
+        source,
+        &UiPreviewEnvironment::from_canvas(canvas_size),
+        entry_name,
+    )
+}
+
+/// Like [`parse_ui_document_entry`], using explicit preview environment inputs (design viewport,
+/// safe-area insets, and optional known image dimensions).
+pub fn parse_ui_document_entry_with_env(
+    source: &str,
+    env: &UiPreviewEnvironment,
+    entry_name: Option<&str>,
+) -> UiDocumentModel {
     let parsed = match hiraku_script::parse_program(source) {
         Ok(p) => p,
         Err(errs) => {
@@ -1320,8 +1421,6 @@ pub fn parse_ui_document_entry(
 
     let mut ctx = ParseCtx {
         source,
-        cw,
-        ch,
         nodes: Vec::new(),
         root_ids: Vec::new(),
     };
@@ -1348,16 +1447,19 @@ pub fn parse_ui_document_entry(
                 && hiraku_ui::is_ui_node_type(ret)
             {
                 found_entry = true;
-                ctx.walk_block(body, None, 0, [0.0, 0.0, cw, ch]);
+                ctx.walk_block(body, None, 0);
                 break;
             }
         }
     }
     if !found_entry {
         for stmt in &parsed.statements {
-            ctx.walk_stmt(stmt, None, 0, [0.0, 0.0, cw, ch]);
+            ctx.walk_stmt(stmt, None, 0);
         }
     }
+
+    // Solve authoritative Bevy 0.20 / Taffy 0.14 layout for the entire widget tree.
+    solve_ui_preview_layout_with_env(&mut ctx.nodes, &ctx.root_ids, env);
 
     UiDocumentModel {
         nodes: ctx.nodes,
@@ -1400,8 +1502,30 @@ fn find_fn_params_span(source: &str, fn_span: Span, body_span: Span) -> Range<us
     pos..pos
 }
 
+fn extract_modal_props_and_return_type(source: &str, ty: &TypeExpr) -> Option<(String, String)> {
+    match &ty.kind {
+        TypeExprKind::Applied { name, arguments } if name == "Modal" => {
+            if arguments.len() >= 2 {
+                let props = slice_span(source, arguments[0].span).trim().to_string();
+                let ret = slice_span(source, arguments[1].span).trim().to_string();
+                Some((props, ret))
+            } else {
+                Some(("Unit".to_string(), "Unit".to_string()))
+            }
+        }
+        _ => extract_close_return_type(source, ty).map(|ret| ("Unit".to_string(), ret)),
+    }
+}
+
 fn extract_close_return_type(source: &str, ty: &TypeExpr) -> Option<String> {
     match &ty.kind {
+        TypeExprKind::Applied { name, arguments } if name == "Modal" => {
+            if arguments.len() >= 2 {
+                Some(slice_span(source, arguments[1].span).trim().to_string())
+            } else {
+                Some("Unit".to_string())
+            }
+        }
         TypeExprKind::Function { parameters, .. } => {
             if parameters.is_empty() {
                 Some("Unit".to_string())
@@ -1520,15 +1644,27 @@ fn extract_module_outline(source: &str, statements: &[Stmt]) -> UiModuleOutline 
                     .collect();
 
                 if *exported && return_type.as_ref().is_some_and(hiraku_ui::is_ui_node_type) {
-                    let close_return_type = parameters
-                        .iter()
-                        .find(|p| p.name == "close")
+                    let modal_param = parameters.iter().find(|p| {
+                        p.name == "modal"
+                            || p.name == "close"
+                            || p.ty.as_ref().is_some_and(|t| {
+                                matches!(&t.kind, TypeExprKind::Applied { name, .. } if name == "Modal")
+                            })
+                    });
+                    let modal_parts = modal_param
                         .and_then(|p| p.ty.as_ref())
-                        .and_then(|t| extract_close_return_type(source, t));
+                        .and_then(|t| extract_modal_props_and_return_type(source, t));
+                    let modal_param_name = modal_parts
+                        .as_ref()
+                        .and_then(|_| modal_param.map(|p| p.name.clone()));
+                    let modal_props_type = modal_parts.as_ref().map(|(p, _)| p.clone());
+                    let close_return_type = modal_parts.map(|(_, r)| r);
                     let params_span = find_fn_params_span(source, *span, body.span);
                     outline.entries.push(UiEntryPointDecl {
                         name: name.clone(),
                         params,
+                        modal_param_name,
+                        modal_props_type,
                         close_return_type,
                         params_span,
                         span: span.range(),
@@ -1556,8 +1692,6 @@ fn extract_module_outline(source: &str, statements: &[Stmt]) -> UiModuleOutline 
 
 struct ParseCtx<'a> {
     source: &'a str,
-    cw: f32,
-    ch: f32,
     nodes: Vec<UiWidgetNode>,
     root_ids: Vec<usize>,
 }
@@ -1567,28 +1701,16 @@ impl<'a> ParseCtx<'a> {
         self.source.get(span.range()).unwrap_or("")
     }
 
-    fn walk_block(
-        &mut self,
-        block: &'a Block,
-        parent: Option<usize>,
-        depth: usize,
-        parent_rect: [f32; 4],
-    ) {
+    fn walk_block(&mut self, block: &'a Block, parent: Option<usize>, depth: usize) {
         for stmt in &block.statements {
-            self.walk_stmt(stmt, parent, depth, parent_rect);
+            self.walk_stmt(stmt, parent, depth);
         }
     }
 
-    fn walk_stmt(
-        &mut self,
-        stmt: &'a Stmt,
-        parent: Option<usize>,
-        depth: usize,
-        parent_rect: [f32; 4],
-    ) {
+    fn walk_stmt(&mut self, stmt: &'a Stmt, parent: Option<usize>, depth: usize) {
         match stmt {
             Stmt::Expr(expr) => {
-                self.walk_expr(expr, parent, depth, parent_rect);
+                self.walk_expr(expr, parent, depth);
             }
             Stmt::Let { value, .. }
             | Stmt::Assign { value, .. }
@@ -1597,7 +1719,7 @@ impl<'a> ParseCtx<'a> {
                 // A conditional computing a label is part of the value editor.
                 // Only surface a branch here when it builds actual widgets.
                 if !matches!(value.kind, ExprKind::If { .. }) || expr_contains_widget(value) {
-                    self.walk_expr(value, parent, depth, parent_rect);
+                    self.walk_expr(value, parent, depth);
                 }
             }
             Stmt::While {
@@ -1618,11 +1740,9 @@ impl<'a> ParseCtx<'a> {
                     Some(body.span.range()),
                     parent,
                     depth,
-                    parent_rect,
                 );
                 // Show a 1-iteration preview of loop body children on the visual canvas.
-                self.walk_block(body, Some(loop_id), depth + 1, parent_rect);
-                self.shrink_wrap_to_children(loop_id, parent_rect);
+                self.walk_block(body, Some(loop_id), depth + 1);
             }
             _ => {}
         }
@@ -1639,7 +1759,6 @@ impl<'a> ParseCtx<'a> {
         block_span: Option<Range<usize>>,
         parent: Option<usize>,
         depth: usize,
-        parent_rect: [f32; 4],
     ) -> usize {
         let label = build_widget_label(kind, None, content_raw.as_deref());
         let id = self.nodes.len();
@@ -1658,8 +1777,8 @@ impl<'a> ParseCtx<'a> {
             content_raw,
             content_literal: None,
             content_span,
-            position: None,
-            size: None,
+            layout: UiNodeLayoutSpec::default(),
+            effective_owners: EffectivePropertyOwners::default(),
             font_size: None,
             color: None,
             overlay_color: None,
@@ -1673,20 +1792,14 @@ impl<'a> ParseCtx<'a> {
             hovered_image_literal: None,
             pressed_image_literal: None,
             background_image: None,
-            gap: 0.0,
-            padding: 0.0,
-            centered: false,
             on_click_raw: None,
             on_click_span: None,
             on_click_call_span: None,
             modifiers: Vec::new(),
             helper_art: None,
-            resolved_rect: [
-                parent_rect[0],
-                parent_rect[1],
-                parent_rect[2].min(360.0).max(80.0),
-                96.0,
-            ],
+            resolved_rect: [0.0; 4],
+            containing_block_rect: [0.0; 4],
+            sizing_reference_rect: [0.0; 4],
             children: Vec::new(),
         });
         if let Some(pid) = parent {
@@ -1697,64 +1810,32 @@ impl<'a> ParseCtx<'a> {
         id
     }
 
-    fn shrink_wrap_to_children(&mut self, id: usize, fallback_parent_rect: [f32; 4]) {
-        if self.nodes[id].children.is_empty() {
-            self.nodes[id].resolved_rect = [
-                fallback_parent_rect[0],
-                fallback_parent_rect[1],
-                fallback_parent_rect[2].min(360.0).max(80.0),
-                72.0,
-            ];
-            return;
-        }
-        let mut min_x = f32::INFINITY;
-        let mut min_y = f32::INFINITY;
-        let mut max_x = f32::NEG_INFINITY;
-        let mut max_y = f32::NEG_INFINITY;
-        for &cid in &self.nodes[id].children {
-            let cr = self.nodes[cid].resolved_rect;
-            min_x = min_x.min(cr[0]);
-            min_y = min_y.min(cr[1]);
-            max_x = max_x.max(cr[0] + cr[2]);
-            max_y = max_y.max(cr[1] + cr[3]);
-        }
-        if min_x.is_finite() && min_y.is_finite() && max_x > min_x && max_y > min_y {
-            self.nodes[id].resolved_rect = [min_x, min_y, max_x - min_x, max_y - min_y];
-        }
-    }
-
-    fn walk_expr(
-        &mut self,
-        expr: &'a Expr,
-        parent: Option<usize>,
-        depth: usize,
-        parent_rect: [f32; 4],
-    ) {
+    fn walk_expr(&mut self, expr: &'a Expr, parent: Option<usize>, depth: usize) {
         if let Some(chain) = unwrap_widget_chain(expr) {
-            // Special wrapper calls like `advController(canvas { ... })` or `languageFont(text(...))`
+            // Special wrapper calls like `advController(box { ... })` or `languageFont(text(...))`
             if is_passthrough_wrapper(&chain.callee_name) && chain.root_args.len() == 1 {
                 let inner_expr = &chain.root_args[0].value;
                 if let Some(mut inner_chain) = unwrap_widget_chain(inner_expr) {
                     inner_chain.outer_span = expr.span;
                     inner_chain.modifiers.extend(chain.modifiers);
-                    self.emit_widget_chain(inner_chain, parent, depth, parent_rect);
+                    self.emit_widget_chain(inner_chain, parent, depth);
                     return;
                 }
-                self.walk_expr(inner_expr, parent, depth, parent_rect);
+                self.walk_expr(inner_expr, parent, depth);
                 return;
             }
 
             if is_recognized_widget(&chain.callee_name) {
-                self.emit_widget_chain(chain, parent, depth, parent_rect);
+                self.emit_widget_chain(chain, parent, depth);
                 return;
             }
 
             // Recurse into trailing block / arguments of unknown wrapper calls (e.g. custom helpers)
             if let Some(tb) = chain.trailing_block {
-                self.walk_block(tb, parent, depth, parent_rect);
+                self.walk_block(tb, parent, depth);
             }
             for arg in chain.root_args {
-                self.walk_expr(&arg.value, parent, depth, parent_rect);
+                self.walk_expr(&arg.value, parent, depth);
             }
             return;
         }
@@ -1765,10 +1846,6 @@ impl<'a> ParseCtx<'a> {
                 then_block,
                 else_block,
             } => {
-                // Outside a widget container (top-level setup before `canvas`), only surface `if`
-                // blocks if they actually construct UI widgets (skipping pure logic like
-                // `if start < 0 { start = 0 }`). Inside a UI container, always surface structural
-                // `IfBranch`/`ElseBranch` nodes so they can be selected and edited.
                 if parent.is_none()
                     && !block_contains_widgets(then_block)
                     && !else_block.as_ref().is_some_and(block_contains_widgets)
@@ -1785,13 +1862,12 @@ impl<'a> ParseCtx<'a> {
                     Some(then_block.span.range()),
                     parent,
                     depth,
-                    parent_rect,
                 );
-                self.walk_block(then_block, Some(if_id), depth + 1, parent_rect);
-                self.shrink_wrap_to_children(if_id, parent_rect);
+                self.walk_block(then_block, Some(if_id), depth + 1);
 
                 if let Some(eb) = else_block {
-                    let else_start = find_else_keyword_start(self.source, then_block.span.end, eb.span.start);
+                    let else_start =
+                        find_else_keyword_start(self.source, then_block.span.end, eb.span.start);
                     let else_id = self.push_control_node(
                         UiWidgetKind::ElseBranch,
                         "else",
@@ -1801,29 +1877,30 @@ impl<'a> ParseCtx<'a> {
                         Some(eb.span.range()),
                         parent,
                         depth,
-                        parent_rect,
                     );
-                    self.walk_block(eb, Some(else_id), depth + 1, parent_rect);
-                    self.shrink_wrap_to_children(else_id, parent_rect);
+                    self.walk_block(eb, Some(else_id), depth + 1);
                 }
             }
-            ExprKind::Block(b) => self.walk_block(b, parent, depth, parent_rect),
-            ExprKind::Lambda { body, .. } => self.walk_block(body, parent, depth, parent_rect),
+            ExprKind::Block(b) => self.walk_block(b, parent, depth),
+            ExprKind::Lambda { body, .. } => self.walk_block(body, parent, depth),
             _ => {}
         }
     }
 
-    fn emit_widget_chain(
-        &mut self,
-        chain: WidgetChain<'a>,
-        parent: Option<usize>,
-        depth: usize,
-        parent_rect: [f32; 4],
-    ) {
+    fn parse_dim_expr(&self, expr: &Expr) -> Option<DimensionValue> {
+        let raw = self.slice(expr.span).trim();
+        if let Some(dim) = DimensionValue::parse_hks(raw) {
+            return Some(dim);
+        }
+        eval_f32(expr).map(|v| DimensionValue::Px(f64::from(v)))
+    }
+
+    fn emit_widget_chain(&mut self, chain: WidgetChain<'a>, parent: Option<usize>, depth: usize) {
         let kind = match chain.callee_name.as_str() {
-            "canvas" | "screen" => UiWidgetKind::Canvas,
+            "box" => UiWidgetKind::Box,
             "column" => UiWidgetKind::Column,
             "row" => UiWidgetKind::Row,
+            "grid" => UiWidgetKind::Grid,
             "image" | "art" => UiWidgetKind::Image,
             "text" => UiWidgetKind::Text,
             "button" => UiWidgetKind::Button,
@@ -1832,14 +1909,14 @@ impl<'a> ParseCtx<'a> {
             "toggle" => UiWidgetKind::Toggle,
             "checkbox" => UiWidgetKind::Checkbox,
             "textInput" => UiWidgetKind::TextInput,
-            "scroll" | "scrollable" => UiWidgetKind::Scroll,
+            "scroll" => UiWidgetKind::Scroll,
             "progress" => UiWidgetKind::Progress,
             "spacer" => UiWidgetKind::Spacer,
             _ => UiWidgetKind::Custom,
         };
 
-        let mut position: Option<UiPairProp> = None;
-        let mut size: Option<UiPairProp> = None;
+        let mut layout = UiNodeLayoutSpec::default();
+        let mut effective_owners = EffectivePropertyOwners::default();
         let mut font_size: Option<UiScalarProp> = None;
         let mut color: Option<UiColorProp> = None;
         let mut overlay_color: Option<UiColorProp> = None;
@@ -1853,9 +1930,6 @@ impl<'a> ParseCtx<'a> {
         let mut hovered_image_literal: Option<String> = None;
         let mut pressed_image_literal: Option<String> = None;
         let mut background_image: Option<UiExprProp> = None;
-        let mut gap: f32 = 0.0;
-        let mut padding: f32 = 0.0;
-        let mut centered: bool = false;
         let mut on_click_raw: Option<String> = None;
         let mut on_click_span: Option<Range<usize>> = None;
         let mut on_click_call_span: Option<Range<usize>> = None;
@@ -1865,6 +1939,33 @@ impl<'a> ParseCtx<'a> {
         let mut content_raw: Option<String> = None;
         let mut content_literal: Option<String> = None;
         let mut content_span: Option<Range<usize>> = None;
+
+        // Parse 0.5.0 structural constructor arguments (`grid(columns:)`, `scroll(axis:)`, `spacer(size?)`).
+        match kind {
+            UiWidgetKind::Grid => {
+                layout.grid_columns = chain
+                    .root_args
+                    .first()
+                    .and_then(|a| eval_f32(&a.value))
+                    .map(|v| (v.round() as i32).max(1) as u16)
+                    .unwrap_or(2);
+            }
+            UiWidgetKind::Scroll => {
+                if let Some(arg0) = chain.root_args.first()
+                    && let Some(axis) = UiScrollAxis::from_variant_name(self.slice(arg0.value.span))
+                {
+                    layout.scroll_axis = axis;
+                }
+            }
+            UiWidgetKind::Spacer => {
+                if let Some(arg0) = chain.root_args.first()
+                    && !matches!(arg0.value.kind, ExprKind::Null)
+                {
+                    layout.spacer_fixed_size = eval_f32(&arg0.value).map(|v| v.max(0.0));
+                }
+            }
+            _ => {}
+        }
 
         // Helper pattern: `art("asset/id", x, y, w, h)`
         if chain.callee_name == "art" && chain.root_args.len() >= 5 {
@@ -1876,20 +1977,13 @@ impl<'a> ParseCtx<'a> {
             let y = eval_f32(&chain.root_args[2].value).unwrap_or(0.0);
             let w = eval_f32(&chain.root_args[3].value).unwrap_or(200.0);
             let h = eval_f32(&chain.root_args[4].value).unwrap_or(100.0);
-            position = Some(UiPairProp {
-                unit: UiCoordUnit::Abs,
-                a: x,
-                b: y,
-                call_span: chain.root_args[1].span.start..chain.root_args[2].span.end,
-                arg_span: chain.root_args[1].span.start..chain.root_args[2].span.end,
+            layout.position = Some(UiAbsolutePositionSpec {
+                x: DimensionValue::Px(f64::from(x)),
+                y: DimensionValue::Px(f64::from(y)),
+                anchor: UiAnchor::TopLeft,
             });
-            size = Some(UiPairProp {
-                unit: UiCoordUnit::Abs,
-                a: w,
-                b: h,
-                call_span: chain.root_args[3].span.start..chain.root_args[4].span.end,
-                arg_span: chain.root_args[3].span.start..chain.root_args[4].span.end,
-            });
+            layout.width = Some(DimensionValue::Px(f64::from(w)));
+            layout.height = Some(DimensionValue::Px(f64::from(h)));
             helper_art = Some(UiHelperArtSpans {
                 asset_span: a0.span.range(),
                 x_span: chain.root_args[1].span.range(),
@@ -1903,7 +1997,15 @@ impl<'a> ParseCtx<'a> {
             content_span = Some(first_arg.value.span.range());
         }
 
+        let mut method_counts: std::collections::HashMap<&str, usize> =
+            std::collections::HashMap::new();
         for m in &chain.modifiers {
+            let occurrence = {
+                let entry = method_counts.entry(m.name.as_str()).or_insert(0);
+                let cur = *entry;
+                *entry += 1;
+                cur
+            };
             let call_span = m.dot_span.start..m.call_span.end;
             let args_raw = if !m.args.is_empty() {
                 let s = m.args.first().unwrap().span.start;
@@ -1948,28 +2050,374 @@ impl<'a> ParseCtx<'a> {
             });
 
             match m.name.as_str() {
-                "at" if !m.args.is_empty() => {
-                    if let Some((unit, a, b)) = parse_coord_expr(&m.args[0].value) {
-                        position = Some(UiPairProp {
-                            unit,
-                            a,
-                            b,
-                            call_span,
-                            arg_span: m.args[0].value.span.range(),
+                // --- Sizing & Flex (0.5.0 last-write-wins + EffectivePropertyOwners) ---
+                "size" => {
+                    let (w_arg, h_arg) = bind_two_named_or_pos_args(m.args, "width", "height");
+                    if let Some(arg) = w_arg
+                        && !matches!(arg.value.kind, ExprKind::Null)
+                        && let Some(dim) = self.parse_dim_expr(&arg.value)
+                    {
+                        layout.width = Some(dim);
+                        effective_owners.width = Some(AxisPropertyOwner {
+                            kind: SizeAxisOwnerKind::SizeModifierParam,
+                            method: "size".into(),
+                            occurrence,
+                            call_span: call_span.clone(),
+                            unit: dim.unit(),
+                            raw_spelling: Some(self.slice(arg.value.span).trim().to_owned()),
+                        });
+                    }
+                    if let Some(arg) = h_arg
+                        && !matches!(arg.value.kind, ExprKind::Null)
+                        && let Some(dim) = self.parse_dim_expr(&arg.value)
+                    {
+                        layout.height = Some(dim);
+                        effective_owners.height = Some(AxisPropertyOwner {
+                            kind: SizeAxisOwnerKind::SizeModifierParam,
+                            method: "size".into(),
+                            occurrence,
+                            call_span: call_span.clone(),
+                            unit: dim.unit(),
+                            raw_spelling: Some(self.slice(arg.value.span).trim().to_owned()),
                         });
                     }
                 }
-                "size" if !m.args.is_empty() => {
-                    if let Some((unit, a, b)) = parse_coord_expr(&m.args[0].value) {
-                        size = Some(UiPairProp {
-                            unit,
-                            a,
-                            b,
-                            call_span,
-                            arg_span: m.args[0].value.span.range(),
+                "width" if !m.args.is_empty() => {
+                    if let Some(dim) = self.parse_dim_expr(&m.args[0].value) {
+                        layout.width = Some(dim);
+                        effective_owners.width = Some(AxisPropertyOwner {
+                            kind: SizeAxisOwnerKind::SingleModifier,
+                            method: "width".into(),
+                            occurrence,
+                            call_span: call_span.clone(),
+                            unit: dim.unit(),
+                            raw_spelling: Some(self.slice(m.args[0].value.span).trim().to_owned()),
                         });
                     }
                 }
+                "height" if !m.args.is_empty() => {
+                    if let Some(dim) = self.parse_dim_expr(&m.args[0].value) {
+                        layout.height = Some(dim);
+                        effective_owners.height = Some(AxisPropertyOwner {
+                            kind: SizeAxisOwnerKind::SingleModifier,
+                            method: "height".into(),
+                            occurrence,
+                            call_span: call_span.clone(),
+                            unit: dim.unit(),
+                            raw_spelling: Some(self.slice(m.args[0].value.span).trim().to_owned()),
+                        });
+                    }
+                }
+                "fill" => {
+                    layout.width = Some(DimensionValue::Fill);
+                    layout.height = Some(DimensionValue::Fill);
+                    effective_owners.width = Some(AxisPropertyOwner {
+                        kind: SizeAxisOwnerKind::ShorthandModifier("fill"),
+                        method: "fill".into(),
+                        occurrence,
+                        call_span: call_span.clone(),
+                        unit: DimensionUnit::Fill,
+                        raw_spelling: None,
+                    });
+                    effective_owners.height = Some(AxisPropertyOwner {
+                        kind: SizeAxisOwnerKind::ShorthandModifier("fill"),
+                        method: "fill".into(),
+                        occurrence,
+                        call_span: call_span.clone(),
+                        unit: DimensionUnit::Fill,
+                        raw_spelling: None,
+                    });
+                }
+                "fillWidth" => {
+                    layout.width = Some(DimensionValue::Fill);
+                    effective_owners.width = Some(AxisPropertyOwner {
+                        kind: SizeAxisOwnerKind::ShorthandModifier("fillWidth"),
+                        method: "fillWidth".into(),
+                        occurrence,
+                        call_span: call_span.clone(),
+                        unit: DimensionUnit::Fill,
+                        raw_spelling: None,
+                    });
+                }
+                "fillHeight" => {
+                    layout.height = Some(DimensionValue::Fill);
+                    effective_owners.height = Some(AxisPropertyOwner {
+                        kind: SizeAxisOwnerKind::ShorthandModifier("fillHeight"),
+                        method: "fillHeight".into(),
+                        occurrence,
+                        call_span: call_span.clone(),
+                        unit: DimensionUnit::Fill,
+                        raw_spelling: None,
+                    });
+                }
+                "fit" => {
+                    layout.width = Some(DimensionValue::Fit);
+                    layout.height = Some(DimensionValue::Fit);
+                    effective_owners.width = Some(AxisPropertyOwner {
+                        kind: SizeAxisOwnerKind::ShorthandModifier("fit"),
+                        method: "fit".into(),
+                        occurrence,
+                        call_span: call_span.clone(),
+                        unit: DimensionUnit::Fit,
+                        raw_spelling: None,
+                    });
+                    effective_owners.height = Some(AxisPropertyOwner {
+                        kind: SizeAxisOwnerKind::ShorthandModifier("fit"),
+                        method: "fit".into(),
+                        occurrence,
+                        call_span: call_span.clone(),
+                        unit: DimensionUnit::Fit,
+                        raw_spelling: None,
+                    });
+                }
+                "minSize" => {
+                    let (w_arg, h_arg) = bind_two_named_or_pos_args(m.args, "width", "height");
+                    if let Some(arg) = w_arg
+                        && !matches!(arg.value.kind, ExprKind::Null)
+                        && let Some(dim) = self.parse_dim_expr(&arg.value)
+                    {
+                        layout.min_width = Some(dim);
+                    }
+                    if let Some(arg) = h_arg
+                        && !matches!(arg.value.kind, ExprKind::Null)
+                        && let Some(dim) = self.parse_dim_expr(&arg.value)
+                    {
+                        layout.min_height = Some(dim);
+                    }
+                }
+                "maxSize" => {
+                    let (w_arg, h_arg) = bind_two_named_or_pos_args(m.args, "width", "height");
+                    if let Some(arg) = w_arg
+                        && !matches!(arg.value.kind, ExprKind::Null)
+                        && let Some(dim) = self.parse_dim_expr(&arg.value)
+                    {
+                        layout.max_width = Some(dim);
+                    }
+                    if let Some(arg) = h_arg
+                        && !matches!(arg.value.kind, ExprKind::Null)
+                        && let Some(dim) = self.parse_dim_expr(&arg.value)
+                    {
+                        layout.max_height = Some(dim);
+                    }
+                }
+                "aspectRatio" if !m.args.is_empty() => {
+                    if let Some(r) = eval_f32(&m.args[0].value)
+                        && r > 0.0
+                    {
+                        layout.aspect_ratio = Some(r);
+                    }
+                }
+                "weight" if !m.args.is_empty() => {
+                    if let Some(w) = eval_f32(&m.args[0].value)
+                        && w > 0.0
+                    {
+                        layout.weight = Some(w);
+                    }
+                }
+
+                // --- Spacing ---
+                "padding" if !m.args.is_empty() => {
+                    if let Some(p) = eval_f32(&m.args[0].value) {
+                        let p = p.max(0.0);
+                        layout.padding = UiPaddingSpec {
+                            top: p,
+                            right: p,
+                            bottom: p,
+                            left: p,
+                        };
+                    }
+                }
+                "paddingXY" if m.args.len() >= 2 => {
+                    if let Some(x) = eval_f32(&m.args[0].value) {
+                        let x = x.max(0.0);
+                        layout.padding.left = x;
+                        layout.padding.right = x;
+                    }
+                    if let Some(y) = eval_f32(&m.args[1].value) {
+                        let y = y.max(0.0);
+                        layout.padding.top = y;
+                        layout.padding.bottom = y;
+                    }
+                }
+                "paddingX" if !m.args.is_empty() => {
+                    if let Some(v) = eval_f32(&m.args[0].value) {
+                        let v = v.max(0.0);
+                        layout.padding.left = v;
+                        layout.padding.right = v;
+                    }
+                }
+                "paddingY" if !m.args.is_empty() => {
+                    if let Some(v) = eval_f32(&m.args[0].value) {
+                        let v = v.max(0.0);
+                        layout.padding.top = v;
+                        layout.padding.bottom = v;
+                    }
+                }
+                "paddingTop" if !m.args.is_empty() => {
+                    if let Some(v) = eval_f32(&m.args[0].value) {
+                        layout.padding.top = v.max(0.0);
+                    }
+                }
+                "paddingRight" if !m.args.is_empty() => {
+                    if let Some(v) = eval_f32(&m.args[0].value) {
+                        layout.padding.right = v.max(0.0);
+                    }
+                }
+                "paddingBottom" if !m.args.is_empty() => {
+                    if let Some(v) = eval_f32(&m.args[0].value) {
+                        layout.padding.bottom = v.max(0.0);
+                    }
+                }
+                "paddingLeft" if !m.args.is_empty() => {
+                    if let Some(v) = eval_f32(&m.args[0].value) {
+                        layout.padding.left = v.max(0.0);
+                    }
+                }
+                "gap" if !m.args.is_empty() => {
+                    if let Some(g) = eval_f32(&m.args[0].value) {
+                        layout.gap = g.max(0.0);
+                    }
+                }
+
+                // --- Alignment, Placement, Position, Offset, Layering ---
+                "align" if !m.args.is_empty() => {
+                    if let Some(a) = UiAlign::from_variant_name(self.slice(m.args[0].value.span)) {
+                        layout.align = Some(a);
+                    }
+                }
+                "justify" if !m.args.is_empty() => {
+                    if let Some(j) = UiJustify::from_variant_name(self.slice(m.args[0].value.span))
+                    {
+                        layout.justify = Some(j);
+                    }
+                }
+                "alignSelf" if !m.args.is_empty() => {
+                    if let Some(a) = UiAlign::from_variant_name(self.slice(m.args[0].value.span)) {
+                        layout.align_self = Some(a);
+                    }
+                }
+                "contentAlign" if !m.args.is_empty() => {
+                    if let Some(a) = UiAnchor::from_variant_name(self.slice(m.args[0].value.span)) {
+                        layout.content_align = Some(a);
+                    }
+                }
+                "place" if !m.args.is_empty() => {
+                    if let Some(a) = UiAnchor::from_variant_name(self.slice(m.args[0].value.span)) {
+                        layout.place = Some(a);
+                    }
+                }
+                "position" => {
+                    let (x_arg, y_arg, anchor_arg) =
+                        bind_three_named_or_pos_args(m.args, "x", "y", "anchor");
+                    let prev = layout.position;
+                    let prev_owner = effective_owners.position.clone();
+                    let x_supplied = x_arg
+                        .filter(|a| !matches!(a.value.kind, ExprKind::Null))
+                        .and_then(|a| self.parse_dim_expr(&a.value));
+                    let y_supplied = y_arg
+                        .filter(|a| !matches!(a.value.kind, ExprKind::Null))
+                        .and_then(|a| self.parse_dim_expr(&a.value));
+                    let anchor_supplied = anchor_arg
+                        .filter(|a| !matches!(a.value.kind, ExprKind::Null))
+                        .and_then(|a| UiAnchor::from_variant_name(self.slice(a.value.span)));
+
+                    // Match runtime `ui_position` semantics: omitted axes/anchor preserve prior
+                    // `.position(...)` values instead of resetting to 0 / `.topLeft`.
+                    let x_dim = x_supplied
+                        .or_else(|| prev.map(|p| p.x))
+                        .unwrap_or(DimensionValue::Px(0.0));
+                    let y_dim = y_supplied
+                        .or_else(|| prev.map(|p| p.y))
+                        .unwrap_or(DimensionValue::Px(0.0));
+                    let anchor = anchor_supplied
+                        .or_else(|| prev.map(|p| p.anchor))
+                        .unwrap_or(UiAnchor::TopLeft);
+
+                    layout.position = Some(UiAbsolutePositionSpec {
+                        x: x_dim,
+                        y: y_dim,
+                        anchor,
+                    });
+                    effective_owners.position = Some(PositionPropertyOwner {
+                        call_span: call_span.clone(),
+                        last_occurrence: occurrence,
+                        x_occurrence: if x_supplied.is_some() {
+                            Some(occurrence)
+                        } else {
+                            prev_owner.as_ref().and_then(|p| p.x_occurrence)
+                        },
+                        y_occurrence: if y_supplied.is_some() {
+                            Some(occurrence)
+                        } else {
+                            prev_owner.as_ref().and_then(|p| p.y_occurrence)
+                        },
+                        x_call_span: if x_supplied.is_some() {
+                            Some(call_span.clone())
+                        } else {
+                            prev_owner.as_ref().and_then(|p| p.x_call_span.clone())
+                        },
+                        y_call_span: if y_supplied.is_some() {
+                            Some(call_span.clone())
+                        } else {
+                            prev_owner.as_ref().and_then(|p| p.y_call_span.clone())
+                        },
+                        x_unit: x_dim.unit(),
+                        y_unit: y_dim.unit(),
+                        x_raw: if x_supplied.is_some() {
+                            x_arg.map(|a| self.slice(a.value.span).trim().to_owned())
+                        } else {
+                            prev_owner.as_ref().and_then(|p| p.x_raw.clone())
+                        },
+                        y_raw: if y_supplied.is_some() {
+                            y_arg.map(|a| self.slice(a.value.span).trim().to_owned())
+                        } else {
+                            prev_owner.as_ref().and_then(|p| p.y_raw.clone())
+                        },
+                        anchor,
+                    });
+                }
+                "viewport" if !m.args.is_empty() => {
+                    let raw = self.slice(m.args[0].value.span).trim();
+                    let variant = raw
+                        .strip_prefix("Viewport.")
+                        .or_else(|| raw.strip_prefix('.'))
+                        .unwrap_or(raw);
+                    match variant {
+                        "design" => layout.viewport_design = true,
+                        "full" => layout.viewport_design = false,
+                        _ => {}
+                    }
+                }
+                "safeArea" => {
+                    layout.safe_area = true;
+                }
+                "vertical" => {
+                    layout.slider_vertical = true;
+                }
+                "offset" => {
+                    let (x_arg, y_arg) = bind_two_named_or_pos_args(m.args, "x", "y");
+                    if let Some(x) = x_arg.and_then(|a| eval_f32(&a.value)) {
+                        layout.offset[0] = x;
+                    }
+                    if let Some(y) = y_arg.and_then(|a| eval_f32(&a.value)) {
+                        layout.offset[1] = y;
+                    }
+                }
+                "zIndex" if !m.args.is_empty() => {
+                    if let Some(z) = eval_f32(&m.args[0].value) {
+                        layout.z_index = z.round() as i32;
+                    }
+                }
+                "clip" => {
+                    layout.clip = true;
+                }
+                "border" if !m.args.is_empty() => {
+                    if let Some(bw) = eval_f32(&m.args[0].value) {
+                        layout.border_width = bw.max(0.0);
+                    }
+                }
+
+                // --- Typography, Paint & Interaction ---
                 "fontSize" if !m.args.is_empty() => {
                     if let Some(v) = eval_f32(&m.args[0].value) {
                         font_size = Some(UiScalarProp {
@@ -2049,7 +2497,7 @@ impl<'a> ParseCtx<'a> {
                         arg_span: arg.span.range(),
                     });
                 }
-                "background" if !m.args.is_empty() => {
+                "backgroundImage" if !m.args.is_empty() => {
                     let arg = &m.args[0].value;
                     background_image = Some(UiExprProp {
                         raw: self.slice(arg.span).trim().to_string(),
@@ -2068,19 +2516,6 @@ impl<'a> ParseCtx<'a> {
                         pressed_image_literal = extract_first_image_literal(tb);
                     }
                 }
-                "gap" if !m.args.is_empty() => {
-                    if let Some(g) = eval_f32(&m.args[0].value) {
-                        gap = g.max(0.0);
-                    }
-                }
-                "padding" if !m.args.is_empty() => {
-                    if let Some(p) = eval_f32(&m.args[0].value) {
-                        padding = p.max(0.0);
-                    }
-                }
-                "centered" => {
-                    centered = true;
-                }
                 "onClick" => {
                     if let Some(tb) = m.trailing_block {
                         on_click_raw = block_raw;
@@ -2092,53 +2527,8 @@ impl<'a> ParseCtx<'a> {
             }
         }
 
-        // Compute logical canvas rectangle `[x, y, w, h]`.
-        let (lx, ly) = match &position {
-            Some(p) => match p.unit {
-                UiCoordUnit::Abs => (parent_rect[0] + p.a, parent_rect[1] + p.b),
-                UiCoordUnit::Rel => (
-                    parent_rect[0] + parent_rect[2] * (p.a / 100.0),
-                    parent_rect[1] + parent_rect[3] * (p.b / 100.0),
-                ),
-            },
-            None => (parent_rect[0], parent_rect[1]),
-        };
-        let (lw, lh) = match &size {
-            Some(s) => match s.unit {
-                UiCoordUnit::Abs => (s.a.max(8.0), s.b.max(8.0)),
-                UiCoordUnit::Rel => (
-                    (parent_rect[2] * (s.a / 100.0)).max(8.0),
-                    (parent_rect[3] * (s.b / 100.0)).max(8.0),
-                ),
-            },
-            None => match kind {
-                UiWidgetKind::Canvas => (self.cw, self.ch),
-                UiWidgetKind::Column | UiWidgetKind::Row | UiWidgetKind::Scroll => {
-                    (parent_rect[2], parent_rect[3])
-                }
-                UiWidgetKind::Text => {
-                    let fs = font_size.as_ref().map_or(36.0, |f| f.value);
-                    ((parent_rect[2] * 0.6).clamp(180.0, self.cw), (fs * 1.5).max(36.0))
-                }
-                UiWidgetKind::Button => (280.0, 84.0),
-                UiWidgetKind::Image => (240.0, 160.0),
-                UiWidgetKind::Slider => (360.0, 40.0),
-                UiWidgetKind::Progress => (360.0, 24.0),
-                UiWidgetKind::Toggle => (120.0, 48.0),
-                UiWidgetKind::Checkbox => (36.0, 36.0),
-                UiWidgetKind::TextInput => (420.0, 56.0),
-                UiWidgetKind::Spacer => (40.0, 40.0),
-                _ => (320.0, 80.0),
-            },
-        };
-        let resolved_rect = [lx, ly, lw, lh];
-
-        let has_position = position.is_some();
-        let has_size = size.is_some();
         let head_arg_count = chain.root_args.len();
-        let body_stmt_count = chain
-            .trailing_block
-            .map_or(0, |b| b.statements.len());
+        let body_stmt_count = chain.trailing_block.map_or(0, |b| b.statements.len());
         let label = build_widget_label(kind, content_literal.as_deref(), content_raw.as_deref());
         let id = self.nodes.len();
         self.nodes.push(UiWidgetNode {
@@ -2156,8 +2546,8 @@ impl<'a> ParseCtx<'a> {
             content_raw,
             content_literal,
             content_span,
-            position,
-            size,
+            layout,
+            effective_owners,
             font_size,
             color,
             overlay_color,
@@ -2171,15 +2561,14 @@ impl<'a> ParseCtx<'a> {
             hovered_image_literal,
             pressed_image_literal,
             background_image,
-            gap,
-            padding,
-            centered,
             on_click_raw,
             on_click_span,
             on_click_call_span,
             modifiers,
             helper_art,
-            resolved_rect,
+            resolved_rect: [0.0; 4],
+            containing_block_rect: [0.0; 4],
+            sizing_reference_rect: [0.0; 4],
             children: Vec::new(),
         });
 
@@ -2189,86 +2578,79 @@ impl<'a> ParseCtx<'a> {
             self.root_ids.push(id);
         }
 
-        let is_unsized_button_wrapper =
-            kind == UiWidgetKind::Button && !has_size && chain.trailing_block.is_some();
-        let child_parent_rect = if is_unsized_button_wrapper {
-            if !has_position {
-                parent_rect
-            } else {
-                [lx, ly, parent_rect[2], parent_rect[3]]
-            }
-        } else if padding > 0.0 {
-            [
-                resolved_rect[0] + padding,
-                resolved_rect[1] + padding,
-                (resolved_rect[2] - padding * 2.0).max(8.0),
-                (resolved_rect[3] - padding * 2.0).max(8.0),
-            ]
-        } else {
-            resolved_rect
-        };
-
         if let Some(tb) = chain.trailing_block {
-            self.walk_block(tb, Some(id), depth + 1, child_parent_rect);
-            // Shrink-wrap unsized button wrappers (e.g. `button { image(...).at(.rel(...)) }`)
-            // to the union bounding box of their laid-out children.
-            if is_unsized_button_wrapper && !self.nodes[id].children.is_empty() {
-                let mut min_x = f32::INFINITY;
-                let mut min_y = f32::INFINITY;
-                let mut max_x = f32::NEG_INFINITY;
-                let mut max_y = f32::NEG_INFINITY;
-                for &cid in &self.nodes[id].children {
-                    let cr = self.nodes[cid].resolved_rect;
-                    min_x = min_x.min(cr[0]);
-                    min_y = min_y.min(cr[1]);
-                    max_x = max_x.max(cr[0] + cr[2]);
-                    max_y = max_y.max(cr[1] + cr[3]);
-                }
-                if min_x.is_finite() && min_y.is_finite() && max_x > min_x && max_y > min_y {
-                    self.nodes[id].resolved_rect = [min_x, min_y, max_x - min_x, max_y - min_y];
-                }
-            }
+            self.walk_block(tb, Some(id), depth + 1);
         } else if kind == UiWidgetKind::ChoiceOptions {
             for arg in chain.root_args {
                 if let ExprKind::Lambda { body, .. } = &arg.value.kind {
-                    self.walk_block(body, Some(id), depth + 1, child_parent_rect);
-                }
-            }
-            if !self.nodes[id].children.is_empty() {
-                let first_rect = self.nodes[self.nodes[id].children[0]].resolved_rect;
-                self.nodes[id].resolved_rect[2] =
-                    self.nodes[id].resolved_rect[2].max(first_rect[2]);
-                self.nodes[id].resolved_rect[3] =
-                    self.nodes[id].resolved_rect[3].max(first_rect[3]);
-            }
-        }
-        if chain.trailing_block.is_some() || kind == UiWidgetKind::ChoiceOptions {
-            // Flow-stack direct children inside Column / Row / ChoiceOptions when they omit explicit `.at(...)`.
-            if matches!(kind, UiWidgetKind::Column | UiWidgetKind::Row | UiWidgetKind::ChoiceOptions)
-            {
-                let child_ids = self.nodes[id].children.clone();
-                let mut cursor_x = child_parent_rect[0];
-                let mut cursor_y = child_parent_rect[1];
-                let is_row = kind == UiWidgetKind::Row;
-                for cid in child_ids {
-                    if self.nodes[cid].position.is_some() {
-                        continue;
-                    }
-                    let old = self.nodes[cid].resolved_rect;
-                    let dx = cursor_x - old[0];
-                    let dy = cursor_y - old[1];
-                    if dx.abs() > 0.01 || dy.abs() > 0.01 {
-                        offset_subtree(&mut self.nodes, cid, dx, dy);
-                    }
-                    if is_row {
-                        cursor_x += old[2] + gap;
-                    } else {
-                        cursor_y += old[3] + gap;
-                    }
+                    self.walk_block(body, Some(id), depth + 1);
                 }
             }
         }
     }
+}
+
+fn bind_two_named_or_pos_args<'a>(
+    args: &'a [hiraku_script::ast::Argument],
+    name0: &str,
+    name1: &str,
+) -> (
+    Option<&'a hiraku_script::ast::Argument>,
+    Option<&'a hiraku_script::ast::Argument>,
+) {
+    let mut out0 = None;
+    let mut out1 = None;
+    let mut pos = 0usize;
+    for arg in args {
+        match arg.label.as_deref() {
+            Some(l) if l == name0 => out0 = Some(arg),
+            Some(l) if l == name1 => out1 = Some(arg),
+            None => {
+                if pos == 0 {
+                    out0 = Some(arg);
+                } else if pos == 1 {
+                    out1 = Some(arg);
+                }
+                pos += 1;
+            }
+            _ => {}
+        }
+    }
+    (out0, out1)
+}
+
+fn bind_three_named_or_pos_args<'a>(
+    args: &'a [hiraku_script::ast::Argument],
+    name0: &str,
+    name1: &str,
+    name2: &str,
+) -> (
+    Option<&'a hiraku_script::ast::Argument>,
+    Option<&'a hiraku_script::ast::Argument>,
+    Option<&'a hiraku_script::ast::Argument>,
+) {
+    let mut out0 = None;
+    let mut out1 = None;
+    let mut out2 = None;
+    let mut pos = 0usize;
+    for arg in args {
+        match arg.label.as_deref() {
+            Some(l) if l == name0 => out0 = Some(arg),
+            Some(l) if l == name1 => out1 = Some(arg),
+            Some(l) if l == name2 => out2 = Some(arg),
+            None => {
+                match pos {
+                    0 => out0 = Some(arg),
+                    1 => out1 = Some(arg),
+                    2 => out2 = Some(arg),
+                    _ => {}
+                }
+                pos += 1;
+            }
+            _ => {}
+        }
+    }
+    (out0, out1, out2)
 }
 
 fn find_else_keyword_start(source: &str, after_then: usize, before_else_block: usize) -> usize {
@@ -2358,15 +2740,6 @@ fn extract_first_image_literal(block: &Block) -> Option<String> {
         }
     }
     None
-}
-
-fn offset_subtree(nodes: &mut [UiWidgetNode], id: usize, dx: f32, dy: f32) {
-    nodes[id].resolved_rect[0] += dx;
-    nodes[id].resolved_rect[1] += dy;
-    let children = nodes[id].children.clone();
-    for cid in children {
-        offset_subtree(nodes, cid, dx, dy);
-    }
 }
 
 struct WidgetModifier<'a> {
@@ -2463,25 +2836,6 @@ fn eval_f32(expr: &Expr) -> Option<f32> {
         }
         _ => None,
     }
-}
-
-fn parse_coord_expr(expr: &Expr) -> Option<(UiCoordUnit, f32, f32)> {
-    if let ExprKind::Call {
-        callee, arguments, ..
-    } = &expr.kind
-        && let ExprKind::Symbol(sym) = &callee.kind
-        && arguments.len() >= 2
-    {
-        let unit = match sym.as_str() {
-            "abs" => UiCoordUnit::Abs,
-            "rel" => UiCoordUnit::Rel,
-            _ => return None,
-        };
-        let a = eval_f32(&arguments[0].value)?;
-        let b = eval_f32(&arguments[1].value)?;
-        return Some((unit, a, b));
-    }
-    None
 }
 
 fn build_widget_label(kind: UiWidgetKind, literal: Option<&str>, raw: Option<&str>) -> String {
@@ -2658,8 +3012,79 @@ fn format_param_list(params: &[(String, Option<String>)]) -> String {
         .join(", ")
 }
 
+/// Parses a `.{ a: Int, b: String }` record type into `(field_name, field_type)` pairs while
+/// respecting nested `<...>`, `(...)`, `{...}`, `[...]` delimiters.
+pub fn parse_modal_record_props_fields(raw_props_type: &str) -> Option<Vec<(String, String)>> {
+    let trimmed = raw_props_type.trim();
+    let inner = trimmed
+        .strip_prefix(".{")
+        .and_then(|s| s.strip_suffix('}'))?
+        .trim();
+    if inner.is_empty() {
+        return Some(Vec::new());
+    }
+    let mut parts = Vec::new();
+    let mut depth_angle = 0i32;
+    let mut depth_paren = 0i32;
+    let mut depth_brace = 0i32;
+    let mut depth_bracket = 0i32;
+    let mut start = 0usize;
+    for (idx, ch) in inner.char_indices() {
+        match ch {
+            '<' => depth_angle += 1,
+            '>' => depth_angle -= 1,
+            '(' => depth_paren += 1,
+            ')' => depth_paren -= 1,
+            '{' => depth_brace += 1,
+            '}' => depth_brace -= 1,
+            '[' => depth_bracket += 1,
+            ']' => depth_bracket -= 1,
+            ',' if depth_angle == 0
+                && depth_paren == 0
+                && depth_brace == 0
+                && depth_bracket == 0 =>
+            {
+                parts.push(inner[start..idx].trim());
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    let tail = inner[start..].trim();
+    if !tail.is_empty() {
+        parts.push(tail);
+    }
+
+    let mut fields = Vec::with_capacity(parts.len());
+    for part in parts {
+        let (k, v) = part.split_once(':')?;
+        let k = k.trim();
+        let v = v.trim();
+        if k.is_empty() || v.is_empty() {
+            return None;
+        }
+        fields.push((k.to_string(), v.to_string()));
+    }
+    Some(fields)
+}
+
+fn format_modal_record_props(fields: &[(String, String)]) -> String {
+    if fields.is_empty() {
+        return "Unit".to_string();
+    }
+    let joined = fields
+        .iter()
+        .map(|(k, v)| format!("{k}: {v}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(".{{ {joined} }}")
+}
+
 /// Add or update a typed parameter on an exported UI entry point (e.g. `page: Int`).
-/// Keeps `close: Fn(...) -> Unit` as the trailing parameter if present.
+///
+/// For 0.5.0 modal components (`modal: Modal<P, R>`), this NEVER emits an invalid 2-parameter
+/// signature — it edits the `P` type argument inside the single `Modal<P, R>` parameter using
+/// record syntax `.{ field: Type, ... }`.
 pub fn upsert_entry_param(
     source: &str,
     entry: &UiEntryPointDecl,
@@ -2671,8 +3096,44 @@ pub fn upsert_entry_param(
         return source.to_string();
     }
     let ty = param_type.trim();
-    let ty_opt = (!ty.is_empty()).then(|| ty.to_string());
+    let ty_str = if ty.is_empty() { "String" } else { ty };
 
+    if let Some(ret_ty) = entry.close_return_type.as_deref() {
+        let modal_name = entry
+            .modal_param_name
+            .as_deref()
+            .filter(|n| *n != "close")
+            .unwrap_or("modal");
+        let existing_p = entry
+            .modal_props_type
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Unit");
+
+        let next_p = if existing_p == "Unit" || existing_p == "()" {
+            format_modal_record_props(&[(name.to_string(), ty_str.to_string())])
+        } else if let Some(mut fields) = parse_modal_record_props_fields(existing_p) {
+            if let Some(existing) = fields.iter_mut().find(|(k, _)| k == name) {
+                existing.1 = ty_str.to_string();
+            } else {
+                fields.push((name.to_string(), ty_str.to_string()));
+            }
+            format_modal_record_props(&fields)
+        } else if name == "props" || name == "value" {
+            ty_str.to_string()
+        } else {
+            format_modal_record_props(&[
+                ("value".to_string(), existing_p.to_string()),
+                (name.to_string(), ty_str.to_string()),
+            ])
+        };
+
+        let formatted = format!("{modal_name}: Modal<{next_p}, {ret_ty}>");
+        return apply_span_replacements(source, vec![(entry.params_span.clone(), formatted)]);
+    }
+
+    let ty_opt = (!ty.is_empty()).then(|| ty.to_string());
     let mut params: Vec<(String, Option<String>)> = entry
         .params
         .iter()
@@ -2681,8 +3142,6 @@ pub fn upsert_entry_param(
 
     if let Some(existing) = params.iter_mut().find(|(n, _)| n == name) {
         existing.1 = ty_opt;
-    } else if let Some(close_idx) = params.iter().position(|(n, _)| n == "close") {
-        params.insert(close_idx, (name.to_string(), ty_opt));
     } else {
         params.push((name.to_string(), ty_opt));
     }
@@ -2691,8 +3150,39 @@ pub fn upsert_entry_param(
     apply_span_replacements(source, vec![(entry.params_span.clone(), formatted)])
 }
 
-/// Remove a parameter by name from an exported UI entry point.
+/// Remove a parameter (or modal prop field inside `Modal<.{ ... }, R>`) by name from an exported
+/// UI entry point.
 pub fn remove_entry_param(source: &str, entry: &UiEntryPointDecl, param_name: &str) -> String {
+    if let Some(ret_ty) = entry.close_return_type.as_deref() {
+        let modal_name = entry
+            .modal_param_name
+            .as_deref()
+            .filter(|n| *n != "close")
+            .unwrap_or("modal");
+        let existing_p = entry
+            .modal_props_type
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Unit");
+
+        let next_p = if let Some(mut fields) = parse_modal_record_props_fields(existing_p) {
+            let before = fields.len();
+            fields.retain(|(k, _)| k != param_name);
+            if fields.len() == before {
+                return source.to_string();
+            }
+            format_modal_record_props(&fields)
+        } else if existing_p != "Unit" && existing_p != "()" && param_name == "props" {
+            "Unit".to_string()
+        } else {
+            return source.to_string();
+        };
+
+        let formatted = format!("{modal_name}: Modal<{next_p}, {ret_ty}>");
+        return apply_span_replacements(source, vec![(entry.params_span.clone(), formatted)]);
+    }
+
     let params: Vec<(String, Option<String>)> = entry
         .params
         .iter()
@@ -2706,34 +3196,65 @@ pub fn remove_entry_param(source: &str, entry: &UiEntryPointDecl, param_name: &s
     apply_span_replacements(source, vec![(entry.params_span.clone(), formatted)])
 }
 
-/// Set or remove the modal `close: Fn(T) -> Unit` callback parameter on an exported UI entry point.
+/// Set or remove the 0.5.0 single-parameter `modal: Modal<P, R>` signature on an exported UI entry.
 ///
-/// - `None`: non-modal screen (removes `close` parameter).
-/// - `Some("")` or `Some("Unit")`: `close: Fn() -> Unit`.
-/// - `Some(ty)`: `close: Fn(<ty>) -> Unit`.
+/// - `None`: non-modal screen (removes `modal` / `close` parameter).
+/// - `Some("")` or `Some("Unit")`: `modal: Modal<P, Unit>` (preserving existing props type `P`).
+/// - `Some(ty)`: `modal: Modal<P, <ty>>` (preserving existing props type `P`, and folding any
+///   pre-existing non-modal parameters into `.{ ... }` so a 2-param modal is never generated).
 pub fn set_entry_close_callback(
     source: &str,
     entry: &UiEntryPointDecl,
     close_result_type: Option<&str>,
 ) -> String {
-    let mut params: Vec<(String, Option<String>)> = entry
+    let modal_param_name = entry.modal_param_name.as_deref();
+    let non_modal_params: Vec<(String, Option<String>)> = entry
         .params
         .iter()
-        .filter(|p| p.name != "close")
+        .filter(|p| {
+            p.name != "modal"
+                && p.name != "close"
+                && modal_param_name.is_none_or(|mn| p.name != mn)
+        })
         .map(|p| (p.name.clone(), p.ty_raw.clone()))
         .collect();
 
-    if let Some(raw_ty) = close_result_type {
-        let trimmed = raw_ty.trim();
-        let fn_ty = if trimmed.is_empty() || trimmed == "Unit" || trimmed == "()" {
-            "Fn() -> Unit".to_string()
-        } else {
-            format!("Fn({trimmed}) -> Unit")
-        };
-        params.push(("close".to_string(), Some(fn_ty)));
-    }
+    let Some(raw_ty) = close_result_type else {
+        let formatted = format_param_list(&non_modal_params);
+        return apply_span_replacements(source, vec![(entry.params_span.clone(), formatted)]);
+    };
 
-    let formatted = format_param_list(&params);
+    let trimmed = raw_ty.trim();
+    let ret_ty = if trimmed.is_empty() || trimmed == "Unit" || trimmed == "()" {
+        "Unit"
+    } else {
+        trimmed
+    };
+
+    let modal_name = entry
+        .modal_param_name
+        .as_deref()
+        .filter(|n| *n != "close")
+        .unwrap_or("modal");
+
+    let props_ty = if let Some(existing_p) = entry
+        .modal_props_type
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        existing_p.to_string()
+    } else if !non_modal_params.is_empty() {
+        let fields: Vec<(String, String)> = non_modal_params
+            .into_iter()
+            .map(|(n, ty)| (n, ty.unwrap_or_else(|| "String".to_string())))
+            .collect();
+        format_modal_record_props(&fields)
+    } else {
+        "Unit".to_string()
+    };
+
+    let formatted = format!("{modal_name}: Modal<{props_ty}, {ret_ty}>");
     apply_span_replacements(source, vec![(entry.params_span.clone(), formatted)])
 }
 
@@ -2996,109 +3517,6 @@ fn format_helper_fn_decl(
 // Existing Typed Lossless Property Editors
 // ---------------------------------------------------------------------------
 
-/// Losslessly update a widget's position and size in `.ui.hks` source, preserving `.abs` vs `.rel`
-/// units and `art(asset, x, y, w, h)` helper calls when present.
-pub fn update_widget_rect(
-    source: &str,
-    node: &UiWidgetNode,
-    parent_rect: [f32; 4],
-    new_x: f32,
-    new_y: f32,
-    new_w: f32,
-    new_h: f32,
-) -> String {
-    if node.kind.is_control_flow() {
-        return source.to_string();
-    }
-    let rel_x = new_x - parent_rect[0];
-    let rel_y = new_y - parent_rect[1];
-    let clamped_w = new_w.max(8.0);
-    let clamped_h = new_h.max(8.0);
-
-    if let Some(art) = &node.helper_art {
-        return apply_span_replacements(
-            source,
-            vec![
-                (art.x_span.clone(), format_coord_num(rel_x)),
-                (art.y_span.clone(), format_coord_num(rel_y)),
-                (art.w_span.clone(), format_coord_num(clamped_w)),
-                (art.h_span.clone(), format_coord_num(clamped_h)),
-            ],
-        );
-    }
-
-    let mut edits: Vec<(Range<usize>, String)> = Vec::new();
-    let mut append_suffix = String::new();
-
-    if let Some(pos) = &node.position {
-        let rep = match pos.unit {
-            UiCoordUnit::Abs => format!(
-                ".abs({}, {})",
-                format_coord_num(rel_x),
-                format_coord_num(rel_y)
-            ),
-            UiCoordUnit::Rel => {
-                let px = if parent_rect[2] > 1.0 {
-                    rel_x / parent_rect[2] * 100.0
-                } else {
-                    0.0
-                };
-                let py = if parent_rect[3] > 1.0 {
-                    rel_y / parent_rect[3] * 100.0
-                } else {
-                    0.0
-                };
-                format!(".rel({px:.3}, {py:.3})")
-            }
-        };
-        edits.push((pos.arg_span.clone(), rep));
-    } else if (new_x - node.resolved_rect[0]).abs() > 0.5
-        || (new_y - node.resolved_rect[1]).abs() > 0.5
-    {
-        append_suffix.push_str(&format!(
-            ".at(.abs({}, {}))",
-            format_coord_num(rel_x),
-            format_coord_num(rel_y)
-        ));
-    }
-
-    if let Some(sz) = &node.size {
-        let rep = match sz.unit {
-            UiCoordUnit::Abs => format!(
-                ".abs({}, {})",
-                format_coord_num(clamped_w),
-                format_coord_num(clamped_h)
-            ),
-            UiCoordUnit::Rel => {
-                let pw = if parent_rect[2] > 1.0 {
-                    clamped_w / parent_rect[2] * 100.0
-                } else {
-                    10.0
-                };
-                let ph = if parent_rect[3] > 1.0 {
-                    clamped_h / parent_rect[3] * 100.0
-                } else {
-                    10.0
-                };
-                format!(".rel({pw:.3}, {ph:.3})")
-            }
-        };
-        edits.push((sz.arg_span.clone(), rep));
-    } else {
-        append_suffix.push_str(&format!(
-            ".size(.abs({}, {}))",
-            format_coord_num(clamped_w),
-            format_coord_num(clamped_h)
-        ));
-    }
-
-    if !append_suffix.is_empty() {
-        edits.push((node.expr_span.end..node.expr_span.end, append_suffix));
-    }
-
-    apply_span_replacements(source, edits)
-}
-
 /// Losslessly update a widget's primary text, image asset, or control-flow condition expression.
 pub fn update_widget_content(source: &str, node: &UiWidgetNode, new_expr: &str) -> String {
     let trimmed = new_expr.trim();
@@ -3286,79 +3704,90 @@ pub fn insert_widget_into_container(
     let indent = format!("{base_indent}    ");
 
     let asset = default_texture.unwrap_or("ui/placeholder");
+    let is_flow_parent = container.is_some_and(|c| c.kind.is_flow_container());
+    let pos_suffix = if is_flow_parent {
+        String::new()
+    } else {
+        format!(".position({cx}, {cy})")
+    };
+
     let snippet = match kind {
+        UiInsertWidgetKind::Box => {
+            format!("{indent}box {{\n{indent}}}.size(420, 300){pos_suffix}\n")
+        }
+        UiInsertWidgetKind::Column => {
+            format!("{indent}column {{\n{indent}}}.size(420, 300).gap(12){pos_suffix}\n")
+        }
+        UiInsertWidgetKind::Row => {
+            format!("{indent}row {{\n{indent}}}.size(600, 100).gap(16){pos_suffix}\n")
+        }
+        UiInsertWidgetKind::Grid => {
+            format!("{indent}grid(columns: 3) {{\n{indent}}}.fillWidth().gap(16){pos_suffix}\n")
+        }
+        UiInsertWidgetKind::Scroll => {
+            format!(
+                "{indent}scroll {{\n{indent}    text(\"Scroll Item\").fontSize(28).color(1, 1, 1, 1)\n{indent}}}.size(640, 420).gap(12){pos_suffix}\n"
+            )
+        }
         UiInsertWidgetKind::Image => {
             let img_asset = default_texture.unwrap_or("bg/placeholder");
-            format!("{indent}image(\"{img_asset}\").at(.abs({cx}, {cy})).size(.abs(480, 270))\n")
+            format!("{indent}image(\"{img_asset}\").size(480, 270){pos_suffix}\n")
         }
         UiInsertWidgetKind::Text => {
             format!(
-                "{indent}text(\"New Label\").at(.abs({cx}, {cy})).size(.abs(520, 72)).fontSize(42).color(1, 1, 1, 1)\n"
+                "{indent}text(\"New Label\").size(520, 72).fontSize(42).color(1, 1, 1, 1){pos_suffix}\n"
             )
         }
         UiInsertWidgetKind::Button => {
             format!(
-                "{indent}button {{ text(\"Button\").fontSize(36).color(1, 1, 1, 1) }}.at(.abs({cx}, {cy})).size(.abs(320, 88)).onClick {{ () }}\n"
+                "{indent}button {{ text(\"Button\").fontSize(36).color(1, 1, 1, 1) }}.size(320, 88).surface(0.16, 0.20, 0.28, 0.92).onClick {{ () }}{pos_suffix}\n"
             )
         }
         UiInsertWidgetKind::ImageButton => {
             let btn_asset = default_texture.unwrap_or("ui/button");
             format!(
-                "{indent}button {{ spacer() }}.at(.abs({cx}, {cy})).size(.abs(260, 84)).buttonImage(\"{btn_asset}\").hoveredButtonImage(\"{btn_asset}\").onClick {{ () }}\n"
+                "{indent}button {{ spacer() }}.size(260, 84).buttonImage(\"{btn_asset}\").hoveredButtonImage(\"{btn_asset}\").onClick {{ () }}{pos_suffix}\n"
             )
-        }
-        UiInsertWidgetKind::Column => {
-            format!("{indent}column {{\n{indent}}}.at(.abs({cx}, {cy})).size(.abs(420, 300)).gap(12)\n")
-        }
-        UiInsertWidgetKind::Row => {
-            format!("{indent}row {{\n{indent}}}.at(.abs({cx}, {cy})).size(.abs(600, 100)).gap(16)\n")
         }
         UiInsertWidgetKind::Slider => {
             format!(
-                "{indent}slider(0.5, 0.0, 1.0).at(.abs({cx}, {cy})).size(.abs(360, 40)).onChange {{ v: Float -> () }}\n"
+                "{indent}slider(0.5, 0.0, 1.0).size(360, 40).onChange {{ v: Float -> () }}{pos_suffix}\n"
             )
         }
         UiInsertWidgetKind::Toggle => {
             format!(
-                "{indent}toggle(false) {{ image(\"{asset}\") }}.at(.abs({cx}, {cy})).size(.abs(120, 48)).onChange {{ v: Bool -> () }}\n"
+                "{indent}toggle(false) {{ image(\"{asset}\") }}.size(120, 48).onChange {{ v: Bool -> () }}{pos_suffix}\n"
             )
         }
         UiInsertWidgetKind::Checkbox => {
             format!(
-                "{indent}checkbox(false).at(.abs({cx}, {cy})).size(.abs(36, 36)).onChange {{ v: Bool -> () }}\n"
-            )
-        }
-        UiInsertWidgetKind::Scrollable => {
-            format!(
-                "{indent}scrollable {{\n{indent}    column {{\n{indent}        text(\"Scroll Item\").fontSize(28).color(1, 1, 1, 1)\n{indent}    }}.gap(12)\n{indent}}}.at(.abs({cx}, {cy})).size(.abs(640, 420))\n"
+                "{indent}checkbox(false).size(36, 36).onChange {{ v: Bool -> () }}{pos_suffix}\n"
             )
         }
         UiInsertWidgetKind::Progress => {
-            format!(
-                "{indent}progress(0.5).range(0.0, 1.0).at(.abs({cx}, {cy})).size(.abs(360, 24))\n"
-            )
+            format!("{indent}progress(0.5).range(0.0, 1.0).size(360, 24){pos_suffix}\n")
         }
         UiInsertWidgetKind::TextInput => {
             format!(
-                "{indent}textInput(\"\").placeholder(\"Enter text...\").at(.abs({cx}, {cy})).size(.abs(420, 56)).onChange {{ v: String -> () }}\n"
+                "{indent}textInput(\"\").placeholder(\"Enter text...\").size(420, 56).onChange {{ v: String -> () }}{pos_suffix}\n"
             )
         }
         UiInsertWidgetKind::Spacer => {
-            format!("{indent}spacer().size(.abs(40, 40))\n")
+            format!("{indent}spacer(24)\n")
         }
         UiInsertWidgetKind::ChoiceOptions => {
             format!(
-                "{indent}choiceOptions {{ index: Int, label: String ->\n{indent}    button(index) {{ text(label).fontSize(32).color(1, 1, 1, 1) }}.size(.abs(720, 80)).overlay(0.14, 0.16, 0.22, 0.90)\n{indent}}}.gap(16).centered()\n"
+                "{indent}choiceOptions {{ index: Int, label: String ->\n{indent}    button(index) {{ text(label).fontSize(32).color(1, 1, 1, 1) }}.fillWidth().minSize(height: 64).paddingXY(24, 14).surface(0.14, 0.16, 0.22, 0.90)\n{indent}}}.width(.pct(80)).maxSize(width: 720).gap(16)\n"
             )
         }
         UiInsertWidgetKind::IfBlock => {
             format!(
-                "{indent}if true {{\n{indent}    text(\"Conditional\").at(.abs({cx}, {cy})).size(.abs(360, 56)).fontSize(32).color(1, 1, 1, 1)\n{indent}}}\n"
+                "{indent}if true {{\n{indent}    text(\"Conditional\").size(360, 56).fontSize(32).color(1, 1, 1, 1){pos_suffix}\n{indent}}}\n"
             )
         }
         UiInsertWidgetKind::WhileLoop => {
             format!(
-                "{indent}var loopIdx = 0\n{indent}while loopIdx < 3 {{\n{indent}    text(\"Row \" + loopIdx.toString()).fontSize(28).color(1, 1, 1, 1)\n{indent}    loopIdx = loopIdx + 1\n{indent}}}\n"
+                "{indent}var loopIdx = 0\n{indent}while loopIdx < 3 {{\n{indent}    text(f\"Row {{loopIdx}}\").fontSize(28).color(1, 1, 1, 1)\n{indent}    loopIdx = loopIdx + 1\n{indent}}}\n"
             )
         }
     };
@@ -3456,7 +3885,46 @@ pub fn move_widget_sibling(
     Some((out, new_id))
 }
 
-/// Generate a clean, engine-validated custom UI screen starter scaled to `canvas_size`.
+/// Reorders a flow child widget directly to `target_pos` among its container's children
+/// (used by canvas drag-reorder for flow items so they are NEVER silently converted to `.position`).
+pub fn reorder_widget_to_sibling_index(
+    source: &str,
+    model: &UiDocumentModel,
+    node_id: usize,
+    target_pos: usize,
+    canvas_size: (u32, u32),
+) -> Option<(String, usize)> {
+    let mut cur_source = source.to_owned();
+    let mut cur_model = model.clone();
+    let mut cur_id = node_id;
+
+    loop {
+        let node = cur_model.node(cur_id)?;
+        let siblings: &[usize] = match node.parent_id {
+            Some(pid) => &cur_model.node(pid)?.children,
+            None => &cur_model.root_ids,
+        };
+        let cur_pos = siblings.iter().position(|&id| id == cur_id)?;
+        let clamped_target = target_pos.min(siblings.len().saturating_sub(1));
+        if cur_pos == clamped_target {
+            break;
+        }
+        let move_up = clamped_target < cur_pos;
+        let (next_src, next_id) =
+            move_widget_sibling(&cur_source, &cur_model, cur_id, move_up, canvas_size)?;
+        cur_model = parse_ui_document_entry(
+            &next_src,
+            canvas_size,
+            cur_model.outline.active_entry_name.as_deref(),
+        );
+        cur_source = next_src;
+        cur_id = next_id;
+    }
+
+    (cur_source != source).then_some((cur_source, cur_id))
+}
+
+/// Generate a clean, engine-validated 0.5.0 custom UI screen starter scaled to `canvas_size`.
 pub fn custom_ui_screen_starter(title: &str, canvas_size: (u32, u32)) -> String {
     let w = canvas_size.0.max(640) as f32;
     let h = canvas_size.1.max(360) as f32;
@@ -3469,27 +3937,25 @@ pub fn custom_ui_screen_starter(title: &str, canvas_size: (u32, u32)) -> String 
     let clean_title = title.replace('"', "'");
 
     format!(
-        "global fn view(close: Fn() -> Unit) -> UiNode {{\n\
-         \x20   canvas {{\n\
+        "global fn view(modal: Modal<Unit, Unit>) -> UiNode {{\n\
+         \x20   box {{\n\
          \x20       column {{\n\
          \x20           text(\"{clean_title}\").fontSize({}).color(1.0, 1.0, 1.0, 1.0)\n\
-         \x20           button {{ text(\"Close\").fontSize({}).color(1, 1, 1, 1) }}.size(.abs({}, {})).overlay(0.16, 0.20, 0.28, 0.92).onClick {{ close() }}\n\
-         \x20       }}.at(.abs({}, {})).size(.abs({}, {})).gap({})\n\
-         \x20   }}.overlay(0.03, 0.04, 0.07, 0.86).onBack {{ close() }}\n\
+         \x20           button {{ text(\"Close\").fontSize({}).color(1, 1, 1, 1) }}.size({}, {}).surface(0.16, 0.20, 0.28, 0.92).onClick {{ modal.close(()) }}\n\
+         \x20       }}.width({}).padding({}).gap({}).align(.center).surface(0.08, 0.10, 0.15, 0.92).place(.center)\n\
+         \x20   }}.surface(0.03, 0.04, 0.07, 0.86).onBack {{ modal.close(()) }}\n\
          }}\n",
         f(44.0),
         f(30.0),
         p(280.0),
         q(76.0),
         p(640.0),
-        q(320.0),
-        p(640.0),
-        q(360.0),
+        q(32.0),
         q(24.0),
     )
 }
 
-/// Generate a clean, engine-validated `.ui.hks` starter template scaled to `canvas_size`.
+/// Generate a clean, engine-validated 0.5.0 `.ui.hks` starter template scaled to `canvas_size`.
 pub fn ui_screen_template(template: UiScreenTemplate, canvas_size: (u32, u32)) -> String {
     let w = canvas_size.0.max(640) as f32;
     let h = canvas_size.1.max(360) as f32;
@@ -3503,197 +3969,283 @@ pub fn ui_screen_template(template: UiScreenTemplate, canvas_size: (u32, u32)) -
     match template {
         UiScreenTemplate::Dialogue => format!(
             "global fn view() -> UiNode {{\n\
-             \x20   canvas {{\n\
+             \x20   box {{\n\
              \x20       column {{\n\
-             \x20           text(dialogue.speaker).at(.abs({}, {})).size(.abs({}, {})).fontSize({}).color(0.95, 0.72, 0.82, 1.0).visible(dialogue.speaker != \"\")\n\
-             \x20           text(dialogue.text).at(.abs({}, {})).size(.abs({}, {})).fontSize({}).color(1.0, 1.0, 1.0, 1.0)\n\
-             \x20       }}.at(.abs({}, {})).size(.abs({}, {})).overlay(0.05, 0.06, 0.09, 0.84).visible(dialogue.visible)\n\
-             \x20   }}\n\
+             \x20           text(dialogue.speaker).fontSize({}).color(0.95, 0.72, 0.82, 1.0).visible(dialogue.speaker != \"\")\n\
+             \x20           text(dialogue.text).fillWidth().fontSize({}).color(1.0, 1.0, 1.0, 1.0)\n\
+             \x20       }}.width(.pct(88)).minSize(height: {}).padding({}).gap({}).surface(0.05, 0.06, 0.09, 0.86).place(.bottomCenter).visible(dialogue.visible)\n\
+             \x20   }}.paddingBottom({}).safeArea()\n\
              }}\n",
-            p(64.0), q(24.0), p(640.0), q(64.0), f(40.0),
-            p(64.0), q(96.0), p(1460.0), q(180.0), f(34.0),
-            p(160.0), q(760.0), p(1600.0), q(280.0),
+            f(40.0),
+            f(34.0),
+            q(240.0),
+            q(32.0),
+            q(14.0),
+            q(36.0),
         ),
         UiScreenTemplate::Choice => format!(
             "global fn view() -> UiNode {{\n\
-             \x20   canvas {{\n\
+             \x20   box {{\n\
              \x20       column {{\n\
-             \x20           text(choice.prompt).fontSize({}).color(1.0, 1.0, 1.0, 0.92)\n\
+             \x20           text(choice.prompt).fontSize({}).color(1.0, 1.0, 1.0, 0.92).visible(choice.prompt != \"\")\n\
              \x20           choiceOptions {{ index: Int, label: String ->\n\
              \x20               button(index) {{\n\
              \x20                   text(label).fontSize({}).color(1.0, 1.0, 1.0, 1.0)\n\
-             \x20               }}.size(.abs({}, {})).overlay(0.12, 0.14, 0.20, 0.90)\n\
-             \x20           }}.gap({}).centered()\n\
-             \x20       }}.at(.abs({}, {})).size(.abs({}, {})).gap({})\n\
-             \x20   }}.overlay(0.0, 0.0, 0.0, 0.52)\n\
+             \x20               }}.fillWidth().minSize(height: {}).paddingXY({}, {}).surface(0.12, 0.14, 0.20, 0.90)\n\
+             \x20           }}.fillWidth().gap({})\n\
+             \x20       }}.width(.pct(80)).maxSize(width: {}).align(.center).gap({}).place(.center)\n\
+             \x20   }}.surface(0.0, 0.0, 0.0, 0.52).safeArea()\n\
              }}\n",
-            f(36.0), f(38.0), p(960.0), q(112.0), q(20.0),
-            p(480.0), q(280.0), p(960.0), q(520.0), q(24.0),
+            f(36.0),
+            f(38.0),
+            q(88.0),
+            p(24.0),
+            q(14.0),
+            q(18.0),
+            p(960.0),
+            q(24.0),
         ),
         UiScreenTemplate::Title => format!(
-            "global fn view(close: Fn(String) -> Unit) -> UiNode {{\n\
-             \x20   canvas {{\n\
-             \x20       text(\"Visual Novel Title\").at(.abs({}, {})).size(.abs({}, {})).fontSize({}).color(1.0, 1.0, 1.0, 1.0)\n\
+            "global fn view(modal: Modal<Unit, Unit>) -> UiNode {{\n\
+             \x20   box {{\n\
+             \x20       text(\"Visual Novel Title\").position({}, {}).fontSize({}).color(1.0, 1.0, 1.0, 1.0)\n\
              \x20       column {{\n\
              \x20           button {{\n\
              \x20               text(\"New Game\").fontSize({}).color(1.0, 1.0, 1.0, 1.0)\n\
-             \x20           }}.size(.abs({}, {})).overlay(0.16, 0.20, 0.28, 0.90).onClick {{ close(\"newGame\") }}\n\
+             \x20           }}.size({}, {}).surface(0.16, 0.20, 0.28, 0.90).onClick {{ modal.close(()) }}\n\
              \x20           button {{\n\
              \x20               text(\"Settings\").fontSize({}).color(0.92, 0.94, 0.98, 1.0)\n\
-             \x20           }}.size(.abs({}, {})).overlay(0.12, 0.14, 0.20, 0.85).onClick {{ close(\"settings\") }}\n\
-             \x20       }}.at(.abs({}, {})).size(.abs({}, {})).gap({})\n\
-             \x20   }}.overlay(0.04, 0.05, 0.08, 0.92)\n\
+             \x20           }}.size({}, {}).surface(0.12, 0.14, 0.20, 0.85).onClick {{ ui.openRole(roles.settings, ()) }}\n\
+             \x20       }}.position({}, {}).gap({})\n\
+             \x20   }}.surface(0.04, 0.05, 0.08, 0.92)\n\
              }}\n",
-            p(180.0), q(180.0), p(1200.0), q(140.0), f(84.0),
-            f(38.0), p(420.0), q(96.0),
-            f(38.0), p(420.0), q(96.0),
-            p(180.0), q(640.0), p(420.0), q(240.0), q(20.0),
+            p(180.0),
+            q(180.0),
+            f(84.0),
+            f(38.0),
+            p(420.0),
+            q(96.0),
+            f(38.0),
+            p(420.0),
+            q(96.0),
+            p(180.0),
+            q(640.0),
+            q(20.0),
         ),
         UiScreenTemplate::Menu => format!(
-            "global fn view(close: Fn() -> Unit) -> UiNode {{\n\
-             \x20   canvas {{\n\
+            "global fn view(modal: Modal<Unit, Unit>) -> UiNode {{\n\
+             \x20   box {{\n\
              \x20       column {{\n\
              \x20           text(\"MENU\").fontSize({}).color(1.0, 1.0, 1.0, 1.0)\n\
-             \x20           button {{ text(\"Resume\").fontSize({}).color(1, 1, 1, 1) }}.size(.abs({}, {})).overlay(0.16, 0.20, 0.28, 0.92).onClick {{ close() }}\n\
-             \x20           button {{ text(\"Save\").fontSize({}).color(1, 1, 1, 1) }}.size(.abs({}, {})).overlay(0.12, 0.14, 0.20, 0.90).onClick {{ ui.open(.save) }}\n\
-             \x20           button {{ text(\"Load\").fontSize({}).color(1, 1, 1, 1) }}.size(.abs({}, {})).overlay(0.12, 0.14, 0.20, 0.90).onClick {{ ui.open(.load) }}\n\
-             \x20           button {{ text(\"History\").fontSize({}).color(1, 1, 1, 1) }}.size(.abs({}, {})).overlay(0.12, 0.14, 0.20, 0.90).enabled(input.history).onClick {{ if input.history {{ ui.open(.history) }}; () }}\n\
-             \x20           button {{ text(\"Settings\").fontSize({}).color(1, 1, 1, 1) }}.size(.abs({}, {})).overlay(0.12, 0.14, 0.20, 0.90).onClick {{ ui.open(.settings) }}\n\
-             \x20           button {{ text(\"Return to Title\").fontSize({}).color(0.96, 0.72, 0.72, 1) }}.size(.abs({}, {})).overlay(0.24, 0.10, 0.12, 0.90).onClick {{ story.goto(@root.startup, .{{ reset: .session }}) }}\n\
-             \x20       }}.at(.abs({}, {})).size(.abs({}, {})).gap({})\n\
-             \x20   }}.overlay(0.0, 0.0, 0.0, 0.72).onBack {{ close() }}\n\
+             \x20           button {{ text(\"Resume\").fontSize({}).color(1, 1, 1, 1) }}.size({}, {}).surface(0.16, 0.20, 0.28, 0.92).onClick {{ modal.close(()) }}\n\
+             \x20           button {{ text(\"Save\").fontSize({}).color(1, 1, 1, 1) }}.size({}, {}).surface(0.12, 0.14, 0.20, 0.90).onClick {{ ui.openRole(roles.save, ()) }}\n\
+             \x20           button {{ text(\"Load\").fontSize({}).color(1, 1, 1, 1) }}.size({}, {}).surface(0.12, 0.14, 0.20, 0.90).onClick {{ ui.openRole(roles.load, ()) }}\n\
+             \x20           button {{ text(\"History\").fontSize({}).color(1, 1, 1, 1) }}.size({}, {}).surface(0.12, 0.14, 0.20, 0.90).enabled(input.history).onClick {{ if input.history {{ ui.openRole(roles.history, ()) }}; () }}\n\
+             \x20           button {{ text(\"Settings\").fontSize({}).color(1, 1, 1, 1) }}.size({}, {}).surface(0.12, 0.14, 0.20, 0.90).onClick {{ ui.openRole(roles.settings, ()) }}\n\
+             \x20           button {{ text(\"Return to Title\").fontSize({}).color(0.96, 0.72, 0.72, 1) }}.size({}, {}).surface(0.24, 0.10, 0.12, 0.90).onClick {{ story.goto(@root.startup, .{{ reset: .session }}) }}\n\
+             \x20       }}.align(.center).gap({}).place(.center)\n\
+             \x20   }}.surface(0.0, 0.0, 0.0, 0.72).onBack {{ modal.close(()) }}\n\
              }}\n",
             f(48.0),
-            f(32.0), p(420.0), q(80.0),
-            f(32.0), p(420.0), q(80.0),
-            f(32.0), p(420.0), q(80.0),
-            f(32.0), p(420.0), q(80.0),
-            f(32.0), p(420.0), q(80.0),
-            f(32.0), p(420.0), q(80.0),
-            p(750.0), q(160.0), p(420.0), q(760.0), q(18.0),
+            f(32.0),
+            p(420.0),
+            q(80.0),
+            f(32.0),
+            p(420.0),
+            q(80.0),
+            f(32.0),
+            p(420.0),
+            q(80.0),
+            f(32.0),
+            p(420.0),
+            q(80.0),
+            f(32.0),
+            p(420.0),
+            q(80.0),
+            f(32.0),
+            p(420.0),
+            q(80.0),
+            q(18.0),
         ),
         UiScreenTemplate::Save => format!(
             "fn slotLabel(slot: String, idx: Int) -> String {{\n\
              \x20   if storage.exists(slot) {{\n\
              \x20       let d = storage.details(slot)\n\
-             \x20       if d.line != \"\" {{ return \"Slot \" + idx.toString() + \": \" + d.line }}\n\
-             \x20       return \"Slot \" + idx.toString() + \": Saved\"\n\
+             \x20       if d.line != \"\" {{ return f\"Slot {{idx}}: {{d.line}}\" }}\n\
+             \x20       return f\"Slot {{idx}}: Saved\"\n\
              \x20   }}\n\
-             \x20   \"Slot \" + idx.toString() + \" — Empty\"\n\
+             \x20   f\"Slot {{idx}} — Empty\"\n\
              }}\n\n\
-             global fn view(close: Fn() -> Unit) -> UiNode {{\n\
-             \x20   canvas {{\n\
+             global fn view(modal: Modal<Unit, Unit>) -> UiNode {{\n\
+             \x20   box {{\n\
              \x20       column {{\n\
              \x20           text(\"SAVE DATA\").fontSize({}).color(1.0, 1.0, 1.0, 1.0)\n\
-             \x20           button {{ text(slotLabel(\"slot_1\", 1)).fontSize({}).color(1, 1, 1, 1) }}.size(.abs({}, {})).overlay(0.14, 0.16, 0.22, 0.92).onClick {{ storage.save(\"slot_1\") }}\n\
-             \x20           button {{ text(slotLabel(\"slot_2\", 2)).fontSize({}).color(1, 1, 1, 1) }}.size(.abs({}, {})).overlay(0.14, 0.16, 0.22, 0.92).onClick {{ storage.save(\"slot_2\") }}\n\
-             \x20           button {{ text(slotLabel(\"slot_3\", 3)).fontSize({}).color(1, 1, 1, 1) }}.size(.abs({}, {})).overlay(0.14, 0.16, 0.22, 0.92).onClick {{ storage.save(\"slot_3\") }}\n\
-             \x20           button {{ text(slotLabel(\"slot_4\", 4)).fontSize({}).color(1, 1, 1, 1) }}.size(.abs({}, {})).overlay(0.14, 0.16, 0.22, 0.92).onClick {{ storage.save(\"slot_4\") }}\n\
-             \x20           button {{ text(\"Back\").fontSize({}).color(0.92, 0.94, 0.98, 1) }}.size(.abs({}, {})).overlay(0.18, 0.12, 0.14, 0.90).onClick {{ close() }}\n\
-             \x20       }}.at(.abs({}, {})).size(.abs({}, {})).gap({})\n\
-             \x20   }}.overlay(0.03, 0.04, 0.07, 0.88).onBack {{ close() }}\n\
+             \x20           grid(columns: 2) {{\n\
+             \x20               button {{ text(slotLabel(\"slot_1\", 1)).fontSize({}).color(1, 1, 1, 1) }}.fillWidth().minSize(height: {}).padding({}).surface(0.14, 0.16, 0.22, 0.92).onClick {{ storage.save(\"slot_1\") }}\n\
+             \x20               button {{ text(slotLabel(\"slot_2\", 2)).fontSize({}).color(1, 1, 1, 1) }}.fillWidth().minSize(height: {}).padding({}).surface(0.14, 0.16, 0.22, 0.92).onClick {{ storage.save(\"slot_2\") }}\n\
+             \x20               button {{ text(slotLabel(\"slot_3\", 3)).fontSize({}).color(1, 1, 1, 1) }}.fillWidth().minSize(height: {}).padding({}).surface(0.14, 0.16, 0.22, 0.92).onClick {{ storage.save(\"slot_3\") }}\n\
+             \x20               button {{ text(slotLabel(\"slot_4\", 4)).fontSize({}).color(1, 1, 1, 1) }}.fillWidth().minSize(height: {}).padding({}).surface(0.14, 0.16, 0.22, 0.92).onClick {{ storage.save(\"slot_4\") }}\n\
+             \x20           }}.fillWidth().gap({})\n\
+             \x20           button {{ text(\"Back\").fontSize({}).color(0.92, 0.94, 0.98, 1) }}.size({}, {}).surface(0.18, 0.12, 0.14, 0.90).onClick {{ modal.close(()) }}\n\
+             \x20       }}.width(.pct(80)).maxSize(width: {}).gap({}).place(.center)\n\
+             \x20   }}.surface(0.03, 0.04, 0.07, 0.88).onBack {{ modal.close(()) }}\n\
              }}\n",
             f(48.0),
-            f(30.0), p(1200.0), q(110.0),
-            f(30.0), p(1200.0), q(110.0),
-            f(30.0), p(1200.0), q(110.0),
-            f(30.0), p(1200.0), q(110.0),
-            f(30.0), p(320.0), q(76.0),
-            p(360.0), q(120.0), p(1200.0), q(820.0), q(20.0),
+            f(30.0),
+            q(110.0),
+            q(16.0),
+            f(30.0),
+            q(110.0),
+            q(16.0),
+            f(30.0),
+            q(110.0),
+            q(16.0),
+            f(30.0),
+            q(110.0),
+            q(16.0),
+            q(18.0),
+            f(30.0),
+            p(320.0),
+            q(76.0),
+            p(1200.0),
+            q(24.0),
         ),
         UiScreenTemplate::Load => format!(
             "fn slotLabel(slot: String, idx: Int) -> String {{\n\
              \x20   if storage.exists(slot) {{\n\
              \x20       let d = storage.details(slot)\n\
-             \x20       if d.line != \"\" {{ return \"Slot \" + idx.toString() + \": \" + d.line }}\n\
-             \x20       return \"Slot \" + idx.toString() + \": Saved\"\n\
+             \x20       if d.line != \"\" {{ return f\"Slot {{idx}}: {{d.line}}\" }}\n\
+             \x20       return f\"Slot {{idx}}: Saved\"\n\
              \x20   }}\n\
-             \x20   \"Slot \" + idx.toString() + \" — Empty\"\n\
+             \x20   f\"Slot {{idx}} — Empty\"\n\
              }}\n\n\
-             global fn view(close: Fn() -> Unit) -> UiNode {{\n\
-             \x20   canvas {{\n\
+             global fn view(modal: Modal<Unit, Unit>) -> UiNode {{\n\
+             \x20   box {{\n\
              \x20       column {{\n\
              \x20           text(\"LOAD DATA\").fontSize({}).color(1.0, 1.0, 1.0, 1.0)\n\
-             \x20           button {{ text(slotLabel(\"slot_1\", 1)).fontSize({}).color(1, 1, 1, 1) }}.size(.abs({}, {})).overlay(0.14, 0.16, 0.22, 0.92).enabled(storage.exists(\"slot_1\")).onClick {{ storage.load(\"slot_1\") }}\n\
-             \x20           button {{ text(slotLabel(\"slot_2\", 2)).fontSize({}).color(1, 1, 1, 1) }}.size(.abs({}, {})).overlay(0.14, 0.16, 0.22, 0.92).enabled(storage.exists(\"slot_2\")).onClick {{ storage.load(\"slot_2\") }}\n\
-             \x20           button {{ text(slotLabel(\"slot_3\", 3)).fontSize({}).color(1, 1, 1, 1) }}.size(.abs({}, {})).overlay(0.14, 0.16, 0.22, 0.92).enabled(storage.exists(\"slot_3\")).onClick {{ storage.load(\"slot_3\") }}\n\
-             \x20           button {{ text(slotLabel(\"slot_4\", 4)).fontSize({}).color(1, 1, 1, 1) }}.size(.abs({}, {})).overlay(0.14, 0.16, 0.22, 0.92).enabled(storage.exists(\"slot_4\")).onClick {{ storage.load(\"slot_4\") }}\n\
-             \x20           button {{ text(\"Back\").fontSize({}).color(0.92, 0.94, 0.98, 1) }}.size(.abs({}, {})).overlay(0.18, 0.12, 0.14, 0.90).onClick {{ close() }}\n\
-             \x20       }}.at(.abs({}, {})).size(.abs({}, {})).gap({})\n\
-             \x20   }}.overlay(0.03, 0.04, 0.07, 0.88).onBack {{ close() }}\n\
+             \x20           grid(columns: 2) {{\n\
+             \x20               button {{ text(slotLabel(\"slot_1\", 1)).fontSize({}).color(1, 1, 1, 1) }}.fillWidth().minSize(height: {}).padding({}).surface(0.14, 0.16, 0.22, 0.92).enabled(storage.exists(\"slot_1\")).onClick {{ storage.load(\"slot_1\") }}\n\
+             \x20               button {{ text(slotLabel(\"slot_2\", 2)).fontSize({}).color(1, 1, 1, 1) }}.fillWidth().minSize(height: {}).padding({}).surface(0.14, 0.16, 0.22, 0.92).enabled(storage.exists(\"slot_2\")).onClick {{ storage.load(\"slot_2\") }}\n\
+             \x20               button {{ text(slotLabel(\"slot_3\", 3)).fontSize({}).color(1, 1, 1, 1) }}.fillWidth().minSize(height: {}).padding({}).surface(0.14, 0.16, 0.22, 0.92).enabled(storage.exists(\"slot_3\")).onClick {{ storage.load(\"slot_3\") }}\n\
+             \x20               button {{ text(slotLabel(\"slot_4\", 4)).fontSize({}).color(1, 1, 1, 1) }}.fillWidth().minSize(height: {}).padding({}).surface(0.14, 0.16, 0.22, 0.92).enabled(storage.exists(\"slot_4\")).onClick {{ storage.load(\"slot_4\") }}\n\
+             \x20           }}.fillWidth().gap({})\n\
+             \x20           button {{ text(\"Back\").fontSize({}).color(0.92, 0.94, 0.98, 1) }}.size({}, {}).surface(0.18, 0.12, 0.14, 0.90).onClick {{ modal.close(()) }}\n\
+             \x20       }}.width(.pct(80)).maxSize(width: {}).gap({}).place(.center)\n\
+             \x20   }}.surface(0.03, 0.04, 0.07, 0.88).onBack {{ modal.close(()) }}\n\
              }}\n",
             f(48.0),
-            f(30.0), p(1200.0), q(110.0),
-            f(30.0), p(1200.0), q(110.0),
-            f(30.0), p(1200.0), q(110.0),
-            f(30.0), p(1200.0), q(110.0),
-            f(30.0), p(320.0), q(76.0),
-            p(360.0), q(120.0), p(1200.0), q(820.0), q(20.0),
+            f(30.0),
+            q(110.0),
+            q(16.0),
+            f(30.0),
+            q(110.0),
+            q(16.0),
+            f(30.0),
+            q(110.0),
+            q(16.0),
+            f(30.0),
+            q(110.0),
+            q(16.0),
+            q(18.0),
+            f(30.0),
+            p(320.0),
+            q(76.0),
+            p(1200.0),
+            q(24.0),
         ),
         UiScreenTemplate::History => format!(
-            "global fn view(close: Fn() -> Unit) -> UiNode {{\n\
+            "global fn view(modal: Modal<Unit, Unit>) -> UiNode {{\n\
              \x20   let entries = history.entries\n\
              \x20   let total = count(entries)\n\
-             \x20   var start = total - 5\n\
+             \x20   var start = total - 20\n\
              \x20   if start < 0 {{ start = 0 }}\n\
-             \x20   canvas {{\n\
-             \x20       column {{\n\
-             \x20           text(\"BACKLOG\").fontSize({}).color(1.0, 1.0, 1.0, 1.0)\n\
+             \x20   column {{\n\
+             \x20       text(\"BACKLOG\").fontSize({}).color(1.0, 1.0, 1.0, 1.0)\n\
+             \x20       scroll {{\n\
              \x20           var i = start\n\
              \x20           while i < total {{\n\
              \x20               let e = item(entries, i)\n\
              \x20               column {{\n\
              \x20                   text(e.speaker).fontSize({}).color(0.95, 0.76, 0.86, 1.0).visible(e.speaker != \"\")\n\
-             \x20                   text(e.text).fontSize({}).color(1.0, 1.0, 1.0, 1.0)\n\
-             \x20               }}.size(.abs({}, {})).overlay(0.10, 0.12, 0.18, 0.86)\n\
+             \x20                   text(e.text).fillWidth().fontSize({}).color(1.0, 1.0, 1.0, 1.0)\n\
+             \x20               }}.fillWidth().padding({}).gap({}).surface(0.10, 0.12, 0.18, 0.86)\n\
              \x20               i = i + 1\n\
              \x20           }}\n\
-             \x20           button {{ text(\"Close\").fontSize({}).color(1, 1, 1, 1) }}.size(.abs({}, {})).overlay(0.18, 0.14, 0.22, 0.92).onClick {{ close() }}\n\
-             \x20       }}.at(.abs({}, {})).size(.abs({}, {})).gap({})\n\
-             \x20   }}.overlay(0.03, 0.04, 0.07, 0.90).onBack {{ close() }}\n\
+             \x20       }}.fillWidth().weight(1.0).initialScroll(.end).gap({})\n\
+             \x20       button {{ text(\"Close\").fontSize({}).color(1, 1, 1, 1) }}.size({}, {}).surface(0.18, 0.14, 0.22, 0.92).onClick {{ modal.close(()) }}\n\
+             \x20   }}.padding({}).gap({}).surface(0.03, 0.04, 0.07, 0.90).safeArea().onBack {{ modal.close(()) }}\n\
              }}\n",
-            f(48.0), f(28.0), f(30.0), p(1400.0), q(116.0),
-            f(30.0), p(280.0), q(74.0),
-            p(260.0), q(90.0), p(1400.0), q(880.0), q(16.0),
+            f(48.0),
+            f(28.0),
+            f(30.0),
+            q(16.0),
+            q(6.0),
+            q(14.0),
+            f(30.0),
+            p(280.0),
+            q(74.0),
+            q(40.0),
+            q(20.0),
         ),
         UiScreenTemplate::Settings => format!(
-            "global fn view(close: Fn() -> Unit) -> UiNode {{\n\
-             \x20   canvas {{\n\
+            "global fn view(modal: Modal<Unit, Unit>) -> UiNode {{\n\
+             \x20   box {{\n\
              \x20       column {{\n\
              \x20           text(\"SETTINGS\").fontSize({}).color(1.0, 1.0, 1.0, 1.0)\n\
              \x20           row {{\n\
-             \x20               text(\"BGM Volume\").size(.abs({}, {})).fontSize({}).color(1, 1, 1, 1)\n\
-             \x20               button {{ text(\"Mute\").fontSize({}).color(1, 1, 1, 1) }}.size(.abs({}, {})).overlay(0.14, 0.16, 0.22, 0.92).onClick {{ audio.setBgmVolume(0.0) }}\n\
-             \x20               button {{ text(\"50%\").fontSize({}).color(1, 1, 1, 1) }}.size(.abs({}, {})).overlay(0.14, 0.16, 0.22, 0.92).onClick {{ audio.setBgmVolume(0.5) }}\n\
-             \x20               button {{ text(\"100%\").fontSize({}).color(1, 1, 1, 1) }}.size(.abs({}, {})).overlay(0.14, 0.16, 0.22, 0.92).onClick {{ audio.setBgmVolume(1.0) }}\n\
-             \x20           }}.size(.abs({}, {})).gap({})\n\
+             \x20               text(\"BGM Volume\").width(.pct(34)).fontSize({}).color(1, 1, 1, 1)\n\
+             \x20               button {{ text(\"Mute\").fontSize({}).color(1, 1, 1, 1) }}.size({}, {}).surface(0.14, 0.16, 0.22, 0.92).onClick {{ audio.setBgmVolume(0.0) }}\n\
+             \x20               button {{ text(\"50%\").fontSize({}).color(1, 1, 1, 1) }}.size({}, {}).surface(0.14, 0.16, 0.22, 0.92).onClick {{ audio.setBgmVolume(0.5) }}\n\
+             \x20               button {{ text(\"100%\").fontSize({}).color(1, 1, 1, 1) }}.size({}, {}).surface(0.14, 0.16, 0.22, 0.92).onClick {{ audio.setBgmVolume(1.0) }}\n\
+             \x20           }}.fillWidth().align(.center).gap({})\n\
              \x20           row {{\n\
-             \x20               text(\"SFX Volume\").size(.abs({}, {})).fontSize({}).color(1, 1, 1, 1)\n\
-             \x20               button {{ text(\"Mute\").fontSize({}).color(1, 1, 1, 1) }}.size(.abs({}, {})).overlay(0.14, 0.16, 0.22, 0.92).onClick {{ audio.setSfxVolume(0.0) }}\n\
-             \x20               button {{ text(\"50%\").fontSize({}).color(1, 1, 1, 1) }}.size(.abs({}, {})).overlay(0.14, 0.16, 0.22, 0.92).onClick {{ audio.setSfxVolume(0.5) }}\n\
-             \x20               button {{ text(\"100%\").fontSize({}).color(1, 1, 1, 1) }}.size(.abs({}, {})).overlay(0.14, 0.16, 0.22, 0.92).onClick {{ audio.setSfxVolume(1.0) }}\n\
-             \x20           }}.size(.abs({}, {})).gap({})\n\
-             \x20           button {{ text(\"Close\").fontSize({}).color(1, 1, 1, 1) }}.size(.abs({}, {})).overlay(0.18, 0.14, 0.22, 0.92).onClick {{ close() }}\n\
-             \x20       }}.at(.abs({}, {})).size(.abs({}, {})).gap({})\n\
-             \x20   }}.overlay(0.03, 0.04, 0.07, 0.90).onBack {{ close() }}\n\
+             \x20               text(\"SFX Volume\").width(.pct(34)).fontSize({}).color(1, 1, 1, 1)\n\
+             \x20               button {{ text(\"Mute\").fontSize({}).color(1, 1, 1, 1) }}.size({}, {}).surface(0.14, 0.16, 0.22, 0.92).onClick {{ audio.setSfxVolume(0.0) }}\n\
+             \x20               button {{ text(\"50%\").fontSize({}).color(1, 1, 1, 1) }}.size({}, {}).surface(0.14, 0.16, 0.22, 0.92).onClick {{ audio.setSfxVolume(0.5) }}\n\
+             \x20               button {{ text(\"100%\").fontSize({}).color(1, 1, 1, 1) }}.size({}, {}).surface(0.14, 0.16, 0.22, 0.92).onClick {{ audio.setSfxVolume(1.0) }}\n\
+             \x20           }}.fillWidth().align(.center).gap({})\n\
+             \x20           button {{ text(\"Close\").fontSize({}).color(1, 1, 1, 1) }}.size({}, {}).surface(0.18, 0.14, 0.22, 0.92).onClick {{ modal.close(()) }}\n\
+             \x20       }}.width(.pct(72)).maxSize(width: {}).gap({}).place(.center)\n\
+             \x20   }}.surface(0.03, 0.04, 0.07, 0.90).onBack {{ modal.close(()) }}\n\
              }}\n",
             f(48.0),
-            p(340.0), q(76.0), f(32.0),
-            f(28.0), p(180.0), q(76.0), f(28.0), p(180.0), q(76.0), f(28.0), p(180.0), q(76.0),
-            p(1000.0), q(84.0), p(16.0),
-            p(340.0), q(76.0), f(32.0),
-            f(28.0), p(180.0), q(76.0), f(28.0), p(180.0), q(76.0), f(28.0), p(180.0), q(76.0),
-            p(1000.0), q(84.0), p(16.0),
-            f(30.0), p(280.0), q(76.0),
-            p(460.0), q(200.0), p(1000.0), q(560.0), q(28.0),
+            f(32.0),
+            f(28.0),
+            p(180.0),
+            q(76.0),
+            f(28.0),
+            p(180.0),
+            q(76.0),
+            f(28.0),
+            p(180.0),
+            q(76.0),
+            p(16.0),
+            f(32.0),
+            f(28.0),
+            p(180.0),
+            q(76.0),
+            f(28.0),
+            p(180.0),
+            q(76.0),
+            f(28.0),
+            p(180.0),
+            q(76.0),
+            p(16.0),
+            f(30.0),
+            p(280.0),
+            q(76.0),
+            p(1000.0),
+            q(28.0),
         ),
         UiScreenTemplate::Overlay => format!(
             "global fn view() -> UiNode {{\n\
-             \x20   canvas {{\n\
-             \x20       text(\"HUD Overlay\").at(.abs({}, {})).size(.abs({}, {})).fontSize({}).color(1.0, 1.0, 1.0, 1.0)\n\
+             \x20   box {{\n\
+             \x20       text(\"HUD Overlay\").position({}, {}).fontSize({}).color(1.0, 1.0, 1.0, 1.0)\n\
              \x20   }}\n\
              }}\n",
-            p(64.0), q(48.0), p(480.0), q(72.0), f(36.0),
+            p(64.0),
+            q(48.0),
+            f(36.0),
         ),
     }
 }
@@ -3827,13 +4379,19 @@ pub fn parse_ui_callback_action_with_index(
         ..
     }) = single_stmt
         && type_arguments.is_empty()
-        && matches!(call_path(callee).as_deref(), Some("close" | "ui.close"))
+        && call_path(callee).as_deref().is_some_and(|p| {
+            matches!(p, "close" | "ui.close") || p.ends_with(".close")
+        })
         && arguments.len() <= 1
         && arguments.iter().all(|a| a.label.is_none())
     {
-        let result = arguments
-            .first()
-            .map(|a| parse_value(&wrapper, &a.value, Some(&ctx)));
+        let result = arguments.first().and_then(|a| {
+            if matches!(a.value.kind, ExprKind::Unit) {
+                None
+            } else {
+                Some(parse_value(&wrapper, &a.value, Some(&ctx)))
+            }
+        });
         return UiCallbackAction::CloseModal { result };
     }
 
@@ -3854,12 +4412,27 @@ pub fn parse_ui_callback_action_with_index(
 }
 
 /// Renders a [`UiCallbackAction`] back into inner callback HKS source (`storage.save("slot_1")`,
-/// `close(true)`, `activeTab = 2`, etc.).
+/// `modal.close(true)`, `activeTab = 2`, etc.).
 pub fn render_ui_callback_action(action: &UiCallbackAction) -> String {
+    render_ui_callback_action_for_modal(action, None)
+}
+
+/// Like [`render_ui_callback_action`], using the active entry's actual modal parameter name
+/// (e.g. `modal`, `m`) when rendering [`UiCallbackAction::CloseModal`].
+pub fn render_ui_callback_action_for_modal(
+    action: &UiCallbackAction,
+    modal_param: Option<&str>,
+) -> String {
+    let mp = modal_param
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "close")
+        .unwrap_or("modal");
     match action {
         UiCallbackAction::None => "()".into(),
-        UiCallbackAction::CloseModal { result: None } => "close()".into(),
-        UiCallbackAction::CloseModal { result: Some(val) } => format!("close({})", val.to_hks()),
+        UiCallbackAction::CloseModal { result: None } => format!("{mp}.close(())"),
+        UiCallbackAction::CloseModal { result: Some(val) } => {
+            format!("{mp}.close({})", val.to_hks())
+        }
         UiCallbackAction::Assign(assign) => assign.to_hks(),
         UiCallbackAction::Invoke {
             operation,
@@ -3882,62 +4455,61 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_abs_and_rel_ui_scripts_and_applies_lossless_edits() {
-        let src = ui_screen_template(UiScreenTemplate::Dialogue, (2560, 1440));
-        let diags = hiraku_engine::authoring::check_ui_source("ui/dialogue.hks", &src);
-        assert!(diags.is_empty(), "dialogue template must compile cleanly: {diags:?}");
+    fn parses_v05_ui_scripts_and_applies_lossless_hks_edits() {
+        let src = ui_screen_template(UiScreenTemplate::Title, (1920, 1080));
+        let diags = hiraku_engine::authoring::check_ui_source("ui/title.hks", &src);
+        assert!(diags.is_empty(), "title template must compile cleanly: {diags:?}");
 
-        let model = parse_ui_document(&src, (2560, 1440));
+        let model = parse_ui_document(&src, (1920, 1080));
         assert!(model.parse_error.is_none());
         assert!(
             model.nodes.len() >= 4,
-            "expected canvas + column + 2 texts, got {}",
+            "expected box + text + column + buttons, got {}",
             model.nodes.len()
         );
+        assert_eq!(model.nodes[0].kind, UiWidgetKind::Box);
+        assert_eq!(model.nodes[0].resolved_rect, [0.0, 0.0, 1920.0, 1080.0]);
 
-        let speaker = model
+        // RFC Release Gate #18: moving an absolutely-positioned widget edits ONLY `.position`
+        // via HksSourceBackend and NEVER inserts or modifies any sizing modifier!
+        let title_txt = model
             .nodes
             .iter()
-            .find(|n| {
-                n.kind == UiWidgetKind::Text
-                    && n.content_raw.as_deref() == Some("dialogue.speaker")
-            })
-            .expect("speaker text widget");
-        let parent_rect = model.nodes[speaker.parent_id.unwrap()].resolved_rect;
-        let updated = update_widget_rect(
+            .find(|n| n.kind == UiWidgetKind::Text && n.effective_owners.position.is_some())
+            .expect("positioned title text widget");
+        let moved = apply_canvas_move_via_hks(
             &src,
-            speaker,
-            parent_rect,
-            parent_rect[0] + 120.0,
-            parent_rect[1] + 40.0,
-            720.0,
-            88.0,
+            "ui/title.hks",
+            title_txt.id,
+            (1920, 1080),
+            240.0,
+            120.0,
+        )
+        .expect("canvas move via HksSourceBackend");
+        assert!(moved.contains(".position(240, 120)"), "got:\n{moved}");
+        assert!(
+            !moved.contains("text(\"Visual Novel Title\").position(240, 120).size("),
+            "move must never insert a size modifier: {moved}"
         );
-        assert!(updated.contains(".abs(120, 40)"));
-        assert!(updated.contains(".abs(720, 88)"));
-        let diags2 = hiraku_engine::authoring::check_ui_source("ui/dialogue.hks", &updated);
-        assert!(diags2.is_empty(), "edited UI must still compile cleanly: {diags2:?}");
+        let diags2 = hiraku_engine::authoring::check_ui_source("ui/title.hks", &moved);
+        assert!(diags2.is_empty(), "moved UI must compile cleanly: {diags2:?}");
 
-        // Test widget insertion & deletion
-        let model2 = parse_ui_document(&updated, (2560, 1440));
+        // Test widget insertion into root Box & flow sibling reordering
+        let model2 = parse_ui_document(&moved, (1920, 1080));
         let root = model2.node(model2.root_container_id().unwrap());
         let with_btn = insert_widget_into_container(
-            &updated,
+            &moved,
             root,
             UiInsertWidgetKind::Button,
-            (2560, 1440),
+            (1920, 1080),
             None,
         );
-        let diags3 = hiraku_engine::authoring::check_ui_source("ui/dialogue.hks", &with_btn);
+        let diags3 = hiraku_engine::authoring::check_ui_source("ui/title.hks", &with_btn);
         assert!(diags3.is_empty(), "inserted button must compile cleanly: {diags3:?}");
 
-        // Test widget reordering across multi-child Column container tracks exact new node ID
-        let title_src = ui_screen_template(UiScreenTemplate::Title, (1920, 1080));
-        let title_m0 = parse_ui_document(&title_src, (1920, 1080));
-        let root0 = title_m0.node(title_m0.root_container_id().unwrap());
         let with_bg = insert_widget_into_container(
-            &title_src,
-            root0,
+            &moved,
+            root,
             UiInsertWidgetKind::Image,
             (1920, 1080),
             Some("title/background"),
@@ -3959,10 +4531,10 @@ mod tests {
         assert_eq!(m3.node(img_id3).unwrap().kind, UiWidgetKind::Image);
         assert_eq!(
             m3.nodes[0].children[0], img_id3,
-            "Image should now be first child of Canvas"
+            "Image should now be first child of root Box"
         );
 
-        // Validate all standalone VN UI screen templates compile cleanly with engine
+        // Validate all standalone 0.5.0 VN UI screen templates compile cleanly with engine
         for tmpl in [
             UiScreenTemplate::Dialogue,
             UiScreenTemplate::Choice,
@@ -3975,80 +4547,162 @@ mod tests {
         ] {
             let s = ui_screen_template(tmpl, (1920, 1080));
             let d = hiraku_engine::authoring::check_ui_source(tmpl.default_path(), &s);
-            assert!(d.is_empty(), "{tmpl:?} template failed validation: {d:?}");
+            assert!(d.is_empty(), "{tmpl:?} template failed validation: {d:?}\n{s}");
         }
-    }
-
-    #[test]
-    fn parses_complex_rel_and_helper_ui_layouts() {
-        let helper_src = r#"
-fn art(tex: String) -> UiNode {
-    image(tex)
-}
-global fn view() -> UiNode {
-    canvas {
-        art("ui/adv/frame/bottom").at(.abs(0, 1040)).size(.abs(2560, 400))
-    }
-}
-"#;
-        let model = parse_ui_document(helper_src, (2560, 1440));
-        assert!(model.parse_error.is_none());
-        assert!(
-            model
-                .nodes
-                .iter()
-                .any(|n| n.content_literal.as_deref() == Some("ui/adv/frame/bottom")),
-            "should parse art() helper widgets"
+        // Validate Menu template alongside `startup.hks` (for `@root.startup`).
+        let menu_src = ui_screen_template(UiScreenTemplate::Menu, (1920, 1080));
+        let menu_diags = hiraku_engine::authoring::check_ui_entry_source(
+            "ui/menu.hks",
+            &[
+                hiraku_script::ScriptSource {
+                    path: "startup.hks".into(),
+                    namespace: None,
+                    source: "\"Start\"".into(),
+                },
+                hiraku_script::ScriptSource {
+                    path: "ui/menu.hks".into(),
+                    namespace: None,
+                    source: menu_src.clone(),
+                },
+            ],
         );
-
-        let rel_src = r#"
-global fn view() -> UiNode {
-    canvas {
-        image("ui/game/window_bg0").at(.rel(0, 72)).size(.rel(100, 28))
-        button {
-            image("ui/game_window/save_off").at(.rel(60, 94)).size(.rel(6, 4))
-        }.onClick { ui.open(.save) }
-    }
-}
-"#;
-        let model = parse_ui_document(rel_src, (1920, 1080));
-        assert!(model.parse_error.is_none());
-        let bg = model
-            .nodes
-            .iter()
-            .find(|n| n.content_literal.as_deref() == Some("ui/game/window_bg0"))
-            .expect("should parse .rel() image widget");
-        assert_eq!(bg.position.as_ref().unwrap().unit, UiCoordUnit::Rel);
-        assert!(bg.resolved_rect[2] > 1900.0);
-
-        let save_img = model
-            .nodes
-            .iter()
-            .find(|n| n.content_literal.as_deref() == Some("ui/game_window/save_off"))
-            .expect("should parse save button image");
         assert!(
-            save_img.resolved_rect[0] > 1050.0 && save_img.resolved_rect[1] > 1000.0,
-            "save_off should resolve to bottom-right, got {:?}",
-            save_img.resolved_rect
-        );
-        let save_btn = model.node(save_img.parent_id.unwrap()).unwrap();
-        assert_eq!(save_btn.kind, UiWidgetKind::Button);
-        assert!(
-            (save_btn.resolved_rect[0] - save_img.resolved_rect[0]).abs() < 1.0
-                && (save_btn.resolved_rect[1] - save_img.resolved_rect[1]).abs() < 1.0,
-            "unsized button wrapper should shrink-wrap child rect, got {:?}",
-            save_btn.resolved_rect
+            menu_diags.is_empty(),
+            "Menu template failed validation: {menu_diags:?}\n{menu_src}"
         );
     }
 
     #[test]
-    fn choice_options_exposes_lambda_button_for_visual_editing() {
-        let src = r#"
-global fn view() -> UiNode {
-    canvas {
+    fn authoritative_taffy_preview_solves_box_grid_weights_anchor_and_effective_owner_resize() {
+        // 1. Box 1x1 Grid envelope + anchor + row sibling weight normalization (0.2 / 0.3 -> 40% / 60%)
+        let layout_src = r#"global fn view() -> UiNode {
+    box {
+        row {
+            text("Left").weight(0.2)
+            text("Right").weight(0.3)
+        }.width(1000).height(100).place(.topLeft)
+
+        box {
+            image("ui/card").size(200, 120)
+            text("BADGE").place(.topRight)
+        }.position(500, 300, anchor: .center)
+
+        grid(columns: 2) {
+            box {}.height(80)
+            box {}.height(80)
+        }.width(600).gap(20).position(100, 500)
+    }
+}
+"#;
+        let diags = hiraku_engine::authoring::check_ui_source("ui/layout_check.hks", layout_src);
+        assert!(diags.is_empty(), "layout check script must compile: {diags:?}");
+        let model = parse_ui_document(layout_src, (1920, 1080));
+        assert!(model.parse_error.is_none());
+
+        let left = model
+            .nodes
+            .iter()
+            .find(|n| n.content_literal.as_deref() == Some("Left"))
+            .unwrap();
+        let right = model
+            .nodes
+            .iter()
+            .find(|n| n.content_literal.as_deref() == Some("Right"))
+            .unwrap();
+        assert!(
+            (left.resolved_rect[2] - 400.0).abs() < 2.0
+                && (right.resolved_rect[2] - 600.0).abs() < 2.0,
+            "normalized weights 0.2/0.3 inside 1000px row must yield 400/600, got {:?} / {:?}",
+            left.resolved_rect,
+            right.resolved_rect
+        );
+
+        // Centered anchored box (200x120 envelope at position (500, 300, anchor: .center)) -> rect at (400, 240)
+        let card_box = model
+            .nodes
+            .iter()
+            .find(|n| n.kind == UiWidgetKind::Box && n.effective_owners.position.is_some())
+            .unwrap();
+        assert!(
+            (card_box.resolved_rect[0] - 400.0).abs() < 2.0
+                && (card_box.resolved_rect[1] - 240.0).abs() < 2.0
+                && (card_box.resolved_rect[2] - 200.0).abs() < 2.0
+                && (card_box.resolved_rect[3] - 120.0).abs() < 2.0,
+            "box envelope + center anchor must resolve to [400, 240, 200, 120], got {:?}",
+            card_box.resolved_rect
+        );
+
+        // 2-column grid of width 600 with gap 20 -> each cell width = (600 - 20) / 2 = 290
+        let grid_node = model
+            .nodes
+            .iter()
+            .find(|n| n.kind == UiWidgetKind::Grid)
+            .unwrap();
+        let cell0 = model.node(grid_node.children[0]).unwrap();
+        let cell1 = model.node(grid_node.children[1]).unwrap();
+        assert!(
+            (cell0.resolved_rect[2] - 290.0).abs() < 2.0
+                && (cell1.resolved_rect[2] - 290.0).abs() < 2.0,
+            "grid(columns: 2) width 600 gap 20 must yield 290px cells, got {:?} / {:?}",
+            cell0.resolved_rect,
+            cell1.resolved_rect
+        );
+
+        // 2. RFC Release Gate #19: mixed-unit `.size(.pct(80), 360).width(.vw(30))` resize
+        // updates ONLY `.width` in `vw` and `.size`'s `height` in `px`, keeping `.pct(80)` intact!
+        let mixed_src = r#"global fn view() -> UiNode {
+    box {
+        box {}.size(.pct(80), 360).width(.vw(30))
+    }
+}
+"#;
+        let mixed_model = parse_ui_document(mixed_src, (1920, 1080));
+        let inner_box = mixed_model
+            .nodes
+            .iter()
+            .find(|n| !n.is_root_widget())
+            .unwrap();
+        assert_eq!(
+            inner_box.effective_owners.width.as_ref().unwrap().kind,
+            SizeAxisOwnerKind::SingleModifier
+        );
+        assert_eq!(
+            inner_box.effective_owners.width.as_ref().unwrap().unit,
+            DimensionUnit::Vw
+        );
+        assert_eq!(
+            inner_box.effective_owners.height.as_ref().unwrap().kind,
+            SizeAxisOwnerKind::SizeModifierParam
+        );
+        assert_eq!(
+            inner_box.effective_owners.height.as_ref().unwrap().unit,
+            DimensionUnit::Px
+        );
+        // Resize to 960px (50vw of 1920) x 480px
+        let resized = apply_canvas_resize_via_hks(
+            mixed_src,
+            "ui/mixed.hks",
+            inner_box.id,
+            (1920, 1080),
+            960.0,
+            480.0,
+        )
+        .expect("mixed-unit effective owner resize");
+        assert!(
+            resized.contains(".size(.pct(80), 480).width(.vw(50))"),
+            "expected `.size(.pct(80), 480).width(.vw(50))`, got:\n{resized}"
+        );
+        let diags_mixed = hiraku_engine::authoring::check_ui_source("ui/mixed.hks", &resized);
+        assert!(diags_mixed.is_empty(), "resized mixed-unit UI must compile: {diags_mixed:?}");
+    }
+
+    #[test]
+    fn choice_options_exposes_lambda_button_and_flow_drag_never_injects_position() {
+        let src = r#"global fn view() -> UiNode {
+    box {
         choiceOptions { index: Int, label: String ->
             button(index) { text(label).fontSize(30) }
-                .size(.abs(720, 72))
+                .size(720, 72)
         }.gap(18)
     }
 }
@@ -4063,17 +4717,24 @@ global fn view() -> UiNode {
         assert_eq!(co.children.len(), 1);
         let btn = model.node(co.children[0]).unwrap();
         assert_eq!(btn.kind, UiWidgetKind::Button);
+        assert!(btn.is_flow_child(&model));
+
+        // Moving a flow child via `apply_canvas_move_via_hks` is a strict no-op (never injects `.position`).
+        let no_pos = apply_canvas_move_via_hks(src, "ui/choice.hks", btn.id, (1920, 1080), 200.0, 300.0)
+            .expect("flow move guard");
+        assert_eq!(no_pos, src);
+
+        // Resizing a flow child via `apply_canvas_resize_via_hks` edits `.size` without injecting `.position`.
+        let resized = apply_canvas_resize_via_hks(src, "ui/choice.hks", btn.id, (1920, 1080), 1156.0, 134.0)
+            .expect("resize choice button");
+        assert!(resized.contains(".size(1156, 134)"), "got:\n{resized}");
+        assert!(
+            !resized.contains(".position("),
+            "resizing a flow child must not inject `.position(...)`: {resized}"
+        );
+
         let updated = update_widget_button_image(src, btn, "\"ui/select/normal\"");
         assert!(updated.contains(".buttonImage(\"ui/select/normal\")"));
-        // Resizing a flow-laid-out child inside ChoiceOptions must not pin it with `.at(.abs(0, 0))`.
-        let parent_rect = model.coord_reference_rect(btn.id, (1920, 1080));
-        let r = btn.resolved_rect;
-        let resized = update_widget_rect(src, btn, parent_rect, r[0], r[1], 1156.0, 134.0);
-        assert!(resized.contains(".size(.abs(1156, 134))"));
-        assert!(
-            !resized.contains(".at("),
-            "resizing a flow-layout choice button should not inject `.at(...)`: {resized}"
-        );
         let model2 = parse_ui_document(&updated, (1920, 1080));
         let btn2 = model2
             .nodes
@@ -4099,7 +4760,6 @@ global fn view() -> UiNode {
             .find(|n| n.kind == UiWidgetKind::Button)
             .expect("button");
 
-        // Add .hovered, .pressed, .enabled, .hoveredSurface, .hoverScale, .pressScale, .onHoverChange
         let s1 = upsert_widget_modifier(
             &base,
             btn,
@@ -4121,16 +4781,15 @@ global fn view() -> UiNode {
         let btn3 = m3.nodes.iter().find(|n| n.kind == UiWidgetKind::Button).unwrap();
         let s4 = upsert_widget_modifier(&s3, btn3, "onHoverChange", "{ h: Bool -> () }");
         let m4 = parse_ui_document(&s4, (1920, 1080));
-        let canvas = m4.nodes.iter().find(|n| n.kind == UiWidgetKind::Canvas).unwrap();
-        let s5 = upsert_widget_modifier(&s4, canvas, "onShortcut", "(\"Escape\") { close() }");
+        let root4 = m4.nodes.iter().find(|n| n.is_root_widget()).unwrap();
+        let s5 = upsert_widget_modifier(&s4, root4, "onShortcut", "(\"Escape\") { modal.close(()) }");
         let m5 = parse_ui_document(&s5, (1920, 1080));
-        let canvas5 = m5.nodes.iter().find(|n| n.kind == UiWidgetKind::Canvas).unwrap();
-        let s6 = upsert_widget_modifier(&s5, canvas5, "pauseScene", "true");
+        let root5 = m5.nodes.iter().find(|n| n.is_root_widget()).unwrap();
+        let s6 = upsert_widget_modifier(&s5, root5, "pauseScene", "true");
 
         let diags = hiraku_engine::authoring::check_ui_source("ui/confirm.hks", &s6);
         assert!(diags.is_empty(), "multi-state button & shortcuts must compile: {diags:?}\n{s6}");
 
-        // Remove modifier cleanly
         let m6 = parse_ui_document(&s6, (1920, 1080));
         let btn6 = m6.nodes.iter().find(|n| n.kind == UiWidgetKind::Button).unwrap();
         assert!(btn6.modifiers.iter().any(|m| m.method == "hovered"));
@@ -4146,8 +4805,16 @@ global fn view() -> UiNode {
     fn compile_default_ui_modifiers() {
         let mut errors = Vec::new();
         for spec in ui_modifier_catalog() {
+            if spec.method == "allowOverlay" {
+                // `allowOverlay` takes a `@module.fn` reference to another UI component module.
+                continue;
+            }
             let call = format_modifier_call(spec.method, spec.default_syntax);
-            let source = format!("global fn view() -> UiNode {{ canvas {{ spacer(){call} }} }}");
+            let source = if spec.category == UiModifierCategory::Screen {
+                format!("global fn view() -> UiNode {{ box {{ spacer() }}{call} }}")
+            } else {
+                format!("global fn view() -> UiNode {{ box {{ spacer(){call} }} }}")
+            };
             let diags = hiraku_engine::authoring::check_ui_source("ui/modified.hks", &source);
             if !diags.is_empty() {
                 errors.push(format!("{call}: {}", diags[0].message));
@@ -4160,12 +4827,12 @@ global fn view() -> UiNode {
     fn conditional_widget_returns_and_conditional_labels_have_distinct_edit_spans() {
         let source = r#"global fn view(enabled: Bool) -> UiNode {
     return if enabled {
-        canvas {
+        box {
             let title = if enabled { "Ready" } else { "Waiting" }
             text(title)
         }
     } else {
-        canvas { text("Disabled") }
+        box { text("Disabled") }
     }
 }"#;
         let model = parse_ui_document(source, (1920, 1080));
@@ -4181,23 +4848,25 @@ global fn view() -> UiNode {
 
     #[test]
     fn recognizes_all_widgets_control_flow_and_insert_kinds() {
-        let base = r#"global fn view(close: Fn() -> Unit) -> UiNode {
-    canvas {
-        text("Base").at(.abs(40, 40)).size(.abs(300, 56)).fontSize(32).color(1, 1, 1, 1)
-    }.onBack { close() }
+        let base = r#"global fn view(modal: Modal<Unit, Unit>) -> UiNode {
+    box {
+        text("Base").position(40, 40).size(300, 56).fontSize(32).color(1, 1, 1, 1)
+    }.onBack { modal.close(()) }
 }
 "#;
         let all_kinds = [
+            UiInsertWidgetKind::Box,
+            UiInsertWidgetKind::Column,
+            UiInsertWidgetKind::Row,
+            UiInsertWidgetKind::Grid,
+            UiInsertWidgetKind::Scroll,
             UiInsertWidgetKind::Image,
             UiInsertWidgetKind::Text,
             UiInsertWidgetKind::Button,
             UiInsertWidgetKind::ImageButton,
-            UiInsertWidgetKind::Column,
-            UiInsertWidgetKind::Row,
             UiInsertWidgetKind::Slider,
             UiInsertWidgetKind::Toggle,
             UiInsertWidgetKind::Checkbox,
-            UiInsertWidgetKind::Scrollable,
             UiInsertWidgetKind::Progress,
             UiInsertWidgetKind::TextInput,
             UiInsertWidgetKind::Spacer,
@@ -4223,29 +4892,27 @@ global fn view() -> UiNode {
             );
         }
 
-        // Verify IfBranch, ElseBranch, LoopBlock, Scrollable, Slider, Progress, Checkbox, Spacer
-        let complex = r#"global fn view(close: Fn() -> Unit) -> UiNode {
+        // Verify IfBranch, ElseBranch, LoopBlock, Scroll, Grid, Slider, Progress, Checkbox, Spacer
+        let complex = r#"global fn view(modal: Modal<Unit, Unit>) -> UiNode {
     var showExtra = true
-    canvas {
-        scrollable {
-            column {
-                if showExtra {
-                    slider(0.5, 0.0, 1.0).size(.abs(320, 36)).skin("ui/track", "ui/fill", "ui/thumb").onChange { v: Float -> () }
-                } else {
-                    progress(0.4).range(0.0, 1.0).size(.abs(320, 20))
-                }
-                var idx = 0
-                while idx < 2 {
-                    row {
-                        checkbox(false).size(.abs(32, 32)).onChange { b: Bool -> () }
-                        spacer().size(.abs(12, 12))
-                        text("Entry " + idx.toString()).fontSize(26).color(1, 1, 1, 1)
-                    }.gap(8).centered()
-                    idx = idx + 1
-                }
-            }.padding(16).gap(12)
-        }.at(.abs(100, 100)).size(.abs(800, 600)).scrollSpeed(40.0).defaultScrollAnchor(.bottom)
-    }.onBack { close() }
+    box {
+        scroll {
+            if showExtra {
+                slider(0.5, 0.0, 1.0).size(320, 36).skin("ui/track", "ui/fill", "ui/thumb").onChange { v: Float -> () }
+            } else {
+                progress(0.4).range(0.0, 1.0).size(320, 20)
+            }
+            var idx = 0
+            while idx < 2 {
+                row {
+                    checkbox(false).size(32, 32).onChange { b: Bool -> () }
+                    spacer(12)
+                    text(f"Entry {idx}").fontSize(26).color(1, 1, 1, 1)
+                }.align(.center).gap(8)
+                idx = idx + 1
+            }
+        }.position(100, 100).size(800, 600).padding(16).gap(12).scrollSpeed(40.0).initialScroll(.end)
+    }.onBack { modal.close(()) }
 }
 "#;
         let diags = hiraku_engine::authoring::check_ui_source("ui/complex.hks", complex);
@@ -4261,7 +4928,6 @@ global fn view() -> UiNode {
         assert!(model.nodes.iter().any(|n| n.kind == UiWidgetKind::Checkbox));
         assert!(model.nodes.iter().any(|n| n.kind == UiWidgetKind::Spacer));
 
-        // Update condition on IfBranch losslessly
         let if_node = model
             .nodes
             .iter()
@@ -4276,14 +4942,14 @@ global fn view() -> UiNode {
     #[test]
     fn module_outline_and_lossless_header_state_helper_edits_compile_cleanly() {
         let base = r#"global fn view() -> UiNode {
-    canvas {
-        text("Screen A").at(.abs(40, 40)).size(.abs(320, 56)).fontSize(32).color(1, 1, 1, 1)
+    box {
+        text("Screen A").position(40, 40).size(320, 56).fontSize(32).color(1, 1, 1, 1)
     }
 }
 
-global fn secondary(close: Fn(Bool) -> Unit) -> UiNode {
-    canvas {
-        button { text("Confirm").fontSize(30).color(1, 1, 1, 1) }.at(.abs(80, 120)).size(.abs(240, 64)).onClick { close(true) }
+global fn secondary(modal: Modal<Unit, Bool>) -> UiNode {
+    box {
+        button { text("Confirm").fontSize(30).color(1, 1, 1, 1) }.position(80, 120).size(240, 64).onClick { modal.close(true) }
     }
 }
 "#;
@@ -4300,7 +4966,7 @@ global fn secondary(close: Fn(Bool) -> Unit) -> UiNode {
             Some("Bool")
         );
 
-        // Add typed screen parameter, set close callback, add global var & helper fn
+        // Add typed screen parameter, set Modal<Unit, String>, add global var & helper fn
         let entry0 = m0.outline.active_entry().unwrap();
         let s1 = set_entry_close_callback(base, entry0, Some("String"));
         let m1 = parse_ui_document(&s1, (1920, 1080));
@@ -4309,8 +4975,11 @@ global fn secondary(close: Fn(Bool) -> Unit) -> UiNode {
 
         let s2 = upsert_entry_param(&s1, entry1, "page", "Int");
         let m2 = parse_ui_document(&s2, (1920, 1080));
-        assert_eq!(m2.outline.active_entry().unwrap().params.len(), 2);
-        assert!(s2.contains("global fn view(page: Int, close: Fn(String) -> Unit) -> UiNode"));
+        assert_eq!(m2.outline.active_entry().unwrap().params.len(), 1);
+        assert!(
+            s2.contains("global fn view(modal: Modal<.{ page: Int }, String>) -> UiNode"),
+            "modal params must stay single-parameter Modal<P, R>, got:\n{s2}"
+        );
 
         let s3 = add_module_state_var(&s2, &m2.outline, true, true, "activeTab", Some("Int"), "0");
         let m3 = parse_ui_document(&s3, (1920, 1080));
@@ -4324,17 +4993,17 @@ global fn secondary(close: Fn(Bool) -> Unit) -> UiNode {
             "formatPage",
             "n: Int",
             "String",
-            "\"Page \" + n.toString()",
+            "f\"Page {n}\"",
         );
         let m4 = parse_ui_document(&s4, (1920, 1080));
         assert_eq!(m4.outline.helpers.len(), 1);
         assert_eq!(m4.outline.helpers[0].name, "formatPage");
-        let canvas4 = m4
+        let root4 = m4
             .nodes
             .iter()
-            .find(|n| n.kind == UiWidgetKind::Canvas)
+            .find(|n| n.is_root_widget())
             .unwrap();
-        let s5 = upsert_widget_modifier(&s4, canvas4, "onBack", "{ close(\"cancel\") }");
+        let s5 = upsert_widget_modifier(&s4, root4, "onBack", "{ modal.close(\"cancel\") }");
 
         let diags = hiraku_engine::authoring::check_ui_source("ui/multi_entry.hks", &s5);
         assert!(
@@ -4395,17 +5064,497 @@ global fn secondary(close: Fn(Bool) -> Unit) -> UiNode {
             r#"audio.playBgm("theme_main"); ()"#
         );
 
-        let closed = parse_ui_callback_action("close(true)");
+        let closed = parse_ui_callback_action("modal.close(true)");
         assert_eq!(
             closed,
             UiCallbackAction::CloseModal {
                 result: Some(ValueExpr::Literal(LiteralValue::Bool(true))),
             }
         );
-        assert_eq!(render_ui_callback_action(&closed), "close(true)");
+        assert_eq!(render_ui_callback_action(&closed), "modal.close(true)");
+        assert_eq!(
+            render_ui_callback_action_for_modal(&closed, Some("m")),
+            "m.close(true)"
+        );
+        let closed_unit = parse_ui_callback_action("modal.close(())");
+        assert_eq!(closed_unit, UiCallbackAction::CloseModal { result: None });
+        assert_eq!(render_ui_callback_action(&closed_unit), "modal.close(())");
 
         let assign = parse_ui_callback_action("activeTab = 2");
         assert!(matches!(assign, UiCallbackAction::Assign(_)));
         assert_eq!(render_ui_callback_action(&assign), "activeTab = 2");
+    }
+
+    #[test]
+    fn p0_1_multi_export_canvas_move_and_resize_only_modify_active_entry() {
+        let src = r#"global fn first() -> UiNode {
+    box {
+        text("First Title").position(100, 100).size(300, 60).fontSize(32).color(1, 1, 1, 1)
+    }
+}
+
+global fn second() -> UiNode {
+    box {
+        text("Second Title").position(100, 100).size(300, 60).fontSize(32).color(1, 1, 1, 1)
+    }
+}
+"#;
+        let second_model = parse_ui_document_entry(src, (1920, 1080), Some("second"));
+        assert_eq!(second_model.outline.active_entry_name.as_deref(), Some("second"));
+        let txt = second_model
+            .nodes
+            .iter()
+            .find(|n| n.kind == UiWidgetKind::Text)
+            .expect("text node in second");
+        assert_eq!(txt.content_literal.as_deref(), Some("Second Title"));
+
+        // Move in `second`: must leave `first` untouched!
+        let moved = apply_canvas_move_via_hks_in_entry(
+            src,
+            "ui/multi.hks",
+            Some("second"),
+            txt.id,
+            Some((txt.callee_name.as_str(), &txt.invocation_span)),
+            (1920, 1080),
+            420.0,
+            260.0,
+        )
+        .expect("move second entry");
+        assert!(
+            moved.contains("text(\"First Title\").position(100, 100).size(300, 60)"),
+            "first export must remain untouched:\n{moved}"
+        );
+        assert!(
+            moved.contains("text(\"Second Title\").position(420, 260).size(300, 60)"),
+            "second export must be moved:\n{moved}"
+        );
+
+        // Resize in `second`: must leave `first` untouched!
+        let second_after_move = parse_ui_document_entry(&moved, (1920, 1080), Some("second"));
+        let txt2 = second_after_move
+            .nodes
+            .iter()
+            .find(|n| n.kind == UiWidgetKind::Text)
+            .unwrap();
+        let resized = apply_canvas_resize_via_hks_in_entry(
+            &moved,
+            "ui/multi.hks",
+            Some("second"),
+            txt2.id,
+            Some((txt2.callee_name.as_str(), &txt2.invocation_span)),
+            (1920, 1080),
+            Some(500.0),
+            Some(90.0),
+        )
+        .expect("resize second entry");
+        assert!(
+            resized.contains("text(\"First Title\").position(100, 100).size(300, 60)"),
+            "first export must remain untouched after resize:\n{resized}"
+        );
+        assert!(
+            resized.contains("text(\"Second Title\").position(420, 260).size(500, 90)"),
+            "second export must be resized:\n{resized}"
+        );
+
+        // Mismatched invocation identity or nonexistent entry must fail closed!
+        assert!(
+            apply_canvas_move_via_hks_in_entry(
+                src,
+                "ui/multi.hks",
+                Some("missing_entry"),
+                txt.id,
+                None,
+                (1920, 1080),
+                200.0,
+                200.0,
+            )
+            .is_err()
+        );
+        assert!(
+            apply_canvas_move_via_hks_in_entry(
+                src,
+                "ui/multi.hks",
+                Some("second"),
+                txt.id,
+                Some(("button", &txt.invocation_span)),
+                (1920, 1080),
+                200.0,
+                200.0,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn p1_9_title_template_satisfies_roles_title_and_custom_string_title_handles_settings() {
+        use crate::model::project::{EditorProject, ScriptDocument};
+
+        // 1. Default generated Title template matches `roles.title` (`Modal<Unit, Unit>`) and
+        //    compiles cleanly when bound in `startup.hks`.
+        let mut proj = EditorProject::load_embedded_demo();
+        let title_src = ui_screen_template(UiScreenTemplate::Title, (1920, 1080));
+        assert!(
+            title_src.contains("global fn view(modal: Modal<Unit, Unit>) -> UiNode"),
+            "Title template must match roles.title Modal<Unit, Unit>:\n{title_src}"
+        );
+        proj.documents.insert(
+            "ui/title.hks".into(),
+            ScriptDocument::from_source_lazy("ui/title.hks".into(), title_src, true),
+        );
+        assert!(proj.bind_ui_screen_in_startup("ui/title.hks", "title"));
+        let startup = &proj.documents["startup.hks"].source;
+        assert!(startup.contains("ui.set(roles.title, @ui.title.view)"), "{startup}");
+        assert!(startup.contains("ui.openRole(roles.title, ())"), "{startup}");
+        let sources: Vec<hiraku_script::ScriptSource> = proj
+            .documents
+            .values()
+            .map(|d| hiraku_script::ScriptSource {
+                path: d.path.clone(),
+                namespace: None,
+                source: d.source.clone(),
+            })
+            .collect();
+        let diags = hiraku_engine::authoring::check_story_sources(sources);
+        assert!(diags.is_empty(), "Unit Title bound to roles.title must compile cleanly: {diags:?}\n{startup}");
+
+        // 2. Custom `Modal<Unit, String>` title binds via direct `ui.open(...)` loop handling
+        //    BOTH `"newGame"` and `"settings"` without invalid `ui.set(roles.title, ...)`.
+        let mut proj2 = EditorProject::load_embedded_demo();
+        let str_title = r#"global fn view(modal: Modal<Unit, String>) -> UiNode {
+    box {
+        button { text("New Game") }.onClick { modal.close("newGame") }
+        button { text("Settings") }.onClick { modal.close("settings") }
+    }
+}
+"#;
+        proj2.documents.insert(
+            "ui/title.hks".into(),
+            ScriptDocument::from_source_lazy("ui/title.hks".into(), str_title.into(), true),
+        );
+        assert!(proj2.bind_ui_screen_in_startup("ui/title.hks", "title"));
+        let startup2 = &proj2.documents["startup.hks"].source;
+        assert!(!startup2.contains("ui.set(roles.title"), "must not emit invalid roles.title binding:\n{startup2}");
+        assert!(startup2.contains("ui.open(@ui.title.view, ())"), "{startup2}");
+        assert!(startup2.contains("action == \"settings\""), "{startup2}");
+        assert!(startup2.contains("ui.openRole(roles.settings, ())"), "{startup2}");
+        let sources2: Vec<hiraku_script::ScriptSource> = proj2
+            .documents
+            .values()
+            .map(|d| hiraku_script::ScriptSource {
+                path: d.path.clone(),
+                namespace: None,
+                source: d.source.clone(),
+            })
+            .collect();
+        let diags2 = hiraku_engine::authoring::check_story_sources(sources2);
+        assert!(diags2.is_empty(), "String Title direct ui.open startup loop must compile cleanly: {diags2:?}\n{startup2}");
+    }
+
+    #[test]
+    fn p1_10_screen_drawer_modal_signatures_stay_single_param_and_preserve_props() {
+        let base = r#"global fn confirm(modal: Modal<String, Bool>) -> UiNode {
+    box {
+        text(modal.props).fontSize(32).color(1, 1, 1, 1)
+        button { text("Yes") }.onClick { modal.close(true) }
+    }
+}
+"#;
+        let m0 = parse_ui_document(base, (1920, 1080));
+        let e0 = m0.outline.active_entry().unwrap();
+        assert_eq!(e0.modal_props_type.as_deref(), Some("String"));
+        assert_eq!(e0.close_return_type.as_deref(), Some("Bool"));
+
+        // Changing result type preserves existing `P = String`!
+        let s1 = set_entry_close_callback(base, e0, Some("String"));
+        assert!(
+            s1.contains("global fn confirm(modal: Modal<String, String>) -> UiNode"),
+            "changing R must preserve P=String:\n{s1}"
+        );
+
+        // Adding props to `Modal<Unit, String>` creates 1-param record `Modal<.{ page: Int }, String>`.
+        let modal_unit = "global fn view(modal: Modal<Unit, String>) -> UiNode {\n    box {}\n}\n";
+        let mu = parse_ui_document(modal_unit, (1920, 1080));
+        let with_page = upsert_entry_param(modal_unit, mu.outline.active_entry().unwrap(), "page", "Int");
+        assert!(with_page.contains("global fn view(modal: Modal<.{ page: Int }, String>) -> UiNode"), "{with_page}");
+        let mp = parse_ui_document(&with_page, (1920, 1080));
+        let with_two = upsert_entry_param(&with_page, mp.outline.active_entry().unwrap(), "title", "String");
+        assert!(
+            with_two.contains("global fn view(modal: Modal<.{ page: Int, title: String }, String>) -> UiNode"),
+            "{with_two}"
+        );
+        // Changing result type on record-props modal preserves `.{ page: Int, title: String }`!
+        let m2 = parse_ui_document(&with_two, (1920, 1080));
+        let changed_r = set_entry_close_callback(&with_two, m2.outline.active_entry().unwrap(), Some("Bool"));
+        assert!(
+            changed_r.contains("global fn view(modal: Modal<.{ page: Int, title: String }, Bool>) -> UiNode"),
+            "{changed_r}"
+        );
+        let diags = hiraku_engine::authoring::check_ui_source("ui/modal_props.hks", &changed_r);
+        assert!(diags.is_empty(), "edited modal signature must compile cleanly: {diags:?}\n{changed_r}");
+
+        // Removing both props restores `Modal<Unit, Bool>`.
+        let m3 = parse_ui_document(&changed_r, (1920, 1080));
+        let rem1 = remove_entry_param(&changed_r, m3.outline.active_entry().unwrap(), "page");
+        assert!(rem1.contains("Modal<.{ title: String }, Bool>"), "{rem1}");
+        let m4 = parse_ui_document(&rem1, (1920, 1080));
+        let rem2 = remove_entry_param(&rem1, m4.outline.active_entry().unwrap(), "title");
+        assert!(rem2.contains("Modal<Unit, Bool>"), "{rem2}");
+    }
+
+    #[test]
+    fn p1_12_large_valid_font_sizes_do_not_panic_on_wide_or_narrow_canvas() {
+        for (fs, canvas) in [(700, (1920, 1080)), (1024, (1920, 1080)), (1024, (320, 240))] {
+            let src = format!(
+                "global fn view() -> UiNode {{\n    box {{\n        text(\"X\").fontSize({fs})\n    }}\n}}\n"
+            );
+            let model = parse_ui_document(&src, canvas);
+            assert!(model.parse_error.is_none());
+            let txt = model.nodes.iter().find(|n| n.kind == UiWidgetKind::Text).unwrap();
+            assert!(txt.resolved_rect[2].is_finite() && txt.resolved_rect[2] > 0.0);
+            assert!(txt.resolved_rect[3].is_finite() && txt.resolved_rect[3] > 0.0);
+        }
+    }
+
+    #[test]
+    fn p1_13_resizing_weighted_flow_child_commits_only_cross_axis() {
+        let src = r#"global fn view() -> UiNode {
+    box {
+        row {
+            button { text("Weighted") }.weight(1).height(60)
+            button { text("Fixed") }.size(200, 60)
+        }.fillWidth()
+    }
+}
+"#;
+        let model = parse_ui_document(src, (1920, 1080));
+        let weighted_btn = model
+            .nodes
+            .iter()
+            .find(|n| n.kind == UiWidgetKind::Button && n.layout.weight == Some(1.0))
+            .expect("weighted button");
+
+        // Resize vertically (and even if a width value is passed, horizontal main axis is protected!)
+        let updated = apply_canvas_resize_via_hks_in_entry(
+            src,
+            "ui/weighted.hks",
+            None,
+            weighted_btn.id,
+            None,
+            (1920, 1080),
+            Some(900.0),
+            Some(120.0),
+        )
+        .expect("resize weighted button");
+        assert!(updated.contains(".height(120)"), "cross axis height must update:\n{updated}");
+        assert!(
+            !updated.contains(".width(") && !updated.contains(".size(900"),
+            "must NEVER inject explicit main-axis width alongside .weight(1):\n{updated}"
+        );
+        let diags = hiraku_engine::authoring::check_ui_source("ui/weighted.hks", &updated);
+        assert!(diags.is_empty(), "resized weighted row child must compile cleanly: {diags:?}\n{updated}");
+
+        // Also verify weighted button with NO initial `.height(...)` only inserts `.height(...)`, not `.size(w, h)`!
+        let src_no_h = r#"global fn view() -> UiNode {
+    box {
+        row {
+            button { text("Weighted") }.weight(1)
+        }.fillWidth()
+    }
+}
+"#;
+        let m_no_h = parse_ui_document(src_no_h, (1920, 1080));
+        let wbtn = m_no_h
+            .nodes
+            .iter()
+            .find(|n| n.kind == UiWidgetKind::Button)
+            .unwrap();
+        let upd_no_h = apply_canvas_resize_via_hks(
+            src_no_h,
+            "ui/weighted2.hks",
+            wbtn.id,
+            (1920, 1080),
+            wbtn.resolved_rect[2],
+            140.0,
+        )
+        .expect("resize weighted without height");
+        assert!(upd_no_h.contains(".height(140)"), "{upd_no_h}");
+        assert!(!upd_no_h.contains(".size(") && !upd_no_h.contains(".width("), "{upd_no_h}");
+    }
+
+    #[test]
+    fn p2_1_to_p2_4_cross_axis_vw_vh_flow_pct_owner_spans_and_repeated_position() {
+        // P2-1: Cross-axis `.vh` on X and `.vw` on Y use viewport height and width respectively!
+        let vp_src = r#"global fn view() -> UiNode {
+    box {
+        text("Cross").position(.vh(10), .vw(10))
+    }
+}
+"#;
+        let m_vp = parse_ui_document(vp_src, (1920, 1080));
+        let txt_vp = m_vp.nodes.iter().find(|n| n.kind == UiWidgetKind::Text).unwrap();
+        // X = 216px = 20% of 1080 (height -> .vh(20)); Y = 384px = 20% of 1920 (width -> .vw(20)).
+        let moved_vp = apply_canvas_move_via_hks(vp_src, "ui/vp.hks", txt_vp.id, (1920, 1080), 216.0, 384.0)
+            .expect("cross-axis vh/vw move");
+        assert!(
+            moved_vp.contains(".position(.vh(20), .vw(20))"),
+            "expected .vh(20) on X (216/1080) and .vw(20) on Y (384/1920), got:\n{moved_vp}"
+        );
+
+        // P2-2: Flow `%` resize deducts parent padding (1000 - 2*100 = 800px content -> 480px = 60%, not 48%).
+        let pad_src = r#"global fn view() -> UiNode {
+    box {
+        column {
+            box {}.width(.pct(50)).height(40)
+        }.width(1000).paddingX(100)
+    }
+}
+"#;
+        let m_pad = parse_ui_document(pad_src, (1920, 1080));
+        let child_box = m_pad.nodes.iter().find(|n| n.depth == 2).unwrap();
+        assert!((child_box.sizing_reference_rect[2] - 800.0).abs() < 1.0);
+        let resized_pad = apply_canvas_resize_via_hks_in_entry(
+            pad_src,
+            "ui/pad.hks",
+            None,
+            child_box.id,
+            None,
+            (1920, 1080),
+            Some(480.0),
+            None,
+        )
+        .expect("padded pct resize");
+        assert!(
+            resized_pad.contains(".width(.pct(60))"),
+            "expected .pct(60) against 800px content width, got:\n{resized_pad}"
+        );
+
+        // P2-3a: `.width(100).fillWidth()` removes shadowing `.fillWidth()` and updates width!
+        let sh_src = r#"global fn view() -> UiNode {
+    box {
+        box {}.width(100).fillWidth().height(80)
+    }
+}
+"#;
+        let m_sh = parse_ui_document(sh_src, (1920, 1080));
+        let sh_box = m_sh.nodes.iter().find(|n| n.depth == 1).unwrap();
+        let res_sh = apply_canvas_resize_via_hks_in_entry(
+            sh_src,
+            "ui/sh.hks",
+            None,
+            sh_box.id,
+            None,
+            (1920, 1080),
+            Some(350.0),
+            None,
+        )
+        .expect("shorthand resize");
+        assert!(
+            !res_sh.contains(".fillWidth()") && res_sh.contains(".width(350)"),
+            "expected .fillWidth() superseded by .width(350), got:\n{res_sh}"
+        );
+
+        // P2-3b: `.size(width: .pct(80)).size(height: 360)` updates occurrence 0 width & occurrence 1 height!
+        let two_size_src = r#"global fn view() -> UiNode {
+    box {
+        box {}.size(width: .pct(50)).size(height: 360)
+    }
+}
+"#;
+        let m_ts = parse_ui_document(two_size_src, (1920, 1080));
+        let ts_box = m_ts.nodes.iter().find(|n| n.depth == 1).unwrap();
+        let res_ts = apply_canvas_resize_via_hks_in_entry(
+            two_size_src,
+            "ui/ts.hks",
+            None,
+            ts_box.id,
+            None,
+            (1920, 1080),
+            Some(480.0),
+            Some(420.0),
+        )
+        .expect("two-size resize");
+        assert!(
+            res_ts.contains(".size(width: .pct(25)).size(height: 420)"),
+            "expected occurrence 0 width -> .pct(25) and occurrence 1 height -> 420, got:\n{res_ts}"
+        );
+
+        // P2-4: Repeated `.position(.pct(50), 20, anchor: .center).position(y: 40)` preserves X and anchor!
+        let rep_pos_src = r#"global fn view() -> UiNode {
+    box {
+        box {}.size(200, 100).position(.pct(50), 20, anchor: .center).position(y: 40)
+    }
+}
+"#;
+        let m_rp = parse_ui_document(rep_pos_src, (1920, 1080));
+        let rp_box = m_rp.nodes.iter().find(|n| n.depth == 1).unwrap();
+        let pos = rp_box.layout.position.expect("position parsed");
+        assert_eq!(pos.x, DimensionValue::Pct(50.0));
+        assert_eq!(pos.y, DimensionValue::Px(40.0));
+        assert_eq!(pos.anchor, UiAnchor::Center);
+        // Center at x=960, y=40 with size 200x100 -> top-left at (860, -10)
+        assert!((rp_box.resolved_rect[0] - 860.0).abs() < 1.0, "{:?}", rp_box.resolved_rect);
+        assert!((rp_box.resolved_rect[1] - (-10.0)).abs() < 1.0, "{:?}", rp_box.resolved_rect);
+
+        // Moving repeated `.position` edits occurrence 0's X (in .pct) and occurrence 1's Y (in px)!
+        let moved_rp = apply_canvas_move_via_hks(rep_pos_src, "ui/rp.hks", rp_box.id, (1920, 1080), 380.0, 150.0)
+            .expect("move repeated position");
+        // Center becomes (380+100=480 -> 25% of 1920, 150+50=200px)
+        assert!(
+            moved_rp.contains(".position(.pct(25), 20, anchor: .center).position(y: 200)"),
+            "expected per-axis occurrence update on repeated .position, got:\n{moved_rp}"
+        );
+    }
+
+    #[test]
+    fn p2_8_preview_supports_design_viewport_consumable_safe_area_scroll_padding_and_vertical_slider() {
+        // 1. `.viewport(.design)` on a 4:3 canvas (1200x900) sizes root to 1200x675 (16:9).
+        let design_src = "global fn view() -> UiNode {\n    box {}.viewport(.design)\n}\n";
+        let m_design = parse_ui_document_entry_with_env(
+            design_src,
+            &UiPreviewEnvironment::from_canvas((1200, 900)).with_design_size((1920, 1080)),
+            None,
+        );
+        assert!((m_design.nodes[0].resolved_rect[2] - 1200.0).abs() < 1.0);
+        assert!(
+            (m_design.nodes[0].resolved_rect[3] - 675.0).abs() < 1.0,
+            "expected 16:9 design height 675 on 1200x900 canvas, got {:?}",
+            m_design.nodes[0].resolved_rect
+        );
+
+        // 2. Consumable `.safeArea()` applies insets once per branch (not double-applied).
+        let sa_src = r#"global fn view() -> UiNode {
+    box {
+        column {
+            box {}.size(100, 40)
+        }.safeArea().padding(10)
+    }.safeArea().padding(5)
+}
+"#;
+        let m_sa = parse_ui_document_entry_with_env(
+            sa_src,
+            &UiPreviewEnvironment::from_canvas((1920, 1080))
+                .with_safe_area_insets([20.0, 0.0, 0.0, 0.0]),
+            None,
+        );
+        let col = m_sa.nodes.iter().find(|n| n.kind == UiWidgetKind::Column).unwrap();
+        let leaf = m_sa.nodes.iter().find(|n| n.depth == 2).unwrap();
+        assert!((col.resolved_rect[1] - 25.0).abs() < 1.0, "outer safeArea+5 = 25, got {:?}", col.resolved_rect);
+        assert!((leaf.resolved_rect[1] - 35.0).abs() < 1.0, "inner safeArea must NOT double apply (25+10=35), got {:?}", leaf.resolved_rect);
+
+        // 3. Vertical slider measures 48x320 while horizontal measures 320x48, and scroll applies padding to inner content.
+        let sl_src = r#"global fn view() -> UiNode {
+    scroll {
+        slider(0.5, 0.0, 1.0).vertical()
+        slider(0.5, 0.0, 1.0)
+    }.padding(24)
+}
+"#;
+        let m_sl = parse_ui_document(sl_src, (1920, 1080));
+        let sliders: Vec<_> = m_sl.nodes.iter().filter(|n| n.kind == UiWidgetKind::Slider).collect();
+        assert_eq!(sliders.len(), 2);
+        assert!((sliders[0].resolved_rect[0] - 24.0).abs() < 1.0, "scroll inner padding x=24: {:?}", sliders[0].resolved_rect);
+        assert!((sliders[0].resolved_rect[1] - 24.0).abs() < 1.0, "scroll inner padding y=24: {:?}", sliders[0].resolved_rect);
+        assert!((sliders[0].resolved_rect[2] - 48.0).abs() < 1.0 && (sliders[0].resolved_rect[3] - 320.0).abs() < 1.0);
+        assert!((sliders[1].resolved_rect[2] - 320.0).abs() < 1.0 && (sliders[1].resolved_rect[3] - 48.0).abs() < 1.0);
     }
 }

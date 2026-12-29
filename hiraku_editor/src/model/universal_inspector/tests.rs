@@ -1691,11 +1691,11 @@ fn structural_call_argument_revert_and_insertion_preserve_bindings_comments_and_
         "global var trace = \"\"\n",
         "fn nextValue() -> Int {\n",
         "    callCount = callCount + 1\n",
-        "    trace = \"${trace}N${callCount}\"\n",
+        "    trace = f\"{trace}N{callCount}\"\n",
         "    return 9\n",
         "}\n",
         "fn foo(a: Int, b: Int = 3, c: Int = 5) {\n",
-        "    emitTrace(\"foo:${a}:${b}:${c}:count=${callCount}:trace=${trace}\")\n",
+        "    emitTrace(f\"foo:{a}:{b}:{c}:count={callCount}:trace={trace}\")\n",
         "}\n",
     );
     let pre_se_traces = eval_hks_vm_traces(&format!("{vm_harness_prelude}{side_effect_src}"));

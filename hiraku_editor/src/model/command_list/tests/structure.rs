@@ -131,7 +131,8 @@ choice {
 
     #[test]
     fn choice_and_chained_option_roundtrip_and_insert_option() {
-        let src = r#"choice("Pick a door") {
+        let src = r#"choice {
+    prompt("Pick a door")
     option("Secret Door").enable(g_clearedA && g_clearedB) {
         story.call(@secret_route)
     }
@@ -140,12 +141,15 @@ choice {
         let (items, err) = parse_command_list(src);
         assert!(err.is_none(), "unexpected parse error: {err:?}");
         assert_eq!(items[0].kind, CommandKind::Choice);
-        assert_eq!(
-            items[0].fields,
+        assert!(matches!(
+            &items[0].fields,
             CommandFields::Choice {
-                prompt: "Pick a door".into()
-            }
-        );
+                prompt,
+                prompt_is_expr: false,
+                prompt_span: Some(_),
+                has_dynamic_prompt_branch: false,
+            } if prompt == "Pick a door"
+        ));
         assert_eq!(items[1].kind, CommandKind::ChoiceOption);
         assert_eq!(
             items[1].fields,
@@ -157,6 +161,21 @@ choice {
         );
         assert_eq!(items[2].kind, CommandKind::Navigate);
         assert_eq!(items[2].indent, 2);
+
+        // Editing Choice prompt updates the in-body `prompt(...)` statement (NEVER legacy `choice("...")`).
+        let mut next_choice_fields = items[0].fields.clone();
+        if let CommandFields::Choice { prompt, .. } = &mut next_choice_fields {
+            *prompt = "Choose wisely".into();
+        }
+        let edited_choice = apply_command_edit(src, &items[0], &next_choice_fields).unwrap();
+        assert!(
+            edited_choice.contains("choice {\n    prompt(\"Choose wisely\")\n"),
+            "must edit in-body prompt statement: {edited_choice}"
+        );
+        assert!(
+            !edited_choice.contains("choice(\"Choose wisely\")"),
+            "must never emit removed 2-arg choice overload: {edited_choice}"
+        );
 
         let edited = apply_command_edit(
             src,
@@ -182,6 +201,76 @@ choice {
             .filter(|i| i.kind == CommandKind::ChoiceOption)
             .count();
         assert_eq!(option_count, 2);
+    }
+
+    #[test]
+    fn p1_11_choice_prompt_add_clear_expr_and_conditional_preserve_0_5_syntax() {
+        // 1. Adding a prompt to a promptless choice inserts `prompt("...")` inside the block.
+        let no_prompt = "choice {\n    option(\"A\") {\n        \"N\": \"ok\"\n    }\n}\n";
+        let (items0, err0) = parse_command_list(no_prompt);
+        assert!(err0.is_none());
+        assert_eq!(items0[0].summary, "choice (1 options)");
+        let mut f0 = items0[0].fields.clone();
+        if let CommandFields::Choice { prompt, .. } = &mut f0 {
+            *prompt = "Pick one".into();
+        }
+        let with_prompt = apply_command_edit(no_prompt, &items0[0], &f0).unwrap();
+        assert!(
+            with_prompt.contains("choice {\n    prompt(\"Pick one\")\n    option(\"A\")"),
+            "unexpected inserted prompt:\n{with_prompt}"
+        );
+        let diags = hiraku_engine::authoring::check_story_sources(vec![
+            hiraku_script::ScriptSource {
+                path: "test_choice.hks".into(),
+                namespace: None,
+                source: with_prompt.clone(),
+            },
+        ]);
+        assert!(diags.is_empty(), "generated choice must compile cleanly: {diags:?}\n{with_prompt}");
+
+        // 2. Clearing a prompt removes the `prompt(...)` statement cleanly.
+        let (items1, _) = parse_command_list(&with_prompt);
+        let mut f1 = items1[0].fields.clone();
+        if let CommandFields::Choice { prompt, .. } = &mut f1 {
+            prompt.clear();
+        }
+        let cleared = apply_command_edit(&with_prompt, &items1[0], &f1).unwrap();
+        assert!(!cleared.contains("prompt("), "prompt line should be removed:\n{cleared}");
+        assert!(cleared.contains("option(\"A\")"), "{cleared}");
+
+        // 3. Dynamic expression `prompt(titleVar)` preserves expression mode!
+        let expr_src = "let titleVar = \"Hi\"\nchoice {\n    prompt(titleVar)\n    option(\"A\") {}\n}\n";
+        let (items2, _) = parse_command_list(expr_src);
+        let choice_item = items2.iter().find(|i| i.kind == CommandKind::Choice).unwrap();
+        assert!(matches!(
+            &choice_item.fields,
+            CommandFields::Choice {
+                prompt,
+                prompt_is_expr: true,
+                prompt_span: Some(_),
+                ..
+            } if prompt == "titleVar"
+        ));
+        let mut f2 = choice_item.fields.clone();
+        if let CommandFields::Choice { prompt, .. } = &mut f2 {
+            *prompt = "titleVar + \"!\"".into();
+        }
+        let edited_expr = apply_command_edit(expr_src, choice_item, &f2).unwrap();
+        assert!(edited_expr.contains("prompt(titleVar + \"!\")"), "{edited_expr}");
+
+        // 4. Conditional branch prompt sets `has_dynamic_prompt_branch = true` and preserves branches!
+        let cond_src = "let urgent = true\nchoice {\n    if urgent {\n        prompt(\"Now!\")\n    } else {\n        prompt(\"Later\")\n    }\n    option(\"Go\") {}\n}\n";
+        let (items3, _) = parse_command_list(cond_src);
+        let cond_choice = items3.iter().find(|i| i.kind == CommandKind::Choice).unwrap();
+        assert!(matches!(
+            &cond_choice.fields,
+            CommandFields::Choice {
+                prompt,
+                prompt_span: None,
+                has_dynamic_prompt_branch: true,
+                ..
+            } if prompt.is_empty()
+        ));
     }
 
     #[test]
@@ -273,18 +362,15 @@ if flag { log(x) }
 
     #[test]
     fn choice_and_if_with_braces_in_header_preserve_body() {
-        let src = "choice(\"Pick {A}\") {\n    option(\"A\") {\n        \"N\": \"ok\"\n    }\n}\n";
+        let src = "choice {\n    prompt(\"Pick {A}\")\n    option(\"A\") {\n        \"N\": \"ok\"\n    }\n}\n";
         let (items, err) = parse_command_list(src);
         assert!(err.is_none());
-        let edited = apply_command_edit(
-            src,
-            &items[0],
-            &CommandFields::Choice {
-                prompt: "Pick {B}".into(),
-            },
-        )
-        .unwrap();
-        assert!(edited.starts_with("choice(\"Pick {B}\") {\n"));
+        let mut next_fields = items[0].fields.clone();
+        if let CommandFields::Choice { prompt, .. } = &mut next_fields {
+            *prompt = "Pick {B}".into();
+        }
+        let edited = apply_command_edit(src, &items[0], &next_fields).unwrap();
+        assert!(edited.starts_with("choice {\n    prompt(\"Pick {B}\")\n"));
         assert!(edited.contains("option(\"A\")"));
     }
 

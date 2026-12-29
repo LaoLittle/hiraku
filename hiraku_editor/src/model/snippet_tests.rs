@@ -4,9 +4,9 @@ use hiraku_script::ScriptSource;
 
 const MODULES: &[(&str, &str)] = &[
     ("route.hks", "\"Route\""),
-    ("ui/dialogue.hks", "global fn view() -> UiNode { canvas { spacer() } }"),
-    ("ui/title.hks", "global fn view(close: Fn(String) -> Unit) -> UiNode { canvas { spacer() } }"),
-    ("ui/hud.hks", "global fn view() -> UiNode { canvas { spacer() } }"),
+    ("ui/dialogue.hks", "global fn view() -> UiNode { box { spacer() } }"),
+    ("ui/title.hks", "global fn view(modal: Modal<Unit, String>) -> UiNode { box { spacer() } }"),
+    ("ui/hud.hks", "global fn view(props: Unit) -> UiNode { box { spacer() } }"),
 ];
 
 fn before(preset: NewCommandPreset) -> &'static str {

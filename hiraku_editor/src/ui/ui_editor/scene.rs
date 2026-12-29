@@ -202,6 +202,14 @@ pub fn ui_editor_workspace_scene() -> impl Scene {
                     on(on_insert_widget_clicked)
                     --
                     @PetalsToolButton {
+                        @caption: bsn! { @petals_caption("+ Box") },
+                        @variant: PetalsButtonVariant::Normal,
+                    }
+                    InsertUiWidgetBtn(UiInsertWidgetKind::Box)
+                    Tooltip("Insert Box Container")
+                    on(on_insert_widget_clicked)
+                    --
+                    @PetalsToolButton {
                         @caption: bsn! { @petals_caption("+ Col") },
                         @variant: PetalsButtonVariant::Normal,
                     }
@@ -215,6 +223,22 @@ pub fn ui_editor_workspace_scene() -> impl Scene {
                     }
                     InsertUiWidgetBtn(UiInsertWidgetKind::Row)
                     Tooltip("Insert Row Container")
+                    on(on_insert_widget_clicked)
+                    --
+                    @PetalsToolButton {
+                        @caption: bsn! { @petals_caption("+ Grid") },
+                        @variant: PetalsButtonVariant::Normal,
+                    }
+                    InsertUiWidgetBtn(UiInsertWidgetKind::Grid)
+                    Tooltip("Insert Grid Container")
+                    on(on_insert_widget_clicked)
+                    --
+                    @PetalsToolButton {
+                        @caption: bsn! { @petals_caption("+ Scroll") },
+                        @variant: PetalsButtonVariant::Normal,
+                    }
+                    InsertUiWidgetBtn(UiInsertWidgetKind::Scroll)
+                    Tooltip("Insert Scroll Container")
                     on(on_insert_widget_clicked)
                     --
                     @PetalsToolButton {
@@ -239,14 +263,6 @@ pub fn ui_editor_workspace_scene() -> impl Scene {
                     }
                     InsertUiWidgetBtn(UiInsertWidgetKind::Checkbox)
                     Tooltip("Insert Checkbox Control")
-                    on(on_insert_widget_clicked)
-                    --
-                    @PetalsToolButton {
-                        @caption: bsn! { @petals_caption("+ Scroll") },
-                        @variant: PetalsButtonVariant::Normal,
-                    }
-                    InsertUiWidgetBtn(UiInsertWidgetKind::Scrollable)
-                    Tooltip("Insert Scrollable Container")
                     on(on_insert_widget_clicked)
                     --
                     @PetalsToolButton {

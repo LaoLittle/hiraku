@@ -17,7 +17,8 @@ use crate::model::command_list::semantic::{
 };
 use crate::model::ui_document::{
     UiCallbackAction, parse_ui_callback_action_with_index, parse_ui_document_entry,
-    render_ui_callback_action, update_widget_content, update_widget_on_click,
+    render_ui_callback_action, render_ui_callback_action_for_modal, update_widget_content,
+    update_widget_on_click,
 };
 use crate::theme::colors;
 use crate::ui::widgets::{
@@ -424,9 +425,14 @@ fn apply_rendered_callback(
     let Some(source) = project.documents.get(&path).map(|d| d.source.clone()) else {
         return;
     };
+    let modal_param = state
+        .model
+        .outline
+        .active_entry()
+        .and_then(|e| e.modal_param_name.as_deref());
     let rendered = match action {
         None | Some(UiCallbackAction::None) => String::new(),
-        Some(act) => render_ui_callback_action(act),
+        Some(act) => render_ui_callback_action_for_modal(act, modal_param),
     };
     let updated = update_widget_on_click(&source, &node, &rendered);
     if updated != source {
@@ -1241,7 +1247,16 @@ pub(super) fn on_ui_field_changed(
                 Some(ValueExpr::string(val))
             };
             let act = UiCallbackAction::CloseModal { result };
-            update_widget_on_click(&source, &node, &render_ui_callback_action(&act))
+            let modal_param = state
+                .model
+                .outline
+                .active_entry()
+                .and_then(|e| e.modal_param_name.as_deref());
+            update_widget_on_click(
+                &source,
+                &node,
+                &render_ui_callback_action_for_modal(&act, modal_param),
+            )
         }
         UiFieldKind::OnClickSfxTrack => {
             let index = state.effective_index(&project);
@@ -1527,7 +1542,12 @@ pub(super) fn spawn_button_action_section(
                 );
             }
             UiCallbackAction::CloseModal { result } => {
-                spawn_close_modal_controls(commands, oc_card, result.as_ref());
+                let modal_param = state
+                    .model
+                    .outline
+                    .active_entry()
+                    .and_then(|e| e.modal_param_name.as_deref());
+                spawn_close_modal_controls(commands, oc_card, result.as_ref(), modal_param);
             }
             UiCallbackAction::Assign(assign) => {
                 spawn_state_assign_controls(commands, oc_card, state, index, active_ui_path, assign);
@@ -1997,7 +2017,12 @@ fn spawn_close_modal_controls(
     commands: &mut Commands,
     oc_card: Entity,
     result: Option<&ValueExpr>,
+    modal_param: Option<&str>,
 ) {
+    let mp = modal_param
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "close")
+        .unwrap_or("modal");
     let seed = result.map_or(String::new(), ValueExpr::to_hks);
     let val_row = spawn_single_field_row(
         commands,
@@ -2008,19 +2033,19 @@ fn spawn_close_modal_controls(
     commands.entity(oc_card).add_child(val_row);
 
     let items: Vec<QuickPickItem> = [
-        ("close()", "close()"),
-        ("\"newGame\"", "close(\"newGame\")"),
-        ("\"continue\"", "close(\"continue\")"),
-        ("\"load\"", "close(\"load\")"),
-        ("\"settings\"", "close(\"settings\")"),
-        ("\"extra\"", "close(\"extra\")"),
-        ("true", "close(true)"),
-        ("false", "close(false)"),
+        (format!("{mp}.close(())"), format!("{mp}.close(())")),
+        ("\"newGame\"".into(), format!("{mp}.close(\"newGame\")")),
+        ("\"continue\"".into(), format!("{mp}.close(\"continue\")")),
+        ("\"load\"".into(), format!("{mp}.close(\"load\")")),
+        ("\"settings\"".into(), format!("{mp}.close(\"settings\")")),
+        ("\"extra\"".into(), format!("{mp}.close(\"extra\")")),
+        ("true".into(), format!("{mp}.close(true)")),
+        ("false".into(), format!("{mp}.close(false)")),
     ]
     .into_iter()
     .map(|(lbl, expr)| QuickPickItem {
-        value: expr.into(),
-        label: lbl.into(),
+        value: expr,
+        label: lbl,
         badge: None,
     })
     .collect();

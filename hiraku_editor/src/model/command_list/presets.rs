@@ -334,11 +334,11 @@ impl NewCommandPreset {
             Self::Navigate => "story.goto(\"\")",
             Self::Call => "story.call(\"\")",
             Self::SceneTitles => "story.sceneTitles([\"Chapter 1\"])",
-            Self::BindUi => "ui.set(.dialogue, @ui.dialogue.view)",
-            Self::OpenUi => "ui.open(@ui.title.view)",
-            Self::MountUi => "let hud = ui.mount(@ui.hud.view).time(300ms)",
+            Self::BindUi => "ui.set(roles.dialogue, @ui.dialogue.view)",
+            Self::OpenUi => "ui.open(@ui.title.view, ())",
+            Self::MountUi => "let hud = ui.mount(@ui.hud.view, ()).time(300ms)",
             Self::WithUiRole => {
-                "ui.withRole(.dialogue, @ui.dialogue.view) {\n    \"Narrator\": \"Custom dialogue UI.\"\n}"
+                "ui.withRole(roles.dialogue, @ui.dialogue.view) {\n    \"Narrator\": \"Custom dialogue UI.\"\n}"
             }
             Self::PrinterHide => "printer.hide().await()",
             Self::PrinterClear => "printer.clear()",

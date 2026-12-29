@@ -14,9 +14,10 @@ use std::collections::HashMap;
 
 use bevy::{input_focus::InputFocus, prelude::*, text::EditableText};
 use hiraku_petals::{
-    CollapsibleSection, Overlay, OverlayStack, PetalsScalarParts, SectionParts,
+    CollapsibleSection, Overlay, OverlayStack, PetalsDimensionParts, PetalsScalarParts,
+    SectionParts,
     controls::helpers::{is_within, set_disabled, visible},
-    is_scalar_input_active, spawn_collapsible_section,
+    is_dimension_input_active, is_scalar_input_active, spawn_collapsible_section,
 };
 
 use crate::model::universal_inspector::PropertyAddress;
@@ -125,6 +126,10 @@ pub fn is_universal_row_active(world: &World, row_entity: Entity) -> bool {
             return true;
         }
         if world.get::<PetalsScalarParts>(ent).is_some() && is_scalar_input_active(world, ent) {
+            return true;
+        }
+        if world.get::<PetalsDimensionParts>(ent).is_some() && is_dimension_input_active(world, ent)
+        {
             return true;
         }
     }

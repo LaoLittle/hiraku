@@ -1199,6 +1199,29 @@ fn format_hson_value(v: &HsonValue, level: usize) -> String {
         HsonValue::Unsigned(u) => u.to_string(),
         HsonValue::Float(f) => fmt_f64(*f),
         HsonValue::String(s) => quote_str(s),
+        HsonValue::Enum {
+            type_name,
+            variant,
+            payload,
+        } => {
+            let mut out = String::new();
+            if let Some(ty) = type_name {
+                out.push_str(ty);
+            }
+            out.push('.');
+            out.push_str(variant);
+            if !payload.is_empty() {
+                let parts = payload
+                    .iter()
+                    .map(|item| format_hson_value(item, level + 1))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                out.push('(');
+                out.push_str(&parts);
+                out.push(')');
+            }
+            out
+        }
         HsonValue::Array(items) => {
             if items.is_empty() {
                 "[]".to_string()
@@ -1505,5 +1528,25 @@ mod tests {
                 "error should mention `blendSpace` for `{invalid}`, got: {err}"
             );
         }
+    }
+
+    #[test]
+    fn format_hson_value_preserves_unit_qualified_and_payload_enums() {
+        assert_eq!(format_hson_value(&HsonValue::unit_enum("srgb"), 0), ".srgb");
+        assert_eq!(
+            format_hson_value(&HsonValue::qualified_enum("BlendSpace", "srgb", vec![]), 0),
+            "BlendSpace.srgb"
+        );
+        assert_eq!(
+            format_hson_value(
+                &HsonValue::Enum {
+                    type_name: None,
+                    variant: "rel".into(),
+                    payload: vec![HsonValue::Integer(50), HsonValue::Integer(100)],
+                },
+                0,
+            ),
+            ".rel(50, 100)"
+        );
     }
 }

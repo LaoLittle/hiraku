@@ -857,6 +857,10 @@ pub(crate) fn literal_matches_domain(lit: &PropertyLiteral, domain: &ValueDomain
         (PropertyLiteral::Enum { .. }, ValueDomain::Enum(_)) => true,
         (PropertyLiteral::Vector(_), ValueDomain::VecN { .. } | ValueDomain::Color) => true,
         (PropertyLiteral::List(_), ValueDomain::List { .. }) => true,
+        (PropertyLiteral::Dimension(_), ValueDomain::Dimension) => true,
+        (lit, ValueDomain::Dimension) => {
+            hiraku_schema::DimensionValue::from_property_literal(lit).is_some()
+        }
         (PropertyLiteral::Record(_), ValueDomain::Struct(_) | ValueDomain::Map { .. }) => true,
         (PropertyLiteral::Null, ValueDomain::Optional(_)) => true,
         _ => false,
@@ -953,6 +957,7 @@ pub fn default_literal_for_schema(
         (ValueDomain::Map { .. } | ValueDomain::Struct(_), _) => {
             PropertyLiteral::Record(Default::default())
         }
+        (ValueDomain::Dimension, _) => PropertyLiteral::dim_px(0.0),
         (ValueDomain::Union { members }, _) => members
             .first()
             .map(|m| default_literal_for_schema(&m.schema, schemas))
@@ -966,6 +971,7 @@ pub fn format_literal_for_display(lit: &PropertyLiteral, mode: ExpressionMode) -
     let raw = match lit {
         PropertyLiteral::Null => "null".to_string(),
         PropertyLiteral::Bool(b) => b.to_string(),
+        PropertyLiteral::Dimension(dim) => dim.to_hks_canonical(),
         PropertyLiteral::Number(NumericLiteral::Int(v)) => v.to_string(),
         PropertyLiteral::Number(NumericLiteral::UInt(v)) => v.to_string(),
         PropertyLiteral::Number(NumericLiteral::Float(v)) => {

@@ -15,8 +15,8 @@ use crate::icons;
 use crate::layout::Tooltip;
 use crate::model::EditorProject;
 use crate::model::ui_document::{
-    UiScreenTemplate, UiWidgetKind, custom_ui_screen_starter, delete_widget_node,
-    insert_widget_into_container, move_widget_sibling, ui_screen_template,
+    UiScreenTemplate, custom_ui_screen_starter, delete_widget_node, insert_widget_into_container,
+    move_widget_sibling, ui_screen_template,
 };
 use crate::theme::colors;
 use crate::ui::multi_window::{DetachablePanel, PanelWindowQuery};
@@ -305,7 +305,7 @@ pub(super) fn on_canvas_widget_press(
     mut press: On<PointerPress>,
     q_boxes: Query<&UiCanvasWidgetBox>,
     panel_win: PanelWindowQuery,
-    project: Res<EditorProject>,
+    _project: Res<EditorProject>,
     mut state: ResMut<UiEditorState>,
 ) {
     if press.button != PointerButton::Primary {
@@ -324,17 +324,28 @@ pub(super) fn on_canvas_widget_press(
     }
 
     if let Some(node) = state.model.node(wbox.0).cloned()
-        && node.kind != UiWidgetKind::Canvas
+        && !node.is_root_widget()
         && !node.kind.is_control_flow()
+        && (node.effective_owners.position.is_some() || node.is_flow_child(&state.model))
         && let Some(cursor) = panel_win.cursor(DetachablePanel::UiEditor)
     {
-        let parent_rect = state.model.coord_reference_rect(wbox.0, project.canvas_size);
+        let is_flow_child = node.is_flow_child(&state.model);
+        let entry_name = state
+            .active_entry
+            .clone()
+            .or_else(|| state.model.outline.active_entry_name.clone());
+        let weighted_axis = crate::model::ui_document::weighted_main_axis(&state.model, &node);
         state.drag = Some(ActiveUiDrag {
             widget_id: wbox.0,
             kind: UiDragKind::Move,
+            is_flow_child,
+            entry_name,
+            callee_name: node.callee_name.clone(),
+            invocation_span: node.invocation_span.clone(),
+            weighted_axis,
+            layout_snapshot: state.model.clone(),
             start_cursor: cursor,
             start_rect: node.resolved_rect,
-            parent_rect,
             current_rect: node.resolved_rect,
         });
     }
@@ -344,7 +355,7 @@ pub(super) fn on_canvas_resize_press(
     mut press: On<PointerPress>,
     q_handles: Query<&UiCanvasResizeHandle>,
     panel_win: PanelWindowQuery,
-    project: Res<EditorProject>,
+    _project: Res<EditorProject>,
     mut state: ResMut<UiEditorState>,
 ) {
     if press.button != PointerButton::Primary {
@@ -358,13 +369,23 @@ pub(super) fn on_canvas_resize_press(
         && !node.kind.is_control_flow()
         && let Some(cursor) = panel_win.cursor(DetachablePanel::UiEditor)
     {
-        let parent_rect = state.model.coord_reference_rect(handle.0, project.canvas_size);
+        let is_flow_child = node.is_flow_child(&state.model);
+        let entry_name = state
+            .active_entry
+            .clone()
+            .or_else(|| state.model.outline.active_entry_name.clone());
+        let weighted_axis = crate::model::ui_document::weighted_main_axis(&state.model, &node);
         state.drag = Some(ActiveUiDrag {
             widget_id: handle.0,
             kind: UiDragKind::Resize,
+            is_flow_child,
+            entry_name,
+            callee_name: node.callee_name.clone(),
+            invocation_span: node.invocation_span.clone(),
+            weighted_axis,
+            layout_snapshot: state.model.clone(),
             start_cursor: cursor,
             start_rect: node.resolved_rect,
-            parent_rect,
             current_rect: node.resolved_rect,
         });
     }
@@ -515,7 +536,7 @@ pub(super) fn on_delete_selected_widget(
     let Some(node) = state.model.node(sel_id).cloned() else {
         return;
     };
-    if node.kind == UiWidgetKind::Canvas {
+    if node.is_root_widget() {
         return;
     }
     let Some(source) = project.documents.get(&path).map(|d| d.source.clone()) else {

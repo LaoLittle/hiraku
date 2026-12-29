@@ -431,7 +431,7 @@ hero.stopMotion()
         assert!(b2_items[8].summary.contains("Play Guide"));
 
         // B3: printer.hide() & ui.mount() route to FluentCall BEFORE Invoke
-        let b3_src = "printer.hide()\nprinter.hide().await()\nui.mount(@ui.hud.view)\n";
+        let b3_src = "printer.hide()\nprinter.hide().await()\nui.mount(@ui.hud.view, ())\n";
         let (b3_items, err) = parse_command_list(b3_src);
         assert!(err.is_none(), "parse error: {err:?}");
         assert_eq!(b3_items.len(), 3);

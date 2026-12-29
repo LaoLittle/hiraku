@@ -2468,7 +2468,31 @@ fn apply_tier1_draft_edit(
                 changed = true;
             }
         }
-        (CommandFields::Choice { prompt }, InspectorField::ChoicePrompt, PropertyEdit::Text(v)) => {
+        (
+            CommandFields::Choice {
+                prompt,
+                prompt_is_expr,
+                prompt_span,
+                has_dynamic_prompt_branch,
+            },
+            InspectorField::ChoicePrompt,
+            PropertyEdit::Text(v),
+        ) => {
+            if *has_dynamic_prompt_branch && prompt_span.is_none() {
+                return ApplyOutcome::ValidationOnly;
+            }
+            if *prompt_is_expr {
+                if !v.trim().is_empty()
+                    && let Err(val_err) = validate_hks_expr_draft(v)
+                {
+                    state.invalid_drafts.insert(key, (v.clone(), val_err));
+                    return ApplyOutcome::ValidationOnly;
+                }
+                state.invalid_drafts.remove(&key);
+                if v.trim().is_empty() {
+                    *prompt_is_expr = false;
+                }
+            }
             if *prompt != *v {
                 *prompt = v.clone();
                 changed = true;
