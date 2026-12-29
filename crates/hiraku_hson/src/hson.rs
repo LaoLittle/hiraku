@@ -83,6 +83,52 @@ pub(crate) fn format_hson_float(value: f64) -> String {
     text
 }
 
+pub(crate) fn escaped_double_quoted_len(value: &str) -> usize {
+    let mut len = 2usize; // surrounding quotes
+    for ch in value.chars() {
+        len = len.saturating_add(match ch {
+            '"' | '\\' | '\n' | '\r' | '\t' => 2,
+            other => other.len_utf8(),
+        });
+    }
+    len
+}
+
+pub(crate) fn escaped_single_quoted_len(value: &str) -> usize {
+    let mut len = 2usize; // surrounding quotes
+    for ch in value.chars() {
+        len = len.saturating_add(match ch {
+            '\'' | '\\' | '\n' | '\r' | '\t' => 2,
+            other => other.len_utf8(),
+        });
+    }
+    len
+}
+
+pub(crate) fn drop_hson_value_iteratively(root: HsonValue) {
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        match node {
+            HsonValue::Array(items) | HsonValue::Enum { payload: items, .. } => {
+                stack.extend(items);
+            }
+            HsonValue::Map(map) => {
+                stack.extend(map.into_values());
+            }
+            _ => {}
+        }
+    }
+}
+
+pub(crate) struct IterativeHsonDrop(pub(crate) HsonValue);
+
+impl Drop for IterativeHsonDrop {
+    fn drop(&mut self) {
+        let root = std::mem::replace(&mut self.0, HsonValue::Null);
+        drop_hson_value_iteratively(root);
+    }
+}
+
 pub(crate) fn is_valid_enum_qualifier(ident: &str) -> bool {
     is_identifier(ident) && !parser::is_hks_keyword(ident)
 }
@@ -107,6 +153,12 @@ pub enum HsonValue {
 }
 
 impl HsonValue {
+    /// Destroy this value iteratively so arbitrarily deep caller-constructed trees
+    /// cannot overflow the call stack during drop (R2-P1-05).
+    pub fn drop_iteratively(self) {
+        drop_hson_value_iteratively(self);
+    }
+
     /// Construct an unqualified unit enum literal (e.g. `.srgb`).
     pub fn unit_enum(variant: impl Into<String>) -> Self {
         Self::Enum {
@@ -526,8 +578,9 @@ pub(crate) fn to_value_bounded<T: Serialize + ?Sized>(
     serialization::serialize(value, max_bytes, max_depth, max_values)
 }
 
-pub fn from_value<T: DeserializeOwned>(mut value: HsonValue) -> Result<T, HsonError> {
-    T::deserialize(&mut value)
+pub fn from_value<T: DeserializeOwned>(value: HsonValue) -> Result<T, HsonError> {
+    let mut guard = IterativeHsonDrop(value);
+    T::deserialize(&mut guard.0)
 }
 
 pub fn to_string<T: Serialize + ?Sized>(value: &T) -> Result<String, HsonError> {
@@ -536,38 +589,83 @@ pub fn to_string<T: Serialize + ?Sized>(value: &T) -> Result<String, HsonError> 
 
 /// Format an [`HsonValue`] directly into canonical HSON text (preserving [`HsonValue::Enum`] literals).
 pub fn format_value(value: &HsonValue) -> Result<String, HsonError> {
-    let mut output = String::new();
-    let mut budget = FormatBudget {
-        max_depth: crate::limits::serialization_depth_limit(),
-        values_left: crate::limits::MAX_GRAPH_VALUES,
+    let mut writer = CheckedHsonWriter {
+        output: String::new(),
+        max_depth: crate::limits::MAX_SYNTAX_DEPTH,
+        tokens_left: crate::limits::MAX_SYNTAX_NODES,
         max_bytes: crate::limits::MAX_SOURCE_BYTES,
     };
-    write_value(value, &mut output, 0, 0, &mut budget)?;
-    output.push('\n');
-    if output.len() > budget.max_bytes {
-        return Err(HsonError::new("document exceeds byte budget"));
-    }
-    Ok(output)
+    write_value(value, &mut writer, 0, 0)?;
+    writer.push_char('\n')?;
+    Ok(writer.output)
 }
 
-struct FormatBudget {
+struct CheckedHsonWriter {
+    output: String,
     max_depth: usize,
-    values_left: usize,
+    tokens_left: usize,
     max_bytes: usize,
 }
 
-impl FormatBudget {
-    fn visit(&mut self, nest_depth: usize, current_bytes: usize) -> Result<(), HsonError> {
-        if nest_depth > self.max_depth {
+impl CheckedHsonWriter {
+    fn check_depth(&self, nest_depth: usize) -> Result<(), HsonError> {
+        if nest_depth >= self.max_depth {
             return Err(HsonError::new("nesting exceeds depth budget"));
         }
-        if self.values_left == 0 {
-            return Err(HsonError::new("document exceeds value budget"));
-        }
-        self.values_left -= 1;
-        if current_bytes > self.max_bytes {
+        Ok(())
+    }
+
+    fn charge_tokens(&mut self, count: usize) -> Result<(), HsonError> {
+        self.tokens_left = self
+            .tokens_left
+            .checked_sub(count)
+            .ok_or_else(|| HsonError::new("syntax work budget exceeded"))?;
+        Ok(())
+    }
+
+    fn ensure_bytes(&self, additional: usize) -> Result<(), HsonError> {
+        if additional > self.max_bytes.saturating_sub(self.output.len()) {
             return Err(HsonError::new("document exceeds byte budget"));
         }
+        Ok(())
+    }
+
+    fn push_str(&mut self, s: &str) -> Result<(), HsonError> {
+        self.ensure_bytes(s.len())?;
+        self.output.push_str(s);
+        Ok(())
+    }
+
+    fn push_char(&mut self, ch: char) -> Result<(), HsonError> {
+        self.ensure_bytes(ch.len_utf8())?;
+        self.output.push(ch);
+        Ok(())
+    }
+
+    fn push_indent(&mut self, indent_depth: usize) -> Result<(), HsonError> {
+        let bytes = indent_depth
+            .checked_mul(4)
+            .ok_or_else(|| HsonError::new("document exceeds byte budget"))?;
+        self.ensure_bytes(bytes)?;
+        self.output.extend(std::iter::repeat_n("    ", indent_depth));
+        Ok(())
+    }
+
+    fn write_string(&mut self, value: &str) -> Result<(), HsonError> {
+        let encoded_len = escaped_double_quoted_len(value);
+        self.ensure_bytes(encoded_len)?;
+        self.output.push('"');
+        for character in value.chars() {
+            match character {
+                '"' => self.output.push_str("\\\""),
+                '\\' => self.output.push_str("\\\\"),
+                '\n' => self.output.push_str("\\n"),
+                '\r' => self.output.push_str("\\r"),
+                '\t' => self.output.push_str("\\t"),
+                other => self.output.push(other),
+            }
+        }
+        self.output.push('"');
         Ok(())
     }
 }
@@ -576,100 +674,126 @@ pub fn to_vec<T: Serialize + ?Sized>(value: &T) -> Result<Vec<u8>, HsonError> {
     Ok(to_string(value)?.into_bytes())
 }
 
-fn write_string(value: &str, output: &mut String) {
-    output.push('"');
-    for character in value.chars() {
-        match character {
-            '"' => output.push_str("\\\""),
-            '\\' => output.push_str("\\\\"),
-            '\n' => output.push_str("\\n"),
-            '\r' => output.push_str("\\r"),
-            '\t' => output.push_str("\\t"),
-            other => output.push(other),
-        }
-    }
-    output.push('"');
-}
-
 fn write_value(
     value: &HsonValue,
-    output: &mut String,
+    writer: &mut CheckedHsonWriter,
     indent_depth: usize,
     nest_depth: usize,
-    budget: &mut FormatBudget,
 ) -> Result<(), HsonError> {
-    budget.visit(nest_depth, output.len())?;
+    writer.check_depth(nest_depth)?;
     match value {
-        HsonValue::Null => output.push_str("null"),
-        HsonValue::Bool(value) => output.push_str(if *value { "true" } else { "false" }),
-        HsonValue::Integer(value) => output.push_str(&value.to_string()),
-        HsonValue::Unsigned(value) => output.push_str(&value.to_string()),
+        HsonValue::Null => {
+            writer.charge_tokens(1)?;
+            writer.push_str("null")?;
+        }
+        HsonValue::Bool(value) => {
+            writer.charge_tokens(1)?;
+            writer.push_str(if *value { "true" } else { "false" })?;
+        }
+        HsonValue::Integer(value) => {
+            writer.charge_tokens(if *value < 0 { 2 } else { 1 })?;
+            let text = value.to_string();
+            writer.push_str(&text)?;
+        }
+        HsonValue::Unsigned(value) => {
+            writer.charge_tokens(1)?;
+            let text = value.to_string();
+            writer.push_str(&text)?;
+        }
         HsonValue::Float(value) if value.is_finite() => {
-            output.push_str(&format_hson_float(*value));
+            let text = format_hson_float(*value);
+            writer.charge_tokens(if text.starts_with('-') { 2 } else { 1 })?;
+            writer.push_str(&text)?;
         }
         HsonValue::Float(_) => return Err(HsonError::new("HSON numbers must be finite")),
-        HsonValue::String(value) => write_string(value, output),
+        HsonValue::String(value) => {
+            writer.charge_tokens(1)?;
+            writer.write_string(value)?;
+        }
         HsonValue::Enum {
             type_name,
             variant,
             payload,
         } => {
+            let mut base_tokens = 2usize; // `.` + variant
             if let Some(ty) = type_name {
                 if !is_valid_enum_qualifier(ty) {
                     return Err(HsonError::new(
                         "HSON enum type name must be a valid non-reserved identifier",
                     ));
                 }
-                output.push_str(ty);
+                base_tokens += 1;
             }
             if !is_identifier(variant) {
                 return Err(HsonError::new("HSON enum variant must be a valid identifier"));
             }
-            output.push('.');
-            output.push_str(variant);
             if !payload.is_empty() {
-                output.push('(');
+                // `(` + `)` + (payload.len() - 1) commas
+                base_tokens = base_tokens
+                    .checked_add(2)
+                    .and_then(|n| n.checked_add(payload.len().saturating_sub(1)))
+                    .ok_or_else(|| HsonError::new("syntax work budget exceeded"))?;
+            }
+            writer.charge_tokens(base_tokens)?;
+            if let Some(ty) = type_name {
+                writer.push_str(ty)?;
+            }
+            writer.push_char('.')?;
+            writer.push_str(variant)?;
+            if !payload.is_empty() {
+                writer.push_char('(')?;
                 for (index, item) in payload.iter().enumerate() {
                     if index > 0 {
-                        output.push_str(", ");
+                        writer.push_str(", ")?;
                     }
-                    write_value(item, output, indent_depth, nest_depth + 1, budget)?;
+                    write_value(item, writer, indent_depth, nest_depth + 1)?;
                 }
-                output.push(')');
+                writer.push_char(')')?;
             }
         }
         HsonValue::Array(values) => {
-            output.push('[');
+            // `[` + `]` + (values.len() - 1) commas
+            let container_tokens = 2usize
+                .checked_add(values.len().saturating_sub(1))
+                .ok_or_else(|| HsonError::new("syntax work budget exceeded"))?;
+            writer.charge_tokens(container_tokens)?;
+            writer.push_char('[')?;
             for (index, value) in values.iter().enumerate() {
                 if index > 0 {
-                    output.push_str(", ");
+                    writer.push_str(", ")?;
                 }
-                write_value(value, output, indent_depth, nest_depth + 1, budget)?;
+                write_value(value, writer, indent_depth, nest_depth + 1)?;
             }
-            output.push(']');
+            writer.push_char(']')?;
         }
         HsonValue::Map(values) => {
-            output.push_str(".{");
+            // `.` + `{` + `}` + 3 tokens per entry (key, `:`, `,`)
+            let per_entry = values
+                .len()
+                .checked_mul(3)
+                .ok_or_else(|| HsonError::new("syntax work budget exceeded"))?;
+            let container_tokens = 3usize
+                .checked_add(per_entry)
+                .ok_or_else(|| HsonError::new("syntax work budget exceeded"))?;
+            writer.charge_tokens(container_tokens)?;
+            writer.push_str(".{")?;
             if !values.is_empty() {
-                output.push('\n');
+                writer.push_char('\n')?;
                 for (key, value) in values {
-                    output.extend(std::iter::repeat_n("    ", indent_depth + 1));
+                    writer.push_indent(indent_depth + 1)?;
                     if is_identifier(key) {
-                        output.push_str(key);
+                        writer.push_str(key)?;
                     } else {
-                        write_string(key, output);
+                        writer.write_string(key)?;
                     }
-                    output.push_str(": ");
-                    write_value(value, output, indent_depth + 1, nest_depth + 1, budget)?;
-                    output.push_str(",\n");
+                    writer.push_str(": ")?;
+                    write_value(value, writer, indent_depth + 1, nest_depth + 1)?;
+                    writer.push_str(",\n")?;
                 }
-                output.extend(std::iter::repeat_n("    ", indent_depth));
+                writer.push_indent(indent_depth)?;
             }
-            output.push('}');
+            writer.push_char('}')?;
         }
-    }
-    if output.len() > budget.max_bytes {
-        return Err(HsonError::new("document exceeds byte budget"));
     }
     Ok(())
 }
@@ -768,10 +892,10 @@ impl<'de> de::Deserializer<'de> for &mut HsonValue {
         name: &'static str,
         visitor: V,
     ) -> Result<V::Value, Self::Error> {
-        let _depth = deserialization_budget::enter()?;
         if name == HSON_VALUE_TOKEN {
             visitor.visit_newtype_struct(NativeHsonValueDeserializer(self))
         } else {
+            let _depth = deserialization_budget::enter()?;
             visitor.visit_newtype_struct(self)
         }
     }
@@ -1008,6 +1132,52 @@ impl<'de> de::Deserializer<'de> for MapKeyDeserializer<'_> {
     fn deserialize_string<V: Visitor<'de>>(self, v: V) -> Result<V::Value, Self::Error> {
         v.visit_str(self.0)
     }
+    fn deserialize_bool<V: Visitor<'de>>(self, v: V) -> Result<V::Value, Self::Error> {
+        match self.0 {
+            "true" => v.visit_bool(true),
+            "false" => v.visit_bool(false),
+            _ => Err(HsonError::new(format!(
+                "invalid boolean map key `{}`",
+                self.0
+            ))),
+        }
+    }
+    fn deserialize_i8<V: Visitor<'de>>(self, v: V) -> Result<V::Value, Self::Error> {
+        self.0
+            .parse()
+            .map_err(|error: std::num::ParseIntError| HsonError::new(error.to_string()))
+            .and_then(|n| v.visit_i8(n))
+    }
+    fn deserialize_i16<V: Visitor<'de>>(self, v: V) -> Result<V::Value, Self::Error> {
+        self.0
+            .parse()
+            .map_err(|error: std::num::ParseIntError| HsonError::new(error.to_string()))
+            .and_then(|n| v.visit_i16(n))
+    }
+    fn deserialize_i32<V: Visitor<'de>>(self, v: V) -> Result<V::Value, Self::Error> {
+        self.0
+            .parse()
+            .map_err(|error: std::num::ParseIntError| HsonError::new(error.to_string()))
+            .and_then(|n| v.visit_i32(n))
+    }
+    fn deserialize_i64<V: Visitor<'de>>(self, v: V) -> Result<V::Value, Self::Error> {
+        self.0
+            .parse()
+            .map_err(|error: std::num::ParseIntError| HsonError::new(error.to_string()))
+            .and_then(|n| v.visit_i64(n))
+    }
+    fn deserialize_u8<V: Visitor<'de>>(self, v: V) -> Result<V::Value, Self::Error> {
+        self.0
+            .parse()
+            .map_err(|error: std::num::ParseIntError| HsonError::new(error.to_string()))
+            .and_then(|n| v.visit_u8(n))
+    }
+    fn deserialize_u16<V: Visitor<'de>>(self, v: V) -> Result<V::Value, Self::Error> {
+        self.0
+            .parse()
+            .map_err(|error: std::num::ParseIntError| HsonError::new(error.to_string()))
+            .and_then(|n| v.visit_u16(n))
+    }
     fn deserialize_u32<V: Visitor<'de>>(self, v: V) -> Result<V::Value, Self::Error> {
         self.0
             .parse()
@@ -1020,11 +1190,21 @@ impl<'de> de::Deserializer<'de> for MapKeyDeserializer<'_> {
             .map_err(|error: std::num::ParseIntError| HsonError::new(error.to_string()))
             .and_then(|n| v.visit_u64(n))
     }
-    fn deserialize_i64<V: Visitor<'de>>(self, v: V) -> Result<V::Value, Self::Error> {
-        self.0
-            .parse()
-            .map_err(|error: std::num::ParseIntError| HsonError::new(error.to_string()))
-            .and_then(|n| v.visit_i64(n))
+    fn deserialize_char<V: Visitor<'de>>(self, v: V) -> Result<V::Value, Self::Error> {
+        let mut chars = self.0.chars();
+        if let (Some(ch), None) = (chars.next(), chars.next()) {
+            v.visit_char(ch)
+        } else {
+            Err(HsonError::new("expected one-character string map key"))
+        }
+    }
+    fn deserialize_enum<V: Visitor<'de>>(
+        self,
+        _name: &'static str,
+        _variants: &'static [&'static str],
+        v: V,
+    ) -> Result<V::Value, Self::Error> {
+        v.visit_enum(self.0.into_deserializer())
     }
     fn deserialize_newtype_struct<V: Visitor<'de>>(
         self,
@@ -1033,7 +1213,7 @@ impl<'de> de::Deserializer<'de> for MapKeyDeserializer<'_> {
     ) -> Result<V::Value, Self::Error> {
         v.visit_newtype_struct(self)
     }
-    serde::forward_to_deserialize_any! {bool i8 i16 i32 u8 u16 f32 f64 char bytes byte_buf option unit unit_struct seq tuple tuple_struct map struct enum ignored_any}
+    serde::forward_to_deserialize_any! {f32 f64 bytes byte_buf option unit unit_struct seq tuple tuple_struct map struct ignored_any}
 }
 
 struct SingleEntryHsonMapAccess<'a> {
@@ -1103,9 +1283,46 @@ impl<'de> de::Deserializer<'de> for HsonVecDeserializer<'_> {
         let _depth = deserialization_budget::enter()?;
         visitor.visit_seq(&mut HsonSeqAccess(self.0.iter_mut()))
     }
+    fn deserialize_newtype_struct<V: Visitor<'de>>(
+        self,
+        _name: &'static str,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        let _depth = deserialization_budget::enter()?;
+        visitor.visit_newtype_struct(self)
+    }
+    fn deserialize_tuple<V: Visitor<'de>>(
+        self,
+        len: usize,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        let _depth = deserialization_budget::enter()?;
+        if self.0.len() != len {
+            return Err(HsonError::new(format!(
+                "expected tuple of length {len}, found {}",
+                self.0.len()
+            )));
+        }
+        let mut access = HsonSeqAccess(self.0.iter_mut());
+        let out = visitor.visit_seq(&mut access)?;
+        if access.0.len() != 0 {
+            return Err(HsonError::new(format!(
+                "expected tuple of length {len}, found surplus elements"
+            )));
+        }
+        Ok(out)
+    }
+    fn deserialize_tuple_struct<V: Visitor<'de>>(
+        self,
+        _name: &'static str,
+        len: usize,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        self.deserialize_tuple(len, visitor)
+    }
     serde::forward_to_deserialize_any! {
         bool i8 i16 i32 i64 u8 u16 u32 u64 f32 f64 char str string bytes byte_buf
-        option unit unit_struct newtype_struct seq tuple tuple_struct map struct
+        option unit unit_struct seq map struct
         enum identifier ignored_any
     }
 }
@@ -1360,20 +1577,61 @@ impl<'de> SeqAccess<'de> for NativeHsonEnumTupleAccess<'_> {
         let step = self.step;
         self.step += 1;
         match step {
-            0 => {
-                let mut val = match self.type_name.take() {
-                    Some(ty) => HsonValue::String(ty),
-                    None => HsonValue::Null,
-                };
-                seed.deserialize(&mut val).map(Some)
-            }
-            1 => {
-                let mut val = HsonValue::String(std::mem::take(self.variant));
-                seed.deserialize(&mut val).map(Some)
-            }
-            2 => seed.deserialize(HsonVecDeserializer(self.payload)).map(Some),
+            0 => seed
+                .deserialize(NativeOptStringDeserializer(self.type_name.take()))
+                .map(Some),
+            1 => seed
+                .deserialize(std::mem::take(self.variant).into_deserializer())
+                .map(Some),
+            2 => seed
+                .deserialize(NativeHsonPayloadSeqDeserializer(self.payload))
+                .map(Some),
             _ => Ok(None),
         }
+    }
+}
+
+struct NativeOptStringDeserializer(Option<String>);
+
+impl<'de> de::Deserializer<'de> for NativeOptStringDeserializer {
+    type Error = HsonError;
+
+    fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        match self.0 {
+            Some(s) => visitor.visit_string(s),
+            None => visitor.visit_none(),
+        }
+    }
+
+    fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        match self.0 {
+            Some(s) => visitor.visit_some(s.into_deserializer()),
+            None => visitor.visit_none(),
+        }
+    }
+
+    serde::forward_to_deserialize_any! {
+        bool i8 i16 i32 i64 u8 u16 u32 u64 f32 f64 char str string bytes byte_buf
+        unit unit_struct newtype_struct seq tuple tuple_struct map struct enum
+        identifier ignored_any
+    }
+}
+
+/// Visits `HsonValue::Enum::payload` without a duplicate depth charge (the enclosing
+/// `NativeHsonValueDeserializer` already entered one scope for the enum).
+struct NativeHsonPayloadSeqDeserializer<'a>(&'a mut Vec<HsonValue>);
+
+impl<'de> de::Deserializer<'de> for NativeHsonPayloadSeqDeserializer<'_> {
+    type Error = HsonError;
+
+    fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        visitor.visit_seq(&mut HsonSeqAccess(self.0.iter_mut()))
+    }
+
+    serde::forward_to_deserialize_any! {
+        bool i8 i16 i32 i64 u8 u16 u32 u64 f32 f64 char str string bytes byte_buf
+        option unit unit_struct newtype_struct seq tuple tuple_struct map struct
+        enum identifier ignored_any
     }
 }
 
@@ -1960,5 +2218,191 @@ mod tests {
             list_err.first_span(),
             Some(Span::new_with_end(item_start, item_start + 2))
         );
+    }
+
+    #[test]
+    fn regression_r2_p0_02_negative_integer_below_i64_min_is_rejected() {
+        for bad in [
+            "-9223372036854775809",
+            "-9223372036854775810",
+            "-18446744073709551615",
+            "-9_223_372_036_854_775_809",
+        ] {
+            assert!(parse(bad).is_err(), "parse must reject {bad}");
+            assert!(parse_spanned(bad).is_err(), "parse_spanned must reject {bad}");
+            assert!(from_str::<i64>(bad).is_err(), "from_str::<i64> must reject {bad}");
+            assert!(from_str::<f64>(bad).is_err(), "from_str::<f64> must reject {bad}");
+        }
+        assert_eq!(from_str::<i64>("-9223372036854775808").unwrap(), i64::MIN);
+        assert_eq!(
+            from_str::<i64>("-9_223_372_036_854_775_808").unwrap(),
+            i64::MIN
+        );
+        // Explicit floating-point literal still parses as float.
+        assert!(matches!(parse("-9223372036854775809.0").unwrap(), HsonValue::Float(_)));
+    }
+
+    #[test]
+    fn regression_r2_p1_06_format_value_depth_and_token_parity_with_parser() {
+        let mut ok_depth = HsonValue::Null;
+        for _ in 0..127 {
+            ok_depth = HsonValue::Array(vec![ok_depth]);
+        }
+        let text = format_value(&ok_depth).expect("127 nested arrays must format");
+        assert_eq!(parse(&text).expect("127 nested arrays must reparse"), ok_depth);
+
+        let over_depth = HsonValue::Array(vec![ok_depth]);
+        assert!(
+            format_value(&over_depth).is_err(),
+            "128 nested arrays must be rejected to match parser"
+        );
+
+        let over_tokens = HsonValue::Array(vec![HsonValue::Null; 140_000]);
+        assert!(
+            format_value(&over_tokens).is_err(),
+            "140k elements exceed MAX_SYNTAX_NODES once commas are included"
+        );
+
+        let over_escaped = HsonValue::String("\\".repeat(9 * 1024 * 1024));
+        assert!(
+            format_value(&over_escaped).is_err(),
+            "escaped string exceeding MAX_SOURCE_BYTES must fail before writing"
+        );
+    }
+
+    #[test]
+    fn regression_r2_p1_08_native_enum_serde_budget_and_depth_parity() {
+        let unit = HsonValue::unit_enum("v");
+        let limits = crate::bhson::Limits {
+            max_bytes: 128,
+            max_depth: 0,
+            max_values: 1,
+        };
+        assert!(crate::bhson::encode_with_limits(&unit, limits).is_ok());
+        assert!(crate::bhson::to_vec_with_limits(&unit, limits).is_ok());
+
+        let qual = HsonValue::qualified_enum(
+            "Pos",
+            "rel",
+            vec![HsonValue::Integer(1), HsonValue::Integer(2)],
+        );
+        let exact_limits = crate::bhson::Limits {
+            max_bytes: 256,
+            max_depth: 1,
+            max_values: 3,
+        };
+        assert!(crate::bhson::encode_with_limits(&qual, exact_limits).is_ok());
+        assert!(crate::bhson::to_vec_with_limits(&qual, exact_limits).is_ok());
+        assert!(
+            crate::bhson::to_vec_with_limits(
+                &qual,
+                crate::bhson::Limits {
+                    max_depth: 0,
+                    ..exact_limits
+                }
+            )
+            .is_err()
+        );
+        assert!(
+            crate::bhson::to_vec_with_limits(
+                &qual,
+                crate::bhson::Limits {
+                    max_values: 2,
+                    ..exact_limits
+                }
+            )
+            .is_err()
+        );
+
+        let deep_array = format!("{}0{}", "[".repeat(100), "]".repeat(100));
+        let parsed_arr = parse(&deep_array).expect("parse 100-deep array");
+        assert_eq!(
+            from_str::<HsonValue>(&deep_array).expect("from_str 100-deep array"),
+            parsed_arr
+        );
+        let arr_bytes = crate::bhson::encode(&parsed_arr).unwrap();
+        assert_eq!(
+            crate::bhson::from_slice::<HsonValue>(&arr_bytes).expect("bhson from_slice 100-deep array"),
+            parsed_arr
+        );
+
+        let deep_enum = format!("{}0{}", ".a(".repeat(100), ")".repeat(100));
+        let parsed_enum = parse(&deep_enum).expect("parse 100-deep enum");
+        assert_eq!(
+            from_str::<HsonValue>(&deep_enum).expect("from_str 100-deep enum"),
+            parsed_enum
+        );
+        let enum_bytes = crate::bhson::encode(&parsed_enum).unwrap();
+        assert_eq!(
+            crate::bhson::from_slice::<HsonValue>(&enum_bytes).expect("bhson from_slice 100-deep enum"),
+            parsed_enum
+        );
+    }
+
+    #[test]
+    fn regression_r2_p1_09_newtype_tuple_enum_rejects_surplus_arguments() {
+        #[derive(serde::Deserialize, Debug, PartialEq)]
+        struct Pair(i32, i32);
+
+        #[derive(serde::Deserialize, Debug, PartialEq)]
+        struct Wrapper((i32, i32));
+
+        #[derive(serde::Deserialize, Debug, PartialEq)]
+        enum D {
+            Rel((i32, i32)),
+            Pair(Pair),
+            Wrap(Wrapper),
+        }
+
+        assert_eq!(from_str::<D>(".Rel(10, 20)").unwrap(), D::Rel((10, 20)));
+        assert!(from_str::<D>(".Rel(10, 20, 30)").is_err());
+        assert!(from_str::<D>(".Pair(10, 20, 30)").is_err());
+        assert!(from_str::<D>(".Wrap(10, 20, 30)").is_err());
+
+        let parsed = parse(".Rel(10, 20, 30)").unwrap();
+        assert!(from_value::<D>(parsed.clone()).is_err());
+        let bhson_bytes = crate::bhson::encode(&parsed).unwrap();
+        assert!(crate::bhson::from_slice::<D>(&bhson_bytes).is_err());
+
+        let parsed_wrap = parse(".Wrap(10, 20, 30)").unwrap();
+        assert!(from_value::<D>(parsed_wrap).is_err());
+    }
+
+    #[test]
+    fn regression_r2_p2_03_scalar_map_keys_roundtrip_symmetrically() {
+        use std::collections::BTreeMap;
+
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, serde::Deserialize)]
+        enum KeyEnum {
+            Alpha,
+            Beta,
+        }
+
+        fn assert_roundtrip<K>(map: BTreeMap<K, i32>)
+        where
+            K: Ord + Serialize + serde::de::DeserializeOwned + std::fmt::Debug,
+        {
+            let text = to_string(&map).expect("to_string");
+            assert_eq!(from_str::<BTreeMap<K, i32>>(&text).expect("from_str"), map);
+            let val = to_value(&map).expect("to_value");
+            assert_eq!(from_value::<BTreeMap<K, i32>>(val).expect("from_value"), map);
+            let bytes = crate::bhson::to_vec(&map).expect("bhson::to_vec");
+            assert_eq!(
+                crate::bhson::from_slice::<BTreeMap<K, i32>>(&bytes).expect("bhson::from_slice"),
+                map
+            );
+        }
+
+        assert_roundtrip(BTreeMap::from([(true, 1), (false, 2)]));
+        assert_roundtrip(BTreeMap::from([(-8_i8, 1), (8_i8, 2)]));
+        assert_roundtrip(BTreeMap::from([(-16_i16, 1), (16_i16, 2)]));
+        assert_roundtrip(BTreeMap::from([(-32_i32, 1), (32_i32, 2)]));
+        assert_roundtrip(BTreeMap::from([(-64_i64, 1), (64_i64, 2)]));
+        assert_roundtrip(BTreeMap::from([(1_u8, 1), (255_u8, 2)]));
+        assert_roundtrip(BTreeMap::from([(1_u16, 1), (65535_u16, 2)]));
+        assert_roundtrip(BTreeMap::from([(1_u32, 1), (2_u32, 2)]));
+        assert_roundtrip(BTreeMap::from([(1_u64, 1), (2_u64, 2)]));
+        assert_roundtrip(BTreeMap::from([('a', 1), ('漢', 2)]));
+        assert_roundtrip(BTreeMap::from([(KeyEnum::Alpha, 1), (KeyEnum::Beta, 2)]));
     }
 }

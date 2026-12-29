@@ -1381,3 +1381,232 @@ fn regression_p2_07_dimension_parse_accepts_digit_separators() {
     assert_eq!(DimensionValue::parse_hks("._5"), None);
     assert_eq!(DimensionValue::parse_hks("1e_"), None);
 }
+
+#[test]
+fn regression_r2_p1_12_dimension_constraints_propagate_into_collections_unions_and_structs() {
+    use hiraku_schema::{EnumVariantSchema, UnionMemberSchema};
+
+    // Exact reproducer: List of dimension_bounds with `.fit` in suggested_value.
+    let mut list_prop = PropertySchema::new(
+        "bounds",
+        ValueDomain::List {
+            item: Box::new(PropertySchema::dimension_bounds("item")),
+            min_len: None,
+            max_len: None,
+        },
+    );
+    list_prop.meta.suggested_value = Some(PropertyLiteral::List(vec![PropertyLiteral::dim_fit()]));
+    assert!(list_prop.validate().is_err());
+
+    // Valid numeric bounds element passes.
+    list_prop.meta.suggested_value =
+        Some(PropertyLiteral::List(vec![PropertyLiteral::dim_px(120.0)]));
+    assert!(list_prop.validate().is_ok());
+
+    // Disallowed `.fill` in List quick_picks is rejected.
+    list_prop.meta.quick_picks.push(QuickPickSpec {
+        label: "BadFill".into(),
+        value: PropertyLiteral::List(vec![PropertyLiteral::dim_fill()]),
+        badge: None,
+    });
+    assert!(list_prop.validate().is_err());
+    list_prop.meta.quick_picks.clear();
+
+    // Nested List<Optional<Dimension(bounds)>> allows Null and valid Px, rejects Fit.
+    let mut opt_list = PropertySchema::new(
+        "optBounds",
+        ValueDomain::List {
+            item: Box::new(PropertySchema::new(
+                "optItem",
+                ValueDomain::Optional(Box::new(PropertySchema::dimension_bounds("item"))),
+            )),
+            min_len: None,
+            max_len: None,
+        },
+    );
+    opt_list.meta.suggested_value = Some(PropertyLiteral::List(vec![
+        PropertyLiteral::Null,
+        PropertyLiteral::dim_fit(),
+    ]));
+    assert!(opt_list.validate().is_err());
+    opt_list.meta.suggested_value = Some(PropertyLiteral::List(vec![
+        PropertyLiteral::Null,
+        PropertyLiteral::dim_px(24.0),
+    ]));
+    assert!(opt_list.validate().is_ok());
+
+    // Map<_, Dimension(bounds)> rejects `.fit` and negative values in Record entries.
+    let mut map_prop = PropertySchema::new(
+        "namedBounds",
+        ValueDomain::Map {
+            key_subtype: PropertySubType::None,
+            value: Box::new(PropertySchema::dimension_bounds("bound")),
+        },
+    );
+    let mut bad_map = IndexMap::new();
+    bad_map.insert("min".to_string(), PropertyLiteral::dim_fit());
+    map_prop.meta.suggested_value = Some(PropertyLiteral::Record(bad_map));
+    assert!(map_prop.validate().is_err());
+
+    let mut good_map = IndexMap::new();
+    good_map.insert("min".to_string(), PropertyLiteral::dim_pct(50.0));
+    map_prop.meta.suggested_value = Some(PropertyLiteral::Record(good_map));
+    assert!(map_prop.validate().is_ok());
+
+    // StructFieldSchema default_const for a List<Dimension(bounds)> rejects `.fit`.
+    let bad_list_field = StructFieldSchema {
+        name: "sizes".into(),
+        property: PropertySchema::new(
+            "sizes",
+            ValueDomain::List {
+                item: Box::new(PropertySchema::dimension_bounds("item")),
+                min_len: None,
+                max_len: None,
+            },
+        ),
+        required: false,
+        default_const: Some(PropertyLiteral::List(vec![PropertyLiteral::dim_fit()])),
+    };
+    assert!(bad_list_field.validate().is_err());
+
+    // Union { String | Dimension(bounds) } rejects `.fit`, accepts String and valid Dimension.
+    let mut union_prop = PropertySchema::new(
+        "rule",
+        ValueDomain::Union {
+            members: vec![
+                UnionMemberSchema {
+                    member_id: "token".into(),
+                    label: "Token".into(),
+                    schema: PropertySchema::new("token", ValueDomain::String),
+                },
+                UnionMemberSchema {
+                    member_id: "bound".into(),
+                    label: "Bound".into(),
+                    schema: PropertySchema::dimension_bounds("bound"),
+                },
+            ],
+        },
+    );
+    union_prop.meta.suggested_value = Some(PropertyLiteral::dim_fit());
+    assert!(union_prop.validate().is_err());
+    union_prop.meta.suggested_value = Some(PropertyLiteral::dim_px(64.0));
+    assert!(union_prop.validate().is_ok());
+    union_prop.meta.suggested_value = Some(PropertyLiteral::string("auto"));
+    assert!(union_prop.validate().is_ok());
+
+    // Context-aware PluginSchemaBundle validation resolves StructSchema & EnumSchema payloads
+    // inside collection defaults, quick picks, and RecordExpand projections.
+    let box_layout = StructSchema {
+        id: StructSchemaRef::from("BoxLayout"),
+        public_name: "BoxLayout".into(),
+        domain: ScriptDomain::Ui,
+        module: None,
+        doc: None,
+        semantics: RecordSemantics::Complete,
+        empty_container_policy: EmptyContainerPolicy::Preserve,
+        fields: vec![StructFieldSchema {
+            name: "minWidth".into(),
+            property: PropertySchema::dimension_bounds("minWidth"),
+            required: false,
+            default_const: Some(PropertyLiteral::dim_px(100.0)),
+        }],
+    };
+    let rule_enum = EnumSchema {
+        id: EnumSchemaRef::from("LayoutRule"),
+        public_name: "LayoutRule".into(),
+        domain: ScriptDomain::Ui,
+        module: None,
+        doc: None,
+        variants: vec![EnumVariantSchema {
+            name: "minBound".into(),
+            label: "Min Bound".into(),
+            doc: None,
+            payload: vec![PropertySchema::dimension_bounds("min")],
+        }],
+    };
+
+    let mut bad_record = IndexMap::new();
+    bad_record.insert("minWidth".to_string(), PropertyLiteral::dim_fit());
+    let mut good_record = IndexMap::new();
+    good_record.insert("minWidth".to_string(), PropertyLiteral::dim_px(80.0));
+
+    let make_bundle = |list_default: PropertyLiteral, enum_seed: PropertyLiteral| {
+        let mut bundle = PluginSchemaBundle::new("test.r2_p1_12", "0.5.0");
+        bundle.structs.insert(box_layout.id.clone(), box_layout.clone());
+        bundle.enums.insert(rule_enum.id.clone(), rule_enum.clone());
+        let mut rule_prop =
+            PropertySchema::new("rule", ValueDomain::Enum(EnumSchemaRef::from("LayoutRule")));
+        rule_prop.meta.suggested_value = Some(enum_seed);
+        let holder = StructSchema {
+            id: StructSchemaRef::from("LayoutHolder"),
+            public_name: "LayoutHolder".into(),
+            domain: ScriptDomain::Ui,
+            module: None,
+            doc: None,
+            semantics: RecordSemantics::Complete,
+            empty_container_policy: EmptyContainerPolicy::Preserve,
+            fields: vec![
+                StructFieldSchema {
+                    name: "items".into(),
+                    property: PropertySchema::new(
+                        "items",
+                        ValueDomain::List {
+                            item: Box::new(PropertySchema::new(
+                                "item",
+                                ValueDomain::Struct(StructSchemaRef::from("BoxLayout")),
+                            )),
+                            min_len: None,
+                            max_len: None,
+                        },
+                    ),
+                    required: false,
+                    default_const: Some(list_default),
+                },
+                StructFieldSchema {
+                    name: "rule".into(),
+                    property: rule_prop,
+                    required: false,
+                    default_const: None,
+                },
+            ],
+        };
+        bundle.structs.insert(holder.id.clone(), holder);
+        bundle
+    };
+
+    let valid_enum_lit = PropertyLiteral::Enum {
+        type_name: Some("LayoutRule".into()),
+        variant: "minBound".into(),
+        payload: vec![PropertyLiteral::dim_px(32.0)],
+    };
+    let invalid_enum_lit = PropertyLiteral::Enum {
+        type_name: Some("LayoutRule".into()),
+        variant: "minBound".into(),
+        payload: vec![PropertyLiteral::dim_fit()],
+    };
+
+    assert!(
+        make_bundle(
+            PropertyLiteral::List(vec![PropertyLiteral::Record(bad_record.clone())]),
+            valid_enum_lit.clone(),
+        )
+        .validate()
+        .is_err()
+    );
+    assert!(
+        make_bundle(
+            PropertyLiteral::List(vec![PropertyLiteral::Record(good_record.clone())]),
+            invalid_enum_lit,
+        )
+        .validate()
+        .is_err()
+    );
+    assert!(
+        make_bundle(
+            PropertyLiteral::List(vec![PropertyLiteral::Record(good_record)]),
+            valid_enum_lit,
+        )
+        .validate()
+        .is_ok()
+    );
+}

@@ -8,7 +8,8 @@ use super::{
 };
 use crate::hson::{
     HsonError, HsonKeyStyle, HsonPathSegment, HsonSeqStyle, HsonStringStyle, HsonValue,
-    format_hson_float, is_valid_enum_qualifier,
+    IterativeHsonDrop, escaped_double_quoted_len, escaped_single_quoted_len, format_hson_float,
+    is_valid_enum_qualifier,
 };
 
 const MAX_INDENT_UNIT_BYTES: usize = 16;
@@ -16,32 +17,34 @@ const MAX_SYNTHETIC_INDENT_BYTES: usize = 64;
 
 struct BuildBudget {
     max_depth: usize,
-    values_left: usize,
+    tokens_left: usize,
     bytes_left: usize,
 }
 
 impl BuildBudget {
-    fn new() -> Self {
+    fn for_document(existing_tokens: usize, existing_bytes: usize) -> Self {
         Self {
-            max_depth: crate::limits::MAX_VALUE_DEPTH,
-            values_left: crate::limits::MAX_GRAPH_VALUES,
-            bytes_left: crate::limits::MAX_SOURCE_BYTES,
+            max_depth: crate::limits::MAX_SYNTAX_DEPTH,
+            tokens_left: crate::limits::MAX_SYNTAX_NODES.saturating_sub(existing_tokens),
+            bytes_left: crate::limits::MAX_SOURCE_BYTES.saturating_sub(existing_bytes),
         }
     }
 
-    fn charge_value(&mut self, depth: usize, bytes: usize) -> Result<(), PatchError> {
-        if depth > self.max_depth {
+    fn check_depth(&self, depth: usize) -> Result<(), PatchError> {
+        if depth >= self.max_depth {
             return Err(PatchError::InvalidValue(
                 "nesting exceeds depth budget".into(),
             ));
         }
-        if self.values_left == 0 {
-            return Err(PatchError::InvalidValue(
-                "document exceeds value budget".into(),
-            ));
-        }
-        self.values_left -= 1;
-        self.charge_bytes(bytes)
+        Ok(())
+    }
+
+    fn charge_tokens(&mut self, tokens: usize) -> Result<(), PatchError> {
+        self.tokens_left = self
+            .tokens_left
+            .checked_sub(tokens)
+            .ok_or_else(|| PatchError::InvalidValue("syntax work budget exceeded".into()))?;
+        Ok(())
     }
 
     fn charge_bytes(&mut self, bytes: usize) -> Result<(), PatchError> {
@@ -50,6 +53,160 @@ impl BuildBudget {
             .checked_sub(bytes)
             .ok_or_else(|| PatchError::InvalidValue("document exceeds byte budget".into()))?;
         Ok(())
+    }
+
+    fn charge_value(&mut self, depth: usize, tokens: usize, bytes: usize) -> Result<(), PatchError> {
+        self.check_depth(depth)?;
+        self.charge_tokens(tokens)?;
+        self.charge_bytes(bytes)
+    }
+
+    fn check_children(
+        &self,
+        count: usize,
+        child_depth: usize,
+        min_tokens_each: usize,
+        min_bytes_each: usize,
+    ) -> Result<(), PatchError> {
+        if count == 0 {
+            return Ok(());
+        }
+        self.check_depth(child_depth)?;
+        let min_tokens = count
+            .checked_mul(min_tokens_each)
+            .ok_or_else(|| PatchError::InvalidValue("syntax work budget exceeded".into()))?;
+        if min_tokens > self.tokens_left {
+            return Err(PatchError::InvalidValue(
+                "syntax work budget exceeded".into(),
+            ));
+        }
+        let min_bytes = count
+            .checked_mul(min_bytes_each)
+            .ok_or_else(|| PatchError::InvalidValue("document exceeds byte budget".into()))?;
+        if min_bytes > self.bytes_left {
+            return Err(PatchError::InvalidValue(
+                "document exceeds byte budget".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Pre-validates an entire [`HsonValue`] tree before mutating or cloning any CST subtree (R2-P1-10).
+fn prevalidate_hson_value(
+    value: &HsonValue,
+    depth: usize,
+    max_depth: usize,
+    tokens_left: &mut usize,
+    bytes_left: &mut usize,
+) -> Result<(), PatchError> {
+    if depth >= max_depth {
+        return Err(PatchError::InvalidValue(
+            "nesting exceeds depth budget".into(),
+        ));
+    }
+    let charge = |tokens: usize,
+                  bytes: usize,
+                  tokens_left: &mut usize,
+                  bytes_left: &mut usize|
+     -> Result<(), PatchError> {
+        *tokens_left = tokens_left
+            .checked_sub(tokens)
+            .ok_or_else(|| PatchError::InvalidValue("syntax work budget exceeded".into()))?;
+        *bytes_left = bytes_left
+            .checked_sub(bytes)
+            .ok_or_else(|| PatchError::InvalidValue("document exceeds byte budget".into()))?;
+        Ok(())
+    };
+    match value {
+        HsonValue::Null => charge(1, 4, tokens_left, bytes_left),
+        HsonValue::Bool(b) => charge(1, if *b { 4 } else { 5 }, tokens_left, bytes_left),
+        HsonValue::Integer(n) => {
+            if *n < 0 {
+                charge(2, n.unsigned_abs().to_string().len() + 1, tokens_left, bytes_left)
+            } else {
+                charge(1, n.to_string().len(), tokens_left, bytes_left)
+            }
+        }
+        HsonValue::Unsigned(n) => charge(1, n.to_string().len(), tokens_left, bytes_left),
+        HsonValue::Float(n) => {
+            if !n.is_finite() {
+                return Err(PatchError::InvalidValue(
+                    "HSON numbers must be finite".into(),
+                ));
+            }
+            let text = format_hson_float(*n);
+            charge(
+                if text.starts_with('-') { 2 } else { 1 },
+                text.len(),
+                tokens_left,
+                bytes_left,
+            )
+        }
+        HsonValue::String(s) => charge(1, escaped_double_quoted_len(s), tokens_left, bytes_left),
+        HsonValue::Enum {
+            type_name,
+            variant,
+            payload,
+        } => {
+            if let Some(ty) = type_name
+                && !is_valid_enum_qualifier(ty)
+            {
+                return Err(PatchError::InvalidValue(format!(
+                    "invalid or reserved enum type name `{ty}`"
+                )));
+            }
+            if !is_identifier(variant) {
+                return Err(PatchError::InvalidValue(format!(
+                    "invalid enum variant `{variant}`"
+                )));
+            }
+            let mut base_tokens = 2usize + usize::from(type_name.is_some());
+            let mut base_bytes = type_name.as_ref().map_or(0, String::len) + 1 + variant.len();
+            if !payload.is_empty() {
+                base_tokens = base_tokens
+                    .checked_add(2)
+                    .and_then(|n| n.checked_add(payload.len().saturating_sub(1)))
+                    .ok_or_else(|| PatchError::InvalidValue("syntax work budget exceeded".into()))?;
+                base_bytes = base_bytes
+                    .checked_add(2)
+                    .and_then(|n| n.checked_add(payload.len().saturating_sub(1)))
+                    .ok_or_else(|| PatchError::InvalidValue("document exceeds byte budget".into()))?;
+            }
+            charge(base_tokens, base_bytes, tokens_left, bytes_left)?;
+            for item in payload {
+                prevalidate_hson_value(item, depth + 1, max_depth, tokens_left, bytes_left)?;
+            }
+            Ok(())
+        }
+        HsonValue::Array(items) => {
+            let base_tokens = 2usize
+                .checked_add(items.len().saturating_sub(1))
+                .ok_or_else(|| PatchError::InvalidValue("syntax work budget exceeded".into()))?;
+            let base_bytes = 2usize
+                .checked_add(items.len().saturating_sub(1))
+                .ok_or_else(|| PatchError::InvalidValue("document exceeds byte budget".into()))?;
+            charge(base_tokens, base_bytes, tokens_left, bytes_left)?;
+            for item in items {
+                prevalidate_hson_value(item, depth + 1, max_depth, tokens_left, bytes_left)?;
+            }
+            Ok(())
+        }
+        HsonValue::Map(entries) => {
+            // `.` + `{` + `}` plus at least key + `:` per entry
+            let base_tokens = entries
+                .len()
+                .checked_mul(2)
+                .and_then(|n| n.checked_add(3))
+                .ok_or_else(|| PatchError::InvalidValue("syntax work budget exceeded".into()))?;
+            charge(base_tokens, 3, tokens_left, bytes_left)?;
+            for (k, v) in entries {
+                let key_bytes = formatted_key_len(k, None);
+                charge(0, key_bytes.saturating_add(2), tokens_left, bytes_left)?;
+                prevalidate_hson_value(v, depth + 1, max_depth, tokens_left, bytes_left)?;
+            }
+            Ok(())
+        }
     }
 }
 
@@ -211,6 +368,8 @@ impl HsonPatcher {
     /// - If the parent is a map and the final [`HsonPathSegment::Field`] does not exist yet,
     ///   inserts the new field cleanly into that map.
     pub fn set(&mut self, path: &[HsonPathSegment<'_>], value: HsonValue) -> Result<(), PatchError> {
+        let value_guard = IterativeHsonDrop(value);
+        let value = &value_guard.0;
         let Some((last, parent_path)) = path.split_last() else {
             return Err(PatchError::EmptyPath);
         };
@@ -219,7 +378,8 @@ impl HsonPatcher {
         let indent_unit = self.indent_unit.clone();
         let doc_multiline = self.document_multiline;
         let base_depth = parent_path.len() + 1;
-        let mut budget = BuildBudget::new();
+        let doc_tokens = self.doc.syntax_token_count();
+        let doc_bytes = self.doc.byte_len();
 
         let parent = resolve_value_mut(&mut self.doc.root, parent_path)?;
         match *last {
@@ -230,6 +390,17 @@ impl HsonPatcher {
                     ))
                 })?;
                 if let Some(entry) = map.get_mut(key) {
+                    let old_tokens = entry.value.syntax_token_count();
+                    let old_bytes = entry.value.byte_len();
+                    let kept_trivia_bytes =
+                        leading_trivia_bytes(entry.value.first_token())
+                            + trailing_trivia_bytes(entry.value.last_token());
+                    let mut budget = BuildBudget::for_document(
+                        doc_tokens.saturating_sub(old_tokens),
+                        doc_bytes
+                            .saturating_sub(old_bytes)
+                            .saturating_add(kept_trivia_bytes),
+                    );
                     let entry_indent = entry_line_indent(&entry.key)
                         .map(|s| clamp_synthetic_indent(&s).to_owned())
                         .unwrap_or_else(|| {
@@ -238,7 +409,7 @@ impl HsonPatcher {
                         });
                     replace_value_preserving_trivia(
                         &mut entry.value,
-                        &value,
+                        value,
                         &entry_indent,
                         &indent_unit,
                         nl,
@@ -246,10 +417,11 @@ impl HsonPatcher {
                         &mut budget,
                     )?;
                 } else {
+                    let mut budget = BuildBudget::for_document(doc_tokens, doc_bytes);
                     insert_map_entry(
                         map,
                         key,
-                        &value,
+                        value,
                         &parent_indent,
                         &indent_unit,
                         nl,
@@ -271,6 +443,17 @@ impl HsonPatcher {
                     .elements
                     .get_mut(index)
                     .ok_or(PatchError::IndexOutOfBounds { index, len })?;
+                let old_tokens = el.value.syntax_token_count();
+                let old_bytes = el.value.byte_len();
+                let kept_trivia_bytes =
+                    leading_trivia_bytes(el.value.first_token())
+                        + trailing_trivia_bytes(el.value.last_token());
+                let mut budget = BuildBudget::for_document(
+                    doc_tokens.saturating_sub(old_tokens),
+                    doc_bytes
+                        .saturating_sub(old_bytes)
+                        .saturating_add(kept_trivia_bytes),
+                );
                 let el_indent = entry_line_indent(el.value.first_token())
                     .map(|s| clamp_synthetic_indent(&s).to_owned())
                     .unwrap_or_else(|| {
@@ -278,7 +461,7 @@ impl HsonPatcher {
                     });
                 replace_value_preserving_trivia(
                     &mut el.value,
-                    &value,
+                    value,
                     &el_indent,
                     &indent_unit,
                     nl,
@@ -304,12 +487,17 @@ impl HsonPatcher {
         key: &str,
         value: HsonValue,
     ) -> Result<(), PatchError> {
+        let value_guard = IterativeHsonDrop(value);
+        let value = &value_guard.0;
         let parent_indent = self.compute_container_indent(parent_path);
         let nl = self.line_ending;
         let indent_unit = self.indent_unit.clone();
         let doc_multiline = self.document_multiline;
         let base_depth = parent_path.len() + 1;
-        let mut budget = BuildBudget::new();
+        let mut budget = BuildBudget::for_document(
+            self.doc.syntax_token_count(),
+            self.doc.byte_len(),
+        );
 
         let parent = resolve_value_mut(&mut self.doc.root, parent_path)?;
         let map = parent.as_map_mut().ok_or_else(|| {
@@ -321,7 +509,7 @@ impl HsonPatcher {
         insert_map_entry(
             map,
             key,
-            &value,
+            value,
             &parent_indent,
             &indent_unit,
             nl,
@@ -334,20 +522,33 @@ impl HsonPatcher {
     /// Ensure every map along `path` exists, creating empty `.{}` maps for missing keys.
     ///
     /// Supports traversing through existing lists/tuples when followed by an [`HsonPathSegment::Index`]
-    /// segment (P2-05), and enforces the HSON nesting depth limit (P0-04).
+    /// segment (P2-05), enforces the HSON nesting depth limit (P0-04), and executes atomically
+    /// without leaving partial containers behind on failure (R2-P1-10).
     pub fn ensure_map(&mut self, path: &[HsonPathSegment<'_>]) -> Result<(), PatchError> {
-        if path.len() >= crate::limits::MAX_VALUE_DEPTH {
+        if path.len() >= crate::limits::MAX_SYNTAX_DEPTH {
             return Err(PatchError::InvalidValue(
                 "nesting exceeds depth budget".into(),
             ));
         }
+
+        // Phase 1: Validate all existing segments and find the first missing key without mutating.
+        let mut first_missing: Option<usize> = None;
         for depth in 0..path.len() {
             let prefix = &path[..depth];
             let seg = path[depth];
             let next_expects_seq = matches!(path.get(depth + 1), Some(HsonPathSegment::Index(_)));
             match seg {
                 HsonPathSegment::Field(key) => {
-                    let existing = self.doc.lookup(&path[..=depth]);
+                    let parent = self
+                        .doc
+                        .lookup(prefix)
+                        .ok_or_else(|| PatchError::MissingContainer(key.to_owned()))?;
+                    let Some(map) = parent.as_map() else {
+                        return Err(PatchError::WrongContainerKind(format!(
+                            "cannot access field `{key}` on non-map value"
+                        )));
+                    };
+                    let existing = map.get(key).map(|entry| &entry.value);
                     if next_expects_seq {
                         match existing {
                             None => return Err(PatchError::MissingContainer(key.to_owned())),
@@ -361,7 +562,8 @@ impl HsonPatcher {
                     } else {
                         match existing {
                             None => {
-                                self.insert(prefix, key, HsonValue::Map(Default::default()))?;
+                                first_missing = Some(depth);
+                                break;
                             }
                             Some(val) if val.as_map().is_some() => {}
                             Some(_) => {
@@ -401,7 +603,41 @@ impl HsonPatcher {
                 }
             }
         }
-        Ok(())
+
+        let Some(start) = first_missing else {
+            return Ok(());
+        };
+
+        // Verify all remaining segments after `start` are map fields (no index can traverse a newly created empty map).
+        for depth in start..path.len() {
+            match path[depth] {
+                HsonPathSegment::Field(key) => {
+                    if matches!(path.get(depth + 1), Some(HsonPathSegment::Index(_))) {
+                        return Err(PatchError::MissingContainer(key.to_owned()));
+                    }
+                }
+                HsonPathSegment::Index(idx) => {
+                    return Err(PatchError::WrongContainerKind(format!(
+                        "expected sequence while traversing index `{idx}`"
+                    )));
+                }
+            }
+        }
+
+        // Phase 2: Build the nested empty-map chain and insert it in one atomic operation.
+        let HsonPathSegment::Field(first_key) = path[start] else {
+            unreachable!("first_missing is always a Field segment");
+        };
+        let mut nested = HsonValue::Map(Default::default());
+        for seg in path[start + 1..].iter().rev() {
+            let HsonPathSegment::Field(key) = *seg else {
+                unreachable!("validated all trailing segments are fields");
+            };
+            let mut m = crate::hson::HsonMap::new();
+            m.insert(key.to_owned(), nested);
+            nested = HsonValue::Map(m);
+        }
+        self.insert(&path[..start], first_key, nested)
     }
 
     /// Remove a field from a map or an element from a sequence at `path`.
@@ -451,6 +687,7 @@ impl HsonPatcher {
         old_key: &str,
         new_key: &str,
     ) -> Result<(), PatchError> {
+        let doc_bytes = self.doc.byte_len();
         let parent = resolve_value_mut(&mut self.doc.root, parent_path)?;
         let map = parent.as_map_mut().ok_or_else(|| {
             PatchError::WrongContainerKind(format!(
@@ -469,6 +706,15 @@ impl HsonPatcher {
         let entry = map
             .get_mut(old_key)
             .ok_or_else(|| PatchError::KeyNotFound(old_key.to_owned()))?;
+        let new_key_len = formatted_key_len(new_key, Some(entry.key_style));
+        let projected_bytes = doc_bytes
+            .saturating_sub(entry.key.text.len())
+            .saturating_add(new_key_len);
+        if projected_bytes > crate::limits::MAX_SOURCE_BYTES {
+            return Err(PatchError::InvalidValue(
+                "document exceeds byte budget".into(),
+            ));
+        }
         let (new_text, new_style, new_kind) = format_key_token(new_key, Some(entry.key_style));
         entry.key.text = new_text;
         entry.key.kind = new_kind;
@@ -547,6 +793,14 @@ fn resolve_value_mut<'a>(
     Ok(current)
 }
 
+fn leading_trivia_bytes(token: &CstToken) -> usize {
+    token.leading_trivia.iter().map(|p| p.text.len()).sum()
+}
+
+fn trailing_trivia_bytes(token: &CstToken) -> usize {
+    token.trailing_trivia.iter().map(|p| p.text.len()).sum()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn replace_value_preserving_trivia(
     target: &mut CstValue,
@@ -557,14 +811,96 @@ fn replace_value_preserving_trivia(
     depth: usize,
     budget: &mut BuildBudget,
 ) -> Result<(), PatchError> {
-    if depth > budget.max_depth {
-        return Err(PatchError::InvalidValue(
-            "nesting exceeds depth budget".into(),
-        ));
-    }
+    budget.check_depth(depth)?;
 
     // No-op on semantically identical replacements so internal comments and spellings survive (P1-11).
     if hson_values_exact_equal(&target.to_value(), new_value) {
+        return Ok(());
+    }
+
+    // Pre-validate the full replacement tree against validity, depth, token, and byte budgets
+    // before cloning or mutating any existing CST subtree (R2-P1-10).
+    let mut pre_tokens = budget.tokens_left;
+    let mut pre_bytes = budget.bytes_left;
+    prevalidate_hson_value(
+        new_value,
+        depth,
+        budget.max_depth,
+        &mut pre_tokens,
+        &mut pre_bytes,
+    )?;
+
+    // Stage composite in-place patching on a clone so any error rolls back atomically (R2-P1-10).
+    let is_composite_in_place = matches!(
+        (&*target, new_value),
+        (CstValue::List(seq) | CstValue::Tuple(seq), HsonValue::Array(items))
+            if seq.elements.len() == items.len()
+    ) || matches!(
+        (&*target, new_value),
+        (
+            CstValue::Enum(enum_node),
+            HsonValue::Enum {
+                type_name,
+                variant,
+                payload,
+            },
+        ) if enum_node.qualifier.as_ref().map(|t| t.text.as_str()) == type_name.as_deref()
+            && enum_node.variant.text == *variant
+            && enum_node
+                .payload
+                .as_ref()
+                .map_or(0, |seq| seq.elements.len())
+                == payload.len()
+    ) || matches!(
+        (&*target, new_value),
+        (CstValue::Map(map), HsonValue::Map(new_map))
+            if map.entries.len() == new_map.len()
+                && map
+                    .entries
+                    .iter()
+                    .map(|e| e.decoded_key.as_str())
+                    .eq(new_map.keys().map(String::as_str))
+    );
+
+    if is_composite_in_place {
+        let mut staged = target.clone();
+        replace_value_preserving_trivia_inner(
+            &mut staged,
+            new_value,
+            indent,
+            indent_unit,
+            nl,
+            depth,
+            budget,
+        )?;
+        *target = staged;
+        return Ok(());
+    }
+
+    replace_value_preserving_trivia_inner(target, new_value, indent, indent_unit, nl, depth, budget)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn replace_value_preserving_trivia_inner(
+    target: &mut CstValue,
+    new_value: &HsonValue,
+    indent: &str,
+    indent_unit: &str,
+    nl: &str,
+    depth: usize,
+    budget: &mut BuildBudget,
+) -> Result<(), PatchError> {
+    budget.check_depth(depth)?;
+
+    // No-op on semantically identical replacements so internal comments and spellings survive (P1-11).
+    if hson_values_exact_equal(&target.to_value(), new_value) {
+        budget.charge_tokens(target.syntax_token_count())?;
+        budget.charge_bytes(
+            target
+                .byte_len()
+                .saturating_sub(leading_trivia_bytes(target.first_token()))
+                .saturating_sub(trailing_trivia_bytes(target.last_token())),
+        )?;
         return Ok(());
     }
 
@@ -573,11 +909,28 @@ fn replace_value_preserving_trivia(
         (CstValue::List(seq) | CstValue::Tuple(seq), HsonValue::Array(items))
             if seq.elements.len() == items.len() =>
         {
+            // Charge container's own delimiters and commas (elements charge themselves).
+            let comma_count = seq.elements.iter().filter(|el| el.comma.is_some()).count();
+            let overhead_bytes = seq.open.text.len()
+                + trailing_trivia_bytes(&seq.open)
+                + leading_trivia_bytes(&seq.close)
+                + seq.close.text.len()
+                + seq
+                    .elements
+                    .iter()
+                    .map(|el| {
+                        leading_trivia_bytes(el.value.first_token())
+                            + trailing_trivia_bytes(el.value.last_token())
+                            + el.comma.as_ref().map_or(0, CstToken::byte_len)
+                    })
+                    .sum::<usize>();
+            budget.charge_tokens(2 + comma_count)?;
+            budget.charge_bytes(overhead_bytes)?;
             for (el, item) in seq.elements.iter_mut().zip(items.iter()) {
                 let el_indent = entry_line_indent(el.value.first_token())
                     .map(|s| clamp_synthetic_indent(&s).to_owned())
                     .unwrap_or_else(|| indent.to_owned());
-                replace_value_preserving_trivia(
+                replace_value_preserving_trivia_inner(
                     &mut el.value,
                     item,
                     &el_indent,
@@ -604,12 +957,43 @@ fn replace_value_preserving_trivia(
                 .map_or(0, |seq| seq.elements.len())
                 == payload.len() =>
         {
+            let mut overhead_tokens = 2 + usize::from(enum_node.qualifier.is_some());
+            let mut overhead_bytes = enum_node
+                .qualifier
+                .as_ref()
+                .map_or(0, |q| q.text.len() + trailing_trivia_bytes(q))
+                + if enum_node.qualifier.is_some() {
+                    enum_node.dot.byte_len()
+                } else {
+                    enum_node.dot.text.len() + trailing_trivia_bytes(&enum_node.dot)
+                }
+                + leading_trivia_bytes(&enum_node.variant)
+                + enum_node.variant.text.len();
+            if let Some(seq) = &enum_node.payload {
+                overhead_tokens +=
+                    2 + seq.elements.iter().filter(|el| el.comma.is_some()).count();
+                overhead_bytes += trailing_trivia_bytes(&enum_node.variant)
+                    + seq.open.byte_len()
+                    + leading_trivia_bytes(&seq.close)
+                    + seq.close.text.len()
+                    + seq
+                        .elements
+                        .iter()
+                        .map(|el| {
+                            leading_trivia_bytes(el.value.first_token())
+                                + trailing_trivia_bytes(el.value.last_token())
+                                + el.comma.as_ref().map_or(0, CstToken::byte_len)
+                        })
+                        .sum::<usize>();
+            }
+            budget.charge_tokens(overhead_tokens)?;
+            budget.charge_bytes(overhead_bytes)?;
             if let Some(seq) = &mut enum_node.payload {
                 for (el, item) in seq.elements.iter_mut().zip(payload.iter()) {
                     let el_indent = entry_line_indent(el.value.first_token())
                         .map(|s| clamp_synthetic_indent(&s).to_owned())
                         .unwrap_or_else(|| indent.to_owned());
-                    replace_value_preserving_trivia(
+                    replace_value_preserving_trivia_inner(
                         &mut el.value,
                         item,
                         &el_indent,
@@ -630,13 +1014,37 @@ fn replace_value_preserving_trivia(
                     .map(|e| e.decoded_key.as_str())
                     .eq(new_map.keys().map(String::as_str)) =>
         {
+            let overhead_tokens = 3
+                + map
+                    .entries
+                    .iter()
+                    .map(|e| 2 + usize::from(e.comma.is_some()))
+                    .sum::<usize>();
+            let overhead_bytes = map.dot.text.len()
+                + trailing_trivia_bytes(&map.dot)
+                + map.open_brace.byte_len()
+                + leading_trivia_bytes(&map.close_brace)
+                + map.close_brace.text.len()
+                + map
+                    .entries
+                    .iter()
+                    .map(|e| {
+                        e.key.byte_len()
+                            + e.colon.byte_len()
+                            + leading_trivia_bytes(e.value.first_token())
+                            + trailing_trivia_bytes(e.value.last_token())
+                            + e.comma.as_ref().map_or(0, CstToken::byte_len)
+                    })
+                    .sum::<usize>();
+            budget.charge_tokens(overhead_tokens)?;
+            budget.charge_bytes(overhead_bytes)?;
             for (entry, (_, item)) in map.entries.iter_mut().zip(new_map.iter()) {
                 let entry_indent = entry_line_indent(&entry.key)
                     .map(|s| clamp_synthetic_indent(&s).to_owned())
                     .unwrap_or_else(|| {
                         clamp_synthetic_indent(&format!("{indent}{indent_unit}")).to_owned()
                     });
-                replace_value_preserving_trivia(
+                replace_value_preserving_trivia_inner(
                     &mut entry.value,
                     item,
                     &entry_indent,
@@ -725,8 +1133,39 @@ fn insert_map_entry(
             clamp_synthetic_indent(&format!("{safe_parent_indent}{indent_unit}")).to_owned()
         });
 
+    let key_len = formatted_key_len(key, None);
+    // Account for key, `:`, optional separator comma on previous entry, and optional trailing comma.
+    let extra_tokens = if multiline {
+        let prev_comma = usize::from(
+            map.entries
+                .last()
+                .is_some_and(|e| e.comma.is_none() && (map.entries.len() == 1 || map.entries.iter().any(|x| x.comma.is_some()))),
+        );
+        let trailing_comma = usize::from(map.entries.is_empty() || map.entries.iter().any(|e| e.comma.is_some()));
+        2 + prev_comma + trailing_comma
+    } else {
+        let prev_comma = usize::from(map.entries.last().is_some_and(|e| e.comma.is_none()));
+        2 + prev_comma
+    };
+    let wrapper_bytes = if multiline {
+        let open_nl = usize::from(map.entries.is_empty() && !map.open_brace.ends_with_newline()) * nl.len();
+        let close_indent = if map.entries.is_empty() && map.close_brace.leading_trivia.is_empty() {
+            safe_parent_indent.len()
+        } else {
+            0
+        };
+        let prev_extra = if map.entries.is_empty() {
+            0
+        } else {
+            1 + nl.len()
+        };
+        open_nl + close_indent + prev_extra + entry_indent.len() + key_len + 3 + nl.len()
+    } else {
+        key_len + 6
+    };
+    budget.charge_tokens(extra_tokens)?;
+    budget.charge_bytes(wrapper_bytes)?;
     let (key_text, key_style, key_kind) = format_key_token(key, None);
-    budget.charge_bytes(key_text.len() + entry_indent.len() + 4)?;
     let mut key_tok = CstToken::synthetic(key_kind, key_text);
     let mut colon_tok = CstToken::synthetic(CstTokenKind::Colon, ":");
     colon_tok.trailing_trivia.push(TriviaPiece::whitespace(" "));
@@ -921,15 +1360,26 @@ fn remove_map_entry(map: &mut CstMap, key: &str) -> bool {
         } else if idx == map.entries.len()
             && let Some(new_last) = map.entries.last_mut()
         {
-            // Removed the last entry in an inline map: clean up the new last entry's separator comma.
+            // Removed the last entry in an inline map: clean up the new last entry's separator comma
+            // while preserving any comments attached before or after that comma (R2-P1-11).
             if let Some(comma) = new_last.comma.take() {
-                if comma.has_trailing_comment() {
+                let has_leading = comma.has_leading_comment();
+                let has_trailing = comma.has_trailing_comment();
+                if has_leading {
+                    new_last
+                        .value
+                        .last_token_mut()
+                        .trailing_trivia
+                        .extend(comma.leading_trivia);
+                }
+                if has_trailing {
                     new_last
                         .value
                         .last_token_mut()
                         .trailing_trivia
                         .extend(comma.trailing_trivia);
-                } else {
+                }
+                if !has_leading && !has_trailing {
                     new_last
                         .value
                         .last_token_mut()
@@ -944,14 +1394,7 @@ fn remove_map_entry(map: &mut CstMap, key: &str) -> bool {
 }
 
 fn remove_seq_element(seq: &mut CstSeq, index: usize) {
-    let was_multiline = seq.open.ends_with_newline()
-        || seq.elements.iter().any(|el| {
-            el.value
-                .first_token()
-                .leading_trivia
-                .iter()
-                .any(|p| p.kind == TriviaKind::Newline)
-        });
+    let was_multiline = seq.is_multiline();
     let removed = seq.elements.remove(index);
 
     let preserved_comments = extract_preceding_comments(removed.value.first_token().leading_trivia.clone());
@@ -992,13 +1435,23 @@ fn remove_seq_element(seq: &mut CstSeq, index: usize) {
         } else if index == seq.elements.len()
             && let Some(new_last) = seq.elements.last_mut()
             && let Some(comma) = new_last.comma.take()
-            && comma.has_trailing_comment()
         {
-            new_last
-                .value
-                .last_token_mut()
-                .trailing_trivia
-                .extend(comma.trailing_trivia);
+            let has_leading = comma.has_leading_comment();
+            let has_trailing = comma.has_trailing_comment();
+            if has_leading {
+                new_last
+                    .value
+                    .last_token_mut()
+                    .trailing_trivia
+                    .extend(comma.leading_trivia);
+            }
+            if has_trailing {
+                new_last
+                    .value
+                    .last_token_mut()
+                    .trailing_trivia
+                    .extend(comma.trailing_trivia);
+            }
         }
     }
 }
@@ -1065,6 +1518,15 @@ fn is_identifier(value: &str) -> bool {
     chars.next().is_some_and(|ch| {
         ch == '_' || unicode_xid::UnicodeXID::is_xid_start(ch)
     }) && chars.all(unicode_xid::UnicodeXID::is_xid_continue)
+}
+
+fn formatted_key_len(key: &str, preferred: Option<HsonKeyStyle>) -> usize {
+    match preferred {
+        Some(HsonKeyStyle::SingleQuoted) if !key.contains('\n') => escaped_single_quoted_len(key),
+        Some(HsonKeyStyle::DoubleQuoted) => escaped_double_quoted_len(key),
+        _ if is_identifier(key) => key.len(),
+        _ => escaped_double_quoted_len(key),
+    }
 }
 
 fn format_key_token(
@@ -1138,14 +1600,14 @@ fn build_cst_value(
 ) -> Result<CstValue, PatchError> {
     match value {
         HsonValue::Null => {
-            budget.charge_value(depth, 4)?;
+            budget.charge_value(depth, 1, 4)?;
             Ok(CstValue::Null(CstToken::synthetic(
                 CstTokenKind::Ident,
                 "null",
             )))
         }
         HsonValue::Bool(flag) => {
-            budget.charge_value(depth, if *flag { 4 } else { 5 })?;
+            budget.charge_value(depth, 1, if *flag { 4 } else { 5 })?;
             Ok(CstValue::Bool {
                 token: CstToken::synthetic(
                     CstTokenKind::Ident,
@@ -1157,7 +1619,7 @@ fn build_cst_value(
         HsonValue::Integer(n) => {
             if *n < 0 {
                 let abs_text = n.unsigned_abs().to_string();
-                budget.charge_value(depth, abs_text.len() + 1)?;
+                budget.charge_value(depth, 2, abs_text.len() + 1)?;
                 Ok(CstValue::Number {
                     minus: Some(CstToken::synthetic(CstTokenKind::Minus, "-")),
                     number: CstToken::synthetic(CstTokenKind::Number, abs_text),
@@ -1166,7 +1628,7 @@ fn build_cst_value(
                 })
             } else {
                 let text = n.to_string();
-                budget.charge_value(depth, text.len())?;
+                budget.charge_value(depth, 1, text.len())?;
                 Ok(CstValue::Number {
                     minus: None,
                     number: CstToken::synthetic(CstTokenKind::Number, text),
@@ -1177,7 +1639,7 @@ fn build_cst_value(
         }
         HsonValue::Unsigned(n) => {
             let text = n.to_string();
-            budget.charge_value(depth, text.len())?;
+            budget.charge_value(depth, 1, text.len())?;
             Ok(CstValue::Number {
                 minus: None,
                 number: CstToken::synthetic(CstTokenKind::Number, text),
@@ -1192,7 +1654,8 @@ fn build_cst_value(
                 ));
             }
             let text = format_hson_float(*n);
-            budget.charge_value(depth, text.len())?;
+            let tokens = if text.starts_with('-') { 2 } else { 1 };
+            budget.charge_value(depth, tokens, text.len())?;
             if let Some(rest) = text.strip_prefix('-') {
                 Ok(CstValue::Number {
                     minus: Some(CstToken::synthetic(CstTokenKind::Minus, "-")),
@@ -1210,12 +1673,19 @@ fn build_cst_value(
             }
         }
         HsonValue::String(s) => {
-            budget.charge_value(depth, s.len().saturating_add(2))?;
-            let (text, style) = match prefer_string_style {
-                Some(HsonStringStyle::SingleQuoted) if !s.contains('\n') => {
-                    (quote_single_string(s), HsonStringStyle::SingleQuoted)
-                }
-                _ => (quote_double_string(s), HsonStringStyle::DoubleQuoted),
+            let use_single =
+                matches!(prefer_string_style, Some(HsonStringStyle::SingleQuoted))
+                    && !s.contains('\n');
+            let escaped_len = if use_single {
+                escaped_single_quoted_len(s)
+            } else {
+                escaped_double_quoted_len(s)
+            };
+            budget.charge_value(depth, 1, escaped_len)?;
+            let (text, style) = if use_single {
+                (quote_single_string(s), HsonStringStyle::SingleQuoted)
+            } else {
+                (quote_double_string(s), HsonStringStyle::DoubleQuoted)
             };
             Ok(CstValue::String {
                 token: CstToken::synthetic(CstTokenKind::String, text),
@@ -1240,11 +1710,17 @@ fn build_cst_value(
                     "invalid enum variant `{variant}`"
                 )));
             }
-            let enum_bytes = type_name.as_ref().map_or(0, String::len) + 1 + variant.len();
-            budget.charge_value(depth, enum_bytes)?;
+            let enum_tokens = 2 + usize::from(type_name.is_some())
+                + if payload.is_empty() { 0 } else { 2 };
+            let enum_bytes = type_name.as_ref().map_or(0, String::len)
+                + 1
+                + variant.len()
+                + if payload.is_empty() { 0 } else { 2 };
+            budget.charge_value(depth, enum_tokens, enum_bytes)?;
             let payload_seq = if payload.is_empty() {
                 None
             } else {
+                budget.check_children(payload.len(), depth + 1, 1, 1)?;
                 let mut elements = Vec::with_capacity(payload.len());
                 for (idx, item) in payload.iter().enumerate() {
                     let val = build_cst_value(
@@ -1258,6 +1734,7 @@ fn build_cst_value(
                         budget,
                     )?;
                     let comma = if idx + 1 < payload.len() {
+                        budget.charge_tokens(1)?;
                         budget.charge_bytes(2)?;
                         let mut c = CstToken::synthetic(CstTokenKind::Comma, ",");
                         c.trailing_trivia.push(TriviaPiece::whitespace(" "));
@@ -1284,7 +1761,8 @@ fn build_cst_value(
             })))
         }
         HsonValue::Array(items) => {
-            budget.charge_value(depth, 2)?;
+            budget.charge_value(depth, 2, 2)?;
+            budget.check_children(items.len(), depth + 1, 1, 1)?;
             let (style, open_kind, open_text, close_kind, close_text) = if prefer_tuple {
                 (
                     HsonSeqStyle::Tuple,
@@ -1317,7 +1795,9 @@ fn build_cst_value(
                 let need_comma =
                     idx + 1 < items.len() || (prefer_tuple && items.len() == 1);
                 let comma = if need_comma {
-                    budget.charge_bytes(2)?;
+                    budget.charge_tokens(1)?;
+                    let comma_bytes = if idx + 1 < items.len() { 2 } else { 1 };
+                    budget.charge_bytes(comma_bytes)?;
                     let mut c = CstToken::synthetic(CstTokenKind::Comma, ",");
                     if idx + 1 < items.len() {
                         c.trailing_trivia.push(TriviaPiece::whitespace(" "));
@@ -1341,21 +1821,25 @@ fn build_cst_value(
             })
         }
         HsonValue::Map(entries_map) => {
-            budget.charge_value(depth, 3)?;
+            budget.charge_value(depth, 3, 3)?;
+            budget.check_children(entries_map.len(), depth + 1, 3, 4)?;
             let safe_indent = clamp_synthetic_indent(indent);
             let dot = CstToken::synthetic(CstTokenKind::Dot, ".");
             let mut open_brace = CstToken::synthetic(CstTokenKind::LBrace, "{");
             let mut close_brace = CstToken::synthetic(CstTokenKind::RBrace, "}");
             let mut entries = Vec::with_capacity(entries_map.len());
             if !entries_map.is_empty() {
+                budget.charge_bytes(nl.len())?;
                 open_brace.trailing_trivia.push(TriviaPiece::newline(nl));
                 let child_indent_raw = format!("{safe_indent}{indent_unit}");
                 let child_indent = clamp_synthetic_indent(&child_indent_raw);
                 for (k, v) in entries_map {
-                    let (key_text, key_style, key_kind) = format_key_token(k, None);
+                    let key_len = formatted_key_len(k, None);
+                    budget.charge_tokens(3)?; // key, `:`, `,`
                     budget.charge_bytes(
-                        child_indent.len() + key_text.len() + 3 + nl.len(),
+                        child_indent.len() + key_len + 3 + nl.len(),
                     )?;
+                    let (key_text, key_style, key_kind) = format_key_token(k, None);
                     let mut key_tok = CstToken::synthetic(key_kind, key_text);
                     if !child_indent.is_empty() {
                         key_tok
@@ -1667,5 +2151,136 @@ mod tests {
             p.rename_key(&["no_such_parent".into()], "a", "a")
                 .is_err()
         );
+    }
+
+    #[test]
+    fn regression_r2_p1_05_patcher_and_from_value_drop_deep_values_safely() {
+        std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(|| {
+                let mut deep = HsonValue::Null;
+                for _ in 0..100_000 {
+                    deep = HsonValue::Array(vec![deep]);
+                }
+                let mut patcher = HsonPatcher::parse(".{ a: 0 }").unwrap();
+                assert!(patcher.set_field(&["a"], deep).is_err());
+
+                let mut deep2 = HsonValue::Null;
+                for _ in 0..100_000 {
+                    deep2 = HsonValue::Array(vec![deep2]);
+                }
+                assert!(hson::from_value::<i32>(deep2).is_err());
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn regression_r2_p1_06_and_07_patcher_whole_document_escaped_and_token_budgets() {
+        // Escaped backslash doubling exceeds 16 MiB -> must be rejected before allocating/emitting.
+        let mut p = HsonPatcher::parse(".{}").unwrap();
+        assert!(
+            p.set_field(&["s"], HsonValue::String("\\".repeat(9 * 1024 * 1024)))
+                .is_err()
+        );
+
+        // Cumulative whole-document byte accounting across repeated edits.
+        let mut p2 = HsonPatcher::parse(".{}").unwrap();
+        p2.set_field(&["a"], HsonValue::String("x".repeat(10 * 1024 * 1024)))
+            .expect("10 MiB fits within 16 MiB");
+        assert!(
+            p2.set_field(&["b"], HsonValue::String("x".repeat(10 * 1024 * 1024)))
+                .is_err(),
+            "second 10 MiB field would push document over 16 MiB"
+        );
+        // rename_key must also respect byte budget.
+        assert!(
+            p2.rename_key(&[], "a", &"k".repeat(7 * 1024 * 1024))
+                .is_err(),
+            "rename_key pushing document over 16 MiB must fail"
+        );
+
+        // Token budget parity with parser: 140k elements exceed MAX_SYNTAX_NODES.
+        let mut p3 = HsonPatcher::parse(".{ a: 0 }").unwrap();
+        assert!(
+            p3.set_field(&["a"], HsonValue::Array(vec![HsonValue::Null; 140_000]))
+                .is_err()
+        );
+
+        // Exact depth boundary parity with parser: root map is depth 0, field `a` is depth 1.
+        // 126 nested arrays around Null puts Null at depth 127 (accepted by parser);
+        // 127 nested arrays puts Null at depth 128 (rejected by parser).
+        let mut ok_nested = HsonValue::Null;
+        for _ in 0..126 {
+            ok_nested = HsonValue::Array(vec![ok_nested]);
+        }
+        let mut p_ok = HsonPatcher::parse(".{ a: 0 }").unwrap();
+        p_ok.set_field(&["a"], ok_nested.clone()).expect("depth 127 must succeed");
+        assert!(hson::parse(&p_ok.finish()).is_ok());
+
+        let too_deep = HsonValue::Array(vec![ok_nested]);
+        let mut p_bad = HsonPatcher::parse(".{ a: 0 }").unwrap();
+        assert!(
+            p_bad.set_field(&["a"], too_deep).is_err(),
+            "depth 128 must be rejected to match parser"
+        );
+    }
+
+    #[test]
+    fn regression_r2_p1_10_failed_composite_patch_and_ensure_map_are_atomic() {
+        let mut patcher = HsonPatcher::parse(".{ a: [1, 2] }").unwrap();
+        let before = patcher.to_source();
+        let result = patcher.set_field(
+            &["a"],
+            HsonValue::Array(vec![HsonValue::Integer(9), HsonValue::Float(f64::NAN)]),
+        );
+        assert!(result.is_err());
+        assert_eq!(patcher.to_source(), before);
+
+        let mut map_patcher = HsonPatcher::parse(".{ a: .{ x: 1, y: 2 } }").unwrap();
+        let before_map = map_patcher.to_source();
+        let mut bad_map = crate::hson::HsonMap::new();
+        bad_map.insert("x".into(), HsonValue::Integer(9));
+        bad_map.insert("y".into(), HsonValue::Float(f64::INFINITY));
+        assert!(map_patcher.set_field(&["a"], HsonValue::Map(bad_map)).is_err());
+        assert_eq!(map_patcher.to_source(), before_map);
+
+        // ensure_map failing on a later segment must not leave newly created prefix maps behind.
+        let mut ensure_patcher = HsonPatcher::parse(".{ existing: 1 }").unwrap();
+        let before_ensure = ensure_patcher.to_source();
+        assert!(
+            ensure_patcher
+                .ensure_map(&["missing1".into(), "missing2".into(), 0usize.into()])
+                .is_err()
+        );
+        assert_eq!(ensure_patcher.to_source(), before_ensure);
+    }
+
+    #[test]
+    fn regression_r2_p1_11_remove_preserves_standalone_pre_comma_comments() {
+        let mut patcher = HsonPatcher::parse("[1\n/* keep */\n, 2]").unwrap();
+        patcher.remove(&[1usize.into()]).unwrap();
+        let out = patcher.to_source();
+        assert!(out.contains("/* keep */"), "lost pre-comma comment in: {out}");
+        assert_eq!(
+            hson::parse(&out).expect("output must parse"),
+            HsonValue::Array(vec![HsonValue::Integer(1)])
+        );
+
+        let mut inline_seq = HsonPatcher::parse("[1 /* keep */ , 2]").unwrap();
+        inline_seq.remove(&[1usize.into()]).unwrap();
+        let inline_out = inline_seq.to_source();
+        assert!(inline_out.contains("/* keep */"), "lost inline pre-comma comment: {inline_out}");
+        assert_eq!(
+            hson::parse(&inline_out).expect("inline output must parse"),
+            HsonValue::Array(vec![HsonValue::Integer(1)])
+        );
+
+        let mut inline_map = HsonPatcher::parse(".{ a: 1 /* keep */ , b: 2 }").unwrap();
+        inline_map.remove_field(&["b"]).unwrap();
+        let map_out = inline_map.to_source();
+        assert!(map_out.contains("/* keep */"), "lost inline map pre-comma comment: {map_out}");
+        assert!(hson::parse(&map_out).is_ok());
     }
 }

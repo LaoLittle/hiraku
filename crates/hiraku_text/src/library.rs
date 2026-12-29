@@ -292,8 +292,18 @@ impl ContentHandle {
         build: impl FnOnce(Arc<ContentNode>) -> ContentNode,
         range: Range<usize>,
     ) -> Result<Self, TextError> {
+        Self::wrap_with_bytes(body, 0, build, range)
+    }
+
+    pub(crate) fn wrap_with_bytes(
+        body: ContentHandle,
+        extra_bytes: usize,
+        build: impl FnOnce(Arc<ContentNode>) -> ContentNode,
+        range: Range<usize>,
+    ) -> Result<Self, TextError> {
+        let bytes = body.bytes.saturating_add(extra_bytes);
         let nodes = body.nodes.saturating_add(1);
-        if body.bytes > MAX_BYTES {
+        if bytes > MAX_BYTES {
             return Err(TextError::new(
                 "expanded rich text exceeds the 64 KiB limit",
                 range,
@@ -304,7 +314,7 @@ impl ContentHandle {
         }
         Ok(Self {
             node: Arc::new(build(body.node)),
-            bytes: body.bytes,
+            bytes,
             nodes,
         })
     }
@@ -453,32 +463,35 @@ impl CallArgs {
     }
 
     fn take_all_pos(&mut self) -> Vec<(EvalValue, Range<usize>)> {
+        let items = std::mem::take(&mut self.items);
         let mut out = Vec::new();
-        let mut i = 0;
-        while i < self.items.len() {
-            if self.items[i].name.is_none() {
-                let item = self.items.remove(i);
+        for item in items {
+            if item.name.is_none() {
                 out.push((item.value, item.range));
             } else {
-                i += 1;
+                self.items.push(item);
             }
         }
         out
     }
 
     fn take_named(&mut self, target: &str) -> Option<(EvalValue, Range<usize>)> {
+        let first = self.items.iter().position(|item| {
+            item.name
+                .as_ref()
+                .is_some_and(|(name, _)| name == target)
+        })?;
+        let tail = self.items.split_off(first);
         let mut found = None;
-        let mut i = 0;
-        while i < self.items.len() {
-            if self.items[i]
+        for item in tail {
+            if item
                 .name
                 .as_ref()
                 .is_some_and(|(name, _)| name == target)
             {
-                let item = self.items.remove(i);
                 found = Some((item.value, item.range));
             } else {
-                i += 1;
+                self.items.push(item);
             }
         }
         found
@@ -805,9 +818,11 @@ pub(crate) fn call_builtin(name: &str, mut args: CallArgs) -> Result<EvalValue, 
                     reading_range,
                 ));
             }
+            let reading_len = reading.len();
             let r = call_range.clone();
-            Ok(EvalValue::Content(ContentHandle::wrap(
+            Ok(EvalValue::Content(ContentHandle::wrap_with_bytes(
                 body,
+                reading_len,
                 |b| ContentNode::Ruby {
                     reading,
                     body: b,
@@ -840,8 +855,10 @@ pub(crate) fn call_builtin(name: &str, mut args: CallArgs) -> Result<EvalValue, 
                 return Ok(EvalValue::Content(body));
             };
             validate_font_family(&family_name, name_range)?;
-            Ok(EvalValue::Content(ContentHandle::wrap(
+            let name_len = family_name.len();
+            Ok(EvalValue::Content(ContentHandle::wrap_with_bytes(
                 body,
+                name_len,
                 |b| ContentNode::Family {
                     name: family_name,
                     body: b,
@@ -1101,8 +1118,10 @@ fn eval_text_fn(mut args: CallArgs) -> Result<EvalValue, TextError> {
         Some((val, range)) => parse_em_scale(val, range, "text `baseline`")?,
     };
 
-    Ok(EvalValue::Content(ContentHandle::wrap(
+    let font_len = font.as_deref().map_or(0, str::len);
+    Ok(EvalValue::Content(ContentHandle::wrap_with_bytes(
         body,
+        font_len,
         |b| ContentNode::StyledText {
             fill,
             font,
@@ -1209,22 +1228,66 @@ fn eval_list_fn(mut args: CallArgs) -> Result<EvalValue, TextError> {
     if items.is_empty() {
         return Ok(EvalValue::Content(ContentHandle::empty()));
     }
-    let prefix = format!("{indent}{marker}");
-    if prefix.len() > MAX_BYTES {
+    if items.len() > MAX_CONTENT_NODES {
+        return Err(TextError::new("rich text evaluation limit exceeded", call_range));
+    }
+    if indent.len().saturating_add(marker.len()) > MAX_BYTES {
         return Err(TextError::new(
             "list prefix exceeds the 64 KiB limit",
             call_range,
         ));
     }
-    let mut seq = Vec::with_capacity(items.len() * 3);
+    let prefix = format!("{indent}{marker}");
+    let prefix_handle = if prefix.is_empty() {
+        None
+    } else {
+        Some(ContentHandle::text(prefix, call_range.clone())?)
+    };
+    let mut seq = Vec::with_capacity(items.len().min(64) * 3);
+    let mut total_bytes = 0usize;
+    let mut total_nodes = 1usize;
     for (idx, (item, range)) in items.into_iter().enumerate() {
         if idx > 0 {
+            total_bytes = total_bytes.saturating_add(1);
+            total_nodes = total_nodes.saturating_add(1);
+            if total_bytes > MAX_BYTES {
+                return Err(TextError::new(
+                    "expanded rich text exceeds the 64 KiB limit",
+                    range,
+                ));
+            }
+            if total_nodes > MAX_CONTENT_NODES {
+                return Err(TextError::new("rich text evaluation limit exceeded", range));
+            }
             seq.push(ContentHandle::linebreak());
         }
-        if !prefix.is_empty() {
-            seq.push(ContentHandle::text(prefix.clone(), range.clone())?);
+        if let Some(prefix_node) = &prefix_handle {
+            total_bytes = total_bytes.saturating_add(prefix_node.bytes);
+            total_nodes = total_nodes.saturating_add(prefix_node.nodes);
+            if total_bytes > MAX_BYTES {
+                return Err(TextError::new(
+                    "expanded rich text exceeds the 64 KiB limit",
+                    range,
+                ));
+            }
+            if total_nodes > MAX_CONTENT_NODES {
+                return Err(TextError::new("rich text evaluation limit exceeded", range));
+            }
+            seq.push(prefix_node.clone());
         }
-        seq.push(value_to_content(item, range)?);
+        let content = value_to_content(item, range.clone())?;
+        total_bytes = total_bytes.saturating_add(content.bytes);
+        total_nodes = total_nodes.saturating_add(content.nodes);
+        if total_bytes > MAX_BYTES {
+            return Err(TextError::new(
+                "expanded rich text exceeds the 64 KiB limit",
+                range,
+            ));
+        }
+        if total_nodes > MAX_CONTENT_NODES {
+            return Err(TextError::new("rich text evaluation limit exceeded", range));
+        }
+        seq.push(content);
     }
     Ok(EvalValue::Content(ContentHandle::sequence(
         seq, call_range,
@@ -1265,25 +1328,75 @@ fn eval_enum_fn(mut args: CallArgs) -> Result<EvalValue, TextError> {
     if items.is_empty() {
         return Ok(EvalValue::Content(ContentHandle::empty()));
     }
+    if items.len() > MAX_CONTENT_NODES {
+        return Err(TextError::new("rich text evaluation limit exceeded", call_range));
+    }
 
-    let mut seq = Vec::with_capacity(items.len() * 3);
+    let min_prefix_len = indent.len().saturating_add(numbering.len());
+    let mut seq = Vec::with_capacity(items.len().min(64) * 3);
+    let mut total_bytes = 0usize;
+    let mut total_nodes = 1usize;
     for (idx, (item, range)) in items.into_iter().enumerate() {
         if idx > 0 {
+            total_bytes = total_bytes.saturating_add(1);
+            total_nodes = total_nodes.saturating_add(1);
+            if total_bytes > MAX_BYTES {
+                return Err(TextError::new(
+                    "expanded rich text exceeds the 64 KiB limit",
+                    range,
+                ));
+            }
+            if total_nodes > MAX_CONTENT_NODES {
+                return Err(TextError::new("rich text evaluation limit exceeded", range));
+            }
             seq.push(ContentHandle::linebreak());
+        }
+        // Charge the guaranteed minimum prefix length before formatting or allocating `prefix`.
+        if total_bytes.saturating_add(min_prefix_len) > MAX_BYTES {
+            return Err(TextError::new(
+                "expanded rich text exceeds the 64 KiB limit",
+                range,
+            ));
+        }
+        total_nodes = total_nodes.saturating_add(1);
+        if total_nodes > MAX_CONTENT_NODES {
+            return Err(TextError::new("rich text evaluation limit exceeded", range));
         }
         let num = start.saturating_add(idx as i64) as u64;
         let formatted = format_enum_number(&numbering, num);
-        let mut prefix = String::with_capacity(indent.len() + formatted.len() + 1);
+        let trailing_space = usize::from(!formatted.ends_with(char::is_whitespace));
+        let prefix_len = indent
+            .len()
+            .saturating_add(formatted.len())
+            .saturating_add(trailing_space);
+        total_bytes = total_bytes.saturating_add(prefix_len);
+        if total_bytes > MAX_BYTES {
+            return Err(TextError::new(
+                "expanded rich text exceeds the 64 KiB limit",
+                range,
+            ));
+        }
+        let mut prefix = String::with_capacity(prefix_len);
         prefix.push_str(&indent);
         prefix.push_str(&formatted);
-        if !formatted.ends_with(char::is_whitespace) {
+        if trailing_space != 0 {
             prefix.push(' ');
         }
-        if prefix.len() > MAX_BYTES {
-            return Err(TextError::new("enum prefix exceeds the 64 KiB limit", range));
-        }
         seq.push(ContentHandle::text(prefix, range.clone())?);
-        seq.push(value_to_content(item, range)?);
+
+        let content = value_to_content(item, range.clone())?;
+        total_bytes = total_bytes.saturating_add(content.bytes);
+        total_nodes = total_nodes.saturating_add(content.nodes);
+        if total_bytes > MAX_BYTES {
+            return Err(TextError::new(
+                "expanded rich text exceeds the 64 KiB limit",
+                range,
+            ));
+        }
+        if total_nodes > MAX_CONTENT_NODES {
+            return Err(TextError::new("rich text evaluation limit exceeded", range));
+        }
+        seq.push(content);
     }
     Ok(EvalValue::Content(ContentHandle::sequence(
         seq, call_range,

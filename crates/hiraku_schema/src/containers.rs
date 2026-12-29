@@ -156,11 +156,39 @@ impl InvocationVariantSchema {
                 }
                 claimed_params.push(param_id);
             }
-            if let ArgProjection::Single { param: param_id } = &projected.projection
-                && let Some(param) = self.params.get(param_id.index())
-                && let Some(default_const) = param.omission.default_const()
+            match &projected.projection {
+                ArgProjection::Single { param: param_id } => {
+                    if let Some(param) = self.params.get(param_id.index())
+                        && let Some(default_const) = param.omission.default_const()
+                    {
+                        projected.property.validate_literal(default_const)?;
+                    }
+                }
+                ArgProjection::RecordExpand {
+                    param: param_id,
+                    schema,
+                } => {
+                    if let Some(param) = self.params.get(param_id.index())
+                        && let Some(default_const) = param.omission.default_const()
+                    {
+                        let record_prop = PropertySchema::new(
+                            param.names.external_label.clone(),
+                            ValueDomain::Struct(schema.clone()),
+                        );
+                        record_prop.validate_literal(default_const)?;
+                    }
+                }
+                ArgProjection::Composite { .. } => {}
+            }
+        }
+        for param in &self.params {
+            if let Some(default_const) = param.omission.default_const()
+                && !claimed_params.contains(&param.id)
+                && !matches!(param.domain, ValueDomain::Dimension)
             {
-                projected.property.validate_literal(default_const)?;
+                let unprojected_prop =
+                    PropertySchema::new(param.names.external_label.clone(), param.domain.clone());
+                unprojected_prop.validate_literal(default_const)?;
             }
         }
         Ok(())
@@ -580,6 +608,104 @@ impl PluginSchemaBundle {
                 )));
             }
             schema.validate()?;
+        }
+        // Context-aware recursive validation of literals against StructSchema and EnumSchema
+        // definitions present in this bundle (R2-P1-12).
+        for invocation in &self.invocations {
+            for overload in &invocation.overloads {
+                self.validate_variant_literals_in_context(overload)?;
+            }
+            for modifier in &invocation.fluent_modifiers {
+                for overload in &modifier.overloads {
+                    self.validate_variant_literals_in_context(overload)?;
+                }
+            }
+        }
+        for schema in self.structs.values() {
+            for field in &schema.fields {
+                field
+                    .property
+                    .validate_nested_literals_with_context(&self.structs, &self.enums)?;
+                if let Some(default_const) = &field.default_const {
+                    field.property.validate_literal_with_context(
+                        default_const,
+                        Some(&self.structs),
+                        Some(&self.enums),
+                    )?;
+                }
+            }
+        }
+        for schema in self.enums.values() {
+            for variant in &schema.variants {
+                for prop in &variant.payload {
+                    prop.validate_nested_literals_with_context(&self.structs, &self.enums)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_variant_literals_in_context(
+        &self,
+        variant: &InvocationVariantSchema,
+    ) -> Result<(), SchemaValidationError> {
+        let mut covered_single_or_record: Vec<ParamId> = Vec::new();
+        for projected in &variant.projections {
+            projected
+                .property
+                .validate_nested_literals_with_context(&self.structs, &self.enums)?;
+            match &projected.projection {
+                ArgProjection::Single { param: param_id } => {
+                    covered_single_or_record.push(*param_id);
+                    if let Some(param) = variant.params.get(param_id.index())
+                        && let Some(default_const) = param.omission.default_const()
+                    {
+                        projected.property.validate_literal_with_context(
+                            default_const,
+                            Some(&self.structs),
+                            Some(&self.enums),
+                        )?;
+                    }
+                }
+                ArgProjection::RecordExpand {
+                    param: param_id,
+                    schema,
+                } => {
+                    covered_single_or_record.push(*param_id);
+                    if let Some(param) = variant.params.get(param_id.index())
+                        && let Some(default_const) = param.omission.default_const()
+                    {
+                        let record_prop = PropertySchema::new(
+                            param.names.external_label.clone(),
+                            ValueDomain::Struct(schema.clone()),
+                        );
+                        record_prop.validate_literal_with_context(
+                            default_const,
+                            Some(&self.structs),
+                            Some(&self.enums),
+                        )?;
+                    }
+                }
+                ArgProjection::Composite { channels } => {
+                    for ch in channels {
+                        covered_single_or_record.push(ch.param);
+                    }
+                }
+            }
+        }
+        for param in &variant.params {
+            if let Some(default_const) = param.omission.default_const()
+                && !covered_single_or_record.contains(&param.id)
+                && !matches!(param.domain, ValueDomain::Dimension)
+            {
+                let unprojected_prop =
+                    PropertySchema::new(param.names.external_label.clone(), param.domain.clone());
+                unprojected_prop.validate_literal_with_context(
+                    default_const,
+                    Some(&self.structs),
+                    Some(&self.enums),
+                )?;
+            }
         }
         Ok(())
     }

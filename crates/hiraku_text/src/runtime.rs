@@ -54,7 +54,7 @@ struct Expansion<'a> {
 
 impl Expansion<'_> {
     fn charge(&mut self, bytes: usize) -> Result<(), TextError> {
-        self.bytes += bytes;
+        self.bytes = self.bytes.saturating_add(bytes);
         if self.bytes > MAX_BYTES {
             return Err(TextError::new(
                 "expanded rich text exceeds the 64 KiB limit",
@@ -203,6 +203,7 @@ fn append_content<'a>(
                     range.clone(),
                 ));
             }
+            state.charge(reading.len())?;
             output.ruby.push(Ruby {
                 start,
                 end: output.styles.len() as u32,
@@ -245,13 +246,19 @@ fn emit_leaf_text<'a>(
         text.chars().count()
     };
     if count != 0 {
-        ctx.style.family = ctx.family.map(|name| {
-            *state.families.entry(name).or_insert_with(|| {
+        if let Some(name) = ctx.family {
+            let id = if let Some(&id) = state.families.get(name) {
+                id
+            } else {
+                state.charge(name.len())?;
                 output.families.push(name.into());
-                NonZeroU32::new(output.families.len() as u32)
-                    .expect("one family per character at most")
-            })
-        });
+                let id = NonZeroU32::new(output.families.len() as u32)
+                    .expect("one family per character at most");
+                state.families.insert(name, id);
+                id
+            };
+            ctx.style.family = Some(id);
+        }
         output.styles.extend(std::iter::repeat_n(ctx.style, count));
     }
     Ok(())

@@ -1,15 +1,25 @@
 //! Binary Hiraku Script Object Notation, sharing HSON's data model and serde.
 //!
-//! Version 1: `BHSON\0`, followed by a little-endian u16 version (1), then one
-//! tagged value. Tags: 0=null, 1=false, 2=true, 3=zigzag i64, 4=u64, 5=f64 LE,
-//! 6=UTF-8 string, 7=array, 8=map, 9=enum (`has_type_name: 0|1`, optional
-//! type_name string, variant string, payload count, payload values). Integers,
-//! lengths and element counts use canonical unsigned LEB128. Map keys are
-//! untagged length-prefixed unique strings, preserving insertion order. Arrays
-//! represent both serde lists and tuples, just as in HSON. All existing v1
-//! blobs using tags 0..=8 decode identically. No executable code or platform
-//! addresses occur in the wire format. Trailing bytes, unknown versions/tags,
-//! non-finite floats and non-canonical encodings are errors.
+//! Framing: `BHSON\0`, followed by a little-endian `u16` format version (`1` or
+//! `2`), then one tagged value. Integers, lengths, and element counts use
+//! canonical unsigned LEB128. Map keys are untagged length-prefixed unique
+//! UTF-8 strings, preserving insertion order. Arrays represent both serde lists
+//! and tuples, just as in HSON. No executable code or platform addresses occur
+//! in the wire format. Trailing bytes, unknown versions/tags, non-finite floats,
+//! duplicate map keys, and non-canonical encodings are errors.
+//!
+//! - **Version 1 (`VERSION = 1`)**: tags `0=null`, `1=false`, `2=true`,
+//!   `3=zigzag i64`, `4=u64`, `5=f64 LE`, `6=UTF-8 string`, `7=array`, `8=map`.
+//!   Tag `9` is disallowed under Version 1 and rejected by the decoder.
+//! - **Version 2 (`VERSION_V2 = 2`)**: extends Version 1 with tag `9=enum`
+//!   (`has_type_name: 0|1`, optional `type_name` string, `variant` string,
+//!   payload count, payload values).
+//! - **Automatic version selection & compatibility**: encoders emit Version 1
+//!   for all documents that use only tags `0..=8` (preserving wire compatibility
+//!   with legacy Version 1 readers), and automatically select Version 2 whenever
+//!   a document contains any `HsonValue::Enum` (tag `9`). Current decoders accept
+//!   both Version 1 and Version 2; legacy Version 1 readers reject Version 2
+//!   documents at the version check.
 use crate::hson::{self, HsonMap, HsonValue};
 use serde::{Serialize, de::DeserializeOwned};
 use std::fmt;
@@ -27,12 +37,20 @@ pub struct Limits {
     pub max_values: usize,
 }
 
+/// Hard ceiling on configurable BHSON nesting depth so decoded [`HsonValue`] trees
+/// remain stack-safe to destroy even when callers pass larger custom limits.
+pub const MAX_SAFE_DEPTH: usize = crate::limits::MAX_WIRE_DEPTH;
+
 impl Limits {
     pub const DEFAULT: Self = Self {
         max_bytes: 256 * 1024 * 1024,
         max_depth: crate::limits::MAX_WIRE_DEPTH,
         max_values: crate::limits::MAX_GRAPH_VALUES,
     };
+
+    fn effective_max_depth(self) -> usize {
+        self.max_depth.min(MAX_SAFE_DEPTH)
+    }
 }
 
 impl Default for Limits {
@@ -69,14 +87,18 @@ pub fn to_vec_with_limits<T: Serialize + ?Sized>(
     value: &T,
     limits: Limits,
 ) -> Result<Vec<u8>, BhsonError> {
+    let effective_limits = Limits {
+        max_depth: limits.effective_max_depth(),
+        ..limits
+    };
     let value = hson::to_value_bounded(
         value,
-        limits.max_bytes,
-        limits.max_depth,
-        limits.max_values,
+        effective_limits.max_bytes,
+        effective_limits.max_depth,
+        effective_limits.max_values,
     )
     .map_err(|cause| error(0, cause.to_string()))?;
-    encode_with_limits(&value, limits)
+    encode_with_limits(&value, effective_limits)
 }
 
 pub fn from_slice<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, BhsonError> {
@@ -96,6 +118,10 @@ pub fn encode(value: &HsonValue) -> Result<Vec<u8>, BhsonError> {
 }
 
 pub fn encode_with_limits(value: &HsonValue, limits: Limits) -> Result<Vec<u8>, BhsonError> {
+    let limits = Limits {
+        max_depth: limits.effective_max_depth(),
+        ..limits
+    };
     let mut encoder = Encoder {
         bytes: Vec::new(),
         limits,
@@ -116,6 +142,10 @@ pub fn parse(bytes: &[u8]) -> Result<HsonValue, BhsonError> {
 }
 
 pub fn parse_with_limits(bytes: &[u8], limits: Limits) -> Result<HsonValue, BhsonError> {
+    let limits = Limits {
+        max_depth: limits.effective_max_depth(),
+        ..limits
+    };
     if bytes.len() > limits.max_bytes {
         return Err(error(0, "document exceeds byte budget"));
     }
@@ -725,6 +755,26 @@ mod tests {
             assert!(encode_with_limits(&value, limits).is_err());
             assert!(parse_with_limits(&bytes, limits).is_err());
         }
+    }
+
+    #[test]
+    fn regression_r2_p1_05_bhson_enforces_hard_safe_depth_ceiling() {
+        let excessive_depth = MAX_SAFE_DEPTH + 10;
+        let mut bytes = MAGIC.to_vec();
+        bytes.extend_from_slice(&VERSION.to_le_bytes());
+        for _ in 0..excessive_depth {
+            bytes.extend_from_slice(&[7, 1]);
+        }
+        bytes.push(0);
+        let err = parse_with_limits(
+            &bytes,
+            Limits {
+                max_depth: 100_000,
+                ..Limits::default()
+            },
+        )
+        .expect_err("configurable max_depth must be capped by MAX_SAFE_DEPTH");
+        assert!(err.message.contains("depth budget"), "{err}");
     }
 }
 

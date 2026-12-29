@@ -300,7 +300,7 @@ impl<'a> ser::Serializer for HsonSerializer<'a> {
                 variant: None,
                 payload: None,
                 budget: self.budget,
-                depth: self.depth + 1,
+                depth: self.depth,
             }));
         }
         Ok(StructOrEnumSerializer::Map(self.serialize_map(Some(length))?))
@@ -448,45 +448,27 @@ impl SerializeStruct for StructOrEnumSerializer<'_> {
             Self::Map(map) => SerializeStruct::serialize_field(map, key, value),
             Self::Enum(ev) => match key {
                 HSON_ENUM_TYPE_FIELD => {
-                    let v = value.serialize(HsonSerializer {
-                        budget: ev.budget,
-                        depth: ev.depth,
-                        key: false,
-                    })?;
-                    ev.type_name = Some(match v {
-                        HsonValue::Null => None,
-                        HsonValue::String(s) => Some(s),
-                        _ => return Err(HsonError::new("invalid HsonValue::Enum type_name")),
-                    });
+                    let type_name = value.serialize(EnumMetaStringSerializer { budget: ev.budget })?;
+                    ev.type_name = Some(type_name);
                     Ok(())
                 }
                 HSON_ENUM_VARIANT_FIELD => {
-                    let v = value.serialize(HsonSerializer {
-                        budget: ev.budget,
-                        depth: ev.depth,
-                        key: false,
-                    })?;
-                    match v {
-                        HsonValue::String(s) => {
+                    let variant = value.serialize(EnumMetaStringSerializer { budget: ev.budget })?;
+                    match variant {
+                        Some(s) => {
                             ev.variant = Some(s);
                             Ok(())
                         }
-                        _ => Err(HsonError::new("invalid HsonValue::Enum variant")),
+                        None => Err(HsonError::new("invalid HsonValue::Enum variant")),
                     }
                 }
                 HSON_ENUM_PAYLOAD_FIELD => {
-                    let v = value.serialize(HsonSerializer {
+                    let items = value.serialize(EnumPayloadSerializer {
                         budget: ev.budget,
-                        depth: ev.depth,
-                        key: false,
+                        depth: ev.depth + 1,
                     })?;
-                    match v {
-                        HsonValue::Array(items) => {
-                            ev.payload = Some(items);
-                            Ok(())
-                        }
-                        _ => Err(HsonError::new("invalid HsonValue::Enum payload")),
-                    }
+                    ev.payload = Some(items);
+                    Ok(())
                 }
                 _ => Err(HsonError::new("unexpected HsonValue::Enum field")),
             },
@@ -504,6 +486,330 @@ impl SerializeStruct for StructOrEnumSerializer<'_> {
                 payload: ev.payload.unwrap_or_default(),
             }),
         }
+    }
+}
+
+/// Private metadata serializer for `HsonValue::Enum` `type_name` and `variant` fields.
+/// Accounts for string bytes without charging synthetic graph values or depth scopes (R2-P1-08).
+struct EnumMetaStringSerializer<'a> {
+    budget: &'a mut Budget,
+}
+
+impl ser::Serializer for EnumMetaStringSerializer<'_> {
+    type Ok = Option<String>;
+    type Error = HsonError;
+    type SerializeSeq = ser::Impossible<Self::Ok, Self::Error>;
+    type SerializeTuple = ser::Impossible<Self::Ok, Self::Error>;
+    type SerializeTupleStruct = ser::Impossible<Self::Ok, Self::Error>;
+    type SerializeTupleVariant = ser::Impossible<Self::Ok, Self::Error>;
+    type SerializeMap = ser::Impossible<Self::Ok, Self::Error>;
+    type SerializeStruct = ser::Impossible<Self::Ok, Self::Error>;
+    type SerializeStructVariant = ser::Impossible<Self::Ok, Self::Error>;
+
+    fn serialize_none(self) -> Result<Self::Ok, Self::Error> {
+        Ok(None)
+    }
+    fn serialize_some<T: Serialize + ?Sized>(self, value: &T) -> Result<Self::Ok, Self::Error> {
+        value.serialize(self)
+    }
+    fn serialize_str(self, value: &str) -> Result<Self::Ok, Self::Error> {
+        self.budget.bytes(value.len())?;
+        Ok(Some(value.to_owned()))
+    }
+    fn serialize_bool(self, _: bool) -> Result<Self::Ok, Self::Error> {
+        Err(HsonError::new("invalid HsonValue::Enum metadata"))
+    }
+    fn serialize_i8(self, _: i8) -> Result<Self::Ok, Self::Error> {
+        Err(HsonError::new("invalid HsonValue::Enum metadata"))
+    }
+    fn serialize_i16(self, _: i16) -> Result<Self::Ok, Self::Error> {
+        Err(HsonError::new("invalid HsonValue::Enum metadata"))
+    }
+    fn serialize_i32(self, _: i32) -> Result<Self::Ok, Self::Error> {
+        Err(HsonError::new("invalid HsonValue::Enum metadata"))
+    }
+    fn serialize_i64(self, _: i64) -> Result<Self::Ok, Self::Error> {
+        Err(HsonError::new("invalid HsonValue::Enum metadata"))
+    }
+    fn serialize_u8(self, _: u8) -> Result<Self::Ok, Self::Error> {
+        Err(HsonError::new("invalid HsonValue::Enum metadata"))
+    }
+    fn serialize_u16(self, _: u16) -> Result<Self::Ok, Self::Error> {
+        Err(HsonError::new("invalid HsonValue::Enum metadata"))
+    }
+    fn serialize_u32(self, _: u32) -> Result<Self::Ok, Self::Error> {
+        Err(HsonError::new("invalid HsonValue::Enum metadata"))
+    }
+    fn serialize_u64(self, _: u64) -> Result<Self::Ok, Self::Error> {
+        Err(HsonError::new("invalid HsonValue::Enum metadata"))
+    }
+    fn serialize_f32(self, _: f32) -> Result<Self::Ok, Self::Error> {
+        Err(HsonError::new("invalid HsonValue::Enum metadata"))
+    }
+    fn serialize_f64(self, _: f64) -> Result<Self::Ok, Self::Error> {
+        Err(HsonError::new("invalid HsonValue::Enum metadata"))
+    }
+    fn serialize_char(self, _: char) -> Result<Self::Ok, Self::Error> {
+        Err(HsonError::new("invalid HsonValue::Enum metadata"))
+    }
+    fn serialize_bytes(self, _: &[u8]) -> Result<Self::Ok, Self::Error> {
+        Err(HsonError::new("invalid HsonValue::Enum metadata"))
+    }
+    fn serialize_unit(self) -> Result<Self::Ok, Self::Error> {
+        Ok(None)
+    }
+    fn serialize_unit_struct(self, _: &'static str) -> Result<Self::Ok, Self::Error> {
+        Err(HsonError::new("invalid HsonValue::Enum metadata"))
+    }
+    fn serialize_unit_variant(
+        self,
+        _: &'static str,
+        _: u32,
+        _: &'static str,
+    ) -> Result<Self::Ok, Self::Error> {
+        Err(HsonError::new("invalid HsonValue::Enum metadata"))
+    }
+    fn serialize_newtype_struct<T: Serialize + ?Sized>(
+        self,
+        _: &'static str,
+        _: &T,
+    ) -> Result<Self::Ok, Self::Error> {
+        Err(HsonError::new("invalid HsonValue::Enum metadata"))
+    }
+    fn serialize_newtype_variant<T: Serialize + ?Sized>(
+        self,
+        _: &'static str,
+        _: u32,
+        _: &'static str,
+        _: &T,
+    ) -> Result<Self::Ok, Self::Error> {
+        Err(HsonError::new("invalid HsonValue::Enum metadata"))
+    }
+    fn serialize_seq(self, _: Option<usize>) -> Result<Self::SerializeSeq, Self::Error> {
+        Err(HsonError::new("invalid HsonValue::Enum metadata"))
+    }
+    fn serialize_tuple(self, _: usize) -> Result<Self::SerializeTuple, Self::Error> {
+        Err(HsonError::new("invalid HsonValue::Enum metadata"))
+    }
+    fn serialize_tuple_struct(
+        self,
+        _: &'static str,
+        _: usize,
+    ) -> Result<Self::SerializeTupleStruct, Self::Error> {
+        Err(HsonError::new("invalid HsonValue::Enum metadata"))
+    }
+    fn serialize_tuple_variant(
+        self,
+        _: &'static str,
+        _: u32,
+        _: &'static str,
+        _: usize,
+    ) -> Result<Self::SerializeTupleVariant, Self::Error> {
+        Err(HsonError::new("invalid HsonValue::Enum metadata"))
+    }
+    fn serialize_map(self, _: Option<usize>) -> Result<Self::SerializeMap, Self::Error> {
+        Err(HsonError::new("invalid HsonValue::Enum metadata"))
+    }
+    fn serialize_struct(
+        self,
+        _: &'static str,
+        _: usize,
+    ) -> Result<Self::SerializeStruct, Self::Error> {
+        Err(HsonError::new("invalid HsonValue::Enum metadata"))
+    }
+    fn serialize_struct_variant(
+        self,
+        _: &'static str,
+        _: u32,
+        _: &'static str,
+        _: usize,
+    ) -> Result<Self::SerializeStructVariant, Self::Error> {
+        Err(HsonError::new("invalid HsonValue::Enum metadata"))
+    }
+}
+
+/// Private payload serializer for `HsonValue::Enum::payload`.
+/// Charges only the actual payload elements at `enum_depth + 1` without an extra wrapper value (R2-P1-08).
+struct EnumPayloadSerializer<'a> {
+    budget: &'a mut Budget,
+    depth: usize,
+}
+
+impl<'a> ser::Serializer for EnumPayloadSerializer<'a> {
+    type Ok = Vec<HsonValue>;
+    type Error = HsonError;
+    type SerializeSeq = EnumPayloadSeqSerializer<'a>;
+    type SerializeTuple = ser::Impossible<Self::Ok, Self::Error>;
+    type SerializeTupleStruct = ser::Impossible<Self::Ok, Self::Error>;
+    type SerializeTupleVariant = ser::Impossible<Self::Ok, Self::Error>;
+    type SerializeMap = ser::Impossible<Self::Ok, Self::Error>;
+    type SerializeStruct = ser::Impossible<Self::Ok, Self::Error>;
+    type SerializeStructVariant = ser::Impossible<Self::Ok, Self::Error>;
+
+    fn serialize_seq(self, length: Option<usize>) -> Result<Self::SerializeSeq, Self::Error> {
+        self.budget.children(length.unwrap_or(0), self.depth)?;
+        Ok(EnumPayloadSeqSerializer {
+            values: Vec::with_capacity(length.unwrap_or(0)),
+            budget: self.budget,
+            depth: self.depth,
+        })
+    }
+    fn collect_seq<I>(self, values: I) -> Result<Self::Ok, Self::Error>
+    where
+        I: IntoIterator,
+        I::Item: Serialize,
+    {
+        let values = values.into_iter();
+        let (lower, upper) = values.size_hint();
+        let mut seq = self.serialize_seq((upper == Some(lower)).then_some(lower))?;
+        for value in values {
+            seq.values.push(value.serialize(HsonSerializer {
+                budget: seq.budget,
+                depth: seq.depth,
+                key: false,
+            })?);
+        }
+        Ok(seq.values)
+    }
+    fn serialize_bool(self, _: bool) -> Result<Self::Ok, Self::Error> {
+        Err(HsonError::new("invalid HsonValue::Enum payload"))
+    }
+    fn serialize_i8(self, _: i8) -> Result<Self::Ok, Self::Error> {
+        Err(HsonError::new("invalid HsonValue::Enum payload"))
+    }
+    fn serialize_i16(self, _: i16) -> Result<Self::Ok, Self::Error> {
+        Err(HsonError::new("invalid HsonValue::Enum payload"))
+    }
+    fn serialize_i32(self, _: i32) -> Result<Self::Ok, Self::Error> {
+        Err(HsonError::new("invalid HsonValue::Enum payload"))
+    }
+    fn serialize_i64(self, _: i64) -> Result<Self::Ok, Self::Error> {
+        Err(HsonError::new("invalid HsonValue::Enum payload"))
+    }
+    fn serialize_u8(self, _: u8) -> Result<Self::Ok, Self::Error> {
+        Err(HsonError::new("invalid HsonValue::Enum payload"))
+    }
+    fn serialize_u16(self, _: u16) -> Result<Self::Ok, Self::Error> {
+        Err(HsonError::new("invalid HsonValue::Enum payload"))
+    }
+    fn serialize_u32(self, _: u32) -> Result<Self::Ok, Self::Error> {
+        Err(HsonError::new("invalid HsonValue::Enum payload"))
+    }
+    fn serialize_u64(self, _: u64) -> Result<Self::Ok, Self::Error> {
+        Err(HsonError::new("invalid HsonValue::Enum payload"))
+    }
+    fn serialize_f32(self, _: f32) -> Result<Self::Ok, Self::Error> {
+        Err(HsonError::new("invalid HsonValue::Enum payload"))
+    }
+    fn serialize_f64(self, _: f64) -> Result<Self::Ok, Self::Error> {
+        Err(HsonError::new("invalid HsonValue::Enum payload"))
+    }
+    fn serialize_char(self, _: char) -> Result<Self::Ok, Self::Error> {
+        Err(HsonError::new("invalid HsonValue::Enum payload"))
+    }
+    fn serialize_str(self, _: &str) -> Result<Self::Ok, Self::Error> {
+        Err(HsonError::new("invalid HsonValue::Enum payload"))
+    }
+    fn serialize_bytes(self, _: &[u8]) -> Result<Self::Ok, Self::Error> {
+        Err(HsonError::new("invalid HsonValue::Enum payload"))
+    }
+    fn serialize_none(self) -> Result<Self::Ok, Self::Error> {
+        Err(HsonError::new("invalid HsonValue::Enum payload"))
+    }
+    fn serialize_some<T: Serialize + ?Sized>(self, _: &T) -> Result<Self::Ok, Self::Error> {
+        Err(HsonError::new("invalid HsonValue::Enum payload"))
+    }
+    fn serialize_unit(self) -> Result<Self::Ok, Self::Error> {
+        Err(HsonError::new("invalid HsonValue::Enum payload"))
+    }
+    fn serialize_unit_struct(self, _: &'static str) -> Result<Self::Ok, Self::Error> {
+        Err(HsonError::new("invalid HsonValue::Enum payload"))
+    }
+    fn serialize_unit_variant(
+        self,
+        _: &'static str,
+        _: u32,
+        _: &'static str,
+    ) -> Result<Self::Ok, Self::Error> {
+        Err(HsonError::new("invalid HsonValue::Enum payload"))
+    }
+    fn serialize_newtype_struct<T: Serialize + ?Sized>(
+        self,
+        _: &'static str,
+        _: &T,
+    ) -> Result<Self::Ok, Self::Error> {
+        Err(HsonError::new("invalid HsonValue::Enum payload"))
+    }
+    fn serialize_newtype_variant<T: Serialize + ?Sized>(
+        self,
+        _: &'static str,
+        _: u32,
+        _: &'static str,
+        _: &T,
+    ) -> Result<Self::Ok, Self::Error> {
+        Err(HsonError::new("invalid HsonValue::Enum payload"))
+    }
+    fn serialize_tuple(self, _: usize) -> Result<Self::SerializeTuple, Self::Error> {
+        Err(HsonError::new("invalid HsonValue::Enum payload"))
+    }
+    fn serialize_tuple_struct(
+        self,
+        _: &'static str,
+        _: usize,
+    ) -> Result<Self::SerializeTupleStruct, Self::Error> {
+        Err(HsonError::new("invalid HsonValue::Enum payload"))
+    }
+    fn serialize_tuple_variant(
+        self,
+        _: &'static str,
+        _: u32,
+        _: &'static str,
+        _: usize,
+    ) -> Result<Self::SerializeTupleVariant, Self::Error> {
+        Err(HsonError::new("invalid HsonValue::Enum payload"))
+    }
+    fn serialize_map(self, _: Option<usize>) -> Result<Self::SerializeMap, Self::Error> {
+        Err(HsonError::new("invalid HsonValue::Enum payload"))
+    }
+    fn serialize_struct(
+        self,
+        _: &'static str,
+        _: usize,
+    ) -> Result<Self::SerializeStruct, Self::Error> {
+        Err(HsonError::new("invalid HsonValue::Enum payload"))
+    }
+    fn serialize_struct_variant(
+        self,
+        _: &'static str,
+        _: u32,
+        _: &'static str,
+        _: usize,
+    ) -> Result<Self::SerializeStructVariant, Self::Error> {
+        Err(HsonError::new("invalid HsonValue::Enum payload"))
+    }
+}
+
+struct EnumPayloadSeqSerializer<'a> {
+    values: Vec<HsonValue>,
+    budget: &'a mut Budget,
+    depth: usize,
+}
+
+impl SerializeSeq for EnumPayloadSeqSerializer<'_> {
+    type Ok = Vec<HsonValue>;
+    type Error = HsonError;
+
+    fn serialize_element<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), Self::Error> {
+        self.values.push(value.serialize(HsonSerializer {
+            budget: self.budget,
+            depth: self.depth,
+            key: false,
+        })?);
+        Ok(())
+    }
+
+    fn end(self) -> Result<Self::Ok, Self::Error> {
+        Ok(self.values)
     }
 }
 

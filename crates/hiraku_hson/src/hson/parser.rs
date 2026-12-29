@@ -858,6 +858,8 @@ impl<'a> HsonParser<'a> {
                     span,
                 );
             }
+            self.push_value("integer literal is out of range", span, None);
+            return SpannedHsonValue::null(span);
         }
 
         match cleaned.parse::<f64>() {

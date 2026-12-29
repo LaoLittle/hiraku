@@ -1,4 +1,9 @@
-use std::{collections::BTreeMap, ops::Range};
+use std::{
+    collections::{BTreeMap, HashSet},
+    ops::Range,
+};
+
+use serde::{Deserialize, Serialize};
 
 use crate::{
     Document, TextError,
@@ -72,7 +77,7 @@ fn validate_text_id(key: &str, range: Range<usize>) -> Result<(), TextError> {
     Ok(())
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct SourceChunk {
     clean_start: usize,
     clean_end: usize,
@@ -83,7 +88,7 @@ struct SourceChunk {
 
 /// Maps byte ranges in the `#id`-stripped template source back to valid UTF-8 byte ranges
 /// in the original source string (P1-02).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct SourceMap {
     chunks: Vec<SourceChunk>,
     orig_len: usize,
@@ -134,6 +139,39 @@ impl SourceMap {
     }
 }
 
+fn expr_needs_boundary_semicolon(expr: &Expr, next_slice: &str, first: u8) -> bool {
+    let starts_dot_ident = || {
+        first == b'.'
+            && next_slice
+                .as_bytes()
+                .get(1)
+                .copied()
+                .is_some_and(syntax::is_ident_start)
+    };
+    match expr {
+        Expr::Ident(_) | Expr::FieldAccess { .. } => {
+            syntax::is_ident_continue(first)
+                || matches!(first, b'(' | b'[' | b';')
+                || starts_dot_ident()
+        }
+        Expr::Bool { .. } | Expr::None { .. } | Expr::Auto { .. } => {
+            syntax::is_ident_continue(first) || first == b';' || starts_dot_ident()
+        }
+        Expr::Int { .. } | Expr::Float { .. } | Expr::Numeric { .. } => {
+            first.is_ascii_alphanumeric() || matches!(first, b'_' | b'%' | b'.' | b';')
+        }
+        Expr::Unary { expr: inner, .. } => expr_needs_boundary_semicolon(inner, next_slice, first),
+        Expr::FuncCall { .. } => matches!(first, b'[' | b';') || starts_dot_ident(),
+        Expr::Parenthesized { .. } | Expr::ContentBlock { .. } | Expr::Str { .. } => {
+            first == b';' || starts_dot_ident()
+        }
+        Expr::LetBinding {
+            init: Some(init), ..
+        } => expr_needs_boundary_semicolon(init, next_slice, first),
+        Expr::LetBinding { init: None, .. } | Expr::Error { .. } => first == b';',
+    }
+}
+
 fn needs_boundary_semicolon(prev: Option<&MarkupItem>, next: Option<&MarkupItem>, text: &str) -> bool {
     let Some(MarkupItem::HashExpr {
         semi_range: None,
@@ -150,31 +188,7 @@ fn needs_boundary_semicolon(prev: Option<&MarkupItem>, next: Option<&MarkupItem>
     let Some(&first) = next_slice.as_bytes().first() else {
         return false;
     };
-    match expr {
-        Expr::Ident(_) | Expr::FieldAccess { .. } => {
-            syntax::is_ident_continue(first)
-                || matches!(first, b'(' | b'[' | b';')
-                || (first == b'.' && next_slice.as_bytes().get(1).copied().is_some_and(syntax::is_ident_start))
-        }
-        Expr::Bool { .. } | Expr::None { .. } | Expr::Auto { .. } => {
-            syntax::is_ident_continue(first)
-                || first == b';'
-                || (first == b'.' && next_slice.as_bytes().get(1).copied().is_some_and(syntax::is_ident_start))
-        }
-        Expr::Int { .. } | Expr::Float { .. } | Expr::Numeric { .. } | Expr::Unary { .. } => {
-            first.is_ascii_alphanumeric()
-                || matches!(first, b'_' | b'%' | b'.' | b';')
-        }
-        Expr::FuncCall { .. } => {
-            matches!(first, b'[' | b';')
-                || (first == b'.' && next_slice.as_bytes().get(1).copied().is_some_and(syntax::is_ident_start))
-        }
-        Expr::Parenthesized { .. } | Expr::ContentBlock { .. } | Expr::Str { .. } => {
-            first == b';'
-                || (first == b'.' && next_slice.as_bytes().get(1).copied().is_some_and(syntax::is_ident_start))
-        }
-        Expr::LetBinding { .. } | Expr::Error { .. } => first == b';',
-    }
+    expr_needs_boundary_semicolon(expr, next_slice, first)
 }
 
 /// Extract and strip an optional top-level `#id[key]` (or legacy `#id("key")`)
@@ -323,11 +337,17 @@ fn parse_id_call(
 /// Statically validate `text` and collect its distinct `#env` field paths.
 pub(crate) fn env_paths(text: &str) -> Result<Vec<String>, TextError> {
     let parsed = parse_checked(text)?;
-    let mut evaluator = Evaluator::new(text, Data::Collect(Vec::new()));
+    let mut evaluator = Evaluator::new(
+        text,
+        Data::Collect {
+            paths: Vec::new(),
+            seen: HashSet::new(),
+        },
+    );
     let content = evaluator.eval_markup(&parsed.markup, 0)?;
     // Validate static constraints (such as non-empty ruby base when literal) too.
     validate_collected_ruby(&content.node)?;
-    let Data::Collect(paths) = evaluator.data else {
+    let Data::Collect { paths, .. } = evaluator.data else {
         unreachable!("collecting evaluator keeps its mode")
     };
     Ok(paths)
@@ -393,8 +413,11 @@ fn validate_collected_ruby(node: &ContentNode) -> Result<(), TextError> {
 enum Data<'a> {
     /// Rendered rich text: `env` is unavailable.
     Plain,
-    /// Template validation: record paths, bind placeholders.
-    Collect(Vec<String>),
+    /// Template validation: record distinct paths in source order, bind placeholders.
+    Collect {
+        paths: Vec<String>,
+        seen: HashSet<String>,
+    },
     Snapshot(&'a TextSnapshot),
 }
 
@@ -484,23 +507,29 @@ impl<'a> Evaluator<'a> {
         }
     }
 
-    fn scalar(&self, value: &TextValue, range: Range<usize>) -> Result<EvalValue, TextError> {
-        if let TextValue::String(value) = value
-            && value.len() > MAX_BYTES
-        {
-            return Err(TextError::new(
-                "text value exceeds the 64 KiB limit",
-                range,
-            ));
+    fn scalar(&mut self, value: &TextValue, range: Range<usize>) -> Result<EvalValue, TextError> {
+        if let TextValue::String(value) = value {
+            if value.len() > MAX_BYTES {
+                return Err(TextError::new(
+                    "text value exceeds the 64 KiB limit",
+                    range,
+                ));
+            }
+            self.charge_expansion(value.len(), 1, range)?;
+            return Ok(EvalValue::Str(value.clone()));
         }
         Ok(match value {
             TextValue::Int(value) => EvalValue::Int(*value),
             TextValue::Bool(value) => EvalValue::Bool(*value),
             TextValue::Float(value) if value.is_finite() => EvalValue::Float(*value),
-            TextValue::String(value) => EvalValue::Str(value.clone()),
+            TextValue::String(_) => unreachable!("handled above"),
             TextValue::UInt(value) => match i64::try_from(*value) {
                 Ok(value) => EvalValue::Int(value),
-                Err(_) => EvalValue::Str(value.to_string()),
+                Err(_) => {
+                    let text = value.to_string();
+                    self.charge_expansion(text.len(), 1, range)?;
+                    EvalValue::Str(text)
+                }
             },
             TextValue::Null => return Err(TextError::new("text value is null", range)),
             _ => {
@@ -523,8 +552,8 @@ impl<'a> Evaluator<'a> {
             Data::Plain => {
                 return Err(TextError::new("`env` values require a data snapshot", range));
             }
-            Data::Collect(paths) => {
-                if !paths.contains(&path) {
+            Data::Collect { paths, seen } => {
+                if seen.insert(path.clone()) {
                     paths.push(path);
                 }
                 return Ok(EvalValue::Placeholder);
@@ -718,18 +747,24 @@ impl<'a> Evaluator<'a> {
                         range,
                     ));
                 }
-                let val = self
-                    .bindings
+                let (bytes, nodes) = match self.bindings.get(ident.name.as_str()) {
+                    Some(EvalValue::Content(handle)) => (handle.bytes, handle.nodes),
+                    Some(EvalValue::Str(s)) => (s.len(), 1),
+                    Some(_) => (0, 0),
+                    None => {
+                        return Err(TextError::new(
+                            format!("unknown text constant `{}`", ident.name),
+                            range,
+                        ));
+                    }
+                };
+                if bytes > 0 || nodes > 0 {
+                    self.charge_expansion(bytes, nodes, range)?;
+                }
+                self.bindings
                     .get(ident.name.as_str())
                     .cloned()
-                    .ok_or_else(|| {
-                        TextError::new(
-                            format!("unknown text constant `{}`", ident.name),
-                            range.clone(),
-                        )
-                    })?;
-                self.charge_value(&val, range)?;
-                val
+                    .expect("checked binding exists")
             }
             Expr::LetBinding { name, init, .. } => {
                 let Some(name) = name else {
@@ -775,7 +810,7 @@ impl<'a> Evaluator<'a> {
                 };
                 let name = ident.name.as_str();
                 if name == "id" {
-                    if matches!(self.data, Data::Collect(_)) {
+                    if matches!(self.data, Data::Collect { .. }) {
                         return Err(TextError::new(
                             "`#id[key]` must appear at the top level of a translatable string literal",
                             range,
@@ -1197,5 +1232,128 @@ mod tests {
                 "template must reject reserved binding in {bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn regression_r2_p0_01a_list_and_enum_prefix_expansion_is_bounded() {
+        // Exact reproducer A: list marker prefix duplication.
+        let list_source = format!(
+            "#list(marker: \"{}\", {})",
+            "x".repeat(32_000),
+            "0,".repeat(16_000),
+        );
+        assert!(parse(&list_source).is_err());
+
+        // Enum numbering prefix duplication.
+        let enum_source = format!(
+            "#enum(numbering: \"{}1.\", {})",
+            "x".repeat(32_000),
+            "0,".repeat(16_000),
+        );
+        assert!(parse(&enum_source).is_err());
+
+        // Oversized indent + marker/numbering rejected before formatting.
+        let huge_list = format!(
+            "#list(indent: \"{}\", marker: \"{}\", 0)",
+            "x".repeat(32_768),
+            "y".repeat(32_768),
+        );
+        assert!(parse(&huge_list).is_err());
+
+        let huge_enum = format!(
+            "#enum(indent: \"{}\", numbering: \"{}\", 0)",
+            "x".repeat(32_768),
+            "y".repeat(32_768),
+        );
+        assert!(parse(&huge_enum).is_err());
+    }
+
+    #[test]
+    fn regression_r2_p0_01b_snapshot_env_argument_accumulation_is_bounded() {
+        // Exact reproducer B: snapshot `env.x` repeated 8,000 times with a 64 KiB string.
+        let source = format!("#list({})", "env.x,".repeat(8_000));
+        let mut snap = TextSnapshot::default();
+        snap.values.insert(
+            "x".into(),
+            std::sync::Arc::new(TextValue::String("a".repeat(65_536))),
+        );
+        assert!(parse_with_snapshot(&source, &snap).is_err());
+
+        // Repeated `#let` binding referencing a large snapshot string or literal string.
+        let let_env = format!("#let s = env.x;#list({})", "s,".repeat(8_000));
+        assert!(parse_with_snapshot(&let_env, &snap).is_err());
+
+        let let_lit = format!("#let s = \"{}\";#list({})", "a".repeat(40_000), "s,".repeat(1_000));
+        assert!(parse(&let_lit).is_err());
+    }
+
+    #[test]
+    fn regression_r2_p0_01c_ruby_reading_amplification_is_bounded() {
+        // Exact reproducer C: ruby reading repeated via `#let`.
+        let source = format!(
+            "#let x=ruby(\"{}\")[a];{}",
+            "r".repeat(48_000),
+            "#x".repeat(8_000),
+        );
+        assert!(parse(&source).is_err());
+        assert!(crate::template::Template::parse(&source).is_err());
+
+        // Owned font family metadata is also accounted for in content bytes.
+        let family_source = format!(
+            "#let x=family(\"{}\")[a];#x#x",
+            "f".repeat(48_000),
+        );
+        assert!(parse(&family_source).is_err());
+
+        // Direct runtime renderer enforces the byte budget on ruby reading copies before cloning.
+        let ruby_node = std::sync::Arc::new(ContentNode::Ruby {
+            reading: "r".repeat(48_000),
+            body: std::sync::Arc::new(ContentNode::Text("a".into())),
+            range: 0..0,
+        });
+        let seq = ContentNode::Sequence(vec![ruby_node.clone(), ruby_node]);
+        assert!(crate::runtime::render_document(&seq).is_err());
+    }
+
+    #[test]
+    fn regression_r2_p1_02_argument_extraction_and_env_dedup_are_linear() {
+        // Exact reproducer: 16,000 positional arguments in `#list(...)`.
+        let start = std::time::Instant::now();
+        let source = format!("#list({})", "0,".repeat(16_000));
+        let _ = parse(&source);
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(2),
+            "positional argument extraction took too long: {:?}",
+            start.elapsed()
+        );
+
+        // Repeated named arguments must also extract in linear time.
+        let start_named = std::time::Instant::now();
+        let named_source = format!("#list({}0)", "marker: \"a\",".repeat(3_000));
+        assert_eq!(parse(&named_source).expect("repeated named args").text, "a0");
+        assert!(
+            start_named.elapsed() < std::time::Duration::from_secs(2),
+            "named argument extraction took too long: {:?}",
+            start_named.elapsed()
+        );
+
+        // Distinct env-path collection preserves order and runs in linear time.
+        let start_env = std::time::Instant::now();
+        let mut env_src = String::new();
+        for i in 0..2_000 {
+            use std::fmt::Write;
+            write!(env_src, "#env.p{i} ").unwrap();
+        }
+        env_src.push_str("#env.p0 #env.p1999");
+        let tpl = crate::template::Template::parse(&env_src).expect("many env paths");
+        let collected: Vec<&str> = tpl.env_paths().collect();
+        assert_eq!(collected.len(), 2_000);
+        assert_eq!(collected[0], "p0");
+        assert_eq!(collected[1_999], "p1999");
+        assert!(
+            start_env.elapsed() < std::time::Duration::from_secs(2),
+            "env path collection took too long: {:?}",
+            start_env.elapsed()
+        );
     }
 }

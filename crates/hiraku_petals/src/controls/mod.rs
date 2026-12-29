@@ -154,6 +154,7 @@ impl Plugin for PetalsControlsPlugin {
                 button::PetalsButtonPlugin,
                 checkbox::PetalsCheckboxPlugin,
                 color_panel::PetalsColorPanelPlugin,
+                dimension_input::PetalsDimensionInputPlugin,
                 disclosure::PetalsDisclosurePlugin,
                 scalar_input::PetalsScalarInputPlugin,
                 switch::PetalsSwitchPlugin,

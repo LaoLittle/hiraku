@@ -65,6 +65,14 @@ impl TriviaPiece {
             TriviaKind::LineComment | TriviaKind::BlockComment
         )
     }
+
+    pub(crate) fn newline_count(&self) -> usize {
+        if self.kind == TriviaKind::Newline {
+            self.text.bytes().filter(|&b| b == b'\n').count().max(1)
+        } else {
+            0
+        }
+    }
 }
 
 /// Lexical token classification inside [`CstDocument`].
@@ -136,6 +144,19 @@ impl CstToken {
         self.trailing_trivia
             .last()
             .is_some_and(|piece| piece.kind == TriviaKind::Newline)
+    }
+
+    pub(crate) fn byte_len(&self) -> usize {
+        self.leading_trivia
+            .iter()
+            .map(|p| p.text.len())
+            .sum::<usize>()
+            + self.text.len()
+            + self
+                .trailing_trivia
+                .iter()
+                .map(|p| p.text.len())
+                .sum::<usize>()
     }
 }
 
@@ -233,7 +254,15 @@ impl CstDocument {
     /// Parse an HSON document into a lossless [`CstDocument`].
     pub fn parse(source: &str) -> Result<Self, HsonError> {
         let spanned = parse_spanned(source)?;
-        Ok(build_cst_from_spanned(source, &spanned))
+        build_cst_from_spanned(source, &spanned)
+    }
+
+    pub(crate) fn byte_len(&self) -> usize {
+        self.root.byte_len() + self.eof.byte_len()
+    }
+
+    pub(crate) fn syntax_token_count(&self) -> usize {
+        self.root.syntax_token_count()
     }
 
     /// Reconstruct the exact HSON source text from the CST.
@@ -287,7 +316,7 @@ impl CstDocument {
                     .iter()
                     .chain(token.trailing_trivia.iter())
                 {
-                    if piece.kind == TriviaKind::Newline && piece.text == "\r\n" {
+                    if piece.kind == TriviaKind::Newline && piece.text.contains("\r\n") {
                         found_crlf = true;
                         break;
                     }
@@ -332,6 +361,18 @@ impl CstValue {
         let mut out = String::new();
         self.write_source(&mut out);
         out
+    }
+
+    pub(crate) fn byte_len(&self) -> usize {
+        let mut total = 0usize;
+        self.for_each_token(&mut |tok| total += tok.byte_len());
+        total
+    }
+
+    pub(crate) fn syntax_token_count(&self) -> usize {
+        let mut count = 0usize;
+        self.for_each_token(&mut |_| count += 1);
+        count
     }
 
     pub fn as_map(&self) -> Option<&CstMap> {
@@ -518,6 +559,32 @@ impl CstSeq {
         self.elements.is_empty()
     }
 
+    pub fn is_multiline(&self) -> bool {
+        if self.open.ends_with_newline()
+            || self
+                .close
+                .leading_trivia
+                .iter()
+                .any(|p| p.kind == TriviaKind::Newline)
+        {
+            return true;
+        }
+        self.elements.iter().any(|el| {
+            el.value
+                .first_token()
+                .leading_trivia
+                .iter()
+                .any(|p| p.kind == TriviaKind::Newline)
+                || el.value.last_token().ends_with_newline()
+                || el.comma.as_ref().is_some_and(|c| {
+                    c.leading_trivia
+                        .iter()
+                        .any(|p| p.kind == TriviaKind::Newline)
+                        || c.ends_with_newline()
+                })
+        })
+    }
+
     pub(crate) fn for_each_token<'a>(&'a self, f: &mut impl FnMut(&'a CstToken)) {
         f(&self.open);
         for el in &self.elements {
@@ -569,10 +636,13 @@ impl CstMap {
                 .leading_trivia
                 .iter()
                 .any(|p| p.kind == TriviaKind::Newline)
-                || entry
-                    .comma
-                    .as_ref()
-                    .map_or_else(|| entry.value.last_token().ends_with_newline(), |c| c.ends_with_newline())
+                || entry.value.last_token().ends_with_newline()
+                || entry.comma.as_ref().is_some_and(|c| {
+                    c.leading_trivia
+                        .iter()
+                        .any(|p| p.kind == TriviaKind::Newline)
+                        || c.ends_with_newline()
+                })
         })
     }
 }
@@ -581,41 +651,41 @@ impl CstMap {
 // Lossless CST construction from SpannedHsonDocument + exact source gaps
 // ---------------------------------------------------------------------------
 
-fn build_cst_from_spanned(source: &str, doc: &SpannedHsonDocument) -> CstDocument {
+/// Cumulative ceiling on materialized [`TriviaPiece`] allocations per [`CstDocument`] (R2-P0-03).
+const MAX_CST_TRIVIA_PIECES: usize = crate::limits::MAX_SYNTAX_NODES * 2;
+
+fn build_cst_from_spanned(source: &str, doc: &SpannedHsonDocument) -> Result<CstDocument, HsonError> {
     let mut specs = Vec::new();
     collect_value_tokens(source, &doc.root, &mut specs);
 
     let mut tokens: Vec<CstToken> = Vec::with_capacity(specs.len());
     let mut cursor = 0usize;
+    let mut trivia_budget = MAX_CST_TRIVIA_PIECES;
 
     for (kind, span) in specs {
         let gap = &source[cursor..span.start];
-        let pieces = tokenize_trivia_gap(gap, cursor);
-        let leading_trivia = if let Some(prev) = tokens.last_mut() {
-            let (trailing, leading) = split_trailing_and_leading(pieces);
+        let has_prev = !tokens.is_empty();
+        let (trailing, leading) =
+            stream_trivia_gap(gap, cursor, has_prev, &mut trivia_budget)?;
+        if let Some(prev) = tokens.last_mut() {
             prev.trailing_trivia = trailing;
-            leading
-        } else {
-            pieces
-        };
+        }
         tokens.push(CstToken {
             kind,
             text: source[span.range()].to_owned(),
             span,
-            leading_trivia,
+            leading_trivia: leading,
             trailing_trivia: Vec::new(),
         });
         cursor = span.end;
     }
 
-    let tail_pieces = tokenize_trivia_gap(&source[cursor..], cursor);
-    let eof_leading = if let Some(last) = tokens.last_mut() {
-        let (trailing, leading) = split_trailing_and_leading(tail_pieces);
-        last.trailing_trivia = trailing;
-        leading
-    } else {
-        tail_pieces
-    };
+    let has_prev = !tokens.is_empty();
+    let (tail_trailing, eof_leading) =
+        stream_trivia_gap(&source[cursor..], cursor, has_prev, &mut trivia_budget)?;
+    if let Some(last) = tokens.last_mut() {
+        last.trailing_trivia = tail_trailing;
+    }
 
     let eof = CstToken {
         kind: CstTokenKind::Eof,
@@ -632,7 +702,7 @@ fn build_cst_from_spanned(source: &str, doc: &SpannedHsonDocument) -> CstDocumen
     let root = rebuild_value(source, &doc.root, &mut iter);
     debug_assert!(iter.next().is_none(), "all collected CST tokens must be consumed");
 
-    CstDocument { root, eof }
+    Ok(CstDocument { root, eof })
 }
 
 fn split_number_spans(source: &str, span: Span, has_percent: bool) -> (Option<Span>, Span, Option<Span>) {
@@ -880,142 +950,156 @@ fn rebuild_map(
     }
 }
 
-fn tokenize_trivia_gap(gap: &str, base_offset: usize) -> Vec<TriviaPiece> {
-    if gap.is_empty() {
-        return Vec::new();
-    }
-    let raw_tokens: Vec<(RawToken, usize, usize)> = {
-        let mut offset = 0usize;
-        let mut list = Vec::new();
-        for tok in lex::tokenize_with_template_expressions(gap, false) {
-            let start = offset;
-            offset += tok.len as usize;
-            list.push((tok.kind, start, offset));
+struct TriviaSink<'a> {
+    gap: &'a str,
+    base_offset: usize,
+    trailing: Vec<TriviaPiece>,
+    leading: Vec<TriviaPiece>,
+    in_trailing: bool,
+    pending: Option<(TriviaKind, usize, usize)>,
+    budget: &'a mut usize,
+}
+
+impl<'a> TriviaSink<'a> {
+    fn flush_pending(&mut self) -> Result<(), HsonError> {
+        let Some((kind, start, end)) = self.pending.take() else {
+            return Ok(());
+        };
+        if *self.budget == 0 {
+            return Err(HsonError::at(
+                "CST trivia budget exceeded",
+                Span {
+                    start: self.base_offset + start,
+                    end: self.base_offset + end,
+                },
+            ));
         }
-        list
+        *self.budget -= 1;
+        let piece = TriviaPiece {
+            kind,
+            text: self.gap[start..end].to_owned(),
+            span: Span {
+                start: self.base_offset + start,
+                end: self.base_offset + end,
+            },
+        };
+        if self.in_trailing {
+            self.trailing.push(piece);
+        } else {
+            self.leading.push(piece);
+        }
+        Ok(())
+    }
+
+    fn push(&mut self, kind: TriviaKind, start: usize, end: usize) -> Result<(), HsonError> {
+        if start == end {
+            return Ok(());
+        }
+        // In Roslyn attachment, the very first line break ends trailing_trivia and transitions
+        // subsequent trivia (including coalesced blank lines) into leading_trivia.
+        if self.in_trailing && kind == TriviaKind::Newline {
+            self.flush_pending()?;
+            self.pending = Some((kind, start, end));
+            self.flush_pending()?;
+            self.in_trailing = false;
+            return Ok(());
+        }
+        let coalescable = matches!(kind, TriviaKind::Whitespace | TriviaKind::Newline);
+        if coalescable
+            && let Some((prev_kind, _prev_start, prev_end)) = &mut self.pending
+            && *prev_kind == kind
+            && *prev_end == start
+        {
+            *prev_end = end;
+            return Ok(());
+        }
+        self.flush_pending()?;
+        self.pending = Some((kind, start, end));
+        if !coalescable {
+            self.flush_pending()?;
+        }
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<(Vec<TriviaPiece>, Vec<TriviaPiece>), HsonError> {
+        self.flush_pending()?;
+        Ok((self.trailing, self.leading))
+    }
+}
+
+/// Streams trivia tokenization for `gap` without allocating an intermediate raw-token vector,
+/// coalesces consecutive whitespace and newline runs, and enforces the cumulative CST trivia
+/// piece budget (R2-P0-03).
+fn stream_trivia_gap(
+    gap: &str,
+    base_offset: usize,
+    has_prev: bool,
+    trivia_budget: &mut usize,
+) -> Result<(Vec<TriviaPiece>, Vec<TriviaPiece>), HsonError> {
+    if gap.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let mut sink = TriviaSink {
+        gap,
+        base_offset,
+        trailing: Vec::new(),
+        leading: Vec::new(),
+        in_trailing: has_prev,
+        pending: None,
+        budget: trivia_budget,
     };
 
-    let mut pieces = Vec::with_capacity(raw_tokens.len());
-    let mut idx = 0usize;
-    while idx < raw_tokens.len() {
-        let (kind, start, end) = raw_tokens[idx];
+    let mut offset = 0usize;
+    let mut iter = lex::tokenize_with_template_expressions(gap, false).peekable();
+    while let Some(tok) = iter.next() {
+        let start = offset;
+        let end = start + tok.len as usize;
+        offset = end;
         let slice = &gap[start..end];
-        let next_is_lf = raw_tokens
-            .get(idx + 1)
-            .is_some_and(|(next_kind, _, _)| matches!(next_kind, RawToken::NewLine));
+        let next_is_lf = iter
+            .peek()
+            .is_some_and(|next| matches!(next.kind, RawToken::NewLine));
 
-        match kind {
+        match tok.kind {
             RawToken::Whitespace if slice.ends_with('\r') && next_is_lf => {
                 let prefix_len = slice.len() - 1;
                 if prefix_len > 0 {
-                    pieces.push(TriviaPiece {
-                        kind: TriviaKind::Whitespace,
-                        text: slice[..prefix_len].to_owned(),
-                        span: Span {
-                            start: base_offset + start,
-                            end: base_offset + start + prefix_len,
-                        },
-                    });
+                    sink.push(TriviaKind::Whitespace, start, start + prefix_len)?;
                 }
-                let (_, _, lf_end) = raw_tokens[idx + 1];
-                pieces.push(TriviaPiece {
-                    kind: TriviaKind::Newline,
-                    text: gap[start + prefix_len..lf_end].to_owned(),
-                    span: Span {
-                        start: base_offset + start + prefix_len,
-                        end: base_offset + lf_end,
-                    },
-                });
-                idx += 2;
+                if let Some(lf) = iter.next() {
+                    let lf_end = offset + lf.len as usize;
+                    offset = lf_end;
+                    sink.push(TriviaKind::Newline, start + prefix_len, lf_end)?;
+                }
             }
             RawToken::LineComment { .. } if slice.ends_with('\r') && next_is_lf => {
                 let comment_len = slice.len() - 1;
-                pieces.push(TriviaPiece {
-                    kind: TriviaKind::LineComment,
-                    text: slice[..comment_len].to_owned(),
-                    span: Span {
-                        start: base_offset + start,
-                        end: base_offset + start + comment_len,
-                    },
-                });
-                let (_, _, lf_end) = raw_tokens[idx + 1];
-                pieces.push(TriviaPiece {
-                    kind: TriviaKind::Newline,
-                    text: gap[start + comment_len..lf_end].to_owned(),
-                    span: Span {
-                        start: base_offset + start + comment_len,
-                        end: base_offset + lf_end,
-                    },
-                });
-                idx += 2;
+                sink.push(TriviaKind::LineComment, start, start + comment_len)?;
+                if let Some(lf) = iter.next() {
+                    let lf_end = offset + lf.len as usize;
+                    offset = lf_end;
+                    sink.push(TriviaKind::Newline, start + comment_len, lf_end)?;
+                }
             }
             RawToken::Whitespace => {
-                pieces.push(TriviaPiece {
-                    kind: TriviaKind::Whitespace,
-                    text: slice.to_owned(),
-                    span: Span {
-                        start: base_offset + start,
-                        end: base_offset + end,
-                    },
-                });
-                idx += 1;
+                sink.push(TriviaKind::Whitespace, start, end)?;
             }
             RawToken::NewLine => {
-                pieces.push(TriviaPiece {
-                    kind: TriviaKind::Newline,
-                    text: slice.to_owned(),
-                    span: Span {
-                        start: base_offset + start,
-                        end: base_offset + end,
-                    },
-                });
-                idx += 1;
+                sink.push(TriviaKind::Newline, start, end)?;
             }
             RawToken::LineComment { .. } => {
-                pieces.push(TriviaPiece {
-                    kind: TriviaKind::LineComment,
-                    text: slice.to_owned(),
-                    span: Span {
-                        start: base_offset + start,
-                        end: base_offset + end,
-                    },
-                });
-                idx += 1;
+                sink.push(TriviaKind::LineComment, start, end)?;
             }
             RawToken::BlockComment { .. } => {
-                pieces.push(TriviaPiece {
-                    kind: TriviaKind::BlockComment,
-                    text: slice.to_owned(),
-                    span: Span {
-                        start: base_offset + start,
-                        end: base_offset + end,
-                    },
-                });
-                idx += 1;
+                sink.push(TriviaKind::BlockComment, start, end)?;
             }
             _ => {
-                pieces.push(TriviaPiece {
-                    kind: TriviaKind::Whitespace,
-                    text: slice.to_owned(),
-                    span: Span {
-                        start: base_offset + start,
-                        end: base_offset + end,
-                    },
-                });
-                idx += 1;
+                sink.push(TriviaKind::Whitespace, start, end)?;
             }
         }
     }
-    pieces
-}
 
-fn split_trailing_and_leading(mut pieces: Vec<TriviaPiece>) -> (Vec<TriviaPiece>, Vec<TriviaPiece>) {
-    if let Some(nl_idx) = pieces.iter().position(|p| p.kind == TriviaKind::Newline) {
-        let leading = pieces.split_off(nl_idx + 1);
-        (pieces, leading)
-    } else {
-        (pieces, Vec::new())
-    }
+    sink.finish()
 }
 
 #[cfg(test)]
@@ -1085,5 +1169,22 @@ mod tests {
         let doc = CstDocument::parse(src).expect("parse");
         let texts: Vec<&str> = doc.comments().into_iter().map(|c| c.text.as_str()).collect();
         assert_eq!(texts, vec!["// a", "/* b */", "// c", "// d", "// e"]);
+    }
+
+    #[test]
+    fn regression_r2_p0_03_cst_trivia_coalesces_newlines_and_enforces_piece_budget() {
+        let many_newlines = format!("{}0", "\n".repeat(16_000_000));
+        let doc = CstDocument::parse(&many_newlines).expect("coalesced newlines fit budget");
+        assert_eq!(
+            doc.root.first_token().leading_trivia.len(),
+            1,
+            "consecutive newlines must coalesce into a single TriviaPiece"
+        );
+        assert_eq!(doc.to_source().len(), many_newlines.len());
+
+        let alternating = format!("{}0", " \n".repeat(600_000));
+        let err = CstDocument::parse(&alternating)
+            .expect_err("alternating non-coalescable trivia must hit CST trivia budget");
+        assert!(err.to_string().contains("CST trivia budget"), "{err}");
     }
 }

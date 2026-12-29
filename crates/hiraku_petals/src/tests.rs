@@ -3342,3 +3342,545 @@ fn regression_p2_08_unit_switch_preserves_display_spelling_and_invalidates_on_ne
         "0"
     );
 }
+
+#[test]
+fn regression_r2_p1_13_active_sync_enforces_unit_policy_dropdown_and_hard_bounds() {
+    use crate::{
+        DimensionInputState, DimensionUnitSelectorMode, DimensionValueChange, DropdownRow,
+        PetalsDimensionInputProps, PetalsDimensionUnit, ScalarInputConfig, ValidationState,
+        is_dimension_input_active, spawn_dimension_input, sync_dimension_input,
+    };
+    use bevy::picking::{
+        events::{PointerPress, PointerRelease},
+        pointer::PointerButton,
+    };
+
+    #[derive(Resource, Default)]
+    struct Log(Vec<(PetalsDimensionUnit, Option<f64>, String, bool)>);
+
+    let mut app = test_app();
+    app.init_resource::<Log>();
+    app.world_mut().spawn((Window::default(), PrimaryWindow));
+    let root = app.world_mut().spawn(Node::default()).id();
+
+    // 1. Exact reproducer: Spawn Px(320), begin editing, sync allowed_units = [Pct], commit draft.
+    let parts = spawn_dimension_input(
+        app.world_mut(),
+        root,
+        PetalsDimensionInputProps::from_number(PetalsDimensionUnit::Px, 320.0),
+    );
+    app.world_mut().entity_mut(parts.root).observe(
+        |ev: On<DimensionValueChange>, mut log: ResMut<Log>| {
+            log.0.push((
+                ev.unit,
+                ev.value,
+                ev.formatted_number.clone(),
+                ev.committed,
+            ));
+        },
+    );
+    app.update();
+
+    let pointer = Pointer::new(
+        PointerId::Mouse,
+        Location {
+            target: NormalizedRenderTarget::None {
+                width: 400,
+                height: 300,
+            },
+            position: Vec2::new(40.0, 12.0),
+        },
+    );
+    let hit = HitData::new(parts.scalar.scrubber, 0.0, None, None);
+    app.world_mut().trigger(PointerPress {
+        entity: parts.scalar.scrubber,
+        pointer: pointer.clone(),
+        button: PointerButton::Primary,
+        hit: hit.clone(),
+        count: 1,
+    });
+    app.world_mut().trigger(PointerRelease {
+        entity: parts.scalar.scrubber,
+        pointer: pointer.clone(),
+        button: PointerButton::Primary,
+        hit: hit.clone(),
+    });
+    app.update();
+    assert!(is_dimension_input_active(app.world(), parts.root));
+
+    // Sync narrows allowed_units to [Pct] while editing.
+    sync_dimension_input(
+        app.world_mut(),
+        parts.root,
+        &PetalsDimensionInputProps::from_number(PetalsDimensionUnit::Pct, 50.0)
+            .with_allowed_units(vec![PetalsDimensionUnit::Pct]),
+    );
+    assert_eq!(
+        app.world().get::<DimensionInputState>(parts.root).unwrap().unit,
+        PetalsDimensionUnit::Pct
+    );
+    assert_eq!(app.world().get::<Text>(parts.unit_label).unwrap().0, "%");
+
+    // User types a valid numeric draft "42" and commits with Enter.
+    app.world_mut()
+        .get_mut::<EditableText>(parts.scalar.text_input)
+        .unwrap()
+        .editor_mut()
+        .set_text("42");
+    app.world_mut()
+        .resource_mut::<ButtonInput<KeyCode>>()
+        .press(KeyCode::Enter);
+    app.update();
+    app.world_mut()
+        .resource_mut::<ButtonInput<KeyCode>>()
+        .reset_all();
+    app.update();
+
+    assert_eq!(
+        app.world().resource::<Log>().0,
+        vec![(PetalsDimensionUnit::Pct, Some(42.0), "42".into(), true)]
+    );
+
+    // 2. Open dropdown is dismissed when allowed_units changes so stale options cannot remain.
+    sync_dimension_input(
+        app.world_mut(),
+        parts.root,
+        &PetalsDimensionInputProps::from_number(PetalsDimensionUnit::Px, 100.0)
+            .with_allowed_units(PetalsDimensionUnit::ALL.to_vec())
+            .with_selector_mode(DimensionUnitSelectorMode::Dropdown),
+    );
+    app.world_mut().trigger(Activate {
+        entity: parts.unit_button,
+    });
+    app.update();
+    assert!(
+        app.world()
+            .get::<DimensionInputState>(parts.root)
+            .unwrap()
+            .open_dropdown
+            .is_some()
+    );
+
+    sync_dimension_input(
+        app.world_mut(),
+        parts.root,
+        &PetalsDimensionInputProps::from_number(PetalsDimensionUnit::Pct, 60.0)
+            .with_allowed_units(vec![PetalsDimensionUnit::Pct, PetalsDimensionUnit::Vw])
+            .with_selector_mode(DimensionUnitSelectorMode::Dropdown),
+    );
+    app.update();
+    assert!(
+        app.world()
+            .get::<DimensionInputState>(parts.root)
+            .unwrap()
+            .open_dropdown
+            .is_none()
+    );
+    assert_eq!(
+        app.world().get::<DimensionInputState>(parts.root).unwrap().unit,
+        PetalsDimensionUnit::Pct
+    );
+    let stale_rows = app
+        .world_mut()
+        .query::<&DropdownRow>()
+        .iter(app.world())
+        .count();
+    assert_eq!(stale_rows, 0, "obsolete dropdown options must be dismissed");
+
+    // 3. Active hard-bound tightening rejects out-of-bounds commits and reconciles on cancel.
+    sync_dimension_input(
+        app.world_mut(),
+        parts.root,
+        &PetalsDimensionInputProps::from_number(PetalsDimensionUnit::Px, 320.0),
+    );
+    app.world_mut().resource_mut::<Log>().0.clear();
+    app.world_mut().trigger(PointerPress {
+        entity: parts.scalar.scrubber,
+        pointer: pointer.clone(),
+        button: PointerButton::Primary,
+        hit: hit.clone(),
+        count: 1,
+    });
+    app.world_mut().trigger(PointerRelease {
+        entity: parts.scalar.scrubber,
+        pointer,
+        button: PointerButton::Primary,
+        hit,
+    });
+    app.update();
+
+    sync_dimension_input(
+        app.world_mut(),
+        parts.root,
+        &PetalsDimensionInputProps::from_number(PetalsDimensionUnit::Px, 80.0)
+            .with_hard_range(Some(0.0), Some(100.0)),
+    );
+    assert!(matches!(
+        app.world()
+            .get::<ScalarInputConfig>(parts.scalar.root)
+            .unwrap()
+            .validation,
+        ValidationState::Error(_)
+    ));
+
+    // Trying to commit 200 under tightened hard_max=100 must fail.
+    app.world_mut()
+        .get_mut::<EditableText>(parts.scalar.text_input)
+        .unwrap()
+        .editor_mut()
+        .set_text("200");
+    app.world_mut()
+        .resource_mut::<ButtonInput<KeyCode>>()
+        .press(KeyCode::Enter);
+    app.update();
+    app.world_mut()
+        .resource_mut::<ButtonInput<KeyCode>>()
+        .reset_all();
+    app.update();
+    assert!(app.world().resource::<Log>().0.is_empty());
+
+    // Cancelling with Escape reconciles the pending external sync cleanly to Px(80).
+    app.world_mut()
+        .resource_mut::<ButtonInput<KeyCode>>()
+        .press(KeyCode::Escape);
+    app.update();
+    app.world_mut()
+        .resource_mut::<ButtonInput<KeyCode>>()
+        .reset_all();
+    app.update();
+    assert!(!is_dimension_input_active(app.world(), parts.root));
+    assert_eq!(
+        app.world()
+            .get::<EditableText>(parts.scalar.text_input)
+            .unwrap()
+            .value()
+            .to_string(),
+        "80"
+    );
+    assert_eq!(
+        app.world()
+            .get::<ScalarInputConfig>(parts.scalar.root)
+            .unwrap()
+            .fallback_value,
+        80.0
+    );
+
+    // 4. Shrinking allowed_units to keyword-only [Fit] during active scalar edit exits edit cleanly.
+    app.world_mut().trigger(PointerPress {
+        entity: parts.scalar.scrubber,
+        pointer: Pointer::new(
+            PointerId::Mouse,
+            Location {
+                target: NormalizedRenderTarget::None {
+                    width: 400,
+                    height: 300,
+                },
+                position: Vec2::new(40.0, 12.0),
+            },
+        ),
+        button: PointerButton::Primary,
+        hit: HitData::new(parts.scalar.scrubber, 0.0, None, None),
+        count: 1,
+    });
+    app.world_mut().trigger(PointerRelease {
+        entity: parts.scalar.scrubber,
+        pointer: Pointer::new(
+            PointerId::Mouse,
+            Location {
+                target: NormalizedRenderTarget::None {
+                    width: 400,
+                    height: 300,
+                },
+                position: Vec2::new(40.0, 12.0),
+            },
+        ),
+        button: PointerButton::Primary,
+        hit: HitData::new(parts.scalar.scrubber, 0.0, None, None),
+    });
+    app.update();
+    assert!(is_dimension_input_active(app.world(), parts.root));
+
+    sync_dimension_input(
+        app.world_mut(),
+        parts.root,
+        &PetalsDimensionInputProps::keyword(PetalsDimensionUnit::Fit, 80.0)
+            .with_allowed_units(vec![PetalsDimensionUnit::Fit]),
+    );
+    app.update();
+    assert!(!is_dimension_input_active(app.world(), parts.root));
+    assert_eq!(
+        app.world().get::<DimensionInputState>(parts.root).unwrap().unit,
+        PetalsDimensionUnit::Fit
+    );
+    assert_eq!(
+        app.world().get::<Node>(parts.scalar.root).unwrap().display,
+        Display::None
+    );
+}
+
+#[test]
+fn regression_r2_p1_14_scalar_rounding_preserves_finite_output_and_hard_bounds() {
+    use crate::{
+        DimensionValueChange, PetalsDimensionInputProps, PetalsDimensionUnit,
+        PetalsScalarInputProps, ValidationState, clean_scalar_float,
+        compute_scalar_drag_value_with_bounds, format_scalar_value, parse_scalar_text,
+        spawn_dimension_input, validate_scalar_text,
+    };
+    use bevy::picking::{
+        events::{PointerPress, PointerRelease},
+        pointer::PointerButton,
+    };
+
+    // Reproducer A: extreme finite inputs never overflow `* 1_000_000.0` to `inf`.
+    for v in [1e308_f64, -1e308, f64::MAX, -f64::MAX, 1e20] {
+        let cleaned = clean_scalar_float(v, true, 6);
+        assert!(cleaned.is_finite(), "clean_scalar_float overflowed for {v}");
+        let props = PetalsDimensionInputProps::from_number(PetalsDimensionUnit::Px, v);
+        assert!(
+            !props.raw_text.contains("inf") && !props.raw_text.contains("NaN"),
+            "non-finite dimension text for {v}: {}",
+            props.raw_text
+        );
+        assert_eq!(parse_scalar_text(&props.raw_text, true), Some(v));
+
+        let scalar_props = PetalsScalarInputProps::from_number(v, true);
+        assert_eq!(parse_scalar_text(&scalar_props.raw_text, true), Some(v));
+
+        let zero_dec = format_scalar_value(v, true, 0, 0);
+        assert!(!zero_dec.contains("inf") && !zero_dec.contains("NaN"));
+        assert_eq!(parse_scalar_text(&zero_dec, true), Some(v));
+    }
+
+    // Reproducer B: `with_decimals(0, 2)` + `hard_max = 1.006` must not round up to `1.01`.
+    let clamped_hi = compute_scalar_drag_value_with_bounds(
+        1.0,
+        1.0,
+        true,
+        None,
+        Some(1.006),
+        None,
+        Some(1.006),
+        Some(1.0),
+        false,
+        2,
+    );
+    assert!(
+        clamped_hi <= 1.006,
+        "clamped value {clamped_hi} exceeded hard_max 1.006"
+    );
+    assert_eq!(clamped_hi, 1.006);
+
+    // Symmetric lower bound: `hard_min = 1.004` with `max_decimals = 2` must not round down to `1.0`.
+    let clamped_lo = compute_scalar_drag_value_with_bounds(
+        2.0,
+        -2.0,
+        true,
+        Some(1.004),
+        None,
+        Some(1.004),
+        None,
+        Some(1.0),
+        false,
+        2,
+    );
+    assert!(
+        clamped_lo >= 1.004,
+        "clamped value {clamped_lo} fell below hard_min 1.004"
+    );
+    assert_eq!(clamped_lo, 1.004);
+
+    // End-to-end arrow-up step on mounted PetalsDimensionInput respects hard_max and preserves precision.
+    #[derive(Resource, Default)]
+    struct Log(Vec<(Option<f64>, String)>);
+
+    let mut app = test_app();
+    app.init_resource::<Log>();
+    let root = app.world_mut().spawn(Node::default()).id();
+    let props = PetalsDimensionInputProps::from_number(PetalsDimensionUnit::Px, 1.0)
+        .with_decimals(0, 2)
+        .with_hard_range(None, Some(1.006));
+    let parts = spawn_dimension_input(app.world_mut(), root, props);
+    app.world_mut().entity_mut(parts.root).observe(
+        |ev: On<DimensionValueChange>, mut log: ResMut<Log>| {
+            log.0.push((ev.value, ev.formatted_number.clone()));
+        },
+    );
+    app.update();
+
+    let pointer = Pointer::new(
+        PointerId::Mouse,
+        Location {
+            target: NormalizedRenderTarget::None {
+                width: 400,
+                height: 300,
+            },
+            position: Vec2::new(40.0, 12.0),
+        },
+    );
+    let hit = HitData::new(parts.scalar.scrubber, 0.0, None, None);
+    app.world_mut().trigger(PointerPress {
+        entity: parts.scalar.scrubber,
+        pointer: pointer.clone(),
+        button: PointerButton::Primary,
+        hit: hit.clone(),
+        count: 1,
+    });
+    app.world_mut().trigger(PointerRelease {
+        entity: parts.scalar.scrubber,
+        pointer,
+        button: PointerButton::Primary,
+        hit,
+    });
+    app.update();
+
+    app.world_mut()
+        .resource_mut::<ButtonInput<KeyCode>>()
+        .press(KeyCode::ArrowUp);
+    app.update();
+    app.world_mut()
+        .resource_mut::<ButtonInput<KeyCode>>()
+        .reset_all();
+    app.update();
+
+    let last = app
+        .world()
+        .resource::<Log>()
+        .0
+        .last()
+        .cloned()
+        .expect("arrow step must emit DimensionValueChange");
+    assert_eq!(last.0, Some(1.006));
+    assert_eq!(last.1, "1.006");
+    assert_eq!(
+        validate_scalar_text(&last.1, true, None, Some(1.006)),
+        ValidationState::Valid
+    );
+    assert_eq!(
+        app.world()
+            .get::<EditableText>(parts.scalar.text_input)
+            .unwrap()
+            .value()
+            .to_string(),
+        "1.006"
+    );
+}
+
+#[test]
+fn regression_r2_p1_15_cancel_preserves_precise_committed_fallback_behind_rounded_display() {
+    use crate::{
+        DimensionInputState, DimensionValueChange, PetalsDimensionInputProps, PetalsDimensionUnit,
+        ScalarInputConfig, set_dimension_unit, spawn_dimension_input,
+    };
+    use bevy::picking::{
+        events::{PointerCancel, PointerDrag, PointerPress},
+        pointer::PointerButton,
+    };
+
+    #[derive(Resource, Default)]
+    struct Log(Vec<(PetalsDimensionUnit, Option<f64>, String, bool)>);
+
+    let mut app = test_app();
+    app.init_resource::<Log>();
+    let root = app.world_mut().spawn(Node::default()).id();
+
+    let precise = 0.0000004_f64;
+    let props = PetalsDimensionInputProps::from_number(PetalsDimensionUnit::Px, precise);
+    assert_eq!(props.raw_text, "0");
+    let parts = spawn_dimension_input(app.world_mut(), root, props);
+    app.world_mut().entity_mut(parts.root).observe(
+        |ev: On<DimensionValueChange>, mut log: ResMut<Log>| {
+            log.0.push((
+                ev.unit,
+                ev.value,
+                ev.formatted_number.clone(),
+                ev.committed,
+            ));
+        },
+    );
+    app.update();
+
+    // Begin a scrub, generate a live preview, then cancel the scrub.
+    let pointer = Pointer::new(
+        PointerId::Mouse,
+        Location {
+            target: NormalizedRenderTarget::None {
+                width: 400,
+                height: 300,
+            },
+            position: Vec2::new(40.0, 12.0),
+        },
+    );
+    let hit = HitData::new(parts.scalar.scrubber, 0.0, None, None);
+    app.world_mut().trigger(PointerPress {
+        entity: parts.scalar.scrubber,
+        pointer: pointer.clone(),
+        button: PointerButton::Primary,
+        hit: hit.clone(),
+        count: 1,
+    });
+    app.world_mut().trigger(PointerDrag {
+        entity: parts.scalar.scrubber,
+        pointer: pointer.clone(),
+        button: PointerButton::Primary,
+        distance: Vec2::new(20.0, 0.0),
+        delta: Vec2::new(20.0, 0.0),
+    });
+    app.update();
+    assert!(
+        app.world()
+            .resource::<Log>()
+            .0
+            .iter()
+            .any(|(_, v, _, committed)| !committed && v.is_some_and(|n| n > 0.5)),
+        "drag must emit a live preview"
+    );
+
+    app.world_mut().trigger(PointerCancel {
+        entity: parts.scalar.scrubber,
+        pointer: pointer.clone(),
+        hit: hit.clone(),
+    });
+    app.update();
+
+    // Authoritative numeric state must be restored to 0.0000004 (NOT rounded display 0.0).
+    assert_eq!(
+        app.world()
+            .get::<DimensionInputState>(parts.root)
+            .unwrap()
+            .last_numeric_value,
+        precise
+    );
+    assert_eq!(
+        app.world()
+            .get::<ScalarInputConfig>(parts.scalar.root)
+            .unwrap()
+            .fallback_value,
+        precise
+    );
+    assert_eq!(
+        app.world()
+            .get::<EditableText>(parts.scalar.text_input)
+            .unwrap()
+            .value()
+            .to_string(),
+        "0"
+    );
+
+    // Switching through Fit and back to Px must preserve 0.0000004.
+    app.world_mut().resource_mut::<Log>().0.clear();
+    assert!(set_dimension_unit(
+        app.world_mut(),
+        parts.root,
+        PetalsDimensionUnit::Fit
+    ));
+    assert!(set_dimension_unit(
+        app.world_mut(),
+        parts.root,
+        PetalsDimensionUnit::Px
+    ));
+    app.update();
+    assert_eq!(
+        app.world().resource::<Log>().0.last(),
+        Some(&(PetalsDimensionUnit::Px, Some(precise), "0".into(), true))
+    );
+}

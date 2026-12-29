@@ -126,11 +126,11 @@ impl<'de> de::Deserializer<'de> for &SpannedHsonValue {
         name: &'static str,
         visitor: V,
     ) -> Result<V::Value, Self::Error> {
-        let _depth = deserialization_budget::enter()?;
         let span = self.span;
         let res = if name == HSON_VALUE_TOKEN {
             visitor.visit_newtype_struct(NativeSpannedValueDeserializer(self))
         } else {
+            let _depth = deserialization_budget::enter()?;
             visitor.visit_newtype_struct(self)
         };
         res.map_err(|err| err.with_span(span))
@@ -600,6 +600,93 @@ impl<'de> de::Deserializer<'de> for SpannedMapKeyDeserializer<'_> {
             .map_err(|e: HsonError| e.with_span(self.span))
     }
 
+    fn deserialize_bool<V: Visitor<'de>>(self, v: V) -> Result<V::Value, Self::Error> {
+        match self.key {
+            "true" => v
+                .visit_bool(true)
+                .map_err(|e: HsonError| e.with_span(self.span)),
+            "false" => v
+                .visit_bool(false)
+                .map_err(|e: HsonError| e.with_span(self.span)),
+            _ => Err(HsonError::serde_at(
+                format!("invalid boolean map key `{}`", self.key),
+                self.span,
+            )),
+        }
+    }
+
+    fn deserialize_i8<V: Visitor<'de>>(self, v: V) -> Result<V::Value, Self::Error> {
+        self.key
+            .parse()
+            .map_err(|error: std::num::ParseIntError| {
+                HsonError::serde_at(error.to_string(), self.span)
+            })
+            .and_then(|n| {
+                v.visit_i8(n)
+                    .map_err(|e: HsonError| e.with_span(self.span))
+            })
+    }
+
+    fn deserialize_i16<V: Visitor<'de>>(self, v: V) -> Result<V::Value, Self::Error> {
+        self.key
+            .parse()
+            .map_err(|error: std::num::ParseIntError| {
+                HsonError::serde_at(error.to_string(), self.span)
+            })
+            .and_then(|n| {
+                v.visit_i16(n)
+                    .map_err(|e: HsonError| e.with_span(self.span))
+            })
+    }
+
+    fn deserialize_i32<V: Visitor<'de>>(self, v: V) -> Result<V::Value, Self::Error> {
+        self.key
+            .parse()
+            .map_err(|error: std::num::ParseIntError| {
+                HsonError::serde_at(error.to_string(), self.span)
+            })
+            .and_then(|n| {
+                v.visit_i32(n)
+                    .map_err(|e: HsonError| e.with_span(self.span))
+            })
+    }
+
+    fn deserialize_i64<V: Visitor<'de>>(self, v: V) -> Result<V::Value, Self::Error> {
+        self.key
+            .parse()
+            .map_err(|error: std::num::ParseIntError| {
+                HsonError::serde_at(error.to_string(), self.span)
+            })
+            .and_then(|n| {
+                v.visit_i64(n)
+                    .map_err(|e: HsonError| e.with_span(self.span))
+            })
+    }
+
+    fn deserialize_u8<V: Visitor<'de>>(self, v: V) -> Result<V::Value, Self::Error> {
+        self.key
+            .parse()
+            .map_err(|error: std::num::ParseIntError| {
+                HsonError::serde_at(error.to_string(), self.span)
+            })
+            .and_then(|n| {
+                v.visit_u8(n)
+                    .map_err(|e: HsonError| e.with_span(self.span))
+            })
+    }
+
+    fn deserialize_u16<V: Visitor<'de>>(self, v: V) -> Result<V::Value, Self::Error> {
+        self.key
+            .parse()
+            .map_err(|error: std::num::ParseIntError| {
+                HsonError::serde_at(error.to_string(), self.span)
+            })
+            .and_then(|n| {
+                v.visit_u16(n)
+                    .map_err(|e: HsonError| e.with_span(self.span))
+            })
+    }
+
     fn deserialize_u32<V: Visitor<'de>>(self, v: V) -> Result<V::Value, Self::Error> {
         self.key
             .parse()
@@ -624,16 +711,28 @@ impl<'de> de::Deserializer<'de> for SpannedMapKeyDeserializer<'_> {
             })
     }
 
-    fn deserialize_i64<V: Visitor<'de>>(self, v: V) -> Result<V::Value, Self::Error> {
-        self.key
-            .parse()
-            .map_err(|error: std::num::ParseIntError| {
-                HsonError::serde_at(error.to_string(), self.span)
-            })
-            .and_then(|n| {
-                v.visit_i64(n)
-                    .map_err(|e: HsonError| e.with_span(self.span))
-            })
+    fn deserialize_char<V: Visitor<'de>>(self, v: V) -> Result<V::Value, Self::Error> {
+        let mut chars = self.key.chars();
+        if let (Some(ch), None) = (chars.next(), chars.next()) {
+            v.visit_char(ch)
+                .map_err(|e: HsonError| e.with_span(self.span))
+        } else {
+            Err(HsonError::serde_at(
+                "expected one-character string map key",
+                self.span,
+            ))
+        }
+    }
+
+    fn deserialize_enum<V: Visitor<'de>>(
+        self,
+        _name: &'static str,
+        _variants: &'static [&'static str],
+        v: V,
+    ) -> Result<V::Value, Self::Error> {
+        let span = self.span;
+        v.visit_enum(self.key.into_deserializer())
+            .map_err(|e: HsonError| e.with_span(span))
     }
 
     fn deserialize_newtype_struct<V: Visitor<'de>>(
@@ -646,8 +745,8 @@ impl<'de> de::Deserializer<'de> for SpannedMapKeyDeserializer<'_> {
     }
 
     serde::forward_to_deserialize_any! {
-        bool i8 i16 i32 u8 u16 f32 f64 char bytes byte_buf option unit unit_struct
-        seq tuple tuple_struct map struct enum ignored_any
+        f32 f64 bytes byte_buf option unit unit_struct
+        seq tuple tuple_struct map struct ignored_any
     }
 }
 
@@ -742,9 +841,59 @@ impl<'de> de::Deserializer<'de> for SpannedSeqDeserializer<'_> {
             .map_err(|err| err.with_span(span))
     }
 
+    fn deserialize_newtype_struct<V: Visitor<'de>>(
+        self,
+        _name: &'static str,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        let _depth = deserialization_budget::enter()?;
+        let span = self.0.span;
+        visitor
+            .visit_newtype_struct(self)
+            .map_err(|err| err.with_span(span))
+    }
+
+    fn deserialize_tuple<V: Visitor<'de>>(
+        self,
+        len: usize,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        let _depth = deserialization_budget::enter()?;
+        let span = self.0.span;
+        if self.0.elements.len() != len {
+            return Err(HsonError::serde_at(
+                format!(
+                    "expected tuple of length {len}, found {}",
+                    self.0.elements.len()
+                ),
+                span,
+            ));
+        }
+        let mut access = SpannedSeqAccess(self.0.elements.iter());
+        let out = visitor
+            .visit_seq(&mut access)
+            .map_err(|err| err.with_span(span))?;
+        if access.0.len() != 0 {
+            return Err(HsonError::serde_at(
+                format!("expected tuple of length {len}, found surplus elements"),
+                span,
+            ));
+        }
+        Ok(out)
+    }
+
+    fn deserialize_tuple_struct<V: Visitor<'de>>(
+        self,
+        _name: &'static str,
+        len: usize,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        self.deserialize_tuple(len, visitor)
+    }
+
     serde::forward_to_deserialize_any! {
         bool i8 i16 i32 i64 u8 u16 u32 u64 f32 f64 char str string bytes byte_buf
-        option unit unit_struct newtype_struct seq tuple tuple_struct map struct
+        option unit unit_struct seq map struct
         enum identifier ignored_any
     }
 }
@@ -1070,7 +1219,9 @@ impl<'de> SeqAccess<'de> for NativeSpannedEnumTupleAccess<'_> {
                 })
                 .map(Some),
             2 => match &self.sym.payload {
-                Some(seq) => seed.deserialize(SpannedSeqDeserializer(seq)).map(Some),
+                Some(seq) => seed
+                    .deserialize(NativeSpannedPayloadSeqDeserializer(seq))
+                    .map(Some),
                 None => seed.deserialize(EmptySeqDeserializer).map(Some),
             },
             _ => Ok(None),
@@ -1101,6 +1252,27 @@ impl<'de> de::Deserializer<'de> for OptionalStrDeserializer<'_> {
         bool i8 i16 i32 i64 u8 u16 u32 u64 f32 f64 char str string bytes byte_buf
         unit unit_struct newtype_struct seq tuple tuple_struct map struct enum
         identifier ignored_any
+    }
+}
+
+/// Visits `SpannedHsonSymbol::payload` without a duplicate depth charge (the enclosing
+/// `NativeSpannedValueDeserializer` already entered one scope for the enum).
+struct NativeSpannedPayloadSeqDeserializer<'a>(&'a SpannedHsonSeq);
+
+impl<'de> de::Deserializer<'de> for NativeSpannedPayloadSeqDeserializer<'_> {
+    type Error = HsonError;
+
+    fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        let span = self.0.span;
+        visitor
+            .visit_seq(&mut SpannedSeqAccess(self.0.elements.iter()))
+            .map_err(|err| err.with_span(span))
+    }
+
+    serde::forward_to_deserialize_any! {
+        bool i8 i16 i32 i64 u8 u16 u32 u64 f32 f64 char str string bytes byte_buf
+        option unit unit_struct newtype_struct seq tuple tuple_struct map struct
+        enum identifier ignored_any
     }
 }
 

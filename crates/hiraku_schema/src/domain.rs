@@ -2,12 +2,14 @@
 
 use std::fmt;
 
+use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    containers::{EnumSchema, StructSchema},
     dimension::{DimensionConstraints, DimensionValue},
     identity::{EnumSchemaRef, StructSchemaRef},
-    literal::{DurationSyntax, PropertyLiteral},
+    literal::{DurationSyntax, NumericLiteral, PropertyLiteral},
     meta::{EmptyContainerPolicy, UiMeta},
     numeric::{NumericPolicy, SchemaValidationError},
 };
@@ -457,14 +459,24 @@ impl PropertySchema {
     }
 
     /// Validates that `literal` satisfies this property's value constraints (including
-    /// [`DimensionConstraints`] for dimension properties and optional unwrapping).
+    /// [`DimensionConstraints`] for dimension properties, optional unwrapping, and recursive
+    /// collection/union validation).
     pub fn validate_literal(&self, literal: &PropertyLiteral) -> Result<(), SchemaValidationError> {
+        self.validate_literal_with_context(literal, None, None)
+    }
+
+    pub(crate) fn validate_literal_with_context(
+        &self,
+        literal: &PropertyLiteral,
+        structs: Option<&IndexMap<StructSchemaRef, StructSchema>>,
+        enums: Option<&IndexMap<EnumSchemaRef, EnumSchema>>,
+    ) -> Result<(), SchemaValidationError> {
         literal.validate()?;
         if let ValueDomain::Optional(inner) = &self.domain {
             if matches!(literal, PropertyLiteral::Null) {
                 return Ok(());
             }
-            return inner.validate_literal(literal);
+            return inner.validate_literal_with_context(literal, structs, enums);
         }
         let dim_constraints = match (&self.domain, &self.subtype) {
             (_, PropertySubType::Dimension(constraints)) => Some(*constraints),
@@ -478,7 +490,282 @@ impl PropertySchema {
                     self.id
                 )));
             };
-            constraints.validate_value(dim)?;
+            return constraints.validate_value(dim);
+        }
+
+        match &self.domain {
+            ValueDomain::Bool => {
+                if !matches!(literal, PropertyLiteral::Bool(_)) {
+                    return Err(SchemaValidationError::new(format!(
+                        "PropertySchema `{}` expects a Bool literal",
+                        self.id
+                    )));
+                }
+            }
+            ValueDomain::Int => {
+                if !matches!(
+                    literal,
+                    PropertyLiteral::Number(NumericLiteral::Int(_) | NumericLiteral::UInt(_))
+                ) {
+                    return Err(SchemaValidationError::new(format!(
+                        "PropertySchema `{}` expects an integer literal",
+                        self.id
+                    )));
+                }
+            }
+            ValueDomain::Float => {
+                if !matches!(literal, PropertyLiteral::Number(_)) {
+                    return Err(SchemaValidationError::new(format!(
+                        "PropertySchema `{}` expects a numeric literal",
+                        self.id
+                    )));
+                }
+            }
+            ValueDomain::String => {
+                if !matches!(literal, PropertyLiteral::String(_)) {
+                    return Err(SchemaValidationError::new(format!(
+                        "PropertySchema `{}` expects a String literal",
+                        self.id
+                    )));
+                }
+            }
+            ValueDomain::Dimension | ValueDomain::Optional(_) => unreachable!(),
+            ValueDomain::Enum(enum_ref) => match literal {
+                PropertyLiteral::Enum {
+                    variant, payload, ..
+                } => {
+                    if let Some(enum_schema) = enums.and_then(|map| map.get(enum_ref)) {
+                        let Some(variant_schema) = enum_schema.variant(variant) else {
+                            return Err(SchemaValidationError::new(format!(
+                                "PropertySchema `{}` references unknown variant `{variant}` on EnumSchema `{enum_ref}`",
+                                self.id
+                            )));
+                        };
+                        if payload.len() != variant_schema.payload.len() {
+                            return Err(SchemaValidationError::new(format!(
+                                "PropertySchema `{}` variant `{variant}` on EnumSchema `{enum_ref}` expects {} payload item(s), got {}",
+                                self.id,
+                                variant_schema.payload.len(),
+                                payload.len()
+                            )));
+                        }
+                        for (arg, prop) in payload.iter().zip(variant_schema.payload.iter()) {
+                            prop.validate_literal_with_context(arg, structs, enums)?;
+                        }
+                    }
+                }
+                PropertyLiteral::String(raw) => {
+                    if let Some(enum_schema) = enums.and_then(|map| map.get(enum_ref)) {
+                        let Some(variant_schema) = enum_schema.variant(raw) else {
+                            return Err(SchemaValidationError::new(format!(
+                                "PropertySchema `{}` references unknown variant `{raw}` on EnumSchema `{enum_ref}`",
+                                self.id
+                            )));
+                        };
+                        if !variant_schema.is_unit() {
+                            return Err(SchemaValidationError::new(format!(
+                                "PropertySchema `{}` variant `{raw}` on EnumSchema `{enum_ref}` requires payload arguments",
+                                self.id
+                            )));
+                        }
+                    }
+                }
+                _ => {
+                    return Err(SchemaValidationError::new(format!(
+                        "PropertySchema `{}` expects an Enum literal",
+                        self.id
+                    )));
+                }
+            },
+            ValueDomain::Union { members } => {
+                let mut first_err: Option<SchemaValidationError> = None;
+                for member in members {
+                    match member
+                        .schema
+                        .validate_literal_with_context(literal, structs, enums)
+                    {
+                        Ok(()) => return Ok(()),
+                        Err(err) => {
+                            if first_err.is_none() {
+                                first_err = Some(err);
+                            }
+                        }
+                    }
+                }
+                let detail = first_err
+                    .map(|e| e.to_string())
+                    .unwrap_or_else(|| "union has no members".to_owned());
+                return Err(SchemaValidationError::new(format!(
+                    "PropertySchema `{}` literal does not match any union member ({detail})",
+                    self.id
+                )));
+            }
+            ValueDomain::VecN { dim, scalar } => {
+                let expected_len = *dim as usize;
+                let check_num = |num: NumericLiteral| -> bool {
+                    match scalar {
+                        ScalarKind::Int | ScalarKind::UInt => {
+                            matches!(num, NumericLiteral::Int(_) | NumericLiteral::UInt(_))
+                        }
+                        ScalarKind::Float => true,
+                    }
+                };
+                match literal {
+                    PropertyLiteral::Vector(channels) => {
+                        if channels.len() != expected_len
+                            || !channels.iter().copied().all(check_num)
+                        {
+                            return Err(SchemaValidationError::new(format!(
+                                "PropertySchema `{}` expects a {expected_len}-component VecN literal",
+                                self.id
+                            )));
+                        }
+                    }
+                    PropertyLiteral::List(items) => {
+                        if items.len() != expected_len
+                            || !items.iter().all(|item| {
+                                matches!(item, PropertyLiteral::Number(num) if check_num(*num))
+                            })
+                        {
+                            return Err(SchemaValidationError::new(format!(
+                                "PropertySchema `{}` expects a {expected_len}-component VecN literal",
+                                self.id
+                            )));
+                        }
+                    }
+                    _ => {
+                        return Err(SchemaValidationError::new(format!(
+                            "PropertySchema `{}` expects a VecN literal",
+                            self.id
+                        )));
+                    }
+                }
+            }
+            ValueDomain::Color => {
+                let valid = match literal {
+                    PropertyLiteral::Vector(channels) => matches!(channels.len(), 3 | 4),
+                    PropertyLiteral::List(items) => {
+                        matches!(items.len(), 3 | 4)
+                            && items
+                                .iter()
+                                .all(|item| matches!(item, PropertyLiteral::Number(_)))
+                    }
+                    PropertyLiteral::String(_)
+                    | PropertyLiteral::Record(_)
+                    | PropertyLiteral::Enum { .. } => true,
+                    _ => false,
+                };
+                if !valid {
+                    return Err(SchemaValidationError::new(format!(
+                        "PropertySchema `{}` expects a Color literal",
+                        self.id
+                    )));
+                }
+            }
+            ValueDomain::Struct(struct_ref) => {
+                let PropertyLiteral::Record(entries) = literal else {
+                    return Err(SchemaValidationError::new(format!(
+                        "PropertySchema `{}` expects a Record literal for Struct `{struct_ref}`",
+                        self.id
+                    )));
+                };
+                if let Some(struct_schema) = structs.and_then(|map| map.get(struct_ref)) {
+                    for (field_name, field_value) in entries {
+                        if let Some(field) = struct_schema.field(field_name) {
+                            field.property.validate_literal_with_context(
+                                field_value,
+                                structs,
+                                enums,
+                            )?;
+                        }
+                    }
+                }
+            }
+            ValueDomain::List {
+                item,
+                min_len,
+                max_len,
+            } => {
+                let PropertyLiteral::List(items) = literal else {
+                    return Err(SchemaValidationError::new(format!(
+                        "PropertySchema `{}` expects a List literal",
+                        self.id
+                    )));
+                };
+                if let Some(min) = min_len
+                    && items.len() < *min
+                {
+                    return Err(SchemaValidationError::new(format!(
+                        "PropertySchema `{}` List literal length {} is below min_len ({min})",
+                        self.id,
+                        items.len()
+                    )));
+                }
+                if let Some(max) = max_len
+                    && items.len() > *max
+                {
+                    return Err(SchemaValidationError::new(format!(
+                        "PropertySchema `{}` List literal length {} exceeds max_len ({max})",
+                        self.id,
+                        items.len()
+                    )));
+                }
+                for element in items {
+                    item.validate_literal_with_context(element, structs, enums)?;
+                }
+            }
+            ValueDomain::Map { value, .. } => {
+                let PropertyLiteral::Record(entries) = literal else {
+                    return Err(SchemaValidationError::new(format!(
+                        "PropertySchema `{}` expects a Record/Map literal",
+                        self.id
+                    )));
+                };
+                for entry_value in entries.values() {
+                    value.validate_literal_with_context(entry_value, structs, enums)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_nested_literals_with_context(
+        &self,
+        structs: &IndexMap<StructSchemaRef, StructSchema>,
+        enums: &IndexMap<EnumSchemaRef, EnumSchema>,
+    ) -> Result<(), SchemaValidationError> {
+        if let Some(seed) = &self.meta.suggested_value {
+            self.validate_literal_with_context(seed, Some(structs), Some(enums))?;
+        }
+        for pick in &self.meta.quick_picks {
+            self.validate_literal_with_context(&pick.value, Some(structs), Some(enums))?;
+        }
+        match &self.domain {
+            ValueDomain::Optional(inner) => {
+                inner.validate_nested_literals_with_context(structs, enums)?;
+            }
+            ValueDomain::List { item, .. } => {
+                item.validate_nested_literals_with_context(structs, enums)?;
+            }
+            ValueDomain::Map { value, .. } => {
+                value.validate_nested_literals_with_context(structs, enums)?;
+            }
+            ValueDomain::Union { members } => {
+                for member in members {
+                    member
+                        .schema
+                        .validate_nested_literals_with_context(structs, enums)?;
+                }
+            }
+            ValueDomain::Bool
+            | ValueDomain::Int
+            | ValueDomain::Float
+            | ValueDomain::String
+            | ValueDomain::Dimension
+            | ValueDomain::Enum(_)
+            | ValueDomain::VecN { .. }
+            | ValueDomain::Color
+            | ValueDomain::Struct(_) => {}
         }
         Ok(())
     }

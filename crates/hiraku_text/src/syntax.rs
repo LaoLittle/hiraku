@@ -205,7 +205,7 @@ pub(crate) fn parse(source: &str) -> Parsed {
         node_limit_hit: false,
         errors: Vec::new(),
     };
-    let markup = parser.parse_markup(false, 0);
+    let (markup, _) = parser.parse_markup(false, 0);
     Parsed {
         markup,
         errors: parser.errors,
@@ -447,16 +447,17 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_markup(&mut self, stop_at_rbracket: bool, depth: usize) -> Markup {
+    fn parse_markup(&mut self, stop_at_rbracket: bool, depth: usize) -> (Markup, usize) {
         let start = self.pos;
         let mut items = Vec::new();
-        if depth > MAX_DEPTH {
+        if depth >= MAX_DEPTH {
             self.error("rich text nesting limit exceeded", start..start);
-            return Markup { items };
+            return (Markup { items }, 1);
         }
 
         let mut text_start: Option<usize> = None;
         let mut bracket_depth: usize = 0;
+        let mut max_item_height = 0usize;
 
         let flush_text = |items: &mut Vec<MarkupItem>, text_start: &mut Option<usize>, end: usize| {
             if let Some(s) = text_start.take()
@@ -493,7 +494,8 @@ impl<'a> Parser<'a> {
                 }
                 b'#' => {
                     flush_text(&mut items, &mut text_start, self.pos);
-                    let item = self.parse_hash_expr(depth + 1);
+                    let (item, item_height) = self.parse_hash_expr(depth + 1);
+                    max_item_height = max_item_height.max(item_height);
                     items.push(item);
                 }
                 _ => {
@@ -504,7 +506,7 @@ impl<'a> Parser<'a> {
         }
 
         flush_text(&mut items, &mut text_start, self.pos);
-        Markup { items }
+        (Markup { items }, max_item_height.saturating_add(1))
     }
 
     /// Attempt to parse a backslash escape in markup mode.
@@ -556,24 +558,27 @@ impl<'a> Parser<'a> {
         None
     }
 
-    fn parse_hash_expr(&mut self, depth: usize) -> MarkupItem {
+    fn parse_hash_expr(&mut self, depth: usize) -> (MarkupItem, usize) {
         let hash_start = self.pos;
         debug_assert_eq!(self.peek(), Some(b'#'));
         self.pos += 1;
         let hash_range = hash_start..self.pos;
 
-        if depth > MAX_DEPTH {
+        if depth >= MAX_DEPTH {
             self.error("rich text nesting limit exceeded", hash_range.clone());
-            return MarkupItem::HashExpr {
-                hash_range,
-                expr: Expr::Error {
-                    range: self.pos..self.pos,
+            return (
+                MarkupItem::HashExpr {
+                    hash_range,
+                    expr: Expr::Error {
+                        range: self.pos..self.pos,
+                    },
+                    semi_range: None,
                 },
-                semi_range: None,
-            };
+                1,
+            );
         }
 
-        let expr = if self.at_keyword("let") {
+        let (expr, expr_height) = if self.at_keyword("let") {
             self.parse_let_binding(depth + 1)
         } else {
             self.parse_hash_code_expr(hash_range.clone(), depth + 1)
@@ -587,11 +592,14 @@ impl<'a> Parser<'a> {
             None
         };
 
-        MarkupItem::HashExpr {
-            hash_range,
-            expr,
-            semi_range,
-        }
+        (
+            MarkupItem::HashExpr {
+                hash_range,
+                expr,
+                semi_range,
+            },
+            expr_height,
+        )
     }
 
     fn at_keyword(&self, kw: &str) -> bool {
@@ -601,7 +609,7 @@ impl<'a> Parser<'a> {
                 .is_some_and(is_ident_continue)
     }
 
-    fn parse_let_binding(&mut self, depth: usize) -> Expr {
+    fn parse_let_binding(&mut self, depth: usize) -> (Expr, usize) {
         let let_start = self.pos;
         self.pos += "let".len();
         let let_range = let_start..self.pos;
@@ -614,34 +622,43 @@ impl<'a> Parser<'a> {
                 "only simple text constants are allowed; functions and destructuring are disabled",
                 let_start..self.pos,
             );
-            return Expr::LetBinding {
-                let_range,
-                name: None,
-                init: None,
-                range: let_start..err_start.max(self.pos),
-            };
+            return (
+                Expr::LetBinding {
+                    let_range,
+                    name: None,
+                    init: None,
+                    range: let_start..err_start.max(self.pos),
+                },
+                1,
+            );
         }
 
         let Some(name) = self.try_parse_ident() else {
             self.error("expected constant name after `let`", let_range.clone());
-            return Expr::LetBinding {
-                let_range,
-                name: None,
-                init: None,
-                range: let_start..self.pos,
-            };
+            return (
+                Expr::LetBinding {
+                    let_range,
+                    name: None,
+                    init: None,
+                    range: let_start..self.pos,
+                },
+                1,
+            );
         };
         if is_reserved_keyword(&name.name) {
             self.error(
                 format!("cannot bind reserved keyword `{}`", name.name),
                 name.range.clone(),
             );
-            return Expr::LetBinding {
-                let_range,
-                name: Some(name),
-                init: None,
-                range: let_start..self.pos,
-            };
+            return (
+                Expr::LetBinding {
+                    let_range,
+                    name: Some(name),
+                    init: None,
+                    range: let_start..self.pos,
+                },
+                1,
+            );
         }
 
         self.skip_code_ws();
@@ -650,38 +667,47 @@ impl<'a> Parser<'a> {
                 "only simple text constants are allowed; functions and destructuring are disabled",
                 let_start..self.pos + 1,
             );
-            return Expr::LetBinding {
-                let_range,
-                name: Some(name),
-                init: None,
-                range: let_start..self.pos,
-            };
+            return (
+                Expr::LetBinding {
+                    let_range,
+                    name: Some(name),
+                    init: None,
+                    range: let_start..self.pos,
+                },
+                1,
+            );
         }
 
         if self.peek() != Some(b'=') {
             self.error("text constants require an initializer", let_start..self.pos);
-            return Expr::LetBinding {
-                let_range,
-                name: Some(name),
-                init: None,
-                range: let_start..self.pos,
-            };
+            return (
+                Expr::LetBinding {
+                    let_range,
+                    name: Some(name),
+                    init: None,
+                    range: let_start..self.pos,
+                },
+                1,
+            );
         }
         self.pos += 1; // eat '='
         self.skip_code_ws();
 
-        let init = self.parse_code_expr(depth + 1);
+        let (init, init_height) = self.parse_code_expr(depth + 1);
         let end = init.range().end;
-        Expr::LetBinding {
-            let_range,
-            name: Some(name),
-            init: Some(Box::new(init)),
-            range: let_start..end,
-        }
+        (
+            Expr::LetBinding {
+                let_range,
+                name: Some(name),
+                init: Some(Box::new(init)),
+                range: let_start..end,
+            },
+            init_height.saturating_add(1),
+        )
     }
 
     /// Parse the code expression immediately following `#` (no leading whitespace skipped).
-    fn parse_hash_code_expr(&mut self, hash_range: Range<usize>, depth: usize) -> Expr {
+    fn parse_hash_code_expr(&mut self, hash_range: Range<usize>, depth: usize) -> (Expr, usize) {
         match self.peek() {
             Some(b'{') => {
                 let brace_start = self.pos;
@@ -690,9 +716,12 @@ impl<'a> Parser<'a> {
                     "code blocks `{...}` are not allowed in rich text",
                     brace_start..self.pos,
                 );
-                Expr::Error {
-                    range: brace_start..self.pos,
-                }
+                (
+                    Expr::Error {
+                        range: brace_start..self.pos,
+                    },
+                    1,
+                )
             }
             Some(b)
                 if is_ident_start(b)
@@ -706,45 +735,58 @@ impl<'a> Parser<'a> {
                     "expected expression after `#` (escape literal `#` as `\\#`)",
                     hash_range,
                 );
-                Expr::Error {
-                    range: self.pos..self.pos,
-                }
+                (
+                    Expr::Error {
+                        range: self.pos..self.pos,
+                    },
+                    1,
+                )
             }
         }
     }
 
     /// Parse one code expression (identifiers, literals, unary `+/-`, parens, content blocks,
     /// field access chains, and function calls).
-    fn parse_code_expr(&mut self, depth: usize) -> Expr {
+    ///
+    /// Returns `(expr, ast_height)` where `ast_height` is the actual height of `expr` so
+    /// mixed parenthesized/postfix chains cannot bypass `MAX_DEPTH` (R2-P1-01).
+    fn parse_code_expr(&mut self, depth: usize) -> (Expr, usize) {
         let expr_start = self.pos;
-        if depth > MAX_DEPTH {
+        if depth >= MAX_DEPTH {
             self.error("rich text nesting limit exceeded", expr_start..expr_start);
-            return Expr::Error {
-                range: expr_start..expr_start,
-            };
+            return (
+                Expr::Error {
+                    range: expr_start..expr_start,
+                },
+                1,
+            );
         }
         if !self.bump_node(expr_start..expr_start) {
-            return Expr::Error {
-                range: expr_start..expr_start,
-            };
+            return (
+                Expr::Error {
+                    range: expr_start..expr_start,
+                },
+                1,
+            );
         }
 
-        let mut expr = self.parse_primary(depth + 1);
+        let (mut expr, mut expr_height) = self.parse_primary(depth + 1);
         if matches!(expr, Expr::Error { .. }) {
-            return expr;
+            return (expr, 1);
         }
 
         // Postfix loop: `.field` and immediately-adjacent `(...)` / `[...]`.
-        // Charge every postfix wrapper against depth and node budgets so arbitrarily long
-        // chains (e.g. `#env.a.a...`) cannot overflow the stack on walk or Drop (P0-01).
-        let mut postfix_depth = depth;
+        // Track actual constructed AST height (`depth + expr_height`) across primary
+        // expressions and postfix wrappers so arbitrarily long or parenthesized postfix
+        // chains (e.g. `#((x).a.a...).a.a...`) cannot exceed `MAX_DEPTH` (P0-01, R2-P1-01).
         loop {
             // `.ident` field access (only when `.` is immediately followed by an ident start,
             // so trailing sentence punctuation like `#env.name.` stays literal markup text).
             if self.peek() == Some(b'.') && self.peek_at(1).is_some_and(is_ident_start) {
-                postfix_depth += 1;
-                if postfix_depth > MAX_DEPTH || !self.bump_node(self.pos..self.pos + 1) {
-                    if postfix_depth > MAX_DEPTH {
+                let next_height = expr_height.saturating_add(1);
+                let total_depth = depth.saturating_add(next_height);
+                if total_depth > MAX_DEPTH || !self.bump_node(self.pos..self.pos + 1) {
+                    if total_depth > MAX_DEPTH {
                         self.error(
                             "rich text nesting limit exceeded",
                             expr_start..self.pos + 1,
@@ -757,9 +799,12 @@ impl<'a> Parser<'a> {
                             self.pos += 1;
                         }
                     }
-                    return Expr::Error {
-                        range: expr_start..self.pos,
-                    };
+                    return (
+                        Expr::Error {
+                            range: expr_start..self.pos,
+                        },
+                        1,
+                    );
                 }
                 self.pos += 1;
                 let field = self.try_parse_ident().expect("checked is_ident_start");
@@ -769,6 +814,7 @@ impl<'a> Parser<'a> {
                     field,
                     range,
                 };
+                expr_height = next_height;
                 continue;
             }
 
@@ -778,9 +824,10 @@ impl<'a> Parser<'a> {
             if matches!(expr, Expr::Ident(_) | Expr::FieldAccess { .. })
                 && matches!(self.peek(), Some(b'(' | b'['))
             {
-                postfix_depth += 1;
-                if postfix_depth > MAX_DEPTH || !self.bump_node(self.pos..self.pos + 1) {
-                    if postfix_depth > MAX_DEPTH {
+                let next_height = expr_height.saturating_add(1);
+                let total_depth = depth.saturating_add(next_height);
+                if total_depth > MAX_DEPTH || !self.bump_node(self.pos..self.pos + 1) {
+                    if total_depth > MAX_DEPTH {
                         self.error(
                             "rich text nesting limit exceeded",
                             expr_start..self.pos + 1,
@@ -790,13 +837,16 @@ impl<'a> Parser<'a> {
                         self.pos += 1;
                         self.skip_to_matching_rparen();
                     }
-                    return Expr::Error {
-                        range: expr_start..self.pos,
-                    };
+                    return (
+                        Expr::Error {
+                            range: expr_start..self.pos,
+                        },
+                        1,
+                    );
                 }
                 let start = expr.range().start;
                 let before = self.pos;
-                let args = self.parse_call_args(postfix_depth + 1);
+                let (args, args_height) = self.parse_call_args(depth + 1);
                 if self.pos == before {
                     break;
                 }
@@ -806,42 +856,46 @@ impl<'a> Parser<'a> {
                     args,
                     range: start..end,
                 };
+                expr_height = expr_height.max(args_height).saturating_add(1);
                 continue;
             }
 
             break;
         }
 
-        expr
+        (expr, expr_height)
     }
 
-    fn parse_primary(&mut self, depth: usize) -> Expr {
+    fn parse_primary(&mut self, depth: usize) -> (Expr, usize) {
         let Some(b) = self.peek() else {
             let pos = self.pos;
             self.error("unexpected end of input in rich text expression", pos..pos);
-            return Expr::Error { range: pos..pos };
+            return (Expr::Error { range: pos..pos }, 1);
         };
 
         match b {
             b'(' => self.parse_parenthesized(depth + 1),
             b'[' => self.parse_content_block(depth + 1),
-            b'"' => self.parse_string(),
+            b'"' => (self.parse_string(), 1),
             b'+' | b'-' => {
                 let start = self.pos;
                 let op = if b == b'-' { UnaryOp::Neg } else { UnaryOp::Pos };
                 self.pos += 1;
-                let operand = self.parse_code_expr(depth + 1);
+                let (operand, op_height) = self.parse_code_expr(depth + 1);
                 let end = operand.range().end;
-                Expr::Unary {
-                    op,
-                    expr: Box::new(operand),
-                    range: start..end,
-                }
+                (
+                    Expr::Unary {
+                        op,
+                        expr: Box::new(operand),
+                        range: start..end,
+                    },
+                    op_height.saturating_add(1),
+                )
             }
-            b if b.is_ascii_digit() => self.parse_number(),
+            b if b.is_ascii_digit() => (self.parse_number(), 1),
             b if is_ident_start(b) => {
                 let ident = self.try_parse_ident().expect("checked is_ident_start");
-                match ident.name.as_str() {
+                let expr = match ident.name.as_str() {
                     "true" => Expr::Bool {
                         value: true,
                         range: ident.range,
@@ -853,7 +907,8 @@ impl<'a> Parser<'a> {
                     "none" => Expr::None { range: ident.range },
                     "auto" => Expr::Auto { range: ident.range },
                     _ => Expr::Ident(ident),
-                }
+                };
+                (expr, 1)
             }
             _ => {
                 let start = self.pos;
@@ -862,9 +917,12 @@ impl<'a> Parser<'a> {
                     format!("unexpected `{}` in rich text expression", &self.src[start..self.pos]),
                     start..self.pos,
                 );
-                Expr::Error {
-                    range: start..self.pos,
-                }
+                (
+                    Expr::Error {
+                        range: start..self.pos,
+                    },
+                    1,
+                )
             }
         }
     }
@@ -884,7 +942,7 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn parse_parenthesized(&mut self, depth: usize) -> Expr {
+    fn parse_parenthesized(&mut self, depth: usize) -> (Expr, usize) {
         let open_start = self.pos;
         debug_assert_eq!(self.peek(), Some(b'('));
         self.pos += 1;
@@ -896,17 +954,20 @@ impl<'a> Parser<'a> {
             self.pos += 1;
             let range = open_start..self.pos;
             self.error("empty parenthesized expression", range.clone());
-            return Expr::Parenthesized {
-                open_range,
-                expr: Box::new(Expr::Error {
-                    range: close_start..close_start,
-                }),
-                close_range: Some(close_start..self.pos),
-                range,
-            };
+            return (
+                Expr::Parenthesized {
+                    open_range,
+                    expr: Box::new(Expr::Error {
+                        range: close_start..close_start,
+                    }),
+                    close_range: Some(close_start..self.pos),
+                    range,
+                },
+                2,
+            );
         }
 
-        let inner = self.parse_code_expr(depth + 1);
+        let (inner, inner_height) = self.parse_code_expr(depth + 1);
         self.skip_code_ws();
 
         let close_range = if self.peek() == Some(b')') {
@@ -948,21 +1009,24 @@ impl<'a> Parser<'a> {
         };
 
         let end = close_range.as_ref().map_or(self.pos, |r| r.end);
-        Expr::Parenthesized {
-            open_range,
-            expr: Box::new(inner),
-            close_range,
-            range: open_start..end,
-        }
+        (
+            Expr::Parenthesized {
+                open_range,
+                expr: Box::new(inner),
+                close_range,
+                range: open_start..end,
+            },
+            inner_height.saturating_add(1),
+        )
     }
 
-    fn parse_content_block(&mut self, depth: usize) -> Expr {
+    fn parse_content_block(&mut self, depth: usize) -> (Expr, usize) {
         let open_start = self.pos;
         debug_assert_eq!(self.peek(), Some(b'['));
         self.pos += 1;
         let open_range = open_start..self.pos;
 
-        let body = self.parse_markup(true, depth + 1);
+        let (body, body_height) = self.parse_markup(true, depth + 1);
         let close_range = if self.peek() == Some(b']') {
             let c_start = self.pos;
             self.pos += 1;
@@ -973,25 +1037,32 @@ impl<'a> Parser<'a> {
         };
 
         let end = close_range.as_ref().map_or(self.pos, |r| r.end);
-        Expr::ContentBlock {
-            open_range,
-            body,
-            close_range,
-            range: open_start..end,
-        }
+        (
+            Expr::ContentBlock {
+                open_range,
+                body,
+                close_range,
+                range: open_start..end,
+            },
+            body_height.saturating_add(1),
+        )
     }
 
-    fn parse_call_args(&mut self, depth: usize) -> CallArgs {
+    fn parse_call_args(&mut self, depth: usize) -> (CallArgs, usize) {
         let mut delim_ranges = Vec::new();
         let mut items = Vec::new();
+        let mut max_arg_height = 0usize;
 
-        if depth > MAX_DEPTH {
+        if depth >= MAX_DEPTH {
             let pos = self.pos;
             self.error("rich text nesting limit exceeded", pos..pos);
-            return CallArgs {
-                delim_ranges,
-                items,
-            };
+            return (
+                CallArgs {
+                    delim_ranges,
+                    items,
+                },
+                0,
+            );
         }
 
         if self.peek() == Some(b'(') {
@@ -1004,10 +1075,13 @@ impl<'a> Parser<'a> {
             if depth + 2 > MAX_DEPTH || self.nodes > MAX_NODES {
                 self.error("rich text nesting limit exceeded", open_start..self.pos);
                 self.skip_to_matching_rparen();
-                return CallArgs {
-                    delim_ranges,
-                    items,
-                };
+                return (
+                    CallArgs {
+                        delim_ranges,
+                        items,
+                    },
+                    0,
+                );
             }
 
             loop {
@@ -1038,7 +1112,8 @@ impl<'a> Parser<'a> {
                             self.skip_to_matching_rparen();
                             break;
                         }
-                        let arg = self.parse_single_arg(depth + 1);
+                        let (arg, arg_height) = self.parse_single_arg(depth + 1);
+                        max_arg_height = max_arg_height.max(arg_height);
                         items.push(arg);
                     }
                 }
@@ -1094,11 +1169,12 @@ impl<'a> Parser<'a> {
 
         // Immediately-adjacent trailing content block arguments: `#ruby("a")[b]`, `#strong[a]`, `#id[a][b]`.
         while self.peek() == Some(b'[') {
-            if depth + 1 > MAX_DEPTH || self.nodes > MAX_NODES {
+            if depth + 1 >= MAX_DEPTH || self.nodes > MAX_NODES {
                 self.error("rich text nesting limit exceeded", self.pos..self.pos + 1);
                 break;
             }
-            let block = self.parse_content_block(depth + 1);
+            let (block, block_height) = self.parse_content_block(depth + 1);
+            max_arg_height = max_arg_height.max(block_height);
             items.push(Arg {
                 name: None,
                 colon_range: None,
@@ -1106,23 +1182,29 @@ impl<'a> Parser<'a> {
             });
         }
 
-        CallArgs {
-            delim_ranges,
-            items,
-        }
+        (
+            CallArgs {
+                delim_ranges,
+                items,
+            },
+            max_arg_height,
+        )
     }
 
-    fn parse_single_arg(&mut self, depth: usize) -> Arg {
-        if depth + 1 > MAX_DEPTH || self.nodes > MAX_NODES {
+    fn parse_single_arg(&mut self, depth: usize) -> (Arg, usize) {
+        if depth + 1 >= MAX_DEPTH || self.nodes > MAX_NODES {
             let pos = self.pos;
-            if depth + 1 > MAX_DEPTH {
+            if depth + 1 >= MAX_DEPTH {
                 self.error("rich text nesting limit exceeded", pos..pos);
             }
-            return Arg {
-                name: None,
-                colon_range: None,
-                value: Expr::Error { range: pos..pos },
-            };
+            return (
+                Arg {
+                    name: None,
+                    colon_range: None,
+                    value: Expr::Error { range: pos..pos },
+                },
+                1,
+            );
         }
 
         // Check for named argument `ident : expr` using zero-allocation lookahead.
@@ -1134,20 +1216,26 @@ impl<'a> Parser<'a> {
             self.pos += 1;
             let colon_range = colon_start..self.pos;
             self.skip_code_ws();
-            let value = self.parse_code_expr(depth + 1);
-            return Arg {
-                name: Some(ident),
-                colon_range: Some(colon_range),
-                value,
-            };
+            let (value, height) = self.parse_code_expr(depth + 1);
+            return (
+                Arg {
+                    name: Some(ident),
+                    colon_range: Some(colon_range),
+                    value,
+                },
+                height,
+            );
         }
 
-        let value = self.parse_code_expr(depth + 1);
-        Arg {
-            name: None,
-            colon_range: None,
-            value,
-        }
+        let (value, height) = self.parse_code_expr(depth + 1);
+        (
+            Arg {
+                name: None,
+                colon_range: None,
+                value,
+            },
+            height,
+        )
     }
 
     fn parse_string(&mut self) -> Expr {
@@ -1345,5 +1433,81 @@ impl<'a> Parser<'a> {
 impl MarkupItem {
     fn start_pos(&self) -> usize {
         self.range().start
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn markup_height(markup: &Markup) -> usize {
+        let max_child = markup
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                MarkupItem::HashExpr { expr, .. } => Some(expr_height(expr)),
+                MarkupItem::Text(_) | MarkupItem::Escape { .. } => None,
+            })
+            .max()
+            .unwrap_or(0);
+        max_child + 1
+    }
+
+    fn expr_height(expr: &Expr) -> usize {
+        match expr {
+            Expr::Ident(_)
+            | Expr::Bool { .. }
+            | Expr::None { .. }
+            | Expr::Auto { .. }
+            | Expr::Int { .. }
+            | Expr::Float { .. }
+            | Expr::Numeric { .. }
+            | Expr::Str { .. }
+            | Expr::Error { .. } => 1,
+            Expr::Unary { expr: inner, .. }
+            | Expr::Parenthesized { expr: inner, .. }
+            | Expr::FieldAccess { target: inner, .. } => expr_height(inner) + 1,
+            Expr::ContentBlock { body, .. } => markup_height(body) + 1,
+            Expr::LetBinding { init, .. } => init.as_deref().map_or(0, expr_height) + 1,
+            Expr::FuncCall { callee, args, .. } => {
+                let callee_h = expr_height(callee);
+                let args_h = args
+                    .items
+                    .iter()
+                    .map(|arg| expr_height(&arg.value))
+                    .max()
+                    .unwrap_or(0);
+                callee_h.max(args_h) + 1
+            }
+        }
+    }
+
+    #[test]
+    fn regression_r2_p1_01_mixed_parenthesized_postfix_chains_respect_max_depth() {
+        let mut expression = "x".to_owned();
+        for _ in 0..10 {
+            expression = format!("({expression}){}", ".a".repeat(30));
+        }
+        let parsed = parse(&format!("#{expression}"));
+        assert!(
+            !parsed.errors.is_empty(),
+            "mixed parenthesized postfix chain must trigger nesting limit error"
+        );
+        let height = markup_height(&parsed.markup);
+        assert!(
+            height <= MAX_DEPTH,
+            "constructed AST height {height} exceeded MAX_DEPTH ({MAX_DEPTH})"
+        );
+
+        // Also test call-arg + postfix and unary + parenthesized postfix mixes.
+        let call_mix = format!("#f((x){}){}", ".a".repeat(30), ".b".repeat(40));
+        let parsed_call = parse(&call_mix);
+        assert!(!parsed_call.errors.is_empty());
+        assert!(markup_height(&parsed_call.markup) <= MAX_DEPTH);
+
+        let unary_mix = format!("#(-(x){}){}", ".a".repeat(30), ".b".repeat(40));
+        let parsed_unary = parse(&unary_mix);
+        assert!(!parsed_unary.errors.is_empty());
+        assert!(markup_height(&parsed_unary.markup) <= MAX_DEPTH);
     }
 }

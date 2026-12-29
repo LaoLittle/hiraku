@@ -18,12 +18,14 @@ use super::{
     dropdown::{DropdownOption, DropdownSelected, DropdownSpec, spawn_dropdown_overlay},
     form_row::ValidationState,
     helpers::{set_disabled, visible, widget_font},
-    overlay::{OverlayDismissReason, OverlayDismissed, dismiss_overlay},
+    overlay::{OverlayDismissReason, OverlayDismissed, PetalsOverlaySystems, dismiss_overlay},
     scalar_input::{
-        DEFAULT_SCALAR_MAX_DECIMALS, PetalsScalarInputProps, PetalsScalarParts, ScalarDraftChanged,
-        ScalarEditCancelled, ScalarInputConfig, ScalarPrefixAccent, ScalarValueChange,
-        finish_scalar_edit_session, format_scalar_value, is_scalar_input_active, parse_scalar_text,
-        spawn_scalar_input, sync_scalar_input,
+        DEFAULT_SCALAR_MAX_DECIMALS, PetalsScalarInputProps, PetalsScalarParts, ScalarDragState,
+        ScalarDraftChanged, ScalarEditCancelled, ScalarEditMode, ScalarInputConfig,
+        ScalarPrefixAccent, ScalarValueChange, cancel_scalar_edit_session,
+        finish_scalar_edit_session, format_scalar_value, format_scalar_value_within_bounds,
+        is_scalar_input_active, parse_scalar_text, spawn_scalar_input, sync_scalar_input,
+        validate_scalar_text,
     },
 };
 use crate::theme::{
@@ -199,6 +201,7 @@ pub struct DimensionInputState {
     pub open_dropdown: Option<Entity>,
     committed_numeric_value: f64,
     committed_numeric_text: String,
+    pending_sync: Option<PetalsDimensionInputProps>,
 }
 
 /// Sub-entity handles attached to a [`PetalsDimensionInput`] root and returned by [`spawn_dimension_input`].
@@ -515,6 +518,7 @@ pub fn spawn_dimension_input(
                 open_dropdown: None,
                 committed_numeric_value: props.value,
                 committed_numeric_text: initial_display_text,
+                pending_sync: None,
             },
             PetalsThemeManaged,
         ))
@@ -590,11 +594,28 @@ pub fn spawn_dimension_input(
                 let Ok(mut state) = q_state.get_mut(root) else {
                     return;
                 };
+                // Enforce unit policy before committing or forwarding any numeric change (R2-P1-13).
+                if !state.allowed_units.is_empty() && !state.allowed_units.contains(&state.unit) {
+                    let replacement = state
+                        .allowed_units
+                        .iter()
+                        .copied()
+                        .find(|u| u.takes_number())
+                        .unwrap_or(state.allowed_units[0]);
+                    state.unit = replacement;
+                    let disabled = state.disabled;
+                    commands.queue(move |world: &mut World| {
+                        if let Some(parts) = world.get::<PetalsDimensionParts>(root).copied() {
+                            apply_unit_visuals(world, parts, replacement, disabled);
+                        }
+                    });
+                }
                 state.last_numeric_value = ev.value;
                 state.last_numeric_text = ev.formatted.clone();
                 if ev.committed {
                     state.committed_numeric_value = ev.value;
                     state.committed_numeric_text = ev.formatted.clone();
+                    state.pending_sync = None;
                 }
                 if state.unit.is_keyword() {
                     return;
@@ -634,20 +655,23 @@ pub fn spawn_dimension_input(
                 let Ok(mut state) = q_state.get_mut(root) else {
                     return;
                 };
-                if let Some(parsed) = parse_scalar_text(&ev.restored_text, true) {
-                    state.last_numeric_value = parsed;
-                    state.committed_numeric_value = parsed;
-                } else {
-                    state.last_numeric_value = state.committed_numeric_value;
+                // Restore authoritative numeric state unconditionally from the pre-edit committed
+                // snapshot; never reparse rounded presentation text during rollback (R2-P1-15).
+                state.last_numeric_value = state.committed_numeric_value;
+                state.last_numeric_text = state.committed_numeric_text.clone();
+                let has_pending_sync = state.pending_sync.is_some();
+                let unit = state.unit;
+                if has_pending_sync {
+                    commands.queue(move |world: &mut World| {
+                        reconcile_pending_dimension_sync(world, root);
+                    });
                 }
-                state.last_numeric_text = ev.restored_text.clone();
-                state.committed_numeric_text = ev.restored_text.clone();
-                if state.unit.is_keyword() {
+                if unit.is_keyword() {
                     return;
                 }
                 commands.trigger(DimensionEditCancelled {
                     entity: root,
-                    unit: state.unit,
+                    unit,
                     restored_text: ev.restored_text.clone(),
                 });
             },
@@ -686,7 +710,8 @@ pub fn is_dimension_input_active(world: &World, dim_root: Entity) -> bool {
     false
 }
 
-/// Updates a mounted [`PetalsDimensionInput`] in-place while preserving active user edits.
+/// Updates a mounted [`PetalsDimensionInput`] in-place while preserving active user edits
+/// and enforcing updated unit and hard-bound policies coherently (R2-P1-13).
 pub fn sync_dimension_input(
     world: &mut World,
     dim_root: Entity,
@@ -695,13 +720,60 @@ pub fn sync_dimension_input(
     let Some(parts) = world.get::<PetalsDimensionParts>(dim_root).copied() else {
         return;
     };
-    let active = is_dimension_input_active(world, dim_root);
     let allowed_units = props.normalized_allowed_units();
     let effective_unit = if allowed_units.contains(&props.unit) {
         props.unit
     } else {
         allowed_units[0]
     };
+
+    // Dismiss any open unit dropdown immediately when its option list, selector mode, or disabled
+    // state has become obsolete so stale/disallowed choices can never remain open.
+    if let Some((prev_allowed, open_dropdown)) = world
+        .get::<DimensionInputState>(dim_root)
+        .map(|s| (s.allowed_units.clone(), s.open_dropdown))
+        && let Some(overlay) = open_dropdown
+        && (prev_allowed != allowed_units
+            || props.disabled
+            || props.selector_mode != DimensionUnitSelectorMode::Dropdown)
+    {
+        if let Some(mut state) = world.get_mut::<DimensionInputState>(dim_root) {
+            state.open_dropdown = None;
+        }
+        dismiss_overlay(world, overlay, OverlayDismissReason::Programmatic);
+    }
+
+    let mut active = is_dimension_input_active(world, dim_root);
+    let scalar_active = is_scalar_input_active(world, parts.scalar.root);
+
+    // If active editing is underway on a unit that is no longer permitted by `allowed_units`,
+    // immediately transition to an allowed unit (exiting scalar edit if only keywords remain).
+    let mut reconciled_active_unit: Option<PetalsDimensionUnit> = None;
+    if active {
+        if let Some(current_unit) = world.get::<DimensionInputState>(dim_root).map(|s| s.unit)
+            && !allowed_units.contains(&current_unit)
+        {
+            let replacement = if scalar_active {
+                if effective_unit.takes_number() {
+                    effective_unit
+                } else {
+                    allowed_units
+                        .iter()
+                        .copied()
+                        .find(|u| u.takes_number())
+                        .unwrap_or(effective_unit)
+                }
+            } else {
+                effective_unit
+            };
+            if replacement.is_keyword() && scalar_active {
+                cancel_scalar_edit_session(world, parts.scalar.root);
+                active = is_dimension_input_active(world, dim_root);
+            } else {
+                reconciled_active_unit = Some(replacement);
+            }
+        }
+    }
 
     if let Some(mut state) = world.get_mut::<DimensionInputState>(dim_root) {
         state.allowed_units = allowed_units;
@@ -717,6 +789,12 @@ pub fn sync_dimension_input(
             state.last_numeric_text = display_text.clone();
             state.committed_numeric_value = props.value;
             state.committed_numeric_text = display_text;
+            state.pending_sync = None;
+        } else {
+            if let Some(next_unit) = reconciled_active_unit {
+                state.unit = next_unit;
+            }
+            state.pending_sync = Some(props.clone());
         }
     }
 
@@ -724,11 +802,77 @@ pub fn sync_dimension_input(
         sync_scalar_input(world, parts.scalar.root, &props.to_scalar_props());
         apply_unit_visuals(world, parts, effective_unit, props.disabled);
     } else {
+        // Enforce updated numeric constraints immediately without clobbering the user's live draft
+        // text or pre-edit committed fallback.
+        if let Some(mut cfg) = world.get_mut::<ScalarInputConfig>(parts.scalar.root) {
+            cfg.min = props.min;
+            cfg.max = props.max;
+            cfg.soft_min = props.soft_min;
+            cfg.soft_max = props.soft_max;
+            cfg.hard_min = props.hard_min;
+            cfg.hard_max = props.hard_max;
+            cfg.step = props.step;
+            cfg.min_decimals = props.min_decimals;
+            cfg.max_decimals = props.max_decimals;
+        }
+        let is_editing = world
+            .get::<ScalarDragState>(parts.scalar.root)
+            .is_some_and(|d| d.mode == ScalarEditMode::Editing);
+        if is_editing
+            && let Some(raw) = world
+                .get::<bevy::text::EditableText>(parts.scalar.text_input)
+                .map(|e| e.value().to_string())
+            && let Some(mut cfg) = world.get_mut::<ScalarInputConfig>(parts.scalar.root)
+        {
+            cfg.validation = validate_scalar_text(
+                raw.trim(),
+                cfg.effective_allow_float(),
+                cfg.effective_hard_min(),
+                cfg.effective_hard_max(),
+            );
+        }
+        if let Some(next_unit) = reconciled_active_unit {
+            apply_unit_visuals(world, parts, next_unit, props.disabled);
+        }
         set_disabled(world, parts.scalar.root, props.disabled);
         set_disabled(world, parts.scalar.text_input, props.disabled);
     }
     set_disabled(world, dim_root, props.disabled);
     set_disabled(world, parts.unit_button, props.disabled);
+}
+
+fn reconcile_pending_dimension_sync(world: &mut World, dim_root: Entity) {
+    if is_dimension_input_active(world, dim_root) {
+        return;
+    }
+    let pending = world
+        .get_mut::<DimensionInputState>(dim_root)
+        .and_then(|mut s| s.pending_sync.take());
+    if let Some(props) = pending {
+        sync_dimension_input(world, dim_root, &props);
+    }
+}
+
+fn reconcile_pending_dimension_sync_system(world: &mut World) {
+    let candidates: Vec<Entity> = world
+        .query_filtered::<(Entity, &DimensionInputState), With<PetalsDimensionInput>>()
+        .iter(world)
+        .filter_map(|(entity, state)| state.pending_sync.is_some().then_some(entity))
+        .collect();
+    for entity in candidates {
+        reconcile_pending_dimension_sync(world, entity);
+    }
+}
+
+pub(super) struct PetalsDimensionInputPlugin;
+
+impl Plugin for PetalsDimensionInputPlugin {
+    fn build(&self, app: &mut App) {
+        app.add_systems(
+            Update,
+            reconcile_pending_dimension_sync_system.after(PetalsOverlaySystems::Escape),
+        );
+    }
 }
 
 /// Programmatically switches the active unit of `dim_root` (if permitted by `allowed_units` and
@@ -806,7 +950,7 @@ pub fn set_dimension_unit(
     }
 
     let formatted = if next_unit.takes_number() {
-        format_scalar_value(numeric_val, true, min_dec, max_dec)
+        format_scalar_value_within_bounds(numeric_val, true, min_dec, max_dec, hard_min, hard_max)
     } else {
         String::new()
     };
@@ -834,6 +978,7 @@ pub fn set_dimension_unit(
         state.unit = next_unit;
         state.last_numeric_value = numeric_val;
         state.committed_numeric_value = numeric_val;
+        state.pending_sync = None;
         if next_unit.takes_number() {
             state.last_numeric_text = emitted_text.clone();
             state.committed_numeric_text = emitted_text.clone();
@@ -1025,12 +1170,16 @@ fn activate_dimension_unit_pill(world: &mut World, dim_root: Entity) {
                         }
                     });
                 })
-                .observe(move |_ev: On<OverlayDismissed>, mut commands: Commands| {
+                .observe(move |ev: On<OverlayDismissed>, mut commands: Commands| {
+                    let reason = ev.reason;
                     commands.queue(move |world: &mut World| {
                         if let Some(mut state) = world.get_mut::<DimensionInputState>(dim_root)
                             && state.open_dropdown == Some(overlay_root)
                         {
                             state.open_dropdown = None;
+                        }
+                        if reason != OverlayDismissReason::SelectionMade {
+                            reconcile_pending_dimension_sync(world, dim_root);
                         }
                     });
                 });

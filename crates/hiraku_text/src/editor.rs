@@ -971,23 +971,43 @@ enum CursorLexState {
     Comment,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PostfixMode {
+    /// Still expecting the start of a primary expression (right after `#`, `.`, `=`, or unary `+/-`).
+    None,
+    /// Completed a non-callable expression (`Int`/`Float`/`Numeric`/`Str`/`Bool`/`None`/`Auto`/`Parenthesized`/`ContentBlock`).
+    /// Only `.ident` and `;` continue code mode; `(` and `[` exit to markup.
+    DotOnly,
+    /// Completed a callable expression (`Ident` or `FieldAccess`).
+    /// `.ident`, `(`, `[`, and `;` continue code mode.
+    Callable,
+    /// Completed a `FuncCall` (`callee(...)` or `callee[...]`).
+    /// `.ident`, trailing `[...]`, and `;` continue code mode; `(` exits to markup.
+    AfterCall,
+}
+
 #[derive(Clone, Debug)]
 enum ScanFrame {
     Markup {
         in_content_block: bool,
+        from_call: bool,
         literal_brackets: usize,
     },
     /// Top-level `#...` code expression (ends when leaving code expression into markup).
     HashCode {
         ident_start: Option<usize>,
-        /// True after `#let name =` while parsing the initializer expression.
+        /// True after `#let` while parsing the binding name up to `=`.
         in_let_header: bool,
+        /// True right after `#let name =` while allowing whitespace/comments before the initializer.
         saw_let_eq: bool,
+        /// True immediately after `.` so the next identifier is parsed as a field access (`Callable`).
+        after_dot: bool,
         last_ident: Option<String>,
-        expecting_postfix: bool,
+        postfix: PostfixMode,
     },
     /// Inside `(...)` in code mode.
     CodeParen {
+        is_call: bool,
         callee: Option<String>,
         arg_index: usize,
         pending_named_arg: Option<String>,
@@ -996,11 +1016,12 @@ enum ScanFrame {
 }
 
 /// Mode-aware lexical scanner matching [`crate::syntax`] grammar rules to determine the exact
-/// lexical context at `cursor` (P2-01).
+/// lexical context at `cursor` (P2-01, R2-P2-01).
 fn scan_cursor_lexical_state(source: &str, cursor: usize) -> CursorLexState {
     let bytes = source.as_bytes();
     let mut stack = vec![ScanFrame::Markup {
         in_content_block: false,
+        from_call: false,
         literal_brackets: 0,
     }];
     let mut pos = 0usize;
@@ -1035,6 +1056,7 @@ fn scan_cursor_lexical_state(source: &str, cursor: usize) -> CursorLexState {
                     if let Some(ScanFrame::Markup {
                         in_content_block: true,
                         literal_brackets,
+                        ..
                     }) = stack.last_mut()
                     {
                         *literal_brackets += 1;
@@ -1042,31 +1064,38 @@ fn scan_cursor_lexical_state(source: &str, cursor: usize) -> CursorLexState {
                     pos += 1;
                 }
                 b']' => {
-                    let close_block = match stack.last_mut() {
+                    let close_from_call = match stack.last_mut() {
                         Some(ScanFrame::Markup {
                             in_content_block: true,
+                            from_call,
                             literal_brackets,
                         }) => {
                             if *literal_brackets == 0 {
-                                true
+                                Some(*from_call)
                             } else {
                                 *literal_brackets -= 1;
-                                false
+                                None
                             }
                         }
-                        _ => false,
+                        _ => None,
                     };
                     pos += 1;
-                    if close_block {
+                    if let Some(from_call) = close_from_call {
                         stack.pop();
                         if let Some(ScanFrame::HashCode {
                             ident_start,
-                            expecting_postfix,
+                            after_dot,
+                            postfix,
                             ..
                         }) = stack.last_mut()
                         {
                             *ident_start = None;
-                            *expecting_postfix = true;
+                            *after_dot = false;
+                            *postfix = if from_call {
+                                PostfixMode::AfterCall
+                            } else {
+                                PostfixMode::DotOnly
+                            };
                         }
                     }
                 }
@@ -1076,8 +1105,9 @@ fn scan_cursor_lexical_state(source: &str, cursor: usize) -> CursorLexState {
                         ident_start: Some(pos),
                         in_let_header: false,
                         saw_let_eq: false,
+                        after_dot: false,
                         last_ident: None,
-                        expecting_postfix: false,
+                        postfix: PostfixMode::None,
                     });
                 }
                 _ => {
@@ -1137,15 +1167,14 @@ fn scan_cursor_lexical_state(source: &str, cursor: usize) -> CursorLexState {
             }
         }
 
-        // If we are in `HashCode` after finishing an expression (`expecting_postfix`) and the next
-        // byte cannot continue a postfix chain (`.ident`, `(`, `[`, `;`), pop back to Markup.
-        if let Some(ScanFrame::HashCode {
-            expecting_postfix: true,
-            ..
-        }) = stack.last()
+        // If we are in `HashCode` after finishing an expression and the next byte cannot
+        // continue according to `syntax.rs` postfix rules, pop back to Markup.
+        if let Some(ScanFrame::HashCode { postfix, .. }) = stack.last()
+            && *postfix != PostfixMode::None
         {
             let continues = match b {
-                b'(' | b'[' => true,
+                b'(' => *postfix == PostfixMode::Callable,
+                b'[' => matches!(*postfix, PostfixMode::Callable | PostfixMode::AfterCall),
                 b'.' => {
                     pos + 1 == cursor
                         || (pos + 1 < source.len() && syntax::is_ident_start(bytes[pos + 1]))
@@ -1205,32 +1234,42 @@ fn scan_cursor_lexical_state(source: &str, cursor: usize) -> CursorLexState {
                 if let Some(ScanFrame::HashCode {
                     ident_start,
                     saw_let_eq,
-                    expecting_postfix,
+                    after_dot,
+                    postfix,
                     ..
                 }) = stack.last_mut()
                 {
                     *ident_start = None;
                     *saw_let_eq = false;
-                    *expecting_postfix = true;
+                    *after_dot = false;
+                    *postfix = PostfixMode::DotOnly;
                 }
             }
             b'(' => {
-                let callee = match stack.last_mut() {
+                let (is_call, callee) = match stack.last_mut() {
                     Some(ScanFrame::HashCode {
                         ident_start,
                         last_ident,
                         saw_let_eq,
+                        after_dot,
+                        postfix,
                         ..
                     }) => {
+                        let is_call = *postfix == PostfixMode::Callable;
                         *ident_start = None;
                         *saw_let_eq = false;
-                        last_ident.take()
+                        *after_dot = false;
+                        (is_call, if is_call { last_ident.take() } else { None })
                     }
-                    Some(ScanFrame::CodeParen { last_ident, .. }) => last_ident.take(),
-                    _ => None,
+                    Some(ScanFrame::CodeParen { last_ident, .. }) => {
+                        let callee = last_ident.take();
+                        (callee.is_some(), callee)
+                    }
+                    _ => (false, None),
                 };
                 pos += 1;
                 stack.push(ScanFrame::CodeParen {
+                    is_call,
                     callee,
                     arg_index: 0,
                     pending_named_arg: None,
@@ -1239,34 +1278,50 @@ fn scan_cursor_lexical_state(source: &str, cursor: usize) -> CursorLexState {
             }
             b')' => {
                 pos += 1;
-                if matches!(stack.last(), Some(ScanFrame::CodeParen { .. })) {
+                if let Some(ScanFrame::CodeParen { is_call, .. }) = stack.last() {
+                    let is_call = *is_call;
                     stack.pop();
                     if let Some(ScanFrame::HashCode {
                         ident_start,
-                        expecting_postfix,
+                        after_dot,
+                        postfix,
                         ..
                     }) = stack.last_mut()
                     {
                         *ident_start = None;
-                        *expecting_postfix = true;
+                        *after_dot = false;
+                        *postfix = if is_call {
+                            PostfixMode::AfterCall
+                        } else {
+                            PostfixMode::DotOnly
+                        };
                     }
                 } else {
                     stack.pop();
                 }
             }
             b'[' => {
-                if let Some(ScanFrame::HashCode {
-                    ident_start,
-                    saw_let_eq,
-                    ..
-                }) = stack.last_mut()
-                {
-                    *ident_start = None;
-                    *saw_let_eq = false;
-                }
+                let from_call = match stack.last_mut() {
+                    Some(ScanFrame::HashCode {
+                        ident_start,
+                        saw_let_eq,
+                        after_dot,
+                        postfix,
+                        ..
+                    }) => {
+                        let from_call =
+                            matches!(*postfix, PostfixMode::Callable | PostfixMode::AfterCall);
+                        *ident_start = None;
+                        *saw_let_eq = false;
+                        *after_dot = false;
+                        from_call
+                    }
+                    _ => false,
+                };
                 pos += 1;
                 stack.push(ScanFrame::Markup {
                     in_content_block: true,
+                    from_call,
                     literal_brackets: 0,
                 });
             }
@@ -1306,7 +1361,8 @@ fn scan_cursor_lexical_state(source: &str, cursor: usize) -> CursorLexState {
                     in_let_header,
                     saw_let_eq,
                     ident_start,
-                    expecting_postfix,
+                    after_dot,
+                    postfix,
                     ..
                 }) = stack.last_mut()
                     && *in_let_header
@@ -1315,7 +1371,8 @@ fn scan_cursor_lexical_state(source: &str, cursor: usize) -> CursorLexState {
                     *in_let_header = false;
                     *saw_let_eq = true;
                     *ident_start = None;
-                    *expecting_postfix = false;
+                    *after_dot = false;
+                    *postfix = PostfixMode::None;
                     continue;
                 }
                 pos += 1;
@@ -1327,12 +1384,14 @@ fn scan_cursor_lexical_state(source: &str, cursor: usize) -> CursorLexState {
                 pos += 1;
                 if let Some(ScanFrame::HashCode {
                     ident_start,
-                    expecting_postfix,
+                    after_dot,
+                    postfix,
                     ..
                 }) = stack.last_mut()
                 {
                     *ident_start = None;
-                    *expecting_postfix = false;
+                    *after_dot = true;
+                    *postfix = PostfixMode::None;
                 }
             }
             b';' => {
@@ -1353,22 +1412,35 @@ fn scan_cursor_lexical_state(source: &str, cursor: usize) -> CursorLexState {
                         ident_start,
                         in_let_header,
                         saw_let_eq,
+                        after_dot,
                         last_ident,
-                        expecting_postfix,
+                        postfix,
                     }) => {
+                        let was_after_dot = *after_dot;
+                        *after_dot = false;
                         if ident_start.is_some() && word == "let" && pos < cursor {
                             *ident_start = None;
                             *in_let_header = true;
                             *last_ident = None;
-                            *expecting_postfix = false;
+                            *postfix = PostfixMode::None;
                         } else if *in_let_header {
                             *last_ident = Some(word.to_owned());
                         } else {
-                            *last_ident = Some(word.to_owned());
+                            let is_keyword_literal = !was_after_dot
+                                && matches!(word, "true" | "false" | "none" | "auto");
+                            *last_ident = if is_keyword_literal {
+                                None
+                            } else {
+                                Some(word.to_owned())
+                            };
                             *saw_let_eq = false;
                             // Keep `ident_start` if this is the command ident right after `#` and cursor is at its end.
                             if pos < cursor {
-                                *expecting_postfix = true;
+                                *postfix = if is_keyword_literal {
+                                    PostfixMode::DotOnly
+                                } else {
+                                    PostfixMode::Callable
+                                };
                             }
                         }
                     }
@@ -1378,23 +1450,71 @@ fn scan_cursor_lexical_state(source: &str, cursor: usize) -> CursorLexState {
                     _ => {}
                 }
             }
-            b if b.is_ascii_digit() || matches!(b, b'+' | b'-') => {
+            b'+' | b'-' => {
                 pos += 1;
-                while pos < cursor
-                    && (bytes[pos].is_ascii_alphanumeric() || matches!(bytes[pos], b'.' | b'%'))
-                {
-                    pos += 1;
-                }
                 if let Some(ScanFrame::HashCode {
                     ident_start,
                     saw_let_eq,
-                    expecting_postfix,
+                    after_dot,
                     ..
                 }) = stack.last_mut()
                 {
                     *ident_start = None;
                     *saw_let_eq = false;
-                    *expecting_postfix = true;
+                    *after_dot = false;
+                }
+            }
+            b if b.is_ascii_digit() => {
+                pos += 1;
+                while pos < cursor && bytes[pos].is_ascii_digit() {
+                    pos += 1;
+                }
+                if pos < cursor
+                    && bytes[pos] == b'.'
+                    && pos + 1 < source.len()
+                    && bytes[pos + 1].is_ascii_digit()
+                {
+                    pos += 1;
+                    while pos < cursor && bytes[pos].is_ascii_digit() {
+                        pos += 1;
+                    }
+                }
+                if pos < cursor && matches!(bytes[pos], b'e' | b'E') {
+                    let exp_offset =
+                        if pos + 1 < source.len() && matches!(bytes[pos + 1], b'+' | b'-') {
+                            2
+                        } else {
+                            1
+                        };
+                    if pos + exp_offset < source.len()
+                        && bytes[pos + exp_offset].is_ascii_digit()
+                    {
+                        pos = (pos + exp_offset).min(cursor);
+                        while pos < cursor && bytes[pos].is_ascii_digit() {
+                            pos += 1;
+                        }
+                    }
+                }
+                if pos < cursor && bytes[pos] == b'%' {
+                    pos += 1;
+                } else if pos < cursor && syntax::is_ident_start(bytes[pos]) {
+                    pos += 1;
+                    while pos < cursor && syntax::is_ident_continue(bytes[pos]) {
+                        pos += 1;
+                    }
+                }
+                if let Some(ScanFrame::HashCode {
+                    ident_start,
+                    saw_let_eq,
+                    after_dot,
+                    postfix,
+                    ..
+                }) = stack.last_mut()
+                {
+                    *ident_start = None;
+                    *saw_let_eq = false;
+                    *after_dot = false;
+                    *postfix = PostfixMode::DotOnly;
                 }
             }
             _ => {
@@ -1756,5 +1876,65 @@ mod tests {
                 end: 4,
             })
         );
+    }
+
+    #[test]
+    fn regression_r2_p1_01_mixed_parenthesized_postfix_highlight_is_bounded() {
+        let mut expression = "x".to_owned();
+        for _ in 0..10 {
+            expression = format!("({expression}){}", ".a".repeat(30));
+        }
+        let source = format!("#{expression}");
+        let _ = highlight_template(&source);
+        assert!(crate::parse(&source).is_err());
+    }
+
+    #[test]
+    fn regression_r2_p2_01_non_callable_postfix_positions_are_markup() {
+        // Exact reproducer + all non-callable postfix forms matching `syntax.rs` grammar.
+        for non_callable in [
+            "#1(env.pl",
+            "#1.5(env.pl",
+            "#1em(env.pl",
+            "#-1(env.pl",
+            "#true(env.pl",
+            "#false(env.pl",
+            "#none(env.pl",
+            "#auto(env.pl",
+            r#"#"hi"(env.pl"#,
+            "#(1)(env.pl",
+            "#[hi](env.pl",
+            "#strong[a](env.pl",
+            "#id[k](env.pl",
+            r#"#ruby("a")(env.pl"#,
+            "#1[env.pl",
+            "#let x = 1(env.pl",
+        ] {
+            assert_eq!(
+                template_cursor_context(non_callable, non_callable.len()),
+                TemplateCursorContext::None,
+                "non-callable postfix should be markup: {non_callable:?}"
+            );
+        }
+
+        // Callable positions allowed by `syntax.rs` still trigger completion.
+        for callable in [
+            "#(env.pl",
+            "#text(env.pl",
+            "#(x).foo(env.pl",
+            r#"#ruby("a")[#env.pl"#,
+            "#strong[a][#env.pl",
+        ] {
+            assert_eq!(
+                template_cursor_context(callable, callable.len()),
+                TemplateCursorContext::EnvPath {
+                    replace_start: callable.len() - 2,
+                    replace_end: callable.len(),
+                    qualifier: None,
+                    prefix: "pl".into(),
+                },
+                "callable position should still complete env path: {callable:?}"
+            );
+        }
     }
 }

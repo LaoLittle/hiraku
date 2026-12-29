@@ -341,6 +341,7 @@ pub struct ScalarDragState {
     pub pre_edit_text: String,
     pub pre_edit_raw_display_text: Option<String>,
     pub pre_edit_validation: ValidationState,
+    pub(crate) pre_edit_fallback_value: f64,
     pub accumulated_dx: f32,
     pub max_abs_dx: f32,
     pub value_offset: f64,
@@ -746,6 +747,21 @@ fn resolve_drag_start_value(current_raw: &str, cfg: &ScalarInputConfig) -> f64 {
     {
         return cfg.fallback_value;
     }
+    // Preserve full committed precision when the displayed text is simply the formatted
+    // presentation of `cfg.fallback_value` (e.g. `0.0000004` displayed as `"0"`).
+    if cfg.fallback_value.is_finite() {
+        let formatted_fallback = format_scalar_value_within_bounds(
+            cfg.fallback_value,
+            cfg.effective_allow_float(),
+            cfg.min_decimals,
+            cfg.max_decimals,
+            cfg.effective_hard_min(),
+            cfg.effective_hard_max(),
+        );
+        if trimmed == formatted_fallback {
+            return cfg.fallback_value;
+        }
+    }
     parse_scalar_text(trimmed, true)
         .or_else(|| parse_leading_scalar_number(trimmed))
         .unwrap_or(cfg.fallback_value)
@@ -796,9 +812,12 @@ pub fn validate_scalar_text(
 }
 
 /// Eliminates IEEE-754 floating-point representation noise (e.g. `1.2000000000000002` -> `1.2`,
-/// `-0.0` -> `0.0`) at up to `max_decimals` decimal places.
+/// `-0.0` -> `0.0`) at up to `max_decimals` decimal places, without overflowing large finite values.
 pub fn clean_scalar_float(value: f64, allow_float: bool, max_decimals: u8) -> f64 {
     if !value.is_finite() {
+        return 0.0;
+    }
+    if value == 0.0 {
         return 0.0;
     }
     if !allow_float {
@@ -807,7 +826,16 @@ pub fn clean_scalar_float(value: f64, allow_float: bool, max_decimals: u8) -> f6
     }
     let places = max_decimals.min(12) as i32;
     let factor = 10_f64.powi(places);
-    let rounded = (value * factor).round() / factor;
+    let scaled = value * factor;
+    // Guard scale multiplication against overflow to `inf` or loss of fractional significance
+    // above 2^52 (where IEEE-754 binary64 values have integer spacing >= 1.0).
+    if !scaled.is_finite() || scaled.abs() >= 4_503_599_627_370_496.0 {
+        return value;
+    }
+    let rounded = scaled.round() / factor;
+    if !rounded.is_finite() {
+        return value;
+    }
     if rounded.abs() < 1e-12 {
         0.0
     } else {
@@ -815,26 +843,62 @@ pub fn clean_scalar_float(value: f64, allow_float: bool, max_decimals: u8) -> f6
     }
 }
 
-/// Formats a numeric scalar cleanly without float noise (e.g. `1.2000000000000002` -> `"1.2"`).
+fn format_exact_finite_scalar(value: f64) -> String {
+    if !value.is_finite() {
+        return "0".to_string();
+    }
+    let normalized = if value == 0.0 { 0.0 } else { value };
+    if normalized == 0.0 {
+        return "0".to_string();
+    }
+    let abs = normalized.abs();
+    if normalized.fract() == 0.0 && abs < 9_007_199_254_740_992.0 {
+        return format!("{}", normalized as i64);
+    }
+    if !(1e-9..1e15).contains(&abs) {
+        return format!("{normalized:e}");
+    }
+    format!("{normalized}")
+}
+
+/// Formats a numeric scalar cleanly without float noise (e.g. `1.2000000000000002` -> `"1.2"`),
+/// using roundtrip-safe scientific notation for huge magnitudes so output is always finite.
 pub fn format_scalar_value(
     value: f64,
     allow_float: bool,
     min_decimals: u8,
     max_decimals: u8,
 ) -> String {
+    if !value.is_finite() {
+        return "0".to_string();
+    }
     let cleaned = clean_scalar_float(value, allow_float, max_decimals.max(min_decimals));
+    if !cleaned.is_finite() {
+        return format_exact_finite_scalar(value);
+    }
     if !allow_float {
         let rounded = cleaned.round();
-        if rounded >= i64::MIN as f64 && rounded <= i64::MAX as f64 {
+        let rounded = if rounded == 0.0 { 0.0 } else { rounded };
+        if rounded >= i64::MIN as f64 && rounded < 9_223_372_036_854_775_808.0 {
             return format!("{}", rounded as i64);
         }
+        if rounded.abs() >= 1e15 {
+            return format!("{rounded:e}");
+        }
         return format!("{rounded:.0}");
+    }
+    if cleaned.abs() >= 1e15 {
+        return format_exact_finite_scalar(cleaned);
     }
     let max_d = max_decimals.max(min_decimals).min(12) as usize;
     let min_d = (min_decimals as usize).min(max_d);
     if max_d == 0 {
         let r = cleaned.round();
-        return format!("{}", if r == 0.0 { 0.0 } else { r } as i64);
+        let r = if r == 0.0 { 0.0 } else { r };
+        if r >= i64::MIN as f64 && r < 9_223_372_036_854_775_808.0 {
+            return format!("{}", r as i64);
+        }
+        return format_exact_finite_scalar(r);
     }
     let raw = format!("{cleaned:.max_d$}");
     let Some((int_part, frac_part)) = raw.split_once('.') else {
@@ -854,6 +918,41 @@ pub fn format_scalar_value(
     } else {
         format!("{int_clean}.{}", &frac_part[..keep_len])
     }
+}
+
+/// Formats `value` at `[min_decimals, max_decimals]`, escalating precision when rounding at
+/// `max_decimals` would produce a string that parses outside `[hard_min, hard_max]` (R2-P1-14).
+pub(super) fn format_scalar_value_within_bounds(
+    value: f64,
+    allow_float: bool,
+    min_decimals: u8,
+    max_decimals: u8,
+    hard_min: Option<f64>,
+    hard_max: Option<f64>,
+) -> String {
+    let candidate = format_scalar_value(value, allow_float, min_decimals, max_decimals);
+    if !allow_float || !value.is_finite() {
+        return candidate;
+    }
+    let within_bounds = |v: f64| {
+        v.is_finite()
+            && hard_min.is_none_or(|lo| v >= lo)
+            && hard_max.is_none_or(|hi| v <= hi)
+    };
+    if !within_bounds(value) {
+        return candidate;
+    }
+    if parse_scalar_text(&candidate, true).is_some_and(within_bounds) {
+        return candidate;
+    }
+    let base_max = max_decimals.max(min_decimals).min(12);
+    for d in (base_max + 1)..=12 {
+        let wider = format_scalar_value(value, true, min_decimals, d);
+        if parse_scalar_text(&wider, true).is_some_and(within_bounds) {
+            return wider;
+        }
+    }
+    format_exact_finite_scalar(value)
 }
 
 /// Computes the scrubbed numeric value from `start_value` and accumulated `value_offset`,
@@ -921,6 +1020,19 @@ pub fn compute_scalar_drag_value_with_bounds(
     };
 
     let mut next = start_value + quantized_offset;
+    if !next.is_finite() {
+        next = if next.is_nan() {
+            if start_value.is_finite() {
+                start_value
+            } else {
+                0.0
+            }
+        } else if next.is_sign_positive() {
+            hard_max.unwrap_or(f64::MAX)
+        } else {
+            hard_min.unwrap_or(f64::MIN)
+        };
+    }
     if !allow_float {
         next = next.round();
     }
@@ -940,7 +1052,42 @@ pub fn compute_scalar_drag_value_with_bounds(
     if let Some(h_hi) = hard_max {
         next = next.min(h_hi);
     }
-    clean_scalar_float(next, allow_float, max_decimals)
+    let mut cleaned = clean_scalar_float(next, allow_float, max_decimals);
+    // Reapply hard bounds after quantization so rounding at `max_decimals` can never exceed
+    // `[hard_min, hard_max]` (e.g. `1.006` at 2 decimals must not round up to `1.01`).
+    if let Some(h_lo) = hard_min
+        && cleaned < h_lo
+    {
+        cleaned = if allow_float {
+            h_lo
+        } else {
+            let ceil = h_lo.ceil();
+            if hard_max.is_none_or(|hi| ceil <= hi) {
+                ceil
+            } else {
+                h_lo
+            }
+        };
+    }
+    if let Some(h_hi) = hard_max
+        && cleaned > h_hi
+    {
+        cleaned = if allow_float {
+            h_hi
+        } else {
+            let floor = h_hi.floor();
+            if hard_min.is_none_or(|lo| floor >= lo) {
+                floor
+            } else {
+                h_hi
+            }
+        };
+    }
+    if cleaned == 0.0 {
+        0.0
+    } else {
+        cleaned
+    }
 }
 
 impl PetalsScalarInput {
@@ -1553,9 +1700,50 @@ pub(super) fn finish_scalar_edit_session(
         drag.pre_edit_text.clone_from(&trimmed);
         drag.pre_edit_raw_display_text = None;
         drag.pre_edit_validation = ValidationState::Valid;
+        drag.pre_edit_fallback_value = parsed;
     }
     exit_edit_world(world);
     Ok(Some((parsed, trimmed)))
+}
+
+/// Exits any active edit or scrub session on `scalar_root` without committing the live draft.
+pub(super) fn cancel_scalar_edit_session(world: &mut World, scalar_root: Entity) {
+    let Some(parts) = world.get::<PetalsScalarParts>(scalar_root).copied() else {
+        return;
+    };
+    let disabled = world.get::<InteractionDisabled>(scalar_root).is_some();
+    if let Some(mut drag) = world.get_mut::<ScalarDragState>(scalar_root) {
+        let was_scrubbing = drag.mode == ScalarEditMode::Scrubbing;
+        let pre_fallback = drag.pre_edit_fallback_value;
+        drag.mode = ScalarEditMode::Idle;
+        drag.cancel_pending = false;
+        if was_scrubbing
+            && let Some(mut cfg) = world.get_mut::<ScalarInputConfig>(scalar_root)
+        {
+            cfg.fallback_value = pre_fallback;
+        }
+    }
+    let cursor = EntityCursor::System(if disabled {
+        SystemCursorIcon::NotAllowed
+    } else {
+        SystemCursorIcon::EwResize
+    });
+    world
+        .entity_mut(parts.scrubber)
+        .insert((Pickable::default(), cursor.clone()));
+    world.entity_mut(parts.text_input).insert((
+        if disabled {
+            TextReadWriteMode::ReadOnly
+        } else {
+            TextReadWriteMode::Static
+        },
+        cursor,
+    ));
+    if let Some(mut focus) = world.get_resource_mut::<InputFocus>()
+        && focus.get() == Some(parts.text_input)
+    {
+        focus.clear();
+    }
 }
 
 /// Updates a mounted [`PetalsScalarInput`] in-place (constraints, prefix, axis accent, suffix,
@@ -1863,6 +2051,7 @@ fn on_scrubber_press(
     drag.pre_edit_text = current_raw;
     drag.pre_edit_raw_display_text = cfg.raw_display_text.clone();
     drag.pre_edit_validation = cfg.validation.clone();
+    drag.pre_edit_fallback_value = cfg.fallback_value;
     drag.accumulated_dx = 0.0;
     drag.max_abs_dx = 0.0;
     drag.value_offset = 0.0;
@@ -1981,11 +2170,13 @@ fn on_scrubber_drag(
         shift && !coarse,
         cfg.max_decimals,
     );
-    let formatted = format_scalar_value(
+    let formatted = format_scalar_value_within_bounds(
         scrubbed,
         allow_float,
         cfg.min_decimals,
         cfg.max_decimals,
+        hard_min,
+        hard_max,
     );
 
     cfg.raw_display_text = None;
@@ -2035,23 +2226,27 @@ fn on_scrubber_drag_end(
         drag_end.propagate(false);
         let allow_float = cfg.effective_allow_float();
         let (shift, coarse) = modifier_flags(keys.as_deref());
+        let hard_min = cfg.effective_hard_min();
+        let hard_max = cfg.effective_hard_max();
         let final_val = compute_scalar_drag_value_with_bounds(
             drag.drag_start_value,
             drag.value_offset,
             allow_float,
             cfg.effective_soft_min(),
             cfg.effective_soft_max(),
-            cfg.effective_hard_min(),
-            cfg.effective_hard_max(),
+            hard_min,
+            hard_max,
             cfg.step,
             shift && !coarse,
             cfg.max_decimals,
         );
-        let formatted = format_scalar_value(
+        let formatted = format_scalar_value_within_bounds(
             final_val,
             allow_float,
             cfg.min_decimals,
             cfg.max_decimals,
+            hard_min,
+            hard_max,
         );
         cfg.raw_display_text = None;
         cfg.validation = ValidationState::Valid;
@@ -2059,6 +2254,7 @@ fn on_scrubber_drag_end(
         if let Ok((mut editable, mut sync)) = q_texts.get_mut(parts.text_input) {
             seed_text_field(&mut editable, &mut sync, formatted.clone());
         }
+        drag.pre_edit_fallback_value = final_val;
         drag.mode = ScalarEditMode::Idle;
         commands.trigger(ScalarValueChange {
             entity: root,
@@ -2112,28 +2308,33 @@ fn on_scrubber_release(
             release.propagate(false);
             let allow_float = cfg.effective_allow_float();
             let (shift, coarse) = modifier_flags(keys.as_deref());
+            let hard_min = cfg.effective_hard_min();
+            let hard_max = cfg.effective_hard_max();
             let final_val = compute_scalar_drag_value_with_bounds(
                 drag.drag_start_value,
                 drag.value_offset,
                 allow_float,
                 cfg.effective_soft_min(),
                 cfg.effective_soft_max(),
-                cfg.effective_hard_min(),
-                cfg.effective_hard_max(),
+                hard_min,
+                hard_max,
                 cfg.step,
                 shift && !coarse,
                 cfg.max_decimals,
             );
-            let formatted = format_scalar_value(
+            let formatted = format_scalar_value_within_bounds(
                 final_val,
                 allow_float,
                 cfg.min_decimals,
                 cfg.max_decimals,
+                hard_min,
+                hard_max,
             );
             cfg.raw_display_text = None;
             cfg.validation = ValidationState::Valid;
             cfg.fallback_value = final_val;
             seed_text_field(&mut editable, &mut sync, formatted.clone());
+            drag.pre_edit_fallback_value = final_val;
             drag.mode = ScalarEditMode::Idle;
             commands.trigger(ScalarValueChange {
                 entity: root,
@@ -2187,7 +2388,7 @@ fn on_scrubber_drag_cancel(
         }
         cfg.raw_display_text = drag.pre_edit_raw_display_text.clone();
         cfg.validation = restore_pre_edit_validation(&restored, &cfg, &drag.pre_edit_validation);
-        cfg.fallback_value = drag.drag_start_value;
+        cfg.fallback_value = drag.pre_edit_fallback_value;
         drag.mode = ScalarEditMode::Idle;
         commands.trigger(ScalarEditCancelled {
             entity: root,
@@ -2228,6 +2429,7 @@ fn enter_keyboard_edit_mode(
     drag.pre_edit_text = editable.value().to_string();
     drag.pre_edit_raw_display_text = cfg.raw_display_text.clone();
     drag.pre_edit_validation = cfg.validation.clone();
+    drag.pre_edit_fallback_value = cfg.fallback_value;
     drag.cancel_pending = false;
 
     commands.entity(parts.scrubber).insert(Pickable::IGNORE);
@@ -2300,6 +2502,7 @@ fn on_scalar_focus_gained(
         drag.pre_edit_text = editable.value().to_string();
         drag.pre_edit_raw_display_text = cfg.raw_display_text.clone();
         drag.pre_edit_validation = cfg.validation.clone();
+        drag.pre_edit_fallback_value = cfg.fallback_value;
         drag.cancel_pending = false;
         commands.entity(parts.scrubber).insert(Pickable::IGNORE);
         commands.entity(parts.text_input).insert((
@@ -2468,6 +2671,7 @@ fn on_scalar_focused_key(
                 drag.pre_edit_text = editable.value().to_string();
                 drag.pre_edit_raw_display_text = None;
                 drag.pre_edit_validation = ValidationState::Valid;
+                drag.pre_edit_fallback_value = cfg.fallback_value;
                 key_ev.propagate(false);
             }
         }
@@ -2516,6 +2720,7 @@ fn sync_scalar_keyboard_and_focus_system(
             drag.pre_edit_text = editable.value().to_string();
             drag.pre_edit_raw_display_text = cfg.raw_display_text.clone();
             drag.pre_edit_validation = cfg.validation.clone();
+            drag.pre_edit_fallback_value = cfg.fallback_value;
             drag.cancel_pending = false;
             commands.entity(parts.scrubber).insert(Pickable::IGNORE);
             commands.entity(parts.text_input).insert((
@@ -2556,7 +2761,7 @@ fn sync_scalar_keyboard_and_focus_system(
                 cfg.raw_display_text = drag.pre_edit_raw_display_text.clone();
                 cfg.validation =
                     restore_pre_edit_validation(&restored, &cfg, &drag.pre_edit_validation);
-                cfg.fallback_value = drag.drag_start_value;
+                cfg.fallback_value = drag.pre_edit_fallback_value;
                 drag.mode = ScalarEditMode::Idle;
                 commands.trigger(ScalarEditCancelled {
                     entity: root,
@@ -2628,6 +2833,7 @@ fn sync_scalar_keyboard_and_focus_system(
                 drag.pre_edit_text = editable.value().to_string();
                 drag.pre_edit_raw_display_text = None;
                 drag.pre_edit_validation = ValidationState::Valid;
+                drag.pre_edit_fallback_value = cfg.fallback_value;
             }
         } else if k.just_pressed(KeyCode::ArrowDown)
             && !handled_via_focused.contains(&KeyCode::ArrowDown)
@@ -2645,6 +2851,7 @@ fn sync_scalar_keyboard_and_focus_system(
                 drag.pre_edit_text = editable.value().to_string();
                 drag.pre_edit_raw_display_text = None;
                 drag.pre_edit_validation = ValidationState::Valid;
+                drag.pre_edit_fallback_value = cfg.fallback_value;
             }
         }
     }
@@ -2712,6 +2919,7 @@ fn commit_keyboard_edit_if_valid(
         drag.pre_edit_text.clone_from(&trimmed);
         drag.pre_edit_raw_display_text = cfg.raw_display_text.clone();
         drag.pre_edit_validation = ValidationState::Valid;
+        drag.pre_edit_fallback_value = parsed;
         exit_keyboard_edit_mode(drag, parts, disabled, commands);
         if changed || explicit_enter {
             commands.trigger(ScalarValueChange {
@@ -2731,11 +2939,7 @@ fn commit_keyboard_edit_if_valid(
             seed_text_field(editable, sync, restored.clone());
             cfg.raw_display_text = drag.pre_edit_raw_display_text.clone();
             cfg.validation = restore_pre_edit_validation(&restored, cfg, &drag.pre_edit_validation);
-            if let Some(prev_num) = parse_scalar_text(&restored, allow_float)
-                .or_else(|| parse_leading_scalar_number(&restored))
-            {
-                cfg.fallback_value = prev_num;
-            }
+            cfg.fallback_value = drag.pre_edit_fallback_value;
             cfg.assigned = !restored.trim().is_empty();
             exit_keyboard_edit_mode(drag, parts, disabled, commands);
             if draft_changed {
@@ -2766,6 +2970,7 @@ fn cancel_keyboard_edit(
     seed_text_field(editable, sync, restored.clone());
     cfg.raw_display_text = drag.pre_edit_raw_display_text.clone();
     cfg.validation = restore_pre_edit_validation(&restored, cfg, &drag.pre_edit_validation);
+    cfg.fallback_value = drag.pre_edit_fallback_value;
     cfg.assigned = !restored.trim().is_empty();
     exit_keyboard_edit_mode(drag, parts, disabled, commands);
     if let Some(f) = focus
@@ -2823,7 +3028,14 @@ fn step_scalar_by_arrow(
         shift && !coarse,
         cfg.max_decimals,
     );
-    let formatted = format_scalar_value(next, allow_float, cfg.min_decimals, cfg.max_decimals);
+    let formatted = format_scalar_value_within_bounds(
+        next,
+        allow_float,
+        cfg.min_decimals,
+        cfg.max_decimals,
+        hard_min,
+        hard_max,
+    );
     cfg.raw_display_text = None;
     cfg.validation = ValidationState::Valid;
     cfg.fallback_value = next;

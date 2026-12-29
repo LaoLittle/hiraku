@@ -52,6 +52,8 @@ pub struct Template {
     source: String,
     id: Option<TextIdSpec>,
     env_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source_map: Option<crate::parser::SourceMap>,
 }
 
 impl Template {
@@ -65,6 +67,7 @@ impl Template {
         })?;
         Ok(Self {
             source: clean,
+            source_map: id.is_some().then_some(source_map),
             id,
             env_paths,
         })
@@ -84,7 +87,12 @@ impl Template {
     }
 
     pub fn render(&self, snapshot: &TextSnapshot) -> Result<Document, TextError> {
-        crate::parse_with_snapshot(&self.source, snapshot)
+        crate::parse_with_snapshot(&self.source, snapshot).map_err(|mut err| {
+            if let Some(source_map) = &self.source_map {
+                err.range = source_map.map_range(err.range);
+            }
+            err
+        })
     }
 }
 
@@ -488,5 +496,94 @@ mod tests {
             err2.range
         );
         assert_eq!(&src2[err2.range], "bad");
+    }
+
+    #[test]
+    fn regression_r2_p1_03_stripping_id_preserves_let_initializer_boundaries() {
+        let snap = snapshot([("name", TextValue::String("Alice".into()))]);
+
+        // Exact reproducer 1: `#let x=1#id[k]2#x` must render "21", not "12".
+        let num_src = "#let x=1#id[k]2#x";
+        let num_tpl = Template::parse(num_src).expect("let numeric + id + digit");
+        assert_eq!(num_tpl.render(&snap).unwrap().text, "21");
+        assert_eq!(crate::parse(num_src).unwrap().text, "21");
+
+        // Exact reproducer 2: `#let x=env.name#id[k]Suffix#x` must preserve `env.name`.
+        let env_src = "#let x=env.name#id[k]Suffix#x";
+        let env_tpl = Template::parse(env_src).expect("let env + id + suffix");
+        assert_eq!(env_tpl.env_paths().collect::<Vec<_>>(), ["name"]);
+        assert_eq!(env_tpl.render(&snap).unwrap().text, "SuffixAlice");
+        assert_eq!(
+            crate::parse_with_snapshot(env_src, &snap).unwrap().text,
+            "SuffixAlice"
+        );
+
+        // Additional `#let` initializer forms: unary, func call, unit-like suffix, semicolons.
+        for (src, expected) in [
+            ("#let x=-1#id[k]2#x", "2-1"),
+            ("#let x=strong[a]#id[k];[b]#x", "[b]a"),
+            ("#let x=1#id[k]em#x", "em1"),
+            ("#let x=1#id[k];2#x", "21"),
+            ("#let x=1#id[k];;2#x", ";21"),
+            ("#let x=true#id[k]story#x", "storytrue"),
+        ] {
+            let tpl = Template::parse(src).expect(src);
+            assert_eq!(tpl.render(&snap).unwrap().text, expected, "{src:?}");
+            assert_eq!(crate::parse(src).unwrap().text, expected, "{src:?}");
+        }
+    }
+
+    #[test]
+    fn regression_r2_p1_04_template_render_errors_map_to_original_source_offsets() {
+        // Exact reproducer: stripped `#id[k]` before multibyte UTF-8 text and unresolved `#env.x`.
+        let source = "#id[k]漢漢#env.x";
+        let template = Template::parse(source).expect("valid template");
+        let error = template
+            .render(&TextSnapshot::default())
+            .expect_err("missing env.x");
+        assert!(
+            source.is_char_boundary(error.range.start) && source.is_char_boundary(error.range.end),
+            "invalid UTF-8 boundary in range {:?}",
+            error.range
+        );
+        assert_eq!(&source[error.range], "env.x");
+
+        // Error after synthetic boundary semicolon inserted for `#let` + `#id[k]`.
+        let src_semi = "#let x=1#id[k]2漢#env.missing";
+        let tpl_semi = Template::parse(src_semi).expect("valid let template");
+        let err_semi = tpl_semi
+            .render(&TextSnapshot::default())
+            .expect_err("missing env.missing");
+        assert!(
+            src_semi.is_char_boundary(err_semi.range.start)
+                && src_semi.is_char_boundary(err_semi.range.end),
+            "invalid UTF-8 boundary in range {:?}",
+            err_semi.range
+        );
+        assert_eq!(&src_semi[err_semi.range], "env.missing");
+
+        // Runtime ruby validation error (empty base from snapshot) also remaps cleanly.
+        let src_ruby = "#id[k]漢#ruby(\"r\")[#env.x]";
+        let tpl_ruby = Template::parse(src_ruby).expect("valid ruby template");
+        let err_ruby = tpl_ruby
+            .render(&snapshot([("x", TextValue::String(String::new()))]))
+            .expect_err("empty ruby base");
+        assert!(
+            src_ruby.is_char_boundary(err_ruby.range.start)
+                && src_ruby.is_char_boundary(err_ruby.range.end),
+            "invalid UTF-8 boundary in range {:?}",
+            err_ruby.range
+        );
+        assert_eq!(&src_ruby[err_ruby.range], "ruby(\"r\")[#env.x]");
+
+        // Null scalar runtime error also remaps cleanly.
+        let err_null = template
+            .render(&snapshot([("x", TextValue::Null)]))
+            .expect_err("null env.x");
+        assert!(
+            source.is_char_boundary(err_null.range.start)
+                && source.is_char_boundary(err_null.range.end)
+        );
+        assert_eq!(&source[err_null.range], "env.x");
     }
 }
