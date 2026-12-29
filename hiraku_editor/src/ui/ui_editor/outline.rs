@@ -16,7 +16,7 @@ use crate::layout::Tooltip;
 use crate::model::EditorProject;
 use crate::model::ui_document::{
     UiScreenTemplate, custom_ui_screen_starter, delete_widget_node, insert_widget_into_container,
-    move_widget_sibling, ui_screen_template,
+    move_widget_sibling_with_env, ui_screen_template,
 };
 use crate::theme::colors;
 use crate::ui::multi_window::{DetachablePanel, PanelWindowQuery};
@@ -305,7 +305,7 @@ pub(super) fn on_canvas_widget_press(
     mut press: On<PointerPress>,
     q_boxes: Query<&UiCanvasWidgetBox>,
     panel_win: PanelWindowQuery,
-    _project: Res<EditorProject>,
+    project: Res<EditorProject>,
     mut state: ResMut<UiEditorState>,
 ) {
     if press.button != PointerButton::Primary {
@@ -323,7 +323,9 @@ pub(super) fn on_canvas_widget_press(
         state.pending_field_seed = true;
     }
 
-    if let Some(node) = state.model.node(wbox.0).cloned()
+    if let Some(doc_path) = state.active_doc.clone()
+        && let Some(doc) = project.documents.get(&doc_path)
+        && let Some(node) = state.model.node(wbox.0).cloned()
         && !node.is_root_widget()
         && !node.kind.is_control_flow()
         && (node.effective_owners.position.is_some() || node.is_flow_child(&state.model))
@@ -336,6 +338,9 @@ pub(super) fn on_canvas_widget_press(
             .or_else(|| state.model.outline.active_entry_name.clone());
         let weighted_axis = crate::model::ui_document::weighted_main_axis(&state.model, &node);
         state.drag = Some(ActiveUiDrag {
+            doc_path,
+            source_generation: doc.source_generation,
+            source_hash: super::state::quick_hash(&doc.source),
             widget_id: wbox.0,
             kind: UiDragKind::Move,
             is_flow_child,
@@ -355,7 +360,7 @@ pub(super) fn on_canvas_resize_press(
     mut press: On<PointerPress>,
     q_handles: Query<&UiCanvasResizeHandle>,
     panel_win: PanelWindowQuery,
-    _project: Res<EditorProject>,
+    project: Res<EditorProject>,
     mut state: ResMut<UiEditorState>,
 ) {
     if press.button != PointerButton::Primary {
@@ -365,7 +370,9 @@ pub(super) fn on_canvas_resize_press(
         return;
     };
     press.propagate(false);
-    if let Some(node) = state.model.node(handle.0).cloned()
+    if let Some(doc_path) = state.active_doc.clone()
+        && let Some(doc) = project.documents.get(&doc_path)
+        && let Some(node) = state.model.node(handle.0).cloned()
         && !node.kind.is_control_flow()
         && let Some(cursor) = panel_win.cursor(DetachablePanel::UiEditor)
     {
@@ -376,6 +383,9 @@ pub(super) fn on_canvas_resize_press(
             .or_else(|| state.model.outline.active_entry_name.clone());
         let weighted_axis = crate::model::ui_document::weighted_main_axis(&state.model, &node);
         state.drag = Some(ActiveUiDrag {
+            doc_path,
+            source_generation: doc.source_generation,
+            source_hash: super::state::quick_hash(&doc.source),
             widget_id: handle.0,
             kind: UiDragKind::Resize,
             is_flow_child,
@@ -447,7 +457,7 @@ pub(super) fn on_insert_widget_clicked(
 pub(super) fn on_bind_ui_screen_to_startup(
     _: On<Activate>,
     mut project: ResMut<EditorProject>,
-    state: Res<UiEditorState>,
+    mut state: ResMut<UiEditorState>,
 ) {
     let Some(path) = state.active_doc.clone() else {
         return;
@@ -475,12 +485,27 @@ pub(super) fn on_bind_ui_screen_to_startup(
         "menu"
     } else if stem == "gallery" || stem.starts_with("gallery_") {
         "gallery"
+    } else if stem == "book" || stem.starts_with("book_") {
+        "book"
     } else if stem == "loading" || stem.starts_with("loading_") {
         "loading"
     } else {
         "title"
     };
-    project.bind_ui_screen_in_startup(&path, role);
+    let entry_name = state
+        .active_entry
+        .as_deref()
+        .or(state.model.outline.active_entry_name.as_deref());
+    let ok = project.bind_ui_screen_entry_in_startup(&path, entry_name, role);
+    state.screen_status_msg = Some(if ok {
+        format!("Bound `{}` to `roles.{role}` in startup.hks", entry_name.unwrap_or("view"))
+    } else {
+        format!(
+            "Cannot bind `{}` to `roles.{role}`: incompatible component signature (see Log)",
+            entry_name.unwrap_or("view")
+        )
+    });
+    state.left_dirty = true;
 }
 
 pub(super) fn on_move_widget_up(
@@ -513,8 +538,9 @@ pub(super) fn move_selected_ui_widget(
     let Some(source) = project.documents.get(&path).map(|d| d.source.clone()) else {
         return;
     };
+    let env = state.build_preview_environment(project, &source);
     if let Some((updated, next_sel)) =
-        move_widget_sibling(&source, &state.model, sel_id, move_up, project.canvas_size)
+        move_widget_sibling_with_env(&source, &state.model, sel_id, move_up, &env)
         && updated != source
     {
         state.selected_widget = Some(next_sel);

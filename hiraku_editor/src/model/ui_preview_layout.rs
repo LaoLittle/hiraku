@@ -255,6 +255,9 @@ pub struct UiNodeLayoutSpec {
     pub max_height: Option<DimensionValue>,
     pub aspect_ratio: Option<f32>,
     pub weight: Option<f32>,
+    /// True whenever ANY `.weight(...)` modifier is authored on the widget chain, even if its
+    /// argument is a runtime expression or identifier that `eval_f32` cannot statically evaluate.
+    pub has_weight_modifier: bool,
     pub padding: UiPaddingSpec,
     pub gap: f32,
     pub border_width: f32,
@@ -298,7 +301,7 @@ impl UiPreviewEnvironment {
     pub fn from_canvas(canvas_size: (u32, u32)) -> Self {
         Self {
             canvas_size,
-            design_size: (1920, 1080),
+            design_size: canvas_size,
             safe_area_insets: [0.0; 4],
             image_sizes: HashMap::new(),
         }
@@ -584,7 +587,7 @@ pub fn weighted_main_axis(model: &UiDocumentModel, node: &UiWidgetNode) -> Optio
             cur = parent.parent_id;
             continue;
         }
-        if effective_child_weight(node, parent.kind).is_some() {
+        if node.layout.has_weight_modifier || effective_child_weight(node, parent.kind).is_some() {
             return match parent.kind {
                 UiWidgetKind::Row => Some(FlowMainAxis::Horizontal),
                 UiWidgetKind::Column | UiWidgetKind::ChoiceOptions => Some(FlowMainAxis::Vertical),
@@ -651,6 +654,9 @@ fn effective_child_weight(child: &UiWidgetNode, parent_kind: UiWidgetKind) -> Op
         && w > 0.0
     {
         return Some(w);
+    }
+    if child.layout.has_weight_modifier && child.layout.weight.is_none() {
+        return Some(1.0);
     }
     if child.kind == UiWidgetKind::Spacer && child.layout.spacer_fixed_size.is_none() {
         return Some(1.0);
@@ -1243,21 +1249,71 @@ pub fn solve_ui_preview_layout_with_env(
                     .collect();
                 let num_rows = flow_kids.len().div_ceil(cols).max(1);
                 let mut row_heights = vec![0.0f32; num_rows];
+                let mut row_exact_track_h = vec![None::<f32>; num_rows];
+                let mut row_has_definite_non_pct = vec![false; num_rows];
+                let mut row_has_ambiguous_pct = vec![false; num_rows];
                 for (flow_idx, &cid) in flow_kids.iter().enumerate() {
                     let r = flow_idx / cols;
                     if let Some(c_ent) = node_entities[cid]
                         && let Ok((c_lay, _)) = surface.get_layout(c_ent, true)
                     {
-                        row_heights[r] = row_heights[r].max(c_lay.size.height);
+                        let child_layout = &nodes[cid].layout;
+                        if let Some(DimensionValue::Pct(pct)) = child_layout.height {
+                            if pct > 0.0
+                                && c_lay.size.height > 0.0
+                                && child_layout.min_height.is_none()
+                                && child_layout.max_height.is_none()
+                            {
+                                let implied_track = c_lay.size.height * 100.0 / (pct as f32);
+                                row_exact_track_h[r] = Some(
+                                    row_exact_track_h[r]
+                                        .map_or(implied_track, |prev| prev.max(implied_track)),
+                                );
+                                row_heights[r] = row_heights[r].max(implied_track);
+                            } else {
+                                row_has_ambiguous_pct[r] = true;
+                            }
+                        } else {
+                            if c_lay.size.height > 0.0 {
+                                row_has_definite_non_pct[r] = true;
+                            }
+                            row_heights[r] = row_heights[r].max(c_lay.size.height);
+                        }
+                    }
+                }
+                // Taffy distributes excess definite grid height equally across implicit `auto`
+                // rows (`align-content: stretch` default). Only apply stretch distribution when
+                // rows do not already have an exact inferred track height from a percentage child.
+                let total_gaps = gap * (num_rows.saturating_sub(1) as f32);
+                let available_h = (child_content[3] - total_gaps).max(0.0);
+                if num_rows == 1 && available_h > 0.0 {
+                    row_heights[0] = row_heights[0].max(available_h);
+                } else if num_rows > 1 && available_h > 0.0 {
+                    let sum_h: f32 = row_heights.iter().sum();
+                    if sum_h < available_h {
+                        let extra_per_row = (available_h - sum_h) / (num_rows as f32);
+                        for r in 0..num_rows {
+                            if row_exact_track_h[r].is_none() {
+                                row_heights[r] += extra_per_row;
+                            }
+                        }
                     }
                 }
                 let mut map = HashMap::with_capacity(flow_kids.len());
                 let mut cur_y = child_content[1];
                 for r in 0..num_rows {
-                    let rh = if num_rows == 1 && child_content[3] > 0.0 {
-                        row_heights[r].max(child_content[3])
+                    let resolved_rh = row_exact_track_h[r].unwrap_or(row_heights[r]);
+                    // If a multi-row auto grid row has a clamped/indefinite percentage child and
+                    // no definite non-pct sibling or grid height, report 0.0 so percentage height
+                    // writeback declines rather than guessing from the child's own height.
+                    let track_h = if row_exact_track_h[r].is_none()
+                        && row_has_ambiguous_pct[r]
+                        && !row_has_definite_non_pct[r]
+                        && available_h <= 0.0
+                    {
+                        0.0
                     } else {
-                        row_heights[r]
+                        resolved_rh
                     };
                     for c in 0..cols {
                         let idx = r * cols + c;
@@ -1265,9 +1321,9 @@ pub fn solve_ui_preview_layout_with_env(
                             break;
                         };
                         let cell_x = child_content[0] + (c as f32) * (track_w + gap);
-                        map.insert(cid, [cell_x, cur_y, track_w, rh]);
+                        map.insert(cid, [cell_x, cur_y, track_w, track_h]);
                     }
-                    cur_y += rh + gap;
+                    cur_y += resolved_rh + gap;
                 }
                 Some(map)
             } else {
@@ -1355,17 +1411,17 @@ fn px_to_dimension_preserving_unit(
 fn build_temp_hks_session(
     doc_path: &str,
     source: &str,
-    canvas_size: (u32, u32),
+    env: &UiPreviewEnvironment,
     entry_name: Option<&str>,
 ) -> Result<(EditorProject, PropertySession, UiDocumentModel), String> {
     let mut project = EditorProject::load_embedded_demo();
     project.documents.clear();
-    project.canvas_size = canvas_size;
+    project.canvas_size = env.design_size;
     project.documents.insert(
         doc_path.to_owned(),
         ScriptDocument::from_source_lazy(doc_path.to_owned(), source.to_owned(), true),
     );
-    let model = super::ui_document::parse_ui_document_entry(source, canvas_size, entry_name);
+    let model = super::ui_document::parse_ui_document_entry_with_env(source, env, entry_name);
     if let Some(want) = entry_name
         && model.outline.active_entry_name.as_deref() != Some(want)
     {
@@ -1414,7 +1470,7 @@ fn reparse_node_for_entry(
     project: &EditorProject,
     doc_path: &str,
     fallback_source: &str,
-    canvas_size: (u32, u32),
+    env: &UiPreviewEnvironment,
     effective_entry: Option<&str>,
     node_id: usize,
     expected_callee: &str,
@@ -1425,7 +1481,7 @@ fn reparse_node_for_entry(
         .map(|d| d.source.clone())
         .unwrap_or_else(|| fallback_source.to_owned());
     let mid_model =
-        super::ui_document::parse_ui_document_entry(&mid_src, canvas_size, effective_entry);
+        super::ui_document::parse_ui_document_entry_with_env(&mid_src, env, effective_entry);
     if let Some(want) = effective_entry
         && mid_model.outline.active_entry_name.as_deref() != Some(want)
     {
@@ -1478,8 +1534,33 @@ pub fn apply_canvas_move_via_hks_in_entry(
     new_x: f32,
     new_y: f32,
 ) -> Result<String, String> {
+    let env = UiPreviewEnvironment::from_canvas(canvas_size);
+    apply_canvas_move_via_hks_in_entry_with_env(
+        source,
+        doc_path,
+        entry_name,
+        node_id,
+        expected_identity,
+        &env,
+        new_x,
+        new_y,
+    )
+}
+
+/// Environment-aware variant of [`apply_canvas_move_via_hks_in_entry`].
+#[allow(clippy::too_many_arguments)]
+pub fn apply_canvas_move_via_hks_in_entry_with_env(
+    source: &str,
+    doc_path: &str,
+    entry_name: Option<&str>,
+    node_id: usize,
+    expected_identity: Option<(&str, &Range<usize>)>,
+    env: &UiPreviewEnvironment,
+    new_x: f32,
+    new_y: f32,
+) -> Result<String, String> {
     let (mut project, mut session, model) =
-        build_temp_hks_session(doc_path, source, canvas_size, entry_name)?;
+        build_temp_hks_session(doc_path, source, env, entry_name)?;
     let effective_entry = model.outline.active_entry_name.clone();
     let node = find_matching_node_by_id(&model, node_id)
         .ok_or_else(|| "widget node not found".to_owned())?
@@ -1491,8 +1572,8 @@ pub fn apply_canvas_move_via_hks_in_entry(
     };
 
     let cb = node.containing_block_rect;
-    let cw = canvas_size.0.max(1) as f32;
-    let ch = canvas_size.1.max(1) as f32;
+    let cw = env.canvas_size.0.max(1) as f32;
+    let ch = env.canvas_size.1.max(1) as f32;
     let (ax, ay) = pos_owner.anchor.fraction();
     let anchor_x_px = (new_x - node.layout.offset[0] + ax * node.resolved_rect[2]) - cb[0];
     let anchor_y_px = (new_y - node.layout.offset[1] + ay * node.resolved_rect[3]) - cb[1];
@@ -1536,7 +1617,7 @@ pub fn apply_canvas_move_via_hks_in_entry(
         &project,
         doc_path,
         source,
-        canvas_size,
+        env,
         effective_entry.as_deref(),
         node_id,
         &node.callee_name,
@@ -1607,8 +1688,28 @@ pub fn convert_widget_to_absolute_placement_in_entry(
     expected_identity: Option<(&str, &Range<usize>)>,
     canvas_size: (u32, u32),
 ) -> Result<String, String> {
+    let env = UiPreviewEnvironment::from_canvas(canvas_size);
+    convert_widget_to_absolute_placement_in_entry_with_env(
+        source,
+        doc_path,
+        entry_name,
+        node_id,
+        expected_identity,
+        &env,
+    )
+}
+
+/// Environment-aware variant of [`convert_widget_to_absolute_placement_in_entry`].
+pub fn convert_widget_to_absolute_placement_in_entry_with_env(
+    source: &str,
+    doc_path: &str,
+    entry_name: Option<&str>,
+    node_id: usize,
+    expected_identity: Option<(&str, &Range<usize>)>,
+    env: &UiPreviewEnvironment,
+) -> Result<String, String> {
     let (mut project, mut session, model) =
-        build_temp_hks_session(doc_path, source, canvas_size, entry_name)?;
+        build_temp_hks_session(doc_path, source, env, entry_name)?;
     let effective_entry = model.outline.active_entry_name.clone();
     let node = find_matching_node_by_id(&model, node_id)
         .ok_or_else(|| "widget node not found".to_owned())?
@@ -1649,7 +1750,7 @@ pub fn convert_widget_to_absolute_placement_in_entry(
         &project,
         doc_path,
         source,
-        canvas_size,
+        env,
         effective_entry.as_deref(),
         node_id,
         &node.callee_name,
@@ -1697,7 +1798,7 @@ fn clear_shorthand_owner_for_axis(
     session: &mut PropertySession,
     doc_path: &str,
     fallback_source: &str,
-    canvas_size: (u32, u32),
+    env: &UiPreviewEnvironment,
     effective_entry: Option<&str>,
     node_id: usize,
     cur_node: &mut UiWidgetNode,
@@ -1715,11 +1816,26 @@ fn clear_shorthand_owner_for_axis(
         let Some(AxisPropertyOwner {
             kind: SizeAxisOwnerKind::ShorthandModifier(shorthand),
             occurrence,
+            call_span,
             ..
         }) = owner
         else {
             break;
         };
+
+        // Check whether the untouched opposite axis is effectively owned by THIS exact removed
+        // dual-axis shorthand (R2-P2-6): e.g. on `.fill().height(40)`, resizing width removes
+        // `.fill()` without reinserting `.fillHeight()` because `.height(40)` owns height!
+        let other_owner_before = if axis_is_width {
+            cur_node.effective_owners.height.as_ref()
+        } else {
+            cur_node.effective_owners.width.as_ref()
+        };
+        let other_owned_by_same_shorthand = other_owner_before.is_some_and(|other| {
+            other.kind == SizeAxisOwnerKind::ShorthandModifier(shorthand)
+                && other.occurrence == occurrence
+                && other.call_span == call_span
+        });
 
         let target = resolve_widget_target(cur_node);
         let del_addr = PropertyAddress::new(
@@ -1747,13 +1863,13 @@ fn clear_shorthand_owner_for_axis(
             project,
             doc_path,
             fallback_source,
-            canvas_size,
+            env,
             effective_entry,
             node_id,
             &cur_node.callee_name,
         )?;
 
-        if !editing_both_axes {
+        if !editing_both_axes && other_owned_by_same_shorthand {
             match shorthand {
                 "fill" => {
                     let keep_method = if axis_is_width {
@@ -1780,7 +1896,7 @@ fn clear_shorthand_owner_for_axis(
                         project,
                         doc_path,
                         fallback_source,
-                        canvas_size,
+                        env,
                         effective_entry,
                         node_id,
                         &cur_node.callee_name,
@@ -1788,39 +1904,32 @@ fn clear_shorthand_owner_for_axis(
                 }
                 "fit" => {
                     let keep_method = if axis_is_width { "height" } else { "width" };
-                    let other_owner = if axis_is_width {
-                        cur_node.effective_owners.height.as_ref()
-                    } else {
-                        cur_node.effective_owners.width.as_ref()
-                    };
-                    if other_owner.is_some() {
-                        let keep_addr = PropertyAddress::new(
-                            DocumentId::new(doc_path),
-                            resolve_widget_target(cur_node),
-                            PropertyPath::modifier(keep_method),
-                        );
-                        session
-                            .commit(
-                                project,
-                                &keep_addr,
-                                &PropertySchema::dimension_size("value"),
-                                LeafWrite::SetLiteral(PropertyLiteral::Dimension(
-                                    DimensionValue::Fit,
-                                )),
-                                None,
-                                None,
-                            )
-                            .map_err(|e| format!("{e:?}"))?;
-                        *cur_node = reparse_node_for_entry(
+                    let keep_addr = PropertyAddress::new(
+                        DocumentId::new(doc_path),
+                        resolve_widget_target(cur_node),
+                        PropertyPath::modifier(keep_method),
+                    );
+                    session
+                        .commit(
                             project,
-                            doc_path,
-                            fallback_source,
-                            canvas_size,
-                            effective_entry,
-                            node_id,
-                            &cur_node.callee_name,
-                        )?;
-                    }
+                            &keep_addr,
+                            &PropertySchema::dimension_size("value"),
+                            LeafWrite::SetLiteral(PropertyLiteral::Dimension(
+                                DimensionValue::Fit,
+                            )),
+                            None,
+                            None,
+                        )
+                        .map_err(|e| format!("{e:?}"))?;
+                    *cur_node = reparse_node_for_entry(
+                        project,
+                        doc_path,
+                        fallback_source,
+                        env,
+                        effective_entry,
+                        node_id,
+                        &cur_node.callee_name,
+                    )?;
                 }
                 _ => {}
             }
@@ -1883,8 +1992,33 @@ pub fn apply_canvas_resize_via_hks_in_entry(
     new_w: Option<f32>,
     new_h: Option<f32>,
 ) -> Result<String, String> {
+    let env = UiPreviewEnvironment::from_canvas(canvas_size);
+    apply_canvas_resize_via_hks_in_entry_with_env(
+        source,
+        doc_path,
+        entry_name,
+        node_id,
+        expected_identity,
+        &env,
+        new_w,
+        new_h,
+    )
+}
+
+/// Environment-aware variant of [`apply_canvas_resize_via_hks_in_entry`].
+#[allow(clippy::too_many_arguments)]
+pub fn apply_canvas_resize_via_hks_in_entry_with_env(
+    source: &str,
+    doc_path: &str,
+    entry_name: Option<&str>,
+    node_id: usize,
+    expected_identity: Option<(&str, &Range<usize>)>,
+    env: &UiPreviewEnvironment,
+    new_w: Option<f32>,
+    new_h: Option<f32>,
+) -> Result<String, String> {
     let (mut project, mut session, model) =
-        build_temp_hks_session(doc_path, source, canvas_size, entry_name)?;
+        build_temp_hks_session(doc_path, source, env, entry_name)?;
     let effective_entry = model.outline.active_entry_name.clone();
     let mut cur_node = find_matching_node_by_id(&model, node_id)
         .ok_or_else(|| "widget node not found".to_owned())?
@@ -1894,7 +2028,8 @@ pub fn apply_canvas_resize_via_hks_in_entry(
         return Ok(source.to_owned());
     }
 
-    // Protect weighted flow main axis (P1-13): never inject explicit main-axis size alongside `.weight(...)`.
+    // Protect weighted flow main axis (P1-13 / R2-P1-6): never inject explicit main-axis size
+    // alongside `.weight(...)`, including expression-valued weights.
     let weighted_axis = weighted_main_axis(&model, &cur_node);
     let commit_w = match weighted_axis {
         Some(FlowMainAxis::Horizontal) => None,
@@ -1909,8 +2044,8 @@ pub fn apply_canvas_resize_via_hks_in_entry(
     }
 
     let sizing_ref = cur_node.sizing_reference_rect;
-    let cw = canvas_size.0.max(1) as f32;
-    let ch = canvas_size.1.max(1) as f32;
+    let cw = env.canvas_size.0.max(1) as f32;
+    let ch = env.canvas_size.1.max(1) as f32;
     let editing_both_axes = commit_w.is_some() && commit_h.is_some();
 
     let w_unit = cur_node
@@ -1928,6 +2063,13 @@ pub fn apply_canvas_resize_via_hks_in_entry(
         .filter(|u| u.takes_number())
         .unwrap_or(DimensionUnit::Px);
 
+    if commit_w.is_some() && w_unit == DimensionUnit::Pct && sizing_ref[2] <= 0.0 {
+        return Err("ambiguous percentage width reference".to_owned());
+    }
+    if commit_h.is_some() && h_unit == DimensionUnit::Pct && sizing_ref[3] <= 0.0 {
+        return Err("ambiguous percentage height reference".to_owned());
+    }
+
     let w_dim = commit_w
         .map(|w| px_to_dimension_preserving_unit(w, w_unit, sizing_ref[2], cw, ch, false));
     let h_dim = commit_h
@@ -1941,7 +2083,7 @@ pub fn apply_canvas_resize_via_hks_in_entry(
             &mut session,
             doc_path,
             source,
-            canvas_size,
+            env,
             effective_entry.as_deref(),
             node_id,
             &mut cur_node,
@@ -1955,7 +2097,7 @@ pub fn apply_canvas_resize_via_hks_in_entry(
             &mut session,
             doc_path,
             source,
-            canvas_size,
+            env,
             effective_entry.as_deref(),
             node_id,
             &mut cur_node,
@@ -2035,7 +2177,7 @@ pub fn apply_canvas_resize_via_hks_in_entry(
                 &project,
                 doc_path,
                 source,
-                canvas_size,
+                env,
                 effective_entry.as_deref(),
                 node_id,
                 &cur_node.callee_name,

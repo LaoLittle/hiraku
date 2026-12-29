@@ -53,7 +53,16 @@ pub(super) fn on_close_callback_selected(
     let target = (ev.selected_id != CLOSE_MODE_NONE).then_some(ev.selected_id.as_str());
     let updated = set_entry_close_callback(&source, &entry, target);
     if updated != source {
+        state.screen_status_msg = None;
         apply_ui_source_edit(&mut project, &mut state, updated);
+    } else if target.is_some()
+        && entry.modal_context_param_span.is_none()
+        && !entry.params.is_empty()
+    {
+        state.screen_status_msg = Some(
+            "Cannot auto-convert parameters used in body or with defaults/untyped; migrate them to modal.props manually.".into(),
+        );
+        state.inspector_dirty = true;
     }
 }
 
@@ -281,8 +290,26 @@ pub(super) fn spawn_screen_outline_drawer(
 
     // 1. Entry Point Signature & Close Callback
     if let Some(entry) = outline.active_entry() {
-        let sig_title =
-            spawn_section_title(commands, &format!("ENTRY: global fn {}(...)", entry.name));
+        let sig_label = if let Some(ret_ty) = entry.close_return_type.as_deref() {
+            let modal_name = entry
+                .modal_param_name
+                .as_deref()
+                .filter(|n| *n != "close")
+                .unwrap_or("modal");
+            let props_ty = entry
+                .modal_props_type
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Unit");
+            format!(
+                "ENTRY: @:context({modal_name}: Modal<{props_ty}, {ret_ty}>) global fn {}()",
+                entry.name
+            )
+        } else {
+            format!("ENTRY: global fn {}(...)", entry.name)
+        };
+        let sig_title = spawn_section_title(commands, &sig_label);
         commands.entity(card).add_child(sig_title);
 
         let close_host = commands

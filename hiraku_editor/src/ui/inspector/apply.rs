@@ -1238,12 +1238,17 @@ fn apply_semantic_invocation_edit(
                     .unwrap_or_else(|| "@ui.dialogue.view".into());
                 *cmd = if act == "open" {
                     UiCommand::Open {
-                        target: ValueExpr::Literal(LiteralValue::EnumSymbol("menu".into())),
-                        props: None,
+                        target: ValueExpr::ModuleRef(default_screen),
+                        props: ValueExpr::unit(),
+                    }
+                } else if act == "open_role" {
+                    UiCommand::OpenRole {
+                        role: ValueExpr::RawExpr("roles.settings".into()),
+                        props: ValueExpr::unit(),
                     }
                 } else {
                     UiCommand::SetRole {
-                        role: ValueExpr::Literal(LiteralValue::EnumSymbol("dialogue".into())),
+                        role: ValueExpr::RawExpr("roles.dialogue".into()),
                         screen: ValueExpr::ModuleRef(default_screen),
                     }
                 };
@@ -1257,8 +1262,11 @@ fn apply_semantic_invocation_edit(
                     return ApplyOutcome::ValidationOnly;
                 }
                 state.invalid_drafts.remove(&InspectorField::UiRole);
-                if let UiCommand::SetRole { role, .. } = cmd {
-                    *role = parse_snippet_value(r, project);
+                match cmd {
+                    UiCommand::SetRole { role, .. } | UiCommand::OpenRole { role, .. } => {
+                        *role = parse_snippet_value(r, project);
+                    }
+                    _ => {}
                 }
             }
             (
@@ -1276,28 +1284,41 @@ fn apply_semantic_invocation_edit(
                 match cmd {
                     UiCommand::SetRole { screen, .. } => *screen = parsed,
                     UiCommand::Open { target, .. } => *target = parsed,
+                    UiCommand::OpenRole { role, .. } => *role = parsed,
                 }
             }
             (InspectorField::UiPropsEnabled, PropertyEdit::NullableSet(is_omitted)) => {
-                if let UiCommand::Open { props, .. } = cmd {
-                    *props = if *is_omitted {
-                        None
-                    } else {
-                        Some(ValueExpr::RawExpr(".{}".into()))
-                    };
-                    structural = true;
+                match cmd {
+                    UiCommand::Open { props, .. } | UiCommand::OpenRole { props, .. } => {
+                        *props = if *is_omitted {
+                            ValueExpr::unit()
+                        } else {
+                            ValueExpr::RawExpr(".{}".into())
+                        };
+                        structural = true;
+                    }
+                    _ => {}
                 }
             }
             (InspectorField::UiPropsExpr, PropertyEdit::Text(p)) => {
-                if let Err(v) = validate_hks_expr_draft(p) {
-                    state
-                        .invalid_drafts
-                        .insert(InspectorField::UiPropsExpr, (p.clone(), v));
-                    return ApplyOutcome::ValidationOnly;
-                }
-                state.invalid_drafts.remove(&InspectorField::UiPropsExpr);
-                if let UiCommand::Open { props, .. } = cmd {
-                    *props = Some(parse_snippet_value(p, project));
+                let next_props = if p.trim().is_empty() {
+                    state.invalid_drafts.remove(&InspectorField::UiPropsExpr);
+                    ValueExpr::unit()
+                } else {
+                    if let Err(v) = validate_hks_expr_draft(p) {
+                        state
+                            .invalid_drafts
+                            .insert(InspectorField::UiPropsExpr, (p.clone(), v));
+                        return ApplyOutcome::ValidationOnly;
+                    }
+                    state.invalid_drafts.remove(&InspectorField::UiPropsExpr);
+                    parse_snippet_value(p, project)
+                };
+                match cmd {
+                    UiCommand::Open { props, .. } | UiCommand::OpenRole { props, .. } => {
+                        *props = next_props;
+                    }
+                    _ => {}
                 }
             }
             _ => return ApplyOutcome::NoOp,

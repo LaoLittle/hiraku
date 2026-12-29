@@ -2765,7 +2765,8 @@ mod tests {
         .unwrap();
         std::fs::write(
             proj_a.join("ui/title.hks"),
-            "global fn main(modal: Modal<Unit, String>) -> UiNode {\n\
+            "@:context(modal: Modal<Unit, String>)\n\
+             global fn main() -> UiNode {\n\
                  box {\n\
                      image(\"images/red_bg\").fill()\n\
                      button { text(\"Start\").fontSize(18).color(1.0, 1.0, 1.0, 1.0) }\n\

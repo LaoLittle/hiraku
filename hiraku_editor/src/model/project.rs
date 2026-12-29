@@ -3653,49 +3653,122 @@ impl EditorProject {
         self.bump();
     }
 
-    /// Binds a UI `.hks` component screen to a Hiraku UI role (`roles.title`, `roles.dialogue`,
-    /// `roles.choice`, etc.) inside `startup.hks`. For `title`, matches the 0.5.0 `roles.title`
-    /// (`Modal<Unit, Unit>`) contract when compatible, or wires a direct `ui.open(...)` loop
-    /// handling `"newGame"` and `"settings"` for `Modal<Unit, String>` title screens.
+    /// Binds a UI `.hks` component screen's default export to a Hiraku UI role inside `startup.hks`.
     pub fn bind_ui_screen_in_startup(&mut self, ui_path: &str, role: &str) -> bool {
+        self.bind_ui_screen_entry_in_startup(ui_path, None, role)
+    }
+
+    /// Binds a specific exported UI component entry (`entry_name`, or the first exported `UiNode`
+    /// function when `None`) to a Hiraku UI role (`roles.title`, `roles.dialogue`, `roles.choice`,
+    /// etc.) inside `startup.hks`.
+    ///
+    /// Strictly validates context count, ordinary parameter arity/types, and modal `Modal<P, R>`
+    /// contract against the target role BEFORE modifying `startup.hks` (R2-P1-7).
+    pub fn bind_ui_screen_entry_in_startup(
+        &mut self,
+        ui_path: &str,
+        entry_name: Option<&str>,
+        role: &str,
+    ) -> bool {
         let Some(current_src) = self.documents.get("startup.hks").map(|d| d.source.clone()) else {
             self.log_error("startup.hks not found in project");
             return false;
         };
-        let ui_doc_src = self
-            .documents
-            .get(ui_path)
-            .map(|d| d.source.clone())
-            .unwrap_or_default();
-        let ui_model = super::ui_document::parse_ui_document(&ui_doc_src, self.canvas_size);
-        let entry = ui_model.outline.active_entry();
-        let fn_name = entry
-            .map(|e| e.name.clone())
-            .or_else(|| {
-                hiraku_script::parse_program(&ui_doc_src)
-                    .ok()
-                    .and_then(|p| hiraku_ui::exported_ui_functions(&p).into_iter().next())
-            })
-            .unwrap_or_else(|| role.to_string());
+        let Some(ui_doc_src) = self.documents.get(ui_path).map(|d| d.source.clone()) else {
+            self.log_error(format!("UI script `{ui_path}` not found in project"));
+            return false;
+        };
+        let ui_model = super::ui_document::parse_ui_document_entry(
+            &ui_doc_src,
+            self.canvas_size,
+            entry_name,
+        );
+        if let Some(err) = &ui_model.parse_error {
+            self.log_error(format!("Cannot bind `{ui_path}`: parse error ({err})"));
+            return false;
+        }
+        let Some(entry) = (match entry_name {
+            Some(want) => ui_model.outline.entries.iter().find(|e| e.name == want),
+            None => ui_model.outline.active_entry(),
+        }) else {
+            let which = entry_name.unwrap_or("<default>");
+            self.log_error(format!(
+                "Cannot bind `{ui_path}`: exported UI entry `{which}` not found"
+            ));
+            return false;
+        };
+
+        let fn_name = entry.name.clone();
         let mod_ref = Self::format_relative_script_target("startup.hks", ui_path);
         let fn_ref = format!("{mod_ref}.{fn_name}");
-        let mut lines: Vec<String> = current_src.lines().map(ToString::to_string).collect();
 
-        // `roles.title` requires `(Modal<Unit, Unit>) -> UiNode`. If a custom Title component
-        // returns a non-Unit payload (e.g. `Modal<Unit, String>`), open it directly via `ui.open`
-        // instead of emitting an invalid `ui.set(roles.title, ...)` binding.
-        let title_matches_unit_role = role != "title"
-            || entry.is_none_or(|e| {
-                let p_unit = matches!(
-                    e.modal_props_type.as_deref().map(str::trim),
-                    Some("Unit" | "()")
-                );
-                let r_unit = matches!(
-                    e.close_return_type.as_deref().map(str::trim),
-                    Some("Unit" | "()")
-                );
-                e.params.len() == 1 && p_unit && r_unit
-            });
+        let is_unit_ty = |raw: Option<&str>| matches!(raw.map(str::trim), Some("Unit" | "()"));
+        let is_exact_unit_modal = entry.context_params.len() == 1
+            && entry.modal_context_param_span.is_some()
+            && entry.params.is_empty()
+            && is_unit_ty(entry.modal_props_type.as_deref())
+            && is_unit_ty(entry.close_return_type.as_deref());
+        let is_exact_string_title_modal = entry.context_params.len() == 1
+            && entry.modal_context_param_span.is_some()
+            && entry.params.is_empty()
+            && is_unit_ty(entry.modal_props_type.as_deref())
+            && entry.close_return_type.as_deref().map(str::trim) == Some("String");
+
+        enum StartupBindPlan {
+            BindRole,
+            DirectStringTitleLoop,
+        }
+
+        let plan = match role {
+            "dialogue" | "choice" => {
+                if !entry.context_params.is_empty() || !entry.params.is_empty() {
+                    self.log_error(format!(
+                        "Cannot bind `{fn_ref}` to `roles.{role}`: expected `() -> UiNode` with 0 contexts and 0 params"
+                    ));
+                    return false;
+                }
+                StartupBindPlan::BindRole
+            }
+            "loading" => {
+                let single_float = entry.params.len() == 1
+                    && entry.params[0].ty_raw.as_deref().map(str::trim) == Some("Float");
+                if !entry.context_params.is_empty() || !single_float {
+                    self.log_error(format!(
+                        "Cannot bind `{fn_ref}` to `roles.loading`: expected `(Float) -> UiNode` with 0 contexts"
+                    ));
+                    return false;
+                }
+                StartupBindPlan::BindRole
+            }
+            "settings" | "menu" | "history" | "book" | "save" | "load" | "gallery" => {
+                if !is_exact_unit_modal {
+                    self.log_error(format!(
+                        "Cannot bind `{fn_ref}` to `roles.{role}`: expected `@:context(modal: Modal<Unit, Unit>) () -> UiNode`"
+                    ));
+                    return false;
+                }
+                StartupBindPlan::BindRole
+            }
+            "title" => {
+                if is_exact_unit_modal {
+                    StartupBindPlan::BindRole
+                } else if is_exact_string_title_modal {
+                    StartupBindPlan::DirectStringTitleLoop
+                } else {
+                    self.log_error(format!(
+                        "Cannot bind `{fn_ref}` as title screen: expected `@:context(modal: Modal<Unit, Unit>) () -> UiNode` (for `roles.title`) or `@:context(modal: Modal<Unit, String>) () -> UiNode` (for direct String title launcher)"
+                    ));
+                    return false;
+                }
+            }
+            _ => {
+                self.log_error(format!("Unknown Hiraku UI role `roles.{role}`"));
+                return false;
+            }
+        };
+
+        let title_matches_unit_role = matches!(plan, StartupBindPlan::BindRole);
+        let mut lines: Vec<String> = current_src.lines().map(ToString::to_string).collect();
 
         if title_matches_unit_role {
             let binding_line = format!("ui.set(roles.{role}, {fn_ref})");
@@ -4361,7 +4434,7 @@ impl EditorProject {
 
         let source = initial_source.unwrap_or_else(|| {
             if rel.starts_with("ui/") {
-                "global fn view(modal: Modal<Unit, Unit>) -> UiNode {\n    box {\n        text(\"New Screen\")\n    }\n}\n"
+                "@:context(modal: Modal<Unit, Unit>)\nglobal fn view() -> UiNode {\n    box {\n        text(\"New Screen\")\n    }\n}\n"
                     .to_string()
             } else {
                 "// Created in Hiraku Editor.\n\"Narrator\": \"New scene.\"\n".to_string()
@@ -4415,7 +4488,7 @@ impl EditorProject {
         };
         let starter_source = if is_ui_folder {
             Some(
-                "global fn view(modal: Modal<Unit, Unit>) -> UiNode {\n    box {\n        text(\"New Screen\")\n    }\n}\n"
+                "@:context(modal: Modal<Unit, Unit>)\nglobal fn view() -> UiNode {\n    box {\n        text(\"New Screen\")\n    }\n}\n"
                     .to_string(),
             )
         } else {

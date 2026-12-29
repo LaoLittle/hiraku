@@ -3,7 +3,8 @@ use crate::layout::WorkbenchWorkspaceTab;
 use crate::model::EditorProject;
 use crate::model::authoring::AuthoringIndex;
 use crate::model::ui_document::{
-    FlowMainAxis, UiDocumentModel, UiModifierCategory, parse_ui_document_entry,
+    FlowMainAxis, UiDocumentModel, UiModifierCategory, UiPreviewEnvironment,
+    collect_ui_image_texture_ids, parse_ui_document_entry_with_env,
 };
 use crate::ui::multi_window::{DetachablePanel, MultiWindowManager};
 use crate::ui::start_screen::AppViewMode;
@@ -44,6 +45,9 @@ pub(super) enum UiDragKind {
 
 #[derive(Clone, Debug)]
 pub(super) struct ActiveUiDrag {
+    pub(super) doc_path: String,
+    pub(super) source_generation: u64,
+    pub(super) source_hash: u64,
     pub(super) widget_id: usize,
     pub(super) kind: UiDragKind,
     pub(super) is_flow_child: bool,
@@ -101,6 +105,9 @@ pub struct UiEditorState {
     pub(super) catalog_root: Option<PathBuf>,
     pub(super) texture_handles: HashMap<String, Option<Handle<BevyImage>>>,
     pub(super) texture_cache_order: VecDeque<String>,
+    pub(super) preview_image_sizes: HashMap<String, Option<Vec2>>,
+    pub preview_viewport_size: Option<(u32, u32)>,
+    pub preview_safe_area_insets: [f32; 4],
     pub(super) canvas_scale: f32,
     pub(super) authoring_index: AuthoringIndex,
 }
@@ -150,6 +157,9 @@ impl Default for UiEditorState {
             catalog_root: None,
             texture_handles: HashMap::new(),
             texture_cache_order: VecDeque::new(),
+            preview_image_sizes: HashMap::new(),
+            preview_viewport_size: None,
+            preview_safe_area_insets: [0.0; 4],
             canvas_scale: 0.35,
             authoring_index: AuthoringIndex::default(),
         }
@@ -172,6 +182,66 @@ impl UiEditorState {
         self.catalog_root = None;
         self.texture_handles.clear();
         self.texture_cache_order.clear();
+        self.preview_image_sizes.clear();
+    }
+
+    /// Builds the authoritative [`UiPreviewEnvironment`] from the live project design canvas,
+    /// preview viewport/safe-area configuration, and resolved intrinsic image dimensions (R2-P2-7).
+    pub fn build_preview_environment(
+        &mut self,
+        project: &EditorProject,
+        source: &str,
+    ) -> UiPreviewEnvironment {
+        let viewport_size = self.preview_viewport_size.unwrap_or(project.canvas_size);
+        let mut env = UiPreviewEnvironment::from_canvas(viewport_size)
+            .with_design_size(project.canvas_size)
+            .with_safe_area_insets(self.preview_safe_area_insets);
+
+        let image_ids = collect_ui_image_texture_ids(source);
+        if !image_ids.is_empty() {
+            if self.catalog.is_none()
+                || self.catalog_root.as_deref() != Some(project.root.as_path())
+            {
+                self.catalog = AuthoringPreviewCatalog::load_with_overlay(
+                    &project.root,
+                    &project.psd_overlay,
+                )
+                .ok();
+                self.catalog_root = Some(project.root.clone());
+                self.preview_image_sizes.clear();
+            }
+            let mut resolved = HashMap::new();
+            for tex_id in image_ids {
+                let cached = if let Some(entry) = self.preview_image_sizes.get(&tex_id) {
+                    *entry
+                } else {
+                    let measured = self
+                        .catalog
+                        .as_ref()
+                        .and_then(|cat| cat.resolve_texture(&tex_id).ok())
+                        .and_then(|spec| {
+                            if let Some([_, _, rw, rh]) = spec.rect
+                                && rw > 0.0
+                                && rh > 0.0
+                            {
+                                Some(Vec2::new(rw, rh))
+                            } else {
+                                image::image_dimensions(&spec.image_path)
+                                    .ok()
+                                    .filter(|&(w, h)| w > 0 && h > 0)
+                                    .map(|(w, h)| Vec2::new(w as f32, h as f32))
+                            }
+                        });
+                    self.preview_image_sizes.insert(tex_id.clone(), measured);
+                    measured
+                };
+                if let Some(dim) = cached {
+                    resolved.insert(tex_id, dim);
+                }
+            }
+            env = env.with_image_sizes(resolved);
+        }
+        env
     }
 
     pub(super) fn resolve_texture_handle(
@@ -350,6 +420,23 @@ pub(super) fn sync_ui_editor_model(
         .map(|d| quick_hash(&d.source))
         .unwrap_or(0);
 
+    // Cancel any in-flight canvas drag immediately if the active document, source generation,
+    // source content, or active entry changed underneath it (e.g. Cmd+Z undo during drag: R2-P0-1).
+    if let Some(drag) = state.drag.as_ref() {
+        let stale = state.active_doc.as_deref() != Some(drag.doc_path.as_str())
+            || project.documents.get(&drag.doc_path).is_none_or(|d| {
+                d.source_generation != drag.source_generation
+                    || quick_hash(&d.source) != drag.source_hash
+            })
+            || (state.active_entry.is_some()
+                && drag.entry_name.is_some()
+                && state.active_entry != drag.entry_name);
+        if stale {
+            state.drag = None;
+            state.canvas_dirty = true;
+        }
+    }
+
     let asset_sig =
         project.assets.engine_catalog.textures.len() ^ (project.psd_sources.len() << 16);
     if state.last_asset_count != asset_sig
@@ -380,9 +467,10 @@ pub(super) fn sync_ui_editor_model(
             if let Some(path) = state.active_doc.clone()
                 && let Some(doc) = project.documents.get(&path)
             {
-                state.model = parse_ui_document_entry(
+                let env = state.build_preview_environment(&project, &doc.source);
+                state.model = parse_ui_document_entry_with_env(
                     &doc.source,
-                    project.canvas_size,
+                    &env,
                     state.active_entry.as_deref(),
                 );
                 state.active_entry = state.model.outline.active_entry_name.clone();
@@ -457,9 +545,10 @@ pub(super) fn apply_ui_source_edit(project: &mut EditorProject, state: &mut UiEd
     let Some(path) = state.active_doc.clone() else {
         return;
     };
-    state.model = parse_ui_document_entry(
+    let env = state.build_preview_environment(project, &new_source);
+    state.model = parse_ui_document_entry_with_env(
         &new_source,
-        project.canvas_size,
+        &env,
         state.active_entry.as_deref(),
     );
     state.last_doc_source_hash = quick_hash(&new_source);

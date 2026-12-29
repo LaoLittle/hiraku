@@ -81,11 +81,16 @@ pub fn mount_or_reconcile_catalog_picker_drawer(
             .unwrap_or_else(|| default_placeholder_for_subtype(&spec.schema.subtype))
     };
 
+    let is_ui_component_ref = matches!(
+        spec.schema.subtype,
+        PropertySubType::CatalogSymbol(CatalogDomain::UiComponent)
+    );
     let resolved_entries = ctx
         .catalog
         .resolve_options(&spec.schema.subtype, &spec.sibling_values);
     let dropdown_options: Vec<DropdownOption> = resolved_entries
         .into_iter()
+        .filter(|entry| !is_ui_component_ref || is_valid_ui_component_ref(&entry.id))
         .map(|entry| DropdownOption {
             id: entry.id,
             label: entry.label,
@@ -449,6 +454,7 @@ fn icon_for_picker_subtype(subtype: &PropertySubType) -> Icon {
 fn default_placeholder_for_subtype(subtype: &PropertySubType) -> String {
     match subtype {
         PropertySubType::AssetPath(kind) => format!("{kind:?} ID or path…"),
+        PropertySubType::CatalogSymbol(CatalogDomain::UiComponent) => "@ui.screen.view…".into(),
         PropertySubType::CatalogSymbol(domain) => format!("{domain:?}…"),
         PropertySubType::ScopedCatalog(ScopedCatalogQuery::CharacterPose { .. }) => "Pose…".into(),
         PropertySubType::ScopedCatalog(ScopedCatalogQuery::CharacterMotion { .. }) => {
@@ -458,6 +464,33 @@ fn default_placeholder_for_subtype(subtype: &PropertySubType) -> String {
             element_kind, ..
         }) => format!("{element_kind:?}…"),
         _ => "Select…".into(),
+    }
+}
+
+fn is_valid_ui_component_ref(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with('"') || trimmed.ends_with('"') {
+        return false;
+    }
+    if let Some(rest) = trimmed.strip_prefix('@') {
+        let mut parts = rest.split('.');
+        let Some(first) = parts.next() else {
+            return false;
+        };
+        let rest_parts: Vec<&str> = parts.collect();
+        !first.is_empty()
+            && !rest_parts.is_empty()
+            && std::iter::once(first)
+                .chain(rest_parts)
+                .all(|seg| !seg.is_empty() && seg.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+    } else {
+        trimmed
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            && trimmed
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_')
     }
 }
 

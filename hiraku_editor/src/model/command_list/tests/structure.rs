@@ -271,6 +271,56 @@ choice {
                 ..
             } if prompt.is_empty()
         ));
+
+        // 5. R2-P1-5: `prompt(...)` inside `when` arm or nested expression sets
+        //    `has_dynamic_prompt_branch = true` AND renderer NEVER inserts a duplicate prompt!
+        let when_src = "choice {\n    when mood {\n        .happy -> { prompt(\"Smile?\") }\n        .sad -> { prompt(\"Comfort?\") }\n    }\n    option(\"Yes\") {}\n}\n";
+        let (items4, _) = parse_command_list(when_src);
+        let when_choice = items4.iter().find(|i| i.kind == CommandKind::Choice).unwrap();
+        assert!(matches!(
+            &when_choice.fields,
+            CommandFields::Choice {
+                prompt_span: None,
+                has_dynamic_prompt_branch: true,
+                ..
+            }
+        ));
+        let mut forced_prompt = when_choice.fields.clone();
+        if let CommandFields::Choice { prompt, .. } = &mut forced_prompt {
+            *prompt = "Duplicate?".into();
+        }
+        let rendered_when = apply_command_edit(when_src, when_choice, &forced_prompt).unwrap();
+        assert!(
+            !rendered_when.contains("prompt(\"Duplicate?\")"),
+            "must NEVER insert duplicate unconditional prompt when `when` arm calls prompt:\n{rendered_when}"
+        );
+
+        // Nested `let` / expression `prompt(...)` is also detected.
+        let nested_src = "choice {\n    let _ = if flag { prompt(\"A\") } else { () }\n    option(\"Go\") {}\n}\n";
+        let (items5, _) = parse_command_list(nested_src);
+        let nested_choice = items5.iter().find(|i| i.kind == CommandKind::Choice).unwrap();
+        assert!(matches!(
+            &nested_choice.fields,
+            CommandFields::Choice {
+                prompt_span: None,
+                has_dynamic_prompt_branch: true,
+                ..
+            }
+        ));
+
+        // Builder-scope awareness: a `prompt(...)` inside an `option(...) { choice { prompt(...) } }`
+        // belongs to the inner choice, NOT the outer choice!
+        let inner_choice_src = "choice {\n    option(\"Nested\") {\n        choice {\n            prompt(\"Inner\")\n            option(\"Sub\") {}\n        }\n    }\n}\n";
+        let (items6, _) = parse_command_list(inner_choice_src);
+        let outer_choice = items6.iter().find(|i| i.kind == CommandKind::Choice).unwrap();
+        assert!(matches!(
+            &outer_choice.fields,
+            CommandFields::Choice {
+                prompt_span: None,
+                has_dynamic_prompt_branch: false,
+                ..
+            }
+        ));
     }
 
     #[test]

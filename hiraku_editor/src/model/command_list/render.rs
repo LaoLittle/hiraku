@@ -676,7 +676,9 @@ pub fn render_command_replacement(
                     }
                 };
                 format!("choice {next_body}")
-            } else if *has_dynamic_prompt_branch && rendered_prompt.is_none() {
+            } else if *has_dynamic_prompt_branch {
+                // Never insert an unconditional `prompt(...)` when a branch/nested expression
+                // already invokes `prompt(...)` (R2-P1-5).
                 format!("choice {body}")
             } else if let Some(stmt_text) = rendered_prompt {
                 if let Some(inner) = body.strip_prefix('{') {

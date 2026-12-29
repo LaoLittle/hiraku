@@ -48,15 +48,25 @@ pub(super) fn native_type(ty: &ScriptType, manifest: &BuiltinManifest) -> String
         T::TupleOf(items) => format!("({})", list(items, ", ")),
         T::Union(items) => list(items, " | "),
         T::Callable {
+            contexts,
             receiver,
             parameters,
             result,
         } => {
+            let ctx_prefix = if contexts.is_empty() {
+                String::new()
+            } else {
+                format!("@:context({}) ", list(contexts, ", "))
+            };
             let prefix = receiver
                 .as_ref()
                 .map(|t| format!("{}.", show(t)))
                 .unwrap_or_default();
-            format!("{prefix}({}) -> {}", list(parameters, ", "), show(result))
+            format!(
+                "{ctx_prefix}{prefix}({}) -> {}",
+                list(parameters, ", "),
+                show(result)
+            )
         }
         T::Record(fields) | T::PartialRecord(fields) => {
             let fields = fields

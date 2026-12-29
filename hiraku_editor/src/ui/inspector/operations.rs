@@ -455,10 +455,15 @@ pub(super) fn build_operation_sections(
         Operation::Profile(cmd) => build_profile_write_sections(cmd, project),
         Operation::SaveSlot(cmd) => build_save_slot_sections(cmd, project),
         Operation::Ui(cmd) => {
-            let is_set = matches!(cmd, UiCommand::SetRole { .. });
+            let (is_set, is_open_role) = (
+                matches!(cmd, UiCommand::SetRole { .. }),
+                matches!(cmd, UiCommand::OpenRole { .. }),
+            );
             let header = InspectorHeaderMeta {
                 title: if is_set {
                     "Bind UI Role".into()
+                } else if is_open_role {
+                    "Open UI Role".into()
                 } else {
                     "Open UI Screen".into()
                 },
@@ -471,9 +476,17 @@ pub(super) fn build_operation_sections(
                 InspectorField::UiAction,
                 "Operation",
                 PropertyControl::SegmentedEnum {
-                    selected: if is_set { "set" } else { "open" }.into(),
+                    selected: if is_set {
+                        "set"
+                    } else if is_open_role {
+                        "open_role"
+                    } else {
+                        "open"
+                    }
+                    .into(),
                     options: vec![
                         seg("set", "Bind Role"),
+                        seg("open_role", "Open Role"),
                         seg("open", "Open Screen"),
                     ],
                 },
@@ -518,6 +531,41 @@ pub(super) fn build_operation_sections(
                         },
                     ));
                 }
+                UiCommand::OpenRole { role, props } => {
+                    let role_str = role.to_hks();
+                    let mut role_row = row(
+                        InspectorField::UiRole,
+                        "UI Role",
+                        PropertyControl::Text {
+                            value: role_str.clone(),
+                            mono: true,
+                            placeholder: "roles.settings".into(),
+                            autocomplete: None,
+                        },
+                    );
+                    const MODAL_ROLE_PRESETS: &[(&str, &str)] = &[
+                        ("roles.settings", "roles.settings"),
+                        ("roles.menu", "roles.menu"),
+                        ("roles.save", "roles.save"),
+                        ("roles.load", "roles.load"),
+                        ("roles.history", "roles.history"),
+                        ("roles.title", "roles.title"),
+                    ];
+                    role_row.quick_picks =
+                        quick_picks_from_pairs(MODAL_ROLE_PRESETS, role_str.trim());
+                    rows.push(role_row);
+
+                    rows.push(row(
+                        InspectorField::UiPropsExpr,
+                        "Props Value",
+                        PropertyControl::Text {
+                            value: props.to_hks(),
+                            mono: true,
+                            placeholder: "()".into(),
+                            autocomplete: None,
+                        },
+                    ));
+                }
                 UiCommand::Open { target, props } => {
                     let target_str = target.to_hks();
                     let mut target_row = row(
@@ -526,52 +574,33 @@ pub(super) fn build_operation_sections(
                         PropertyControl::Text {
                             value: target_str.clone(),
                             mono: true,
-                            placeholder: ".menu or @ui.screen.view".into(),
+                            placeholder: "@ui.screen.view".into(),
                             autocomplete: None,
                         },
                     );
-                    let mut picks = ui_screen_quick_picks(project, target_str.trim());
-                    if picks.len() < 6 {
-                        picks.extend(
-                            quick_picks_from_pairs(UI_ROLE_PRESETS, target_str.trim())
-                                .into_iter()
-                                .take(6 - picks.len()),
-                        );
-                    }
-                    target_row.quick_picks = picks;
+                    target_row.quick_picks = ui_screen_quick_picks(project, target_str.trim());
                     rows.push(target_row);
 
                     rows.push(row(
                         InspectorField::UiScreenPicker,
-                        "Browse Targets",
+                        "Browse Screens",
                         PropertyControl::Picker {
                             current: target_str,
-                            placeholder: "Pick UI screen or role...".into(),
-                            kind: PickerKind::UiScreen { allow_roles: true },
+                            placeholder: "Pick @ui modal screen...".into(),
+                            kind: PickerKind::UiScreen { allow_roles: false },
                         },
                     ));
 
                     rows.push(row(
-                        InspectorField::UiPropsEnabled,
-                        "Screen Props",
-                        PropertyControl::NullableToggle {
-                            is_null_or_omitted: props.is_none(),
-                            active_label: "Pass Props".into(),
-                            null_label: "Omit".into(),
+                        InspectorField::UiPropsExpr,
+                        "Props Value",
+                        PropertyControl::Text {
+                            value: props.to_hks(),
+                            mono: true,
+                            placeholder: "() or .{ key: value }".into(),
+                            autocomplete: None,
                         },
                     ));
-                    if let Some(p) = props {
-                        rows.push(row(
-                            InspectorField::UiPropsExpr,
-                            "Props Value",
-                            PropertyControl::Text {
-                                value: p.to_hks(),
-                                mono: true,
-                                placeholder: ".{ key: value }".into(),
-                                autocomplete: None,
-                            },
-                        ));
-                    }
                 }
             }
             (

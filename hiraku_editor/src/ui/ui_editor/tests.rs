@@ -86,7 +86,7 @@ fn on_change_presets_pass_engine_ui_type_validation() {
         }
     }
     let settings_hks = format!(
-        "global fn view(modal: Modal<Unit, Unit>) -> UiNode {{\n    box {{\n{widgets}    }}.onBack {{ modal.close(()) }}\n}}\n"
+        "@:context(modal: Modal<Unit, Unit>)\nglobal fn view() -> UiNode {{\n    box {{\n{widgets}    }}.onBack {{ modal.close(()) }}\n}}\n"
     );
     std::fs::create_dir_all(assets.join("ui")).unwrap();
     std::fs::write(assets.join("ui/settings.hks"), settings_hks).unwrap();
@@ -166,7 +166,8 @@ fn on_click_presets_and_custom_extra_gallery_pass_engine_validation() {
 
     let extra_hks = r#"global var viewing: String = ""
 
-global fn view(modal: Modal<Unit, Unit>) -> UiNode {
+@:context(modal: Modal<Unit, Unit>)
+global fn view() -> UiNode {
     box {
         column {
             button { text("CG 1") }.size(200, 60).visible(profile.read<Bool>("cg_01") ?: false).enabled(profile.read<Bool>("cg_01") ?: false).onClick { viewing = "bg/default" }
@@ -187,7 +188,8 @@ global fn view(modal: Modal<Unit, Unit>) -> UiNode {
     }.onBack { modal.close(()) }
 }
 "#;
-    let title_hks = r#"global fn view(modal: Modal<Unit, String>) -> UiNode {
+    let title_hks = r#"@:context(modal: Modal<Unit, String>)
+global fn view() -> UiNode {
     box {
         column {
             text("CLEARED").visible(profile.read<Bool>("end_true") ?: false)
@@ -284,10 +286,11 @@ fn semantic_ui_domain_actions_roundtrip_ast_and_project_functions_without_string
         assert_eq!(render_ui_callback_action(&parsed), raw);
     }
 
-    // 3. ui.open (both @ui module selector and built-in role) & modal.close(...)
+    // 3. ui.open (always 2-arg with props), ui.openRole (typed roles.* with props) & modal.close(...)
     for raw in [
-        "ui.open(@ui.settings.view)",
+        "ui.open(@ui.settings.view, ())",
         "ui.open(@ui.confirm.view, .{ prompt: \"Exit?\" })",
+        "ui.openRole(roles.history, ())",
         "modal.close(())",
         "modal.close(true)",
     ] {
@@ -295,12 +298,21 @@ fn semantic_ui_domain_actions_roundtrip_ast_and_project_functions_without_string
         assert!(matches!(
             parsed,
             UiCallbackAction::Invoke {
-                operation: Operation::Ui(UiCommand::Open { .. }),
+                operation: Operation::Ui(UiCommand::Open { .. } | UiCommand::OpenRole { .. }),
                 ..
             } | UiCallbackAction::CloseModal { .. }
         ));
         assert_eq!(render_ui_callback_action(&parsed), raw);
     }
+    // Legacy 1-arg `ui.open` and `.role` forms upgrade to valid 2-arg 0.5.0 calls on render.
+    assert_eq!(
+        render_ui_callback_action(&parse_ui_action("ui.open(@ui.settings.view)", "ui/menu.hks", &index)),
+        "ui.open(@ui.settings.view, ())"
+    );
+    assert_eq!(
+        render_ui_callback_action(&parse_ui_action("ui.open(.history)", "ui/menu.hks", &index)),
+        "ui.openRole(roles.history, ())"
+    );
 
     // 4. Play SFX (`sfx("ui/click")`) and UI state assignment (`activeTab = 2`)
     let sfx_act = build_ui_catalog_invoke("sfx", vec![ValueExpr::string("ui/click")], false);
@@ -1735,4 +1747,377 @@ fn p1_14_grid_drag_reorder_excludes_self_and_evaluates_pre_drag_sibling_slots() 
         tiny_nudge,
     );
     assert_eq!(noop, None, "tiny nudge inside original cell must be a no-op");
+}
+
+#[test]
+fn r2_p0_1_active_drag_cancels_when_source_changes_underneath() {
+    use super::state::{ActiveUiDrag, UiDragKind, quick_hash};
+    use crate::layout::WorkbenchWorkspaceTab;
+    use crate::ui::multi_window::MultiWindowManager;
+    use crate::ui::start_screen::AppViewMode;
+
+    let initial_src = r#"global fn view() -> UiNode {
+    box {
+        grid(2) {
+            box {}.size(100, 100)
+            button { text("Two") }.size(100, 100)
+        }.width(220).gap(20)
+    }
+}
+"#;
+    let undone_src = r#"// Undone edit changed offsets
+global fn view() -> UiNode {
+    box {
+        grid(2) {
+            button { text("Two") }.size(100, 100)
+            box {}.size(100, 100)
+        }.width(220).gap(20)
+    }
+}
+"#;
+    let mut app = App::new();
+    let mut project = EditorProject::load_embedded_demo();
+    project.documents.insert(
+        "ui/drag_cancel.hks".into(),
+        crate::model::project::ScriptDocument::from_source(
+            "ui/drag_cancel.hks".into(),
+            initial_src.into(),
+            false,
+        ),
+    );
+    let doc_gen = project.documents["ui/drag_cancel.hks"].source_generation;
+    let snapshot = parse_ui_document(initial_src, (1920, 1080));
+    let grid = snapshot
+        .nodes
+        .iter()
+        .find(|n| n.kind == crate::model::ui_document::UiWidgetKind::Grid)
+        .unwrap();
+    let item0 = snapshot.node(grid.children[0]).unwrap().clone();
+
+    let mut ui_state = UiEditorState::default();
+    ui_state.active_doc = Some("ui/drag_cancel.hks".into());
+    ui_state.active_entry = Some("view".into());
+    ui_state.model = snapshot.clone();
+    ui_state.drag = Some(ActiveUiDrag {
+        doc_path: "ui/drag_cancel.hks".into(),
+        source_generation: doc_gen,
+        source_hash: quick_hash(initial_src),
+        widget_id: item0.id,
+        kind: UiDragKind::Move,
+        is_flow_child: true,
+        entry_name: Some("view".into()),
+        callee_name: item0.callee_name.clone(),
+        invocation_span: item0.invocation_span.clone(),
+        weighted_axis: None,
+        layout_snapshot: snapshot,
+        start_cursor: Vec2::ZERO,
+        start_rect: item0.resolved_rect,
+        current_rect: [
+            item0.resolved_rect[0] + 120.0,
+            item0.resolved_rect[1],
+            item0.resolved_rect[2],
+            item0.resolved_rect[3],
+        ],
+    });
+
+    // Simulate undo/external edit mutating the document while the drag is active!
+    project.update_raw_source("ui/drag_cancel.hks", undone_src.into());
+
+    app.insert_resource(AppViewMode::Workbench)
+        .insert_resource(WorkbenchWorkspaceTab::Ui)
+        .insert_resource(MultiWindowManager::default())
+        .insert_resource(project)
+        .insert_resource(ui_state)
+        .add_systems(Update, super::state::sync_ui_editor_model);
+    app.update();
+
+    let state = app.world().resource::<UiEditorState>();
+    assert!(
+        state.drag.is_none(),
+        "sync_ui_editor_model must cancel in-flight drag immediately when source generation/hash changes"
+    );
+    assert_eq!(
+        app.world().resource::<EditorProject>().documents["ui/drag_cancel.hks"].source,
+        undone_src,
+        "undone source must remain completely intact"
+    );
+}
+
+#[test]
+fn r2_p1_8_and_r2_p2_10_open_ui_and_close_presets_emit_valid_v05_hks() {
+    let mut index = AuthoringIndex::default();
+    index.upsert_document(
+        "ui/dialogue.hks",
+        "global fn view() -> UiNode { box {} }\n",
+        1,
+    );
+    index.upsert_document(
+        "ui/settings.hks",
+        "@:context(modal: Modal<Unit, Unit>)\nglobal fn view() -> UiNode { box {} }\n",
+        1,
+    );
+    index.upsert_document(
+        "ui/confirm.hks",
+        "@:context(close: Modal<String, Bool>)\nglobal fn view() -> UiNode { box {} }\n",
+        1,
+    );
+    let project = EditorProject::load_embedded_demo();
+
+    // 1. Default Open UI action from `ui/menu.hks` picks a modal screen with 2 args (never 1-arg or `.role`).
+    let default_act = super::actions::default_open_ui_action(&project, &index, "ui/menu.hks");
+    let default_hks = render_ui_callback_action(&default_act);
+    assert!(
+        default_hks == "ui.open(@settings.view, ())"
+            || default_hks == "ui.openRole(roles.settings, ())",
+        "unexpected default Open UI HKS: {default_hks}"
+    );
+
+    // 2. When no other modal exists, fallback is `ui.openRole(roles.settings, ())` (never `ui.open(.settings)`).
+    let mut empty_index = AuthoringIndex::default();
+    empty_index.upsert_document(
+        "ui/dialogue.hks",
+        "global fn view() -> UiNode { box {} }\n",
+        1,
+    );
+    let fallback = super::actions::default_open_ui_action(&project, &empty_index, "ui/menu.hks");
+    assert_eq!(
+        render_ui_callback_action(&fallback),
+        "ui.openRole(roles.settings, ())"
+    );
+
+    // 3. Quick picks exclude non-modal `dialogue.hks`, include modal components with 2 args,
+    //    and emit `ui.openRole(roles.<role>, ())` for built-in roles.
+    let picks = super::actions::build_open_ui_quick_picks(
+        &index,
+        "ui/menu.hks",
+        &ValueExpr::unit(),
+        false,
+    );
+    assert!(
+        !picks.iter().any(|p| p.value.contains("dialogue")),
+        "non-modal dialogue screen must not appear in Open UI quick picks: {picks:?}"
+    );
+    assert!(
+        picks.iter().any(|p| p.value == "ui.open(@settings.view, ())"),
+        "expected 2-arg ui.open for Unit modal: {picks:?}"
+    );
+    assert!(
+        picks.iter().any(|p| p.value == "ui.open(@confirm.view, \"\")"),
+        "expected 2-arg ui.open with typed props for String modal: {picks:?}"
+    );
+    assert!(
+        picks.iter().any(|p| p.value == "ui.openRole(roles.history, ())"),
+        "expected typed ui.openRole(roles.history, ()): {picks:?}"
+    );
+    assert!(
+        !picks.iter().any(|p| p.value.contains("ui.open(.")),
+        "must NEVER emit obsolete ui.open(.role): {picks:?}"
+    );
+
+    // 4. R2-P2-10: Close presets preserve custom modal context name `close` and filter by result type!
+    let confirm_model = parse_ui_document(
+        "@:context(close: Modal<String, Bool>)\nglobal fn view() -> UiNode { box {} }\n",
+        (1920, 1080),
+    );
+    let confirm_entry = confirm_model.outline.active_entry();
+    let confirm_picks = super::actions::build_close_modal_quick_picks(confirm_entry);
+    assert!(
+        confirm_picks.iter().any(|p| p.value == "close.close(true)")
+            && confirm_picks.iter().any(|p| p.value == "close.close(false)"),
+        "Bool modal with context `close` must preserve `close` ident: {confirm_picks:?}"
+    );
+    assert!(
+        !confirm_picks.iter().any(|p| p.value.contains("close(())")),
+        "Bool modal must NOT offer Unit close(()) preset: {confirm_picks:?}"
+    );
+
+    let unit_close_model = parse_ui_document(
+        "@:context(close: Modal<Unit, Unit>)\nglobal fn view() -> UiNode { box {} }\n",
+        (1920, 1080),
+    );
+    let unit_entry = unit_close_model.outline.active_entry();
+    let unit_picks = super::actions::build_close_modal_quick_picks(unit_entry);
+    assert_eq!(unit_picks.len(), 1);
+    assert_eq!(unit_picks[0].value, "close.close(())");
+
+    // Trailing-block presets (`onBack`, `onShortcut`, `after`):
+    let on_back_unit = super::modifiers::build_trailing_block_presets("onBack", Some("close"), Some("Unit"));
+    assert!(
+        on_back_unit.iter().any(|(_, v)| v == "{ close.close(()) }"),
+        "Unit modal onBack must preserve custom `close` ident: {on_back_unit:?}"
+    );
+    let on_back_bool = super::modifiers::build_trailing_block_presets("onBack", Some("close"), Some("Bool"));
+    assert!(
+        !on_back_bool.iter().any(|(_, v)| v.contains(".close(())")),
+        "Bool modal onBack must omit invalid Unit close(()) preset: {on_back_bool:?}"
+    );
+}
+
+#[test]
+fn r2_p2_7_live_preview_environment_propagates_project_design_size_safe_area_and_image_sizes() {
+    let mut project = EditorProject::load_embedded_demo();
+    project.canvas_size = (1280, 720);
+    let mut state = UiEditorState::default();
+    state.preview_viewport_size = Some((1200, 900));
+    state.preview_safe_area_insets = [24.0, 12.0, 16.0, 8.0];
+
+    let src = r#"global fn view() -> UiNode {
+    box {
+        box {}.size(100, 40)
+    }.viewport(.design).safeArea()
+}
+"#;
+    let env = state.build_preview_environment(&project, src);
+    assert_eq!(env.canvas_size, (1200, 900));
+    assert_eq!(env.design_size, (1280, 720));
+    assert_eq!(env.safe_area_insets, [24.0, 12.0, 16.0, 8.0]);
+
+    let model = crate::model::ui_document::parse_ui_document_entry_with_env(src, &env, None);
+    let child = model.nodes.iter().find(|n| n.depth == 1).unwrap();
+    assert!((child.resolved_rect[0] - 8.0).abs() < 1.0, "left safe area inset: {:?}", child.resolved_rect);
+    assert!((child.resolved_rect[1] - 24.0).abs() < 1.0, "top safe area inset: {:?}", child.resolved_rect);
+
+    // Also verify real on-disk image dimensions flow through `build_preview_environment` into layout!
+    let tmp = std::env::temp_dir().join(format!(
+        "hiraku_r2_p2_7_img_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(tmp.join("textures")).unwrap();
+    let img = image::RgbaImage::new(320, 80);
+    img.save(tmp.join("textures/banner.png")).unwrap();
+    std::fs::write(
+        tmp.join("textures/banner.texture.hson"),
+        ".{ name: \"banner\", image: \"banner.png\" }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        tmp.join("settings.hson"),
+        ".{ canvasSize: [1280, 720], paths: .{ textures: \"textures\" } }\n",
+    )
+    .unwrap();
+    let mut disk_proj = EditorProject::load_embedded_demo();
+    disk_proj.root = tmp.clone();
+    disk_proj.canvas_size = (1280, 720);
+    let mut img_state = UiEditorState::default();
+    let img_src = "global fn view() -> UiNode {\n    box {\n        image(\"banner\")\n    }\n}\n";
+    let img_env = img_state.build_preview_environment(&disk_proj, img_src);
+    assert_eq!(
+        img_env.image_sizes.get("banner").copied(),
+        Some(Vec2::new(320.0, 80.0)),
+        "live preview env must resolve real on-disk texture dimensions: {:?}",
+        img_env.image_sizes
+    );
+    let img_model = crate::model::ui_document::parse_ui_document_entry_with_env(img_src, &img_env, None);
+    let img_node = img_model
+        .nodes
+        .iter()
+        .find(|n| n.kind == crate::model::ui_document::UiWidgetKind::Image)
+        .unwrap();
+    assert!((img_node.resolved_rect[2] - 320.0).abs() < 1.0, "{:?}", img_node.resolved_rect);
+    assert!((img_node.resolved_rect[3] - 80.0).abs() < 1.0, "{:?}", img_node.resolved_rect);
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn r2_p2_9_allow_overlay_serializes_unquoted_function_ref_and_rejects_quoted_strings() {
+    use crate::model::universal_inspector::{
+        DocumentId, LeafWrite, PropertyAddress, PropertyPath, PropertySession, ReadValue, TargetId,
+    };
+    use hiraku_schema::{CallableKey, CatalogDomain, PropertyLiteral, PropertySchema, PropertySubType, ScriptDomain, ValueDomain};
+
+    let overlay_src = "@:context(modal: Modal<Unit, Unit>)\nglobal fn view() -> UiNode {\n    box { text(\"HUD\") }\n}\n";
+    let screen_src = "@:context(modal: Modal<Unit, Unit>)\nglobal fn view() -> UiNode {\n    box {\n        text(\"Main\")\n    }.allowOverlay(@ui.overlay.view)\n}\n";
+
+    let mut project = EditorProject::load_embedded_demo();
+    project.documents.insert(
+        "ui/overlay.hks".into(),
+        crate::model::project::ScriptDocument::from_source("ui/overlay.hks".into(), overlay_src.into(), false),
+    );
+    project.documents.insert(
+        "ui/main_modal.hks".into(),
+        crate::model::project::ScriptDocument::from_source("ui/main_modal.hks".into(), screen_src.into(), false),
+    );
+
+    let model = parse_ui_document(screen_src, (1920, 1080));
+    let root = &model.nodes[0];
+    let mut session = PropertySession::new();
+    session.register_schema_bundle(crate::model::ui_document::ui_universal_schema_bundle().clone());
+
+    let mut prop_schema = PropertySchema::new("component", ValueDomain::String);
+    prop_schema.subtype = PropertySubType::CatalogSymbol(CatalogDomain::UiComponent);
+    let addr = PropertyAddress::new(
+        DocumentId::new("ui/main_modal.hks"),
+        TargetId::hks_invocation(
+            CallableKey::global(ScriptDomain::Ui, "box"),
+            root.invocation_span.clone(),
+        ),
+        PropertyPath::modifier("allowOverlay"),
+    );
+
+    // 1. Reading existing `.allowOverlay(@ui.overlay.view)` yields Literal("@ui.overlay.view") (NOT Driven!).
+    let snap = session.read(&project, &addr, &prop_schema);
+    assert!(
+        matches!(
+            &snap.value,
+            ReadValue::Literal {
+                value: PropertyLiteral::String(s),
+                ..
+            } if s == "@ui.overlay.view"
+        ),
+        "expected unquoted function ref readback, got {:?}",
+        snap.value
+    );
+
+    // 2. Writing `@root.ui.overlay.view` emits UNQUOTED `.allowOverlay(@root.ui.overlay.view)`!
+    session
+        .commit(
+            &mut project,
+            &addr,
+            &prop_schema,
+            LeafWrite::SetLiteral(PropertyLiteral::String("@root.ui.overlay.view".into())),
+            None,
+            None,
+        )
+        .expect("commit @root.ui.overlay.view");
+    let updated = project.documents["ui/main_modal.hks"].source.clone();
+    assert!(
+        updated.contains(".allowOverlay(@root.ui.overlay.view)"),
+        "must emit unquoted function ref:\n{updated}"
+    );
+    assert!(
+        !updated.contains("\"@root.ui.overlay.view\""),
+        "must NEVER quote UI component ref:\n{updated}"
+    );
+    let diags = hiraku_engine::authoring::check_ui_entry_source(
+        "ui/main_modal.hks",
+        &[
+            hiraku_script::ScriptSource {
+                path: "ui/overlay.hks".into(),
+                namespace: None,
+                source: overlay_src.into(),
+            },
+            hiraku_script::ScriptSource {
+                path: "ui/main_modal.hks".into(),
+                namespace: None,
+                source: updated,
+            },
+        ],
+    );
+    assert!(diags.is_empty(), "allowOverlay(@root.ui.overlay.view) must validate cleanly with engine: {diags:?}");
+
+    // 3. Attempting to write a file path or quoted string literal is REJECTED!
+    let bad = session.commit(
+        &mut project,
+        &addr,
+        &prop_schema,
+        LeafWrite::SetLiteral(PropertyLiteral::String("ui/overlay.hks".into())),
+        None,
+        None,
+    );
+    assert!(bad.is_err(), "file path string must be rejected for UiComponent target");
 }

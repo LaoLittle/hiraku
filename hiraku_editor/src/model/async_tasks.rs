@@ -480,8 +480,37 @@ fn format_type_expr(ty: &TypeExpr) -> String {
         TypeExprKind::Member { object, name } => format!("{}.{}", format_type_expr(object), name),
         TypeExprKind::Nullable(inner) => format!("{}?", format_type_expr(inner)),
         TypeExprKind::List(inner) => format!("List<{}>", format_type_expr(inner)),
-        TypeExprKind::Applied { name, .. } => name.clone(),
-        TypeExprKind::Function { .. } => "Fn".into(),
+        TypeExprKind::Applied { name, arguments } => {
+            if arguments.is_empty() {
+                name.clone()
+            } else {
+                let args: Vec<String> = arguments.iter().map(format_type_expr).collect();
+                format!("{name}<{}>", args.join(", "))
+            }
+        }
+        TypeExprKind::Function {
+            contexts,
+            receiver,
+            parameters,
+            result,
+        } => {
+            let ctx = if contexts.is_empty() {
+                String::new()
+            } else {
+                let cs: Vec<String> = contexts.iter().map(format_type_expr).collect();
+                format!("@:context({}) ", cs.join(", "))
+            };
+            let recv = receiver
+                .as_ref()
+                .map(|r| format!("{}.", format_type_expr(r)))
+                .unwrap_or_default();
+            let params: Vec<String> = parameters.iter().map(format_type_expr).collect();
+            format!(
+                "{ctx}{recv}({}) -> {}",
+                params.join(", "),
+                format_type_expr(result)
+            )
+        }
         TypeExprKind::Tuple(_) => "Tuple".into(),
         TypeExprKind::Union(_) => "Union".into(),
         TypeExprKind::Record(_) => "Record".into(),

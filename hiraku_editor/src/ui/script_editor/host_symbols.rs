@@ -104,7 +104,12 @@ pub(super) fn format_script_type(ty: &ScriptType, syms: &SymbolManifest) -> Stri
         ScriptType::TypeParameter(id) | ScriptType::Named(id) => {
             syms.resolve(*id).unwrap_or("Handle").to_string()
         }
-        ScriptType::Optional(inner) => format!("{}?", format_script_type(inner, syms)),
+        ScriptType::Optional(inner) => match inner.as_ref() {
+            ScriptType::Callable { .. } | ScriptType::Union(_) => {
+                format!("({})?", format_script_type(inner, syms))
+            }
+            _ => format!("{}?", format_script_type(inner, syms)),
+        },
         ScriptType::List(inner) => format!("[{}]", format_script_type(inner, syms)),
         ScriptType::TupleOf(items) => {
             let parts: Vec<String> = items
@@ -121,10 +126,20 @@ pub(super) fn format_script_type(ty: &ScriptType, syms: &SymbolManifest) -> Stri
             parts.join(" | ")
         }
         ScriptType::Callable {
+            contexts,
             receiver,
             parameters,
             result,
         } => {
+            let ctx_prefix = if contexts.is_empty() {
+                String::new()
+            } else {
+                let ctxs: Vec<String> = contexts
+                    .iter()
+                    .map(|t| format_script_type(t, syms))
+                    .collect();
+                format!("@:context({}) ", ctxs.join(", "))
+            };
             let params: Vec<String> = parameters
                 .iter()
                 .map(|t| format_script_type(t, syms))
@@ -132,12 +147,12 @@ pub(super) fn format_script_type(ty: &ScriptType, syms: &SymbolManifest) -> Stri
             let ret = format_script_type(result, syms);
             if let Some(receiver) = receiver {
                 format!(
-                    "{}.({}) -> {ret}",
+                    "{ctx_prefix}{}.({}) -> {ret}",
                     format_script_type(receiver, syms),
                     params.join(", ")
                 )
             } else {
-                format!("({}) -> {ret}", params.join(", "))
+                format!("{ctx_prefix}({}) -> {ret}", params.join(", "))
             }
         }
         ScriptType::Enum { name, arguments, .. } | ScriptType::Struct { name, arguments, .. } => {
@@ -471,4 +486,77 @@ pub(super) fn build_host_completion_symbols() -> Vec<CompletionSymbol> {
     }
 
     map.into_values().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hiraku_script::SymbolInterner;
+
+    #[test]
+    fn formats_context_bearing_callable_types_cleanly() {
+        let mut interner = SymbolInterner::new();
+        let modal = interner.intern("Modal");
+        let p = interner.intern("P");
+        let r = interner.intern("R");
+        let ui_node = interner.intern("UiNode");
+        let scope = interner.intern("Scope");
+        let syms = interner.manifest();
+
+        let modal_ty = ScriptType::Struct {
+            name: modal,
+            arguments: vec![ScriptType::TypeParameter(p), ScriptType::TypeParameter(r)],
+            fields: BTreeMap::new(),
+            field_order: Vec::new(),
+        };
+        let modal_fn = ScriptType::Callable {
+            contexts: vec![modal_ty.clone()],
+            receiver: None,
+            parameters: Vec::new(),
+            result: Box::new(ScriptType::Named(ui_node)),
+        };
+        assert_eq!(
+            format_script_type(&modal_fn, &syms),
+            "@:context(Modal<P, R>) () -> UiNode"
+        );
+        assert_eq!(
+            format_script_type(&ScriptType::Optional(Box::new(modal_fn.clone())), &syms),
+            "(@:context(Modal<P, R>) () -> UiNode)?"
+        );
+
+        let receiver_ctx_fn = ScriptType::Callable {
+            contexts: vec![modal_ty],
+            receiver: Some(Box::new(ScriptType::Named(scope))),
+            parameters: vec![ScriptType::Int],
+            result: Box::new(ScriptType::Bool),
+        };
+        assert_eq!(
+            format_script_type(&receiver_ctx_fn, &syms),
+            "@:context(Modal<P, R>) Scope.(Int) -> Bool"
+        );
+    }
+
+    #[test]
+    fn host_builtin_sources_emit_context_modal_signatures_without_parse_errors() {
+        let builtins = build_host_builtin_sources();
+        for file in &builtins {
+            let parsed = hiraku_script::parse_program(&file.source);
+            assert!(
+                parsed.is_ok(),
+                "virtual builtin `{}` failed to parse: {:?}\n{}",
+                file.uri,
+                parsed.err(),
+                file.source
+            );
+        }
+        let ui_api_src = builtins
+            .iter()
+            .find(|f| f.uri == "builtin://ui_api.hks" || f.uri == "builtin://ui.hks")
+            .map(|f| &*f.source)
+            .unwrap_or("");
+        assert!(
+            builtins.iter().any(|f| f.source.contains("@:context(Modal<")),
+            "expected at least one builtin stub to expose `@:context(Modal<...>) () -> UiNode`, ui_api:\n{ui_api_src}"
+        );
+    }
 }

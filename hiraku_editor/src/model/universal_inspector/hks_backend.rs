@@ -2865,7 +2865,7 @@ fn read_variant_payload_in_expr(
             && let Some(arg) = arguments.get(slot_idx)
         {
             let modes = effective_expression_modes(&[], property_schema);
-            let is_static = is_static_literal_expr(&arg.value);
+            let is_static = is_static_literal_expr_for_schema(&arg.value, property_schema);
             let decoded = decode_hks_expr_to_read_value(
                 source,
                 &arg.value,
@@ -5254,7 +5254,7 @@ fn plan_hks_record_write(
 
         if let Some(found) = fields.iter().find(|f| f.name == *target_key) {
             if depth + 1 == field_chain.len() {
-                if !is_static_literal_expr(&found.value)
+                if !is_static_literal_expr_for_schema(&found.value, property_schema)
                     && matches!(
                         write,
                         LeafWrite::SetLiteral(_) | LeafWrite::SelectVariant { .. }
@@ -6770,7 +6770,7 @@ fn plan_variant_payload_write(
 
     let new_text = match write {
         LeafWrite::SetLiteral(lit) => {
-            if !is_static_literal_expr(&arg.value) {
+            if !is_static_literal_expr_for_schema(&arg.value, property_schema) {
                 return Err(SessionError::ReadOnlyProperty {
                     reason: format!(
                         "enum payload `{prop_id}` on `.{clean_target}` is driven by HKS expression `{}`; unbind or replace driver explicitly",
@@ -6852,7 +6852,7 @@ fn render_single_write_expr(
     let existing_raw = existing_expr.map(|e| e.span.str_slice(source));
 
     if let Some(expr) = existing_expr
-        && !is_static_literal_expr(expr)
+        && !is_static_literal_expr_for_schema(expr, property_schema)
         && matches!(
             write,
             LeafWrite::SetLiteral(_) | LeafWrite::SelectVariant { .. }
@@ -7065,6 +7065,54 @@ fn extract_constant_hks_string(expr: &Expr) -> Option<String> {
     }
 }
 
+fn is_ui_component_ref_schema(property_schema: &PropertySchema) -> bool {
+    matches!(
+        property_schema.subtype,
+        PropertySubType::CatalogSymbol(hiraku_schema::CatalogDomain::UiComponent)
+    )
+}
+
+fn extract_hks_module_ref_chain(expr: &Expr) -> Option<String> {
+    match &expr.kind {
+        ExprKind::ModuleRef { anchor, name } => {
+            let mut out = String::from("@");
+            match anchor {
+                hiraku_script::ast::ModuleAnchor::Local => out.push_str(name.as_deref()?),
+                hiraku_script::ast::ModuleAnchor::Root => out.push_str("root"),
+                hiraku_script::ast::ModuleAnchor::Super => out.push_str("super"),
+            }
+            Some(out)
+        }
+        ExprKind::Member { object, name } => {
+            let prefix = extract_hks_module_ref_chain(object)?;
+            Some(format!("{prefix}.{name}"))
+        }
+        _ => None,
+    }
+}
+
+/// Extracts a valid HKS function reference (`@module.fn`, `@root.ui.hud.view`, `@super.foo.bar`,
+/// or a bare local function identifier) from `expr`. Rejects quoted string literals and arbitrary
+/// expressions (R2-P2-9).
+fn extract_hks_ui_component_ref(expr: &Expr) -> Option<String> {
+    match &expr.kind {
+        ExprKind::Ident(name) => Some(name.clone()),
+        ExprKind::Member { object, name } => {
+            let prefix = extract_hks_module_ref_chain(object)?;
+            Some(format!("{prefix}.{name}"))
+        }
+        _ => None,
+    }
+}
+
+fn is_static_literal_expr_for_schema(expr: &Expr, property_schema: &PropertySchema) -> bool {
+    if is_ui_component_ref_schema(property_schema) {
+        return extract_hks_ui_component_ref(expr).is_some()
+            || extract_constant_hks_string(expr).is_some();
+    }
+    is_static_literal_expr(expr)
+}
+
 fn is_static_literal_expr(expr: &Expr) -> bool {
     match &expr.kind {
         ExprKind::Null
@@ -7144,6 +7192,9 @@ fn decode_static_literal_expr(
     property_schema: &PropertySchema,
     schemas: &[PluginSchemaBundle],
 ) -> Option<PropertyLiteral> {
+    if is_ui_component_ref_schema(property_schema) {
+        return extract_hks_ui_component_ref(expr).map(PropertyLiteral::String);
+    }
     let want_dimension = is_dimension_domain(&property_schema.domain);
     if let Some(num) = eval_static_numeric_expr(expr) {
         if want_dimension {
@@ -7356,7 +7407,13 @@ fn format_hks_literal(
             let want_int = property_schema.domain.is_integer_only();
             format_hks_numeric(*num, want_int, property_schema)
         }
-        PropertyLiteral::String(s) => quote_hks_double_string(s),
+        PropertyLiteral::String(s) => {
+            if is_ui_component_ref_schema(property_schema) {
+                s.trim().to_owned()
+            } else {
+                quote_hks_double_string(s)
+            }
+        }
         PropertyLiteral::Enum {
             type_name,
             variant,
@@ -7460,7 +7517,8 @@ fn quote_hks_double_string(raw: &str) -> String {
 }
 
 /// Formats `lit` into HKS source text and verifies (for `PropertyLiteral::String`) that reparsing
-/// the emitted HKS expression yields an exact constant string literal with zero runtime
+/// the emitted HKS expression yields either a valid unquoted `@module.fn` reference (for
+/// `CatalogDomain::UiComponent`, R2-P2-9) or an exact constant string literal with zero runtime
 /// interpolations (Astra P0-04).
 fn encode_verified_hks_literal(
     lit: &PropertyLiteral,
@@ -7469,9 +7527,44 @@ fn encode_verified_hks_literal(
 ) -> Result<String, SessionError> {
     let rendered = format_hks_literal(lit, property_schema, existing_raw);
     if let PropertyLiteral::String(expected) = lit {
-        verify_emitted_hks_string_literal(&rendered, expected)?;
+        if is_ui_component_ref_schema(property_schema) {
+            verify_emitted_hks_ui_component_ref(&rendered, expected)?;
+        } else {
+            verify_emitted_hks_string_literal(&rendered, expected)?;
+        }
     }
     Ok(rendered)
+}
+
+fn verify_emitted_hks_ui_component_ref(rendered: &str, expected: &str) -> Result<(), SessionError> {
+    let trimmed = expected.trim();
+    if trimmed.is_empty() || trimmed.starts_with('"') || trimmed.ends_with('"') {
+        return Err(SessionError::InvalidWrite(format!(
+            "UI component target must be an unquoted function reference (e.g. `@ui.overlay.view`), got `{expected}`"
+        )));
+    }
+    let probe = format!("let __ref_check = {rendered}\n");
+    let program = hiraku_script::parse_program(&probe).map_err(|err| {
+        SessionError::InvalidWrite(format!(
+            "UI component reference `{rendered}` failed HKS reparse: {err:?}"
+        ))
+    })?;
+    let Some(hiraku_script::ast::Stmt::Let { value, .. }) = program.statements.first() else {
+        return Err(SessionError::InvalidWrite(format!(
+            "UI component reference `{rendered}` did not reparse as a single expression"
+        )));
+    };
+    let Some(actual) = extract_hks_ui_component_ref(value) else {
+        return Err(SessionError::InvalidWrite(format!(
+            "UI component target `{rendered}` must be a `@module.fn` reference or function identifier, not a string literal or arbitrary expression"
+        )));
+    };
+    if actual != trimmed {
+        return Err(SessionError::InvalidWrite(format!(
+            "UI component reference roundtrip mismatch (expected `{trimmed}`, got `{actual}`)"
+        )));
+    }
+    Ok(())
 }
 
 fn verify_emitted_hks_string_literal(rendered: &str, expected: &str) -> Result<(), SessionError> {

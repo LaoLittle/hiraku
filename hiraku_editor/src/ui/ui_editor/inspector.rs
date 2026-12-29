@@ -51,6 +51,8 @@ struct BlockModifiersFingerprint {
     doc_path: String,
     widget_id: usize,
     callee_name: String,
+    modal_param: Option<String>,
+    close_return_type: Option<String>,
     entries: Vec<(usize, String, String, Option<String>)>,
 }
 
@@ -372,10 +374,20 @@ pub(super) fn reconcile_right_inspector_in_world(world: &mut World, insp_ent: En
             })
             .map(|(i, m)| (i, m.method.clone(), m.args_raw.clone(), m.block_raw.clone()))
             .collect();
+        let (modal_param, close_return_type) = {
+            let ui_state = world.resource::<UiEditorState>();
+            let active_entry = ui_state.model.outline.active_entry();
+            (
+                active_entry.and_then(|e| e.modal_context_param_name().map(str::to_string)),
+                active_entry.and_then(|e| e.close_return_type.clone()),
+            )
+        };
         let want_block_fp = Some(BlockModifiersFingerprint {
             doc_path: doc_path.clone(),
             widget_id: node.id,
             callee_name: node.callee_name.clone(),
+            modal_param: modal_param.clone(),
+            close_return_type: close_return_type.clone(),
             entries: block_entries,
         });
         if slots.block_modifiers_fp != want_block_fp {
@@ -385,12 +397,6 @@ pub(super) fn reconcile_right_inspector_in_world(world: &mut World, insp_ent: En
                 clear_entity_children(world, slots.block_modifiers_slot);
                 let block_slot = slots.block_modifiers_slot;
                 let node_clone = node.clone();
-                let modal_param = world
-                    .resource::<UiEditorState>()
-                    .model
-                    .outline
-                    .active_entry()
-                    .and_then(|e| e.modal_param_name.clone());
                 let mut cmd_queue = bevy::ecs::world::CommandQueue::default();
                 {
                     let mut commands = Commands::new(&mut cmd_queue, world);
@@ -399,6 +405,7 @@ pub(super) fn reconcile_right_inspector_in_world(world: &mut World, insp_ent: En
                         block_slot,
                         &node_clone,
                         modal_param.as_deref(),
+                        close_return_type.as_deref(),
                     );
                 }
                 cmd_queue.apply(world);
@@ -481,10 +488,16 @@ fn hash_screen_drawer_state(state: &UiEditorState) -> u64 {
     state.active_entry.hash(&mut hasher);
     for e in &state.model.outline.entries {
         e.name.hash(&mut hasher);
+        e.modal_param_name.hash(&mut hasher);
+        e.modal_props_type.hash(&mut hasher);
         e.close_return_type.hash(&mut hasher);
         for p in &e.params {
             p.name.hash(&mut hasher);
             p.ty_raw.hash(&mut hasher);
+        }
+        for cp in &e.context_params {
+            cp.name.hash(&mut hasher);
+            cp.ty_raw.hash(&mut hasher);
         }
     }
     for imp in &state.model.outline.imports {

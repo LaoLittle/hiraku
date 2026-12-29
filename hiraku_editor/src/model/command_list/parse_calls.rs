@@ -527,10 +527,25 @@ pub(super) fn try_parse_invocation(
     ))
 }
 
+fn block_contains_prompt_call(block: &hiraku_script::ast::Block) -> bool {
+    block.statements.iter().any(stmt_contains_prompt_call)
+}
+
 fn stmt_contains_prompt_call(stmt: &Stmt) -> bool {
     match stmt {
         Stmt::Expr(expr) => expr_contains_prompt_call(expr),
-        Stmt::While { body, .. } => body.statements.iter().any(stmt_contains_prompt_call),
+        Stmt::Let { value, .. }
+        | Stmt::LetTuple { value, .. }
+        | Stmt::LetDestructure { value, .. } => expr_contains_prompt_call(value),
+        Stmt::Global { value: Some(expr), .. } | Stmt::Return { value: Some(expr), .. } => {
+            expr_contains_prompt_call(expr)
+        }
+        Stmt::Assign { target, value, .. } => {
+            expr_contains_prompt_call(target) || expr_contains_prompt_call(value)
+        }
+        Stmt::While {
+            condition, body, ..
+        } => expr_contains_prompt_call(condition) || block_contains_prompt_call(body),
         _ => false,
     }
 }
@@ -539,26 +554,68 @@ fn expr_contains_prompt_call(expr: &Expr) -> bool {
     match &expr.kind {
         ExprKind::Call {
             callee,
+            arguments,
             trailing_block,
             ..
         } => {
-            if callee_name(callee.as_ref()) == "prompt" {
+            let name = callee_name(callee.as_ref());
+            if name == "prompt" {
                 return true;
             }
-            trailing_block
-                .as_ref()
-                .is_some_and(|b| b.statements.iter().any(stmt_contains_prompt_call))
+            if arguments.iter().any(|a| expr_contains_prompt_call(&a.value)) {
+                return true;
+            }
+            // Builder-scope awareness: `option("...") { ... }` runs after selection, and nested
+            // `choice { ... }` opens an inner choice builder scope; neither belongs to this
+            // choice's prompt slot.
+            if matches!(name.as_str(), "option" | "choice") {
+                return false;
+            }
+            let callee_has_prompt = match &callee.kind {
+                ExprKind::Lambda { body, .. } => block_contains_prompt_call(body),
+                _ => expr_contains_prompt_call(callee),
+            };
+            callee_has_prompt
+                || trailing_block
+                    .as_ref()
+                    .is_some_and(block_contains_prompt_call)
         }
-        ExprKind::Block(b) => b.statements.iter().any(stmt_contains_prompt_call),
+        ExprKind::Block(b) => block_contains_prompt_call(b),
         ExprKind::If {
+            condition,
             then_block,
             else_block,
-            ..
         } => {
-            then_block.statements.iter().any(stmt_contains_prompt_call)
+            expr_contains_prompt_call(condition)
+                || block_contains_prompt_call(then_block)
                 || else_block
                     .as_ref()
-                    .is_some_and(|b| b.statements.iter().any(stmt_contains_prompt_call))
+                    .is_some_and(block_contains_prompt_call)
+        }
+        ExprKind::When { value, arms } => {
+            expr_contains_prompt_call(value)
+                || arms.iter().any(|arm| block_contains_prompt_call(&arm.body))
+        }
+        ExprKind::UnaryMinus(e)
+        | ExprKind::Not(e)
+        | ExprKind::NonNull(e)
+        | ExprKind::Cast { value: e, .. }
+        | ExprKind::Member { object: e, .. }
+        | ExprKind::SafeMember { object: e, .. }
+        | ExprKind::TupleIndex { object: e, .. } => expr_contains_prompt_call(e),
+        ExprKind::Binary { left, right, .. }
+        | ExprKind::Elvis {
+            value: left,
+            fallback: right,
+        } => expr_contains_prompt_call(left) || expr_contains_prompt_call(right),
+        ExprKind::Tuple(items) | ExprKind::List(items) => {
+            items.iter().any(expr_contains_prompt_call)
+        }
+        ExprKind::StructLiteral(fields) | ExprKind::TypedStructLiteral { fields, .. } => {
+            fields.iter().any(|f| expr_contains_prompt_call(&f.value))
+        }
+        ExprKind::String { interpolations, .. } => {
+            interpolations.iter().any(expr_contains_prompt_call)
         }
         _ => false,
     }

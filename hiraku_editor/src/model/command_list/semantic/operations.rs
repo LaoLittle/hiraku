@@ -68,12 +68,17 @@ pub enum SaveSlotCommand {
 /// UI role binding and modal opening.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum UiCommand {
-    /// `ui.set(.role, @ui.screen.view)`.
+    /// `ui.set(roles.<role>, @ui.screen.view)`.
     SetRole { role: ValueExpr, screen: ValueExpr },
-    /// `ui.open(target, props?)`.
+    /// `ui.open(@ui.screen.view, props)` — always 2 arguments.
     Open {
         target: ValueExpr,
-        props: Option<ValueExpr>,
+        props: ValueExpr,
+    },
+    /// `ui.openRole(roles.<role>, props)` — always 2 arguments.
+    OpenRole {
+        role: ValueExpr,
+        props: ValueExpr,
     },
 }
 
@@ -284,7 +289,10 @@ impl Operation {
                 shape("ui.set", None, vals([role, screen]))
             }
             Self::Ui(UiCommand::Open { target, props }) => {
-                shape("ui.open", None, vals(std::iter::once(target).chain(props)))
+                shape("ui.open", None, vals([target, props]))
+            }
+            Self::Ui(UiCommand::OpenRole { role, props }) => {
+                shape("ui.openRole", None, vals([role, props]))
             }
             Self::Printer(cmd) => match cmd {
                 PrinterCommand::Show => shape("printer.show", None, vec![]),

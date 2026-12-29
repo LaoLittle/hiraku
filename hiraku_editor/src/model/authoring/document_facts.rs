@@ -415,6 +415,40 @@ impl Walker<'_> {
                                 .unwrap_or_else(|| TypeRef("Any".into())),
                         })
                         .collect();
+                    let context_params: Vec<AuthoringParamSig> = context_parameters
+                        .iter()
+                        .map(|p| AuthoringParamSig {
+                            name: p.name.clone(),
+                            ty: p
+                                .ty
+                                .as_ref()
+                                .map(|t| source_type(self.source, t))
+                                .unwrap_or_else(|| TypeRef("Any".into())),
+                        })
+                        .collect();
+                    let (modal_props_type, modal_return_type) = context_parameters
+                        .iter()
+                        .find_map(|p| {
+                            if let Some(hiraku_script::ast::TypeExpr {
+                                kind:
+                                    hiraku_script::ast::TypeExprKind::Applied {
+                                        name: ty_name,
+                                        arguments,
+                                    },
+                                ..
+                            }) = p.ty.as_ref()
+                                && ty_name == "Modal"
+                                && arguments.len() >= 2
+                            {
+                                Some((
+                                    Some(source_type(self.source, &arguments[0]).0),
+                                    Some(source_type(self.source, &arguments[1]).0),
+                                ))
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or((None, None));
                     let mut execution = engine_catalog().contract_for_type(self.facts.domain, &ty);
                     execution.requires_trailing_block = requires_trailing_block;
                     let doc = fn_schema.doc.clone();
@@ -424,6 +458,9 @@ impl Walker<'_> {
                         name: name.clone(),
                         exported: *exported,
                         type_parameters: type_parameters.clone(),
+                        context_params,
+                        modal_props_type,
+                        modal_return_type,
                         params,
                         is_ui_component: return_type
                             .as_ref()

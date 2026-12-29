@@ -245,10 +245,34 @@ fn domain_operation(callee: &str, type_arguments: &[String], values: Vec<ValueEx
             role: next()?,
             screen: next()?,
         }),
-        "ui.open" => O::Ui(UiCommand::Open {
-            target: next()?,
-            props: next(),
+        "ui.openRole" => O::Ui(UiCommand::OpenRole {
+            role: next()?,
+            props: next().unwrap_or_else(ValueExpr::unit),
         }),
+        "ui.open" => {
+            let target = next()?;
+            let props = next().unwrap_or_else(ValueExpr::unit);
+            // Upgrade obsolete `ui.open(.history)` / `ui.open(roles.history, ())` role targets to
+            // `UiCommand::OpenRole` so re-rendering NEVER emits invalid 1-arg or role-targeted `ui.open`.
+            match target {
+                ValueExpr::Literal(super::values::LiteralValue::EnumSymbol(role)) => {
+                    O::Ui(UiCommand::OpenRole {
+                        role: ValueExpr::RawExpr(format!("roles.{role}")),
+                        props,
+                    })
+                }
+                ValueExpr::RawExpr(raw) if raw.trim().starts_with("roles.") => {
+                    O::Ui(UiCommand::OpenRole {
+                        role: ValueExpr::RawExpr(raw),
+                        props,
+                    })
+                }
+                other => O::Ui(UiCommand::Open {
+                    target: other,
+                    props,
+                }),
+            }
+        }
         "printer.show" => O::Printer(PrinterCommand::Show),
         "printer.clear" => O::Printer(PrinterCommand::Clear),
         "printer.keep" => O::Printer(PrinterCommand::Keep),

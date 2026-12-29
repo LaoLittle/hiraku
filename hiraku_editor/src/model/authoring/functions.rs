@@ -23,6 +23,9 @@ pub struct AuthoringFunctionSig {
     pub name: String,
     pub exported: bool,
     pub type_parameters: Vec<String>,
+    pub context_params: Vec<AuthoringParamSig>,
+    pub modal_props_type: Option<String>,
+    pub modal_return_type: Option<String>,
     pub params: Vec<AuthoringParamSig>,
     pub return_type: TypeRef,
     pub is_ui_component: bool,
@@ -53,8 +56,31 @@ pub struct UiScreen {
     pub name: String,
     pub canonical_selector: String,
     pub relative_selector: String,
+    pub context_params: Vec<AuthoringParamSig>,
+    pub modal_props_type: Option<String>,
+    pub modal_return_type: Option<String>,
     pub params: Vec<AuthoringParamSig>,
     pub roles: Vec<String>,
+}
+
+impl UiScreen {
+    /// Returns `true` when this exported UI component satisfies the 0.5.0 modal contract:
+    /// exactly one `@:context(...: Modal<P, R>)` context parameter and zero ordinary parameters.
+    pub fn is_modal(&self) -> bool {
+        self.params.is_empty()
+            && self.context_params.len() == 1
+            && self.modal_props_type.is_some()
+            && self.modal_return_type.is_some()
+    }
+
+    /// Returns `true` when this modal component takes `Unit` props (`Modal<Unit, R>`).
+    pub fn modal_props_is_unit(&self) -> bool {
+        self.is_modal()
+            && matches!(
+                self.modal_props_type.as_deref().map(str::trim),
+                Some("Unit" | "()")
+            )
+    }
 }
 
 /// Keyed by the fully qualified selector including the root anchor.

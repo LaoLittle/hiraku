@@ -5,7 +5,7 @@ use hiraku_script::ScriptSource;
 const MODULES: &[(&str, &str)] = &[
     ("route.hks", "\"Route\""),
     ("ui/dialogue.hks", "global fn view() -> UiNode { box { spacer() } }"),
-    ("ui/title.hks", "global fn view(modal: Modal<Unit, String>) -> UiNode { box { spacer() } }"),
+    ("ui/title.hks", "@:context(modal: Modal<Unit, String>)\nglobal fn view() -> UiNode { box { spacer() } }"),
     ("ui/hud.hks", "global fn view(props: Unit) -> UiNode { box { spacer() } }"),
 ];
 

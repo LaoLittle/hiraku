@@ -16,7 +16,7 @@ use crate::model::command_list::semantic::{
     TypeSelection, UiCommand, ValueExpr, parse_value, profile_kind_hks,
 };
 use crate::model::ui_document::{
-    UiCallbackAction, parse_ui_callback_action_with_index, parse_ui_document_entry,
+    UiCallbackAction, parse_ui_callback_action_with_index, parse_ui_document_entry_with_env,
     render_ui_callback_action, render_ui_callback_action_for_modal, update_widget_content,
     update_widget_on_click,
 };
@@ -383,7 +383,7 @@ impl UiActionFamily {
             UiCallbackAction::Invoke { operation, .. } => match operation {
                 Operation::SaveSlot(_) => Self::Storage,
                 Operation::Profile(_) => Self::Profile,
-                Operation::Ui(UiCommand::Open { .. }) => Self::OpenUi,
+                Operation::Ui(UiCommand::Open { .. } | UiCommand::OpenRole { .. }) => Self::OpenUi,
                 Operation::ProjectFn(_) => Self::ProjectFn,
                 Operation::AudioAction(_) => Self::Audio,
                 Operation::Story(StoryCommand::Goto { .. })
@@ -429,7 +429,7 @@ fn apply_rendered_callback(
         .model
         .outline
         .active_entry()
-        .and_then(|e| e.modal_param_name.as_deref());
+        .and_then(|e| e.modal_context_param_name());
     let rendered = match action {
         None | Some(UiCallbackAction::None) => String::new(),
         Some(act) => render_ui_callback_action_for_modal(act, modal_param),
@@ -448,9 +448,10 @@ fn apply_live_field_callback_edit(
     updated: String,
 ) {
     if updated != source && hiraku_script::parse_program(&updated).is_ok() {
-        state.model = parse_ui_document_entry(
+        let env = state.build_preview_environment(project, &updated);
+        state.model = parse_ui_document_entry_with_env(
             &updated,
-            project.canvas_size,
+            &env,
             state.active_entry.as_deref(),
         );
         state.last_doc_source_hash = quick_hash(&updated);
@@ -569,17 +570,8 @@ pub(super) fn on_action_family_selected(
                     false,
                 ))
             }
-            "open_ui" => {
-                let first_target = first_ui_open_target(&project, index, &active_ui_path);
-                Some(build_ui_invoke_action(
-                    Operation::Ui(UiCommand::Open {
-                        target: first_target,
-                        props: None,
-                    }),
-                    false,
-                ))
-            }
-            "close" => Some(UiCallbackAction::CloseModal { result: None }),
+            "open_ui" => Some(default_open_ui_action(&project, index, &active_ui_path)),
+            "close" => default_close_modal_action(state.model.outline.active_entry()),
             "audio" => {
                 let first_sfx = project
                     .assets
@@ -1206,22 +1198,48 @@ pub(super) fn on_ui_field_changed(
         UiFieldKind::OnClickOpenProps => {
             let index = state.effective_index(&project);
             let parsed = parse_ui_action(cur_on_click, &path, index);
-            let (target_expr, coerce) = match parsed {
+            let props = if val.trim().is_empty() {
+                ValueExpr::unit()
+            } else {
+                parse_ui_value_expr(val, &path, index)
+            };
+            let act = match parsed {
                 UiCallbackAction::Invoke {
                     operation: Operation::Ui(UiCommand::Open { target, .. }),
                     coerce_unit,
                     ..
-                } => (target, coerce_unit),
-                _ => (first_ui_open_target(&project, index, &path), false),
+                } => build_ui_invoke_action(
+                    Operation::Ui(UiCommand::Open { target, props }),
+                    coerce_unit,
+                ),
+                UiCallbackAction::Invoke {
+                    operation: Operation::Ui(UiCommand::OpenRole { role, .. }),
+                    coerce_unit,
+                    ..
+                } => build_ui_invoke_action(
+                    Operation::Ui(UiCommand::OpenRole { role, props }),
+                    coerce_unit,
+                ),
+                _ => match default_open_ui_action(&project, index, &path) {
+                    UiCallbackAction::Invoke {
+                        operation: Operation::Ui(UiCommand::Open { target, .. }),
+                        coerce_unit,
+                        ..
+                    } => build_ui_invoke_action(
+                        Operation::Ui(UiCommand::Open { target, props }),
+                        coerce_unit,
+                    ),
+                    UiCallbackAction::Invoke {
+                        operation: Operation::Ui(UiCommand::OpenRole { role, .. }),
+                        coerce_unit,
+                        ..
+                    } => build_ui_invoke_action(
+                        Operation::Ui(UiCommand::OpenRole { role, props }),
+                        coerce_unit,
+                    ),
+                    other => other,
+                },
             };
-            let props = (!val.is_empty()).then(|| parse_ui_value_expr(val, &path, index));
-            let act = build_ui_invoke_action(
-                Operation::Ui(UiCommand::Open {
-                    target: target_expr,
-                    props,
-                }),
-                coerce,
-            );
             update_widget_on_click(&source, &node, &render_ui_callback_action(&act))
         }
         UiFieldKind::OnClickCloseVal => {
@@ -1251,7 +1269,7 @@ pub(super) fn on_ui_field_changed(
                 .model
                 .outline
                 .active_entry()
-                .and_then(|e| e.modal_param_name.as_deref());
+                .and_then(|e| e.modal_context_param_name());
             update_widget_on_click(
                 &source,
                 &node,
@@ -1336,33 +1354,83 @@ pub(super) fn on_ui_field_changed(
     apply_live_field_callback_edit(&mut project, &mut state, &path, &source, updated);
 }
 
-fn first_ui_open_target(
-    project: &EditorProject,
-    index: &AuthoringIndex,
-    active_ui_path: &str,
-) -> ValueExpr {
-    for screen in index.ui_screens.values() {
-        if screen.path != active_ui_path {
-            let mod_ref = EditorProject::format_relative_script_target(active_ui_path, &screen.path);
-            if !mod_ref.is_empty() {
-                return ValueExpr::ModuleRef(format!("{mod_ref}.{}", screen.name));
+pub(crate) fn default_props_for_modal_type(props_ty: Option<&str>) -> ValueExpr {
+    match props_ty.map(str::trim) {
+        None | Some("Unit" | "()") => ValueExpr::unit(),
+        Some("String") => ValueExpr::string(""),
+        Some("Bool") => ValueExpr::Literal(LiteralValue::Bool(false)),
+        Some("Int") => ValueExpr::Literal(LiteralValue::Int("0".into())),
+        Some("Float") => ValueExpr::Literal(LiteralValue::Float("0.0".into())),
+        Some(raw) if raw.starts_with(".{") => {
+            if let Some(fields) = crate::model::ui_document::parse_modal_record_props_fields(raw) {
+                let rendered: Vec<String> = fields
+                    .iter()
+                    .map(|(k, ty)| {
+                        let v = default_props_for_modal_type(Some(ty)).to_hks();
+                        format!("{k}: {v}")
+                    })
+                    .collect();
+                ValueExpr::RawExpr(format!(".{{ {} }}", rendered.join(", ")))
+            } else {
+                ValueExpr::RawExpr(".{}".into())
             }
         }
+        _ => ValueExpr::unit(),
     }
-    if let Some(p) = project
-        .documents
-        .keys()
-        .find(|p| project.is_ui_script(p) && p.as_str() != active_ui_path)
-    {
-        let mod_ref = EditorProject::format_relative_script_target(active_ui_path, p);
-        let fn_name = project
-            .documents
-            .get(p)
-            .and_then(|d| d.ui_export_fns.first().cloned())
-            .unwrap_or_else(|| "view".to_string());
-        return ValueExpr::ModuleRef(format!("{mod_ref}.{fn_name}"));
+}
+
+pub(crate) fn default_open_ui_action(
+    _project: &EditorProject,
+    index: &AuthoringIndex,
+    active_ui_path: &str,
+) -> UiCallbackAction {
+    // Prefer a modal screen with `Unit` props from another file, else any modal screen, else
+    // `ui.openRole(roles.settings, ())`. NEVER emit 1-arg `ui.open` or obsolete `.settings` roles.
+    let candidate = index
+        .ui_screens
+        .values()
+        .find(|s| s.path != active_ui_path && s.modal_props_is_unit())
+        .or_else(|| {
+            index
+                .ui_screens
+                .values()
+                .find(|s| s.path != active_ui_path && s.is_modal())
+        });
+    if let Some(screen) = candidate {
+        let mod_ref = EditorProject::format_relative_script_target(active_ui_path, &screen.path);
+        if !mod_ref.is_empty() {
+            return build_ui_invoke_action(
+                Operation::Ui(UiCommand::Open {
+                    target: ValueExpr::ModuleRef(format!("{mod_ref}.{}", screen.name)),
+                    props: default_props_for_modal_type(screen.modal_props_type.as_deref()),
+                }),
+                false,
+            );
+        }
     }
-    ValueExpr::Literal(LiteralValue::EnumSymbol("settings".into()))
+    build_ui_invoke_action(
+        Operation::Ui(UiCommand::OpenRole {
+            role: ValueExpr::RawExpr("roles.settings".into()),
+            props: ValueExpr::unit(),
+        }),
+        false,
+    )
+}
+
+pub(crate) fn default_close_modal_action(
+    active_entry: Option<&crate::model::ui_document::UiEntryPointDecl>,
+) -> Option<UiCallbackAction> {
+    let entry = active_entry?;
+    let ret = entry.close_return_type.as_deref()?.trim();
+    let result = match ret {
+        "Unit" | "()" | "" => None,
+        "Bool" => Some(ValueExpr::Literal(LiteralValue::Bool(true))),
+        "String" => Some(ValueExpr::string("")),
+        "Int" => Some(ValueExpr::Literal(LiteralValue::Int("0".into()))),
+        "Float" => Some(ValueExpr::Literal(LiteralValue::Float("0.0".into()))),
+        _ => None,
+    };
+    Some(UiCallbackAction::CloseModal { result })
 }
 
 // ---------------------------------------------------------------------------
@@ -1526,28 +1594,27 @@ pub(super) fn spawn_button_action_section(
                 spawn_profile_write_controls(commands, oc_card, index, key, value, ty);
             }
             UiCallbackAction::Invoke {
-                operation: Operation::Ui(UiCommand::Open { target, props }),
+                operation:
+                    Operation::Ui(cmd @ (UiCommand::Open { .. } | UiCommand::OpenRole { .. })),
                 coerce_unit,
                 ..
             } => {
                 spawn_open_ui_controls(
                     commands,
                     oc_card,
-                    project,
                     index,
                     active_ui_path,
-                    target,
-                    props.as_ref(),
+                    cmd,
                     *coerce_unit,
                 );
             }
             UiCallbackAction::CloseModal { result } => {
-                let modal_param = state
-                    .model
-                    .outline
-                    .active_entry()
-                    .and_then(|e| e.modal_param_name.as_deref());
-                spawn_close_modal_controls(commands, oc_card, result.as_ref(), modal_param);
+                spawn_close_modal_controls(
+                    commands,
+                    oc_card,
+                    result.as_ref(),
+                    state.model.outline.active_entry(),
+                );
             }
             UiCallbackAction::Assign(assign) => {
                 spawn_state_assign_controls(commands, oc_card, state, index, active_ui_path, assign);
@@ -1932,78 +1999,76 @@ fn spawn_profile_write_controls(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn spawn_open_ui_controls(
-    commands: &mut Commands,
-    oc_card: Entity,
-    project: &EditorProject,
+pub(crate) fn build_open_ui_quick_picks(
     index: &AuthoringIndex,
     active_ui_path: &str,
-    target: &ValueExpr,
-    props: Option<&ValueExpr>,
+    current_props: &ValueExpr,
     coerce_unit: bool,
-) {
+) -> Vec<QuickPickItem> {
     let mut items: Vec<QuickPickItem> = Vec::new();
-    for screen in index.ui_screens.values() {
+    for screen in index.ui_screens.values().filter(|s| s.is_modal()) {
         let mod_ref = EditorProject::format_relative_script_target(active_ui_path, &screen.path);
         if mod_ref.is_empty() {
             continue;
         }
         let selector = format!("{mod_ref}.{}", screen.name);
+        let props = if screen.modal_props_is_unit() {
+            ValueExpr::unit()
+        } else if !current_props.is_unit() {
+            current_props.clone()
+        } else {
+            default_props_for_modal_type(screen.modal_props_type.as_deref())
+        };
         let act = build_ui_invoke_action(
             Operation::Ui(UiCommand::Open {
                 target: ValueExpr::ModuleRef(selector.clone()),
-                props: props.cloned(),
+                props,
             }),
             coerce_unit,
         );
-        let badge = screen.roles.first().map(|r| format!(".{r}"));
+        let badge = screen.roles.first().map(|r| format!("roles.{r}"));
         items.push(QuickPickItem {
             value: render_ui_callback_action(&act),
             label: selector,
             badge,
         });
     }
-    if items.is_empty() {
-        for p in project.documents.keys().filter(|p| project.is_ui_script(p)) {
-            let mod_ref = EditorProject::format_relative_script_target(active_ui_path, p);
-            let fn_name = project
-                .documents
-                .get(p)
-                .and_then(|d| d.ui_export_fns.first().cloned())
-                .unwrap_or_else(|| "view".to_string());
-            let selector = format!("{mod_ref}.{fn_name}");
-            let act = build_ui_invoke_action(
-                Operation::Ui(UiCommand::Open {
-                    target: ValueExpr::ModuleRef(selector.clone()),
-                    props: props.cloned(),
-                }),
-                coerce_unit,
-            );
-            items.push(QuickPickItem {
-                value: render_ui_callback_action(&act),
-                label: selector,
-                badge: None,
-            });
-        }
-    }
     for role in ["settings", "save", "load", "history", "menu"] {
+        let role_expr = format!("roles.{role}");
         let act = build_ui_invoke_action(
-            Operation::Ui(UiCommand::Open {
-                target: ValueExpr::Literal(LiteralValue::EnumSymbol(role.into())),
-                props: props.cloned(),
+            Operation::Ui(UiCommand::OpenRole {
+                role: ValueExpr::RawExpr(role_expr.clone()),
+                props: ValueExpr::unit(),
             }),
             coerce_unit,
         );
         items.push(QuickPickItem {
             value: render_ui_callback_action(&act),
-            label: format!(".{role}"),
+            label: role_expr,
             badge: Some("role".into()),
         });
     }
+    items
+}
+
+fn spawn_open_ui_controls(
+    commands: &mut Commands,
+    oc_card: Entity,
+    index: &AuthoringIndex,
+    active_ui_path: &str,
+    cmd: &UiCommand,
+    coerce_unit: bool,
+) {
+    let (target_label, props) = match cmd {
+        UiCommand::Open { target, props } => (target.to_hks(), props),
+        UiCommand::OpenRole { role, props } => (role.to_hks(), props),
+        UiCommand::SetRole { screen, .. } => (screen.to_hks(), &ValueExpr::unit()),
+    };
+    let items = build_open_ui_quick_picks(index, active_ui_path, props, coerce_unit);
     spawn_quick_expr_group(commands, oc_card, items);
 
-    let props_seed = props.map_or(String::new(), ValueExpr::to_hks);
-    let props_lbl = format!("Props for {} (optional)", target.to_hks());
+    let props_seed = props.to_hks();
+    let props_lbl = format!("Props for {target_label}");
     let props_row = spawn_single_field_row(
         commands,
         &props_lbl,
@@ -2013,16 +2078,56 @@ fn spawn_open_ui_controls(
     commands.entity(oc_card).add_child(props_row);
 }
 
+pub(crate) fn build_close_modal_quick_picks(
+    active_entry: Option<&crate::model::ui_document::UiEntryPointDecl>,
+) -> Vec<QuickPickItem> {
+    let Some(entry) = active_entry else {
+        return Vec::new();
+    };
+    let Some(ret_raw) = entry.close_return_type.as_deref().map(str::trim) else {
+        return Vec::new();
+    };
+    let mp = entry
+        .modal_context_param_name()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("modal");
+
+    let pairs: Vec<(String, String)> = match ret_raw {
+        "Unit" | "()" => vec![(format!("{mp}.close(())"), format!("{mp}.close(())"))],
+        "Bool" => vec![
+            ("true".into(), format!("{mp}.close(true)")),
+            ("false".into(), format!("{mp}.close(false)")),
+        ],
+        "String" => vec![
+            ("\"newGame\"".into(), format!("{mp}.close(\"newGame\")")),
+            ("\"continue\"".into(), format!("{mp}.close(\"continue\")")),
+            ("\"load\"".into(), format!("{mp}.close(\"load\")")),
+            ("\"settings\"".into(), format!("{mp}.close(\"settings\")")),
+            ("\"extra\"".into(), format!("{mp}.close(\"extra\")")),
+        ],
+        "Int" => vec![
+            ("0".into(), format!("{mp}.close(0)")),
+            ("1".into(), format!("{mp}.close(1)")),
+        ],
+        // Non-Unit custom return type: NEVER suggest invalid Unit `{mp}.close(())`!
+        _ => Vec::new(),
+    };
+    pairs
+        .into_iter()
+        .map(|(lbl, expr)| QuickPickItem {
+            value: expr,
+            label: lbl,
+            badge: None,
+        })
+        .collect()
+}
+
 fn spawn_close_modal_controls(
     commands: &mut Commands,
     oc_card: Entity,
     result: Option<&ValueExpr>,
-    modal_param: Option<&str>,
+    active_entry: Option<&crate::model::ui_document::UiEntryPointDecl>,
 ) {
-    let mp = modal_param
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && *s != "close")
-        .unwrap_or("modal");
     let seed = result.map_or(String::new(), ValueExpr::to_hks);
     let val_row = spawn_single_field_row(
         commands,
@@ -2032,24 +2137,10 @@ fn spawn_close_modal_controls(
     );
     commands.entity(oc_card).add_child(val_row);
 
-    let items: Vec<QuickPickItem> = [
-        (format!("{mp}.close(())"), format!("{mp}.close(())")),
-        ("\"newGame\"".into(), format!("{mp}.close(\"newGame\")")),
-        ("\"continue\"".into(), format!("{mp}.close(\"continue\")")),
-        ("\"load\"".into(), format!("{mp}.close(\"load\")")),
-        ("\"settings\"".into(), format!("{mp}.close(\"settings\")")),
-        ("\"extra\"".into(), format!("{mp}.close(\"extra\")")),
-        ("true".into(), format!("{mp}.close(true)")),
-        ("false".into(), format!("{mp}.close(false)")),
-    ]
-    .into_iter()
-    .map(|(lbl, expr)| QuickPickItem {
-        value: expr,
-        label: lbl,
-        badge: None,
-    })
-    .collect();
-    spawn_quick_expr_group(commands, oc_card, items);
+    let items = build_close_modal_quick_picks(active_entry);
+    if !items.is_empty() {
+        spawn_quick_expr_group(commands, oc_card, items);
+    }
 }
 
 fn spawn_audio_action_controls(

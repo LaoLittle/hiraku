@@ -215,6 +215,14 @@ impl ValueExpr {
         Self::Literal(LiteralValue::String(s.to_string()))
     }
 
+    pub fn unit() -> Self {
+        Self::RawExpr("()".into())
+    }
+
+    pub fn is_unit(&self) -> bool {
+        matches!(self, Self::RawExpr(raw) if raw.trim() == "()")
+    }
+
     pub fn as_str_literal(&self) -> Option<&str> {
         match self {
             Self::Literal(LiteralValue::String(s)) => Some(s),

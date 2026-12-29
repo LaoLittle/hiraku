@@ -1,10 +1,11 @@
 use super::components::{UiCanvasWidgetBox, UiCodeEditorInput, UiDraftField, UiDraftInput};
-use super::state::{UiDragKind, UiEditorState, apply_ui_source_edit};
+use super::state::{UiDragKind, UiEditorState, apply_ui_source_edit, quick_hash};
 use crate::layout::WorkbenchWorkspaceTab;
 use crate::model::EditorProject;
 use crate::model::ui_document::{
-    FlowMainAxis, UiWidgetKind, apply_canvas_move_via_hks_in_entry,
-    apply_canvas_resize_via_hks_in_entry, reorder_widget_to_sibling_index,
+    FlowMainAxis, UiWidgetKind, apply_canvas_move_via_hks_in_entry_with_env,
+    apply_canvas_resize_via_hks_in_entry_with_env, parse_ui_document_entry_with_env,
+    reorder_widget_to_sibling_index_with_env,
 };
 use crate::ui::multi_window::{DetachablePanel, PanelWindowQuery};
 use crate::ui::widgets::{FieldSync, should_emit_text_edit};
@@ -130,6 +131,34 @@ pub(super) fn handle_ui_canvas_drag(
         return;
     };
 
+    // R2-P0-1: Validate document path, source generation, source hash, and active entry BEFORE
+    // continuing or committing ANY drag gesture so undo/external edits never slice stale spans.
+    let current_doc = project.documents.get(&drag.doc_path);
+    let drag_still_valid = state.active_doc.as_deref() == Some(drag.doc_path.as_str())
+        && current_doc.is_some_and(|d| {
+            d.source_generation == drag.source_generation
+                && quick_hash(&d.source) == drag.source_hash
+        })
+        && (state.active_entry.is_none()
+            || drag.entry_name.is_none()
+            || state.active_entry == drag.entry_name);
+    if !drag_still_valid {
+        state.drag = None;
+        if let Some(active_path) = state.active_doc.clone()
+            && let Some(doc_src) = project.documents.get(&active_path).map(|d| d.source.clone())
+        {
+            let env = state.build_preview_environment(&project, &doc_src);
+            state.model = parse_ui_document_entry_with_env(
+                &doc_src,
+                &env,
+                state.active_entry.as_deref(),
+            );
+            state.last_doc_source_hash = quick_hash(&doc_src);
+        }
+        state.canvas_dirty = true;
+        return;
+    }
+
     let scale = state.canvas_scale.max(0.05);
     if mouse.pressed(MouseButton::Left) {
         if moved && let Some(cursor) = panel_win.cursor(DetachablePanel::UiEditor) {
@@ -172,28 +201,33 @@ pub(super) fn handle_ui_canvas_drag(
     state.drag = None;
     let entry_name = drag
         .entry_name
-        .as_deref()
-        .or(state.active_entry.as_deref());
+        .clone()
+        .or_else(|| state.active_entry.clone());
     let expected_identity = Some((drag.callee_name.as_str(), &drag.invocation_span));
 
     if drag.current_rect != drag.start_rect
-        && let Some(path) = state.active_doc.clone()
-        && let Some(source) = project.documents.get(&path).map(|d| d.source.clone())
+        && let Some(doc) = project.documents.get(&drag.doc_path)
+        && doc.source_generation == drag.source_generation
+        && quick_hash(&doc.source) == drag.source_hash
     {
+        let path = drag.doc_path.clone();
+        let source = doc.source.clone();
+        let env = state.build_preview_environment(&project, &source);
         match drag.kind {
             UiDragKind::Move if drag.is_flow_child => {
                 // Flow children ONLY reorder among siblings — never silently converted to `.position`.
-                // Evaluate target slot against the immutable pre-drag layout snapshot (P1-14).
+                // Evaluate target slot against the immutable pre-drag layout snapshot (P1-14) and
+                // verify source+destination identities on the authoritative parse (R2-P0-1).
                 if let Some(target_idx) = compute_flow_drop_sibling_index(
                     &drag.layout_snapshot,
                     drag.widget_id,
                     drag.current_rect,
-                ) && let Some((updated, new_id)) = reorder_widget_to_sibling_index(
+                ) && let Some((updated, new_id)) = reorder_widget_to_sibling_index_with_env(
                     &source,
                     &drag.layout_snapshot,
                     drag.widget_id,
                     target_idx,
-                    project.canvas_size,
+                    &env,
                 ) && updated != source
                 {
                     state.selected_widget = Some(new_id);
@@ -205,13 +239,13 @@ pub(super) fn handle_ui_canvas_drag(
                 }
             }
             UiDragKind::Move => {
-                if let Ok(updated) = apply_canvas_move_via_hks_in_entry(
+                if let Ok(updated) = apply_canvas_move_via_hks_in_entry_with_env(
                     &source,
                     &path,
-                    entry_name,
+                    entry_name.as_deref(),
                     drag.widget_id,
                     expected_identity,
-                    project.canvas_size,
+                    &env,
                     drag.current_rect[0],
                     drag.current_rect[1],
                 ) && updated != source
@@ -225,13 +259,13 @@ pub(super) fn handle_ui_canvas_drag(
             UiDragKind::Resize => {
                 let changed_w = (drag.current_rect[2] - drag.start_rect[2]).abs() >= 0.5;
                 let changed_h = (drag.current_rect[3] - drag.start_rect[3]).abs() >= 0.5;
-                if let Ok(updated) = apply_canvas_resize_via_hks_in_entry(
+                if let Ok(updated) = apply_canvas_resize_via_hks_in_entry_with_env(
                     &source,
                     &path,
-                    entry_name,
+                    entry_name.as_deref(),
                     drag.widget_id,
                     expected_identity,
-                    project.canvas_size,
+                    &env,
                     changed_w.then_some(drag.current_rect[2]),
                     changed_h.then_some(drag.current_rect[3]),
                 ) && updated != source

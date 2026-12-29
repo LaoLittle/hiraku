@@ -32,9 +32,11 @@ pub use super::ui_preview_layout::{
     AxisPropertyOwner, EffectivePropertyOwners, FlowMainAxis, PositionPropertyOwner,
     SizeAxisOwnerKind, UiAbsolutePositionSpec, UiAlign, UiAnchor, UiJustify, UiNodeLayoutSpec,
     UiPaddingSpec, UiPreviewEnvironment, UiScrollAxis, apply_canvas_move_via_hks,
-    apply_canvas_move_via_hks_in_entry, apply_canvas_resize_via_hks,
-    apply_canvas_resize_via_hks_in_entry, convert_widget_to_absolute_placement,
-    convert_widget_to_absolute_placement_in_entry, solve_ui_preview_layout,
+    apply_canvas_move_via_hks_in_entry, apply_canvas_move_via_hks_in_entry_with_env,
+    apply_canvas_resize_via_hks, apply_canvas_resize_via_hks_in_entry,
+    apply_canvas_resize_via_hks_in_entry_with_env, convert_widget_to_absolute_placement,
+    convert_widget_to_absolute_placement_in_entry,
+    convert_widget_to_absolute_placement_in_entry_with_env, solve_ui_preview_layout,
     solve_ui_preview_layout_with_env, weighted_main_axis,
 };
 
@@ -507,6 +509,12 @@ pub fn hash_ui_document_schema_surface(source: &str, outline: &UiModuleOutline) 
             p.name.hash(&mut hasher);
             p.ty_raw.hash(&mut hasher);
         }
+        for cp in &entry.context_params {
+            cp.name.hash(&mut hasher);
+            cp.ty_raw.hash(&mut hasher);
+        }
+        entry.modal_param_name.hash(&mut hasher);
+        entry.modal_props_type.hash(&mut hasher);
         entry.close_return_type.hash(&mut hasher);
     }
     for helper in &outline.helpers {
@@ -1295,6 +1303,16 @@ pub struct UiStateVarDecl {
 pub struct UiParamDecl {
     pub name: String,
     pub ty_raw: Option<String>,
+    pub ty_span: Option<Range<usize>>,
+    pub has_default_or_attrs: bool,
+    pub span: Range<usize>,
+}
+
+#[derive(Clone, Debug)]
+pub struct UiRecordFieldDecl {
+    pub name: String,
+    pub ty_raw: String,
+    pub ty_span: Range<usize>,
     pub span: Range<usize>,
 }
 
@@ -1304,6 +1322,8 @@ pub struct UiHelperFnDecl {
     pub name: String,
     pub params: Vec<UiParamDecl>,
     pub return_type_raw: Option<String>,
+    /// Byte offset where `global fn` / `fn` begins (after any leading attributes).
+    pub decl_start: usize,
     pub span: Range<usize>,
     pub body_span: Range<usize>,
 }
@@ -1312,16 +1332,44 @@ pub struct UiHelperFnDecl {
 pub struct UiEntryPointDecl {
     pub name: String,
     pub params: Vec<UiParamDecl>,
-    /// Name of the single `Modal<P, R>` parameter when this entry is a modal (e.g. `"modal"`).
+    /// Context parameters declared via `@:context(...)` on this entry.
+    pub context_params: Vec<UiParamDecl>,
+    /// Name of the `Modal<P, R>` context (or legacy parameter) when this entry is a modal (e.g. `"modal"`, `"close"`).
     pub modal_param_name: Option<String>,
     /// Raw props type `P` from `Modal<P, R>` when this entry is a modal (e.g. `"Unit"`, `"String"`, `".{ page: Int }"`).
     pub modal_props_type: Option<String>,
+    /// Exact AST byte span of `P` inside `Modal<P, R>` (if present).
+    pub modal_props_span: Option<Range<usize>>,
+    /// Parsed AST fields when `P` inside `Modal<P, R>` is a record type `.{ ... }`.
+    pub modal_props_record_fields: Option<Vec<UiRecordFieldDecl>>,
     /// `None` = non-modal; `Some("Unit")` = `Modal<P, Unit>`; `Some(R)` = `Modal<P, R>`.
     pub close_return_type: Option<String>,
-    /// Byte span strictly inside `(...)` of the entry parameter list.
+    /// Exact AST byte span of `R` inside `Modal<P, R>` (if present).
+    pub modal_return_span: Option<Range<usize>>,
+    /// Byte span of the `@:context(...)` attribute containing the modal context parameter (if present).
+    pub modal_context_attr_span: Option<Range<usize>>,
+    /// Byte span of the `modal: Modal<P, R>` parameter inside `@:context(...)` (if present).
+    pub modal_context_param_span: Option<Range<usize>>,
+    /// Number of sibling non-modal parameters inside the same `@:context(...)` attribute.
+    pub modal_context_sibling_count: usize,
+    /// Byte span of a legacy regular modal/close-callback parameter (identified by type, never name).
+    pub legacy_modal_param_span: Option<Range<usize>>,
+    /// Byte span strictly inside `(...)` of the entry regular parameter list.
     pub params_span: Range<usize>,
+    /// Byte offset where `global fn` / `fn` begins (insertion anchor for `@:context(...)`).
+    pub decl_start: usize,
     pub span: Range<usize>,
     pub body_span: Range<usize>,
+}
+
+impl UiEntryPointDecl {
+    /// Returns the declared modal context identifier (preserving any legal name such as `"close"`
+    /// or `"modal"`) when this entry uses a first-class `@:context(...: Modal<P, R>)` parameter.
+    pub fn modal_context_param_name(&self) -> Option<&str> {
+        self.modal_context_param_span
+            .as_ref()
+            .and_then(|_| self.modal_param_name.as_deref())
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1623,8 +1671,10 @@ fn extract_module_outline(source: &str, statements: &[Stmt]) -> UiModuleOutline 
                 });
             }
             Stmt::Function {
+                attributes,
                 exported,
                 name,
+                context_parameters,
                 parameters,
                 return_type,
                 body,
@@ -1639,18 +1689,44 @@ fn extract_module_outline(source: &str, statements: &[Stmt]) -> UiModuleOutline 
                             .ty
                             .as_ref()
                             .map(|t| slice_span(source, t.span).trim().to_string()),
+                        ty_span: p.ty.as_ref().map(|t| t.span.range()),
+                        has_default_or_attrs: p.default.is_some() || !p.attributes.is_empty(),
+                        span: p.span.range(),
+                    })
+                    .collect();
+                let context_params: Vec<UiParamDecl> = context_parameters
+                    .iter()
+                    .map(|p| UiParamDecl {
+                        name: p.name.clone(),
+                        ty_raw: p
+                            .ty
+                            .as_ref()
+                            .map(|t| slice_span(source, t.span).trim().to_string()),
+                        ty_span: p.ty.as_ref().map(|t| t.span.range()),
+                        has_default_or_attrs: p.default.is_some() || !p.attributes.is_empty(),
                         span: p.span.range(),
                     })
                     .collect();
 
                 if *exported && return_type.as_ref().is_some_and(hiraku_ui::is_ui_node_type) {
-                    let modal_param = parameters.iter().find(|p| {
-                        p.name == "modal"
-                            || p.name == "close"
-                            || p.ty.as_ref().is_some_and(|t| {
-                                matches!(&t.kind, TypeExprKind::Applied { name, .. } if name == "Modal")
+                    let is_modal_ty = |p: &hiraku_script::FunctionParameter| {
+                        p.ty.as_ref().is_some_and(|t| {
+                            matches!(&t.kind, TypeExprKind::Applied { name, .. } if name == "Modal")
+                        })
+                    };
+                    let ctx_modal_param = context_parameters.iter().find(|p| is_modal_ty(p));
+                    // Identify legacy regular modal/close-callback parameters strictly by their
+                    // modal/callable type — NEVER by parameter name (`close` / `modal`).
+                    let legacy_modal_param = if ctx_modal_param.is_none() {
+                        parameters.iter().find(|p| {
+                            p.ty.as_ref().is_some_and(|t| {
+                                extract_modal_props_and_return_type(source, t).is_some()
                             })
-                    });
+                        })
+                    } else {
+                        None
+                    };
+                    let modal_param = ctx_modal_param.or(legacy_modal_param);
                     let modal_parts = modal_param
                         .and_then(|p| p.ty.as_ref())
                         .and_then(|t| extract_modal_props_and_return_type(source, t));
@@ -1659,18 +1735,86 @@ fn extract_module_outline(source: &str, statements: &[Stmt]) -> UiModuleOutline 
                         .and_then(|_| modal_param.map(|p| p.name.clone()));
                     let modal_props_type = modal_parts.as_ref().map(|(p, _)| p.clone());
                     let close_return_type = modal_parts.map(|(_, r)| r);
+                    let (modal_props_span, modal_return_span, modal_props_record_fields) =
+                        if let Some(TypeExpr {
+                            kind: TypeExprKind::Applied { name, arguments },
+                            ..
+                        }) = modal_param.and_then(|p| p.ty.as_ref())
+                            && name == "Modal"
+                            && arguments.len() >= 2
+                        {
+                            let rec_fields = match &arguments[0].kind {
+                                TypeExprKind::Record(fields) => Some(
+                                    fields
+                                        .iter()
+                                        .map(|f| UiRecordFieldDecl {
+                                            name: f.name.clone(),
+                                            ty_raw: slice_span(source, f.ty.span)
+                                                .trim()
+                                                .to_string(),
+                                            ty_span: f.ty.span.range(),
+                                            span: f.span.range(),
+                                        })
+                                        .collect(),
+                                ),
+                                _ => None,
+                            };
+                            (
+                                Some(arguments[0].span.range()),
+                                Some(arguments[1].span.range()),
+                                rec_fields,
+                            )
+                        } else {
+                            (None, None, None)
+                        };
+                    let (
+                        modal_context_attr_span,
+                        modal_context_param_span,
+                        modal_context_sibling_count,
+                    ) = if let Some(cp) = ctx_modal_param.filter(|_| close_return_type.is_some()) {
+                        let owning_attr = attributes.iter().find(|attr| {
+                            attr.name == "context"
+                                && attr.parameters.iter().any(|ap| ap.span == cp.span)
+                        });
+                        (
+                            owning_attr.map(|a| a.span.range()),
+                            Some(cp.span.range()),
+                            owning_attr.map_or(0, |a| a.parameters.len().saturating_sub(1)),
+                        )
+                    } else {
+                        (None, None, 0)
+                    };
+                    let legacy_modal_param_span =
+                        legacy_modal_param.map(|p| p.span.range());
                     let params_span = find_fn_params_span(source, *span, body.span);
+                    let decl_start = expand_decl_span_start(source, span.range()).start;
+                    let full_start = attributes
+                        .first()
+                        .map_or(decl_start, |a| a.span.start.min(decl_start));
                     outline.entries.push(UiEntryPointDecl {
                         name: name.clone(),
                         params,
+                        context_params,
                         modal_param_name,
                         modal_props_type,
+                        modal_props_span,
+                        modal_props_record_fields,
                         close_return_type,
+                        modal_return_span,
+                        modal_context_attr_span,
+                        modal_context_param_span,
+                        modal_context_sibling_count,
+                        legacy_modal_param_span,
                         params_span,
-                        span: span.range(),
+                        decl_start,
+                        span: full_start..span.end,
                         body_span: body.span.range(),
                     });
                 } else {
+                    let decl_start = expand_decl_span_start(source, span.range()).start;
+                    let full_start = attributes
+                        .first()
+                        .map_or(decl_start, |a| a.span.start.min(decl_start));
                     outline.helpers.push(UiHelperFnDecl {
                         exported: *exported,
                         name: name.clone(),
@@ -1678,7 +1822,8 @@ fn extract_module_outline(source: &str, statements: &[Stmt]) -> UiModuleOutline 
                         return_type_raw: return_type
                             .as_ref()
                             .map(|t| slice_span(source, t.span).trim().to_string()),
-                        span: span.range(),
+                        decl_start,
+                        span: full_start..span.end,
                         body_span: body.span.range(),
                     });
                 }
@@ -2208,6 +2353,7 @@ impl<'a> ParseCtx<'a> {
                     }
                 }
                 "weight" if !m.args.is_empty() => {
+                    layout.has_weight_modifier = true;
                     if let Some(w) = eval_f32(&m.args[0].value)
                         && w > 0.0
                     {
@@ -3001,71 +3147,121 @@ pub fn remove_widget_modifier_at(source: &str, modifier: &UiModifier) -> String 
 // Lossless Module Outline Editors (Screen Params, Close Callback, Imports, State Vars, Helpers)
 // ---------------------------------------------------------------------------
 
-fn format_param_list(params: &[(String, Option<String>)]) -> String {
-    params
-        .iter()
-        .map(|(name, ty)| match ty {
-            Some(t) if !t.trim().is_empty() => format!("{name}: {}", t.trim()),
-            _ => name.clone(),
-        })
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
-/// Parses a `.{ a: Int, b: String }` record type into `(field_name, field_type)` pairs while
-/// respecting nested `<...>`, `(...)`, `{...}`, `[...]` delimiters.
-pub fn parse_modal_record_props_fields(raw_props_type: &str) -> Option<Vec<(String, String)>> {
-    let trimmed = raw_props_type.trim();
-    let inner = trimmed
-        .strip_prefix(".{")
-        .and_then(|s| s.strip_suffix('}'))?
-        .trim();
-    if inner.is_empty() {
-        return Some(Vec::new());
+/// Collects distinct string-literal texture IDs referenced by `image("...")` / `art("...")`
+/// calls in `source` so the live UI preview solver can query real intrinsic image dimensions.
+pub fn collect_ui_image_texture_ids(source: &str) -> Vec<String> {
+    let Ok(program) = hiraku_script::parse_program(source) else {
+        return Vec::new();
+    };
+    let mut ids = Vec::new();
+    fn visit_block(block: &Block, ids: &mut Vec<String>) {
+        for stmt in &block.statements {
+            visit_stmt(stmt, ids);
+        }
     }
-    let mut parts = Vec::new();
-    let mut depth_angle = 0i32;
-    let mut depth_paren = 0i32;
-    let mut depth_brace = 0i32;
-    let mut depth_bracket = 0i32;
-    let mut start = 0usize;
-    for (idx, ch) in inner.char_indices() {
-        match ch {
-            '<' => depth_angle += 1,
-            '>' => depth_angle -= 1,
-            '(' => depth_paren += 1,
-            ')' => depth_paren -= 1,
-            '{' => depth_brace += 1,
-            '}' => depth_brace -= 1,
-            '[' => depth_bracket += 1,
-            ']' => depth_bracket -= 1,
-            ',' if depth_angle == 0
-                && depth_paren == 0
-                && depth_brace == 0
-                && depth_bracket == 0 =>
-            {
-                parts.push(inner[start..idx].trim());
-                start = idx + 1;
+    fn visit_stmt(stmt: &Stmt, ids: &mut Vec<String>) {
+        match stmt {
+            Stmt::Function { body, .. } => visit_block(body, ids),
+            Stmt::Expr(e)
+            | Stmt::Let { value: e, .. }
+            | Stmt::LetTuple { value: e, .. }
+            | Stmt::LetDestructure { value: e, .. } => visit_expr(e, ids),
+            Stmt::Global { value: Some(e), .. } | Stmt::Return { value: Some(e), .. } => {
+                visit_expr(e, ids)
+            }
+            Stmt::Assign { target, value, .. } => {
+                visit_expr(target, ids);
+                visit_expr(value, ids);
+            }
+            Stmt::While { condition, body, .. } => {
+                visit_expr(condition, ids);
+                visit_block(body, ids);
             }
             _ => {}
         }
     }
-    let tail = inner[start..].trim();
-    if !tail.is_empty() {
-        parts.push(tail);
-    }
-
-    let mut fields = Vec::with_capacity(parts.len());
-    for part in parts {
-        let (k, v) = part.split_once(':')?;
-        let k = k.trim();
-        let v = v.trim();
-        if k.is_empty() || v.is_empty() {
-            return None;
+    fn visit_expr(expr: &Expr, ids: &mut Vec<String>) {
+        match &expr.kind {
+            ExprKind::Call {
+                callee,
+                arguments,
+                trailing_block,
+                ..
+            } => {
+                if let ExprKind::Ident(name) = &callee.kind
+                    && matches!(name.as_str(), "image" | "art")
+                    && let Some(arg0) = arguments.first()
+                    && let Some(lit) = extract_string_literal(&arg0.value)
+                    && !lit.is_empty()
+                    && !ids.contains(&lit)
+                {
+                    ids.push(lit);
+                }
+                visit_expr(callee, ids);
+                for arg in arguments {
+                    visit_expr(&arg.value, ids);
+                }
+                if let Some(b) = trailing_block {
+                    visit_block(b, ids);
+                }
+            }
+            ExprKind::Block(b) | ExprKind::Lambda { body: b, .. } => visit_block(b, ids),
+            ExprKind::If {
+                condition,
+                then_block,
+                else_block,
+            } => {
+                visit_expr(condition, ids);
+                visit_block(then_block, ids);
+                if let Some(eb) = else_block {
+                    visit_block(eb, ids);
+                }
+            }
+            ExprKind::When { value, arms } => {
+                visit_expr(value, ids);
+                for arm in arms {
+                    visit_block(&arm.body, ids);
+                }
+            }
+            ExprKind::Member { object, .. }
+            | ExprKind::SafeMember { object, .. }
+            | ExprKind::TupleIndex { object, .. } => visit_expr(object, ids),
+            _ => {}
         }
-        fields.push((k.to_string(), v.to_string()));
     }
-    Some(fields)
+    for stmt in &program.statements {
+        visit_stmt(stmt, &mut ids);
+    }
+    ids
+}
+
+/// Parses a `.{ a: Int, b: String }` record type into `(field_name, field_type)` pairs using
+/// the real HKS parser so comments, defaults, attributes, and nested record/generic types are
+/// handled accurately without naive string splitting.
+pub fn parse_modal_record_props_fields(raw_props_type: &str) -> Option<Vec<(String, String)>> {
+    let trimmed = raw_props_type.trim();
+    if !trimmed.starts_with(".{") {
+        return None;
+    }
+    let probe = format!("type __ModalPropsProbe = {trimmed}\n");
+    let program = hiraku_script::parse_program(&probe).ok()?;
+    let Stmt::TypeAlias { ty, .. } = program.statements.first()? else {
+        return None;
+    };
+    let TypeExprKind::Record(fields) = &ty.kind else {
+        return None;
+    };
+    Some(
+        fields
+            .iter()
+            .map(|f| {
+                (
+                    f.name.clone(),
+                    slice_span(&probe, f.ty.span).trim().to_string(),
+                )
+            })
+            .collect(),
+    )
 }
 
 fn format_modal_record_props(fields: &[(String, String)]) -> String {
@@ -3080,11 +3276,213 @@ fn format_modal_record_props(fields: &[(String, String)]) -> String {
     format!(".{{ {joined} }}")
 }
 
+/// Computes a deletion range for one comma-separated item inside `container_span` (such as a
+/// parameter in `(...)`, a context parameter in `@:context(...)`, or a field in `.{ ... }`),
+/// removing the associated separator comma without eating sibling comments.
+fn remove_comma_separated_item(
+    source: &str,
+    container_span: &Range<usize>,
+    item_span: &Range<usize>,
+) -> Range<usize> {
+    let c_start = container_span.start.min(source.len());
+    let c_end = container_span.end.min(source.len());
+    let i_start = item_span.start.min(source.len());
+    let i_end = item_span.end.min(source.len());
+
+    let after = &source[i_end..c_end];
+    let ws_before_comma = after.len() - after.trim_start_matches([' ', '\t', '\r', '\n']).len();
+    if after[ws_before_comma..].starts_with(',') {
+        let after_comma = &after[ws_before_comma + 1..];
+        let ws_after_comma = after_comma.len()
+            - after_comma
+                .trim_start_matches([' ', '\t', '\r', '\n'])
+                .len();
+        return i_start..(i_end + ws_before_comma + 1 + ws_after_comma);
+    }
+
+    let before = &source[c_start..i_start];
+    let trimmed_before = before.trim_end_matches([' ', '\t', '\r', '\n']);
+    if let Some(without_comma) = trimmed_before.strip_suffix(',') {
+        return (c_start + without_comma.len())..i_end;
+    }
+
+    i_start..i_end
+}
+
+fn block_references_any_ident(block: &Block, names: &[&str]) -> bool {
+    block
+        .statements
+        .iter()
+        .any(|s| stmt_references_any_ident(s, names))
+}
+
+fn stmt_references_any_ident(stmt: &Stmt, names: &[&str]) -> bool {
+    match stmt {
+        Stmt::Expr(e) => expr_references_any_ident(e, names),
+        Stmt::Return { value, .. } => value
+            .as_ref()
+            .is_some_and(|e| expr_references_any_ident(e, names)),
+        Stmt::Let { value, .. }
+        | Stmt::LetTuple { value, .. }
+        | Stmt::LetDestructure { value, .. } => expr_references_any_ident(value, names),
+        Stmt::Global { value, .. } => value
+            .as_ref()
+            .is_some_and(|e| expr_references_any_ident(e, names)),
+        Stmt::Assign { target, value, .. } => {
+            expr_references_any_ident(target, names) || expr_references_any_ident(value, names)
+        }
+        Stmt::While { condition, body, .. } => {
+            expr_references_any_ident(condition, names) || block_references_any_ident(body, names)
+        }
+        Stmt::Function { body, .. } => block_references_any_ident(body, names),
+        _ => false,
+    }
+}
+
+fn expr_references_any_ident(expr: &Expr, names: &[&str]) -> bool {
+    match &expr.kind {
+        ExprKind::Ident(id) => names.iter().any(|n| *n == id),
+        ExprKind::String { interpolations, .. } => interpolations
+            .iter()
+            .any(|e| expr_references_any_ident(e, names)),
+        ExprKind::UnaryMinus(e)
+        | ExprKind::Not(e)
+        | ExprKind::NonNull(e)
+        | ExprKind::Cast { value: e, .. }
+        | ExprKind::Member { object: e, .. }
+        | ExprKind::SafeMember { object: e, .. }
+        | ExprKind::TupleIndex { object: e, .. } => expr_references_any_ident(e, names),
+        ExprKind::Binary { left, right, .. }
+        | ExprKind::Elvis {
+            value: left,
+            fallback: right,
+        } => expr_references_any_ident(left, names) || expr_references_any_ident(right, names),
+        ExprKind::Tuple(items) | ExprKind::List(items) => {
+            items.iter().any(|e| expr_references_any_ident(e, names))
+        }
+        ExprKind::StructLiteral(fields) | ExprKind::TypedStructLiteral { fields, .. } => fields
+            .iter()
+            .any(|f| expr_references_any_ident(&f.value, names)),
+        ExprKind::Block(b) | ExprKind::Lambda { body: b, .. } => {
+            block_references_any_ident(b, names)
+        }
+        ExprKind::If {
+            condition,
+            then_block,
+            else_block,
+        } => {
+            expr_references_any_ident(condition, names)
+                || block_references_any_ident(then_block, names)
+                || else_block
+                    .as_ref()
+                    .is_some_and(|b| block_references_any_ident(b, names))
+        }
+        ExprKind::When { value, arms } => {
+            expr_references_any_ident(value, names)
+                || arms
+                    .iter()
+                    .any(|a| block_references_any_ident(&a.body, names))
+        }
+        ExprKind::Call {
+            callee,
+            arguments,
+            trailing_block,
+            ..
+        } => {
+            expr_references_any_ident(callee, names)
+                || arguments
+                    .iter()
+                    .any(|a| expr_references_any_ident(&a.value, names))
+                || trailing_block
+                    .as_ref()
+                    .is_some_and(|b| block_references_any_ident(b, names))
+        }
+        _ => false,
+    }
+}
+
+fn entry_body_references_params(source: &str, body_span: &Range<usize>, params: &[&UiParamDecl]) -> bool {
+    if params.is_empty() {
+        return false;
+    }
+    let Some(body_src) = source.get(body_span.clone()) else {
+        return true;
+    };
+    let probe = format!("fn __body_check() {body_src}\n");
+    let Ok(program) = hiraku_script::parse_program(&probe) else {
+        // Fail closed when body cannot be parsed cleanly.
+        return true;
+    };
+    let names: Vec<&str> = params.iter().map(|p| p.name.as_str()).collect();
+    match program.statements.first() {
+        Some(Stmt::Function { body, .. }) => block_references_any_ident(body, &names),
+        _ => true,
+    }
+}
+
+fn remove_modal_from_context_attr(
+    source: &str,
+    attr_span: &Range<usize>,
+    param_span: &Range<usize>,
+    sibling_count: usize,
+) -> Range<usize> {
+    if sibling_count == 0 {
+        let start = attr_span.start.min(source.len());
+        let end = attr_span.end.min(source.len());
+        let line_start = source[..start].rfind('\n').map(|i| i + 1).unwrap_or(0);
+        let line_end_no_nl = source[end..]
+            .find('\n')
+            .map(|i| end + i)
+            .unwrap_or(source.len());
+        if source[line_start..start].trim().is_empty()
+            && source[end..line_end_no_nl].trim().is_empty()
+        {
+            let line_end = if line_end_no_nl < source.len() {
+                line_end_no_nl + 1
+            } else {
+                line_end_no_nl
+            };
+            return line_start..line_end;
+        }
+        let mut inline_end = end;
+        for ch in source[end..].chars() {
+            if ch == ' ' || ch == '\t' {
+                inline_end += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        return start..inline_end;
+    }
+
+    remove_comma_separated_item(source, attr_span, param_span)
+}
+
+fn insert_context_modal_attr(
+    source: &str,
+    decl_start: usize,
+    formatted_modal: &str,
+) -> (Range<usize>, String) {
+    let pos = decl_start.min(source.len());
+    let line_start = source[..pos].rfind('\n').map(|i| i + 1).unwrap_or(0);
+    let prefix = &source[line_start..pos];
+    let indent = if prefix.chars().all(|c| c == ' ' || c == '\t') {
+        prefix
+    } else {
+        ""
+    };
+    (
+        pos..pos,
+        format!("@:context({formatted_modal})\n{indent}"),
+    )
+}
+
 /// Add or update a typed parameter on an exported UI entry point (e.g. `page: Int`).
 ///
-/// For 0.5.0 modal components (`modal: Modal<P, R>`), this NEVER emits an invalid 2-parameter
-/// signature — it edits the `P` type argument inside the single `Modal<P, R>` parameter using
-/// record syntax `.{ field: Type, ... }`.
+/// For modal components (`@:context(modal: Modal<P, R>) global fn view() -> UiNode`), this NEVER
+/// emits an invalid regular parameter — it patches `P` inside `@:context(<name>: Modal<P, R>)`
+/// using exact AST spans so the declared modal identifier (including `close`), sibling contexts,
+/// and comments are preserved untouched.
 pub fn upsert_entry_param(
     source: &str,
     entry: &UiEntryPointDecl,
@@ -3099,11 +3497,74 @@ pub fn upsert_entry_param(
     let ty_str = if ty.is_empty() { "String" } else { ty };
 
     if let Some(ret_ty) = entry.close_return_type.as_deref() {
-        let modal_name = entry
-            .modal_param_name
-            .as_deref()
-            .filter(|n| *n != "close")
-            .unwrap_or("modal");
+        // Prefer in-place AST span edits inside `Modal<P, R>` when this is a contextual modal so
+        // the declared modal context name (e.g. `close` or `modal`) and any comments survive!
+        if entry.modal_context_param_span.is_some()
+            && let Some(p_span) = &entry.modal_props_span
+        {
+            if let Some(fields) = &entry.modal_props_record_fields {
+                if let Some(existing) = fields.iter().find(|f| f.name == name) {
+                    return apply_span_replacements(
+                        source,
+                        vec![(existing.ty_span.clone(), ty_str.to_string())],
+                    );
+                }
+                if let Some(last) = fields.last() {
+                    let after_last = source.get(last.span.end..p_span.end).unwrap_or("");
+                    let trimmed_after = after_last.trim_start_matches([' ', '\t', '\r', '\n']);
+                    if let Some(rest_after_comma) = trimmed_after.strip_prefix(',') {
+                        let comma_offset = last.span.end
+                            + (after_last.len() - trimmed_after.len())
+                            + 1;
+                        let sep = if rest_after_comma.starts_with('\n')
+                            || rest_after_comma.starts_with("\r\n")
+                        {
+                            "\n    "
+                        } else {
+                            " "
+                        };
+                        return apply_span_replacements(
+                            source,
+                            vec![(comma_offset..comma_offset, format!("{sep}{name}: {ty_str}"))],
+                        );
+                    }
+                    return apply_span_replacements(
+                        source,
+                        vec![(last.span.end..last.span.end, format!(", {name}: {ty_str}"))],
+                    );
+                }
+                return apply_span_replacements(
+                    source,
+                    vec![(p_span.clone(), format!(".{{ {name}: {ty_str} }}"))],
+                );
+            }
+
+            let existing_p = entry
+                .modal_props_type
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Unit");
+            let next_p = if existing_p == "Unit" || existing_p == "()" {
+                format_modal_record_props(&[(name.to_string(), ty_str.to_string())])
+            } else if name == "props" || name == "value" {
+                ty_str.to_string()
+            } else {
+                format_modal_record_props(&[
+                    ("value".to_string(), existing_p.to_string()),
+                    (name.to_string(), ty_str.to_string()),
+                ])
+            };
+            return apply_span_replacements(source, vec![(p_span.clone(), next_p)]);
+        }
+
+        // Preserve declared context name verbatim when contextual; only default to `"modal"` when
+        // migrating a legacy parameter.
+        let modal_name = if entry.modal_context_param_span.is_some() {
+            entry.modal_param_name.as_deref().unwrap_or("modal")
+        } else {
+            "modal"
+        };
         let existing_p = entry
             .modal_props_type
             .as_deref()
@@ -3130,35 +3591,84 @@ pub fn upsert_entry_param(
         };
 
         let formatted = format!("{modal_name}: Modal<{next_p}, {ret_ty}>");
-        return apply_span_replacements(source, vec![(entry.params_span.clone(), formatted)]);
+        if let Some(cp_span) = &entry.modal_context_param_span {
+            return apply_span_replacements(source, vec![(cp_span.clone(), formatted)]);
+        }
+        // Legacy modal migration: only strip the legacy modal param span (never unrelated params).
+        let mut edits = vec![insert_context_modal_attr(source, entry.decl_start, &formatted)];
+        if let Some(legacy_span) = &entry.legacy_modal_param_span {
+            let del = remove_comma_separated_item(source, &entry.params_span, legacy_span);
+            edits.push((del, String::new()));
+        }
+        return apply_span_replacements(source, edits);
     }
 
-    let ty_opt = (!ty.is_empty()).then(|| ty.to_string());
-    let mut params: Vec<(String, Option<String>)> = entry
-        .params
-        .iter()
-        .map(|p| (p.name.clone(), p.ty_raw.clone()))
-        .collect();
+    // Non-modal entry: patch existing parameter's type span or append after last param AST span.
+    if let Some(existing) = entry.params.iter().find(|p| p.name == name) {
+        if let Some(ty_span) = &existing.ty_span {
+            if !ty.is_empty() {
+                return apply_span_replacements(source, vec![(ty_span.clone(), ty.to_string())]);
+            }
+            return source.to_string();
+        }
+        if !ty.is_empty() {
+            return apply_span_replacements(
+                source,
+                vec![(existing.span.end..existing.span.end, format!(": {ty}"))],
+            );
+        }
+        return source.to_string();
+    }
 
-    if let Some(existing) = params.iter_mut().find(|(n, _)| n == name) {
-        existing.1 = ty_opt;
+    let rendered = if ty.is_empty() {
+        name.to_string()
     } else {
-        params.push((name.to_string(), ty_opt));
+        format!("{name}: {ty}")
+    };
+    if let Some(last) = entry.params.last() {
+        apply_span_replacements(
+            source,
+            vec![(last.span.end..last.span.end, format!(", {rendered}"))],
+        )
+    } else {
+        apply_span_replacements(source, vec![(entry.params_span.clone(), rendered)])
     }
-
-    let formatted = format_param_list(&params);
-    apply_span_replacements(source, vec![(entry.params_span.clone(), formatted)])
 }
 
-/// Remove a parameter (or modal prop field inside `Modal<.{ ... }, R>`) by name from an exported
-/// UI entry point.
+/// Remove a parameter (or modal prop field inside `@:context(<name>: Modal<.{ ... }, R>)`) by name
+/// from an exported UI entry point using exact AST spans.
 pub fn remove_entry_param(source: &str, entry: &UiEntryPointDecl, param_name: &str) -> String {
     if let Some(ret_ty) = entry.close_return_type.as_deref() {
-        let modal_name = entry
-            .modal_param_name
-            .as_deref()
-            .filter(|n| *n != "close")
-            .unwrap_or("modal");
+        if entry.modal_context_param_span.is_some()
+            && let Some(p_span) = &entry.modal_props_span
+        {
+            if let Some(fields) = &entry.modal_props_record_fields {
+                let Some(target) = fields.iter().find(|f| f.name == param_name) else {
+                    return source.to_string();
+                };
+                if fields.len() <= 1 {
+                    return apply_span_replacements(source, vec![(p_span.clone(), "Unit".into())]);
+                }
+                let del = remove_comma_separated_item(source, p_span, &target.span);
+                return apply_span_replacements(source, vec![(del, String::new())]);
+            }
+            let existing_p = entry
+                .modal_props_type
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Unit");
+            if existing_p != "Unit" && existing_p != "()" && param_name == "props" {
+                return apply_span_replacements(source, vec![(p_span.clone(), "Unit".into())]);
+            }
+            return source.to_string();
+        }
+
+        let modal_name = if entry.modal_context_param_span.is_some() {
+            entry.modal_param_name.as_deref().unwrap_or("modal")
+        } else {
+            "modal"
+        };
         let existing_p = entry
             .modal_props_type
             .as_deref()
@@ -3180,48 +3690,71 @@ pub fn remove_entry_param(source: &str, entry: &UiEntryPointDecl, param_name: &s
         };
 
         let formatted = format!("{modal_name}: Modal<{next_p}, {ret_ty}>");
-        return apply_span_replacements(source, vec![(entry.params_span.clone(), formatted)]);
+        if let Some(cp_span) = &entry.modal_context_param_span {
+            return apply_span_replacements(source, vec![(cp_span.clone(), formatted)]);
+        }
+        let mut edits = vec![insert_context_modal_attr(source, entry.decl_start, &formatted)];
+        if let Some(legacy_span) = &entry.legacy_modal_param_span {
+            let del = remove_comma_separated_item(source, &entry.params_span, legacy_span);
+            edits.push((del, String::new()));
+        }
+        return apply_span_replacements(source, edits);
     }
 
-    let params: Vec<(String, Option<String>)> = entry
-        .params
-        .iter()
-        .filter(|p| p.name != param_name)
-        .map(|p| (p.name.clone(), p.ty_raw.clone()))
-        .collect();
-    if params.len() == entry.params.len() {
+    let Some(target) = entry.params.iter().find(|p| p.name == param_name) else {
         return source.to_string();
-    }
-    let formatted = format_param_list(&params);
-    apply_span_replacements(source, vec![(entry.params_span.clone(), formatted)])
+    };
+    let del = remove_comma_separated_item(source, &entry.params_span, &target.span);
+    apply_span_replacements(source, vec![(del, String::new())])
 }
 
-/// Set or remove the 0.5.0 single-parameter `modal: Modal<P, R>` signature on an exported UI entry.
+/// Set or remove the `@:context(<name>: Modal<P, R>)` attribute on an exported UI entry.
 ///
-/// - `None`: non-modal screen (removes `modal` / `close` parameter).
-/// - `Some("")` or `Some("Unit")`: `modal: Modal<P, Unit>` (preserving existing props type `P`).
-/// - `Some(ty)`: `modal: Modal<P, <ty>>` (preserving existing props type `P`, and folding any
-///   pre-existing non-modal parameters into `.{ ... }` so a 2-param modal is never generated).
+/// - `None`: removes `@:context(<name>: Modal<...>)` (or a legacy modal-typed parameter identified
+///   strictly by its AST span — NEVER deleting unrelated ordinary parameters named `modal`/`close`).
+/// - `Some(ty)` on an existing contextual modal: patches ONLY the `R` type argument span, preserving
+///   the declared modal context name (e.g. `close`), props `P` with any comments, and all siblings.
+/// - `Some(ty)` on a non-modal / legacy entry: converts regular parameters into `Modal<.{ ... }, R>`
+///   ONLY when every ordinary parameter is typed, has no default/attributes, and is not referenced
+///   directly in the function body; otherwise refuses destructive silent conversion.
 pub fn set_entry_close_callback(
     source: &str,
     entry: &UiEntryPointDecl,
     close_result_type: Option<&str>,
 ) -> String {
-    let modal_param_name = entry.modal_param_name.as_deref();
-    let non_modal_params: Vec<(String, Option<String>)> = entry
+    let non_modal_params: Vec<&UiParamDecl> = entry
         .params
         .iter()
         .filter(|p| {
-            p.name != "modal"
-                && p.name != "close"
-                && modal_param_name.is_none_or(|mn| p.name != mn)
+            entry
+                .legacy_modal_param_span
+                .as_ref()
+                .is_none_or(|ls| *ls != p.span)
         })
-        .map(|p| (p.name.clone(), p.ty_raw.clone()))
         .collect();
 
     let Some(raw_ty) = close_result_type else {
-        let formatted = format_param_list(&non_modal_params);
-        return apply_span_replacements(source, vec![(entry.params_span.clone(), formatted)]);
+        let mut edits = Vec::new();
+        if let (Some(attr_span), Some(cp_span)) = (
+            &entry.modal_context_attr_span,
+            &entry.modal_context_param_span,
+        ) {
+            let remove_span = remove_modal_from_context_attr(
+                source,
+                attr_span,
+                cp_span,
+                entry.modal_context_sibling_count,
+            );
+            edits.push((remove_span, String::new()));
+        }
+        if let Some(legacy_span) = &entry.legacy_modal_param_span {
+            let del = remove_comma_separated_item(source, &entry.params_span, legacy_span);
+            edits.push((del, String::new()));
+        }
+        if edits.is_empty() {
+            return source.to_string();
+        }
+        return apply_span_replacements(source, edits);
     };
 
     let trimmed = raw_ty.trim();
@@ -3231,31 +3764,67 @@ pub fn set_entry_close_callback(
         trimmed
     };
 
-    let modal_name = entry
-        .modal_param_name
-        .as_deref()
-        .filter(|n| *n != "close")
-        .unwrap_or("modal");
+    // Already a contextual modal: patch ONLY `R` (or `cp_span` preserving the exact context name)
+    // and NEVER touch unrelated ordinary parameters!
+    if let Some(cp_span) = &entry.modal_context_param_span {
+        if let Some(r_span) = &entry.modal_return_span {
+            return apply_span_replacements(source, vec![(r_span.clone(), ret_ty.to_string())]);
+        }
+        let modal_name = entry.modal_param_name.as_deref().unwrap_or("modal");
+        let props_ty = entry
+            .modal_props_type
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Unit");
+        let formatted = format!("{modal_name}: Modal<{props_ty}, {ret_ty}>");
+        return apply_span_replacements(source, vec![(cp_span.clone(), formatted)]);
+    }
 
-    let props_ty = if let Some(existing_p) = entry
+    // Converting a non-modal or legacy-modal entry into `@:context(modal: Modal<P, R>)`:
+    // Refuse to silently discard regular parameters that lack a type annotation, have defaults or
+    // attributes, or are referenced directly by identifier in the function body.
+    if !non_modal_params.is_empty() {
+        let all_convertible = non_modal_params
+            .iter()
+            .all(|p| p.ty_raw.as_deref().is_some_and(|t| !t.trim().is_empty()) && !p.has_default_or_attrs);
+        if !all_convertible || entry_body_references_params(source, &entry.body_span, &non_modal_params) {
+            return source.to_string();
+        }
+    }
+
+    let props_ty = if !non_modal_params.is_empty() {
+        let fields: Vec<(String, String)> = non_modal_params
+            .iter()
+            .map(|p| {
+                (
+                    p.name.clone(),
+                    p.ty_raw
+                        .as_deref()
+                        .unwrap_or("String")
+                        .trim()
+                        .to_string(),
+                )
+            })
+            .collect();
+        format_modal_record_props(&fields)
+    } else if let Some(existing_p) = entry
         .modal_props_type
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
         existing_p.to_string()
-    } else if !non_modal_params.is_empty() {
-        let fields: Vec<(String, String)> = non_modal_params
-            .into_iter()
-            .map(|(n, ty)| (n, ty.unwrap_or_else(|| "String".to_string())))
-            .collect();
-        format_modal_record_props(&fields)
     } else {
         "Unit".to_string()
     };
 
-    let formatted = format!("{modal_name}: Modal<{props_ty}, {ret_ty}>");
-    apply_span_replacements(source, vec![(entry.params_span.clone(), formatted)])
+    let formatted = format!("modal: Modal<{props_ty}, {ret_ty}>");
+    let mut edits = vec![insert_context_modal_attr(source, entry.decl_start, &formatted)];
+    if !entry.params_span.is_empty() {
+        edits.push((entry.params_span.clone(), String::new()));
+    }
+    apply_span_replacements(source, edits)
 }
 
 fn expand_decl_span_start(source: &str, span: Range<usize>) -> Range<usize> {
@@ -3464,7 +4033,8 @@ pub fn add_helper_function(
     out
 }
 
-/// Losslessly update an existing top-level helper function in place.
+/// Losslessly update an existing top-level helper function in place, preserving any leading
+/// `@:...` attributes (such as `@:context(...)`) above `decl_start`.
 pub fn update_helper_function(
     source: &str,
     helper: &UiHelperFnDecl,
@@ -3479,7 +4049,7 @@ pub fn update_helper_function(
         return source.to_string();
     }
     let fn_src = format_helper_fn_decl(exported, fn_name, params, return_type, body);
-    let span = expand_decl_span_start(source, helper.span.clone());
+    let span = helper.decl_start.min(source.len())..helper.span.end.min(source.len());
     apply_span_replacements(
         source,
         vec![(span, fn_src.trim_end_matches('\n').to_string())],
@@ -3818,6 +4388,9 @@ pub fn delete_widget_node(source: &str, node: &UiWidgetNode) -> String {
 fn full_widget_line_range(source: &str, node: &UiWidgetNode) -> Range<usize> {
     let mut start = node.expr_span.start.min(source.len());
     let mut end = node.expr_span.end.min(source.len());
+    if !source.is_char_boundary(start) || !source.is_char_boundary(end) || start > end {
+        return 0..0;
+    }
     let line_start = source[..start].rfind('\n').map(|i| i + 1).unwrap_or(0);
     let line_end = source[end..]
         .find('\n')
@@ -3828,6 +4401,12 @@ fn full_widget_line_range(source: &str, node: &UiWidgetNode) -> Range<usize> {
         end = line_end;
     }
     start..end
+}
+
+fn widget_identity_matches(a: &UiWidgetNode, b: &UiWidgetNode) -> bool {
+    a.callee_name == b.callee_name
+        && a.invocation_span == b.invocation_span
+        && a.expr_span == b.expr_span
 }
 
 /// Reorder a widget relative to its sibling in the same container (e.g. send a background Image
@@ -3841,23 +4420,74 @@ pub fn move_widget_sibling(
     move_up: bool,
     canvas_size: (u32, u32),
 ) -> Option<(String, usize)> {
-    let node = model.node(node_id)?;
-    let parent_id = node.parent_id;
-    let siblings: &[usize] = match parent_id {
+    move_widget_sibling_with_env(
+        source,
+        model,
+        node_id,
+        move_up,
+        &UiPreviewEnvironment::from_canvas(canvas_size),
+    )
+}
+
+/// Environment-aware, span-verified variant of [`move_widget_sibling`].
+pub fn move_widget_sibling_with_env(
+    source: &str,
+    model: &UiDocumentModel,
+    node_id: usize,
+    move_up: bool,
+    env: &UiPreviewEnvironment,
+) -> Option<(String, usize)> {
+    let expected_node = model.node(node_id)?;
+    let parent_id = expected_node.parent_id;
+    let expected_siblings: &[usize] = match parent_id {
         Some(pid) => &model.node(pid)?.children,
         None => &model.root_ids,
     };
-    let pos = siblings.iter().position(|&id| id == node_id)?;
+    let pos = expected_siblings.iter().position(|&id| id == node_id)?;
     let target_pos = if move_up {
         pos.checked_sub(1)?
     } else {
-        (pos + 1 < siblings.len()).then_some(pos + 1)?
+        (pos + 1 < expected_siblings.len()).then_some(pos + 1)?
     };
-    let a = model.node(siblings[pos.min(target_pos)])?;
-    let b = model.node(siblings[pos.max(target_pos)])?;
+    let expected_a = model.node(expected_siblings[pos.min(target_pos)])?;
+    let expected_b = model.node(expected_siblings[pos.max(target_pos)])?;
+
+    // Re-parse authoritative source and verify both swapped siblings' identities and spans before
+    // slicing `source` (R2-P0-1).
+    let fresh = parse_ui_document_entry_with_env(
+        source,
+        env,
+        model.outline.active_entry_name.as_deref(),
+    );
+    if fresh.parse_error.is_some()
+        || fresh.outline.active_entry_name != model.outline.active_entry_name
+    {
+        return None;
+    }
+    let fresh_siblings: &[usize] = match parent_id {
+        Some(pid) => &fresh.node(pid)?.children,
+        None => &fresh.root_ids,
+    };
+    if fresh_siblings.len() != expected_siblings.len() {
+        return None;
+    }
+    let a = fresh.node(*fresh_siblings.get(pos.min(target_pos))?)?;
+    let b = fresh.node(*fresh_siblings.get(pos.max(target_pos))?)?;
+    if !widget_identity_matches(a, expected_a) || !widget_identity_matches(b, expected_b) {
+        return None;
+    }
+
     let ra = full_widget_line_range(source, a);
     let rb = full_widget_line_range(source, b);
-    if ra.end > rb.start {
+    if ra.is_empty()
+        || rb.is_empty()
+        || ra.end > rb.start
+        || rb.end > source.len()
+        || !source.is_char_boundary(ra.start)
+        || !source.is_char_boundary(ra.end)
+        || !source.is_char_boundary(rb.start)
+        || !source.is_char_boundary(rb.end)
+    {
         return None;
     }
     let text_a = source[ra.clone()].to_string();
@@ -3870,9 +4500,9 @@ pub fn move_widget_sibling(
     out.push_str(&source[rb.end..]);
 
     // Re-parse to locate the moved widget's exact new node ID at `target_pos` inside the same parent.
-    let reparsed = parse_ui_document_entry(
+    let reparsed = parse_ui_document_entry_with_env(
         &out,
-        canvas_size,
+        env,
         model.outline.active_entry_name.as_deref(),
     );
     let new_id = match parent_id {
@@ -3894,8 +4524,66 @@ pub fn reorder_widget_to_sibling_index(
     target_pos: usize,
     canvas_size: (u32, u32),
 ) -> Option<(String, usize)> {
+    reorder_widget_to_sibling_index_with_env(
+        source,
+        model,
+        node_id,
+        target_pos,
+        &UiPreviewEnvironment::from_canvas(canvas_size),
+    )
+}
+
+/// Environment-aware, span-verified variant of [`reorder_widget_to_sibling_index`].
+/// Reparses `source` and verifies both source and destination sibling identities against `model`
+/// before performing any source rewrite so stale drag snapshots can NEVER corrupt current source.
+pub fn reorder_widget_to_sibling_index_with_env(
+    source: &str,
+    model: &UiDocumentModel,
+    node_id: usize,
+    target_pos: usize,
+    env: &UiPreviewEnvironment,
+) -> Option<(String, usize)> {
+    let expected_src = model.node(node_id)?;
+    let expected_parent_id = expected_src.parent_id;
+    let expected_siblings: &[usize] = match expected_parent_id {
+        Some(pid) => &model.node(pid)?.children,
+        None => &model.root_ids,
+    };
+    let expected_dst_idx = target_pos.min(expected_siblings.len().saturating_sub(1));
+    let expected_dst = model.node(*expected_siblings.get(expected_dst_idx)?)?;
+
+    // Verify authoritative source matches the pre-drag snapshot for both source and target
+    // siblings before starting any reorder loop (R2-P0-1).
+    let fresh = parse_ui_document_entry_with_env(
+        source,
+        env,
+        model.outline.active_entry_name.as_deref(),
+    );
+    if fresh.parse_error.is_some()
+        || fresh.outline.active_entry_name != model.outline.active_entry_name
+    {
+        return None;
+    }
+    let fresh_src = fresh.node(node_id)?;
+    if !widget_identity_matches(fresh_src, expected_src)
+        || fresh_src.parent_id != expected_parent_id
+    {
+        return None;
+    }
+    let fresh_siblings: &[usize] = match expected_parent_id {
+        Some(pid) => &fresh.node(pid)?.children,
+        None => &fresh.root_ids,
+    };
+    if fresh_siblings.len() != expected_siblings.len() {
+        return None;
+    }
+    let fresh_dst = fresh.node(*fresh_siblings.get(expected_dst_idx)?)?;
+    if !widget_identity_matches(fresh_dst, expected_dst) {
+        return None;
+    }
+
     let mut cur_source = source.to_owned();
-    let mut cur_model = model.clone();
+    let mut cur_model = fresh;
     let mut cur_id = node_id;
 
     loop {
@@ -3911,10 +4599,10 @@ pub fn reorder_widget_to_sibling_index(
         }
         let move_up = clamped_target < cur_pos;
         let (next_src, next_id) =
-            move_widget_sibling(&cur_source, &cur_model, cur_id, move_up, canvas_size)?;
-        cur_model = parse_ui_document_entry(
+            move_widget_sibling_with_env(&cur_source, &cur_model, cur_id, move_up, env)?;
+        cur_model = parse_ui_document_entry_with_env(
             &next_src,
-            canvas_size,
+            env,
             cur_model.outline.active_entry_name.as_deref(),
         );
         cur_source = next_src;
@@ -3937,7 +4625,8 @@ pub fn custom_ui_screen_starter(title: &str, canvas_size: (u32, u32)) -> String 
     let clean_title = title.replace('"', "'");
 
     format!(
-        "global fn view(modal: Modal<Unit, Unit>) -> UiNode {{\n\
+        "@:context(modal: Modal<Unit, Unit>)\n\
+         global fn view() -> UiNode {{\n\
          \x20   box {{\n\
          \x20       column {{\n\
          \x20           text(\"{clean_title}\").fontSize({}).color(1.0, 1.0, 1.0, 1.0)\n\
@@ -4006,7 +4695,8 @@ pub fn ui_screen_template(template: UiScreenTemplate, canvas_size: (u32, u32)) -
             q(24.0),
         ),
         UiScreenTemplate::Title => format!(
-            "global fn view(modal: Modal<Unit, Unit>) -> UiNode {{\n\
+            "@:context(modal: Modal<Unit, Unit>)\n\
+             global fn view() -> UiNode {{\n\
              \x20   box {{\n\
              \x20       text(\"Visual Novel Title\").position({}, {}).fontSize({}).color(1.0, 1.0, 1.0, 1.0)\n\
              \x20       column {{\n\
@@ -4033,7 +4723,8 @@ pub fn ui_screen_template(template: UiScreenTemplate, canvas_size: (u32, u32)) -
             q(20.0),
         ),
         UiScreenTemplate::Menu => format!(
-            "global fn view(modal: Modal<Unit, Unit>) -> UiNode {{\n\
+            "@:context(modal: Modal<Unit, Unit>)\n\
+             global fn view() -> UiNode {{\n\
              \x20   box {{\n\
              \x20       column {{\n\
              \x20           text(\"MENU\").fontSize({}).color(1.0, 1.0, 1.0, 1.0)\n\
@@ -4076,7 +4767,8 @@ pub fn ui_screen_template(template: UiScreenTemplate, canvas_size: (u32, u32)) -
              \x20   }}\n\
              \x20   f\"Slot {{idx}} — Empty\"\n\
              }}\n\n\
-             global fn view(modal: Modal<Unit, Unit>) -> UiNode {{\n\
+             @:context(modal: Modal<Unit, Unit>)\n\
+             global fn view() -> UiNode {{\n\
              \x20   box {{\n\
              \x20       column {{\n\
              \x20           text(\"SAVE DATA\").fontSize({}).color(1.0, 1.0, 1.0, 1.0)\n\
@@ -4119,7 +4811,8 @@ pub fn ui_screen_template(template: UiScreenTemplate, canvas_size: (u32, u32)) -
              \x20   }}\n\
              \x20   f\"Slot {{idx}} — Empty\"\n\
              }}\n\n\
-             global fn view(modal: Modal<Unit, Unit>) -> UiNode {{\n\
+             @:context(modal: Modal<Unit, Unit>)\n\
+             global fn view() -> UiNode {{\n\
              \x20   box {{\n\
              \x20       column {{\n\
              \x20           text(\"LOAD DATA\").fontSize({}).color(1.0, 1.0, 1.0, 1.0)\n\
@@ -4154,7 +4847,8 @@ pub fn ui_screen_template(template: UiScreenTemplate, canvas_size: (u32, u32)) -
             q(24.0),
         ),
         UiScreenTemplate::History => format!(
-            "global fn view(modal: Modal<Unit, Unit>) -> UiNode {{\n\
+            "@:context(modal: Modal<Unit, Unit>)\n\
+             global fn view() -> UiNode {{\n\
              \x20   let entries = history.entries\n\
              \x20   let total = count(entries)\n\
              \x20   var start = total - 20\n\
@@ -4188,7 +4882,8 @@ pub fn ui_screen_template(template: UiScreenTemplate, canvas_size: (u32, u32)) -
             q(20.0),
         ),
         UiScreenTemplate::Settings => format!(
-            "global fn view(modal: Modal<Unit, Unit>) -> UiNode {{\n\
+            "@:context(modal: Modal<Unit, Unit>)\n\
+             global fn view() -> UiNode {{\n\
              \x20   box {{\n\
              \x20       column {{\n\
              \x20           text(\"SETTINGS\").fontSize({}).color(1.0, 1.0, 1.0, 1.0)\n\
@@ -4418,14 +5113,14 @@ pub fn render_ui_callback_action(action: &UiCallbackAction) -> String {
 }
 
 /// Like [`render_ui_callback_action`], using the active entry's actual modal parameter name
-/// (e.g. `modal`, `m`) when rendering [`UiCallbackAction::CloseModal`].
+/// (e.g. `modal`, `close`, `m`) when rendering [`UiCallbackAction::CloseModal`].
 pub fn render_ui_callback_action_for_modal(
     action: &UiCallbackAction,
     modal_param: Option<&str>,
 ) -> String {
     let mp = modal_param
         .map(str::trim)
-        .filter(|s| !s.is_empty() && *s != "close")
+        .filter(|s| !s.is_empty())
         .unwrap_or("modal");
     match action {
         UiCallbackAction::None => "()".into(),
@@ -4848,7 +5543,8 @@ mod tests {
 
     #[test]
     fn recognizes_all_widgets_control_flow_and_insert_kinds() {
-        let base = r#"global fn view(modal: Modal<Unit, Unit>) -> UiNode {
+        let base = r#"@:context(modal: Modal<Unit, Unit>)
+global fn view() -> UiNode {
     box {
         text("Base").position(40, 40).size(300, 56).fontSize(32).color(1, 1, 1, 1)
     }.onBack { modal.close(()) }
@@ -4893,7 +5589,8 @@ mod tests {
         }
 
         // Verify IfBranch, ElseBranch, LoopBlock, Scroll, Grid, Slider, Progress, Checkbox, Spacer
-        let complex = r#"global fn view(modal: Modal<Unit, Unit>) -> UiNode {
+        let complex = r#"@:context(modal: Modal<Unit, Unit>)
+global fn view() -> UiNode {
     var showExtra = true
     box {
         scroll {
@@ -4947,7 +5644,8 @@ mod tests {
     }
 }
 
-global fn secondary(modal: Modal<Unit, Bool>) -> UiNode {
+@:context(modal: Modal<Unit, Bool>)
+global fn secondary() -> UiNode {
     box {
         button { text("Confirm").fontSize(30).color(1, 1, 1, 1) }.position(80, 120).size(240, 64).onClick { modal.close(true) }
     }
@@ -4966,7 +5664,7 @@ global fn secondary(modal: Modal<Unit, Bool>) -> UiNode {
             Some("Bool")
         );
 
-        // Add typed screen parameter, set Modal<Unit, String>, add global var & helper fn
+        // Add typed screen parameter, set `@:context(modal: Modal<Unit, String>)`, add global var & helper fn
         let entry0 = m0.outline.active_entry().unwrap();
         let s1 = set_entry_close_callback(base, entry0, Some("String"));
         let m1 = parse_ui_document(&s1, (1920, 1080));
@@ -4975,10 +5673,11 @@ global fn secondary(modal: Modal<Unit, Bool>) -> UiNode {
 
         let s2 = upsert_entry_param(&s1, entry1, "page", "Int");
         let m2 = parse_ui_document(&s2, (1920, 1080));
-        assert_eq!(m2.outline.active_entry().unwrap().params.len(), 1);
+        assert!(m2.outline.active_entry().unwrap().params.is_empty());
+        assert_eq!(m2.outline.active_entry().unwrap().context_params.len(), 1);
         assert!(
-            s2.contains("global fn view(modal: Modal<.{ page: Int }, String>) -> UiNode"),
-            "modal params must stay single-parameter Modal<P, R>, got:\n{s2}"
+            s2.contains("@:context(modal: Modal<.{ page: Int }, String>)\nglobal fn view() -> UiNode"),
+            "modal params must stay `@:context(modal: Modal<P, R>) global fn view() -> UiNode`, got:\n{s2}"
         );
 
         let s3 = add_module_state_var(&s2, &m2.outline, true, true, "activeTab", Some("Int"), "0");
@@ -5194,8 +5893,8 @@ global fn second() -> UiNode {
         let mut proj = EditorProject::load_embedded_demo();
         let title_src = ui_screen_template(UiScreenTemplate::Title, (1920, 1080));
         assert!(
-            title_src.contains("global fn view(modal: Modal<Unit, Unit>) -> UiNode"),
-            "Title template must match roles.title Modal<Unit, Unit>:\n{title_src}"
+            title_src.contains("@:context(modal: Modal<Unit, Unit>)\nglobal fn view() -> UiNode"),
+            "Title template must match roles.title `@:context(Modal<Unit, Unit>) () -> UiNode`:\n{title_src}"
         );
         proj.documents.insert(
             "ui/title.hks".into(),
@@ -5220,7 +5919,8 @@ global fn second() -> UiNode {
         // 2. Custom `Modal<Unit, String>` title binds via direct `ui.open(...)` loop handling
         //    BOTH `"newGame"` and `"settings"` without invalid `ui.set(roles.title, ...)`.
         let mut proj2 = EditorProject::load_embedded_demo();
-        let str_title = r#"global fn view(modal: Modal<Unit, String>) -> UiNode {
+        let str_title = r#"@:context(modal: Modal<Unit, String>)
+global fn view() -> UiNode {
     box {
         button { text("New Game") }.onClick { modal.close("newGame") }
         button { text("Settings") }.onClick { modal.close("settings") }
@@ -5252,7 +5952,8 @@ global fn second() -> UiNode {
 
     #[test]
     fn p1_10_screen_drawer_modal_signatures_stay_single_param_and_preserve_props() {
-        let base = r#"global fn confirm(modal: Modal<String, Bool>) -> UiNode {
+        let base = r#"@:context(modal: Modal<String, Bool>)
+global fn confirm() -> UiNode {
     box {
         text(modal.props).fontSize(32).color(1, 1, 1, 1)
         button { text("Yes") }.onClick { modal.close(true) }
@@ -5261,32 +5962,38 @@ global fn second() -> UiNode {
 "#;
         let m0 = parse_ui_document(base, (1920, 1080));
         let e0 = m0.outline.active_entry().unwrap();
+        assert!(e0.params.is_empty());
+        assert_eq!(e0.modal_param_name.as_deref(), Some("modal"));
         assert_eq!(e0.modal_props_type.as_deref(), Some("String"));
         assert_eq!(e0.close_return_type.as_deref(), Some("Bool"));
 
         // Changing result type preserves existing `P = String`!
         let s1 = set_entry_close_callback(base, e0, Some("String"));
         assert!(
-            s1.contains("global fn confirm(modal: Modal<String, String>) -> UiNode"),
+            s1.contains("@:context(modal: Modal<String, String>)\nglobal fn confirm() -> UiNode"),
             "changing R must preserve P=String:\n{s1}"
         );
 
-        // Adding props to `Modal<Unit, String>` creates 1-param record `Modal<.{ page: Int }, String>`.
-        let modal_unit = "global fn view(modal: Modal<Unit, String>) -> UiNode {\n    box {}\n}\n";
+        // Adding props to `Modal<Unit, String>` edits `@:context(modal: Modal<.{ page: Int }, String>)`
+        // with zero regular params.
+        let modal_unit = "@:context(modal: Modal<Unit, String>)\nglobal fn view() -> UiNode {\n    box {}\n}\n";
         let mu = parse_ui_document(modal_unit, (1920, 1080));
         let with_page = upsert_entry_param(modal_unit, mu.outline.active_entry().unwrap(), "page", "Int");
-        assert!(with_page.contains("global fn view(modal: Modal<.{ page: Int }, String>) -> UiNode"), "{with_page}");
+        assert!(
+            with_page.contains("@:context(modal: Modal<.{ page: Int }, String>)\nglobal fn view() -> UiNode"),
+            "{with_page}"
+        );
         let mp = parse_ui_document(&with_page, (1920, 1080));
         let with_two = upsert_entry_param(&with_page, mp.outline.active_entry().unwrap(), "title", "String");
         assert!(
-            with_two.contains("global fn view(modal: Modal<.{ page: Int, title: String }, String>) -> UiNode"),
+            with_two.contains("@:context(modal: Modal<.{ page: Int, title: String }, String>)\nglobal fn view() -> UiNode"),
             "{with_two}"
         );
         // Changing result type on record-props modal preserves `.{ page: Int, title: String }`!
         let m2 = parse_ui_document(&with_two, (1920, 1080));
         let changed_r = set_entry_close_callback(&with_two, m2.outline.active_entry().unwrap(), Some("Bool"));
         assert!(
-            changed_r.contains("global fn view(modal: Modal<.{ page: Int, title: String }, Bool>) -> UiNode"),
+            changed_r.contains("@:context(modal: Modal<.{ page: Int, title: String }, Bool>)\nglobal fn view() -> UiNode"),
             "{changed_r}"
         );
         let diags = hiraku_engine::authoring::check_ui_source("ui/modal_props.hks", &changed_r);
@@ -5295,10 +6002,52 @@ global fn second() -> UiNode {
         // Removing both props restores `Modal<Unit, Bool>`.
         let m3 = parse_ui_document(&changed_r, (1920, 1080));
         let rem1 = remove_entry_param(&changed_r, m3.outline.active_entry().unwrap(), "page");
-        assert!(rem1.contains("Modal<.{ title: String }, Bool>"), "{rem1}");
+        assert!(rem1.contains("@:context(modal: Modal<.{ title: String }, Bool>)"), "{rem1}");
         let m4 = parse_ui_document(&rem1, (1920, 1080));
         let rem2 = remove_entry_param(&rem1, m4.outline.active_entry().unwrap(), "title");
-        assert!(rem2.contains("Modal<Unit, Bool>"), "{rem2}");
+        assert!(rem2.contains("@:context(modal: Modal<Unit, Bool>)"), "{rem2}");
+
+        // Switching to Non-Modal removes `@:context(modal: ...)` cleanly.
+        let m5 = parse_ui_document(&rem2, (1920, 1080));
+        let non_modal = set_entry_close_callback(&rem2, m5.outline.active_entry().unwrap(), None);
+        assert_eq!(non_modal, "global fn view() -> UiNode {\n    box {}\n}\n");
+
+        // Converting a non-modal entry with regular params folds them into `Modal<.{ ... }, R>`
+        // and never emits a 2-param modal signature.
+        let non_modal_with_param = "global fn view(page: Int) -> UiNode {\n    box {}\n}\n";
+        let m6 = parse_ui_document(non_modal_with_param, (1920, 1080));
+        let folded = set_entry_close_callback(
+            non_modal_with_param,
+            m6.outline.active_entry().unwrap(),
+            Some("Bool"),
+        );
+        assert_eq!(
+            folded,
+            "@:context(modal: Modal<.{ page: Int }, Bool>)\nglobal fn view() -> UiNode {\n    box {}\n}\n"
+        );
+
+        // Sibling context parameters are preserved when editing or removing `modal`.
+        let with_sibling = "@:context(theme: Int, modal: Modal<Unit, Bool>)\nglobal fn view() -> UiNode {\n    box {}\n}\n";
+        let ms = parse_ui_document(with_sibling, (1920, 1080));
+        let sib_edited = set_entry_close_callback(
+            with_sibling,
+            ms.outline.active_entry().unwrap(),
+            Some("String"),
+        );
+        assert_eq!(
+            sib_edited,
+            "@:context(theme: Int, modal: Modal<Unit, String>)\nglobal fn view() -> UiNode {\n    box {}\n}\n"
+        );
+        let ms2 = parse_ui_document(&sib_edited, (1920, 1080));
+        let sib_removed = set_entry_close_callback(
+            &sib_edited,
+            ms2.outline.active_entry().unwrap(),
+            None,
+        );
+        assert_eq!(
+            sib_removed,
+            "@:context(theme: Int)\nglobal fn view() -> UiNode {\n    box {}\n}\n"
+        );
     }
 
     #[test]
@@ -5556,5 +6305,416 @@ global fn second() -> UiNode {
         assert!((sliders[0].resolved_rect[1] - 24.0).abs() < 1.0, "scroll inner padding y=24: {:?}", sliders[0].resolved_rect);
         assert!((sliders[0].resolved_rect[2] - 48.0).abs() < 1.0 && (sliders[0].resolved_rect[3] - 320.0).abs() < 1.0);
         assert!((sliders[1].resolved_rect[2] - 320.0).abs() < 1.0 && (sliders[1].resolved_rect[3] - 48.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn r2_p0_1_stale_flow_reorder_rejects_mutated_source_and_shifted_utf8_spans() {
+        let initial_src = r#"global fn first() -> UiNode {
+    box {
+        grid(2) {
+            box {}.size(100, 100)
+            button { text("B") }.size(100, 100)
+            text("C").size(100, 100)
+            box {}.size(100, 100)
+        }.width(220).gap(20)
+    }
+}
+
+global fn second() -> UiNode {
+    box {
+        text("Untouched").size(120, 40)
+    }
+}
+"#;
+        let stale_snapshot = parse_ui_document_entry(initial_src, (1920, 1080), Some("first"));
+        let grid = stale_snapshot
+            .nodes
+            .iter()
+            .find(|n| n.kind == UiWidgetKind::Grid)
+            .expect("grid");
+        let item0 = grid.children[0];
+
+        // Simulate an undo / external edit during drag that changes declaration order and adds
+        // multibyte UTF-8 characters so every old byte offset is stale or mid-codepoint!
+        let undone_src = r#"// 撤销后的中文注释偏移测试
+global fn second() -> UiNode {
+    box {
+        text("保留内容").size(120, 40)
+    }
+}
+
+global fn first() -> UiNode {
+    box {
+        grid(2) {
+            button { text("B") }.size(100, 100)
+            box {}.size(100, 100)
+            text("C").size(100, 100)
+            box {}.size(100, 100)
+        }.width(220).gap(20)
+    }
+}
+"#;
+        // Must NEVER panic on UTF-8 boundary and MUST return None (refuse stale reorder).
+        assert!(
+            reorder_widget_to_sibling_index(undone_src, &stale_snapshot, item0, 3, (1920, 1080))
+                .is_none(),
+            "stale pre-drag snapshot must never rewrite mutated source"
+        );
+        assert!(
+            move_widget_sibling(undone_src, &stale_snapshot, item0, false, (1920, 1080)).is_none(),
+            "stale pre-drag snapshot must never swap siblings in mutated source"
+        );
+    }
+
+    #[test]
+    fn r2_p1_4_screen_drawer_preserves_custom_modal_ident_comments_and_unrelated_params() {
+        // 1. Custom modal context name `close` is preserved on result-type & prop edits.
+        let src_close = r#"@:context(close: Modal<String, Bool>)
+global fn confirm() -> UiNode {
+    box {
+        text(close.props).fontSize(32).color(1, 1, 1, 1)
+        button { text("Yes") }.onClick {
+            close.close(true)
+        }
+    }
+}
+"#;
+        let m0 = parse_ui_document(src_close, (1920, 1080));
+        let e0 = m0.outline.active_entry().unwrap();
+        assert_eq!(e0.modal_context_param_name(), Some("close"));
+
+        let r_changed = set_entry_close_callback(src_close, e0, Some("String"));
+        assert!(
+            r_changed.contains("@:context(close: Modal<String, String>)"),
+            "must preserve `close` context ident when changing R:\n{r_changed}"
+        );
+        let with_prop = upsert_entry_param(src_close, e0, "title", "String");
+        assert!(
+            with_prop.contains("@:context(close: Modal<.{ value: String, title: String }, Bool>)"),
+            "must preserve `close` context ident when adding prop:\n{with_prop}"
+        );
+
+        // 2. Comment-aware AST record prop editing preserves comments inside `.{ ... }`!
+        let commented_rec = r#"@:context(close: Modal<.{ /* keep title */ title: String, count: Int }, Bool>)
+global fn confirm() -> UiNode {
+    box {
+        button { text("Yes") }.onClick { close.close(true) }
+    }
+}
+"#;
+        let mc = parse_ui_document(commented_rec, (1920, 1080));
+        let ec = mc.outline.active_entry().unwrap();
+        let rec_r = set_entry_close_callback(commented_rec, ec, Some("Int"));
+        assert!(
+            rec_r.contains("@:context(close: Modal<.{ /* keep title */ title: String, count: Int }, Int>)"),
+            "changing R must preserve `close` and record comments:\n{rec_r}"
+        );
+        let rec_add = upsert_entry_param(commented_rec, ec, "flag", "Bool");
+        assert!(
+            rec_add.contains("/* keep title */ title: String, count: Int, flag: Bool"),
+            "adding record field must preserve comment:\n{rec_add}"
+        );
+        let rec_upd = upsert_entry_param(commented_rec, ec, "count", "Float");
+        assert!(
+            rec_upd.contains("/* keep title */ title: String, count: Float"),
+            "updating record field type must preserve comment:\n{rec_upd}"
+        );
+        let rec_rem = remove_entry_param(commented_rec, ec, "count");
+        assert!(
+            rec_rem.contains("/* keep title */ title: String"),
+            "removing sibling record field must preserve comment:\n{rec_rem}"
+        );
+        assert!(!rec_rem.contains("count"), "{rec_rem}");
+
+        // 3. Unrelated ordinary parameters named `close` or `modal` are NEVER deleted by name!
+        let ord_named_close = "global fn view(close: Bool, modal: Int) -> UiNode {\n    box {}\n}\n";
+        let mo = parse_ui_document(ord_named_close, (1920, 1080));
+        let eo = mo.outline.active_entry().unwrap();
+        assert!(eo.close_return_type.is_none(), "Bool/Int params named close/modal are NOT modal callbacks");
+        assert_eq!(
+            set_entry_close_callback(ord_named_close, eo, None),
+            ord_named_close,
+            "switching to non-modal must not delete ordinary params named close/modal"
+        );
+        // Converting unused typed ordinary params keeps `close` and `modal` in props (never drops by name).
+        let ord_folded = set_entry_close_callback(ord_named_close, eo, Some("Unit"));
+        assert!(
+            ord_folded.contains("Modal<.{ close: Bool, modal: Int }, Unit>"),
+            "must preserve ordinary params named close/modal when folding:\n{ord_folded}"
+        );
+
+        // 4. Ordinary param referenced in body refuses unsafe silent conversion!
+        let referenced_param = "global fn view(page: Int) -> UiNode {\n    box {\n        text(f\"${page}\")\n    }\n}\n";
+        let mr = parse_ui_document(referenced_param, (1920, 1080));
+        assert_eq!(
+            set_entry_close_callback(referenced_param, mr.outline.active_entry().unwrap(), Some("Bool")),
+            referenced_param,
+            "must refuse silent conversion when regular param is referenced in body"
+        );
+
+        // 5. Removing first, middle, and last sibling context preserves other contexts.
+        for (src, expected) in [
+            (
+                "@:context(close: Modal<Unit, Bool>, theme: Int)\nglobal fn view() -> UiNode { box {} }\n",
+                "@:context(theme: Int)\nglobal fn view() -> UiNode { box {} }\n",
+            ),
+            (
+                "@:context(a: Int, close: Modal<Unit, Bool>, b: String)\nglobal fn view() -> UiNode { box {} }\n",
+                "@:context(a: Int, b: String)\nglobal fn view() -> UiNode { box {} }\n",
+            ),
+            (
+                "@:context(a: Int, close: Modal<Unit, Bool>)\nglobal fn view() -> UiNode { box {} }\n",
+                "@:context(a: Int)\nglobal fn view() -> UiNode { box {} }\n",
+            ),
+        ] {
+            let m = parse_ui_document(src, (1920, 1080));
+            let res = set_entry_close_callback(src, m.outline.active_entry().unwrap(), None);
+            assert_eq!(res, expected, "sibling context removal mismatch for:\n{src}");
+        }
+
+        // 6. `update_helper_function` preserves leading `@:context(...)` attributes on helpers.
+        let helper_src = "@:context(modal: Modal<Unit, Bool>)\nfn closeBtn() -> UiNode {\n    button { text(\"X\") }.onClick { modal.close(false) }\n}\n\nglobal fn view() -> UiNode {\n    box {}\n}\n";
+        let mh = parse_ui_document(helper_src, (1920, 1080));
+        let h = &mh.outline.helpers[0];
+        let h_upd = update_helper_function(
+            helper_src,
+            h,
+            false,
+            "closeBtn",
+            "",
+            "UiNode",
+            "button { text(\"Close\") }.onClick { modal.close(false) }",
+        );
+        assert!(
+            h_upd.starts_with("@:context(modal: Modal<Unit, Bool>)\nfn closeBtn() -> UiNode"),
+            "update_helper_function must preserve leading attributes:\n{h_upd}"
+        );
+    }
+
+    #[test]
+    fn r2_p1_6_expression_valued_weight_protects_main_axis_from_resize() {
+        let src = r#"global fn view() -> UiNode {
+    let share = 1.0
+    row {
+        button { text("Continue") }.weight(share).height(60)
+    }.size(800, 120)
+}
+"#;
+        let model = parse_ui_document(src, (1920, 1080));
+        let btn = model
+            .nodes
+            .iter()
+            .find(|n| n.kind == UiWidgetKind::Button)
+            .expect("weighted button");
+        assert!(btn.layout.has_weight_modifier, "expression-valued .weight(share) must set has_weight_modifier");
+        assert_eq!(
+            weighted_main_axis(&model, btn),
+            Some(FlowMainAxis::Horizontal),
+            "Row child with .weight(share) must lock Horizontal main axis"
+        );
+
+        // Horizontal-only resize must be a strict no-op (never inject `.width(...)`).
+        let h_only = apply_canvas_resize_via_hks_in_entry(
+            src,
+            "ui/expr_weight.hks",
+            None,
+            btn.id,
+            None,
+            (1920, 1080),
+            Some(500.0),
+            None,
+        )
+        .expect("horizontal resize should no-op cleanly");
+        assert_eq!(h_only, src, "horizontal resize on .weight(share) must not touch source");
+
+        // Corner resize must mutate ONLY `.height(90)` and NEVER add `.width(...)`.
+        let corner = apply_canvas_resize_via_hks_in_entry(
+            src,
+            "ui/expr_weight.hks",
+            None,
+            btn.id,
+            None,
+            (1920, 1080),
+            Some(500.0),
+            Some(90.0),
+        )
+        .expect("corner resize should update cross axis only");
+        assert!(corner.contains(".weight(share)"), "{corner}");
+        assert!(corner.contains(".height(90)"), "{corner}");
+        assert!(!corner.contains(".width("), "must NEVER emit .width alongside .weight(share):\n{corner}");
+        let diags = hiraku_engine::authoring::check_ui_source("ui/expr_weight.hks", &corner);
+        assert!(diags.is_empty(), "resized expression-weighted UI must compile cleanly: {diags:?}\n{corner}");
+    }
+
+    #[test]
+    fn r2_p1_7_startup_binding_respects_active_entry_and_validates_role_signatures() {
+        let mut proj = crate::model::EditorProject::load_embedded_demo();
+
+        // 1. Multi-export UI file binds the explicitly selected `second` entry (not `first`).
+        let multi_settings = r#"@:context(modal: Modal<Unit, Unit>)
+global fn first() -> UiNode {
+    box { text("First") }
+}
+
+@:context(modal: Modal<Unit, Unit>)
+global fn second() -> UiNode {
+    box { text("Second") }
+}
+"#;
+        proj.documents.insert(
+            "ui/settings.hks".into(),
+            crate::model::project::ScriptDocument::from_source(
+                "ui/settings.hks".into(),
+                multi_settings.into(),
+                false,
+            ),
+        );
+        assert!(proj.bind_ui_screen_entry_in_startup("ui/settings.hks", Some("second"), "settings"));
+        let startup = &proj.documents["startup.hks"].source;
+        assert!(
+            startup.contains("ui.set(roles.settings, @ui.settings.second)"),
+            "expected selected entry `second` to be bound:\n{startup}"
+        );
+        assert!(!startup.contains("@ui.settings.first"), "{startup}");
+
+        // 2. Reject `Modal<Unit, Bool>`, non-Unit props `Modal<String, String>`, and extra context
+        //    on `title` role without touching `startup.hks`!
+        let startup_before = proj.documents["startup.hks"].source.clone();
+        for (label, bad_src) in [
+            (
+                "bool-returning title",
+                "@:context(modal: Modal<Unit, Bool>)\nglobal fn view() -> UiNode { box {} }\n",
+            ),
+            (
+                "non-unit props title",
+                "@:context(modal: Modal<String, String>)\nglobal fn view() -> UiNode { box {} }\n",
+            ),
+            (
+                "extra context title",
+                "@:context(theme: Int, modal: Modal<Unit, Unit>)\nglobal fn view() -> UiNode { box {} }\n",
+            ),
+        ] {
+            proj.documents.insert(
+                "ui/title.hks".into(),
+                crate::model::project::ScriptDocument::from_source(
+                    "ui/title.hks".into(),
+                    bad_src.into(),
+                    false,
+                ),
+            );
+            assert!(
+                !proj.bind_ui_screen_entry_in_startup("ui/title.hks", Some("view"), "title"),
+                "{label} must be rejected"
+            );
+            assert_eq!(
+                proj.documents["startup.hks"].source, startup_before,
+                "{label} must leave startup.hks unchanged"
+            );
+        }
+
+        // 3. Reject modal component bound to `dialogue` role, and validate `loading` `(Float) -> UiNode`.
+        proj.documents.insert(
+            "ui/bad_dialogue.hks".into(),
+            crate::model::project::ScriptDocument::from_source(
+                "ui/bad_dialogue.hks".into(),
+                "@:context(modal: Modal<Unit, Unit>)\nglobal fn view() -> UiNode { box {} }\n".into(),
+                false,
+            ),
+        );
+        assert!(!proj.bind_ui_screen_entry_in_startup("ui/bad_dialogue.hks", Some("view"), "dialogue"));
+        assert_eq!(proj.documents["startup.hks"].source, startup_before);
+
+        proj.documents.insert(
+            "ui/loading.hks".into(),
+            crate::model::project::ScriptDocument::from_source(
+                "ui/loading.hks".into(),
+                "global fn bad() -> UiNode { box {} }\nglobal fn ok(progress: Float) -> UiNode { box {} }\n".into(),
+                false,
+            ),
+        );
+        assert!(!proj.bind_ui_screen_entry_in_startup("ui/loading.hks", Some("bad"), "loading"));
+        assert!(proj.bind_ui_screen_entry_in_startup("ui/loading.hks", Some("ok"), "loading"));
+        assert!(
+            proj.documents["startup.hks"]
+                .source
+                .contains("ui.set(roles.loading, @ui.loading.ok)")
+        );
+    }
+
+    #[test]
+    fn r2_p2_5_multi_row_grid_pct_height_uses_resolved_track_height() {
+        // 2x2 grid of 400x400 -> each row track is 200px tall.
+        // Child 0 has `.height(.pct(50))` -> resolved height is 100px inside a 200px track.
+        let grid_src = r#"global fn view() -> UiNode {
+    box {
+        grid(2) {
+            box {}.width(100).height(.pct(50))
+            box {}.width(100).height(40)
+            box {}.width(100).height(40)
+            box {}.width(100).height(40)
+        }.size(400, 400)
+    }
+}
+"#;
+        let m = parse_ui_document(grid_src, (1920, 1080));
+        let grid = m.nodes.iter().find(|n| n.kind == UiWidgetKind::Grid).unwrap();
+        let child0 = m.node(grid.children[0]).unwrap();
+        assert!(
+            (child0.resolved_rect[3] - 100.0).abs() < 1.0,
+            "expected 50% of 200px track = 100px, got {:?}",
+            child0.resolved_rect
+        );
+        assert!(
+            (child0.sizing_reference_rect[3] - 200.0).abs() < 1.0,
+            "expected multi-row grid track reference height 200px (NOT child's own 100px), got {:?}",
+            child0.sizing_reference_rect
+        );
+
+        let resized = apply_canvas_resize_via_hks_in_entry(
+            grid_src,
+            "ui/grid_pct.hks",
+            None,
+            child0.id,
+            None,
+            (1920, 1080),
+            None,
+            Some(150.0),
+        )
+        .expect("resize multi-row grid pct height");
+        assert!(
+            resized.contains(".height(.pct(75))"),
+            "150px in 200px track must write .height(.pct(75)), got:\n{resized}"
+        );
+    }
+
+    #[test]
+    fn r2_p2_6_one_axis_resize_of_fill_with_explicit_height_preserves_height() {
+        let src = r#"global fn view() -> UiNode {
+    box {
+        box {}.fill().height(40)
+    }.size(800, 600)
+}
+"#;
+        let m = parse_ui_document(src, (1920, 1080));
+        let child = m.nodes.iter().find(|n| n.depth == 1).unwrap();
+        let resized = apply_canvas_resize_via_hks_in_entry(
+            src,
+            "ui/fill_height.hks",
+            None,
+            child.id,
+            None,
+            (1920, 1080),
+            Some(300.0),
+            None,
+        )
+        .expect("width-only resize of .fill().height(40)");
+        assert!(resized.contains(".height(40)"), "explicit height must remain:\n{resized}");
+        assert!(resized.contains(".width(300)"), "width must be updated:\n{resized}");
+        assert!(
+            !resized.contains(".fillHeight()"),
+            "must NOT reinsert .fillHeight() over explicit .height(40):\n{resized}"
+        );
+        let diags = hiraku_engine::authoring::check_ui_source("ui/fill_height.hks", &resized);
+        assert!(diags.is_empty(), "{diags:?}\n{resized}");
     }
 }

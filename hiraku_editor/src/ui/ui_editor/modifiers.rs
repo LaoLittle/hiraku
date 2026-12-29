@@ -42,7 +42,8 @@ use crate::model::EditorProject;
 use crate::model::command_list::{EditPlan, SourcePatch};
 use crate::model::ui_document::{
     UiModuleOutline, UiWidgetKind, UiWidgetNode, encode_hks_ui_string_literal,
-    harvest_ui_document_schema_bundle, hash_ui_document_schema_surface, parse_ui_document_entry,
+    harvest_ui_document_schema_bundle, hash_ui_document_schema_surface,
+    parse_ui_document_entry_with_env,
     remove_widget_modifier_at, ui_modifier_applies_to_widget, ui_modifier_catalog,
     ui_modifier_color_encoding, ui_modifier_numeric_policy, ui_modifier_requires_trailing_block,
     ui_modifier_spec, ui_universal_schema_bundle, ui_widget_invocation_schema,
@@ -671,9 +672,10 @@ fn sync_ui_editor_after_session_mutation(
     finalized: bool,
 ) {
     if let Some(current_src) = project.documents.get(doc_path).map(|d| d.source.clone()) {
-        state.model = parse_ui_document_entry(
+        let env = state.build_preview_environment(project, &current_src);
+        state.model = parse_ui_document_entry_with_env(
             &current_src,
-            project.canvas_size,
+            &env,
             state.active_entry.as_deref(),
         );
         state.last_doc_source_hash = quick_hash(&current_src);
@@ -1765,9 +1767,10 @@ pub(super) fn on_ui_modifier_value_changed(
     };
     let updated = upsert_widget_modifier_at(&source, &modifier, &val);
     if updated != source && hiraku_script::parse_program(&updated).is_ok() {
-        state.model = parse_ui_document_entry(
+        let env = state.build_preview_environment(&project, &updated);
+        state.model = parse_ui_document_entry_with_env(
             &updated,
-            project.canvas_size,
+            &env,
             state.active_entry.as_deref(),
         );
         state.last_doc_source_hash = quick_hash(&updated);
@@ -1785,6 +1788,7 @@ pub(super) fn spawn_trailing_block_modifiers_section(
     slot_ent: Entity,
     node: &UiWidgetNode,
     modal_param: Option<&str>,
+    close_return_type: Option<&str>,
 ) {
     let skip_onclick = node.kind == UiWidgetKind::Button || node.on_click_raw.is_some();
     let block_mods: Vec<(usize, &crate::model::ui_document::UiModifier)> = node
@@ -1949,41 +1953,7 @@ pub(super) fn spawn_trailing_block_modifiers_section(
             .add_children(&[header_row, control_host])
             .id();
 
-        let mp = modal_param
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && *s != "close")
-            .unwrap_or("modal");
-        let presets: Vec<(String, String)> = match m.method.as_str() {
-            "onBack" => vec![
-                (format!("{mp}.close(())"), format!("{{ {mp}.close(()) }}")),
-                ("Hide UI".into(), "{ story.hideInterface() }".into()),
-            ],
-            "onShortcut" => vec![
-                (
-                    "Esc -> close".into(),
-                    format!("(\"Escape\") {{ {mp}.close(()) }}"),
-                ),
-                (
-                    "RightClick".into(),
-                    format!("(\"MouseRight\") {{ {mp}.close(()) }}"),
-                ),
-                (
-                    "H -> History".into(),
-                    "(\"KeyH\") { ui.openRole(roles.history, ()) }".into(),
-                ),
-            ],
-            "onHoverChange" => vec![("No-op".into(), "{ h: Bool -> () }".into())],
-            "onChange" => ON_CHANGE_PRESETS
-                .iter()
-                .map(|(l, v)| ((*l).to_string(), (*v).to_string()))
-                .collect(),
-            "onCommit" => vec![
-                ("Float".into(), "{ v: Float -> () }".into()),
-                ("String".into(), "{ v: String -> () }".into()),
-            ],
-            "after" => vec![(format!("{mp}.close(())"), format!("{{ {mp}.close(()) }}"))],
-            _ => Vec::new(),
-        };
+        let presets = build_trailing_block_presets(&m.method, modal_param, close_return_type);
         if !presets.is_empty() {
             let p_row = commands
                 .spawn_scene(bsn! {
@@ -2069,6 +2039,70 @@ pub(super) fn spawn_trailing_block_modifiers_section(
             commands.entity(chips_wrap).add_child(chip);
         }
         commands.entity(slot_ent).add_child(chips_wrap);
+    }
+}
+
+/// Builds signature-aware quick presets for trailing-block UI modifiers (`onBack`, `onShortcut`,
+/// `after`, etc.), preserving any legal modal context name (including `close`) and omitting
+/// Unit `{mp}.close(())` presets whenever the active screen is non-modal or has a non-Unit result
+/// type (R2-P2-10).
+pub(crate) fn build_trailing_block_presets(
+    method: &str,
+    modal_param: Option<&str>,
+    close_return_type: Option<&str>,
+) -> Vec<(String, String)> {
+    let mp = modal_param
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("modal");
+    let allows_unit_close = matches!(
+        close_return_type.map(str::trim),
+        Some("Unit" | "()")
+    );
+    match method {
+        "onBack" => {
+            let mut out = Vec::new();
+            if allows_unit_close {
+                out.push((format!("{mp}.close(())"), format!("{{ {mp}.close(()) }}")));
+            }
+            out.push(("Hide UI".into(), "{ story.hideInterface() }".into()));
+            out
+        }
+        "onShortcut" => {
+            let mut out = Vec::new();
+            if allows_unit_close {
+                out.push((
+                    "Esc -> close".into(),
+                    format!("(\"Escape\") {{ {mp}.close(()) }}"),
+                ));
+                out.push((
+                    "RightClick".into(),
+                    format!("(\"MouseRight\") {{ {mp}.close(()) }}"),
+                ));
+            }
+            out.push((
+                "H -> History".into(),
+                "(\"KeyH\") { ui.openRole(roles.history, ()) }".into(),
+            ));
+            out
+        }
+        "onHoverChange" => vec![("No-op".into(), "{ h: Bool -> () }".into())],
+        "onChange" => ON_CHANGE_PRESETS
+            .iter()
+            .map(|(l, v)| ((*l).to_string(), (*v).to_string()))
+            .collect(),
+        "onCommit" => vec![
+            ("Float".into(), "{ v: Float -> () }".into()),
+            ("String".into(), "{ v: String -> () }".into()),
+        ],
+        "after" => {
+            if allows_unit_close {
+                vec![(format!("{mp}.close(())"), format!("{{ {mp}.close(()) }}"))]
+            } else {
+                Vec::new()
+            }
+        }
+        _ => Vec::new(),
     }
 }
 

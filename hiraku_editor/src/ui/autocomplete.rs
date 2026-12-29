@@ -184,18 +184,18 @@ const HKS_CODE_SNIPPETS: &[(&str, &str, &str, usize)] = &[
     ("global", "global ", "Declare global variable", 0),
 ];
 
-const UI_ROLE_SYMBOLS: &[(&str, &str)] = &[
-    ("roles.dialogue", "Built-in dialogue UI role"),
-    ("roles.choice", "Built-in choice UI role"),
-    ("roles.title", "Built-in title screen UI role"),
-    ("roles.menu", "Built-in pause menu UI role"),
-    ("roles.save", "Built-in save screen UI role"),
-    ("roles.load", "Built-in load screen UI role"),
-    ("roles.history", "Built-in backlog UI role"),
-    ("roles.settings", "Built-in settings UI role"),
-    ("roles.gallery", "Built-in gallery UI role"),
-    ("roles.loading", "Built-in loading UI role"),
-    ("roles.book", "Built-in book UI role"),
+const UI_ROLE_SYMBOLS: &[(&str, &str, bool)] = &[
+    ("roles.dialogue", "Built-in dialogue UI role", false),
+    ("roles.choice", "Built-in choice UI role", false),
+    ("roles.title", "Built-in title screen UI role", true),
+    ("roles.menu", "Built-in pause menu UI role", true),
+    ("roles.save", "Built-in save screen UI role", true),
+    ("roles.load", "Built-in load screen UI role", true),
+    ("roles.history", "Built-in backlog UI role", true),
+    ("roles.settings", "Built-in settings UI role", true),
+    ("roles.gallery", "Built-in gallery UI role", true),
+    ("roles.loading", "Built-in loading UI role", false),
+    ("roles.book", "Built-in book UI role", true),
 ];
 
 fn resolve_authoring_index<'a>(
@@ -520,8 +520,9 @@ fn compute_ui_target_arg_suggestions(
         return Vec::new();
     };
     let head = prefix[..open_paren].trim_end();
+    let is_open_role = head.ends_with("ui.openRole");
     let is_role_call =
-        head.ends_with("ui.openRole") || head.ends_with("ui.set") || head.ends_with("ui.withRole");
+        is_open_role || head.ends_with("ui.set") || head.ends_with("ui.withRole");
     let is_direct_open = head.ends_with("ui.open");
     if !is_role_call && !is_direct_open {
         return Vec::new();
@@ -536,7 +537,12 @@ fn compute_ui_target_arg_suggestions(
     let mut out = Vec::new();
 
     if is_role_call {
-        for &(role, detail) in UI_ROLE_SYMBOLS {
+        for &(role, detail, is_modal_role) in UI_ROLE_SYMBOLS {
+            // `ui.openRole(...)` only accepts modal roles (`Modal<Unit, Unit>`), NEVER
+            // `roles.dialogue`, `roles.choice`, or `roles.loading` (R2-P2-10).
+            if is_open_role && !is_modal_role {
+                continue;
+            }
             let role_lower = role.to_ascii_lowercase();
             let short = role_lower.strip_prefix("roles.").unwrap_or(&role_lower);
             let matches = lower.is_empty()
@@ -554,7 +560,8 @@ fn compute_ui_target_arg_suggestions(
         }
     } else if is_direct_open && inside.is_empty() {
         let active = project.active_tab.as_deref().unwrap_or("startup.hks");
-        for screen in index.ui_screens.values() {
+        // `ui.open(component, props)` only accepts modal components (`@:context(Modal<P, R>) () -> UiNode`).
+        for screen in index.ui_screens.values().filter(|s| s.is_modal()) {
             let mod_ref = EditorProject::format_relative_script_target(active, &screen.path);
             if mod_ref.is_empty() {
                 continue;
@@ -563,7 +570,7 @@ fn compute_ui_target_arg_suggestions(
             out.push(CompletionSuggestion {
                 label: selector.clone(),
                 insert_text: selector,
-                detail: format!("UI screen ({})", screen.path),
+                detail: format!("Modal UI screen ({})", screen.path),
                 caret_back_chars: 0,
                 replace_chars: 0,
             });
@@ -1362,7 +1369,8 @@ mod tests {
             crate::model::project::ScriptDocument::from_source_lazy(
                 "ui/settings.hks".into(),
                 "global var askExitPref: Bool = true\n\
-                 global fn view(modal: Modal<Unit, Unit>) -> UiNode {\n\
+                 @:context(modal: Modal<Unit, Unit>)\n\
+                 global fn view() -> UiNode {\n\
                      box {\n\
                          button { text(\"Save\") }.onClick { profile.write(\"prefs/ask_exit\", false); storage.save(\"quick_ui\") }\n\
                      }\n\
@@ -1481,6 +1489,87 @@ mod tests {
                 .iter()
                 .any(|s| s.label == "setClearFlag" && s.insert_text == "setClearFlag()" && s.caret_back_chars == 1),
             "expected `setClearFlag()` completion, got {fn_hits:?}"
+        );
+    }
+
+    #[test]
+    fn r2_p2_10_ui_open_role_and_direct_open_filter_by_modal_signature() {
+        let mut project = EditorProject::load_embedded_demo();
+        project.documents.insert(
+            "ui/dialogue.hks".into(),
+            crate::model::project::ScriptDocument::from_source(
+                "ui/dialogue.hks".into(),
+                "global fn view() -> UiNode { box {} }\n".into(),
+                false,
+            ),
+        );
+        project.documents.insert(
+            "ui/loading.hks".into(),
+            crate::model::project::ScriptDocument::from_source(
+                "ui/loading.hks".into(),
+                "global fn view(progress: Float) -> UiNode { box {} }\n".into(),
+                false,
+            ),
+        );
+        project.documents.insert(
+            "ui/confirm.hks".into(),
+            crate::model::project::ScriptDocument::from_source(
+                "ui/confirm.hks".into(),
+                "@:context(close: Modal<String, Bool>)\nglobal fn view() -> UiNode { box {} }\n".into(),
+                false,
+            ),
+        );
+        project.sync_authoring_index();
+
+        // 1. `ui.openRole(` must exclude non-modal roles (`dialogue`, `choice`, `loading`).
+        let open_role_hits = compute_suggestions(
+            AutocompleteContext::HksCode,
+            "ui.openRole(",
+            "ui.openRole(".len(),
+            &project,
+            &[],
+            &[],
+        );
+        assert!(open_role_hits.iter().any(|s| s.label == "roles.settings"));
+        assert!(open_role_hits.iter().any(|s| s.label == "roles.history"));
+        assert!(
+            !open_role_hits
+                .iter()
+                .any(|s| matches!(s.label.as_str(), "roles.dialogue" | "roles.choice" | "roles.loading")),
+            "ui.openRole( must exclude non-modal roles, got {open_role_hits:?}"
+        );
+
+        // 2. `ui.set(` still includes `roles.dialogue`, `roles.choice`, `roles.loading`.
+        let set_role_hits = compute_suggestions(
+            AutocompleteContext::HksCode,
+            "ui.set(",
+            "ui.set(".len(),
+            &project,
+            &[],
+            &[],
+        );
+        assert!(set_role_hits.iter().any(|s| s.label == "roles.dialogue"));
+        assert!(set_role_hits.iter().any(|s| s.label == "roles.loading"));
+
+        // 3. `ui.open(` direct-open suggestions include modal components and exclude non-modal screens.
+        project.active_tab = Some("startup.hks".into());
+        let direct_hits = compute_suggestions(
+            AutocompleteContext::HksCode,
+            "ui.open(",
+            "ui.open(".len(),
+            &project,
+            &[],
+            &[],
+        );
+        assert!(
+            direct_hits.iter().any(|s| s.label == "@ui.confirm.view"),
+            "modal screen should appear in `ui.open(`, got {direct_hits:?}"
+        );
+        assert!(
+            !direct_hits
+                .iter()
+                .any(|s| s.label == "@ui.dialogue.view" || s.label == "@ui.loading.view"),
+            "non-modal screens must be excluded from `ui.open(`, got {direct_hits:?}"
         );
     }
 }
