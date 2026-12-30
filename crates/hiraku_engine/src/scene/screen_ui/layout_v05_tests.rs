@@ -2393,7 +2393,8 @@ fn scroll_vertical_text_fills_viewport_width_and_does_not_collapse_with_fit_or_m
     assert_eq!(fit_leaf_node.flex_shrink, 0.0);
 
     // 3. `text(...).maxWidth(320)` without explicit width: wrapper is Auto + max_width=320,
-    //    so leaf keeps width=Auto (no 0px collapse) with min_width=0 and flex_shrink=1 to wrap at 320px.
+    //    so leaf keeps width=Auto, min_width=Auto (never Px(0.0), which triggers Bevy 0.20's
+    //    `preferred.or(min) == Some(0.0)` collapse), max_width=100%, and flex_shrink=1 to wrap at 320px.
     let max_wrapper = box_children[2];
     let max_leaf = app.world().get::<Children>(max_wrapper).unwrap()[0];
     let max_wrapper_node = app.world().get::<Node>(max_wrapper).unwrap();
@@ -2401,6 +2402,240 @@ fn scroll_vertical_text_fills_viewport_width_and_does_not_collapse_with_fit_or_m
     assert_eq!(max_wrapper_node.width, Val::Auto);
     assert_eq!(max_wrapper_node.max_width, Val::Px(320.0));
     assert_eq!(max_leaf_node.width, Val::Auto);
-    assert_eq!(max_leaf_node.min_width, Val::Px(0.0));
+    assert_eq!(max_leaf_node.min_width, Val::Auto);
+    assert_eq!(max_leaf_node.max_width, Val::Percent(100.0));
     assert_eq!(max_leaf_node.flex_shrink, 1.0);
+}
+
+#[test]
+fn real_taffy_text_layout_invariants_for_row_scroll_maxsize_and_weighted_cells() {
+    use bevy::app::{HierarchyPropagatePlugin, PropagateSet};
+    use bevy::ui::{ComputedUiRenderTargetInfo, ComputedUiTargetCamera, UiSystems};
+
+    let screen = eval(
+        r#"
+        box {
+            column {
+                row {
+                    text("Hello testimony line one").fontSize(96).color(1, 1, 1, 1)
+                }.gap(0).align(.center).justify(.center)
+                row {
+                    text("Before ").fontSize(96).color(1, 1, 1, 1)
+                    button {
+                        row {
+                            text("Keyword").fontSize(96).color(1, 0.57, 0.71, 1)
+                        }.fit()
+                    }.fit().surface(0, 0, 0, 0)
+                    text(" after").fontSize(96).color(1, 1, 1, 1)
+                }.gap(0).align(.center).justify(.center)
+            }.gap(8).align(.center).justify(.center).position(x: 832, y: 540).size(1920, 240).rotation(-4)
+            scroll {
+                text("Long book description paragraph that wraps cleanly across multiple lines inside the 758px scroll viewport.")
+                    .fontSize(36)
+            }.position(x: 1368, y: 192).size(758, 832)
+            text("Short").fontSize(36).maxSize(width: 320).position(x: 10, y: 10)
+            text("Very long wrapping text capped by maxSize 320 pixels wide").fontSize(36).maxSize(width: 320).position(x: 10, y: 100)
+            row {
+                box {}.weight(0.5)
+                text("Weighted wrapping row text cell").fontSize(36).weight(0.5)
+            }.position(x: 0, y: 300).size(1000, 100)
+        }.fill().overlay(0, 0, 0, 0)
+        "#,
+    );
+
+    let mut app = App::new();
+    app.add_plugins((
+        MinimalPlugins,
+        AssetPlugin::default(),
+        bevy::text::TextPlugin,
+    ))
+    .init_resource::<Assets<Image>>()
+    .init_resource::<bevy::ui::UiScale>()
+    .init_resource::<bevy::ui::ui_surface::UiSurface>()
+    .init_resource::<UiModels>()
+    .insert_resource(UiFonts {
+        regular: Handle::default(),
+        _fonts: vec![],
+    })
+    .init_resource::<UiStyle>()
+    .init_resource::<crate::ui::ScreenUiState>()
+    .init_resource::<crate::ui::OverlayUiState>()
+    .init_resource::<crate::scene::save_preview::SavePreviewCache>()
+    .add_plugins(HierarchyPropagatePlugin::<ComputedUiTargetCamera>::new(
+        PostUpdate,
+    ))
+    .add_plugins(HierarchyPropagatePlugin::<ComputedUiRenderTargetInfo>::new(
+        PostUpdate,
+    ))
+    .configure_sets(
+        PostUpdate,
+        (
+            UiSystems::Prepare,
+            UiSystems::Propagate,
+            UiSystems::Content,
+            UiSystems::Layout,
+        )
+            .chain(),
+    )
+    .configure_sets(
+        PostUpdate,
+        PropagateSet::<ComputedUiTargetCamera>::default().in_set(UiSystems::Propagate),
+    )
+    .configure_sets(
+        PostUpdate,
+        PropagateSet::<ComputedUiRenderTargetInfo>::default().in_set(UiSystems::Propagate),
+    )
+    .add_systems(Update, crate::scene::rich_text::update)
+    .add_systems(
+        PostUpdate,
+        (
+            bevy::ui::update::propagate_ui_target_cameras.in_set(UiSystems::Prepare),
+            bevy::ui::widget::measure_text_system
+                .in_set(UiSystems::Content)
+                .after(bevy::text::detect_text_needs_rerender)
+                .after(bevy::text::load_font_assets_into_font_collection),
+            bevy::ui::ui_layout_system.in_set(UiSystems::Layout),
+            bevy::ui::widget::text_system.after(UiSystems::Layout),
+        ),
+    );
+    app.world_mut().spawn((
+        Camera2d,
+        Camera {
+            computed: bevy::camera::ComputedCameraValues {
+                target_info: Some(bevy::camera::RenderTargetInfo {
+                    physical_size: UVec2::new(2560, 1440),
+                    scale_factor: 1.0,
+                }),
+                ..default()
+            },
+            ..default()
+        },
+    ));
+
+    let (_root, _, authored) = mount_spec(&mut app, &screen, false);
+    for _ in 0..8 {
+        app.update();
+    }
+
+    let world = app.world();
+    let size_of = |e: Entity| world.get::<ComputedNode>(e).unwrap().size();
+    let children_of = |e: Entity| world.get::<Children>(e).unwrap().to_vec();
+
+    let top = children_of(authored);
+    assert_eq!(top.len(), 5);
+
+    // 1. Trial testimony column: both rows and every text span must lay out horizontally
+    //    on a single line (positive width, single-line height ~116px, never 0px wide / collapsed).
+    let testimony_col = top[0];
+    assert_eq!(size_of(testimony_col), Vec2::new(1920.0, 240.0));
+    let testimony_rows = children_of(testimony_col);
+    assert_eq!(testimony_rows.len(), 2);
+
+    let row1 = testimony_rows[0];
+    let row1_wrapper = children_of(row1)[0];
+    let row1_leaf = children_of(row1_wrapper)[0];
+    let row1_size = size_of(row1);
+    assert!(
+        row1_size.x > 500.0 && row1_size.y > 60.0 && row1_size.y < 200.0,
+        "testimony row 1 must be a wide single line, got {row1_size:?}"
+    );
+    assert_eq!(size_of(row1_wrapper), row1_size);
+    assert_eq!(size_of(row1_leaf), row1_size);
+
+    let row2 = testimony_rows[1];
+    let row2_items = children_of(row2);
+    assert_eq!(row2_items.len(), 3);
+    let before_wrapper = row2_items[0];
+    let before_leaf = children_of(before_wrapper)[0];
+    let keyword_btn = row2_items[1];
+    let keyword_row = children_of(keyword_btn)[0];
+    let keyword_wrapper = children_of(keyword_row)[0];
+    let keyword_leaf = children_of(keyword_wrapper)[0];
+    let after_wrapper = row2_items[2];
+    let after_leaf = children_of(after_wrapper)[0];
+
+    let before_size = size_of(before_wrapper);
+    let keyword_size = size_of(keyword_btn);
+    let after_size = size_of(after_wrapper);
+    for (label, sz) in [
+        ("Before", before_size),
+        ("Keyword", keyword_size),
+        ("after", after_size),
+    ] {
+        assert!(
+            sz.x > 100.0 && sz.y > 60.0 && sz.y < 200.0,
+            "testimony span `{label}` must have positive width and single-line height, got {sz:?}"
+        );
+    }
+    assert_eq!(size_of(before_leaf), before_size);
+    assert_eq!(size_of(keyword_row), keyword_size);
+    assert_eq!(size_of(keyword_wrapper), keyword_size);
+    assert_eq!(size_of(keyword_leaf), keyword_size);
+    assert_eq!(size_of(after_leaf), after_size);
+    let row2_size = size_of(row2);
+    assert!(
+        (row2_size.x - (before_size.x + keyword_size.x + after_size.x)).abs() <= 1.0,
+        "testimony row 2 width must equal sum of inline spans, got {row2_size:?}"
+    );
+    assert_eq!(row2_size.y, row1_size.y);
+
+    // 2. Book vertical scroll: wrapper & leaf must fill exact 758px viewport width and wrap vertically.
+    let scroll_vp = top[1];
+    let scroll_content = children_of(scroll_vp)[0];
+    let scroll_wrapper = children_of(scroll_content)[0];
+    let scroll_leaf = children_of(scroll_wrapper)[0];
+    assert_eq!(size_of(scroll_vp), Vec2::new(758.0, 832.0));
+    let book_size = size_of(scroll_wrapper);
+    assert_eq!(book_size.x, 758.0);
+    assert!(
+        book_size.y > 80.0 && book_size.y < 400.0,
+        "book paragraph must wrap to multi-line positive height, got {book_size:?}"
+    );
+    assert_eq!(size_of(scroll_content), book_size);
+    assert_eq!(size_of(scroll_leaf), book_size);
+
+    // 3. `text("Short").maxSize(width: 320)`: must take intrinsic single-line width (< 320, > 0).
+    let short_wrapper = top[2];
+    let short_leaf = children_of(short_wrapper)[0];
+    let short_size = size_of(short_wrapper);
+    assert!(
+        short_size.x > 40.0 && short_size.x < 320.0,
+        "short maxSize text must have positive intrinsic width < 320, got {short_size:?}"
+    );
+    assert!(
+        short_size.y > 20.0 && short_size.y < 80.0,
+        "short maxSize text must stay single-line height, got {short_size:?}"
+    );
+    assert_eq!(size_of(short_leaf), short_size);
+
+    // 4. `text("Very long...").maxSize(width: 320)`: must clamp to <= 320px and wrap cleanly.
+    let long_wrapper = top[3];
+    let long_leaf = children_of(long_wrapper)[0];
+    let long_size = size_of(long_wrapper);
+    assert!(
+        long_size.x > 200.0 && long_size.x <= 320.0,
+        "long maxSize text must clamp to <= 320px with positive width, got {long_size:?}"
+    );
+    assert!(
+        long_size.y > short_size.y * 2.0 && long_size.y < 600.0,
+        "long maxSize text must wrap across multiple lines cleanly, got {long_size:?}"
+    );
+    assert_eq!(size_of(long_leaf), long_size);
+
+    // 5. Weighted row cell: `row { box {}.weight(0.5); text(...).weight(0.5) }.size(1000, 100)`.
+    let weighted_row = top[4];
+    let weighted_items = children_of(weighted_row);
+    assert_eq!(weighted_items.len(), 2);
+    let weighted_box = weighted_items[0];
+    let weighted_wrapper = weighted_items[1];
+    let weighted_leaf = children_of(weighted_wrapper)[0];
+    assert_eq!(size_of(weighted_row), Vec2::new(1000.0, 100.0));
+    assert_eq!(size_of(weighted_box).x, 500.0);
+    let weighted_size = size_of(weighted_wrapper);
+    assert_eq!(weighted_size.x, 500.0);
+    assert!(
+        weighted_size.y > 20.0 && weighted_size.y < 200.0,
+        "weighted row text must have positive wrapped height, got {weighted_size:?}"
+    );
+    assert_eq!(size_of(weighted_leaf), weighted_size);
 }

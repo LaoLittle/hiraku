@@ -534,14 +534,17 @@ pub(crate) fn text_leaf_node(
 ) -> Node {
     let in_row = ctx.kind == ParentContainerKind::Row && !layout.positioned;
     let in_scroll_v = ctx.kind == ParentContainerKind::ScrollVertical && !layout.positioned;
-    // Only set `width: 100%` on the inner text leaf when the outer wrapper itself
-    // resolves to a definite width; otherwise a `width: 100%, min_width: 0` leaf
-    // inside a `width: Auto` flex wrapper collapses both nodes to 0px wide in Taffy.
+    // Only set `width: 100%` and `min_width: 0` on the inner text leaf when the outer wrapper
+    // itself resolves to a definite width. In Bevy 0.20's `measurement::resolve_axis`,
+    // `width: Auto` + `min_width: Px(0.0)` resolves `effective = preferred.or(min) = Some(0.0)`,
+    // collapsing `TextMeasure` to 0px wide! When `max_width` is set on an `Auto`-width wrapper,
+    // keep `width: Auto`, `min_width: Auto`, `max_width: 100%`, and `flex_shrink: 1.0` so short
+    // text keeps its intrinsic width while long text shrinks and wraps at the wrapper's `max_width`.
     let definite_wrapper_width = layout.width.is_some_and(|w| w != Length::Fit)
         || (is_authored_root && layout.width.is_none())
         || (in_row && layout.weight.is_some())
         || (in_scroll_v && layout.width.is_none());
-    let shrink_to_wrap = definite_wrapper_width || layout.max_width.is_some() || in_row;
+    let shrink_to_wrap = definite_wrapper_width || layout.max_width.is_some();
     if layout.text_fit {
         Node {
             position_type: PositionType::Absolute,
@@ -559,8 +562,13 @@ pub(crate) fn text_leaf_node(
             } else {
                 Val::Auto
             },
-            min_width: if shrink_to_wrap {
+            min_width: if definite_wrapper_width {
                 px(0.0)
+            } else {
+                Val::Auto
+            },
+            max_width: if !definite_wrapper_width && layout.max_width.is_some() {
+                percent(100.0)
             } else {
                 Val::Auto
             },
@@ -1299,7 +1307,6 @@ pub(crate) fn spawn_screen_node_in_context(
             align,
             layout,
         }) => {
-            let in_row = ctx.kind == ParentContainerKind::Row && !layout.positioned;
             let in_scroll_v = ctx.kind == ParentContainerKind::ScrollVertical && !layout.positioned;
             let base = Node {
                 display: Display::Flex,
@@ -1308,8 +1315,7 @@ pub(crate) fn spawn_screen_node_in_context(
                 } else {
                     Val::Auto
                 },
-                flex_shrink: if in_row { 1.0 } else { 0.0 },
-                min_width: if in_row { px(0.0) } else { Val::Auto },
+                flex_shrink: 0.0,
                 ..default()
             };
             let split = layout.needs_placement_split();
