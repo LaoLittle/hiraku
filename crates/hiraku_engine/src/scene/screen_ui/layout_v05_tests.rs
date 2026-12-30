@@ -2345,3 +2345,62 @@ fn r2_p2_9_allow_overlay_schema_and_lint_expect_component_ref_not_string_literal
         "lint must accept @module.fn in allowOverlay, got {good_diags:?}"
     );
 }
+
+#[test]
+fn scroll_vertical_text_fills_viewport_width_and_does_not_collapse_with_fit_or_max_width() {
+    let screen = eval(
+        r#"
+        box {
+            scroll {
+                text("Long book description paragraph that must wrap inside the 758px scroll viewport.")
+                    .fontSize(36)
+            }.position(x: 1368, y: 192).size(758, 832)
+            scroll {
+                text("Explicit fit text").width(.fit)
+            }.position(x: 0, y: 0).size(400, 200)
+            text("Auto text capped by maxSize").maxSize(width: 320)
+        }.size(2560, 1440)
+        "#,
+    );
+    let mut app = make_app();
+    let (_, _, box_e) = mount_spec(&mut app, &screen, false);
+    let box_children = app.world().get::<Children>(box_e).unwrap();
+    assert_eq!(box_children.len(), 3);
+
+    // 1. Direct `text(...)` inside vertical `scroll`: wrapper fills 100% of scroll content width,
+    //    and inner text leaf also fills 100% with min_width=0 so it wraps cleanly (never collapses to 0).
+    let scroll_v = box_children[0];
+    let scroll_content = app.world().get::<Children>(scroll_v).unwrap()[0];
+    let text_wrapper = app.world().get::<Children>(scroll_content).unwrap()[0];
+    let text_leaf = app.world().get::<Children>(text_wrapper).unwrap()[0];
+    let wrapper_node = app.world().get::<Node>(text_wrapper).unwrap();
+    let leaf_node = app.world().get::<Node>(text_leaf).unwrap();
+    assert_eq!(wrapper_node.width, Val::Percent(100.0));
+    assert_eq!(leaf_node.width, Val::Percent(100.0));
+    assert_eq!(leaf_node.min_width, Val::Px(0.0));
+    assert_eq!(leaf_node.flex_shrink, 1.0);
+
+    // 2. Explicit `.width(.fit)` inside vertical `scroll`: wrapper stays Auto, and leaf MUST stay Auto
+    //    so Taffy does not collapse a `width: 100%, min_width: 0` child inside an Auto wrapper to 0px.
+    let fit_scroll = box_children[1];
+    let fit_content = app.world().get::<Children>(fit_scroll).unwrap()[0];
+    let fit_wrapper = app.world().get::<Children>(fit_content).unwrap()[0];
+    let fit_leaf = app.world().get::<Children>(fit_wrapper).unwrap()[0];
+    assert_eq!(app.world().get::<Node>(fit_wrapper).unwrap().width, Val::Auto);
+    let fit_leaf_node = app.world().get::<Node>(fit_leaf).unwrap();
+    assert_eq!(fit_leaf_node.width, Val::Auto);
+    assert_eq!(fit_leaf_node.min_width, Val::Auto);
+    assert_eq!(fit_leaf_node.flex_shrink, 0.0);
+
+    // 3. `text(...).maxWidth(320)` without explicit width: wrapper is Auto + max_width=320,
+    //    so leaf keeps width=Auto (no 0px collapse) with min_width=0 and flex_shrink=1 to wrap at 320px.
+    let max_wrapper = box_children[2];
+    let max_leaf = app.world().get::<Children>(max_wrapper).unwrap()[0];
+    let max_wrapper_node = app.world().get::<Node>(max_wrapper).unwrap();
+    let max_leaf_node = app.world().get::<Node>(max_leaf).unwrap();
+    assert_eq!(max_wrapper_node.width, Val::Auto);
+    assert_eq!(max_wrapper_node.max_width, Val::Px(320.0));
+    assert_eq!(max_leaf_node.width, Val::Auto);
+    assert_eq!(max_leaf_node.min_width, Val::Px(0.0));
+    assert_eq!(max_leaf_node.flex_shrink, 1.0);
+}

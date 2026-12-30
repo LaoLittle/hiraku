@@ -534,11 +534,14 @@ pub(crate) fn text_leaf_node(
 ) -> Node {
     let in_row = ctx.kind == ParentContainerKind::Row && !layout.positioned;
     let in_scroll_v = ctx.kind == ParentContainerKind::ScrollVertical && !layout.positioned;
-    let constrained_width = layout.width.is_some_and(|w| w != Length::Fit)
+    // Only set `width: 100%` on the inner text leaf when the outer wrapper itself
+    // resolves to a definite width; otherwise a `width: 100%, min_width: 0` leaf
+    // inside a `width: Auto` flex wrapper collapses both nodes to 0px wide in Taffy.
+    let definite_wrapper_width = layout.width.is_some_and(|w| w != Length::Fit)
         || (is_authored_root && layout.width.is_none())
-        || layout.max_width.is_some()
         || (in_row && layout.weight.is_some())
-        || in_scroll_v;
+        || (in_scroll_v && layout.width.is_none());
+    let shrink_to_wrap = definite_wrapper_width || layout.max_width.is_some() || in_row;
     if layout.text_fit {
         Node {
             position_type: PositionType::Absolute,
@@ -551,17 +554,17 @@ pub(crate) fn text_leaf_node(
         }
     } else {
         Node {
-            width: if constrained_width {
+            width: if definite_wrapper_width {
                 percent(100.0)
             } else {
                 Val::Auto
             },
-            min_width: if constrained_width || in_row {
+            min_width: if shrink_to_wrap {
                 px(0.0)
             } else {
                 Val::Auto
             },
-            flex_shrink: if constrained_width || in_row { 1.0 } else { 0.0 },
+            flex_shrink: if shrink_to_wrap { 1.0 } else { 0.0 },
             ..default()
         }
     }
@@ -1297,8 +1300,14 @@ pub(crate) fn spawn_screen_node_in_context(
             layout,
         }) => {
             let in_row = ctx.kind == ParentContainerKind::Row && !layout.positioned;
+            let in_scroll_v = ctx.kind == ParentContainerKind::ScrollVertical && !layout.positioned;
             let base = Node {
                 display: Display::Flex,
+                width: if in_scroll_v {
+                    percent(100.0)
+                } else {
+                    Val::Auto
+                },
                 flex_shrink: if in_row { 1.0 } else { 0.0 },
                 min_width: if in_row { px(0.0) } else { Val::Auto },
                 ..default()
