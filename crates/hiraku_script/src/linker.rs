@@ -741,10 +741,27 @@ fn canonical_type(
     symbols: &mut crate::SymbolInterner,
     global_types: &[SymbolId],
 ) -> crate::ScriptType {
+    let mut active_structs = BTreeMap::new();
+    canonical_type_inner(ty, manifest, module, symbols, global_types, &mut active_structs)
+}
+
+fn canonical_type_inner(
+    ty: &crate::ScriptType,
+    manifest: &crate::SymbolManifest,
+    module: ModuleId,
+    symbols: &mut crate::SymbolInterner,
+    global_types: &[SymbolId],
+    active_structs: &mut BTreeMap<SymbolId, SymbolId>,
+) -> crate::ScriptType {
     use crate::ScriptType as T;
     let name = |id| manifest.resolve(id).unwrap_or("<invalid type symbol>");
     match ty {
-        T::Named(id) => T::Named(symbols.intern(name(*id))),
+        T::Named(id) => T::Named(
+            active_structs
+                .get(id)
+                .copied()
+                .unwrap_or_else(|| symbols.intern(name(*id))),
+        ),
         T::TypeParameter(id) => {
             T::TypeParameter(symbols.intern(format!("{}::{}", module.0, name(*id))))
         }
@@ -760,7 +777,9 @@ fn canonical_type(
             }),
             arguments: arguments
                 .iter()
-                .map(|ty| canonical_type(ty, manifest, module, symbols, global_types))
+                .map(|ty| {
+                    canonical_type_inner(ty, manifest, module, symbols, global_types, active_structs)
+                })
                 .collect(),
             variants: variants
                 .iter()
@@ -769,7 +788,16 @@ fn canonical_type(
                         n.clone(),
                         fields
                             .iter()
-                            .map(|ty| canonical_type(ty, manifest, module, symbols, global_types))
+                            .map(|ty| {
+                                canonical_type_inner(
+                                    ty,
+                                    manifest,
+                                    module,
+                                    symbols,
+                                    global_types,
+                                    active_structs,
+                                )
+                            })
                             .collect(),
                     )
                 })
@@ -780,27 +808,47 @@ fn canonical_type(
             arguments,
             fields,
             field_order,
-        } => T::Struct {
-            name: symbols.intern(if global_types.contains(id) {
+        } => {
+            let canonical_name = symbols.intern(if global_types.contains(id) {
                 format!("global::{}", name(*id))
             } else {
                 format!("{}::{}", module.0, name(*id))
-            }),
-            arguments: arguments
+            });
+            let canonical_args = arguments
                 .iter()
-                .map(|ty| canonical_type(ty, manifest, module, symbols, global_types))
-                .collect(),
-            fields: fields
+                .map(|ty| {
+                    canonical_type_inner(ty, manifest, module, symbols, global_types, active_structs)
+                })
+                .collect();
+            let prev = active_structs.insert(*id, canonical_name);
+            let canonical_fields = fields
                 .iter()
                 .map(|(key, ty)| {
                     (
                         key.clone(),
-                        canonical_type(ty, manifest, module, symbols, global_types),
+                        canonical_type_inner(
+                            ty,
+                            manifest,
+                            module,
+                            symbols,
+                            global_types,
+                            active_structs,
+                        ),
                     )
                 })
-                .collect(),
-            field_order: field_order.clone(),
-        },
+                .collect();
+            if let Some(prev) = prev {
+                active_structs.insert(*id, prev);
+            } else {
+                active_structs.remove(id);
+            }
+            T::Struct {
+                name: canonical_name,
+                arguments: canonical_args,
+                fields: canonical_fields,
+                field_order: field_order.clone(),
+            }
+        }
         T::Callable {
             contexts,
             receiver,
@@ -809,63 +857,83 @@ fn canonical_type(
         } => T::Callable {
             contexts: contexts
                 .iter()
-                .map(|ty| canonical_type(ty, manifest, module, symbols, global_types))
+                .map(|ty| {
+                    canonical_type_inner(ty, manifest, module, symbols, global_types, active_structs)
+                })
                 .collect(),
             receiver: receiver.as_deref().map(|ty| {
-                Box::new(canonical_type(
+                Box::new(canonical_type_inner(
                     ty,
                     manifest,
                     module,
                     symbols,
                     global_types,
+                    active_structs,
                 ))
             }),
             parameters: parameters
                 .iter()
-                .map(|ty| canonical_type(ty, manifest, module, symbols, global_types))
+                .map(|ty| {
+                    canonical_type_inner(ty, manifest, module, symbols, global_types, active_structs)
+                })
                 .collect(),
-            result: Box::new(canonical_type(
+            result: Box::new(canonical_type_inner(
                 result,
                 manifest,
                 module,
                 symbols,
                 global_types,
+                active_structs,
             )),
         },
         T::TupleOf(values) => T::TupleOf(
             values
                 .iter()
-                .map(|ty| canonical_type(ty, manifest, module, symbols, global_types))
+                .map(|ty| {
+                    canonical_type_inner(ty, manifest, module, symbols, global_types, active_structs)
+                })
                 .collect(),
         ),
         T::Union(values) => T::Union(
             values
                 .iter()
-                .map(|ty| canonical_type(ty, manifest, module, symbols, global_types))
+                .map(|ty| {
+                    canonical_type_inner(ty, manifest, module, symbols, global_types, active_structs)
+                })
                 .collect(),
         ),
-        T::List(inner) => T::List(Box::new(canonical_type(
+        T::List(inner) => T::List(Box::new(canonical_type_inner(
             inner,
             manifest,
             module,
             symbols,
             global_types,
+            active_structs,
         ))),
-        T::Optional(inner) => T::Optional(Box::new(canonical_type(
+        T::Optional(inner) => T::Optional(Box::new(canonical_type_inner(
             inner,
             manifest,
             module,
             symbols,
             global_types,
+            active_structs,
         ))),
         T::Map(key, value) => T::Map(
-            Box::new(canonical_type(key, manifest, module, symbols, global_types)),
-            Box::new(canonical_type(
+            Box::new(canonical_type_inner(
+                key,
+                manifest,
+                module,
+                symbols,
+                global_types,
+                active_structs,
+            )),
+            Box::new(canonical_type_inner(
                 value,
                 manifest,
                 module,
                 symbols,
                 global_types,
+                active_structs,
             )),
         ),
         T::Record(fields) => T::Record(
@@ -874,7 +942,14 @@ fn canonical_type(
                 .map(|(key, ty)| {
                     (
                         key.clone(),
-                        canonical_type(ty, manifest, module, symbols, global_types),
+                        canonical_type_inner(
+                            ty,
+                            manifest,
+                            module,
+                            symbols,
+                            global_types,
+                            active_structs,
+                        ),
                     )
                 })
                 .collect(),
@@ -885,7 +960,14 @@ fn canonical_type(
                 .map(|(key, ty)| {
                     (
                         key.clone(),
-                        canonical_type(ty, manifest, module, symbols, global_types),
+                        canonical_type_inner(
+                            ty,
+                            manifest,
+                            module,
+                            symbols,
+                            global_types,
+                            active_structs,
+                        ),
                     )
                 })
                 .collect(),

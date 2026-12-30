@@ -121,6 +121,9 @@ impl<'a> BlockFlow<'a> {
             HirExprKind::Call { callee, arguments, .. } => {
                 self.expression(callee) && arguments.iter().all(|arg| self.expression(arg.value))
             }
+            HirExprKind::BinaryIntrinsic { left, right, .. } => {
+                self.expression(left) && self.expression(right)
+            }
             HirExprKind::Binary { left, op, right } => {
                 self.expression(left)
                     && (self.expression(right) || matches!(op, BinaryOp::And | BinaryOp::Or))

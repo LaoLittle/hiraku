@@ -85,10 +85,13 @@ pub fn stdlib_symbols_from_tree(module: Option<&str>, tree: &SyntaxTree) -> Vec<
 }
 
 /// Symbols and automatically extracted documentation from the bundled HKS core standard library
-/// (`std/core.hks`).
+/// (`std/core.hks`) and built-in standard library modules (`std/testing.hks`).
 pub fn core_stdlib_symbols() -> Vec<CompletionSymbol> {
-    let tree = SyntaxTree::parse(hiraku_script::CORE_STDLIB_SOURCE);
-    stdlib_symbols_from_tree(None, &tree)
+    let core_tree = SyntaxTree::parse(hiraku_script::CORE_STDLIB_SOURCE);
+    let mut symbols = stdlib_symbols_from_tree(None, &core_tree);
+    let testing_tree = SyntaxTree::parse(hiraku_script::TESTING_STDLIB_SOURCE);
+    symbols.extend(stdlib_symbols_from_tree(Some("std.testing"), &testing_tree));
+    symbols
 }
 
 fn format_header_detail(source: &str, start: usize, end: usize) -> String {
@@ -2966,6 +2969,14 @@ fn destructuring_import_context<'a>(
     let target_module = if tokens[close_idx + 2].kind == TokenKind::At {
         let (raw_path, _) = parse_raw_at_path_tokens(tree, tokens, close_idx + 2)?;
         resolve_module_ref(current_module, &raw_path)
+    } else if tokens[close_idx + 2].kind == TokenKind::Ident
+        && tree.token_text(tokens[close_idx + 2]) == "std"
+        && close_idx + 4 < tokens.len()
+        && tokens[close_idx + 3].kind == TokenKind::Dot
+        && tokens[close_idx + 4].kind == TokenKind::Ident
+        && tree.token_text(tokens[close_idx + 4]) == "testing"
+    {
+        "std.testing".to_string()
     } else if tokens[close_idx + 2].kind == TokenKind::Ident {
         let alias = tree.token_text(tokens[close_idx + 2]);
         bindings.aliases.get(alias)?.clone()
@@ -3010,23 +3021,35 @@ fn module_bindings(
         let is_top_level = scope_id == 0;
         let in_scope = s_start <= cursor && cursor <= s_end && tokens[i].span.start < cursor;
         if tree.token_text(tokens[i]) == "let" {
-            // Pattern 1: `let alias = @mod.path`
+            // Pattern 1: `let alias = @mod.path` or `let alias = std.testing`
             if i + 3 < tokens.len()
                 && tokens[i + 1].kind == TokenKind::Ident
                 && tokens[i + 2].kind == TokenKind::Eq
-                && tokens[i + 3].kind == TokenKind::At
-                && let Some((raw_path, stmt_end)) = parse_raw_at_path_tokens(tree, tokens, i + 3)
+                && ((tokens[i + 3].kind == TokenKind::At)
+                    || (tokens[i + 3].kind == TokenKind::Ident
+                        && tree.token_text(tokens[i + 3]) == "std"
+                        && i + 5 < tokens.len()
+                        && tokens[i + 4].kind == TokenKind::Dot
+                        && tokens[i + 5].kind == TokenKind::Ident
+                        && tree.token_text(tokens[i + 5]) == "testing"))
             {
-                let mod_path = resolve_module_ref(current_module, &raw_path);
-                if in_scope {
-                    let alias = tree.token_text(tokens[i + 1]).to_owned();
-                    out.aliases.insert(alias, mod_path);
-                }
-                if is_top_level && stmt_end <= cursor {
-                    out.last_top_level_import_end = Some(
-                        out.last_top_level_import_end
-                            .map_or(stmt_end, |prev| prev.max(stmt_end)),
-                    );
+                let parsed = if tokens[i + 3].kind == TokenKind::At {
+                    parse_raw_at_path_tokens(tree, tokens, i + 3)
+                        .map(|(raw, end)| (resolve_module_ref(current_module, &raw), end))
+                } else {
+                    Some(("std.testing".to_string(), tokens[i + 5].span.end))
+                };
+                if let Some((mod_path, stmt_end)) = parsed {
+                    if in_scope {
+                        let alias = tree.token_text(tokens[i + 1]).to_owned();
+                        out.aliases.insert(alias, mod_path);
+                    }
+                    if is_top_level && stmt_end <= cursor {
+                        out.last_top_level_import_end = Some(
+                            out.last_top_level_import_end
+                                .map_or(stmt_end, |prev| prev.max(stmt_end)),
+                        );
+                    }
                 }
             }
             // Pattern 2: `let .{ a, b } = @mod.path`
@@ -3048,28 +3071,40 @@ fn module_bindings(
                 if j + 2 < tokens.len()
                     && tokens[j].kind == TokenKind::CloseBrace
                     && tokens[j + 1].kind == TokenKind::Eq
-                    && tokens[j + 2].kind == TokenKind::At
-                    && let Some((raw_path, stmt_end)) =
-                        parse_raw_at_path_tokens(tree, tokens, j + 2)
                 {
-                    let mod_path = resolve_module_ref(current_module, &raw_path);
-                    if in_scope && tokens[j + 2].span.start < cursor {
-                        for n in &names {
-                            out.destructured.push((n.clone(), mod_path.clone()));
+                    let parsed = if tokens[j + 2].kind == TokenKind::At {
+                        parse_raw_at_path_tokens(tree, tokens, j + 2)
+                            .map(|(raw, end)| (resolve_module_ref(current_module, &raw), end))
+                    } else if tokens[j + 2].kind == TokenKind::Ident
+                        && tree.token_text(tokens[j + 2]) == "std"
+                        && j + 4 < tokens.len()
+                        && tokens[j + 3].kind == TokenKind::Dot
+                        && tokens[j + 4].kind == TokenKind::Ident
+                        && tree.token_text(tokens[j + 4]) == "testing"
+                    {
+                        Some(("std.testing".to_string(), tokens[j + 4].span.end))
+                    } else {
+                        None
+                    };
+                    if let Some((mod_path, stmt_end)) = parsed {
+                        if in_scope && tokens[j + 2].span.start < cursor {
+                            for n in &names {
+                                out.destructured.push((n.clone(), mod_path.clone()));
+                            }
                         }
-                    }
-                    if is_top_level && stmt_end <= cursor {
-                        out.top_level_destructured_imports.push(DestructuredImportSpan {
-                            canonical_module: mod_path,
-                            open_brace_end,
-                            close_brace_start: tokens[j].span.start,
-                            has_members: !names.is_empty(),
-                            last_member_end,
-                        });
-                        out.last_top_level_import_end = Some(
-                            out.last_top_level_import_end
-                                .map_or(stmt_end, |prev| prev.max(stmt_end)),
-                        );
+                        if is_top_level && stmt_end <= cursor {
+                            out.top_level_destructured_imports.push(DestructuredImportSpan {
+                                canonical_module: mod_path,
+                                open_brace_end,
+                                close_brace_start: tokens[j].span.start,
+                                has_members: !names.is_empty(),
+                                last_member_end,
+                            });
+                            out.last_top_level_import_end = Some(
+                                out.last_top_level_import_end
+                                    .map_or(stmt_end, |prev| prev.max(stmt_end)),
+                            );
+                        }
                     }
                 }
             }

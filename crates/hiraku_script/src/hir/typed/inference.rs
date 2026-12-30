@@ -62,6 +62,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
             struct_constructions_by_name: self.struct_constructions_by_name,
             type_parameters: self.type_parameters,
             type_expansions: self.type_expansions,
+            type_indirection_depth: self.type_indirection_depth,
             current_function: self.current_function,
             return_context: self.return_context,
             loop_depth: self.loop_depth,

@@ -87,6 +87,7 @@ pub mod native;
 pub mod objects;
 pub mod persistence;
 pub mod source_text;
+mod std_modules;
 pub use objects::{ObjectHeap, ObjectId};
 mod fingerprint;
 mod globals;
@@ -183,7 +184,6 @@ pub use vm::{
     BYTECODE_VERSION, Bytecode, CompileError, Constant, GlobalDeclaration, Instruction, SymbolCall,
     Vm, VmError, VmEvent, VmSnapshot, VmStatus, compile_with_manifest,
 };
-/// Source code of the bundled HKS core standard library (`std/core.hks`).
-pub const CORE_STDLIB_SOURCE: &str = include_str!("std/core.hks");
+pub use std_modules::{CORE_STDLIB_SOURCE, TESTING_STDLIB_SOURCE};
 
 extern crate self as hiraku_script;

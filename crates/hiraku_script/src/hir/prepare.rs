@@ -64,8 +64,10 @@ pub(crate) fn prepare_with_context(
             span: error.span,
         }]
     })?;
+    let mut source = source.clone();
+    crate::std_modules::rewrite_std_modules(&mut source)?;
     let work = std::cell::Cell::new(0);
-    let source = protocols::resolve(source, &CORE, manifest, external_types, &work)?;
+    let source = protocols::resolve(&source, &CORE, manifest, external_types, &work)?;
     let source = &source;
     static NORMALIZED_CORE: std::sync::LazyLock<Program> = std::sync::LazyLock::new(|| {
         protocols::resolve(
@@ -81,7 +83,21 @@ pub(crate) fn prepare_with_context(
         )
         .expect("bundled standard library protocol implementations must be valid")
     });
-    let core = &*NORMALIZED_CORE;
+    static NORMALIZED_STD_MODULES: std::sync::LazyLock<Vec<Stmt>> =
+        std::sync::LazyLock::new(|| {
+            let testing = protocols::resolve(
+                crate::std_modules::parsed_testing_program(),
+                &CORE,
+                None,
+                None,
+                &std::cell::Cell::new(0),
+            )
+            .expect("bundled std.testing library must resolve protocols cleanly");
+            let mut combined = NORMALIZED_CORE.statements.clone();
+            combined.extend(testing.statements);
+            combined
+        });
+    let bundled = &*NORMALIZED_STD_MODULES;
     // Import only referenced standard declarations and their dependencies. The
     // resulting bytecode remains self-contained without copying unused helpers.
     let mut needed = crate::normalize_program_symbols(source, None)
@@ -108,7 +124,7 @@ pub(crate) fn prepare_with_context(
         .collect::<std::collections::BTreeSet<_>>();
     loop {
         let mut changed = false;
-        for (index, declaration) in core.statements.iter().enumerate() {
+        for (index, declaration) in bundled.iter().enumerate() {
             let referenced = match declaration {
                 Stmt::Enum { name, .. }
                 | Stmt::TypeAlias { name, .. }
@@ -161,7 +177,7 @@ pub(crate) fn prepare_with_context(
         .iter()
         .map(|statement| (statement, false))
         .chain(
-            core.statements
+            bundled
                 .iter()
                 .enumerate()
                 .filter_map(|(index, statement)| {

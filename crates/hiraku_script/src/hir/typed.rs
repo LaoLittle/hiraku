@@ -194,6 +194,11 @@ pub enum HirExprKind<'hir> {
         operation: crate::intrinsics::Intrinsic,
         argument: &'hir HirExpr<'hir>,
     },
+    BinaryIntrinsic {
+        operation: crate::intrinsics::BinaryIntrinsic,
+        left: &'hir HirExpr<'hir>,
+        right: &'hir HirExpr<'hir>,
+    },
     GuardNever(&'hir HirExpr<'hir>),
     Literal(HirLiteral<'hir>),
     Local(HirLocalId),
@@ -770,7 +775,8 @@ struct Lowerer<'hir, 'manifest> {
     struct_constructions: BTreeMap<SymbolId, Arc<crate::call_binding::StructConstructionSpec>>,
     struct_constructions_by_name: BTreeMap<String, Arc<crate::call_binding::StructConstructionSpec>>,
     type_parameters: Vec<BTreeMap<String, ScriptType>>,
-    type_expansions: Vec<String>,
+    type_expansions: Vec<(String, usize)>,
+    type_indirection_depth: usize,
     current_function: Option<HirFunctionId>,
     return_context: Vec<Option<ScriptType>>,
     loop_depth: usize,
@@ -887,6 +893,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
             struct_constructions_by_name: BTreeMap::new(),
             type_parameters: Vec::new(),
             type_expansions: Vec::new(),
+            type_indirection_depth: 0,
             current_function: None,
             return_context: Vec::new(),
             loop_depth: 0,
@@ -2788,7 +2795,9 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                     self.error(format!("cannot reassign immutable binding `{name}`; declare it with `var` (or `global var` for a global binding); `let` still permits object field updates"), *span);
                     return None;
                 }
-                let expected = self.place_type(target);
+                let expected = self
+                    .place_type(target)
+                    .map(|ty| self.unfold_recursive_struct_type(&ty, None, *span));
                 let value = self.lower_expression_expected(value, expected.as_ref());
                 let value = self.committed_value(value);
                 if let Some(expected) = expected {
@@ -3330,7 +3339,26 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                         expression.span,
                     );
                 }
+                let owner_struct = match self.expression_type(object) {
+                    ScriptType::Struct {
+                        name, arguments, ..
+                    } => Some((*name, arguments.clone())),
+                    ScriptType::Optional(inner) => match inner.as_ref() {
+                        ScriptType::Struct {
+                            name, arguments, ..
+                        } => Some((*name, arguments.clone())),
+                        _ => None,
+                    },
+                    _ => None,
+                };
                 let mut ty = member_type(self.expression_type(object), name);
+                ty = self.unfold_recursive_struct_type(
+                    &ty,
+                    owner_struct
+                        .as_ref()
+                        .map(|(sym, args)| (*sym, args.as_slice())),
+                    expression.span,
+                );
                 if optional_field {
                     ty = ScriptType::Optional(Box::new(ty));
                 }
@@ -3527,6 +3555,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                         );
                     }
                     if crate::intrinsics::resolve(name).is_some()
+                        || crate::intrinsics::resolve_binary(name).is_some()
                         || crate::intrinsics::binary(name).is_some()
                         || crate::intrinsics::auto_op(name).is_some()
                     {
@@ -3635,6 +3664,47 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                     return self.alloc_expression(
                         HirExprKind::Binary { left, op, right },
                         result,
+                        expression.span,
+                    );
+                }
+                if let Some(name) = intrinsic_name.as_deref()
+                    && let Some(definition) = crate::intrinsics::resolve_binary(name)
+                {
+                    if arguments.len() != 2
+                        || trailing_block.is_some()
+                        || !type_arguments.is_empty()
+                    {
+                        self.error(
+                            format!("intrinsic `{name}` requires exactly two arguments"),
+                            expression.span,
+                        );
+                        return self.alloc_expression(
+                            HirExprKind::Literal(HirLiteral::Unit),
+                            ScriptType::Any,
+                            expression.span,
+                        );
+                    }
+                    let left =
+                        self.lower_expression_expected(&arguments[0].value, Some(&definition.left));
+                    let right =
+                        self.lower_expression_expected(&arguments[1].value, Some(&definition.right));
+                    self.check_assignment(
+                        &definition.left,
+                        &self.expression_type(left).clone(),
+                        arguments[0].span,
+                    );
+                    self.check_assignment(
+                        &definition.right,
+                        &self.expression_type(right).clone(),
+                        arguments[1].span,
+                    );
+                    return self.alloc_expression(
+                        HirExprKind::BinaryIntrinsic {
+                            operation: definition.operation,
+                            left,
+                            right,
+                        },
+                        definition.result.clone(),
                         expression.span,
                     );
                 }
@@ -4313,13 +4383,18 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                 }
             }
             ExprKind::StructLiteral(fields) | ExprKind::TypedStructLiteral { fields, .. } => {
-                if let ExprKind::TypedStructLiteral { type_name, .. } = &expression.kind
-                    && let Some(ScriptType::Struct {
-                        name,
-                        arguments,
-                        fields: expected_fields,
-                        field_order,
-                    }) = self.instantiate_named_type(type_name, &[], expression.span)
+                let resolved_named =
+                    if let ExprKind::TypedStructLiteral { type_name, .. } = &expression.kind {
+                        self.instantiate_named_type(type_name, &[], expression.span)
+                    } else {
+                        None
+                    };
+                if let Some(ScriptType::Struct {
+                    name,
+                    arguments,
+                    fields: expected_fields,
+                    field_order,
+                }) = resolved_named
                 {
                     return self.lower_nominal_struct_literal(
                         name,
@@ -4371,12 +4446,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                     }
                 }
                 let fields = self.arena.alloc_slice_copy(&fields);
-                let ty = match &expression.kind {
-                    ExprKind::TypedStructLiteral { type_name, .. } => self
-                        .instantiate_named_type(type_name, &[], expression.span)
-                        .unwrap_or(ScriptType::Record(record)),
-                    _ => ScriptType::Record(record),
-                };
+                let ty = resolved_named.unwrap_or(ScriptType::Record(record));
                 (HirExprKind::Map { type_name, fields }, ty)
             }
             ExprKind::Lambda { parameters, body } => {
@@ -6309,20 +6379,19 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
         let mut seen_explicit = BTreeSet::new();
         let mut lowered_fields = Vec::with_capacity(expected_fields.len().max(syntax_fields.len()));
         for field in syntax_fields {
+            let expected_field = expected_fields
+                .get(&field.name)
+                .map(|ty| self.unfold_recursive_struct_type(ty, Some((name, arguments)), field.span));
             if !seen_explicit.insert(field.name.as_str()) {
                 self.error(
                     format!("duplicate field `{}` in struct literal", field.name),
                     field.span,
                 );
-                let _ = self.lower_expression_expected(
-                    &field.value,
-                    expected_fields.get(&field.name),
-                );
+                let _ = self.lower_expression_expected(&field.value, expected_field.as_ref());
                 continue;
             }
             let field_sym = self.symbol(&field.name);
-            let value =
-                self.lower_expression_expected(&field.value, expected_fields.get(&field.name));
+            let value = self.lower_expression_expected(&field.value, expected_field.as_ref());
             actual_fields.insert(field.name.clone(), self.expression_type(value).clone());
             lowered_fields.push((field_sym, value));
         }
@@ -6742,9 +6811,11 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
         trailing_block: Option<&crate::Block>,
         expected_result: Option<&ScriptType>,
     ) -> &'hir HirExpr<'hir> {
+        let mut expected_result_subs = BTreeMap::new();
+        let mut unwrapped_expected_result = None;
         if literal_signature.is_none()
             && explicit_types.is_empty()
-            && let Some(expected) = expected_result.filter(|ty| **ty != ScriptType::Any)
+            && let Some(expected) = expected_result
             && let Some((type_parameters, _, result)) = self.generic_signature(function)
             && !type_parameters.is_empty()
         {
@@ -6766,14 +6837,32 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                 }
                 _ => expected,
             };
-            let mut substitutions = BTreeMap::new();
-            infer_type_argument(&result, expected, &mut substitutions);
-            if let Some(types) = type_parameters
-                .iter()
-                .map(|parameter| substitutions.get(parameter).cloned())
-                .collect::<Option<Vec<_>>>()
-            {
-                explicit_types = types;
+            unwrapped_expected_result = Some(expected);
+            if *expected != ScriptType::Any {
+                infer_type_argument(&result, expected, &mut expected_result_subs);
+                let user_type_parameters: Vec<SymbolId> = type_parameters
+                    .iter()
+                    .copied()
+                    .filter(|param| {
+                        !self
+                            .symbols
+                            .resolve(*param)
+                            .is_some_and(|name| name.starts_with("assoc#"))
+                    })
+                    .collect();
+                if !user_type_parameters.is_empty()
+                    && let Some(types) = user_type_parameters
+                        .iter()
+                        .map(|parameter| {
+                            expected_result_subs
+                                .get(parameter)
+                                .filter(|ty| !type_contains_any(ty))
+                                .cloned()
+                        })
+                        .collect::<Option<Vec<_>>>()
+                {
+                    explicit_types = types;
+                }
             }
         }
         let (paren_args, trailing_syntax) =
@@ -6874,10 +6963,26 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
         } else {
             self.infer_call_types(function, callee, &[])
         };
-        if let Some(signature) = literal_signature
-            && let Some(expected) = expected_result.filter(|ty| **ty != ScriptType::Any)
-        {
-            infer_type_argument(&signature.result, expected, &mut contextual_bindings);
+        let mut literal_expected_subs = BTreeMap::new();
+        if let Some(signature) = literal_signature {
+            if let Some(expected) = expected_result.filter(|ty| **ty != ScriptType::Any) {
+                infer_type_argument(&signature.result, expected, &mut literal_expected_subs);
+                for (param, ty) in &literal_expected_subs {
+                    if !type_contains_any(ty) {
+                        contextual_bindings
+                            .entry(*param)
+                            .or_insert_with(|| ty.clone());
+                    }
+                }
+            }
+        } else if explicit_types.is_empty() {
+            for (param, ty) in &expected_result_subs {
+                if !type_contains_any(ty) {
+                    contextual_bindings
+                        .entry(*param)
+                        .or_insert_with(|| ty.clone());
+                }
+            }
         }
 
         let call_shape = self.single_call_shape_signature(
@@ -7418,6 +7523,73 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
             }
             untyped
         };
+
+        for (param, ty) in &literal_expected_subs {
+            contextual_bindings
+                .entry(*param)
+                .or_insert_with(|| ty.clone());
+        }
+        if literal_signature.is_none()
+            && explicit_types.is_empty()
+            && !expected_result_subs.is_empty()
+            && let Some((type_parameters, parameters, result)) = self.generic_signature(function)
+        {
+            let user_type_parameters: Vec<SymbolId> = type_parameters
+                .iter()
+                .copied()
+                .filter(|param| {
+                    !self
+                        .symbols
+                        .resolve(*param)
+                        .is_some_and(|name| name.starts_with("assoc#"))
+                })
+                .collect();
+            if !user_type_parameters.is_empty() {
+                let arg_bindings = self.infer_call_types(function, callee, &lowered_arguments_vec);
+                let all_bound_by_args = user_type_parameters
+                    .iter()
+                    .all(|param| arg_bindings.contains_key(param));
+                if !all_bound_by_args {
+                    if let Some(types) = user_type_parameters
+                        .iter()
+                        .map(|param| {
+                            arg_bindings
+                                .get(param)
+                                .or_else(|| expected_result_subs.get(param))
+                                .cloned()
+                        })
+                        .collect::<Option<Vec<_>>>()
+                    {
+                        explicit_types = types;
+                    }
+                } else if let Some(expected) = unwrapped_expected_result {
+                    let arg_result = self.substituted_type(&result, &arg_bindings, call_span);
+                    if !expected.accepts(&arg_result)
+                        && let Some(types) = user_type_parameters
+                            .iter()
+                            .map(|param| expected_result_subs.get(param).cloned())
+                            .collect::<Option<Vec<_>>>()
+                    {
+                        let fallback_result =
+                            self.substituted_type(&result, &expected_result_subs, call_span);
+                        let params_accept_args = parameters.len() == lowered_arguments_vec.len()
+                            && parameters.iter().zip(&lowered_arguments_vec).all(
+                                |(param_ty, arg)| {
+                                    let expected_param = self.substituted_type(
+                                        param_ty,
+                                        &expected_result_subs,
+                                        arg.span,
+                                    );
+                                    expected_param.accepts(self.expression_type(arg.value))
+                                },
+                            );
+                        if expected.accepts(&fallback_result) && params_accept_args {
+                            explicit_types = types;
+                        }
+                    }
+                }
+            }
+        }
 
         if !skip_post_arity_check
             && let Some(ref params) = expected_parameters
@@ -8032,6 +8204,11 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
         expression: &Expr,
         expected: Option<&ScriptType>,
     ) -> &'hir HirExpr<'hir> {
+        if let Some(ScriptType::Named(sym)) = expected
+            && let Some(unfolded) = self.resolve_recursive_struct_named(*sym, None, expression.span)
+        {
+            return self.lower_expression_expected_inner(expression, Some(&unfolded));
+        }
         if let Some(ScriptType::Union(types)) = expected {
             let member = match &expression.kind {
                 ExprKind::Symbol(name) => Some((name.as_str(), false)),
@@ -10977,9 +11154,18 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                     .collect::<Option<_>>()?,
             )),
             TypeExprKind::Union(values) => {
+                let is_indirection = values.len() >= 2;
+                if is_indirection {
+                    self.type_indirection_depth += 1;
+                }
                 let mut alternatives = Vec::with_capacity(values.len());
                 for value in values {
-                    let ty = self.type_from_ast(value)?;
+                    let Some(ty) = self.type_from_ast(value) else {
+                        if is_indirection {
+                            self.type_indirection_depth -= 1;
+                        }
+                        return None;
+                    };
                     match ty {
                         ScriptType::Union(types) => {
                             for ty in types {
@@ -10996,6 +11182,9 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                         }
                     }
                 }
+                if is_indirection {
+                    self.type_indirection_depth -= 1;
+                }
                 Some(match alternatives.len() {
                     0 => ScriptType::Never,
                     1 => alternatives.pop().expect("one union alternative"),
@@ -11008,14 +11197,22 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                 parameters,
                 result,
             } => {
+                self.type_indirection_depth += 1;
                 let checked_contexts: Vec<ScriptType> = if contexts.len() > u8::MAX as usize {
                     self.error("too many `@:context` types (maximum 255)", ty.span);
                     Vec::new()
                 } else {
-                    contexts
+                    match contexts
                         .iter()
                         .map(|ctx_ty| self.type_from_ast(ctx_ty))
-                        .collect::<Option<_>>()?
+                        .collect::<Option<Vec<_>>>()
+                    {
+                        Some(v) => v,
+                        None => {
+                            self.type_indirection_depth -= 1;
+                            return None;
+                        }
+                    }
                 };
                 for j in 1..checked_contexts.len() {
                     if (0..j).any(|i| {
@@ -11034,17 +11231,40 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                         );
                     }
                 }
+                let lowered_receiver = match receiver {
+                    Some(receiver) => match self.type_from_ast(receiver) {
+                        Some(r) => Some(Box::new(r)),
+                        None => {
+                            self.type_indirection_depth -= 1;
+                            return None;
+                        }
+                    },
+                    None => None,
+                };
+                let lowered_parameters = match parameters
+                    .iter()
+                    .map(|ty| self.type_from_ast(ty))
+                    .collect::<Option<Vec<_>>>()
+                {
+                    Some(p) => p,
+                    None => {
+                        self.type_indirection_depth -= 1;
+                        return None;
+                    }
+                };
+                let lowered_result = match self.type_from_ast(result) {
+                    Some(r) => Box::new(r),
+                    None => {
+                        self.type_indirection_depth -= 1;
+                        return None;
+                    }
+                };
+                self.type_indirection_depth -= 1;
                 Some(ScriptType::Callable {
                     contexts: checked_contexts,
-                    receiver: match receiver {
-                        Some(receiver) => Some(Box::new(self.type_from_ast(receiver)?)),
-                        None => None,
-                    },
-                    parameters: parameters
-                        .iter()
-                        .map(|ty| self.type_from_ast(ty))
-                        .collect::<Option<_>>()?,
-                    result: Box::new(self.type_from_ast(result)?),
+                    receiver: lowered_receiver,
+                    parameters: lowered_parameters,
+                    result: lowered_result,
                 })
             }
             TypeExprKind::Named(name) => {
@@ -11072,21 +11292,35 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                     );
                     return None;
                 }
+                let is_indirection = matches!(name.as_str(), "Optional" | "List" | "Map");
+                if is_indirection {
+                    self.type_indirection_depth += 1;
+                }
                 let arguments = arguments
                     .iter()
                     .map(|argument| self.type_from_ast(argument))
-                    .collect::<Option<Vec<_>>>()?;
+                    .collect::<Option<Vec<_>>>();
+                if is_indirection {
+                    self.type_indirection_depth -= 1;
+                }
+                let arguments = arguments?;
                 self.require_named_type(name, &arguments, ty.span)
             }
             TypeExprKind::Nullable(inner) => {
-                let inner = self.type_from_ast(inner)?;
+                self.type_indirection_depth += 1;
+                let inner = self.type_from_ast(inner);
+                self.type_indirection_depth -= 1;
+                let inner = inner?;
                 Some(match inner {
                     ScriptType::Optional(inner) => ScriptType::Optional(inner),
                     inner => ScriptType::Optional(Box::new(inner)),
                 })
             }
             TypeExprKind::List(inner) => {
-                Some(ScriptType::List(Box::new(self.type_from_ast(inner)?)))
+                self.type_indirection_depth += 1;
+                let inner = self.type_from_ast(inner);
+                self.type_indirection_depth -= 1;
+                Some(ScriptType::List(Box::new(inner?)))
             }
             TypeExprKind::Record(fields) => Some(ScriptType::Record(
                 fields
@@ -11209,11 +11443,12 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                 );
                 return None;
             }
-            if self.type_expansions.iter().any(|v| v == name) {
+            if self.type_expansions.iter().any(|(v, _)| v == name) {
                 self.error("recursive enum payloads are not supported yet", span);
                 return None;
             }
-            self.type_expansions.push(name.to_string());
+            self.type_expansions
+                .push((name.to_string(), self.type_indirection_depth));
             self.type_parameters.push(
                 parameters
                     .iter()
@@ -11327,14 +11562,25 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                 );
                 return None;
             }
-            if self.type_expansions.iter().any(|expanded| expanded == name) {
+            if let Some((_, entry_indirection)) = self
+                .type_expansions
+                .iter()
+                .rev()
+                .find(|(expanded, _)| expanded == name)
+            {
+                if matches!(declaration.as_ref(), Stmt::Struct { .. })
+                    && self.type_indirection_depth > *entry_indirection
+                {
+                    return Some(ScriptType::Named(self.nominal_symbol(name)));
+                }
                 self.error(
                     format!("recursive type alias `{name}` requires an indirection type"),
                     span,
                 );
                 return None;
             }
-            self.type_expansions.push(name.to_string());
+            self.type_expansions
+                .push((name.to_string(), self.type_indirection_depth));
             self.type_parameters.push(
                 parameters
                     .iter()
@@ -11696,6 +11942,129 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
         result
     }
 
+    fn resolve_recursive_struct_named(
+        &mut self,
+        sym: SymbolId,
+        owner_struct: Option<(SymbolId, &[ScriptType])>,
+        span: Span,
+    ) -> Option<ScriptType> {
+        let resolved_name = self.symbols.resolve(sym)?.to_owned();
+        let decl_name = if matches!(
+            self.type_declaration(&resolved_name).map(Arc::as_ref),
+            Some(Stmt::Struct { .. })
+        ) {
+            Some(resolved_name)
+        } else if resolved_name.contains(':') {
+            let candidates: Vec<String> = self
+                .external_types
+                .iter()
+                .filter(|(_, stmt)| matches!(stmt.as_ref(), Stmt::Struct { .. }))
+                .map(|(k, _)| k.clone())
+                .collect();
+            candidates
+                .into_iter()
+                .find(|candidate| self.nominal_symbol(candidate) == sym)
+        } else {
+            None
+        }?;
+        let param_count = match self.type_declaration(&decl_name).map(Arc::as_ref) {
+            Some(Stmt::Struct {
+                type_parameters, ..
+            }) => type_parameters.len(),
+            _ => return None,
+        };
+        let args: &[ScriptType] = if let Some((owner_sym, owner_args)) = owner_struct
+            && owner_sym == sym
+            && owner_args.len() == param_count
+        {
+            owner_args
+        } else if param_count == 0 {
+            &[]
+        } else {
+            return None;
+        };
+        self.instantiate_named_type(&decl_name, args, span)
+    }
+
+    fn unfold_recursive_struct_type(
+        &mut self,
+        ty: &ScriptType,
+        owner_struct: Option<(SymbolId, &[ScriptType])>,
+        span: Span,
+    ) -> ScriptType {
+        if !type_contains_named(ty) {
+            return ty.clone();
+        }
+        match ty {
+            ScriptType::Named(sym) => self
+                .resolve_recursive_struct_named(*sym, owner_struct, span)
+                .unwrap_or_else(|| ty.clone()),
+            ScriptType::Optional(inner) => ScriptType::Optional(Box::new(
+                self.unfold_recursive_struct_type(inner, owner_struct, span),
+            )),
+            ScriptType::List(inner) => ScriptType::List(Box::new(
+                self.unfold_recursive_struct_type(inner, owner_struct, span),
+            )),
+            ScriptType::Map(key, value) => ScriptType::Map(
+                Box::new(self.unfold_recursive_struct_type(key, owner_struct, span)),
+                Box::new(self.unfold_recursive_struct_type(value, owner_struct, span)),
+            ),
+            ScriptType::TupleOf(items) => ScriptType::TupleOf(
+                items
+                    .iter()
+                    .map(|item| self.unfold_recursive_struct_type(item, owner_struct, span))
+                    .collect(),
+            ),
+            ScriptType::Union(arms) => ScriptType::Union(
+                arms.iter()
+                    .map(|arm| self.unfold_recursive_struct_type(arm, owner_struct, span))
+                    .collect(),
+            ),
+            ScriptType::Callable {
+                contexts,
+                receiver,
+                parameters,
+                result,
+            } => ScriptType::Callable {
+                contexts: contexts
+                    .iter()
+                    .map(|ctx| self.unfold_recursive_struct_type(ctx, owner_struct, span))
+                    .collect(),
+                receiver: receiver.as_deref().map(|recv| {
+                    Box::new(self.unfold_recursive_struct_type(recv, owner_struct, span))
+                }),
+                parameters: parameters
+                    .iter()
+                    .map(|param| self.unfold_recursive_struct_type(param, owner_struct, span))
+                    .collect(),
+                result: Box::new(self.unfold_recursive_struct_type(result, owner_struct, span)),
+            },
+            ScriptType::Record(fields) => ScriptType::Record(
+                fields
+                    .iter()
+                    .map(|(k, v)| {
+                        (
+                            k.clone(),
+                            self.unfold_recursive_struct_type(v, owner_struct, span),
+                        )
+                    })
+                    .collect(),
+            ),
+            ScriptType::PartialRecord(fields) => ScriptType::PartialRecord(
+                fields
+                    .iter()
+                    .map(|(k, v)| {
+                        (
+                            k.clone(),
+                            self.unfold_recursive_struct_type(v, owner_struct, span),
+                        )
+                    })
+                    .collect(),
+            ),
+            _ => ty.clone(),
+        }
+    }
+
     fn expression_type(&self, expression: &HirExpr<'hir>) -> &ScriptType {
         self.types
             .get(expression.ty)
@@ -11711,6 +12080,69 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
             message: message.into(),
             span,
         });
+    }
+}
+
+fn type_contains_named(ty: &ScriptType) -> bool {
+    match ty {
+        ScriptType::Named(_) => true,
+        ScriptType::Optional(inner) | ScriptType::List(inner) => type_contains_named(inner),
+        ScriptType::Map(key, value) => type_contains_named(key) || type_contains_named(value),
+        ScriptType::TupleOf(items) | ScriptType::Union(items) => {
+            items.iter().any(type_contains_named)
+        }
+        ScriptType::Callable {
+            contexts,
+            receiver,
+            parameters,
+            result,
+        } => {
+            contexts.iter().any(type_contains_named)
+                || receiver.as_deref().is_some_and(type_contains_named)
+                || parameters.iter().any(type_contains_named)
+                || type_contains_named(result)
+        }
+        ScriptType::Record(fields) | ScriptType::PartialRecord(fields) => {
+            fields.values().any(type_contains_named)
+        }
+        _ => false,
+    }
+}
+
+fn type_contains_any(ty: &ScriptType) -> bool {
+    match ty {
+        ScriptType::Any => true,
+        ScriptType::Optional(inner) | ScriptType::List(inner) => type_contains_any(inner),
+        ScriptType::Map(key, value) => type_contains_any(key) || type_contains_any(value),
+        ScriptType::TupleOf(items) | ScriptType::Union(items) => {
+            items.iter().any(type_contains_any)
+        }
+        ScriptType::Callable {
+            contexts,
+            receiver,
+            parameters,
+            result,
+        } => {
+            contexts.iter().any(type_contains_any)
+                || receiver.as_deref().is_some_and(type_contains_any)
+                || parameters.iter().any(type_contains_any)
+                || type_contains_any(result)
+        }
+        ScriptType::Record(fields) | ScriptType::PartialRecord(fields) => {
+            fields.values().any(type_contains_any)
+        }
+        ScriptType::Struct {
+            arguments, fields, ..
+        } => arguments.iter().any(type_contains_any) || fields.values().any(type_contains_any),
+        ScriptType::Enum {
+            arguments,
+            variants,
+            ..
+        } => {
+            arguments.iter().any(type_contains_any)
+                || variants.values().flatten().any(type_contains_any)
+        }
+        _ => false,
     }
 }
 
@@ -12581,6 +13013,7 @@ pub(crate) fn satisfies_auto_protocol(
         ty: &ScriptType,
         protocol: &str,
         active_bounds: &[(SymbolId, String)],
+        active_structs: &mut BTreeSet<SymbolId>,
         depth: usize,
         path: &str,
     ) -> Result<(), String> {
@@ -12610,6 +13043,7 @@ pub(crate) fn satisfies_auto_protocol(
             | ScriptType::Duration
             | ScriptType::String
             | ScriptType::TextTemplate => Ok(()),
+            ScriptType::Named(name) if active_structs.contains(name) => Ok(()),
             ScriptType::Symbol | ScriptType::Module => {
                 if protocol == "Default" {
                     let name = if matches!(ty, ScriptType::Module) {
@@ -12628,25 +13062,47 @@ pub(crate) fn satisfies_auto_protocol(
                 if protocol == "Default" {
                     Ok(())
                 } else {
-                    check(inner, protocol, active_bounds, depth + 1, &format!("{path}?"))
+                    check(
+                        inner,
+                        protocol,
+                        active_bounds,
+                        active_structs,
+                        depth + 1,
+                        &format!("{path}?"),
+                    )
                 }
             }
             ScriptType::List(inner) => {
                 if protocol == "Default" {
                     Ok(())
                 } else {
-                    check(inner, protocol, active_bounds, depth + 1, &format!("{path}[]"))
+                    check(
+                        inner,
+                        protocol,
+                        active_bounds,
+                        active_structs,
+                        depth + 1,
+                        &format!("{path}[]"),
+                    )
                 }
             }
             ScriptType::Map(key, value) => {
                 if protocol == "Default" {
                     Ok(())
                 } else {
-                    check(key, protocol, active_bounds, depth + 1, &format!("{path}<key>"))?;
+                    check(
+                        key,
+                        protocol,
+                        active_bounds,
+                        active_structs,
+                        depth + 1,
+                        &format!("{path}<key>"),
+                    )?;
                     check(
                         value,
                         protocol,
                         active_bounds,
+                        active_structs,
                         depth + 1,
                         &format!("{path}<value>"),
                     )
@@ -12658,23 +13114,45 @@ pub(crate) fn satisfies_auto_protocol(
                         item,
                         protocol,
                         active_bounds,
+                        active_structs,
                         depth + 1,
                         &format!("{path}.{index}"),
                     )?;
                 }
                 Ok(())
             }
-            ScriptType::Record(fields) | ScriptType::Struct { fields, .. } => {
+            ScriptType::Record(fields) => {
                 for (name, field_ty) in fields {
                     check(
                         field_ty,
                         protocol,
                         active_bounds,
+                        active_structs,
                         depth + 1,
                         &format!("{path}.{name}"),
                     )?;
                 }
                 Ok(())
+            }
+            ScriptType::Struct { name, fields, .. } => {
+                let inserted = active_structs.insert(*name);
+                let result = (|| {
+                    for (field_name, field_ty) in fields {
+                        check(
+                            field_ty,
+                            protocol,
+                            active_bounds,
+                            active_structs,
+                            depth + 1,
+                            &format!("{path}.{field_name}"),
+                        )?;
+                    }
+                    Ok(())
+                })();
+                if inserted {
+                    active_structs.remove(name);
+                }
+                result
             }
             ScriptType::Enum { variants, .. } => {
                 if protocol == "Default" {
@@ -12688,6 +13166,7 @@ pub(crate) fn satisfies_auto_protocol(
                             payload,
                             protocol,
                             active_bounds,
+                            active_structs,
                             depth + 1,
                             &format!("{path}::{variant}({index})"),
                         )?;
@@ -12706,6 +13185,7 @@ pub(crate) fn satisfies_auto_protocol(
                         arm,
                         protocol,
                         active_bounds,
+                        active_structs,
                         depth + 1,
                         &format!("{path}|[{index}]"),
                     )?;
@@ -12717,7 +13197,8 @@ pub(crate) fn satisfies_auto_protocol(
             )),
         }
     }
-    check(ty, protocol, active_bounds, 0, "$")
+    let mut active_structs = BTreeSet::new();
+    check(ty, protocol, active_bounds, &mut active_structs, 0, "$")
 }
 
 fn flatten_selector(expression: &Expr) -> Option<String> {

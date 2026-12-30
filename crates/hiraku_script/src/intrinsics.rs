@@ -104,12 +104,28 @@ pub enum Intrinsic {
     ValueToString,
     /// `f"{value:spec}"`: render a scalar with a validated format specifier.
     FormatValue(crate::format_spec::FormatSpec),
+    /// Render any runtime value (including heap-allocated aggregates) for test diagnostics.
+    FormatDebug,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BinaryIntrinsic {
+    /// Deep structural equality across all runtime values, chasing `ObjectHeap` handles.
+    StructuralEqual,
 }
 
 pub struct IntrinsicDefinition {
     pub name: &'static str,
     pub operation: Intrinsic,
     pub parameter: ScriptType,
+    pub result: ScriptType,
+}
+
+pub struct BinaryIntrinsicDefinition {
+    pub name: &'static str,
+    pub operation: BinaryIntrinsic,
+    pub left: ScriptType,
+    pub right: ScriptType,
     pub result: ScriptType,
 }
 
@@ -162,10 +178,30 @@ pub static DEFINITIONS: &[IntrinsicDefinition] = &[
         parameter: ScriptType::Float,
         result: ScriptType::Int,
     },
+    IntrinsicDefinition {
+        name: "intrinsics.testing.format",
+        operation: Intrinsic::FormatDebug,
+        parameter: ScriptType::Any,
+        result: ScriptType::String,
+    },
 ];
+
+pub static BINARY_DEFINITIONS: &[BinaryIntrinsicDefinition] = &[BinaryIntrinsicDefinition {
+    name: "intrinsics.testing.equals",
+    operation: BinaryIntrinsic::StructuralEqual,
+    left: ScriptType::Any,
+    right: ScriptType::Any,
+    result: ScriptType::Bool,
+}];
 
 pub fn resolve(name: &str) -> Option<&'static IntrinsicDefinition> {
     DEFINITIONS
+        .iter()
+        .find(|definition| definition.name == name)
+}
+
+pub fn resolve_binary(name: &str) -> Option<&'static BinaryIntrinsicDefinition> {
+    BINARY_DEFINITIONS
         .iter()
         .find(|definition| definition.name == name)
 }

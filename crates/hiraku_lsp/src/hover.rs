@@ -456,18 +456,32 @@ fn collect_file_bindings(
     let mut i = 0usize;
     while i < nt.len() {
         if nt[i].kind == TokenKind::Ident && &source[nt[i].span.start..nt[i].span.end] == "let" {
-            // `let alias = @mod`
+            // `let alias = @mod` or `let alias = std.testing`
             if i + 3 < nt.len()
                 && nt[i + 1].kind == TokenKind::Ident
                 && nt[i + 2].kind == TokenKind::Eq
-                && nt[i + 3].kind == TokenKind::At
-                && let Some((_, end, _, raw_ref)) = at_module_chain_at(source, nt, i + 3)
             {
                 let alias = &source[nt[i + 1].span.start..nt[i + 1].span.end];
-                out.module_aliases
-                    .insert(alias.to_string(), resolve_module_ref(current_module, &raw_ref));
-                i = end;
-                continue;
+                if nt[i + 3].kind == TokenKind::At
+                    && let Some((_, end, _, raw_ref)) = at_module_chain_at(source, nt, i + 3)
+                {
+                    out.module_aliases
+                        .insert(alias.to_string(), resolve_module_ref(current_module, &raw_ref));
+                    i = end;
+                    continue;
+                }
+                if nt[i + 3].kind == TokenKind::Ident
+                    && &source[nt[i + 3].span.start..nt[i + 3].span.end] == "std"
+                    && i + 5 < nt.len()
+                    && nt[i + 4].kind == TokenKind::Dot
+                    && nt[i + 5].kind == TokenKind::Ident
+                    && &source[nt[i + 5].span.start..nt[i + 5].span.end] == "testing"
+                {
+                    out.module_aliases
+                        .insert(alias.to_string(), "std.testing".to_string());
+                    i += 6;
+                    continue;
+                }
             }
             // `let .{ a, b } = @mod` or `= alias`
             if i + 2 < nt.len()
@@ -490,6 +504,14 @@ fn collect_file_bindings(
                     let target_mod = if nt[rhs].kind == TokenKind::At {
                         at_module_chain_at(source, nt, rhs)
                             .map(|(_, _, _, raw)| resolve_module_ref(current_module, &raw))
+                    } else if nt[rhs].kind == TokenKind::Ident
+                        && &source[nt[rhs].span.start..nt[rhs].span.end] == "std"
+                        && rhs + 2 < nt.len()
+                        && nt[rhs + 1].kind == TokenKind::Dot
+                        && nt[rhs + 2].kind == TokenKind::Ident
+                        && &source[nt[rhs + 2].span.start..nt[rhs + 2].span.end] == "testing"
+                    {
+                        Some("std.testing".to_string())
                     } else if nt[rhs].kind == TokenKind::Ident {
                         let a = &source[nt[rhs].span.start..nt[rhs].span.end];
                         out.module_aliases.get(a).cloned()

@@ -2,13 +2,14 @@
 use super::*;
 
 enum Work<'a> {
-    Type(&'a TypeExpr, usize),
-    Expand(&'a str, &'a [String], Expansion<'a>, usize),
+    Type(&'a TypeExpr, usize, usize),
+    Expand(&'a str, &'a [String], Expansion<'a>, usize, usize),
     Leave(&'a str),
 }
 #[derive(Clone, Copy)]
 enum Expansion<'a> {
     Alias(&'a TypeExpr),
+    Struct(&'a TypeExpr),
     Enum(&'a [crate::ast::EnumVariant]),
 }
 
@@ -17,8 +18,11 @@ pub(super) fn admit(
     root: &TypeExpr,
     work: &mut usize,
 ) -> Result<(), LoweringError> {
-    let mut pending = vec![Work::Type(root, 1)];
-    let mut active = BTreeSet::new();
+    let mut pending = vec![Work::Type(root, 1, lowerer.type_indirection_depth)];
+    let mut active = BTreeMap::<&str, usize>::new();
+    for (name, entry_indirection) in &lowerer.type_expansions {
+        active.insert(name.as_str(), *entry_indirection);
+    }
     let mut bound = Vec::<&[String]>::new();
     while let Some(item) = pending.pop() {
         match item {
@@ -26,9 +30,9 @@ pub(super) fn admit(
                 active.remove(name);
                 bound.pop();
             }
-            Work::Expand(name, parameters, expansion, depth) => {
+            Work::Expand(name, parameters, expansion, depth, indirection) => {
                 let children = match expansion {
-                    Expansion::Alias(_) => 1,
+                    Expansion::Alias(_) | Expansion::Struct(_) => 1,
                     Expansion::Enum(variants) => variants.iter().fold(0usize, |count, variant| {
                         count.saturating_add(variant.fields.len())
                     }),
@@ -43,10 +47,14 @@ pub(super) fn admit(
                         span: root.span,
                     });
                 }
-                if !active.insert(name) {
+                if let Some(&entry_indirection) = active.get(name) {
+                    if matches!(expansion, Expansion::Struct(_)) && indirection > entry_indirection
+                    {
+                        continue;
+                    }
                     return Err(LoweringError {
                         message: match expansion {
-                            Expansion::Alias(_) => format!(
+                            Expansion::Alias(_) | Expansion::Struct(_) => format!(
                                 "recursive type alias `{name}` requires an indirection type"
                             ),
                             Expansion::Enum(_) => {
@@ -56,18 +64,26 @@ pub(super) fn admit(
                         span: root.span,
                     });
                 }
+                active.insert(name, indirection);
                 bound.push(parameters);
                 pending.push(Work::Leave(name));
                 match expansion {
-                    Expansion::Alias(ty) => pending.push(Work::Type(ty, depth)),
+                    Expansion::Alias(ty) | Expansion::Struct(ty) => {
+                        pending.push(Work::Type(ty, depth, indirection));
+                    }
                     Expansion::Enum(variants) => {
                         for variant in variants {
-                            pending.extend(variant.fields.iter().map(|ty| Work::Type(ty, depth)));
+                            pending.extend(
+                                variant
+                                    .fields
+                                    .iter()
+                                    .map(|ty| Work::Type(ty, depth, indirection)),
+                            );
                         }
                     }
                 }
             }
-            Work::Type(ty, depth) => {
+            Work::Type(ty, depth, indirection) => {
                 if depth > crate::limits::MAX_SYNTAX_DEPTH || *work >= crate::limits::MAX_TYPE_WORK
                 {
                     return Err(LoweringError {
@@ -141,23 +157,30 @@ pub(super) fn admit(
                             .any(|parameters| parameters.contains_key(name));
                         if !parameter {
                             match lowerer.type_declaration(name).map(Arc::as_ref) {
-                                Some(
-                                    Stmt::TypeAlias {
-                                        type_parameters,
-                                        ty,
-                                        ..
-                                    }
-                                    | Stmt::Struct {
-                                        type_parameters,
-                                        ty,
-                                        ..
-                                    },
-                                ) if type_parameters.len() == arguments.len() => {
+                                Some(Stmt::TypeAlias {
+                                    type_parameters,
+                                    ty,
+                                    ..
+                                }) if type_parameters.len() == arguments.len() => {
                                     pending.push(Work::Expand(
                                         name,
                                         type_parameters,
                                         Expansion::Alias(ty),
                                         next,
+                                        indirection,
+                                    ));
+                                }
+                                Some(Stmt::Struct {
+                                    type_parameters,
+                                    ty,
+                                    ..
+                                }) if type_parameters.len() == arguments.len() => {
+                                    pending.push(Work::Expand(
+                                        name,
+                                        type_parameters,
+                                        Expansion::Struct(ty),
+                                        next,
+                                        indirection,
                                     ));
                                 }
                                 Some(Stmt::Enum {
@@ -170,6 +193,7 @@ pub(super) fn admit(
                                         type_parameters,
                                         Expansion::Enum(variants),
                                         next,
+                                        indirection,
                                     ));
                                 }
                                 _ => {}
@@ -177,10 +201,28 @@ pub(super) fn admit(
                         }
                         // Arguments are constructed before their enclosing alias
                         // is active, so A<A<Int>> is not a recursive definition.
-                        pending.extend(arguments.iter().map(|ty| Work::Type(ty, next)));
+                        let arg_indirection =
+                            if matches!(name.as_str(), "Optional" | "List" | "Map") {
+                                indirection.saturating_add(1)
+                            } else {
+                                indirection
+                            };
+                        pending.extend(
+                            arguments
+                                .iter()
+                                .map(|ty| Work::Type(ty, next, arg_indirection)),
+                        );
                     }
-                    TypeExprKind::Tuple(types) | TypeExprKind::Union(types) => {
-                        pending.extend(types.iter().map(|ty| Work::Type(ty, next)))
+                    TypeExprKind::Tuple(types) => {
+                        pending.extend(types.iter().map(|ty| Work::Type(ty, next, indirection)))
+                    }
+                    TypeExprKind::Union(types) => {
+                        let arm_indirection = if types.len() >= 2 {
+                            indirection.saturating_add(1)
+                        } else {
+                            indirection
+                        };
+                        pending.extend(types.iter().map(|ty| Work::Type(ty, next, arm_indirection)))
                     }
                     TypeExprKind::Function {
                         contexts,
@@ -188,22 +230,38 @@ pub(super) fn admit(
                         parameters,
                         result,
                     } => {
-                        pending.push(Work::Type(result, next));
-                        pending.extend(contexts.iter().map(|ty| Work::Type(ty, next)));
+                        let fn_indirection = indirection.saturating_add(1);
+                        pending.push(Work::Type(result, next, fn_indirection));
+                        pending.extend(
+                            contexts
+                                .iter()
+                                .map(|ty| Work::Type(ty, next, fn_indirection)),
+                        );
                         if let Some(receiver) = receiver {
-                            pending.push(Work::Type(receiver, next));
+                            pending.push(Work::Type(receiver, next, fn_indirection));
                         }
-                        pending.extend(parameters.iter().map(|ty| Work::Type(ty, next)));
+                        pending.extend(
+                            parameters
+                                .iter()
+                                .map(|ty| Work::Type(ty, next, fn_indirection)),
+                        );
                     }
-                    TypeExprKind::Nullable(ty)
-                    | TypeExprKind::List(ty)
-                    | TypeExprKind::Member { object: ty, .. } => pending.push(Work::Type(ty, next)),
+                    TypeExprKind::Nullable(ty) | TypeExprKind::List(ty) => {
+                        pending.push(Work::Type(ty, next, indirection.saturating_add(1)))
+                    }
+                    TypeExprKind::Member { object: ty, .. } => {
+                        pending.push(Work::Type(ty, next, indirection))
+                    }
                     TypeExprKind::Qualified { owner, protocol } => {
-                        pending.push(Work::Type(owner, next));
-                        pending.push(Work::Type(protocol, next));
+                        pending.push(Work::Type(owner, next, indirection));
+                        pending.push(Work::Type(protocol, next, indirection));
                     }
                     TypeExprKind::Record(fields) => {
-                        pending.extend(fields.iter().map(|field| Work::Type(&field.ty, next)))
+                        pending.extend(
+                            fields
+                                .iter()
+                                .map(|field| Work::Type(&field.ty, next, indirection)),
+                        )
                     }
                     TypeExprKind::Unit => {}
                 }

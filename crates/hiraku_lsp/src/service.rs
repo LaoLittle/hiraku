@@ -219,7 +219,10 @@ impl LanguageService {
             .explicit_builtins
             .iter()
             .map(|f| builtins::builtin_uri_for_name(&f.uri))
-            .chain(std::iter::once(builtins::core_builtin_file().uri))
+            .chain([
+                builtins::core_builtin_file().uri,
+                builtins::testing_builtin_file().uri,
+            ])
             .collect();
         let all = builtins::synthesize_builtin_files(&self.host_symbols, &self.explicit_builtins);
         self.builtin_documents.clear();
@@ -2650,5 +2653,58 @@ helper()
             starts.contains(&label_offset),
             "expected factory-receiver override label edit at {label_offset} in {starts:?}"
         );
+    }
+
+    #[test]
+    fn std_testing_builtin_completion_hover_and_goto_definition() {
+        let mut svc = LanguageService::new();
+        svc.set_host_symbols(completion::core_stdlib_symbols());
+        let src = "let .{ assertEquals } = std.testing\nassertEquals(1, 1)\n";
+        svc.open_or_update("scripts/test_std.hks", DocumentKind::Hks, src);
+
+        // 1. Go-to-definition from destructured `assertEquals` jumps into `builtin://testing.hks`.
+        let call_pos = src.rfind("assertEquals").unwrap() + 2;
+        let def = svc
+            .goto_definition("scripts/test_std.hks", call_pos)
+            .expect("goto-def on std.testing.assertEquals");
+        assert_eq!(def.path, "builtin://testing.hks");
+
+        // 2. Hover reports signature and doc comment from `testing.hks`.
+        let hover = svc
+            .hover("scripts/test_std.hks", call_pos)
+            .expect("hover on assertEquals");
+        assert!(
+            hover.signature.contains("assertEquals") && hover.signature.contains("actual"),
+            "unexpected hover signature: {}",
+            hover.signature
+        );
+        assert!(
+            hover
+                .documentation
+                .as_deref()
+                .is_some_and(|doc| doc.contains("structurally equals")),
+            "unexpected hover documentation: {:?}",
+            hover.documentation
+        );
+
+        // 3. Destructuring import completion `let .{  } = std.testing` offers all testing exports.
+        let comp_src = "let .{  } = std.testing\n";
+        svc.open_or_update("scripts/test_comp.hks", DocumentKind::Hks, comp_src);
+        let items = svc.complete("scripts/test_comp.hks", "let .{ ".len());
+        for expected in [
+            "assertEquals",
+            "assertNotEquals",
+            "assertTrue",
+            "assertFalse",
+            "assertNull",
+            "assertNotNull",
+            "assertAlmostEquals",
+            "fail",
+        ] {
+            assert!(
+                items.iter().any(|item| item.label == expected),
+                "missing `{expected}` in completion items: {items:?}"
+            );
+        }
     }
 }

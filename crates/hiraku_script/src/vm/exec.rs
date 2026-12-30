@@ -590,6 +590,21 @@ impl Vm {
                     };
                     self.write(dst, Value::String(text))?;
                 }
+                Instruction::FormatDebug { dst, value } => {
+                    let value = self.read(value)?;
+                    let text = self.format_debug_value(&value)?;
+                    self.admit_byte_update(
+                        self.registers.bytes_at(dst.0 as usize).unwrap_or(0),
+                        text.len(),
+                    )?;
+                    self.write(dst, Value::String(text))?;
+                }
+                Instruction::StructuralEqual { dst, left, right } => {
+                    let left = self.read(left)?;
+                    let right = self.read(right)?;
+                    let equal = self.structural_equal_values(&left, &right)?;
+                    self.write(dst, Value::Bool(equal))?;
+                }
                 Instruction::JoinStrings { dst, values } => {
                     let mut length = 0usize;
                     for register in Self::slice_registers(values) {
@@ -1223,6 +1238,440 @@ impl Vm {
             .symbols
             .resolve(symbol)
             .ok_or(VmError::UnknownSymbol(symbol))
+    }
+
+    fn structural_equal_values(&self, left: &Value, right: &Value) -> Result<bool, VmError> {
+        use std::collections::BTreeSet;
+        let mut stack: Vec<(Value, Value, usize)> = vec![(left.clone(), right.clone(), 0)];
+        let mut visited: BTreeSet<(crate::ObjectId, crate::ObjectId)> = BTreeSet::new();
+        let mut remaining = crate::limits::MAX_TYPE_WORK;
+        while let Some((mut a, mut b, depth)) = stack.pop() {
+            if depth > crate::limits::MAX_VALUE_DEPTH || remaining == 0 {
+                return Err(crate::objects::graph::budget_error());
+            }
+            remaining -= 1;
+
+            let mut obj_a = None;
+            let mut seen_a = BTreeSet::new();
+            while let Value::Object(id) = a {
+                if !seen_a.insert(id) {
+                    return Err(VmError::CyclicHostValue);
+                }
+                obj_a = Some(id);
+                a = self.objects.get(id)?;
+            }
+            let mut obj_b = None;
+            let mut seen_b = BTreeSet::new();
+            while let Value::Object(id) = b {
+                if !seen_b.insert(id) {
+                    return Err(VmError::CyclicHostValue);
+                }
+                obj_b = Some(id);
+                b = self.objects.get(id)?;
+            }
+            if let (Some(ia), Some(ib)) = (obj_a, obj_b) {
+                if ia == ib || !visited.insert((ia, ib)) {
+                    continue;
+                }
+            }
+
+            match (a, b) {
+                (Value::Unit, Value::Unit) | (Value::Ellipsis, Value::Ellipsis) => {}
+                (Value::Null | Value::Optional(None), Value::Null | Value::Optional(None)) => {}
+                (Value::Optional(Some(va)), Value::Optional(Some(vb))) => {
+                    stack.push((*va, *vb, depth + 1));
+                }
+                (Value::Bool(va), Value::Bool(vb)) => {
+                    if va != vb {
+                        return Ok(false);
+                    }
+                }
+                (Value::Int(va), Value::Int(vb)) => {
+                    if va != vb {
+                        return Ok(false);
+                    }
+                }
+                (Value::UInt(va), Value::UInt(vb)) => {
+                    if va != vb {
+                        return Ok(false);
+                    }
+                }
+                (Value::Number(va), Value::Number(vb)) => {
+                    if va != vb {
+                        return Ok(false);
+                    }
+                }
+                (Value::Duration(va), Value::Duration(vb)) => {
+                    if va != vb {
+                        return Ok(false);
+                    }
+                }
+                (Value::String(va), Value::String(vb)) => {
+                    if va != vb {
+                        return Ok(false);
+                    }
+                }
+                (Value::TextTemplate(va), Value::TextTemplate(vb)) => {
+                    if va != vb {
+                        return Ok(false);
+                    }
+                }
+                (Value::Symbol(va), Value::Symbol(vb)) => {
+                    if va != vb {
+                        return Ok(false);
+                    }
+                }
+                (Value::Selector(va), Value::Selector(vb)) => {
+                    if va != vb {
+                        return Ok(false);
+                    }
+                }
+                (Value::Module(va), Value::Module(vb)) => {
+                    if va != vb {
+                        return Ok(false);
+                    }
+                }
+                (Value::Handle { type_id: ta, id: ia }, Value::Handle { type_id: tb, id: ib }) => {
+                    if ta != tb || ia != ib {
+                        return Ok(false);
+                    }
+                }
+                (Value::Task(va), Value::Task(vb)) => {
+                    if va != vb {
+                        return Ok(false);
+                    }
+                }
+                (
+                    Value::Function {
+                        module: ma,
+                        symbol: sa,
+                    },
+                    Value::Function {
+                        module: mb,
+                        symbol: sb,
+                    },
+                ) => {
+                    if ma != mb || sa != sb {
+                        return Ok(false);
+                    }
+                }
+                (
+                    Value::Closure {
+                        module: ma,
+                        region: ra,
+                        type_bindings: ta,
+                        captures: ca,
+                        ..
+                    },
+                    Value::Closure {
+                        module: mb,
+                        region: rb,
+                        type_bindings: tb,
+                        captures: cb,
+                        ..
+                    },
+                ) => {
+                    if ma != mb || ra != rb || ta != tb || ca.len() != cb.len() {
+                        return Ok(false);
+                    }
+                    for (va, vb) in ca.into_iter().zip(cb) {
+                        stack.push((va, vb, depth + 1));
+                    }
+                }
+                (Value::Tuple(va), Value::Tuple(vb)) | (Value::List(va), Value::List(vb)) => {
+                    if va.len() != vb.len() {
+                        return Ok(false);
+                    }
+                    for (ea, eb) in va.into_iter().zip(vb) {
+                        stack.push((ea, eb, depth + 1));
+                    }
+                }
+                (Value::Map(ma), Value::Map(mb)) => {
+                    if ma.len() != mb.len() {
+                        return Ok(false);
+                    }
+                    for (k, va) in ma {
+                        let Some(vb) = mb.get(&k) else {
+                            return Ok(false);
+                        };
+                        stack.push((va, vb.clone(), depth + 1));
+                    }
+                }
+                (
+                    Value::Typed {
+                        type_id: ta,
+                        value: va,
+                    },
+                    Value::Typed {
+                        type_id: tb,
+                        value: vb,
+                    },
+                ) => {
+                    let same_type = ta == tb
+                        || (self.bytecode.symbols.resolve(ta).is_some()
+                            && self.bytecode.symbols.resolve(ta)
+                                == self.bytecode.symbols.resolve(tb));
+                    if !same_type {
+                        return Ok(false);
+                    }
+                    stack.push((*va, *vb, depth + 1));
+                }
+                _ => return Ok(false),
+            }
+        }
+        Ok(true)
+    }
+
+    fn format_debug_value(&self, value: &Value) -> Result<String, VmError> {
+        use std::collections::BTreeSet;
+        let mut out = String::new();
+        let mut visiting = BTreeSet::new();
+        self.format_debug_inner(value, 0, &mut visiting, &mut out)?;
+        Ok(out)
+    }
+
+    fn format_debug_inner(
+        &self,
+        value: &Value,
+        depth: usize,
+        visiting: &mut std::collections::BTreeSet<crate::ObjectId>,
+        out: &mut String,
+    ) -> Result<(), VmError> {
+        if out.len() > crate::limits::MAX_VALUE_BYTES {
+            return Err(crate::objects::graph::budget_error());
+        }
+        if depth > crate::limits::MAX_VALUE_DEPTH {
+            out.push_str("<...>");
+            return Ok(());
+        }
+        match value {
+            Value::Object(id) => {
+                if !visiting.insert(*id) {
+                    out.push_str("<cycle>");
+                    return Ok(());
+                }
+                let inner = self.objects.get(*id)?;
+                let res = self.format_debug_inner(&inner, depth + 1, visiting, out);
+                visiting.remove(id);
+                res
+            }
+            Value::Unit => {
+                out.push_str("()");
+                Ok(())
+            }
+            Value::Null | Value::Optional(None) => {
+                out.push_str("null");
+                Ok(())
+            }
+            Value::Optional(Some(inner)) => {
+                out.push_str(".some(");
+                self.format_debug_inner(inner, depth + 1, visiting, out)?;
+                out.push(')');
+                Ok(())
+            }
+            Value::Uninitialized => {
+                out.push_str("<uninitialized>");
+                Ok(())
+            }
+            Value::Ellipsis => {
+                out.push_str("...");
+                Ok(())
+            }
+            Value::Bool(v) => {
+                out.push_str(if *v { "true" } else { "false" });
+                Ok(())
+            }
+            Value::Int(v) => {
+                use std::fmt::Write;
+                let _ = write!(out, "{v}");
+                Ok(())
+            }
+            Value::UInt(v) => {
+                use std::fmt::Write;
+                let _ = write!(out, "{v}u");
+                Ok(())
+            }
+            Value::Number(v) => {
+                use std::fmt::Write;
+                if v.is_finite() && v.fract() == 0.0 {
+                    let _ = write!(out, "{v:.1}");
+                } else {
+                    let _ = write!(out, "{v}");
+                }
+                Ok(())
+            }
+            Value::Duration(d) => {
+                use std::fmt::Write;
+                let _ = write!(out, "{d}");
+                Ok(())
+            }
+            Value::String(s) => {
+                use std::fmt::Write;
+                let _ = write!(out, "{s:?}");
+                Ok(())
+            }
+            Value::TextTemplate(t) => {
+                use std::fmt::Write;
+                let _ = write!(out, "template({:?})", t.source);
+                Ok(())
+            }
+            Value::Symbol(s) => {
+                out.push('.');
+                out.push_str(s);
+                Ok(())
+            }
+            Value::Selector(s) => {
+                out.push_str(s);
+                Ok(())
+            }
+            Value::Module(m) => {
+                out.push('@');
+                out.push_str(m);
+                Ok(())
+            }
+            Value::Function { symbol, .. } => {
+                let name = self
+                    .bytecode
+                    .symbols
+                    .resolve(*symbol)
+                    .unwrap_or("<unknown>");
+                out.push_str("<fn ");
+                out.push_str(name);
+                out.push('>');
+                Ok(())
+            }
+            Value::Closure { region, .. } => {
+                use std::fmt::Write;
+                let _ = write!(out, "<closure#{region}>");
+                Ok(())
+            }
+            Value::Handle { type_id, id } => {
+                use std::fmt::Write;
+                let _ = write!(out, "<handle {type_id}:{id}>");
+                Ok(())
+            }
+            Value::Task(id) => {
+                use std::fmt::Write;
+                let _ = write!(out, "<task {id}>");
+                Ok(())
+            }
+            Value::Tuple(items) => {
+                out.push('(');
+                for (index, item) in items.iter().enumerate() {
+                    if index > 0 {
+                        out.push_str(", ");
+                    }
+                    self.format_debug_inner(item, depth + 1, visiting, out)?;
+                }
+                if items.len() == 1 {
+                    out.push(',');
+                }
+                out.push(')');
+                Ok(())
+            }
+            Value::List(items) => {
+                out.push('[');
+                for (index, item) in items.iter().enumerate() {
+                    if index > 0 {
+                        out.push_str(", ");
+                    }
+                    self.format_debug_inner(item, depth + 1, visiting, out)?;
+                }
+                out.push(']');
+                Ok(())
+            }
+            Value::Map(entries) => {
+                if entries.is_empty() {
+                    out.push_str("{}");
+                    return Ok(());
+                }
+                out.push_str("{ ");
+                for (index, (k, v)) in entries.iter().enumerate() {
+                    if index > 0 {
+                        out.push_str(", ");
+                    }
+                    out.push_str(k);
+                    out.push_str(": ");
+                    self.format_debug_inner(v, depth + 1, visiting, out)?;
+                }
+                out.push_str(" }");
+                Ok(())
+            }
+            Value::Typed { type_id, value } => {
+                let name = self
+                    .bytecode
+                    .symbols
+                    .resolve(*type_id)
+                    .unwrap_or("<type>");
+                let mut inner = value.as_ref().clone();
+                let mut obj_ids = Vec::new();
+                while let Value::Object(id) = inner {
+                    if !visiting.insert(id) {
+                        for oid in obj_ids {
+                            visiting.remove(&oid);
+                        }
+                        out.push_str(name);
+                        out.push_str("(<cycle>)");
+                        return Ok(());
+                    }
+                    obj_ids.push(id);
+                    inner = self.objects.get(id)?;
+                }
+                let res = match &inner {
+                    Value::Map(entries) => {
+                        out.push_str(name);
+                        if entries.is_empty() {
+                            out.push_str(" {}");
+                            Ok(())
+                        } else {
+                            out.push_str(" { ");
+                            for (index, (k, v)) in entries.iter().enumerate() {
+                                if index > 0 {
+                                    out.push_str(", ");
+                                }
+                                out.push_str(k);
+                                out.push_str(": ");
+                                self.format_debug_inner(v, depth + 1, visiting, out)?;
+                            }
+                            out.push_str(" }");
+                            Ok(())
+                        }
+                    }
+                    Value::Tuple(fields)
+                        if matches!(fields.first(), Some(Value::Symbol(_))) =>
+                    {
+                        let Some(Value::Symbol(tag)) = fields.first() else {
+                            unreachable!()
+                        };
+                        out.push_str(name);
+                        out.push('.');
+                        out.push_str(tag);
+                        if fields.len() > 1 {
+                            out.push('(');
+                            for (index, field) in fields[1..].iter().enumerate() {
+                                if index > 0 {
+                                    out.push_str(", ");
+                                }
+                                self.format_debug_inner(field, depth + 1, visiting, out)?;
+                            }
+                            out.push(')');
+                        }
+                        Ok(())
+                    }
+                    other => {
+                        out.push_str(name);
+                        out.push('(');
+                        self.format_debug_inner(other, depth + 1, visiting, out)?;
+                        out.push(')');
+                        Ok(())
+                    }
+                };
+                for oid in obj_ids {
+                    visiting.remove(&oid);
+                }
+                res
+            }
+        }
     }
 
     fn panic_error(&self, message: impl Into<String>) -> VmError {

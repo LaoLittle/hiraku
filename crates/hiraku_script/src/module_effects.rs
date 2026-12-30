@@ -135,6 +135,11 @@ pub(crate) fn analyze_with_init_requirements(
         native_names: natives.callable_name_candidates().collect(),
     };
     index.declarations(programs.len(), &CORE.statements, None);
+    index.declarations(
+        programs.len(),
+        &crate::std_modules::parsed_testing_program().statements,
+        None,
+    );
     for (module, program) in programs.iter().enumerate() {
         index.declarations(module, &program.statements, None);
     }
@@ -727,7 +732,9 @@ impl<'a, 'b> Scanner<'a, 'b> {
                 self.expression(callee);
                 for argument in arguments { self.expression(&argument.value); }
                 let intrinsic = self.intrinsic && qualified_name(callee).is_some_and(|name| {
-                    crate::intrinsics::resolve(&name).is_some() || crate::intrinsics::binary(&name).is_some()
+                    crate::intrinsics::resolve(&name).is_some()
+                        || crate::intrinsics::resolve_binary(&name).is_some()
+                        || crate::intrinsics::binary(&name).is_some()
                 });
                 let (function, native) = self.resolved_call(callee);
                 let has_trailing_callable = trailing_block.is_some()

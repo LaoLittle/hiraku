@@ -70,6 +70,15 @@ pub fn core_builtin_file() -> BuiltinLibraryFile {
     )
 }
 
+/// Returns the bundled HKS testing standard library (`builtin://testing.hks`, namespace `std.testing`).
+pub fn testing_builtin_file() -> BuiltinLibraryFile {
+    BuiltinLibraryFile::new(
+        format!("{BUILTIN_URI_PREFIX}testing.hks"),
+        Some("std.testing".to_string()),
+        hiraku_script::TESTING_STDLIB_SOURCE,
+    )
+}
+
 /// Returns the declared associated type names of a bundled `core.hks` protocol (if any).
 pub(crate) fn core_protocol_associated_types(protocol_name: &str) -> &'static [String] {
     static CORE_PROTOCOLS: std::sync::LazyLock<BTreeMap<String, Vec<String>>> =
@@ -141,11 +150,16 @@ pub fn synthesize_builtin_files(
     let mut files: Vec<BuiltinLibraryFile> = Vec::new();
     let mut used_uris: BTreeSet<String> = BTreeSet::new();
 
-    // Always include `builtin://core.hks` unless overridden by caller.
+    // Always include `builtin://core.hks` and `builtin://testing.hks` unless overridden by caller.
     let core = core_builtin_file();
     if !explicit_files.iter().any(|f| f.uri == core.uri) {
         used_uris.insert(core.uri.clone());
         files.push(core);
+    }
+    let testing = testing_builtin_file();
+    if !explicit_files.iter().any(|f| f.uri == testing.uri) {
+        used_uris.insert(testing.uri.clone());
+        files.push(testing);
     }
 
     for f in explicit_files {

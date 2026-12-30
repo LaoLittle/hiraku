@@ -378,6 +378,17 @@ pub enum Instruction {
         index: u32,
         safe: bool,
     },
+    /// Deep structural equality across all runtime values (`intrinsics.testing.equals`).
+    StructuralEqual {
+        dst: Register,
+        left: Register,
+        right: Register,
+    },
+    /// Diagnostic formatting of any runtime value (`intrinsics.testing.format`).
+    FormatDebug {
+        dst: Register,
+        value: Register,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1299,13 +1310,15 @@ fn deserialize_value_with_heap(
 ) -> Result<Value, VmError> {
     let mut exported = value.clone();
     heap.export_values(std::iter::once(&mut exported))?;
-    deserialize_value(&exported, target, 0)
+    let mut enclosing_structs = std::collections::BTreeMap::new();
+    deserialize_value(&exported, target, 0, &mut enclosing_structs)
 }
 
-fn deserialize_value(
+fn deserialize_value<'a>(
     value: &Value,
-    target: &crate::ScriptType,
+    target: &'a crate::ScriptType,
     depth: usize,
+    enclosing_structs: &mut std::collections::BTreeMap<SymbolId, &'a crate::ScriptType>,
 ) -> Result<Value, VmError> {
     use crate::ScriptType;
     if depth > 64 {
@@ -1330,14 +1343,21 @@ fn deserialize_value(
         ScriptType::TextTemplate if matches!(value, Value::TextTemplate(_)) => Ok(value.clone()),
         ScriptType::Symbol if matches!(value, Value::Symbol(_)) => Ok(value.clone()),
         ScriptType::Module if matches!(value, Value::Module(_)) => Ok(value.clone()),
+        ScriptType::Named(expected) => {
+            if let Some(&struct_target) = enclosing_structs.get(expected) {
+                deserialize_value(value, struct_target, depth + 1, enclosing_structs)
+            } else {
+                Err(mismatch())
+            }
+        }
         ScriptType::Optional(inner) => match value {
             Value::Optional(None) | Value::Null => Ok(Value::Optional(None)),
             Value::Optional(Some(inner_val)) => {
-                deserialize_value(inner_val, inner, depth + 1)
+                deserialize_value(inner_val, inner, depth + 1, enclosing_structs)
                     .map(|v| Value::Optional(Some(Box::new(v))))
             }
             other => {
-                deserialize_value(other, inner, depth + 1)
+                deserialize_value(other, inner, depth + 1, enclosing_structs)
                     .map(|v| Value::Optional(Some(Box::new(v))))
             }
         },
@@ -1352,14 +1372,14 @@ fn deserialize_value(
                 values
                     .iter()
                     .zip(types)
-                    .map(|(v, ty)| deserialize_value(v, ty, depth + 1))
+                    .map(|(v, ty)| deserialize_value(v, ty, depth + 1, enclosing_structs))
                     .collect::<Result<_, _>>()?,
             ))
         }
         ScriptType::List(element) => match value {
             Value::List(values) => values
                 .iter()
-                .map(|v| deserialize_value(v, element, depth + 1))
+                .map(|v| deserialize_value(v, element, depth + 1, enclosing_structs))
                 .collect::<Result<Vec<_>, _>>()
                 .map(Value::List),
             _ => Err(mismatch()),
@@ -1372,9 +1392,12 @@ fn deserialize_value(
                 values
                     .iter()
                     .filter_map(|(name, field)| {
-                        fields
-                            .get(name)
-                            .map(|ty| Ok((name.clone(), deserialize_value(field, ty, depth + 1)?)))
+                        fields.get(name).map(|ty| {
+                            Ok((
+                                name.clone(),
+                                deserialize_value(field, ty, depth + 1, enclosing_structs)?,
+                            ))
+                        })
                     })
                     .collect::<Result<crate::IndexMap<_, _>, _>>()
                     .map(Value::Map)
@@ -1384,7 +1407,12 @@ fn deserialize_value(
         ScriptType::Map(key, element) if key.as_ref() == &ScriptType::String => match value {
             Value::Map(values) => values
                 .iter()
-                .map(|(name, v)| Ok((name.clone(), deserialize_value(v, element, depth + 1)?)))
+                .map(|(name, v)| {
+                    Ok((
+                        name.clone(),
+                        deserialize_value(v, element, depth + 1, enclosing_structs)?,
+                    ))
+                })
                 .collect::<Result<crate::IndexMap<_, _>, _>>()
                 .map(Value::Map),
             _ => Err(mismatch()),
@@ -1396,17 +1424,29 @@ fn deserialize_value(
             ..
         } => match value {
             Value::Typed { type_id, value } if type_id == name => match value.as_ref() {
-                Value::Map(values) => ScriptType::ordered_struct_fields(fields, field_order)
-                    .into_iter()
-                    .map(|(field, ty)| {
-                        let v = values.get(field).ok_or_else(mismatch)?;
-                        Ok((field.to_owned(), deserialize_value(v, ty, depth + 1)?))
-                    })
-                    .collect::<Result<crate::IndexMap<_, _>, _>>()
-                    .map(|map| Value::Typed {
-                        type_id: *name,
-                        value: Box::new(Value::Map(map)),
-                    }),
+                Value::Map(values) => {
+                    let prev = enclosing_structs.insert(*name, target);
+                    let result = ScriptType::ordered_struct_fields(fields, field_order)
+                        .into_iter()
+                        .map(|(field, ty)| {
+                            let v = values.get(field).ok_or_else(mismatch)?;
+                            Ok((
+                                field.to_owned(),
+                                deserialize_value(v, ty, depth + 1, enclosing_structs)?,
+                            ))
+                        })
+                        .collect::<Result<crate::IndexMap<_, _>, _>>()
+                        .map(|map| Value::Typed {
+                            type_id: *name,
+                            value: Box::new(Value::Map(map)),
+                        });
+                    if let Some(prev) = prev {
+                        enclosing_structs.insert(*name, prev);
+                    } else {
+                        enclosing_structs.remove(name);
+                    }
+                    result
+                }
                 _ => Err(mismatch()),
             },
             _ => Err(mismatch()),
@@ -1430,7 +1470,7 @@ fn deserialize_value(
                 }
                 let mut values = vec![Value::Symbol(tag.clone())];
                 for (v, ty) in fields[1..].iter().zip(types) {
-                    values.push(deserialize_value(v, ty, depth + 1)?);
+                    values.push(deserialize_value(v, ty, depth + 1, enclosing_structs)?);
                 }
                 Ok(Value::Typed {
                     type_id: *name,
@@ -1441,7 +1481,7 @@ fn deserialize_value(
         },
         ScriptType::Union(types) => types
             .iter()
-            .find_map(|candidate| deserialize_value(value, candidate, depth + 1).ok())
+            .find_map(|candidate| deserialize_value(value, candidate, depth + 1, enclosing_structs).ok())
             .ok_or_else(mismatch),
         ScriptType::TypeParameter(_) => Err(VmError::DeserializeFailed(
             "deserialize target contains an unresolved generic parameter".into(),
@@ -1457,7 +1497,8 @@ fn serialize_value_with_heap(
 ) -> Result<Value, VmError> {
     let mut exported = value.clone();
     heap.export_values(std::iter::once(&mut exported))?;
-    deserialize_value(&exported, target, 0).map_err(|error| match error {
+    let mut enclosing_structs = std::collections::BTreeMap::new();
+    deserialize_value(&exported, target, 0, &mut enclosing_structs).map_err(|error| match error {
         VmError::DeserializeFailed(message) => {
             VmError::SerializeFailed(message.replace("deserialize", "serialize"))
         }

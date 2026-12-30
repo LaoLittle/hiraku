@@ -2688,6 +2688,17 @@ fn hash_instructions(h: &mut blake3::Hasher, instructions: &[Instruction], code:
                 hash_u64(h, *index as u64);
                 h.update(&[u8::from(*safe)]);
             }
+            I::StructuralEqual { dst, left, right } => {
+                hash_tag(h, 37);
+                hash_u64(h, dst.0 as u64);
+                hash_u64(h, left.0 as u64);
+                hash_u64(h, right.0 as u64);
+            }
+            I::FormatDebug { dst, value } => {
+                hash_tag(h, 38);
+                hash_u64(h, dst.0 as u64);
+                hash_u64(h, value.0 as u64);
+            }
         }
     }
 }

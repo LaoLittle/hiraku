@@ -1816,3 +1816,191 @@ observe(testWildcardAndBinding(x))
     );
     assert_eq!(out, vec![Value::Int(42)]);
 }
+
+#[test]
+fn recursive_structs_local_nested_mutual_multi_field_and_auto_protocols() {
+    let out = run(
+        r#"
+struct Node { value: Int, next: Node? = null }
+extend Node {
+    fn sum(self) -> Int {
+        if self.next != null {
+            self.value + self.next!.sum()
+        } else {
+            self.value
+        }
+    }
+}
+
+struct BareNode { next: BareNode? }
+let bare = BareNode.{ next: null }
+let bare2 = BareNode.{ next: BareNode.{ next: null } }
+
+var localVar = Node.{ value: 10, next: null }
+localVar.next = Node.{ value: 20, next: .{ value: 30 } }
+
+fn buildChain() -> Node {
+    let tail = Node.{ value: 3 }
+    let mid = Node.{ value: 2, next: tail }
+    Node.{ value: 1, next: mid }
+}
+let chain = buildChain()
+
+// Mutually recursive structs
+struct Even { value: Int, next: Odd? }
+struct Odd { value: Int, next: Even? }
+let o = Odd.{ value: 2, next: null }
+let e = Even.{ value: 1, next: o }
+let deep = Even.{ value: 1, next: Odd.{ value: 2, next: Even.{ value: 3, next: null } } }
+
+// Multi-field binary tree
+struct Tree { value: Int, left: Tree? = null, right: Tree? = null }
+let root = Tree.{ value: 10, left: Tree.{ value: 5 }, right: Tree.{ value: 15 } }
+
+// List-recursive struct
+struct Branch { label: String, children: List<Branch> }
+let branch = Branch.{ label: "root", children: [Branch.{ label: "leaf", children: [] }] }
+
+// Generic recursive struct
+struct Chain<T> { head: T, tail: Chain<T>? = null }
+let genericChain: Chain<Int> = .{ head: 7, tail: .{ head: 8 } }
+
+// Auto protocols on recursive struct
+let blank = default<Node>()
+let encoded = serialize(chain)
+let decoded: Node = deserialize(encoded)
+std.testing.assertEquals(decoded, chain)
+std.testing.assertEquals(branch.children, [Branch.{ label: "leaf", children: [] }])
+
+observe(bare.next == null)
+observe(bare2.next != null && bare2.next!.next == null)
+observe(localVar.sum())
+observe(chain.sum())
+observe(e.next!.value)
+observe(deep.next!.next!.value)
+observe(root.left!.value + root.value + root.right!.value)
+observe(branch.label)
+observe(genericChain.head + genericChain.tail!.head)
+observe(blank.value == 0 && blank.next == null)
+observe(decoded.sum())
+"#,
+    );
+    assert_eq!(
+        out,
+        vec![
+            Value::Bool(true),
+            Value::Bool(true),
+            Value::Int(60),
+            Value::Int(6),
+            Value::Int(2),
+            Value::Int(3),
+            Value::Int(30),
+            Value::String("root".into()),
+            Value::Int(15),
+            Value::Bool(true),
+            Value::Int(6),
+        ]
+    );
+}
+
+#[test]
+fn illegal_recursive_type_aliases_and_direct_unboxed_structs_still_rejected() {
+    for source in [
+        "type Bad = Bad\nlet x: Bad = 1",
+        "type BadOpt = BadOpt?\nlet x: BadOpt = null",
+        "type MutualA = MutualB\ntype MutualB = MutualA\nlet x: MutualA = 1",
+        "struct DirectBad { next: DirectBad }\nlet x: DirectBad? = null",
+        "struct DirectA { b: DirectB }\nstruct DirectB { a: DirectA }\nlet x: DirectA? = null",
+        "struct TupleBad { pair: (Int, TupleBad) }\nlet x: TupleBad? = null",
+    ] {
+        let errs = errors(source);
+        assert!(
+            errs.iter().any(|e| e.contains("requires an indirection type")),
+            "expected recursive indirection error for `{source}`, got: {errs:?}"
+        );
+    }
+
+    // Ensure direct unboxed struct literal reports the error once, not duplicated.
+    let direct_lit_errs = errors("struct DirectBad { next: DirectBad }\nlet x = DirectBad.{ next: null }");
+    let rec_count = direct_lit_errs
+        .iter()
+        .filter(|e| e.contains("requires an indirection type"))
+        .count();
+    assert_eq!(
+        rec_count, 1,
+        "expected exactly one recursive error for DirectBad literal, got: {direct_lit_errs:?}"
+    );
+}
+
+#[test]
+fn expected_result_containing_any_does_not_widen_concrete_generic_arguments() {
+    let out = run(
+        r#"
+fn copy<T: Serialize>(x: T) -> T { x }
+fn identity<T>(x: T) -> T { x }
+fn makeEmpty<T>() -> List<T> { default() }
+fn makeNull<T>() -> T? { null }
+fn takeAnyList(xs: List<Any>) -> Bool { xs == [1, 2, 3] }
+fn makePair<A: Serialize, B: Serialize>(a: A, b: B) -> (A, B) { (a, b) }
+fn pairDefault<A: Default, B: Serialize>(b: B) -> (A, B) { (default(), b) }
+struct Box<T> { value: T }
+fn box<T>(x: T) -> Box<T> { Box.{ value: x } }
+
+let n: Int? = null
+let present: Int? = 7
+std.testing.assertNull(copy(n))
+std.testing.assertEquals(copy(42), 42)
+std.testing.assertNotNull(copy(present))
+
+let anyOpt: Any? = copy(n)
+let anyListMatch = takeAnyList(copy([1, 2, 3]))
+let pair: (Int, Any) = makePair(1, "ok")
+let partialPair: (Int, Any) = pairDefault("hi")
+
+// Return-type-only and contextual generic inference preserved
+let defOpt: Int? = default()
+let emptyInts: List<Int> = makeEmpty()
+let widenedFloat: Float = identity(3)
+let fallbackAnyOpt: Any? = makeNull()
+let anyBox: Box<Any> = box(42)
+
+observe(anyOpt == null)
+observe(anyListMatch)
+observe(pair.0)
+observe(partialPair.0)
+observe(defOpt == null)
+observe(emptyInts == [])
+observe(widenedFloat)
+observe(fallbackAnyOpt == null)
+observe(anyBox.value)
+"#,
+    );
+    assert_eq!(
+        out,
+        vec![
+            Value::Bool(true),
+            Value::Bool(true),
+            Value::Int(1),
+            Value::Int(0),
+            Value::Bool(true),
+            Value::Bool(true),
+            Value::Number(3.0),
+            Value::Bool(true),
+            Value::Int(42),
+        ]
+    );
+
+    // Genuinely passing an Any value to T: Serialize must still fail.
+    let errs = errors(
+        r#"
+fn copy<T: Serialize>(x: T) -> T { x }
+let dynVal: Any = 42
+let _ = copy(dynVal)
+"#,
+    );
+    assert!(
+        errs.iter()
+            .any(|e| e.contains("does not satisfy auto protocol `Serialize`")),
+        "passing Any to T: Serialize must still fail, got: {errs:?}"
+    );
+}

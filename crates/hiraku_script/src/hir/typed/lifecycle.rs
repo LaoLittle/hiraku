@@ -648,6 +648,18 @@ impl<'a, 'hir> Validator<'a, 'hir> {
                 }
                 self.expression(argument, state, result, Usage::Move)
             }
+            HirExprKind::BinaryIntrinsic { left, right, .. } => {
+                for operand in [left, right] {
+                    if self.contains_builder(self.ty(operand.ty)) {
+                        self.error(
+                            "an ephemeral builder cannot cross an intrinsic or erased Any boundary",
+                            operand.span,
+                        );
+                    }
+                }
+                self.expression(left, state, result, Usage::Move);
+                self.expression(right, state, result, Usage::Move)
+            }
             HirExprKind::Member { object, member, .. } => {
                 // A projection borrows the owner; a native method call instead
                 // consumes its receiver in the Call arm below. Even an Any-typed

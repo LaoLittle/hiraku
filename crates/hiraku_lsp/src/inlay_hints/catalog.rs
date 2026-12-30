@@ -150,6 +150,8 @@ impl TypeCatalog {
             let core_tree = SyntaxTree::parse(hiraku_script::CORE_STDLIB_SOURCE);
             cat.collect_type_aliases_and_nominals(&core_tree, None, true);
             cat.collect_callables_and_globals(&core_tree, None, false);
+            let testing_tree = SyntaxTree::parse(hiraku_script::TESTING_STDLIB_SOURCE);
+            cat.collect_callables_and_globals(&testing_tree, Some("std.testing"), false);
         }
 
         // 2. Index referenced cross-module project files (for full AST structs, enums, defaults, `extend`s).

@@ -346,6 +346,10 @@ fn expr_has_escaping_control_flow_at(expr: &HirExpr<'_>, loop_depth: usize) -> b
                     .iter()
                     .any(|arm| block_has_escaping_control_flow(arm.body, loop_depth))
         }
+        E::BinaryIntrinsic { left, right, .. } => {
+            expr_has_escaping_control_flow_at(left, loop_depth)
+                || expr_has_escaping_control_flow_at(right, loop_depth)
+        }
         E::Intrinsic { argument, .. }
         | E::GuardNever(argument)
         | E::UnaryMinus(argument)
@@ -909,6 +913,15 @@ impl<'h> Lower<'_, 'h> {
             } => E::Intrinsic {
                 operation,
                 argument: self.expr(argument),
+            },
+            E::BinaryIntrinsic {
+                operation,
+                left,
+                right,
+            } => E::BinaryIntrinsic {
+                operation,
+                left: self.expr(left),
+                right: self.expr(right),
             },
             E::GuardNever(v) => E::GuardNever(self.expr(v)),
             E::UnaryMinus(v) => E::UnaryMinus(self.expr(v)),

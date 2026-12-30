@@ -251,20 +251,34 @@ fn collect_file_module_imports(
         }
 
         if nt[i].kind == TokenKind::Ident && &source[nt[i].span.start..nt[i].span.end] == "let" {
-            // `let alias = @mod`
+            // `let alias = @mod` or `let alias = std.testing`
             if i + 3 < nt.len()
                 && nt[i + 1].kind == TokenKind::Ident
                 && nt[i + 2].kind == TokenKind::Eq
-                && nt[i + 3].kind == TokenKind::At
-                && let Some((resolved, next_i)) = parse_at_path(i + 3)
             {
                 let alias = &source[nt[i + 1].span.start..nt[i + 1].span.end];
-                if !resolved.is_empty() {
-                    modules.insert(resolved.clone());
-                    aliases.insert(alias.to_string(), resolved);
+                if nt[i + 3].kind == TokenKind::At
+                    && let Some((resolved, next_i)) = parse_at_path(i + 3)
+                {
+                    if !resolved.is_empty() {
+                        modules.insert(resolved.clone());
+                        aliases.insert(alias.to_string(), resolved);
+                    }
+                    i = next_i;
+                    continue;
                 }
-                i = next_i;
-                continue;
+                if nt[i + 3].kind == TokenKind::Ident
+                    && &source[nt[i + 3].span.start..nt[i + 3].span.end] == "std"
+                    && i + 5 < nt.len()
+                    && nt[i + 4].kind == TokenKind::Dot
+                    && nt[i + 5].kind == TokenKind::Ident
+                    && &source[nt[i + 5].span.start..nt[i + 5].span.end] == "testing"
+                {
+                    modules.insert("std.testing".to_string());
+                    aliases.insert(alias.to_string(), "std.testing".to_string());
+                    i += 6;
+                    continue;
+                }
             }
             // `let .{ a, b } = @mod` or `= alias`
             if i + 2 < nt.len()
@@ -286,6 +300,14 @@ fn collect_file_module_imports(
                     let rhs = j + 2;
                     let target_mod = if nt[rhs].kind == TokenKind::At {
                         parse_at_path(rhs).map(|(r, _)| r)
+                    } else if nt[rhs].kind == TokenKind::Ident
+                        && &source[nt[rhs].span.start..nt[rhs].span.end] == "std"
+                        && rhs + 2 < nt.len()
+                        && nt[rhs + 1].kind == TokenKind::Dot
+                        && nt[rhs + 2].kind == TokenKind::Ident
+                        && &source[nt[rhs + 2].span.start..nt[rhs + 2].span.end] == "testing"
+                    {
+                        Some("std.testing".to_string())
                     } else if nt[rhs].kind == TokenKind::Ident {
                         let a = &source[nt[rhs].span.start..nt[rhs].span.end];
                         aliases.get(a).cloned()

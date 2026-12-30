@@ -160,6 +160,34 @@ impl ScriptType {
             || matches!((self, actual),
                 (Self::Optional(expected), Self::Optional(actual)) if expected.accepts(actual))
             || matches!(self, Self::Optional(inner) if inner.accepts(actual))
+            || matches!((self, actual),
+                (Self::Named(expected), Self::Struct { name: actual, .. })
+                | (Self::Struct { name: expected, .. }, Self::Named(actual))
+                if expected == actual)
+            || matches!((self, actual),
+                (
+                    Self::Struct {
+                        name: expected_name,
+                        arguments: expected_args,
+                        fields: expected_fields,
+                        ..
+                    },
+                    Self::Struct {
+                        name: actual_name,
+                        arguments: actual_args,
+                        fields: actual_fields,
+                        ..
+                    },
+                ) if expected_name == actual_name
+                    && expected_args.len() == actual_args.len()
+                    && expected_args
+                        .iter()
+                        .zip(actual_args)
+                        .all(|(e, a)| e.accepts(a) && a.accepts(e))
+                    && expected_fields.len() == actual_fields.len()
+                    && expected_fields
+                        .iter()
+                        .all(|(name, expected)| actual_fields.get(name).is_some_and(|actual| expected.accepts(actual))))
             || matches!((self, actual), (Self::List(expected), Self::List(actual)) if expected.accepts(actual))
             || matches!((self, actual), (Self::Record(expected), Self::Record(actual))
                 if expected.len() == actual.len()

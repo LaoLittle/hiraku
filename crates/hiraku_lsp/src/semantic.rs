@@ -142,6 +142,10 @@ impl HirPass for TypedCalls {
                         pending.extend(arms.iter().map(|arm| Node::Block(arm.body)));
                     }
                     E::Intrinsic { argument, .. } => pending.push(Node::Expr(argument)),
+                    E::BinaryIntrinsic { left, right, .. } => {
+                        pending.push(Node::Expr(left));
+                        pending.push(Node::Expr(right));
+                    }
                     E::TextTemplate { captures, .. } => {
                         pending.extend(captures.iter().map(|(_, value)| Node::Expr(value)));
                     }

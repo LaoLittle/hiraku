@@ -328,27 +328,52 @@ pub(crate) fn map_type_symbols_with(
     ty: &ScriptType,
     map: &mut impl FnMut(SymbolId, bool) -> SymbolId,
 ) -> ScriptType {
+    let mut active_structs = BTreeMap::new();
+    map_type_symbols_inner(ty, map, &mut active_structs)
+}
+
+fn map_type_symbols_inner(
+    ty: &ScriptType,
+    map: &mut impl FnMut(SymbolId, bool) -> SymbolId,
+    active_structs: &mut BTreeMap<SymbolId, SymbolId>,
+) -> ScriptType {
     use ScriptType as T;
     match ty {
-        T::Named(id) => T::Named(map(*id, false)),
+        T::Named(id) => T::Named(
+            active_structs
+                .get(id)
+                .copied()
+                .unwrap_or_else(|| map(*id, false)),
+        ),
         T::TypeParameter(id) => T::TypeParameter(map(*id, false)),
         T::Struct {
             name,
             arguments,
             fields,
             field_order,
-        } => T::Struct {
-            name: map(*name, true),
-            arguments: arguments
+        } => {
+            let mapped_name = map(*name, true);
+            let mapped_args = arguments
                 .iter()
-                .map(|ty| map_type_symbols_with(ty, map))
-                .collect(),
-            fields: fields
+                .map(|ty| map_type_symbols_inner(ty, map, active_structs))
+                .collect();
+            let prev = active_structs.insert(*name, mapped_name);
+            let mapped_fields = fields
                 .iter()
-                .map(|(key, ty)| (key.clone(), map_type_symbols_with(ty, map)))
-                .collect(),
-            field_order: field_order.clone(),
-        },
+                .map(|(key, ty)| (key.clone(), map_type_symbols_inner(ty, map, active_structs)))
+                .collect();
+            if let Some(prev) = prev {
+                active_structs.insert(*name, prev);
+            } else {
+                active_structs.remove(name);
+            }
+            T::Struct {
+                name: mapped_name,
+                arguments: mapped_args,
+                fields: mapped_fields,
+                field_order: field_order.clone(),
+            }
+        }
         T::Enum {
             name,
             arguments,
@@ -357,7 +382,7 @@ pub(crate) fn map_type_symbols_with(
             name: map(*name, true),
             arguments: arguments
                 .iter()
-                .map(|ty| map_type_symbols_with(ty, map))
+                .map(|ty| map_type_symbols_inner(ty, map, active_structs))
                 .collect(),
             variants: variants
                 .iter()
@@ -366,7 +391,7 @@ pub(crate) fn map_type_symbols_with(
                         key.clone(),
                         types
                             .iter()
-                            .map(|ty| map_type_symbols_with(ty, map))
+                            .map(|ty| map_type_symbols_inner(ty, map, active_structs))
                             .collect(),
                     )
                 })
@@ -380,46 +405,48 @@ pub(crate) fn map_type_symbols_with(
         } => T::Callable {
             contexts: contexts
                 .iter()
-                .map(|ty| map_type_symbols_with(ty, map))
+                .map(|ty| map_type_symbols_inner(ty, map, active_structs))
                 .collect(),
             receiver: receiver
                 .as_deref()
-                .map(|ty| Box::new(map_type_symbols_with(ty, map))),
+                .map(|ty| Box::new(map_type_symbols_inner(ty, map, active_structs))),
             parameters: parameters
                 .iter()
-                .map(|ty| map_type_symbols_with(ty, map))
+                .map(|ty| map_type_symbols_inner(ty, map, active_structs))
                 .collect(),
-            result: Box::new(map_type_symbols_with(result, map)),
+            result: Box::new(map_type_symbols_inner(result, map, active_structs)),
         },
         T::Record(fields) => T::Record(
             fields
                 .iter()
-                .map(|(key, ty)| (key.clone(), map_type_symbols_with(ty, map)))
+                .map(|(key, ty)| (key.clone(), map_type_symbols_inner(ty, map, active_structs)))
                 .collect(),
         ),
         T::PartialRecord(fields) => T::PartialRecord(
             fields
                 .iter()
-                .map(|(key, ty)| (key.clone(), map_type_symbols_with(ty, map)))
+                .map(|(key, ty)| (key.clone(), map_type_symbols_inner(ty, map, active_structs)))
                 .collect(),
         ),
         T::TupleOf(types) => T::TupleOf(
             types
                 .iter()
-                .map(|ty| map_type_symbols_with(ty, map))
+                .map(|ty| map_type_symbols_inner(ty, map, active_structs))
                 .collect(),
         ),
         T::Union(types) => T::Union(
             types
                 .iter()
-                .map(|ty| map_type_symbols_with(ty, map))
+                .map(|ty| map_type_symbols_inner(ty, map, active_structs))
                 .collect(),
         ),
-        T::List(inner) => T::List(Box::new(map_type_symbols_with(inner, map))),
-        T::Optional(inner) => T::Optional(Box::new(map_type_symbols_with(inner, map))),
+        T::List(inner) => T::List(Box::new(map_type_symbols_inner(inner, map, active_structs))),
+        T::Optional(inner) => {
+            T::Optional(Box::new(map_type_symbols_inner(inner, map, active_structs)))
+        }
         T::Map(key, value) => T::Map(
-            Box::new(map_type_symbols_with(key, map)),
-            Box::new(map_type_symbols_with(value, map)),
+            Box::new(map_type_symbols_inner(key, map, active_structs)),
+            Box::new(map_type_symbols_inner(value, map, active_structs)),
         ),
         _ => ty.clone(),
     }

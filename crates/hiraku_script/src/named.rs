@@ -32,6 +32,10 @@ enum StaticBinding {
         canonical: String,
         module_id: usize,
     },
+    /// `let t = std.testing` or `let .{ testing } = std`
+    BuiltinStdModule { canonical: String },
+    /// `let .{ assertEquals } = std.testing`
+    BuiltinStdMember { canonical: String },
 }
 
 #[derive(Clone, Debug)]
@@ -46,6 +50,16 @@ enum ResolvedChain {
     ExportedMember {
         module_id: usize,
         canonical_symbol: String,
+        trailing_members: Vec<String>,
+    },
+    BuiltinStdFolder {
+        canonical: String,
+    },
+    BuiltinStdModule {
+        canonical: String,
+    },
+    BuiltinStdMember {
+        canonical: String,
         trailing_members: Vec<String>,
     },
 }
@@ -344,6 +358,33 @@ impl<'a> Scope<'a> {
         None
     }
 
+    fn resolve_std_chain(
+        &mut self,
+        base: &str,
+        segments: &[&str],
+        span: Span,
+    ) -> Option<ResolvedChain> {
+        match crate::std_modules::resolve_std_segments(base, segments) {
+            Ok(crate::std_modules::ResolvedStdChain::Folder { canonical }) => {
+                Some(ResolvedChain::BuiltinStdFolder { canonical })
+            }
+            Ok(crate::std_modules::ResolvedStdChain::Module { canonical }) => {
+                Some(ResolvedChain::BuiltinStdModule { canonical })
+            }
+            Ok(crate::std_modules::ResolvedStdChain::Member {
+                canonical,
+                trailing_members,
+            }) => Some(ResolvedChain::BuiltinStdMember {
+                canonical,
+                trailing_members,
+            }),
+            Err(message) => {
+                self.error(message, span);
+                None
+            }
+        }
+    }
+
     fn resolve_module_expr(&mut self, expr: &Expr) -> Option<Option<ResolvedChain>> {
         // Unpack a `Member` chain rooted at either `ExprKind::ModuleRef` or a
         // static `StaticBinding::Module` identifier.
@@ -360,11 +401,36 @@ impl<'a> Scope<'a> {
                     return Some(self.resolve_chain(Some(*anchor), None, &segments, expr.span));
                 }
                 ExprKind::Ident(name) => {
-                    if let Some(StaticBinding::Module { canonical, .. }) = self.lookup_static(name)
+                    if let Some(binding) = self.lookup_static(name).cloned() {
+                        match binding {
+                            StaticBinding::Module { canonical } => {
+                                let segments: Vec<&str> = tail.into_iter().rev().collect();
+                                return Some(self.resolve_chain(
+                                    None,
+                                    Some(&canonical),
+                                    &segments,
+                                    expr.span,
+                                ));
+                            }
+                            StaticBinding::BuiltinStdModule { canonical } => {
+                                let segments: Vec<&str> = tail.into_iter().rev().collect();
+                                return Some(self.resolve_std_chain(&canonical, &segments, expr.span));
+                            }
+                            StaticBinding::Member { .. }
+                            | StaticBinding::BuiltinStdMember { .. } => return None,
+                        }
+                    }
+                    if name == crate::std_modules::STD_ROOT
+                        && !self.local(name)
+                        && !self.own.contains_key(name)
+                        && self.lookup_static(name).is_none()
                     {
-                        let base = canonical.clone();
                         let segments: Vec<&str> = tail.into_iter().rev().collect();
-                        return Some(self.resolve_chain(None, Some(&base), &segments, expr.span));
+                        return Some(self.resolve_std_chain(
+                            crate::std_modules::STD_ROOT,
+                            &segments,
+                            expr.span,
+                        ));
                     }
                     return None;
                 }
@@ -410,12 +476,25 @@ impl<'a> Scope<'a> {
                     return Some(full);
                 }
                 ResolvedChain::FileModule { canonical, .. }
-                | ResolvedChain::FolderNamespace { canonical } => {
+                | ResolvedChain::FolderNamespace { canonical }
+                | ResolvedChain::BuiltinStdFolder { canonical }
+                | ResolvedChain::BuiltinStdModule { canonical } => {
                     self.error(
                         format!("`{canonical}` is a module, not a type"),
                         span,
                     );
                     return None;
+                }
+                ResolvedChain::BuiltinStdMember {
+                    canonical,
+                    trailing_members,
+                } => {
+                    let mut full = canonical;
+                    for member in trailing_members {
+                        full.push('.');
+                        full.push_str(&member);
+                    }
+                    return Some(full);
                 }
             }
         }
@@ -440,6 +519,44 @@ impl<'a> Scope<'a> {
                             return Some(full);
                         }
                         ResolvedChain::FileModule { canonical, .. }
+                        | ResolvedChain::FolderNamespace { canonical }
+                        | ResolvedChain::BuiltinStdFolder { canonical }
+                        | ResolvedChain::BuiltinStdModule { canonical } => {
+                            self.error(
+                                format!("`{canonical}` is a module, not a type"),
+                                span,
+                            );
+                            return None;
+                        }
+                        ResolvedChain::BuiltinStdMember {
+                            canonical,
+                            trailing_members,
+                        } => {
+                            let mut full = canonical;
+                            for member in trailing_members {
+                                full.push('.');
+                                full.push_str(&member);
+                            }
+                            return Some(full);
+                        }
+                    }
+                }
+                StaticBinding::BuiltinStdModule { canonical } => {
+                    match self.resolve_std_chain(&canonical, &rest, span)? {
+                        ResolvedChain::BuiltinStdMember {
+                            canonical,
+                            trailing_members,
+                        } => {
+                            let mut full = canonical;
+                            for member in trailing_members {
+                                full.push('.');
+                                full.push_str(&member);
+                            }
+                            return Some(full);
+                        }
+                        ResolvedChain::BuiltinStdFolder { canonical }
+                        | ResolvedChain::BuiltinStdModule { canonical }
+                        | ResolvedChain::FileModule { canonical, .. }
                         | ResolvedChain::FolderNamespace { canonical } => {
                             self.error(
                                 format!("`{canonical}` is a module, not a type"),
@@ -447,7 +564,18 @@ impl<'a> Scope<'a> {
                             );
                             return None;
                         }
+                        ResolvedChain::ExportedMember {
+                            canonical_symbol, ..
+                        } => return Some(canonical_symbol),
                     }
+                }
+                StaticBinding::BuiltinStdMember { canonical } => {
+                    let mut full = canonical;
+                    for member in rest {
+                        full.push('.');
+                        full.push_str(member);
+                    }
+                    return Some(full);
                 }
                 StaticBinding::Member {
                     canonical,
@@ -483,13 +611,23 @@ impl<'a> Scope<'a> {
         if self.local(root) {
             return Cow::Borrowed(name);
         }
-        if let Some(StaticBinding::Member {
-            canonical,
-            module_id,
-        }) = self.lookup_static(name).cloned()
-        {
-            self.record_member_use(module_id, &canonical);
-            return Cow::Owned(canonical);
+        if let Some(binding) = self.lookup_static(name).cloned() {
+            match binding {
+                StaticBinding::Member {
+                    canonical,
+                    module_id,
+                } => {
+                    self.record_member_use(module_id, &canonical);
+                    return Cow::Owned(canonical);
+                }
+                StaticBinding::BuiltinStdMember { canonical } => {
+                    return Cow::Owned(canonical);
+                }
+                StaticBinding::Module { .. } | StaticBinding::BuiltinStdModule { .. } => {}
+            }
+        }
+        if crate::std_modules::is_std_export(name) {
+            return Cow::Borrowed(name);
         }
         if let Some(own) = self.own.get(name) {
             if own == name {
@@ -586,8 +724,14 @@ impl<'a> Scope<'a> {
                         self.bind_static(name, StaticBinding::Module { canonical });
                         true
                     }
-                    // `let x = @mod.exported_value` is a regular runtime binding.
-                    Some(ResolvedChain::ExportedMember { .. }) => false,
+                    Some(ResolvedChain::BuiltinStdFolder { canonical })
+                    | Some(ResolvedChain::BuiltinStdModule { canonical }) => {
+                        self.bind_static(name, StaticBinding::BuiltinStdModule { canonical });
+                        true
+                    }
+                    // `let x = @mod.exported_value` or `let f = std.testing.assertEquals` is a regular runtime binding.
+                    Some(ResolvedChain::ExportedMember { .. })
+                    | Some(ResolvedChain::BuiltinStdMember { .. }) => false,
                     // Resolution already emitted an error; consume to avoid duplicate error.
                     None => true,
                 }
@@ -675,8 +819,54 @@ impl<'a> Scope<'a> {
                             }
                         }
                     }
+                    ResolvedChain::BuiltinStdModule { canonical } => {
+                        let exports =
+                            crate::std_modules::std_module_exports(&canonical).unwrap_or(&[]);
+                        for (member_name, member_span) in names {
+                            if exports.contains(&member_name.as_str()) {
+                                self.bind_static(
+                                    member_name,
+                                    StaticBinding::BuiltinStdMember {
+                                        canonical: format!("{canonical}.{member_name}"),
+                                    },
+                                );
+                            } else {
+                                self.error(
+                                    format!(
+                                        "module `{canonical}` does not export `{member_name}`"
+                                    ),
+                                    *member_span,
+                                );
+                            }
+                        }
+                    }
+                    ResolvedChain::BuiltinStdFolder { canonical } => {
+                        let children =
+                            crate::std_modules::std_folder_children(&canonical).unwrap_or(&[]);
+                        for (child_name, child_span) in names {
+                            if children.contains(&child_name.as_str()) {
+                                self.bind_static(
+                                    child_name,
+                                    StaticBinding::BuiltinStdModule {
+                                        canonical: format!("{canonical}.{child_name}"),
+                                    },
+                                );
+                            } else {
+                                self.error(
+                                    format!(
+                                        "standard library namespace `{canonical}` has no module `{child_name}`"
+                                    ),
+                                    *child_span,
+                                );
+                            }
+                        }
+                    }
                     ResolvedChain::ExportedMember {
                         canonical_symbol, ..
+                    }
+                    | ResolvedChain::BuiltinStdMember {
+                        canonical: canonical_symbol,
+                        ..
                     } => {
                         self.error(
                             format!(
@@ -1089,6 +1279,38 @@ impl<'a> Scope<'a> {
                         span: expr.span,
                     };
                 }
+                Some(ResolvedChain::BuiltinStdFolder { canonical })
+                | Some(ResolvedChain::BuiltinStdModule { canonical }) => {
+                    self.error(
+                        format!(
+                            "`{canonical}` is a standard library module, not a runtime value"
+                        ),
+                        expr.span,
+                    );
+                    *expr = Expr {
+                        kind: ExprKind::Unit,
+                        span: expr.span,
+                    };
+                }
+                Some(ResolvedChain::BuiltinStdMember {
+                    canonical,
+                    trailing_members,
+                }) => {
+                    let mut value = Expr {
+                        kind: ExprKind::Ident(canonical),
+                        span: expr.span,
+                    };
+                    for member in trailing_members {
+                        value = Expr {
+                            kind: ExprKind::Member {
+                                object: Box::new(value),
+                                name: member,
+                            },
+                            span: expr.span,
+                        };
+                    }
+                    *expr = value;
+                }
                 Some(ResolvedChain::ExportedMember {
                     module_id,
                     canonical_symbol,
@@ -1132,24 +1354,43 @@ impl<'a> Scope<'a> {
             // Check destructured static member root (`let .{ alice } = @char; alice.say(...)`).
             let root = path.split('.').next().unwrap_or(&path);
             if !self.local(root) {
-                if let Some(StaticBinding::Member {
-                    canonical,
-                    module_id,
-                }) = self.lookup_static(root).cloned()
-                {
-                    self.record_member_use(module_id, &canonical);
-                    let mut value = self.canonical_expression(canonical, expr.span);
-                    for member in path[root.len()..].split('.').filter(|s| !s.is_empty()) {
-                        value = Expr {
-                            kind: ExprKind::Member {
-                                object: Box::new(value),
-                                name: member.into(),
-                            },
+                match self.lookup_static(root).cloned() {
+                    Some(StaticBinding::Member {
+                        canonical,
+                        module_id,
+                    }) => {
+                        self.record_member_use(module_id, &canonical);
+                        let mut value = self.canonical_expression(canonical, expr.span);
+                        for member in path[root.len()..].split('.').filter(|s| !s.is_empty()) {
+                            value = Expr {
+                                kind: ExprKind::Member {
+                                    object: Box::new(value),
+                                    name: member.into(),
+                                },
+                                span: expr.span,
+                            };
+                        }
+                        *expr = value;
+                        return;
+                    }
+                    Some(StaticBinding::BuiltinStdMember { canonical }) => {
+                        let mut value = Expr {
+                            kind: ExprKind::Ident(canonical),
                             span: expr.span,
                         };
+                        for member in path[root.len()..].split('.').filter(|s| !s.is_empty()) {
+                            value = Expr {
+                                kind: ExprKind::Member {
+                                    object: Box::new(value),
+                                    name: member.into(),
+                                },
+                                span: expr.span,
+                            };
+                        }
+                        *expr = value;
+                        return;
                     }
-                    *expr = value;
-                    return;
+                    _ => {}
                 }
             }
             // Resolve the longest declared prefix, leaving object members as members.

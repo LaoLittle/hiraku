@@ -463,6 +463,17 @@ fn emit_function(
                     dst: register(*dst),
                     value: register(*value),
                 },
+                MirInstruction::FormatDebug { dst, value } => Instruction::FormatDebug {
+                    dst: register(*dst),
+                    value: register(*value),
+                },
+                MirInstruction::StructuralEqual { dst, left, right } => {
+                    Instruction::StructuralEqual {
+                        dst: register(*dst),
+                        left: register(*left),
+                        right: register(*right),
+                    }
+                }
                 MirInstruction::FormatValue { dst, value, spec } => {
                     Instruction::FormatValue(Box::new(super::FormatValueInstruction {
                         dst: register(*dst),

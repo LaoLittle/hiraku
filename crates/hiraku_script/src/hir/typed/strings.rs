@@ -511,6 +511,22 @@ fn patch_expr<'hir>(
                 argument: next,
             }
         }
+        HirExprKind::BinaryIntrinsic {
+            operation,
+            left,
+            right,
+        } => {
+            let next_left = patch_expr(arena, left, resolved);
+            let next_right = patch_expr(arena, right, resolved);
+            if std::ptr::eq(next_left, left) && std::ptr::eq(next_right, right) {
+                return expr;
+            }
+            HirExprKind::BinaryIntrinsic {
+                operation,
+                left: next_left,
+                right: next_right,
+            }
+        }
         HirExprKind::GuardNever(inner) => {
             let next = patch_expr(arena, inner, resolved);
             if std::ptr::eq(next, inner) {

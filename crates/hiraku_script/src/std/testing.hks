@@ -1,0 +1,95 @@
+/// Built-in testing assertion library (`std.testing`).
+
+/// Aborts execution immediately with `message`.
+@:trackCaller
+global fn fail(message: String) -> Never {
+    intrinsics.panic(message)
+}
+
+/// Asserts that `condition` is `true`, otherwise fails with `message`.
+@:trackCaller
+global fn assertTrue(condition: Bool, message: String = "expected true") {
+    if !condition {
+        intrinsics.panic(f"assertion failed: {message}")
+    }
+}
+
+/// Asserts that `condition` is `false`, otherwise fails with `message`.
+@:trackCaller
+global fn assertFalse(condition: Bool, message: String = "expected false") {
+    if condition {
+        intrinsics.panic(f"assertion failed: {message}")
+    }
+}
+
+/// Asserts that `actual` structurally equals `expected`.
+@:trackCaller
+global fn assertEquals(actual: Any, expected: Any, message: String = "") {
+    if !intrinsics.testing.equals(actual, expected) {
+        let actualStr = intrinsics.testing.format(actual)
+        let expectedStr = intrinsics.testing.format(expected)
+        if message == "" {
+            intrinsics.panic(f"assertion failed: expected {expectedStr}, got {actualStr}")
+        } else {
+            intrinsics.panic(f"assertion failed: {message} (expected {expectedStr}, got {actualStr})")
+        }
+    }
+}
+
+/// Asserts that `actual` does not structurally equal `unexpected`.
+@:trackCaller
+global fn assertNotEquals(actual: Any, unexpected: Any, message: String = "") {
+    if intrinsics.testing.equals(actual, unexpected) {
+        let actualStr = intrinsics.testing.format(actual)
+        if message == "" {
+            intrinsics.panic(f"assertion failed: expected value not equal to {actualStr}")
+        } else {
+            intrinsics.panic(f"assertion failed: {message} (unexpectedly equal to {actualStr})")
+        }
+    }
+}
+
+/// Asserts that `value` is `null` (`.none`).
+@:trackCaller
+global fn assertNull(value: Any?, message: String = "expected null") {
+    if !intrinsics.testing.equals(value, null) {
+        let actualStr = intrinsics.testing.format(value)
+        if message == "expected null" {
+            intrinsics.panic(f"assertion failed: expected null, got {actualStr}")
+        } else {
+            intrinsics.panic(f"assertion failed: {message} (expected null, got {actualStr})")
+        }
+    }
+}
+
+/// Asserts that `value` is not `null` (`.some(...)`).
+@:trackCaller
+global fn assertNotNull(value: Any?, message: String = "expected non-null") {
+    if intrinsics.testing.equals(value, null) {
+        intrinsics.panic(f"assertion failed: {message}")
+    }
+}
+
+/// Asserts that `actual` is within `epsilon` of `expected` (`|actual - expected| <= epsilon`).
+/// Fails if either operand or `epsilon` is `NaN`, or if `epsilon < 0.0`.
+@:trackCaller
+global fn assertAlmostEquals(
+    actual: Float,
+    expected: Float,
+    epsilon: Float = 0.000001,
+    message: String = "",
+) {
+    let diff = actual - expected
+    let absDiff = if diff < 0.0 { -diff } else { diff }
+    let ok = (!(epsilon < 0.0) && !(actual != actual) && !(expected != expected) && !(epsilon != epsilon) && (actual == expected || absDiff <= epsilon))
+    if !ok {
+        let actualStr = intrinsics.testing.format(actual)
+        let expectedStr = intrinsics.testing.format(expected)
+        let epsStr = intrinsics.testing.format(epsilon)
+        if message == "" {
+            intrinsics.panic(f"assertion failed: expected {expectedStr} (+/- {epsStr}), got {actualStr}")
+        } else {
+            intrinsics.panic(f"assertion failed: {message} (expected {expectedStr} +/- {epsStr}, got {actualStr})")
+        }
+    }
+}

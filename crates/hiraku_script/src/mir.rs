@@ -110,6 +110,15 @@ pub enum MirInstruction {
         dst: VirtualRegister,
         value: VirtualRegister,
     },
+    FormatDebug {
+        dst: VirtualRegister,
+        value: VirtualRegister,
+    },
+    StructuralEqual {
+        dst: VirtualRegister,
+        left: VirtualRegister,
+        right: VirtualRegister,
+    },
     /// `f"{value:spec}"` interpolation with a format specifier.
     FormatValue {
         dst: VirtualRegister,
@@ -209,6 +218,8 @@ impl MirInstruction {
             | Self::Cast { dst, .. }
             | Self::AutoOp { dst, .. }
             | Self::ToString { dst, .. }
+            | Self::FormatDebug { dst, .. }
+            | Self::StructuralEqual { dst, .. }
             | Self::FormatValue { dst, .. }
             | Self::MakeOptional { dst, .. }
             | Self::Binary { dst, .. }
@@ -248,13 +259,15 @@ impl MirInstruction {
             Self::UnaryMinus { value, .. }
             | Self::Cast { value, .. }
             | Self::ToString { value, .. }
+            | Self::FormatDebug { value, .. }
             | Self::FormatValue { value, .. }
             | Self::IsVariant { value, .. }
             | Self::VariantField { value, .. }
             | Self::MakeOptional { value, .. }
             | Self::AssertNonNull { value, .. } => vec![*value],
             Self::AutoOp { value, .. } => value.into_iter().copied().collect(),
-            Self::Binary { left, right, .. } => vec![*left, *right],
+            Self::Binary { left, right, .. }
+            | Self::StructuralEqual { left, right, .. } => vec![*left, *right],
             Self::MakeVariant { values, .. }
             | Self::MakeTuple { values, .. }
             | Self::MakeList { values, .. }
@@ -883,6 +896,11 @@ impl<'types> MirBuilder<'types> {
                         self.push(MirInstruction::ToString { dst, value });
                         Some(dst)
                     }
+                    crate::intrinsics::Intrinsic::FormatDebug => {
+                        let dst = self.register();
+                        self.push(MirInstruction::FormatDebug { dst, value });
+                        Some(dst)
+                    }
                     crate::intrinsics::Intrinsic::Panic => {
                         self.push(MirInstruction::Panic {
                             message: value,
@@ -904,6 +922,21 @@ impl<'types> MirBuilder<'types> {
                             },
                             mode: crate::CastMode::Forced,
                         });
+                        Some(dst)
+                    }
+                }
+            }
+            HirExprKind::BinaryIntrinsic {
+                operation,
+                left,
+                right,
+            } => {
+                let left = self.lower_expression(left, errors)?;
+                let right = self.lower_expression(right, errors)?;
+                match operation {
+                    crate::intrinsics::BinaryIntrinsic::StructuralEqual => {
+                        let dst = self.register();
+                        self.push(MirInstruction::StructuralEqual { dst, left, right });
                         Some(dst)
                     }
                 }
