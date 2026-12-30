@@ -179,6 +179,20 @@ impl Walker<'_> {
                 self.scopes.pop();
             }
             Stmt::While { condition, body, .. } => { self.expr(condition); self.block(body); }
+            Stmt::WhileLet { clauses, body, .. } => {
+                self.scopes.push(BTreeSet::new());
+                for clause in clauses {
+                    match clause {
+                        crate::ast::IfLetClause::Let { pattern, value, .. } => {
+                            self.expr(value);
+                            pattern.for_each_binding(|name, _, _| self.bind(name));
+                        }
+                        crate::ast::IfLetClause::Condition(expr) => self.expr(expr),
+                    }
+                }
+                for stmt in &body.statements { self.statement(stmt); }
+                self.scopes.pop();
+            }
             Stmt::Break { .. } | Stmt::Continue { .. } => {}
             Stmt::Assign { target, value, .. } => { self.expr(target); self.expr(value); }
             Stmt::Expr(expr) => self.expr(expr),
@@ -242,6 +256,36 @@ impl Walker<'_> {
         } else if let ExprKind::If { condition, then_block, else_block } = &expr.kind {
             self.expr(condition);
             for branch in std::iter::once(then_block).chain(else_block) {
+                self.scopes.push(BTreeSet::new());
+                for (index, stmt) in branch.statements.iter().enumerate() {
+                    if index + 1 == branch.statements.len() && let Stmt::Expr(tail) = stmt {
+                        self.target(tail, kind);
+                    } else {
+                        self.statement(stmt);
+                    }
+                }
+                self.scopes.pop();
+            }
+        } else if let ExprKind::IfLet { clauses, then_block, else_block } = &expr.kind {
+            self.scopes.push(BTreeSet::new());
+            for clause in clauses {
+                match clause {
+                    crate::ast::IfLetClause::Let { pattern, value, .. } => {
+                        self.expr(value);
+                        pattern.for_each_binding(|name, _, _| self.bind(name));
+                    }
+                    crate::ast::IfLetClause::Condition(expr) => self.expr(expr),
+                }
+            }
+            for (index, stmt) in then_block.statements.iter().enumerate() {
+                if index + 1 == then_block.statements.len() && let Stmt::Expr(tail) = stmt {
+                    self.target(tail, kind);
+                } else {
+                    self.statement(stmt);
+                }
+            }
+            self.scopes.pop();
+            if let Some(branch) = else_block {
                 self.scopes.push(BTreeSet::new());
                 for (index, stmt) in branch.statements.iter().enumerate() {
                     if index + 1 == branch.statements.len() && let Stmt::Expr(tail) = stmt {
@@ -337,14 +381,34 @@ impl Walker<'_> {
                 self.expr(condition); self.block(then_block);
                 if let Some(block) = else_block { self.block(block); }
             }
+            ExprKind::IfLet { clauses, then_block, else_block } => {
+                self.scopes.push(BTreeSet::new());
+                for clause in clauses {
+                    match clause {
+                        crate::ast::IfLetClause::Let { pattern, value, .. } => {
+                            self.expr(value);
+                            pattern.for_each_binding(|name, _, _| self.bind(name));
+                        }
+                        crate::ast::IfLetClause::Condition(expr) => self.expr(expr),
+                    }
+                }
+                for stmt in &then_block.statements { self.statement(stmt); }
+                self.scopes.pop();
+                if let Some(block) = else_block { self.block(block); }
+            }
             ExprKind::When { value, arms } => {
                 self.expr(value);
                 for arm in arms {
                     if let crate::ast::WhenPattern::Is { ty } = &arm.pattern {
                         self.ty(ty);
                     }
-                    self.scopes.push(arm.bindings.iter().cloned().collect());
-                    self.block(&arm.body);
+                    let mut scope = BTreeSet::new();
+                    arm.for_each_binding(|name, _, _| { scope.insert(name.to_owned()); });
+                    self.scopes.push(scope);
+                    if let Some(guard) = &arm.guard {
+                        self.expr(guard);
+                    }
+                    for stmt in &arm.body.statements { self.statement(stmt); }
                     self.scopes.pop();
                 }
             }
@@ -362,7 +426,10 @@ impl Walker<'_> {
     }
 
     fn call_argument(&mut self, name: &str, value: Option<&Expr>) {
-        if let Some(ExprKind::If { then_block, else_block: Some(other), .. }) = value.map(|v| &v.kind) {
+        if let Some(
+            ExprKind::If { then_block, else_block: Some(other), .. }
+            | ExprKind::IfLet { then_block, else_block: Some(other), .. },
+        ) = value.map(|v| &v.kind) {
             for branch in [then_block, other] {
                 self.call_argument(name, branch.tail_expression());
             }

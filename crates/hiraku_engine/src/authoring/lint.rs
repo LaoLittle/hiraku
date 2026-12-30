@@ -353,6 +353,17 @@ impl<'a> SourceLiteralChecker<'a> {
                 let _ = self.check_expr(condition);
                 self.check_block(body);
             }
+            Stmt::WhileLet { clauses, body, .. } => {
+                for clause in clauses {
+                    match clause {
+                        hiraku_script::IfLetClause::Let { value, .. }
+                        | hiraku_script::IfLetClause::Condition(value) => {
+                            let _ = self.check_expr(value);
+                        }
+                    }
+                }
+                self.check_block(body);
+            }
             Stmt::Return { value: None, .. }
             | Stmt::Global { value: None, .. }
             | Stmt::Protocol { .. }
@@ -422,9 +433,31 @@ impl<'a> SourceLiteralChecker<'a> {
                 }
                 None
             }
+            ExprKind::IfLet {
+                clauses,
+                then_block,
+                else_block,
+            } => {
+                for clause in clauses {
+                    match clause {
+                        hiraku_script::IfLetClause::Let { value, .. }
+                        | hiraku_script::IfLetClause::Condition(value) => {
+                            let _ = self.check_expr(value);
+                        }
+                    }
+                }
+                self.check_block(then_block);
+                if let Some(else_blk) = else_block {
+                    self.check_block(else_blk);
+                }
+                None
+            }
             ExprKind::When { value, arms } => {
                 let _ = self.check_expr(value);
                 for arm in arms {
+                    if let Some(guard) = &arm.guard {
+                        let _ = self.check_expr(guard);
+                    }
                     self.check_block(&arm.body);
                 }
                 None

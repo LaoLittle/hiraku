@@ -546,6 +546,12 @@ fn stmt_contains_prompt_call(stmt: &Stmt) -> bool {
         Stmt::While {
             condition, body, ..
         } => expr_contains_prompt_call(condition) || block_contains_prompt_call(body),
+        Stmt::WhileLet { clauses, body, .. } => {
+            clauses.iter().any(|clause| match clause {
+                hiraku_script::IfLetClause::Let { value, .. }
+                | hiraku_script::IfLetClause::Condition(value) => expr_contains_prompt_call(value),
+            }) || block_contains_prompt_call(body)
+        }
         _ => false,
     }
 }
@@ -592,9 +598,25 @@ fn expr_contains_prompt_call(expr: &Expr) -> bool {
                     .as_ref()
                     .is_some_and(block_contains_prompt_call)
         }
+        ExprKind::IfLet {
+            clauses,
+            then_block,
+            else_block,
+        } => {
+            clauses.iter().any(|clause| match clause {
+                hiraku_script::IfLetClause::Let { value, .. }
+                | hiraku_script::IfLetClause::Condition(value) => expr_contains_prompt_call(value),
+            }) || block_contains_prompt_call(then_block)
+                || else_block
+                    .as_ref()
+                    .is_some_and(block_contains_prompt_call)
+        }
         ExprKind::When { value, arms } => {
             expr_contains_prompt_call(value)
-                || arms.iter().any(|arm| block_contains_prompt_call(&arm.body))
+                || arms.iter().any(|arm| {
+                    arm.guard.as_ref().is_some_and(expr_contains_prompt_call)
+                        || block_contains_prompt_call(&arm.body)
+                })
         }
         ExprKind::UnaryMinus(e)
         | ExprKind::Not(e)

@@ -2,7 +2,8 @@ use super::{
     HirBlock, HirExpr, HirExprKind, HirLiteral, HirStmt, HirStmtKind, Lowerer, ScriptType,
     StatementPosition, is_untyped_none,
 };
-use crate::{Block, Expr, Span};
+use crate::{Block, Expr, IfLetClause, Span};
+use std::collections::BTreeMap;
 
 impl<'hir> Lowerer<'hir, '_> {
     pub(super) fn lower_condition(&mut self, condition: &Expr) -> &'hir HirExpr<'hir> {
@@ -45,6 +46,51 @@ impl<'hir> Lowerer<'hir, '_> {
         let else_block = self.inject_optional_tail(else_block, &ty);
         self.alloc_expression(
             HirExprKind::If { condition, then_block, else_block },
+            ty,
+            span,
+        )
+    }
+
+    pub(super) fn lower_if_let(
+        &mut self,
+        clauses: &[IfLetClause],
+        then_block: &Block,
+        else_block: Option<&Block>,
+        expected: Option<&ScriptType>,
+        span: Span,
+    ) -> &'hir HirExpr<'hir> {
+        let Some(else_block) = else_block else {
+            self.error("`if let` used as an expression requires an `else` branch", span);
+            return self.alloc_expression(
+                HirExprKind::Literal(HirLiteral::Unit),
+                ScriptType::Never,
+                span,
+            );
+        };
+
+        let tail = StatementPosition::Value(expected);
+        self.scopes.push(BTreeMap::new());
+        let (condition, pushed_refinements) = self.lower_if_let_clauses(clauses, span);
+        let then_block =
+            self.lower_statements(then_block.statements.iter(), then_block.span, false, tail);
+        for _ in 0..pushed_refinements {
+            self.refinements.pop();
+        }
+        self.scopes.pop();
+
+        let else_block =
+            self.lower_statements(else_block.statements.iter(), else_block.span, true, tail);
+        let left = self.branch_type(then_block);
+        let right = self.branch_type(else_block);
+        let ty = self.unify_branch_type(left, right, expected, else_block.span, None);
+        let then_block = self.inject_optional_tail(then_block, &ty);
+        let else_block = self.inject_optional_tail(else_block, &ty);
+        self.alloc_expression(
+            HirExprKind::If {
+                condition,
+                then_block,
+                else_block,
+            },
             ty,
             span,
         )

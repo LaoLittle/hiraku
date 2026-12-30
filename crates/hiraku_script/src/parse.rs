@@ -1604,7 +1604,7 @@ impl Parser {
             }
             self.charge_syntax(1);
             let arm_start = self.current().span;
-            let (pattern, variant, bindings) = if self.at(TokenKind::Dot) {
+            let pattern = if self.at(TokenKind::Dot) {
                 self.advance();
                 let variant = match self.advance().kind {
                     TokenKind::Ident(name) => name,
@@ -1613,52 +1613,91 @@ impl Parser {
                         "<error>".into()
                     }
                 };
-                let mut bindings = Vec::new();
+                let mut payload = Vec::new();
                 if self.at(TokenKind::LParen) {
                     self.advance();
                     self.skip_newlines();
                     while !self.at(TokenKind::RParen) && !self.at(TokenKind::Eof) {
-                        match self.advance().kind {
-                            TokenKind::Ident(name) => {
-                                self.charge_syntax(1);
-                                bindings.push(name);
-                            }
-                            _ => self.error_here("expected payload binding or _"),
-                        }
+                        payload.push(self.parse_pattern());
                         self.skip_newlines();
                         if !self.at(TokenKind::Comma) {
                             break;
                         }
                         self.advance();
                         self.skip_newlines();
+                        if self.at(TokenKind::RParen) {
+                            break;
+                        }
                     }
                     self.expect(TokenKind::RParen, "expected `)` after pattern");
                 }
-                (
-                    crate::ast::WhenPattern::Variant {
-                        name: variant.clone(),
-                        bindings: bindings.clone(),
-                    },
-                    variant,
-                    bindings,
-                )
+                WhenPattern::Variant {
+                    name: variant,
+                    payload,
+                }
+            } else if self.at(TokenKind::LParen) {
+                self.advance();
+                self.skip_newlines();
+                let mut elements = Vec::new();
+                let mut has_comma = false;
+                while !self.at(TokenKind::RParen) && !self.at(TokenKind::Eof) {
+                    elements.push(self.parse_pattern());
+                    self.skip_newlines();
+                    if self.at(TokenKind::Comma) {
+                        has_comma = true;
+                        self.advance();
+                        self.skip_newlines();
+                        if self.at(TokenKind::RParen) {
+                            break;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                self.expect(TokenKind::RParen, "expected `)` after tuple pattern");
+                if elements.len() == 1 && !has_comma {
+                    match elements.pop().expect("single element") {
+                        Pattern::Variant { name, payload, .. } => {
+                            WhenPattern::Variant { name, payload }
+                        }
+                        Pattern::Tuple { elements, .. } => WhenPattern::Tuple { elements },
+                        Pattern::Null(_) => WhenPattern::Null,
+                        other => {
+                            self.errors.push(ParseError {
+                                kind: ParseErrorKind::Syntax,
+                                message: "expected variant pattern, tuple pattern, `is Type`, `null`, or `else`".to_string(),
+                                span: other.span(),
+                            });
+                            WhenPattern::Variant {
+                                name: "<error>".into(),
+                                payload: Vec::new(),
+                            }
+                        }
+                    }
+                } else {
+                    WhenPattern::Tuple { elements }
+                }
             } else if matches!(&self.current().kind, TokenKind::Ident(name) if name == "is") {
                 self.advance();
                 let ty = self.parse_when_pattern_type();
-                (
-                    crate::ast::WhenPattern::Is { ty },
-                    "is".into(),
-                    Vec::new(),
-                )
+                WhenPattern::Is { ty }
             } else if matches!(&self.current().kind, TokenKind::Ident(name) if name == "null") {
                 self.advance();
-                (crate::ast::WhenPattern::Null, "null".into(), Vec::new())
+                WhenPattern::Null
             } else if matches!(&self.current().kind, TokenKind::Ident(name) if name == "else") {
                 self.advance();
-                (crate::ast::WhenPattern::Else, "else".into(), Vec::new())
+                WhenPattern::Else
+            } else if matches!(&self.current().kind, TokenKind::Ident(name) if name == "_") {
+                let tok = self.advance();
+                self.errors.push(ParseError {
+                    kind: ParseErrorKind::Syntax,
+                    message: "wildcard `_` is not allowed as a top-level `when` catch-all; use `else -> ...` instead".to_string(),
+                    span: tok.span,
+                });
+                WhenPattern::Else
             } else {
                 self.error_here(
-                    "expected variant pattern such as .some(value), type pattern `is Type`, `null`, or `else`",
+                    "expected variant pattern such as .some(value), tuple pattern, type pattern `is Type`, `null`, or `else`",
                 );
                 if !self.at(TokenKind::Minus)
                     && !self.at(TokenKind::RBrace)
@@ -1666,14 +1705,26 @@ impl Parser {
                 {
                     self.advance();
                 }
-                (
-                    crate::ast::WhenPattern::Variant {
-                        name: "<error>".into(),
-                        bindings: Vec::new(),
-                    },
-                    "<error>".into(),
-                    Vec::new(),
-                )
+                WhenPattern::Variant {
+                    name: "<error>".into(),
+                    payload: Vec::new(),
+                }
+            };
+            let guard = if matches!(&self.current().kind, TokenKind::Ident(name) if name == "if") {
+                let if_span = self.advance().span;
+                if matches!(pattern, WhenPattern::Else) {
+                    self.errors.push(ParseError {
+                        kind: ParseErrorKind::Syntax,
+                        message: "`else` arm cannot have an `if` guard".to_string(),
+                        span: if_span,
+                    });
+                }
+                let saved = self.when_pattern_paren_depth.replace(0);
+                let expr = self.parse_condition_expression();
+                self.when_pattern_paren_depth = saved;
+                Some(expr)
+            } else {
+                None
             };
             self.expect(TokenKind::Minus, "expected `->` after pattern");
             self.expect(TokenKind::Gt, "expected `->` after pattern");
@@ -1693,10 +1744,9 @@ impl Parser {
             };
             let span = Span::join(&arm_start, &body.span);
             self.leave_syntax();
-            arms.push(crate::ast::WhenArm {
+            arms.push(WhenArm {
                 pattern,
-                variant,
-                bindings,
+                guard,
                 body,
                 span,
             });
@@ -1714,6 +1764,207 @@ impl Parser {
                 arms,
             },
             span: Span::join(&start, &end),
+        }
+    }
+
+    fn parse_pattern(&mut self) -> Pattern {
+        if !self.enter_syntax(1, 1) {
+            return Pattern::Wildcard(self.current().span);
+        }
+        let result = self.parse_pattern_inner();
+        self.leave_syntax();
+        result
+    }
+
+    fn parse_pattern_inner(&mut self) -> Pattern {
+        if self.at(TokenKind::Dot) {
+            let start = self.advance().span;
+            let name_tok = self.advance();
+            let (name, mut end) = match name_tok.kind {
+                TokenKind::Ident(name) => (name, name_tok.span),
+                _ => {
+                    self.errors.push(ParseError {
+                        kind: ParseErrorKind::Syntax,
+                        message: "expected variant name".to_string(),
+                        span: name_tok.span,
+                    });
+                    ("<error>".to_string(), name_tok.span)
+                }
+            };
+            let mut payload = Vec::new();
+            if self.at(TokenKind::LParen) {
+                self.advance();
+                self.skip_newlines();
+                while !self.at(TokenKind::RParen) && !self.at(TokenKind::Eof) {
+                    payload.push(self.parse_pattern());
+                    self.skip_newlines();
+                    if !self.at(TokenKind::Comma) {
+                        break;
+                    }
+                    self.advance();
+                    self.skip_newlines();
+                    if self.at(TokenKind::RParen) {
+                        break;
+                    }
+                }
+                end = self
+                    .expect(TokenKind::RParen, "expected `)` after variant pattern")
+                    .span;
+            }
+            return Pattern::Variant {
+                name,
+                payload,
+                span: Span::join(&start, &end),
+            };
+        }
+        if self.at(TokenKind::LParen) {
+            let start = self.advance().span.start;
+            self.skip_newlines();
+            if self.at(TokenKind::RParen) {
+                let end = self.advance().span.end;
+                return Pattern::Unit(Span { start, end });
+            }
+            let mut elements = Vec::new();
+            let mut has_comma = false;
+            while !self.at(TokenKind::RParen) && !self.at(TokenKind::Eof) {
+                elements.push(self.parse_pattern());
+                self.skip_newlines();
+                if self.at(TokenKind::Comma) {
+                    has_comma = true;
+                    self.advance();
+                    self.skip_newlines();
+                    if self.at(TokenKind::RParen) {
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            }
+            let end = self
+                .expect(TokenKind::RParen, "expected `)` after tuple pattern")
+                .span
+                .end;
+            if elements.len() == 1 && !has_comma {
+                return elements.pop().expect("single parenthesized pattern");
+            }
+            return Pattern::Tuple {
+                elements,
+                span: Span { start, end },
+            };
+        }
+        if self.at(TokenKind::Minus) {
+            let minus = self.advance();
+            let token = self.advance();
+            let span = Span::join(&minus.span, &token.span);
+            if let TokenKind::Integer(raw) = token.kind {
+                let value = if raw == (i64::MAX as u64) + 1 {
+                    i64::MIN
+                } else if let Ok(pos) = i64::try_from(raw) {
+                    -pos
+                } else {
+                    self.errors.push(ParseError {
+                        kind: ParseErrorKind::Syntax,
+                        message: "integer literal in pattern exceeds Int".to_string(),
+                        span,
+                    });
+                    0
+                };
+                return Pattern::Int(value, span);
+            }
+            self.errors.push(ParseError {
+                kind: ParseErrorKind::Syntax,
+                message: "expected integer literal after `-` in pattern".to_string(),
+                span,
+            });
+            return Pattern::Wildcard(span);
+        }
+        if matches!(self.current().kind, TokenKind::Integer(_)) {
+            let token = self.advance();
+            let TokenKind::Integer(raw) = token.kind else {
+                unreachable!()
+            };
+            let value = match i64::try_from(raw) {
+                Ok(v) => v,
+                Err(_) => {
+                    self.errors.push(ParseError {
+                        kind: ParseErrorKind::Syntax,
+                        message: "integer literal in pattern exceeds Int".to_string(),
+                        span: token.span,
+                    });
+                    0
+                }
+            };
+            return Pattern::Int(value, token.span);
+        }
+        if matches!(self.current().kind, TokenKind::String(_)) {
+            let token = self.advance();
+            let TokenKind::String(value) = token.kind else {
+                unreachable!()
+            };
+            return Pattern::String(value, token.span);
+        }
+        if matches!(self.current().kind, TokenKind::FormatString(_, _)) {
+            let token = self.advance();
+            self.errors.push(ParseError {
+                kind: ParseErrorKind::Syntax,
+                message: "format strings cannot be used as patterns".to_string(),
+                span: token.span,
+            });
+            return Pattern::Wildcard(token.span);
+        }
+        if matches!(&self.current().kind, TokenKind::Ident(name) if name == "null") {
+            let token = self.advance();
+            return Pattern::Null(token.span);
+        }
+        if matches!(&self.current().kind, TokenKind::Ident(name) if name == "true") {
+            let token = self.advance();
+            return Pattern::Bool(true, token.span);
+        }
+        if matches!(&self.current().kind, TokenKind::Ident(name) if name == "false") {
+            let token = self.advance();
+            return Pattern::Bool(false, token.span);
+        }
+        let mut pat_mutable = false;
+        let mut pat_start = self.current().span.start;
+        if matches!(&self.current().kind, TokenKind::Ident(name) if name == "var") {
+            pat_start = self.advance().span.start;
+            pat_mutable = true;
+        }
+        let token = self.advance();
+        match token.kind {
+            TokenKind::Ident(name) if name == "_" => {
+                if pat_mutable {
+                    self.errors.push(ParseError {
+                        kind: ParseErrorKind::Syntax,
+                        message: "cannot mark wildcard `_` as `var`".to_string(),
+                        span: Span {
+                            start: pat_start,
+                            end: token.span.end,
+                        },
+                    });
+                }
+                Pattern::Wildcard(token.span)
+            }
+            TokenKind::Ident(name) => Pattern::Binding {
+                name,
+                mutable: pat_mutable,
+                span: if pat_mutable {
+                    Span {
+                        start: pat_start,
+                        end: token.span.end,
+                    }
+                } else {
+                    token.span
+                },
+            },
+            _ => {
+                self.errors.push(ParseError {
+                    kind: ParseErrorKind::Syntax,
+                    message: "expected pattern (variant, tuple, literal, binding, or `_`)".to_string(),
+                    span: token.span,
+                });
+                Pattern::Wildcard(token.span)
+            }
         }
     }
 
@@ -2005,8 +2256,42 @@ impl Parser {
         (parameters, bounds)
     }
 
+    fn parse_if_let_clauses(&mut self) -> Vec<IfLetClause> {
+        let mut clauses = Vec::new();
+        while !self.at(TokenKind::LBrace) && !self.at(TokenKind::Eof) {
+            if matches!(&self.current().kind, TokenKind::Ident(name) if name == "let") {
+                let clause_start = self.advance().span;
+                self.charge_syntax(1);
+                let pattern = self.parse_pattern();
+                self.expect(TokenKind::Equal, "expected `=` after pattern in `let` clause");
+                let value = self.parse_condition_expression();
+                let span = Span::join(&clause_start, &value.span);
+                clauses.push(IfLetClause::Let {
+                    pattern,
+                    value,
+                    span,
+                });
+            } else {
+                let expr = self.parse_condition_expression();
+                clauses.push(IfLetClause::Condition(expr));
+            }
+            if self.at(TokenKind::Comma) {
+                self.advance();
+                self.skip_newlines();
+            } else {
+                break;
+            }
+        }
+        clauses
+    }
+
     fn parse_if(&mut self, start: Span) -> Expr {
-        let condition = self.parse_condition_expression();
+        let is_if_let = matches!(&self.current().kind, TokenKind::Ident(name) if name == "let");
+        let (clauses, condition) = if is_if_let {
+            (Some(self.parse_if_let_clauses()), None)
+        } else {
+            (None, Some(self.parse_condition_expression()))
+        };
         let then_block = self.parse_block();
 
         // Separators belong to this conditional only if they introduce an
@@ -2039,18 +2324,37 @@ impl Parser {
             None
         };
         let end = else_block.as_ref().unwrap_or(&then_block).span;
-        Expr {
-            kind: ExprKind::If {
-                condition: Box::new(condition),
+        let kind = if let Some(clauses) = clauses {
+            ExprKind::IfLet {
+                clauses,
                 then_block,
                 else_block,
-            },
+            }
+        } else {
+            ExprKind::If {
+                condition: Box::new(condition.expect("if condition")),
+                then_block,
+                else_block,
+            }
+        };
+        Expr {
+            kind,
             span: Span::join(&start, &end),
         }
     }
 
     fn parse_while(&mut self) -> Stmt {
         let start = self.advance();
+        if matches!(&self.current().kind, TokenKind::Ident(name) if name == "let") {
+            let clauses = self.parse_if_let_clauses();
+            let body = self.parse_block();
+            let span = Span::join(&start.span, &body.span);
+            return Stmt::WhileLet {
+                clauses,
+                body,
+                span,
+            };
+        }
         let condition = self.parse_condition_expression();
         let body = self.parse_block();
         let span = Span::join(&start.span, &body.span);
@@ -2902,7 +3206,7 @@ impl Parser {
             T::Gt => (Some(B::Greater), 6),
             T::GreaterEqual => (Some(B::GreaterEqual), 6),
             T::Plus => (Some(B::Add), 7),
-            T::Minus => (Some(B::Subtract), 7),
+            T::Minus if self.peek().kind != T::Gt => (Some(B::Subtract), 7),
             T::Star => (Some(B::Multiply), 8),
             T::Slash => (Some(B::Divide), 8),
             T::Percent => (Some(B::Remainder), 8),
@@ -3012,7 +3316,7 @@ impl Parser {
     fn next_postfix(&mut self, receiver: &Expr, allow_trailing_block: bool) -> Option<Postfix> {
         let bare_conditional = if matches!(self.previous().kind, TokenKind::RBrace) {
             match receiver.kind {
-                ExprKind::If { .. } => Some("if"),
+                ExprKind::If { .. } | ExprKind::IfLet { .. } => Some("if"),
                 ExprKind::When { .. } => Some("when"),
                 _ => None,
             }

@@ -261,6 +261,25 @@ fn enqueue_statement<'a>(statement: &'a Stmt, work: &mut Vec<SymbolWork<'a>>) {
             work.push(SymbolWork::Expression(condition));
             work.push(SymbolWork::Block(body));
         }
+        Stmt::WhileLet { clauses, body, .. } => {
+            for clause in clauses {
+                match clause {
+                    crate::ast::IfLetClause::Let { pattern, value, .. } => {
+                        pattern.for_each_variant_name(|name| {
+                            work.push(SymbolWork::Name(std::borrow::Cow::Owned(name.to_owned())));
+                        });
+                        pattern.for_each_binding(|name, _, _| {
+                            work.push(SymbolWork::Name(std::borrow::Cow::Owned(name.to_owned())));
+                        });
+                        work.push(SymbolWork::Expression(value));
+                    }
+                    crate::ast::IfLetClause::Condition(expr) => {
+                        work.push(SymbolWork::Expression(expr));
+                    }
+                }
+            }
+            work.push(SymbolWork::Block(body));
+        }
         Stmt::Break { .. } | Stmt::Continue { .. } => {}
     }
 }
@@ -339,15 +358,46 @@ fn intern_expression<'a>(expression: &'a Expr, work: &mut Vec<SymbolWork<'a>>) {
                 work.push(SymbolWork::Block(block));
             }
         }
+        ExprKind::IfLet {
+            clauses,
+            then_block,
+            else_block,
+        } => {
+            for clause in clauses {
+                match clause {
+                    crate::ast::IfLetClause::Let { pattern, value, .. } => {
+                        pattern.for_each_variant_name(|name| {
+                            work.push(SymbolWork::Name(std::borrow::Cow::Owned(name.to_owned())));
+                        });
+                        pattern.for_each_binding(|name, _, _| {
+                            work.push(SymbolWork::Name(std::borrow::Cow::Owned(name.to_owned())));
+                        });
+                        work.push(SymbolWork::Expression(value));
+                    }
+                    crate::ast::IfLetClause::Condition(expr) => {
+                        work.push(SymbolWork::Expression(expr));
+                    }
+                }
+            }
+            work.push(SymbolWork::Block(then_block));
+            if let Some(block) = else_block {
+                work.push(SymbolWork::Block(block));
+            }
+        }
         ExprKind::When { value, arms } => {
             work.push(SymbolWork::Expression(value));
             for arm in arms {
-                work.push(SymbolWork::Name(std::borrow::Cow::Borrowed(&arm.variant)));
-                for name in &arm.bindings {
-                    work.push(SymbolWork::Name(std::borrow::Cow::Borrowed(name)));
-                }
+                arm.pattern.for_each_variant_name(|name| {
+                    work.push(SymbolWork::Name(std::borrow::Cow::Owned(name.to_owned())));
+                });
+                arm.for_each_binding(|name, _, _| {
+                    work.push(SymbolWork::Name(std::borrow::Cow::Owned(name.to_owned())));
+                });
                 if let crate::ast::WhenPattern::Is { ty } = &arm.pattern {
                     work.push(SymbolWork::Type(ty));
+                }
+                if let Some(guard) = &arm.guard {
+                    work.push(SymbolWork::Expression(guard));
                 }
                 work.push(SymbolWork::Block(&arm.body));
             }

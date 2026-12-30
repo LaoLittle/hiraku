@@ -424,6 +424,17 @@ impl<'budget> TypeContext<'budget> {
                 self.expression(condition, errors);
                 self.block(body, errors);
             }
+            Stmt::WhileLet { clauses, body, .. } => {
+                for clause in clauses {
+                    match clause {
+                        crate::ast::IfLetClause::Let { value, .. }
+                        | crate::ast::IfLetClause::Condition(value) => {
+                            self.expression(value, errors);
+                        }
+                    }
+                }
+                self.block(body, errors);
+            }
             Stmt::Break { .. } | Stmt::Continue { .. } => {}
             Stmt::TypeAlias { ty, .. } | Stmt::Struct { ty, .. } => *ty = self.resolve(ty, errors),
             Stmt::Property {
@@ -538,11 +549,32 @@ impl<'budget> TypeContext<'budget> {
                     self.block(block, errors);
                 }
             }
+            ExprKind::IfLet {
+                clauses,
+                then_block,
+                else_block,
+            } => {
+                for clause in clauses {
+                    match clause {
+                        crate::ast::IfLetClause::Let { value, .. }
+                        | crate::ast::IfLetClause::Condition(value) => {
+                            self.expression(value, errors);
+                        }
+                    }
+                }
+                self.block(then_block, errors);
+                if let Some(block) = else_block {
+                    self.block(block, errors);
+                }
+            }
             ExprKind::When { value, arms } => {
                 self.expression(value, errors);
                 for arm in arms {
                     if let crate::ast::WhenPattern::Is { ty } = &mut arm.pattern {
                         *ty = self.resolve(ty, errors);
+                    }
+                    if let Some(guard) = &mut arm.guard {
+                        self.expression(guard, errors);
                     }
                     self.block(&mut arm.body, errors);
                 }

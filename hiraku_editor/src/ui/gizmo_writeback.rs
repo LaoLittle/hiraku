@@ -1051,6 +1051,11 @@ fn count_function_calls_in_program(program: &Program, counts: &mut BTreeMap<Stri
                 then_block,
                 else_block,
                 ..
+            }
+            | ExprKind::IfLet {
+                then_block,
+                else_block,
+                ..
             } => {
                 for s in &then_block.statements {
                     visit_stmt(s, counts);
@@ -1142,6 +1147,11 @@ fn collect_leaf_statements<'a>(
         match stmt {
             Stmt::While {
                 condition: _,
+                body,
+                ..
+            }
+            | Stmt::WhileLet {
+                clauses: _,
                 body,
                 ..
             } => {
@@ -1282,7 +1292,10 @@ fn bind_fn_actor_params(params: &[FunctionParameter], env: &mut BTreeMap<String,
 
 fn is_pure_container_expr(expr: &Expr) -> bool {
     match &expr.kind {
-        ExprKind::If { .. } | ExprKind::When { .. } | ExprKind::Block(_) => true,
+        ExprKind::If { .. }
+        | ExprKind::IfLet { .. }
+        | ExprKind::When { .. }
+        | ExprKind::Block(_) => true,
         ExprKind::Call {
             trailing_block: Some(_),
             ..
@@ -1310,9 +1323,31 @@ fn collect_expr_nested_blocks<'a>(
                 collect_leaf_statements(&eb.statements, ctx, &mut else_env, out);
             }
         }
+        ExprKind::IfLet {
+            clauses,
+            then_block,
+            else_block,
+        } => {
+            let mut then_env = actor_env.clone();
+            for clause in clauses {
+                if let hiraku_script::IfLetClause::Let { pattern, .. } = clause {
+                    pattern.for_each_binding(|name, _, _| {
+                        then_env.remove(name);
+                    });
+                }
+            }
+            collect_leaf_statements(&then_block.statements, ctx, &mut then_env, out);
+            if let Some(eb) = else_block {
+                let mut else_env = actor_env.clone();
+                collect_leaf_statements(&eb.statements, ctx, &mut else_env, out);
+            }
+        }
         ExprKind::When { arms, .. } => {
             for arm in arms {
                 let mut arm_env = actor_env.clone();
+                arm.for_each_binding(|name, _, _| {
+                    arm_env.remove(name);
+                });
                 collect_leaf_statements(&arm.body.statements, ctx, &mut arm_env, out);
             }
         }

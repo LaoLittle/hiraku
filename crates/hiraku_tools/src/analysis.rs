@@ -2,7 +2,7 @@ use super::ToolError;
 mod window;
 use hiraku_hdp::dependencies::{DEPENDENCY_VERSION, DependencyManifest};
 use hiraku_script::{
-    BinaryOp, Block, Expr, ExprKind, Stmt, TypeExprKind,
+    BinaryOp, Block, Expr, ExprKind, IfLetClause, Pattern, Stmt, TypeExprKind, WhenPattern,
     ast::ModuleAnchor,
     hson::{self, HsonValue},
     project::canonical_module_name,
@@ -916,7 +916,8 @@ fn value_set_bounded(value: &Expr, ctx: &ModuleContext, depth: usize) -> ValueSe
             set.refs
                 .insert(ValueRef::new(format!("return:{}", callable(callee, ctx))));
         }
-        ExprKind::If { then_block, else_block, .. } => {
+        ExprKind::If { then_block, else_block, .. }
+        | ExprKind::IfLet { then_block, else_block, .. } => {
             for branch in std::iter::once(then_block).chain(else_block) {
                 if let Some(tail) = branch.tail_expression() {
                     set.merge_bounded(&value_set_bounded(tail, ctx, depth), depth);
@@ -983,6 +984,54 @@ fn bind_tuple_pattern_values(
     }
 }
 
+fn bind_pattern_values(pattern: &Pattern, value: &ValueSet, out: &mut Facts) {
+    match pattern {
+        Pattern::Binding { name, .. } => {
+            out.values.entry(name.clone()).or_default().merge(value);
+        }
+        Pattern::Wildcard(_)
+        | Pattern::Null(_)
+        | Pattern::Unit(_)
+        | Pattern::Bool(_, _)
+        | Pattern::Int(_, _)
+        | Pattern::String(_, _) => {}
+        Pattern::Tuple { elements, .. } => {
+            for (idx, subpattern) in elements.iter().enumerate() {
+                if let Ok(idx) = u32::try_from(idx) {
+                    let projected = value.project(idx);
+                    bind_pattern_values(subpattern, &projected, out);
+                }
+            }
+        }
+        Pattern::Variant { name, payload, .. } => {
+            if name == "some" && payload.len() == 1 {
+                bind_pattern_values(&payload[0], value, out);
+            } else {
+                let unknown = ValueSet {
+                    unknown: true,
+                    ..ValueSet::default()
+                };
+                for subpattern in payload {
+                    bind_pattern_values(subpattern, &unknown, out);
+                }
+            }
+        }
+    }
+}
+
+fn visit_if_let_clauses(clauses: &[IfLetClause], ctx: &ModuleContext, out: &mut Facts) {
+    for clause in clauses {
+        match clause {
+            IfLetClause::Let { pattern, value, .. } => {
+                let rhs = value_set(value, ctx);
+                bind_pattern_values(pattern, &rhs, out);
+                expr(value, ctx, out);
+            }
+            IfLetClause::Condition(cond) => expr(cond, ctx, out),
+        }
+    }
+}
+
 /// Finite string-set propagation through assignments, function arguments and
 /// returns. Union at branches/loops deliberately over-approximates execution.
 /// Native/dynamic results remain unknown rather than guessing resource names.
@@ -1016,7 +1065,8 @@ fn value_flow(
                 let param_names: Vec<String> = parameters.iter().map(|p| p.name.clone()).collect();
                 functions.insert(name.clone(), (ctx_names.clone(), param_names.clone()));
                 if let Some(tail) = body.tail_expression()
-                    && (return_type.is_some() || !matches!(tail.kind, ExprKind::If { .. }))
+                    && (return_type.is_some()
+                        || !matches!(tail.kind, ExprKind::If { .. } | ExprKind::IfLet { .. }))
                 {
                     facts.returns.merge(&value_set(tail, ctx));
                 }
@@ -1177,6 +1227,10 @@ fn visit_stmt(stmt: &Stmt, ctx: &ModuleContext, out: &mut Facts) {
             expr(condition, ctx, out);
             block(body, ctx, out);
         }
+        Stmt::WhileLet { clauses, body, .. } => {
+            visit_if_let_clauses(clauses, ctx, out);
+            block(body, ctx, out);
+        }
         Stmt::TypeAlias { .. }
         | Stmt::Struct { .. }
         | Stmt::Enum { .. }
@@ -1213,9 +1267,48 @@ fn expr_with_receiver(value: &Expr, ctx: &ModuleContext, out: &mut Facts, deferr
                 block(b, ctx, out);
             }
         }
+        ExprKind::IfLet {
+            clauses,
+            then_block,
+            else_block,
+        } => {
+            visit_if_let_clauses(clauses, ctx, out);
+            block(then_block, ctx, out);
+            if let Some(b) = else_block {
+                block(b, ctx, out);
+            }
+        }
         ExprKind::When { value, arms } => {
+            let subject_vs = value_set(value, ctx);
             expr(value, ctx, out);
             for arm in arms {
+                match &arm.pattern {
+                    WhenPattern::Variant { name, payload } => {
+                        if name == "some" && payload.len() == 1 {
+                            bind_pattern_values(&payload[0], &subject_vs, out);
+                        } else {
+                            let unknown = ValueSet {
+                                unknown: true,
+                                ..ValueSet::default()
+                            };
+                            for subpattern in payload {
+                                bind_pattern_values(subpattern, &unknown, out);
+                            }
+                        }
+                    }
+                    WhenPattern::Tuple { elements } => {
+                        for (idx, subpattern) in elements.iter().enumerate() {
+                            if let Ok(idx) = u32::try_from(idx) {
+                                let projected = subject_vs.project(idx);
+                                bind_pattern_values(subpattern, &projected, out);
+                            }
+                        }
+                    }
+                    WhenPattern::Is { .. } | WhenPattern::Null | WhenPattern::Else => {}
+                }
+                if let Some(guard) = &arm.guard {
+                    expr(guard, ctx, out);
+                }
                 block(&arm.body, ctx, out);
             }
         }
@@ -1521,7 +1614,8 @@ fn record_static_art(path: &str, out: &mut Facts, actor: bool) {
 
 fn image_argument(value: &Expr, ctx: &ModuleContext, out: &mut Facts, actor: bool) {
     match &value.kind {
-        ExprKind::If { then_block, else_block, .. } => {
+        ExprKind::If { then_block, else_block, .. }
+        | ExprKind::IfLet { then_block, else_block, .. } => {
             for branch in std::iter::once(then_block).chain(else_block) {
                 if let Some(tail) = branch.tail_expression() {
                     image_argument(tail, ctx, out, actor);

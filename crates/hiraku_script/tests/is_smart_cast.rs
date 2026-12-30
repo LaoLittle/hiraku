@@ -966,3 +966,205 @@ fn cross_module_qualified_types_while_smart_cast_and_prenarrowed_when() {
         ]
     );
 }
+
+#[test]
+fn complete_kotlin_style_null_check_smart_casts() {
+    let out = run_single(
+        r#"
+struct Player { name: String }
+struct Npc { id: Int }
+
+// 1. Symmetric `a != null`, `null != a`, `a == null` + `else`, `null == a` + `else`:
+fn testNullSymmetric(a: Int?) -> Int {
+    var acc = 0
+    if a != null { acc = acc + a }
+    if null != a { acc = acc + a }
+    if a == null { acc = acc - 1 } else { acc = acc + a }
+    if null == a { acc = acc - 10 } else { acc = acc + a }
+    acc
+}
+observe(testNullSymmetric(5))
+observe(testNullSymmetric(null))
+
+// 2. `.none` treated identically to `null` (both orders):
+fn testDotNone(a: Int?) -> Int {
+    var acc = 0
+    if a != .none { acc = acc + a }
+    if .none != a { acc = acc + a }
+    if a == .none { return -1 } else { acc = acc + a }
+    acc + a
+}
+fn testDotNoneSymmetric(a: Int?) -> Int {
+    if .none == a { return -2 }
+    a + 10
+}
+observe(testDotNone(3))
+observe(testDotNone(null))
+observe(testDotNoneSymmetric(3))
+observe(testDotNoneSymmetric(null))
+
+// 3. Post-branch early-exit narrowing (return, break, continue, else-if chains, if let .none):
+fn earlyReturnChain(a: Int?, b: Int?) -> Int {
+    if a == null {
+        return -10
+    } else if b == .none {
+        return -20
+    }
+    a + b
+}
+observe(earlyReturnChain(4, 6))
+observe(earlyReturnChain(null, 6))
+observe(earlyReturnChain(4, null))
+
+fn earlyExitIfLetNone(a: Int?) -> Int {
+    if let .none = a {
+        return -99
+    }
+    a + 1
+}
+observe(earlyExitIfLetNone(10))
+observe(earlyExitIfLetNone(null))
+
+// 4. Short-circuit `&&` / `||` and combined `a != null && a is Player`:
+fn shortCircuit(a: Int?, b: Int?) -> Bool {
+    let c1 = a != null && a > 0
+    let c2 = a == null || a == 0
+    let c3 = if a != null && b != null { a + b > 5 } else { false }
+    c1 && !c2 && c3
+}
+observe(shortCircuit(4, 3))
+observe(shortCircuit(0, 10))
+observe(shortCircuit(null, 10))
+
+fn nullThenIs(e: (Player | Npc)?) -> String {
+    if e != null && e is Player {
+        return e.name
+    }
+    "other"
+}
+observe(nullThenIs(Player.{ name: "Hero" }))
+observe(nullThenIs(Npc.{ id: 1 }))
+observe(nullThenIs(null))
+
+// 5. `while a != null` with loop reassignment:
+struct Link { val: Int, next: Link? }
+var cur: Link? = Link.{ val: 1, next: Link.{ val: 2, next: Link.{ val: 3, next: null } } }
+var total = 0
+while cur != null {
+    total = total + cur.val
+    cur = cur.next
+}
+observe(total)
+
+// 6. CRITICAL: Nested `Optional<Optional<Int>>` (`Optional<Int?>`) peels EXACTLY 1 layer!
+let innerNull: Optional<Int?> = .some(null)
+if innerNull != null {
+    // innerNull is narrowed to `Int?`, NOT `Int`, and its runtime value is `null`!
+    observe(innerNull == null)
+    observe(innerNull ?: 999)
+}
+
+let doubleSome: Optional<Int?> = .some(.some(42))
+if doubleSome != null {
+    observe(doubleSome != null)
+    if doubleSome != null {
+        observe(doubleSome + 1)
+    }
+}
+if doubleSome != null && doubleSome != null {
+    observe(doubleSome + 2)
+}
+
+// 7. `when` with `null` / `.none` + `else` narrows `Optional<T>` by 1 layer:
+let w1: Int? = 8
+let r1 = when w1 {
+    null -> 0
+    else -> w1 + 2
+}
+observe(r1)
+
+let w2: Optional<Int?> = .some(null)
+let r2 = when w2 {
+    .none -> -1
+    else -> w2 ?: 77
+}
+observe(r2)
+"#,
+    );
+    assert_eq!(
+        out,
+        vec![
+            Value::Int(20),
+            Value::Int(-11),
+            Value::Int(12),
+            Value::Int(-1),
+            Value::Int(13),
+            Value::Int(-2),
+            Value::Int(10),
+            Value::Int(-10),
+            Value::Int(-20),
+            Value::Int(11),
+            Value::Int(-99),
+            Value::Bool(true),
+            Value::Bool(false),
+            Value::Bool(false),
+            Value::String("Hero".into()),
+            Value::String("other".into()),
+            Value::String("other".into()),
+            Value::Int(6),
+            Value::Bool(true),
+            Value::Int(999),
+            Value::Bool(true),
+            Value::Int(43),
+            Value::Int(44),
+            Value::Int(10),
+            Value::Int(77),
+        ]
+    );
+
+    // Soundness checks:
+    // 1. Nested `Optional<Int?>` narrowed once is still `Int?`, cannot add `Int` directly:
+    let errs = compile_errors(
+        r#"
+let x: Optional<Int?> = .some(null)
+if x != null {
+    observe(x + 1)
+}
+"#,
+    );
+    assert!(
+        errs.iter().any(|e| e.contains("arithmetic operator")),
+        "expected arithmetic type error adding Int to single-peeled Optional<Int?>, got: {errs:?}"
+    );
+
+    // 2. Reassignment invalidates smart cast inside `while a != null`:
+    let errs = compile_errors(
+        r#"
+var a: Int? = 5
+while a != null {
+    a = null
+    observe(a + 1)
+}
+"#,
+    );
+    assert!(
+        errs.iter().any(|e| e.contains("arithmetic operator")),
+        "expected arithmetic type error reading reassigned var as non-null inside while, got: {errs:?}"
+    );
+
+    // 3. Closure-mutated `var` cannot be smart-cast via `!= null`:
+    let errs = compile_errors(
+        r#"
+var a: Int? = 5
+let reset: () -> Unit = { a = null }
+if a != null {
+    reset()
+    observe(a + 1)
+}
+"#,
+    );
+    assert!(
+        errs.iter().any(|e| e.contains("arithmetic operator")),
+        "expected arithmetic type error smart-casting closure-mutated var, got: {errs:?}"
+    );
+}

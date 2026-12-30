@@ -203,6 +203,11 @@ pub enum Stmt {
         body: Block,
         span: Span,
     },
+    WhileLet {
+        clauses: Vec<IfLetClause>,
+        body: Block,
+        span: Span,
+    },
     Break {
         span: Span,
     },
@@ -257,12 +262,159 @@ impl TuplePattern {
     }
 }
 
+/// Recursive structural pattern used in `when` sub-patterns, `if let`, and `while let`.
 #[derive(Clone, Debug, PartialEq)]
-pub enum WhenPattern {
-    /// Enum variant pattern: `.variant` or `.variant(a, b, _)`.
+pub enum Pattern {
+    Wildcard(Span),
+    Binding {
+        name: String,
+        mutable: bool,
+        span: Span,
+    },
+    Null(Span),
+    Unit(Span),
+    Bool(bool, Span),
+    Int(i64, Span),
+    String(String, Span),
+    Tuple {
+        elements: Vec<Pattern>,
+        span: Span,
+    },
     Variant {
         name: String,
-        bindings: Vec<String>,
+        payload: Vec<Pattern>,
+        span: Span,
+    },
+}
+
+impl Pattern {
+    pub fn span(&self) -> Span {
+        match self {
+            Self::Wildcard(span)
+            | Self::Binding { span, .. }
+            | Self::Null(span)
+            | Self::Unit(span)
+            | Self::Bool(_, span)
+            | Self::Int(_, span)
+            | Self::String(_, span)
+            | Self::Tuple { span, .. }
+            | Self::Variant { span, .. } => *span,
+        }
+    }
+
+    /// Visits every bound identifier in source order with `(name, mutable, span)`.
+    pub fn for_each_binding(&self, mut visit: impl FnMut(&str, bool, Span)) {
+        let mut stack = vec![self];
+        while let Some(pattern) = stack.pop() {
+            match pattern {
+                Self::Binding {
+                    name,
+                    mutable,
+                    span,
+                } => visit(name, *mutable, *span),
+                Self::Wildcard(_)
+                | Self::Null(_)
+                | Self::Unit(_)
+                | Self::Bool(_, _)
+                | Self::Int(_, _)
+                | Self::String(_, _) => {}
+                Self::Tuple { elements, .. } => {
+                    for element in elements.iter().rev() {
+                        stack.push(element);
+                    }
+                }
+                Self::Variant { payload, .. } => {
+                    for sub in payload.iter().rev() {
+                        stack.push(sub);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Visits every enum variant name mentioned in this pattern in source order.
+    pub fn for_each_variant_name(&self, mut visit: impl FnMut(&str)) {
+        let mut stack = vec![self];
+        while let Some(pattern) = stack.pop() {
+            match pattern {
+                Self::Variant { name, payload, .. } => {
+                    visit(name);
+                    for sub in payload.iter().rev() {
+                        stack.push(sub);
+                    }
+                }
+                Self::Tuple { elements, .. } => {
+                    for element in elements.iter().rev() {
+                        stack.push(element);
+                    }
+                }
+                Self::Wildcard(_)
+                | Self::Binding { .. }
+                | Self::Null(_)
+                | Self::Unit(_)
+                | Self::Bool(_, _)
+                | Self::Int(_, _)
+                | Self::String(_, _) => {}
+            }
+        }
+    }
+
+    /// Returns `true` if this pattern is syntactically refutable (i.e. can fail to match
+    /// a value of its subject type, such as `.variant(...)`, `null`, literals, or a tuple
+    /// containing a refutable sub-pattern).
+    pub fn is_refutable(&self) -> bool {
+        let mut stack = vec![self];
+        while let Some(pattern) = stack.pop() {
+            match pattern {
+                Self::Wildcard(_) | Self::Binding { .. } | Self::Unit(_) => {}
+                Self::Null(_)
+                | Self::Bool(_, _)
+                | Self::Int(_, _)
+                | Self::String(_, _)
+                | Self::Variant { .. } => return true,
+                Self::Tuple { elements, .. } => {
+                    for element in elements {
+                        stack.push(element);
+                    }
+                }
+            }
+        }
+        false
+    }
+}
+
+/// A single comma-separated clause in `if let` or `while let`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum IfLetClause {
+    /// Pattern binding clause: `let <pattern> = <value>`.
+    Let {
+        pattern: Pattern,
+        value: Expr,
+        span: Span,
+    },
+    /// Boolean guard condition clause: `<expr>`.
+    Condition(Expr),
+}
+
+impl IfLetClause {
+    pub fn span(&self) -> Span {
+        match self {
+            Self::Let { span, .. } => *span,
+            Self::Condition(expr) => expr.span,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum WhenPattern {
+    /// Enum variant pattern: `.variant` or `.variant(pat1, pat2, ...)`.
+    Variant {
+        name: String,
+        payload: Vec<Pattern>,
+    },
+    /// Tuple pattern: `(pat1, pat2, ...)` or `(pat1,)`.
+    Tuple {
+        elements: Vec<Pattern>,
     },
     /// Runtime type-test pattern: `is Type`.
     Is {
@@ -274,13 +426,69 @@ pub enum WhenPattern {
     Else,
 }
 
+impl WhenPattern {
+    /// Visits every bound identifier in source order with `(name, mutable, span)`.
+    pub fn for_each_binding(&self, mut visit: impl FnMut(&str, bool, Span)) {
+        match self {
+            Self::Variant { payload, .. } => {
+                for pat in payload {
+                    pat.for_each_binding(&mut visit);
+                }
+            }
+            Self::Tuple { elements } => {
+                for pat in elements {
+                    pat.for_each_binding(&mut visit);
+                }
+            }
+            Self::Is { .. } | Self::Null | Self::Else => {}
+        }
+    }
+
+    /// Visits every enum variant name mentioned in this pattern in source order.
+    pub fn for_each_variant_name(&self, mut visit: impl FnMut(&str)) {
+        match self {
+            Self::Variant { name, payload } => {
+                visit(name);
+                for pat in payload {
+                    pat.for_each_variant_name(&mut visit);
+                }
+            }
+            Self::Tuple { elements } => {
+                for pat in elements {
+                    pat.for_each_variant_name(&mut visit);
+                }
+            }
+            Self::Is { .. } | Self::Null | Self::Else => {}
+        }
+    }
+
+    /// Returns the top-level variant name when this pattern is a `Variant` pattern.
+    pub fn primary_variant_name(&self) -> Option<&str> {
+        match self {
+            Self::Variant { name, .. } => Some(name.as_str()),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct WhenArm {
     pub pattern: WhenPattern,
-    pub variant: String,
-    pub bindings: Vec<String>,
+    pub guard: Option<Expr>,
     pub body: Block,
     pub span: Span,
+}
+
+impl WhenArm {
+    /// Visits every bound identifier in this arm's pattern in source order.
+    pub fn for_each_binding(&self, visit: impl FnMut(&str, bool, Span)) {
+        self.pattern.for_each_binding(visit);
+    }
+
+    /// Returns the top-level variant name when this arm matches a variant pattern.
+    pub fn primary_variant_name(&self) -> Option<&str> {
+        self.pattern.primary_variant_name()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -367,6 +575,15 @@ impl Stmt {
     pub fn visit_expressions<'a>(&'a self, mut visit: impl FnMut(&'a Expr)) {
         match self {
             Self::While { condition, .. } => visit(condition),
+            Self::WhileLet { clauses, .. } => {
+                for clause in clauses {
+                    match clause {
+                        IfLetClause::Let { value, .. } | IfLetClause::Condition(value) => {
+                            visit(value)
+                        }
+                    }
+                }
+            }
             Self::Assign { target, value, .. } => {
                 visit(target);
                 visit(value);
@@ -394,7 +611,7 @@ impl Stmt {
                     visit(body, &[]);
                 }
             }
-            Self::While { body, .. } => visit(body, &[]),
+            Self::While { body, .. } | Self::WhileLet { body, .. } => visit(body, &[]),
             _ => {}
         }
     }
@@ -417,6 +634,15 @@ impl Expr {
                 }
             }
             ExprKind::If { condition, .. } => visit(condition),
+            ExprKind::IfLet { clauses, .. } => {
+                for clause in clauses {
+                    match clause {
+                        IfLetClause::Let { value, .. } | IfLetClause::Condition(value) => {
+                            visit(value)
+                        }
+                    }
+                }
+            }
             ExprKind::When { value, .. } => visit(value),
             ExprKind::Call { callee, arguments, .. } => {
                 visit(callee);
@@ -453,7 +679,8 @@ impl Expr {
     fn visit_blocks<'a>(&'a self, visit: &mut impl FnMut(&'a Block, &'a [FunctionParameter])) {
         self.visit_operands(|operand| operand.visit_blocks(visit));
         match &self.kind {
-            ExprKind::If { then_block, else_block, .. } => {
+            ExprKind::If { then_block, else_block, .. }
+            | ExprKind::IfLet { then_block, else_block, .. } => {
                 visit(then_block, &[]);
                 if let Some(block) = else_block {
                     visit(block, &[]);
@@ -461,6 +688,9 @@ impl Expr {
             }
             ExprKind::When { arms, .. } => {
                 for arm in arms {
+                    if let Some(guard) = &arm.guard {
+                        guard.visit_blocks(visit);
+                    }
                     visit(&arm.body, &[]);
                 }
             }
@@ -491,6 +721,11 @@ pub enum ExprKind {
     /// An `else if` is an else block containing just the nested conditional.
     If {
         condition: Box<Expr>,
+        then_block: Block,
+        else_block: Option<Block>,
+    },
+    IfLet {
+        clauses: Vec<IfLetClause>,
         then_block: Block,
         else_block: Option<Block>,
     },

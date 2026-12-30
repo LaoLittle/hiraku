@@ -789,6 +789,17 @@ fn rewrite_assoc_stmt(
             rewrite_assoc_expr(condition, rewrites, errors);
             rewrite_assoc_block(body, rewrites, errors);
         }
+        Stmt::WhileLet { clauses, body, .. } => {
+            for clause in clauses {
+                match clause {
+                    crate::IfLetClause::Let { value, .. }
+                    | crate::IfLetClause::Condition(value) => {
+                        rewrite_assoc_expr(value, rewrites, errors);
+                    }
+                }
+            }
+            rewrite_assoc_block(body, rewrites, errors);
+        }
         _ => {}
     }
 }
@@ -831,11 +842,32 @@ fn rewrite_assoc_expr(
                 rewrite_assoc_block(block, rewrites, errors);
             }
         }
+        crate::ExprKind::IfLet {
+            clauses,
+            then_block,
+            else_block,
+        } => {
+            for clause in clauses {
+                match clause {
+                    crate::IfLetClause::Let { value, .. }
+                    | crate::IfLetClause::Condition(value) => {
+                        rewrite_assoc_expr(value, rewrites, errors);
+                    }
+                }
+            }
+            rewrite_assoc_block(then_block, rewrites, errors);
+            if let Some(block) = else_block {
+                rewrite_assoc_block(block, rewrites, errors);
+            }
+        }
         crate::ExprKind::When { value, arms } => {
             rewrite_assoc_expr(value, rewrites, errors);
             for arm in arms {
                 if let crate::WhenPattern::Is { ty } = &mut arm.pattern {
                     rewrite_assoc_type(ty, rewrites, errors);
+                }
+                if let Some(guard) = &mut arm.guard {
+                    rewrite_assoc_expr(guard, rewrites, errors);
                 }
                 rewrite_assoc_block(&mut arm.body, rewrites, errors);
             }

@@ -528,6 +528,27 @@ fn stmt_uses_domain_api(
         Stmt::While {
             condition, body, ..
         } => expr_uses_domain_api(condition, api, locals) || block_uses_domain_api(body, api, locals),
+        Stmt::WhileLet { clauses, body, .. } => {
+            let mut loop_locals = locals.clone();
+            for clause in clauses {
+                match clause {
+                    hiraku_script::IfLetClause::Let { pattern, value, .. } => {
+                        if expr_uses_domain_api(value, api, &loop_locals) {
+                            return true;
+                        }
+                        pattern.for_each_binding(|name, _, _| {
+                            loop_locals.insert(name.to_string());
+                        });
+                    }
+                    hiraku_script::IfLetClause::Condition(cond) => {
+                        if expr_uses_domain_api(cond, api, &loop_locals) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            block_uses_domain_api(body, api, &loop_locals)
+        }
         Stmt::Extend {
             target,
             protocol,
@@ -674,14 +695,50 @@ fn expr_uses_domain_api(
                     .as_ref()
                     .is_some_and(|block| block_uses_domain_api(block, api, locals))
         }
+        ExprKind::IfLet {
+            clauses,
+            then_block,
+            else_block,
+        } => {
+            let mut then_locals = locals.clone();
+            for clause in clauses {
+                match clause {
+                    hiraku_script::IfLetClause::Let { pattern, value, .. } => {
+                        if expr_uses_domain_api(value, api, &then_locals) {
+                            return true;
+                        }
+                        pattern.for_each_binding(|name, _, _| {
+                            then_locals.insert(name.to_string());
+                        });
+                    }
+                    hiraku_script::IfLetClause::Condition(cond) => {
+                        if expr_uses_domain_api(cond, api, &then_locals) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            block_uses_domain_api(then_block, api, &then_locals)
+                || else_block
+                    .as_ref()
+                    .is_some_and(|block| block_uses_domain_api(block, api, locals))
+        }
         ExprKind::When { value, arms } => {
             expr_uses_domain_api(value, api, locals)
                 || arms.iter().any(|arm| {
-                    let mut arm_locals = locals.clone();
-                    for binding in &arm.bindings {
-                        arm_locals.insert(binding.clone());
+                    if let hiraku_script::WhenPattern::Is { ty } = &arm.pattern
+                        && type_expr_uses_domain_api(ty, api, locals)
+                    {
+                        return true;
                     }
-                    block_uses_domain_api(&arm.body, api, &arm_locals)
+                    let mut arm_locals = locals.clone();
+                    arm.for_each_binding(|name, _, _| {
+                        arm_locals.insert(name.to_string());
+                    });
+                    arm.guard
+                        .as_ref()
+                        .is_some_and(|guard| expr_uses_domain_api(guard, api, &arm_locals))
+                        || block_uses_domain_api(&arm.body, api, &arm_locals)
                 })
         }
         ExprKind::Lambda { parameters, body } => {

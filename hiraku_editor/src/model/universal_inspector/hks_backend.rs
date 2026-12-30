@@ -1701,6 +1701,11 @@ fn collect_exprs_in_expr<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
             then_block,
             else_block,
             ..
+        }
+        | ExprKind::IfLet {
+            then_block,
+            else_block,
+            ..
         } => {
             for s in &then_block.statements {
                 collect_exprs_in_stmt(s, out);

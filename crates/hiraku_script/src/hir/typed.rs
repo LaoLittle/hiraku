@@ -2400,28 +2400,44 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                 }
             } else if let Some(lowered) = self.lower_statement_in_position(statement, position) {
                 if has_following
-                    && let Stmt::Expr(Expr {
-                        kind:
-                            ExprKind::If {
-                                condition,
-                                then_block: ast_then,
-                                else_block: ast_else,
-                            },
-                        ..
-                    }) = statement
                     && let HirStmtKind::If {
                         then_block: hir_then,
                         else_block: hir_else,
                         ..
                     } = lowered.kind
                 {
-                    let post = self.post_if_refinements(
-                        condition,
-                        ast_then,
-                        ast_else.as_ref(),
-                        hir_then,
-                        hir_else,
-                    );
+                    let post = match statement {
+                        Stmt::Expr(Expr {
+                            kind:
+                                ExprKind::If {
+                                    condition,
+                                    then_block: ast_then,
+                                    else_block: ast_else,
+                                },
+                            ..
+                        }) => self.post_if_refinements(
+                            condition,
+                            ast_then,
+                            ast_else.as_ref(),
+                            hir_then,
+                            hir_else,
+                        ),
+                        Stmt::Expr(Expr {
+                            kind:
+                                ExprKind::IfLet {
+                                    clauses,
+                                    else_block: ast_else,
+                                    ..
+                                },
+                            ..
+                        }) => self.post_if_let_refinements(
+                            clauses,
+                            ast_else.as_ref(),
+                            hir_then,
+                            hir_else,
+                        ),
+                        _ => BTreeMap::new(),
+                    };
                     if !post.is_empty() {
                         self.refinements.push(post);
                         pushed_refinements += 1;
@@ -2839,6 +2855,44 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                     *span,
                 )
             }
+            Stmt::Expr(Expr {
+                kind: ExprKind::IfLet { clauses, then_block, else_block },
+                span,
+            }) if !matches!(position, StatementPosition::Value(_))
+                || (else_block.is_none()
+                    && matches!(
+                        position,
+                        StatementPosition::Value(None | Some(ScriptType::Unit))
+                    )) => {
+                self.scopes.push(BTreeMap::new());
+                let (condition, pushed_refinements) = self.lower_if_let_clauses(clauses, *span);
+                let then_block = self.lower_statements(
+                    then_block.statements.iter(),
+                    then_block.span,
+                    false,
+                    StatementPosition::Discard,
+                );
+                for _ in 0..pushed_refinements {
+                    self.refinements.pop();
+                }
+                self.scopes.pop();
+                let else_block = else_block.as_ref().map(|block| {
+                    self.lower_statements(
+                        block.statements.iter(),
+                        block.span,
+                        true,
+                        StatementPosition::Discard,
+                    )
+                });
+                (
+                    HirStmtKind::If {
+                        condition,
+                        then_block,
+                        else_block,
+                    },
+                    *span,
+                )
+            }
             Stmt::Expr(expression) if let StatementPosition::Value(expected) = position => {
                 let value = self.lower_expression_expected(expression, expected);
                 (HirStmtKind::Expr(value), expression.span)
@@ -2910,6 +2964,28 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                 self.loop_depth += 1;
                 let body = self.lower_refined_block(body, truthy, StatementPosition::Discard);
                 self.loop_depth -= 1;
+                (HirStmtKind::While { condition, body }, *span)
+            }
+            Stmt::WhileLet {
+                clauses,
+                body,
+                span,
+            } => {
+                self.invalidate_loop_mutated_refinements_for_clauses(clauses, body);
+                self.scopes.push(BTreeMap::new());
+                let (condition, pushed_refinements) = self.lower_if_let_clauses(clauses, *span);
+                self.loop_depth += 1;
+                let body = self.lower_statements(
+                    body.statements.iter(),
+                    body.span,
+                    false,
+                    StatementPosition::Discard,
+                );
+                self.loop_depth -= 1;
+                for _ in 0..pushed_refinements {
+                    self.refinements.pop();
+                }
+                self.scopes.pop();
                 (HirStmtKind::While { condition, body }, *span)
             }
             Stmt::Break { span } => {
@@ -3010,6 +3086,15 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
             ExprKind::If { condition, then_block, else_block } => {
                 return self.lower_if(
                     condition,
+                    then_block,
+                    else_block.as_ref(),
+                    expected_result,
+                    expression.span,
+                );
+            }
+            ExprKind::IfLet { clauses, then_block, else_block } => {
+                return self.lower_if_let(
+                    clauses,
                     then_block,
                     else_block.as_ref(),
                     expected_result,
@@ -5753,7 +5838,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
         self.alloc_inline_block(block, result_ty, call_span)
     }
 
-    fn alloc_inline_block(
+    pub(super) fn alloc_inline_block(
         &mut self,
         block: &'hir HirBlock<'hir>,
         result_ty: ScriptType,
@@ -8277,7 +8362,10 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
         if let ExprKind::Elvis { value, fallback } = &expression.kind {
             return self.lower_elvis(value, fallback, expected, expression.span);
         }
-        if matches!(expression.kind, ExprKind::If { .. } | ExprKind::When { .. }) {
+        if matches!(
+            expression.kind,
+            ExprKind::If { .. } | ExprKind::IfLet { .. } | ExprKind::When { .. }
+        ) {
             return self.lower_expression_in_context(expression, expected);
         }
         if let ExprKind::Call { callee, .. } = &expression.kind
@@ -9741,15 +9829,28 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                 .cloned();
             if let Some(refined) = refined {
                 let declared = self.locals[local.0 as usize].ty;
-                let declared_is_opt =
-                    matches!(self.types.get(declared), Some(ScriptType::Optional(_)));
-                let refined_is_opt = matches!(refined, ScriptType::Optional(_));
-                if declared_is_opt && !refined_is_opt && refined != ScriptType::Any {
-                    let value =
+                let declared_ty = self.types.get(declared).cloned();
+                let declared_depth = declared_ty.as_ref().map_or(0, optional_depth);
+                let refined_depth = optional_depth(&refined);
+                if declared_depth > refined_depth {
+                    let peels = declared_depth - refined_depth;
+                    let mut cur_ty = declared_ty.unwrap_or(ScriptType::Any);
+                    let mut expr =
                         self.alloc_typed_expression(HirExprKind::Local(local), declared, span);
-                    return self.alloc_expression(HirExprKind::NonNull(value), refined, span);
+                    for step in 0..peels {
+                        let next_ty = if step + 1 == peels {
+                            refined.clone()
+                        } else if let ScriptType::Optional(inner) = cur_ty {
+                            *inner
+                        } else {
+                            refined.clone()
+                        };
+                        cur_ty = next_ty.clone();
+                        expr = self.alloc_expression(HirExprKind::NonNull(expr), next_ty, span);
+                    }
+                    return expr;
                 }
-                if !declared_is_opt && refined_is_opt {
+                if declared_depth < refined_depth {
                     let value =
                         self.alloc_typed_expression(HirExprKind::Local(local), declared, span);
                     return self.alloc_expression(
@@ -10001,9 +10102,8 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
             return (truthy, lf);
         }
         let name = match (&left.kind, &right.kind) {
-            (ExprKind::Ident(name), ExprKind::Null) | (ExprKind::Null, ExprKind::Ident(name)) => {
-                name
-            }
+            (ExprKind::Ident(name), _) if is_null_literal_expr(right) => name,
+            (_, ExprKind::Ident(name)) if is_null_literal_expr(left) => name,
             _ => return (BTreeMap::new(), BTreeMap::new()),
         };
         let symbol = self.symbol(name);
@@ -10014,11 +10114,9 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
             return (BTreeMap::new(), BTreeMap::new());
         }
         let current = self.effective_local_type(local);
-        let (arms, nullable) = decompose_type(&current);
-        if !nullable || arms.is_empty() {
+        let Some(non_null) = strip_one_optional(&current) else {
             return (BTreeMap::new(), BTreeMap::new());
-        }
-        let non_null = assemble_type(arms, false);
+        };
         let narrowed = BTreeMap::from([(local, non_null)]);
         match op {
             BinaryOp::NotEqual => (narrowed, BTreeMap::new()),
@@ -10125,8 +10223,30 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
         let mut names = BTreeSet::new();
         collect_assigned_names_in_expr(condition, &mut names);
         collect_assigned_names_in_block(body, &mut names);
+        self.invalidate_mutated_local_names(&names);
+    }
+
+    fn invalidate_loop_mutated_refinements_for_clauses(
+        &mut self,
+        clauses: &[crate::ast::IfLetClause],
+        body: &Block,
+    ) {
+        let mut names = BTreeSet::new();
+        for clause in clauses {
+            match clause {
+                crate::ast::IfLetClause::Let { value, .. }
+                | crate::ast::IfLetClause::Condition(value) => {
+                    collect_assigned_names_in_expr(value, &mut names);
+                }
+            }
+        }
+        collect_assigned_names_in_block(body, &mut names);
+        self.invalidate_mutated_local_names(&names);
+    }
+
+    fn invalidate_mutated_local_names(&mut self, names: &BTreeSet<String>) {
         for name in names {
-            let Some(symbol) = self.symbols.get(&name) else {
+            let Some(symbol) = self.symbols.get(name) else {
                 continue;
             };
             let Some(local) = self.resolve_local(symbol) else {
@@ -10138,6 +10258,61 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                 }
             }
         }
+    }
+
+    fn post_if_let_refinements(
+        &mut self,
+        clauses: &[crate::ast::IfLetClause],
+        ast_else: Option<&Block>,
+        hir_then: &HirBlock<'hir>,
+        hir_else: Option<&HirBlock<'hir>>,
+    ) -> BTreeMap<HirLocalId, ScriptType> {
+        let then_falls = hir_then.flow(&self.types).falls_through;
+        let else_falls = hir_else.is_none_or(|b| b.flow(&self.types).falls_through);
+        if then_falls || !else_falls {
+            return BTreeMap::new();
+        }
+        let [
+            crate::ast::IfLetClause::Let {
+                pattern,
+                value: Expr {
+                    kind: ExprKind::Ident(name),
+                    ..
+                },
+                ..
+            },
+        ] = clauses
+        else {
+            return BTreeMap::new();
+        };
+        let is_null_pattern = matches!(pattern, crate::ast::Pattern::Null(_))
+            || matches!(
+                pattern,
+                crate::ast::Pattern::Variant { name, payload, .. }
+                    if name == "none" && payload.is_empty()
+            );
+        if !is_null_pattern {
+            return BTreeMap::new();
+        }
+        let symbol = self.symbol(name);
+        let Some(local) = self.resolve_local(symbol) else {
+            return BTreeMap::new();
+        };
+        if !self.can_smart_cast_local(local) {
+            return BTreeMap::new();
+        }
+        if let Some(else_blk) = ast_else {
+            let mut assigned = BTreeSet::new();
+            collect_assigned_names_in_block(else_blk, &mut assigned);
+            if assigned.contains(name.as_str()) {
+                return BTreeMap::new();
+            }
+        }
+        let current = self.effective_local_type(local);
+        let Some(non_null) = strip_one_optional(&current) else {
+            return BTreeMap::new();
+        };
+        BTreeMap::from([(local, non_null)])
     }
 
     fn post_if_refinements(
@@ -10631,7 +10806,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
         )
     }
 
-    fn declare_hidden_local(&mut self, ty: ScriptType, span: Span) -> HirLocalId {
+    pub(super) fn declare_hidden_local(&mut self, ty: ScriptType, span: Span) -> HirLocalId {
         let name = self.symbol("$tuple");
         let ty = self.types.intern(ty);
         let id = HirLocalId(self.locals.len() as u32);
@@ -13285,6 +13460,15 @@ pub(super) fn union_refinement_types(left: ScriptType, right: ScriptType) -> Scr
     if left == right {
         return left;
     }
+    if optional_depth(&left) > 1 || optional_depth(&right) > 1 {
+        if left.accepts(&right) {
+            return left;
+        }
+        if right.accepts(&left) {
+            return right;
+        }
+        return ScriptType::Union(vec![left, right]);
+    }
     let (mut la, ln) = decompose_type(&left);
     let (ra, rn) = decompose_type(&right);
     for r in ra {
@@ -13293,6 +13477,61 @@ pub(super) fn union_refinement_types(left: ScriptType, right: ScriptType) -> Scr
         }
     }
     assemble_type(la, ln || rn)
+}
+
+fn is_null_literal_expr(expr: &Expr) -> bool {
+    matches!(expr.kind, ExprKind::Null)
+        || matches!(&expr.kind, ExprKind::Symbol(name) if name == "none")
+}
+
+fn optional_depth(mut ty: &ScriptType) -> usize {
+    let mut depth = 0;
+    while let ScriptType::Optional(inner) = ty {
+        depth += 1;
+        ty = inner;
+    }
+    depth
+}
+
+fn strip_one_optional(ty: &ScriptType) -> Option<ScriptType> {
+    match ty {
+        ScriptType::Optional(inner) => {
+            if matches!(inner.as_ref(), ScriptType::Never) {
+                None
+            } else {
+                Some((**inner).clone())
+            }
+        }
+        ScriptType::Union(items) => {
+            let mut changed = false;
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                match item {
+                    ScriptType::Optional(inner) => {
+                        changed = true;
+                        if !matches!(inner.as_ref(), ScriptType::Never)
+                            && !out.contains(inner.as_ref())
+                        {
+                            out.push((**inner).clone());
+                        }
+                    }
+                    other => {
+                        if !out.contains(other) {
+                            out.push(other.clone());
+                        }
+                    }
+                }
+            }
+            if !changed || out.is_empty() {
+                None
+            } else if out.len() == 1 {
+                Some(out.pop().expect("single arm"))
+            } else {
+                Some(ScriptType::Union(out))
+            }
+        }
+        _ => None,
+    }
 }
 
 pub(super) fn narrow_positive(current: &ScriptType, target: &ScriptType) -> Option<ScriptType> {
@@ -13738,6 +13977,11 @@ fn collect_assigned_names_in_expr(expr: &Expr, out: &mut BTreeSet<String>) {
             then_block,
             else_block,
             ..
+        }
+        | ExprKind::IfLet {
+            then_block,
+            else_block,
+            ..
         } => {
             collect_assigned_names_in_block(then_block, out);
             if let Some(else_block) = else_block {
@@ -13746,6 +13990,9 @@ fn collect_assigned_names_in_expr(expr: &Expr, out: &mut BTreeSet<String>) {
         }
         ExprKind::When { arms, .. } => {
             for arm in arms {
+                if let Some(guard) = &arm.guard {
+                    collect_assigned_names_in_expr(guard, out);
+                }
                 collect_assigned_names_in_block(&arm.body, out);
             }
         }
@@ -13796,6 +14043,30 @@ fn collect_closure_mutated_in_stmt(
             collect_closure_mutated_in_expr(condition, in_closure, inner_scopes, out);
             collect_closure_mutated_in_block(body, in_closure, inner_scopes, out);
         }
+        Stmt::WhileLet { clauses, body, .. } => {
+            if in_closure {
+                inner_scopes.push(BTreeSet::new());
+            }
+            for clause in clauses {
+                match clause {
+                    crate::ast::IfLetClause::Let { pattern, value, .. } => {
+                        collect_closure_mutated_in_expr(value, in_closure, inner_scopes, out);
+                        if in_closure && let Some(scope) = inner_scopes.last_mut() {
+                            pattern.for_each_binding(|name, _, _| {
+                                scope.insert(name.to_owned());
+                            });
+                        }
+                    }
+                    crate::ast::IfLetClause::Condition(expr) => {
+                        collect_closure_mutated_in_expr(expr, in_closure, inner_scopes, out);
+                    }
+                }
+            }
+            collect_closure_mutated_in_block(body, in_closure, inner_scopes, out);
+            if in_closure {
+                inner_scopes.pop();
+            }
+        }
         Stmt::Return { value: Some(v), .. }
         | Stmt::Global { value: Some(v), .. }
         | Stmt::LetDestructure { value: v, .. }
@@ -13829,7 +14100,9 @@ fn collect_closure_mutated_in_expr(
     inner_scopes: &mut Vec<BTreeSet<String>>,
     out: &mut BTreeSet<String>,
 ) {
-    expr.visit_operands(|op| collect_closure_mutated_in_expr(op, in_closure, inner_scopes, out));
+    if !matches!(expr.kind, ExprKind::IfLet { .. }) {
+        expr.visit_operands(|op| collect_closure_mutated_in_expr(op, in_closure, inner_scopes, out));
+    }
     match &expr.kind {
         ExprKind::If {
             then_block,
@@ -13841,16 +14114,48 @@ fn collect_closure_mutated_in_expr(
                 collect_closure_mutated_in_block(else_block, in_closure, inner_scopes, out);
             }
         }
+        ExprKind::IfLet {
+            clauses,
+            then_block,
+            else_block,
+        } => {
+            if in_closure {
+                inner_scopes.push(BTreeSet::new());
+            }
+            for clause in clauses {
+                match clause {
+                    crate::ast::IfLetClause::Let { pattern, value, .. } => {
+                        collect_closure_mutated_in_expr(value, in_closure, inner_scopes, out);
+                        if in_closure && let Some(scope) = inner_scopes.last_mut() {
+                            pattern.for_each_binding(|name, _, _| {
+                                scope.insert(name.to_owned());
+                            });
+                        }
+                    }
+                    crate::ast::IfLetClause::Condition(expr) => {
+                        collect_closure_mutated_in_expr(expr, in_closure, inner_scopes, out);
+                    }
+                }
+            }
+            collect_closure_mutated_in_block(then_block, in_closure, inner_scopes, out);
+            if in_closure {
+                inner_scopes.pop();
+            }
+            if let Some(else_block) = else_block {
+                collect_closure_mutated_in_block(else_block, in_closure, inner_scopes, out);
+            }
+        }
         ExprKind::When { arms, .. } => {
             for arm in arms {
                 if in_closure {
                     let mut bindings = BTreeSet::new();
-                    for b in &arm.bindings {
-                        if b != "_" {
-                            bindings.insert(b.clone());
-                        }
-                    }
+                    arm.for_each_binding(|b, _, _| {
+                        bindings.insert(b.to_owned());
+                    });
                     inner_scopes.push(bindings);
+                }
+                if let Some(guard) = &arm.guard {
+                    collect_closure_mutated_in_expr(guard, in_closure, inner_scopes, out);
                 }
                 collect_closure_mutated_in_block(&arm.body, in_closure, inner_scopes, out);
                 if in_closure {

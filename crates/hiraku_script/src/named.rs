@@ -1159,6 +1159,24 @@ impl<'a> Scope<'a> {
                 self.expr(condition);
                 self.block(body);
             }
+            Stmt::WhileLet { clauses, body, .. } => {
+                self.push_scope();
+                for clause in clauses {
+                    match clause {
+                        crate::ast::IfLetClause::Let { pattern, value, .. } => {
+                            self.expr(value);
+                            pattern.for_each_binding(|name, _, _| {
+                                self.bind_runtime(name);
+                            });
+                        }
+                        crate::ast::IfLetClause::Condition(expr) => {
+                            self.expr(expr);
+                        }
+                    }
+                }
+                self.block(body);
+                self.pop_scope();
+            }
             Stmt::Break { .. } | Stmt::Continue { .. } => {}
         }
     }
@@ -1507,6 +1525,31 @@ impl<'a> Scope<'a> {
                     self.block(block);
                 }
             }
+            ExprKind::IfLet {
+                clauses,
+                then_block,
+                else_block,
+            } => {
+                self.push_scope();
+                for clause in clauses {
+                    match clause {
+                        crate::ast::IfLetClause::Let { pattern, value, .. } => {
+                            self.expr(value);
+                            pattern.for_each_binding(|name, _, _| {
+                                self.bind_runtime(name);
+                            });
+                        }
+                        crate::ast::IfLetClause::Condition(expr) => {
+                            self.expr(expr);
+                        }
+                    }
+                }
+                self.block(then_block);
+                self.pop_scope();
+                if let Some(block) = else_block {
+                    self.block(block);
+                }
+            }
             ExprKind::When { value, arms } => {
                 self.expr(value);
                 for arm in arms {
@@ -1514,8 +1557,11 @@ impl<'a> Scope<'a> {
                         self.ty(ty);
                     }
                     self.push_scope();
-                    for binding in &arm.bindings {
+                    arm.for_each_binding(|binding, _, _| {
                         self.bind_runtime(binding);
+                    });
+                    if let Some(guard) = &mut arm.guard {
+                        self.expr(guard);
                     }
                     self.block(&mut arm.body);
                     self.pop_scope();

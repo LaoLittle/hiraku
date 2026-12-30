@@ -581,6 +581,8 @@ pub fn complete_tree_in_module(
                     for (field_name, field_ty) in fields {
                         let detail = match field_ty {
                             Some(BindingType::Named(t)) => format!("{field_name}: {t}"),
+                            Some(BindingType::Applied { name, .. }) => format!("{field_name}: {name}"),
+                            Some(BindingType::Optional(_)) => format!("{field_name}: Optional"),
                             Some(BindingType::InlineRecord(_)) => format!("{field_name}: Record"),
                             Some(BindingType::Tuple(_)) => format!("{field_name}: Tuple"),
                             None => field_name.clone(),
@@ -761,6 +763,31 @@ pub fn complete_tree_in_module(
                     prefix,
                     replacement,
                 );
+            }
+            if let Some(ast) = &tree.ast {
+                let destructured_map: BTreeMap<String, String> =
+                    bindings.destructured.iter().cloned().collect();
+                let resolved = crate::scope::resolved_binding_types_at(
+                    &ast.statements,
+                    tree.source.as_ref(),
+                    byte_offset,
+                    &|callee| lookup_callable_return_expr_str(symbols, &destructured_map, callee),
+                );
+                for pb in crate::scope::visible_pattern_bindings_at(&ast.statements, byte_offset) {
+                    let kw = if pb.mutable { "var" } else { "let" };
+                    let detail = match resolved.get(pb.name) {
+                        Some((_, disp)) => format!("{kw} {}: {disp}", pb.name),
+                        None => format!("{kw} {}", pb.name),
+                    };
+                    add(
+                        &mut candidates,
+                        pb.name,
+                        CompletionKind::Variable,
+                        &detail,
+                        prefix,
+                        replacement,
+                    );
+                }
             }
 
             // 3. Auto-Import candidates from other project modules when the user has typed a prefix.
@@ -1504,6 +1531,11 @@ pub(crate) enum ChainStep {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum BindingType {
     Named(String),
+    Applied {
+        name: String,
+        args: Vec<Option<BindingType>>,
+    },
+    Optional(Box<BindingType>),
     InlineRecord(Vec<(String, Option<BindingType>)>),
     Tuple(Vec<Option<BindingType>>),
 }
@@ -1511,9 +1543,18 @@ pub(crate) enum BindingType {
 impl BindingType {
     fn into_receiver(self) -> Option<ResolvedReceiver> {
         match self {
-            Self::Named(t) => Some(ResolvedReceiver::Type(t)),
+            Self::Named(t) | Self::Applied { name: t, .. } => Some(ResolvedReceiver::Type(t)),
+            Self::Optional(inner) => inner.into_receiver(),
             Self::InlineRecord(fields) => Some(ResolvedReceiver::InlineRecord(fields)),
             Self::Tuple(_) => None,
+        }
+    }
+
+    fn head_name(&self) -> Option<&str> {
+        match self {
+            Self::Named(t) | Self::Applied { name: t, .. } => Some(t.as_str()),
+            Self::Optional(inner) => inner.head_name(),
+            Self::InlineRecord(_) | Self::Tuple(_) => None,
         }
     }
 }
@@ -1885,9 +1926,8 @@ pub(crate) fn resolve_chain_receiver(
             }
             (ResolvedReceiver::InlineRecord(fields), ChainStep::Ident(field)) => {
                 match fields.into_iter().find(|(n, _)| n == field).and_then(|(_, t)| t) {
-                    Some(BindingType::Named(t)) => ResolvedReceiver::Type(t),
-                    Some(BindingType::InlineRecord(sub)) => ResolvedReceiver::InlineRecord(sub),
-                    Some(BindingType::Tuple(_)) | None => return None,
+                    Some(bt) => bt.into_receiver()?,
+                    None => return None,
                 }
             }
             (ResolvedReceiver::InlineRecord(_), ChainStep::Call(_))
@@ -1912,11 +1952,22 @@ fn extract_type_from_detail(detail: &str) -> Option<String> {
 
 fn binding_type_from_type_expr(ty: &hiraku_script::TypeExpr) -> Option<BindingType> {
     match &ty.kind {
-        TypeExprKind::Named(name) | TypeExprKind::Applied { name, .. } => {
+        TypeExprKind::Named(name) => {
             (!matches!(name.as_str(), "Unit" | "Never")).then(|| BindingType::Named(name.clone()))
         }
+        TypeExprKind::Applied { name, arguments } => {
+            if name == "Optional" && arguments.len() == 1 {
+                return binding_type_from_type_expr(&arguments[0])
+                    .map(|inner| BindingType::Optional(Box::new(inner)));
+            }
+            (!matches!(name.as_str(), "Unit" | "Never")).then(|| BindingType::Applied {
+                name: name.clone(),
+                args: arguments.iter().map(binding_type_from_type_expr).collect(),
+            })
+        }
         TypeExprKind::Member { name, .. } => Some(BindingType::Named(name.clone())),
-        TypeExprKind::Nullable(inner) => binding_type_from_type_expr(inner),
+        TypeExprKind::Nullable(inner) => binding_type_from_type_expr(inner)
+            .map(|inner_bt| BindingType::Optional(Box::new(inner_bt))),
         TypeExprKind::Tuple(items) => Some(BindingType::Tuple(
             items.iter().map(binding_type_from_type_expr).collect(),
         )),
@@ -1924,13 +1975,110 @@ fn binding_type_from_type_expr(ty: &hiraku_script::TypeExpr) -> Option<BindingTy
     }
 }
 
-fn project_binding_type(mut ty: BindingType, path: &[usize]) -> Option<BindingType> {
-    for &idx in path {
-        match ty {
-            BindingType::Tuple(mut elems) if idx < elems.len() => {
-                ty = elems.swap_remove(idx)?;
+fn substitute_binding_type_expr(
+    ty: &hiraku_script::TypeExpr,
+    subst: &BTreeMap<String, BindingType>,
+) -> Option<BindingType> {
+    match &ty.kind {
+        TypeExprKind::Named(name) => {
+            if let Some(rep) = subst.get(name) {
+                return Some(rep.clone());
             }
-            _ => return None,
+            binding_type_from_type_expr(ty)
+        }
+        TypeExprKind::Applied { name, arguments } => {
+            if name == "Optional" && arguments.len() == 1 {
+                return substitute_binding_type_expr(&arguments[0], subst)
+                    .map(|inner| BindingType::Optional(Box::new(inner)));
+            }
+            (!matches!(name.as_str(), "Unit" | "Never")).then(|| BindingType::Applied {
+                name: name.clone(),
+                args: arguments
+                    .iter()
+                    .map(|a| substitute_binding_type_expr(a, subst))
+                    .collect(),
+            })
+        }
+        TypeExprKind::Nullable(inner) => substitute_binding_type_expr(inner, subst)
+            .map(|inner_bt| BindingType::Optional(Box::new(inner_bt))),
+        TypeExprKind::Tuple(items) => Some(BindingType::Tuple(
+            items
+                .iter()
+                .map(|i| substitute_binding_type_expr(i, subst))
+                .collect(),
+        )),
+        _ => binding_type_from_type_expr(ty),
+    }
+}
+
+fn lookup_local_struct_field_binding_type(
+    tree: &SyntaxTree,
+    struct_name: &str,
+    field_name: &str,
+) -> Option<BindingType> {
+    let ast = tree.ast.as_ref()?;
+    for stmt in &ast.statements {
+        if let Stmt::Struct { name, ty, .. } = stmt
+            && name == struct_name
+            && let TypeExprKind::Record(fields) = &ty.kind
+            && let Some(field) = fields.iter().find(|f| f.name == field_name)
+        {
+            return binding_type_from_type_expr(&field.ty);
+        }
+    }
+    None
+}
+
+fn project_binding_type(
+    mut ty: BindingType,
+    path: &[crate::scope::PatternStep],
+    tree: &SyntaxTree,
+) -> Option<BindingType> {
+    for step in path {
+        match step {
+            crate::scope::PatternStep::TupleIndex(idx) => match ty {
+                BindingType::Tuple(mut elems) if *idx < elems.len() => {
+                    ty = elems.swap_remove(*idx)?;
+                }
+                _ => return None,
+            },
+            crate::scope::PatternStep::VariantPayload { variant, index } => {
+                if variant == "some" && *index == 0 {
+                    if let BindingType::Optional(inner) = ty {
+                        ty = *inner;
+                        continue;
+                    }
+                }
+                let (enum_name, args): (String, Vec<Option<BindingType>>) = match ty {
+                    BindingType::Named(n) => (n, Vec::new()),
+                    BindingType::Applied { name, args } => (name, args),
+                    _ => return None,
+                };
+                let ast = tree.ast.as_ref()?;
+                let mut resolved = None;
+                for stmt in &ast.statements {
+                    if let Stmt::Enum {
+                        name,
+                        type_parameters,
+                        variants,
+                        ..
+                    } = stmt
+                        && *name == enum_name
+                        && let Some(v) = variants.iter().find(|v| v.name == *variant)
+                        && let Some(field_ty) = v.fields.get(*index)
+                    {
+                        let mut subst = BTreeMap::new();
+                        for (tp, arg) in type_parameters.iter().zip(args.iter()) {
+                            if let Some(arg_bt) = arg {
+                                subst.insert(tp.clone(), arg_bt.clone());
+                            }
+                        }
+                        resolved = substitute_binding_type_expr(field_ty, &subst);
+                        break;
+                    }
+                }
+                ty = resolved?;
+            }
         }
     }
     Some(ty)
@@ -1959,11 +2107,11 @@ fn parse_return_binding_type_from_detail(detail: &str) -> Option<BindingType> {
         }
         i += 1;
     }
-    let ret = detail[arrow_end?..].trim().trim_end_matches('?');
+    let ret = detail[arrow_end?..].trim();
     if ret.is_empty() || ret == "()" || ret == "Unit" || ret == "Never" {
         return None;
     }
-    if ret.starts_with('(') {
+    if ret.starts_with('(') || ret.ends_with('?') || ret.contains('<') {
         let probe = format!("type __T = {ret}");
         let parsed = SyntaxTree::parse(probe.as_str());
         if parsed.errors.is_empty()
@@ -2063,10 +2211,26 @@ fn binding_type_from_expr(
     match &expr.kind {
         ExprKind::Ident(name) => match known.get(name)? {
             BindingType::Named(ty) => Some(BindingType::Named(ty.clone())),
+            BindingType::Applied { name, args } => Some(BindingType::Applied {
+                name: name.clone(),
+                args: args.clone(),
+            }),
+            BindingType::Optional(inner) => Some(BindingType::Optional(inner.clone())),
             BindingType::Tuple(elems) => Some(BindingType::Tuple(elems.clone())),
             BindingType::InlineRecord(_) => None,
         },
-        ExprKind::If { then_block, else_block: Some(other), .. } => {
+        ExprKind::Member { object, name } | ExprKind::SafeMember { object, name } => {
+            let owner_bt = binding_type_from_expr(object, tree, symbols, destructured, known)?;
+            let owner_name = owner_bt.head_name()?;
+            let field_bt = lookup_local_struct_field_binding_type(tree, owner_name, name)?;
+            if matches!(expr.kind, ExprKind::SafeMember { .. }) {
+                Some(BindingType::Optional(Box::new(field_bt)))
+            } else {
+                Some(field_bt)
+            }
+        }
+        ExprKind::If { then_block, else_block: Some(other), .. }
+        | ExprKind::IfLet { then_block, else_block: Some(other), .. } => {
             crate::scope::branch_hint(then_block, other, |tail| binding_type_from_expr(tail, tree, symbols, destructured, known))
         }
         ExprKind::When { arms, .. } => {
@@ -2105,7 +2269,11 @@ fn binding_type_from_expr(
         )),
         ExprKind::TupleIndex { object, index, .. } => {
             let base = binding_type_from_expr(object, tree, symbols, destructured, known)?;
-            project_binding_type(base, &[*index as usize])
+            project_binding_type(
+                base,
+                &[crate::scope::PatternStep::TupleIndex(*index as usize)],
+                tree,
+            )
         }
         ExprKind::Call {
             callee,
@@ -2166,7 +2334,7 @@ fn visible_binding_types(
             &mut |name, ty, value, path| {
                 let hint = ty.and_then(binding_type_from_type_expr).or_else(|| {
                     let base = binding_type_from_expr(value?, tree, symbols, destructured, &known)?;
-                    project_binding_type(base, path)
+                    project_binding_type(base, path, tree)
                 });
                 if let Some(hint) = hint {
                     known.insert(name.to_owned(), hint);
@@ -2392,7 +2560,11 @@ fn scan_token_tuple_binding_type(
             && let Some(Stmt::TypeAlias { ty, .. }) = ast.statements.first()
             && let Some(bt) = binding_type_from_type_expr(ty)
         {
-            return project_binding_type(bt, &path);
+            let steps: Vec<crate::scope::PatternStep> = path
+                .into_iter()
+                .map(crate::scope::PatternStep::TupleIndex)
+                .collect();
+            return project_binding_type(bt, &steps, tree);
         }
     }
     None
@@ -4732,5 +4904,123 @@ mod tests {
             "fn tune(@:range(0.0, 1.0) gainValue: Float = 0.5) -> Float {\n    gainV|\n}",
         );
         assert!(names(&body_items).contains(&"gainValue"), "{body_items:?}");
+    }
+
+    #[test]
+    fn completes_nested_when_pattern_and_if_let_while_let_bindings_and_members() {
+        let at_marker = |snippet: &str| {
+            let cursor = snippet.find('|').expect("marker");
+            let clean = snippet.replacen('|', "", 1);
+            complete(&clean, cursor, &[])
+        };
+
+        // 1. Nested `.some(.some(targetVal))` variable completion & member completion.
+        let nested_var = at_marker(concat!(
+            "struct Sword { attack: Int }\n",
+            "fn f(opt: Optional<Sword?>) {\n",
+            "    when opt {\n",
+            "        .some(.some(targetVal)) -> { tar| }\n",
+            "        else -> {}\n",
+            "    }\n",
+            "}\n",
+        ));
+        let tv = nested_var
+            .iter()
+            .find(|i| i.label == "targetVal")
+            .expect("expected targetVal in nested when arm");
+        assert_eq!(tv.kind, CompletionKind::Variable);
+        assert!(tv.detail.contains("Sword"), "{tv:?}");
+
+        let nested_member = at_marker(concat!(
+            "struct Sword { attack: Int }\n",
+            "fn f(opt: Optional<Sword?>) {\n",
+            "    when opt {\n",
+            "        .some(.some(targetVal)) -> {\n",
+            "            let _ = targetVal.a|\n",
+            "        }\n",
+            "        else -> {}\n",
+            "    }\n",
+            "}\n",
+        ));
+        assert!(
+            names(&nested_member).contains(&"attack"),
+            "expected Sword.attack on nested pattern binding: {nested_member:?}"
+        );
+
+        // 2. Tuple `(.some(a), .none)` member completion.
+        let tuple_member = at_marker(concat!(
+            "struct Sword { attack: Int }\n",
+            "fn f(pair: (Sword?, Int?)) {\n",
+            "    when pair {\n",
+            "        (.some(tupSword), .none) -> {\n",
+            "            let _ = tupSword.a|\n",
+            "        }\n",
+            "        else -> {}\n",
+            "    }\n",
+            "}\n",
+        ));
+        assert!(
+            names(&tuple_member).contains(&"attack"),
+            "expected Sword.attack on tuple pattern binding: {tuple_member:?}"
+        );
+
+        // 3. `when` guard completion on bound pattern variable.
+        let guard_member = at_marker(concat!(
+            "struct Sword { attack: Int }\n",
+            "fn f(opt: Sword?) {\n",
+            "    when opt {\n",
+            "        .some(w) if w.a| -> {}\n",
+            "        else -> {}\n",
+            "    }\n",
+            "}\n",
+        ));
+        assert!(
+            names(&guard_member).contains(&"attack"),
+            "expected Sword.attack inside when guard: {guard_member:?}"
+        );
+
+        // 4. `if let` binding visible in subsequent clause & then_block, NOT in else_block.
+        let if_let_body = at_marker(concat!(
+            "struct Sword { attack: Int }\n",
+            "fn f(opt: Sword?) {\n",
+            "    if let .some(ifSword) = opt {\n",
+            "        let _ = ifSword.a|\n",
+            "    }\n",
+            "}\n",
+        ));
+        assert!(
+            names(&if_let_body).contains(&"attack"),
+            "expected Sword.attack inside if let then_block: {if_let_body:?}"
+        );
+
+        let if_let_else = at_marker(concat!(
+            "struct Sword { attack: Int }\n",
+            "fn f(opt: Sword?) {\n",
+            "    if let .some(ifSword) = opt {\n",
+            "        let _ = ifSword\n",
+            "    } else {\n",
+            "        ifS|\n",
+            "    }\n",
+            "}\n",
+        ));
+        assert!(
+            !names(&if_let_else).contains(&"ifSword"),
+            "if let binding must NOT leak into else block: {if_let_else:?}"
+        );
+
+        // 5. `while let` binding & member completion.
+        let while_let_body = at_marker(concat!(
+            "struct Sword { attack: Int }\n",
+            "fn nextSword() -> Sword? { null }\n",
+            "fn f() {\n",
+            "    while let .some(loopSword) = nextSword() {\n",
+            "        let _ = loopSword.a|\n",
+            "    }\n",
+            "}\n",
+        ));
+        assert!(
+            names(&while_let_body).contains(&"attack"),
+            "expected Sword.attack inside while let body: {while_let_body:?}"
+        );
     }
 }

@@ -526,7 +526,8 @@ fn type_expr_head_name(ty: &TypeExpr) -> Option<String> {
 
 fn infer_expr_receiver_hint(expr: &Expr) -> Option<String> {
     match &expr.kind {
-        ExprKind::If { then_block, else_block: Some(other), .. } => {
+        ExprKind::If { then_block, else_block: Some(other), .. }
+        | ExprKind::IfLet { then_block, else_block: Some(other), .. } => {
             crate::scope::branch_hint(then_block, other, |tail| infer_expr_receiver_hint(tail))
         }
         ExprKind::When { arms, .. } => {
@@ -618,23 +619,40 @@ fn find_local_decl_span_in_stmts(
     cursor_offset: usize,
     in_extend: bool,
 ) -> Option<Span> {
-    // 1. Check enclosing compound statements first (innermost scope wins).
-    if let Some((stmt, (inner, parameters, context_parameters))) = stmts
+    // 1. Check enclosing compound statements and pattern bindings first (innermost scope wins).
+    if let Some((stmt, child)) = stmts
         .iter()
-        .find_map(|stmt| crate::scope::nested_at(stmt, cursor_offset).map(|n| (stmt, n)))
+        .find_map(|stmt| crate::scope::child_scope_at(stmt, cursor_offset).map(|c| (stmt, c)))
     {
-        let child_in_extend = matches!(stmt, Stmt::Extend { .. });
-        if let Some(found) =
-            find_local_decl_span_in_stmts(tree, inner, name, cursor_offset, child_in_extend)
-        {
-            return Some(found);
-        }
-        if let Some(param) = parameters
-            .iter()
-            .chain(context_parameters.iter())
-            .find(|param| param.name == name)
-        {
-            return Some(ident_span_in_range(tree, param.span, name));
+        match child {
+            crate::scope::ChildScope::Block {
+                stmts: inner,
+                parameters,
+                context_parameters,
+                pattern_bindings,
+            } => {
+                let child_in_extend = matches!(stmt, Stmt::Extend { .. });
+                if let Some(found) =
+                    find_local_decl_span_in_stmts(tree, inner, name, cursor_offset, child_in_extend)
+                {
+                    return Some(found);
+                }
+                if let Some(pb) = pattern_bindings.iter().rev().find(|pb| pb.name == name) {
+                    return Some(ident_span_in_range(tree, pb.span, name));
+                }
+                if let Some(param) = parameters
+                    .iter()
+                    .chain(context_parameters.iter())
+                    .find(|param| param.name == name)
+                {
+                    return Some(ident_span_in_range(tree, param.span, name));
+                }
+            }
+            crate::scope::ChildScope::PatternOnly(pattern_bindings) => {
+                if let Some(pb) = pattern_bindings.iter().rev().find(|pb| pb.name == name) {
+                    return Some(ident_span_in_range(tree, pb.span, name));
+                }
+            }
         }
     }
 
@@ -946,9 +964,30 @@ fn visit_all_calls_in_expr<'a>(
                 visit_all_calls_in_stmts(&block.statements, visit);
             }
         }
+        ExprKind::IfLet {
+            clauses,
+            then_block,
+            else_block,
+        } => {
+            for clause in clauses {
+                match clause {
+                    hiraku_script::IfLetClause::Let { value, .. }
+                    | hiraku_script::IfLetClause::Condition(value) => {
+                        visit_all_calls_in_expr(value, visit);
+                    }
+                }
+            }
+            visit_all_calls_in_stmts(&then_block.statements, visit);
+            if let Some(block) = else_block {
+                visit_all_calls_in_stmts(&block.statements, visit);
+            }
+        }
         ExprKind::When { value, arms } => {
             visit_all_calls_in_expr(value, visit);
             for arm in arms {
+                if let Some(guard) = &arm.guard {
+                    visit_all_calls_in_expr(guard, visit);
+                }
                 visit_all_calls_in_stmts(&arm.body.statements, visit);
             }
         }
@@ -1010,6 +1049,17 @@ fn visit_all_calls_in_stmts<'a>(
                 condition, body, ..
             } => {
                 visit_all_calls_in_expr(condition, visit);
+                visit_all_calls_in_stmts(&body.statements, visit);
+            }
+            Stmt::WhileLet { clauses, body, .. } => {
+                for clause in clauses {
+                    match clause {
+                        hiraku_script::IfLetClause::Let { value, .. }
+                        | hiraku_script::IfLetClause::Condition(value) => {
+                            visit_all_calls_in_expr(value, visit);
+                        }
+                    }
+                }
                 visit_all_calls_in_stmts(&body.statements, visit);
             }
             Stmt::Function {
@@ -1119,6 +1169,17 @@ fn infer_receiver_hint_with_context(
                         });
                     }
                 });
+                if hint.is_none() {
+                    let resolved = crate::scope::resolved_binding_types_at(
+                        &ast.statements,
+                        source,
+                        byte_offset,
+                        &|_| None,
+                    );
+                    if let Some((Some(head), _)) = resolved.get(root) {
+                        hint = Some(head.clone());
+                    }
+                }
                 let smart_casts = crate::scope::smart_casts_at(
                     &ast.statements,
                     source,
@@ -1209,6 +1270,11 @@ fn infer_receiver_hint_with_context(
             _ => None,
         },
         ExprKind::If {
+            then_block,
+            else_block: Some(other),
+            ..
+        }
+        | ExprKind::IfLet {
             then_block,
             else_block: Some(other),
             ..
@@ -1967,6 +2033,17 @@ fn classify_target(
                             .or_else(|| value.and_then(infer_expr_receiver_hint));
                     }
                 });
+                if hint.is_none() {
+                    let resolved = crate::scope::resolved_binding_types_at(
+                        &ast.statements,
+                        source,
+                        byte_offset,
+                        &|_| None,
+                    );
+                    if let Some((Some(head), _)) = resolved.get(root) {
+                        hint = Some(head.clone());
+                    }
+                }
                 let smart_casts =
                     crate::scope::smart_casts_at(&ast.statements, source, byte_offset, &|_| None);
                 if let Some(sc) = smart_casts.get(root)

@@ -31,7 +31,8 @@ pub(super) fn has_speaker_literal(expr: &Expr) -> bool {
         ExprKind::String { value, interpolations, .. } => {
             !value.is_empty() && interpolations.is_empty()
         }
-        ExprKind::If { then_block, else_block, .. } => std::iter::once(then_block)
+        ExprKind::If { then_block, else_block, .. }
+        | ExprKind::IfLet { then_block, else_block, .. } => std::iter::once(then_block)
             .chain(else_block)
             .filter_map(|block| block.tail_expression())
             .any(has_speaker_literal),

@@ -433,6 +433,8 @@ struct FileBindings {
     imported_members: BTreeMap<String, String>,
     /// `let x: Type = ...` or `let hero = char("hero")` -> inferred receiver type/ctor hint.
     receiver_hints: BTreeMap<String, String>,
+    /// Resolved HKS display type for local variables and pattern bindings at `byte_offset`.
+    resolved_types: BTreeMap<String, String>,
     /// Flow-sensitive smart-cast narrowings active at `byte_offset`.
     smart_casts: BTreeMap<String, SmartCastInfo>,
 }
@@ -449,6 +451,7 @@ fn collect_file_bindings(
         module_aliases: BTreeMap::new(),
         imported_members: BTreeMap::new(),
         receiver_hints: BTreeMap::new(),
+        resolved_types: BTreeMap::new(),
         smart_casts: BTreeMap::new(),
     };
 
@@ -541,6 +544,18 @@ fn collect_file_bindings(
                 out.receiver_hints.insert(name.to_owned(), hint);
             }
         });
+        let resolved = crate::scope::resolved_binding_types_at(
+            &ast.statements,
+            source,
+            byte_offset,
+            &|callee| lookup_callable_return_expr_str(symbols, &out.imported_members, callee),
+        );
+        for (name, (head, disp)) in resolved {
+            out.resolved_types.insert(name.clone(), disp);
+            if let Some(head) = head {
+                out.receiver_hints.entry(name).or_insert(head);
+            }
+        }
         out.smart_casts =
             crate::scope::smart_casts_at(&ast.statements, source, byte_offset, &|callee| {
                 lookup_callable_return_expr_str(symbols, &out.imported_members, callee)
@@ -572,7 +587,8 @@ fn infer_expr_receiver_hint(
     destructured: &BTreeMap<String, String>,
 ) -> Option<String> {
     match &expr.kind {
-        ExprKind::If { then_block, else_block: Some(other), .. } => {
+        ExprKind::If { then_block, else_block: Some(other), .. }
+        | ExprKind::IfLet { then_block, else_block: Some(other), .. } => {
             crate::scope::branch_hint(then_block, other, |tail| infer_expr_receiver_hint(tail, tree, symbols, destructured))
         }
         ExprKind::When { arms, .. } => {
@@ -811,41 +827,65 @@ fn lookup_local_in_stmts(
     cursor_offset: usize,
     in_extend: bool,
 ) -> Option<(String, Option<String>)> {
-    // 1. Check enclosing function parameters & nested statements first (innermost scope wins).
-    if let Some((stmt, (inner, parameters, context_parameters))) = stmts
+    // 1. Check enclosing function parameters, pattern bindings & nested statements first (innermost scope wins).
+    if let Some((stmt, child)) = stmts
         .iter()
-        .find_map(|stmt| crate::scope::nested_at(stmt, cursor_offset).map(|n| (stmt, n)))
+        .find_map(|stmt| crate::scope::child_scope_at(stmt, cursor_offset).map(|c| (stmt, c)))
     {
-        let child_in_extend = matches!(stmt, Stmt::Extend { .. });
-        if let Some(found) =
-            lookup_local_in_stmts(source, tokens, inner, name, cursor_offset, child_in_extend)
-        {
-            return Some(found);
-        }
-        if let Some(param) = parameters.iter().find(|param| param.name == name) {
-            let sig = if let Some(ty) = &param.ty {
-                let end = param.default.as_ref().map_or(ty.span.end, |d| d.span.end);
-                format!(
-                    "(parameter) {}: {}",
-                    param.name,
-                    format_decl_header(source, ty.span.start, end)
-                )
-            } else {
-                format!("(parameter) {}", param.name)
-            };
-            return Some((sig, None));
-        }
-        if let Some(param) = context_parameters.iter().find(|param| param.name == name) {
-            let sig = if let Some(ty) = &param.ty {
-                format!(
-                    "(context parameter) {}: {}",
-                    param.name,
-                    format_decl_header(source, ty.span.start, ty.span.end)
-                )
-            } else {
-                format!("(context parameter) {}", param.name)
-            };
-            return Some((sig, None));
+        match child {
+            crate::scope::ChildScope::Block {
+                stmts: inner,
+                parameters,
+                context_parameters,
+                pattern_bindings,
+            } => {
+                let child_in_extend = matches!(stmt, Stmt::Extend { .. });
+                if let Some(found) = lookup_local_in_stmts(
+                    source,
+                    tokens,
+                    inner,
+                    name,
+                    cursor_offset,
+                    child_in_extend,
+                ) {
+                    return Some(found);
+                }
+                if let Some(pb) = pattern_bindings.iter().rev().find(|pb| pb.name == name) {
+                    let kw = if pb.mutable { "var" } else { "let" };
+                    return Some((format!("{kw} {}", pb.name), None));
+                }
+                if let Some(param) = parameters.iter().find(|param| param.name == name) {
+                    let sig = if let Some(ty) = &param.ty {
+                        let end = param.default.as_ref().map_or(ty.span.end, |d| d.span.end);
+                        format!(
+                            "(parameter) {}: {}",
+                            param.name,
+                            format_decl_header(source, ty.span.start, end)
+                        )
+                    } else {
+                        format!("(parameter) {}", param.name)
+                    };
+                    return Some((sig, None));
+                }
+                if let Some(param) = context_parameters.iter().find(|param| param.name == name) {
+                    let sig = if let Some(ty) = &param.ty {
+                        format!(
+                            "(context parameter) {}: {}",
+                            param.name,
+                            format_decl_header(source, ty.span.start, ty.span.end)
+                        )
+                    } else {
+                        format!("(context parameter) {}", param.name)
+                    };
+                    return Some((sig, None));
+                }
+            }
+            crate::scope::ChildScope::PatternOnly(pattern_bindings) => {
+                if let Some(pb) = pattern_bindings.iter().rev().find(|pb| pb.name == name) {
+                    let kw = if pb.mutable { "var" } else { "let" };
+                    return Some((format!("{kw} {}", pb.name), None));
+                }
+            }
         }
     }
 
@@ -1624,6 +1664,11 @@ pub fn hover_in_tree(
     if let Some((mut signature, mut documentation)) =
         lookup_local_declaration(tree, name, byte_offset)
     {
+        if (signature == format!("let {name}") || signature == format!("var {name}"))
+            && let Some(resolved_ty) = bindings.resolved_types.get(name)
+        {
+            signature = format!("{signature}: {resolved_ty}");
+        }
         if let Some(sc) = bindings.smart_casts.get(name)
             && (signature.starts_with("(parameter) ")
                 || signature.starts_with("let ")
@@ -2164,6 +2209,86 @@ let res = fade(duration: 500ms, alpha: 0.5)
         let h_label =
             hover_in_tree(&tree, call_label_off, &[], None).expect("hover on call argument label");
         assert_eq!(h_label.signature, "(parameter) duration: Duration = 250ms");
+    }
+
+    #[test]
+    fn hovers_nested_when_patterns_guards_if_let_while_let_and_null_smart_casts() {
+        let mut svc = LanguageService::new();
+        let src = concat!(
+            "/// Melee blade.\n",
+            "struct Sword {\n",
+            "    /// Base attack damage.\n",
+            "    attack: Int,\n",
+            "}\n",
+            "fn nextSword() -> Sword? { null }\n",
+            "fn inspect(nested: Optional<Sword?>, pair: (Sword?, Int?), maybeSword: Sword?) -> Int {\n",
+            "    let a = when nested {\n",
+            "        .some(.some(deepSword)) -> deepSword.attack\n",
+            "        else -> 0\n",
+            "    }\n",
+            "    let b = when pair {\n",
+            "        (.some(tupSword), .none) -> tupSword.attack\n",
+            "        else -> 0\n",
+            "    }\n",
+            "    let c = when nested {\n",
+            "        .some(guarded) if guarded != null -> guarded.attack\n",
+            "        else -> 0\n",
+            "    }\n",
+            "    if let .some(ifSword) = maybeSword, ifSword.attack > 0 {\n",
+            "        let _ = ifSword.attack\n",
+            "    }\n",
+            "    while let .some(loopSword) = nextSword() {\n",
+            "        let _ = loopSword.attack\n",
+            "    }\n",
+            "    if maybeSword == .none { return a + b + c }\n",
+            "    maybeSword.attack\n",
+            "}\n",
+        );
+        svc.open_or_update("scripts/patterns.hks", DocumentKind::Hks, src);
+
+        // 1. Nested `.some(.some(deepSword))` binding + member hover.
+        let deep_use = src.find("deepSword.attack").unwrap() + 2;
+        let h_deep = svc.hover("scripts/patterns.hks", deep_use).expect("hover on deepSword");
+        assert_eq!(h_deep.signature, "let deepSword: Sword");
+        let deep_atk = src.find("deepSword.attack").unwrap() + "deepSword.".len() + 2;
+        let h_deep_atk = svc.hover("scripts/patterns.hks", deep_atk).expect("hover on deepSword.attack");
+        assert_eq!(h_deep_atk.signature, "Sword.attack: Int");
+
+        // 2. Tuple `(.some(tupSword), .none)` binding + member hover.
+        let tup_use = src.find("tupSword.attack").unwrap() + 2;
+        let h_tup = svc.hover("scripts/patterns.hks", tup_use).expect("hover on tupSword");
+        assert_eq!(h_tup.signature, "let tupSword: Sword");
+
+        // 3. Guarded `.some(guarded) if guarded != null` smart-casts `guarded` from `Sword?` to `Sword`.
+        let guarded_use = src.find("guarded.attack").unwrap() + 2;
+        let h_guarded = svc.hover("scripts/patterns.hks", guarded_use).expect("hover on guarded");
+        assert_eq!(h_guarded.signature, "let guarded: Sword");
+        assert_eq!(
+            h_guarded.documentation.as_deref(),
+            Some("Smart cast from `Sword?`")
+        );
+
+        // 4. `if let` binding in subsequent guard clause AND then_block.
+        let if_guard = src.find("ifSword.attack > 0").unwrap() + 2;
+        let h_if_guard = svc.hover("scripts/patterns.hks", if_guard).expect("hover on ifSword in guard");
+        assert_eq!(h_if_guard.signature, "let ifSword: Sword");
+        let if_body = src.rfind("ifSword.attack").unwrap() + 2;
+        let h_if_body = svc.hover("scripts/patterns.hks", if_body).expect("hover on ifSword in body");
+        assert_eq!(h_if_body.signature, "let ifSword: Sword");
+
+        // 5. `while let` binding + member hover.
+        let loop_use = src.find("loopSword.attack").unwrap() + 2;
+        let h_loop = svc.hover("scripts/patterns.hks", loop_use).expect("hover on loopSword");
+        assert_eq!(h_loop.signature, "let loopSword: Sword");
+
+        // 6. Early-exit `if maybeSword == .none { return ... }` smart-casts `maybeSword` to `Sword`.
+        let post_use = src.rfind("maybeSword.attack").unwrap() + 2;
+        let h_post = svc.hover("scripts/patterns.hks", post_use).expect("hover on smart-cast maybeSword");
+        assert_eq!(h_post.signature, "(parameter) maybeSword: Sword");
+        assert_eq!(
+            h_post.documentation.as_deref(),
+            Some("Smart cast from `Sword?`")
+        );
     }
 }
 

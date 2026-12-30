@@ -3,7 +3,7 @@
 //! Unlike user modules (which always use the `@` prefix, e.g. `@helpers.math`),
 //! built-in standard library modules use bare namespace paths (`std.testing`)
 //! consistent with `story.*`, `ui.*`, `profile.*`, and `roles.*`.
-use crate::{Block, Expr, ExprKind, Program, Span, Stmt, WhenPattern, hir::LoweringError};
+use crate::{Block, Expr, ExprKind, IfLetClause, Program, Span, Stmt, hir::LoweringError};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Source code of the bundled HKS core standard library (`std/core.hks`).
@@ -442,6 +442,24 @@ impl StdRewriter {
                 self.expr(condition);
                 self.block(body);
             }
+            Stmt::WhileLet { clauses, body, .. } => {
+                self.push_scope();
+                for clause in clauses {
+                    match clause {
+                        IfLetClause::Let { pattern, value, .. } => {
+                            self.expr(value);
+                            pattern.for_each_binding(|b, _, _| {
+                                self.bind_runtime(b);
+                            });
+                        }
+                        IfLetClause::Condition(expr) => {
+                            self.expr(expr);
+                        }
+                    }
+                }
+                self.block(body);
+                self.pop_scope();
+            }
             Stmt::Struct { .. }
             | Stmt::Enum { .. }
             | Stmt::TypeAlias { .. }
@@ -565,22 +583,40 @@ impl StdRewriter {
                     self.block(else_block);
                 }
             }
+            ExprKind::IfLet {
+                clauses,
+                then_block,
+                else_block,
+            } => {
+                self.push_scope();
+                for clause in clauses {
+                    match clause {
+                        IfLetClause::Let { pattern, value, .. } => {
+                            self.expr(value);
+                            pattern.for_each_binding(|b, _, _| {
+                                self.bind_runtime(b);
+                            });
+                        }
+                        IfLetClause::Condition(expr) => {
+                            self.expr(expr);
+                        }
+                    }
+                }
+                self.block(then_block);
+                self.pop_scope();
+                if let Some(else_block) = else_block {
+                    self.block(else_block);
+                }
+            }
             ExprKind::When { value, arms } => {
                 self.expr(value);
                 for arm in arms {
                     self.push_scope();
-                    if let WhenPattern::Variant { bindings, .. } = &arm.pattern {
-                        for b in bindings {
-                            if b != "_" {
-                                self.bind_runtime(b);
-                            }
-                        }
-                    } else {
-                        for b in &arm.bindings {
-                            if b != "_" {
-                                self.bind_runtime(b);
-                            }
-                        }
+                    arm.for_each_binding(|b, _, _| {
+                        self.bind_runtime(b);
+                    });
+                    if let Some(guard) = &mut arm.guard {
+                        self.expr(guard);
                     }
                     self.block(&mut arm.body);
                     self.pop_scope();

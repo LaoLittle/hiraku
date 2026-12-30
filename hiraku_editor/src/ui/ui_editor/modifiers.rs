@@ -1564,6 +1564,11 @@ fn find_root_widget_call_at<'a>(
                 then_block,
                 else_block,
                 ..
+            }
+            | ExprKind::IfLet {
+                then_block,
+                else_block,
+                ..
             } => {
                 for s in &then_block.statements {
                     visit_stmt(s, anchor_start, expected_callee, found);

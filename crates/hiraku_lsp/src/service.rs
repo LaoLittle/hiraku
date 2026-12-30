@@ -2707,4 +2707,113 @@ helper()
             );
         }
     }
+
+    #[test]
+    fn navigation_and_rename_cover_nested_when_patterns_guards_if_let_and_while_let() {
+        let mut svc = LanguageService::new();
+        let src = concat!(
+            "struct Sword { attack: Int }\n",
+            "extend Sword {\n",
+            "    fn slash(self) -> Int { self.attack }\n",
+            "}\n",
+            "fn nextInt() -> Int? { null }\n",
+            "fn testNav(nested: Optional<Int?>, pair: (Sword?, Int?), outerOpt: Int?) -> Int {\n",
+            "    let val = 0\n",
+            "    let r1 = when nested {\n",
+            "        .some(.some(val)) if val > 0 -> val + 1\n",
+            "        else -> val\n",
+            "    }\n",
+            "    let r2 = when pair {\n",
+            "        (.some(blade), .none) -> blade.slash()\n",
+            "        else -> 0\n",
+            "    }\n",
+            "    let x = outerOpt\n",
+            "    let r3 = if let .some(x) = x, x > 10 {\n",
+            "        x + 1\n",
+            "    } else {\n",
+            "        x ?: 0\n",
+            "    }\n",
+            "    while let .some(item) = nextInt(), item > 0 {\n",
+            "        let _ = item\n",
+            "    }\n",
+            "    r1 + r2 + r3\n",
+            "}\n",
+        );
+        let uri = "scripts/pattern_nav.hks";
+        svc.open_or_update(uri, DocumentKind::Hks, src);
+
+        // 1. Nested `.some(.some(val))` goto-def from guard AND body jumps to pattern binding, NOT outer `let val = 0`.
+        let outer_val = src.find("let val = 0").unwrap() + "let ".len();
+        let pat_val = src.find(".some(.some(val))").unwrap() + ".some(.some(".len();
+        let guard_val = src.find("if val > 0").unwrap() + "if ".len();
+        let body_val = src.find("-> val + 1").unwrap() + "-> ".len();
+        let else_val = src.find("else -> val").unwrap() + "else -> ".len();
+
+        assert_eq!(
+            svc.goto_definition(uri, guard_val).unwrap().span.start,
+            pat_val
+        );
+        assert_eq!(
+            svc.goto_definition(uri, body_val).unwrap().span.start,
+            pat_val
+        );
+        assert_eq!(
+            svc.goto_definition(uri, else_val).unwrap().span.start,
+            outer_val
+        );
+        assert!(svc.goto_definition(uri, pat_val).is_none());
+
+        // Rename inner `val` updates only pat/guard/body, leaving outer `let val` and `else -> val` intact!
+        let val_edits = svc.rename(uri, body_val, "innerVal").expect("rename pattern val");
+        let val_starts: Vec<usize> = val_edits[uri].iter().map(|e| e.span.start).collect();
+        assert_eq!(val_starts, vec![pat_val, guard_val, body_val]);
+
+        // 2. Tuple `(.some(blade), .none)` -> `blade` goto-def & `blade.slash()` jumps to `Sword.slash`.
+        let pat_blade = src.find("(.some(blade)").unwrap() + "(.some(".len();
+        let use_blade = src.find("blade.slash()").unwrap();
+        let use_slash = use_blade + "blade.".len();
+        let decl_slash = src.find("fn slash(").unwrap() + "fn ".len();
+        assert_eq!(
+            svc.goto_definition(uri, use_blade).unwrap().span.start,
+            pat_blade
+        );
+        assert_eq!(
+            svc.goto_definition(uri, use_slash).unwrap().span.start,
+            decl_slash
+        );
+
+        // 3. `if let .some(x) = x, x > 10 { x + 1 } else { x ?: 0 }`:
+        //    RHS `= x` and `else` `x` jump to outer `let x`; guard `x > 10` and then-body `x + 1` jump to `.some(x)`.
+        let outer_x = src.find("let x = outerOpt").unwrap() + "let ".len();
+        let pat_x = src.find("if let .some(x)").unwrap() + "if let .some(".len();
+        let rhs_x = src.find("= x, x > 10").unwrap() + "= ".len();
+        let guard_x = src.find(", x > 10").unwrap() + ", ".len();
+        let then_x = src.find("x + 1").unwrap();
+        let else_x = src.find("x ?: 0").unwrap();
+
+        assert_eq!(svc.goto_definition(uri, rhs_x).unwrap().span.start, outer_x);
+        assert_eq!(svc.goto_definition(uri, else_x).unwrap().span.start, outer_x);
+        assert_eq!(svc.goto_definition(uri, guard_x).unwrap().span.start, pat_x);
+        assert_eq!(svc.goto_definition(uri, then_x).unwrap().span.start, pat_x);
+
+        let x_edits = svc.rename(uri, then_x, "unwrapped").expect("rename if let x");
+        let x_starts: Vec<usize> = x_edits[uri].iter().map(|e| e.span.start).collect();
+        assert_eq!(x_starts, vec![pat_x, guard_x, then_x]);
+
+        // 4. `while let .some(item) = nextInt(), item > 0 { let _ = item }`:
+        let pat_item = src.find("while let .some(item)").unwrap() + "while let .some(".len();
+        let guard_item = src.find(", item > 0").unwrap() + ", ".len();
+        let body_item = src.find("let _ = item").unwrap() + "let _ = ".len();
+        assert_eq!(
+            svc.goto_definition(uri, guard_item).unwrap().span.start,
+            pat_item
+        );
+        assert_eq!(
+            svc.goto_definition(uri, body_item).unwrap().span.start,
+            pat_item
+        );
+        let item_edits = svc.rename(uri, pat_item, "elem").expect("rename while let item");
+        let item_starts: Vec<usize> = item_edits[uri].iter().map(|e| e.span.start).collect();
+        assert_eq!(item_starts, vec![pat_item, guard_item, body_item]);
+    }
 }

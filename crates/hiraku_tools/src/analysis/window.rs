@@ -81,6 +81,18 @@ fn sequence(
                 body.statements.clear();
                 prune(condition, &mut flow);
             }
+            Stmt::WhileLet { clauses, body, .. } => {
+                let enter = sequence(&body.statements, Some(id), None, graph, resources)?;
+                graph.nodes[id].next = enter.into_iter().chain(next).collect();
+                body.statements.clear();
+                for clause in clauses {
+                    match clause {
+                        IfLetClause::Let { value, .. } | IfLetClause::Condition(value) => {
+                            prune(value, &mut flow);
+                        }
+                    }
+                }
+            }
             Stmt::Return { value, .. } => {
                 graph.nodes[id].next.clear();
                 if let Some(value) = value {
@@ -158,9 +170,26 @@ fn prune(expr: &mut Expr, flow: &mut Flow) {
                 else_stmts: else_block.take().map_or_else(Vec::new, |block| block.statements),
             });
         }
+        ExprKind::IfLet { clauses, then_block, else_block } => {
+            for clause in clauses {
+                match clause {
+                    IfLetClause::Let { value, .. } | IfLetClause::Condition(value) => {
+                        prune(value, flow);
+                    }
+                }
+            }
+            flow.branches.push(Branch {
+                span: [expr.span.start, expr.span.end],
+                then_stmts: std::mem::take(&mut then_block.statements),
+                else_stmts: else_block.take().map_or_else(Vec::new, |block| block.statements),
+            });
+        }
         ExprKind::When { value, arms } => {
             prune(value, flow);
             for arm in arms {
+                if let Some(guard) = &mut arm.guard {
+                    prune(guard, flow);
+                }
                 flow.closures.push(arm.body.clone());
                 arm.body.statements.clear();
             }

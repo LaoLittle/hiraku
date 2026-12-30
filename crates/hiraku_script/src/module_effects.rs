@@ -560,7 +560,8 @@ impl<'a, 'b> Scanner<'a, 'b> {
         for (position, statement) in function.body.statements.iter().enumerate() {
             if value_tail && position + 1 == function.body.statements.len()
                 && let Stmt::Expr(value) = statement
-                && (function.result.is_some() || !matches!(value.kind, ExprKind::If { .. }))
+                && (function.result.is_some()
+                    || !matches!(value.kind, ExprKind::If { .. } | ExprKind::IfLet { .. }))
             {
                 self.expression(value);
             } else {
@@ -674,6 +675,24 @@ impl<'a, 'b> Scanner<'a, 'b> {
                 self.block(then_block);
                 if let Some(block) = else_block { self.block(block); }
             }
+            Stmt::Expr(Expr { kind: ExprKind::IfLet { clauses, then_block, else_block }, .. }) => {
+                if top { self.unknown(); }
+                self.scopes.push(BTreeMap::new());
+                for clause in clauses {
+                    match clause {
+                        crate::ast::IfLetClause::Let { pattern, value, .. } => {
+                            self.expression(value);
+                            pattern.for_each_binding(|name, _, _| {
+                                self.bind(name.to_owned(), Binding::default());
+                            });
+                        }
+                        crate::ast::IfLetClause::Condition(expr) => self.expression(expr),
+                    }
+                }
+                self.statements(&then_block.statements, false);
+                self.scopes.pop();
+                if let Some(block) = else_block { self.block(block); }
+            }
             Stmt::Expr(expression) => {
                 self.expression(expression);
                 let owner = self.binding(expression).owner;
@@ -683,6 +702,23 @@ impl<'a, 'b> Scanner<'a, 'b> {
                 if top { self.unknown(); }
                 self.expression(condition);
                 self.block(body);
+            }
+            Stmt::WhileLet { clauses, body, .. } => {
+                if top { self.unknown(); }
+                self.scopes.push(BTreeMap::new());
+                for clause in clauses {
+                    match clause {
+                        crate::ast::IfLetClause::Let { pattern, value, .. } => {
+                            self.expression(value);
+                            pattern.for_each_binding(|name, _, _| {
+                                self.bind(name.to_owned(), Binding::default());
+                            });
+                        }
+                        crate::ast::IfLetClause::Condition(expr) => self.expression(expr),
+                    }
+                }
+                self.statements(&body.statements, false);
+                self.scopes.pop();
             }
             Stmt::Break { .. } | Stmt::Continue { .. } => {}
             Stmt::Extend { methods, .. } => {
@@ -872,11 +908,33 @@ impl<'a, 'b> Scanner<'a, 'b> {
                 self.value_block(then_block);
                 if let Some(block) = else_block { self.value_block(block); }
             }
+            ExprKind::IfLet { clauses, then_block, else_block } => {
+                self.scopes.push(BTreeMap::new());
+                for clause in clauses {
+                    match clause {
+                        crate::ast::IfLetClause::Let { pattern, value, .. } => {
+                            self.expression(value);
+                            pattern.for_each_binding(|name, _, _| {
+                                self.bind(name.to_owned(), Binding::default());
+                            });
+                        }
+                        crate::ast::IfLetClause::Condition(expr) => self.expression(expr),
+                    }
+                }
+                self.value_block(then_block);
+                self.scopes.pop();
+                if let Some(block) = else_block { self.value_block(block); }
+            }
             ExprKind::When { value, arms } => {
                 self.expression(value);
                 for arm in arms {
                     self.scopes.push(BTreeMap::new());
-                    for name in &arm.bindings { self.bind(name.clone(), Binding::default()); }
+                    arm.for_each_binding(|name, _, _| {
+                        self.bind(name.to_owned(), Binding::default());
+                    });
+                    if let Some(guard) = &arm.guard {
+                        self.expression(guard);
+                    }
                     self.statements(&arm.body.statements, false);
                     self.scopes.pop();
                 }
@@ -910,7 +968,8 @@ impl<'a, 'b> Scanner<'a, 'b> {
                 if let Some(ty) = self.index.natives.globals().get(name) { native_type_name(ty, self.index.natives) }
                 else { Some(name.clone()) }
             }
-            ExprKind::If { then_block, else_block: Some(other), .. } => {
+            ExprKind::If { then_block, else_block: Some(other), .. }
+            | ExprKind::IfLet { then_block, else_block: Some(other), .. } => {
                 let tail_owner = |block: &Block| match block.statements.last() {
                     Some(Stmt::Expr(value)) => self.binding(value).owner,
                     _ => None,

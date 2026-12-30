@@ -7248,6 +7248,17 @@ impl<'a> SchemaAssetWalker<'a> {
                 let _ = self.visit_expr(condition);
                 self.visit_block(body);
             }
+            Stmt::WhileLet { clauses, body, .. } => {
+                for clause in clauses {
+                    match clause {
+                        hiraku_script::IfLetClause::Let { value, .. }
+                        | hiraku_script::IfLetClause::Condition(value) => {
+                            let _ = self.visit_expr(value);
+                        }
+                    }
+                }
+                self.visit_block(body);
+            }
             _ => {}
         }
     }
@@ -7308,9 +7319,31 @@ impl<'a> SchemaAssetWalker<'a> {
                 }
                 (None, None)
             }
+            ExprKind::IfLet {
+                clauses,
+                then_block,
+                else_block,
+            } => {
+                for clause in clauses {
+                    match clause {
+                        hiraku_script::IfLetClause::Let { value, .. }
+                        | hiraku_script::IfLetClause::Condition(value) => {
+                            let _ = self.visit_expr(value);
+                        }
+                    }
+                }
+                self.visit_block(then_block);
+                if let Some(eb) = else_block {
+                    self.visit_block(eb);
+                }
+                (None, None)
+            }
             ExprKind::When { value, arms } => {
                 let _ = self.visit_expr(value);
                 for arm in arms {
+                    if let Some(guard) = &arm.guard {
+                        let _ = self.visit_expr(guard);
+                    }
                     self.visit_block(&arm.body);
                 }
                 (None, None)

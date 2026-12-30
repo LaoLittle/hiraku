@@ -205,6 +205,7 @@ pub fn statement_span(statement: &Stmt) -> Span {
         | Stmt::Global { span, .. }
         | Stmt::Assign { span, .. }
         | Stmt::While { span, .. }
+        | Stmt::WhileLet { span, .. }
         | Stmt::Break { span }
         | Stmt::Continue { span } => *span,
     }

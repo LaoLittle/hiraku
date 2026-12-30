@@ -551,6 +551,7 @@ fn stmt_full_span_start(stmt: &Stmt) -> usize {
         | Stmt::Global { span, .. }
         | Stmt::Assign { span, .. }
         | Stmt::While { span, .. }
+        | Stmt::WhileLet { span, .. }
         | Stmt::Break { span }
         | Stmt::Continue { span } => span.start,
         Stmt::Expr(e) => e.span.start,
@@ -573,6 +574,7 @@ fn stmt_full_span_end(stmt: &Stmt) -> usize {
         | Stmt::Global { span, .. }
         | Stmt::Assign { span, .. }
         | Stmt::While { span, .. }
+        | Stmt::WhileLet { span, .. }
         | Stmt::Break { span }
         | Stmt::Continue { span } => span.end,
         Stmt::Expr(e) => e.span.end,
@@ -1863,7 +1865,9 @@ impl<'a> ParseCtx<'a> {
             | Stmt::Return { value: Some(value), .. } => {
                 // A conditional computing a label is part of the value editor.
                 // Only surface a branch here when it builds actual widgets.
-                if !matches!(value.kind, ExprKind::If { .. }) || expr_contains_widget(value) {
+                if !matches!(value.kind, ExprKind::If { .. } | ExprKind::IfLet { .. })
+                    || expr_contains_widget(value)
+                {
                     self.walk_expr(value, parent, depth);
                 }
             }
@@ -1887,6 +1891,34 @@ impl<'a> ParseCtx<'a> {
                     depth,
                 );
                 // Show a 1-iteration preview of loop body children on the visual canvas.
+                self.walk_block(body, Some(loop_id), depth + 1);
+            }
+            Stmt::WhileLet {
+                clauses,
+                body,
+                span,
+            } => {
+                if parent.is_none() && !block_contains_widgets(body) {
+                    return;
+                }
+                let clauses_span = clauses
+                    .first()
+                    .zip(clauses.last())
+                    .map(|(first, last)| first.span().start..last.span().end);
+                let clauses_raw = clauses_span
+                    .as_ref()
+                    .and_then(|r| self.source.get(r.clone()))
+                    .map(|s| s.trim().to_string());
+                let loop_id = self.push_control_node(
+                    UiWidgetKind::LoopBlock,
+                    "while",
+                    clauses_raw,
+                    clauses_span,
+                    span.range(),
+                    Some(body.span.range()),
+                    parent,
+                    depth,
+                );
                 self.walk_block(body, Some(loop_id), depth + 1);
             }
             _ => {}
@@ -2003,6 +2035,53 @@ impl<'a> ParseCtx<'a> {
                     "if",
                     Some(cond_raw),
                     Some(condition.span.range()),
+                    expr.span.range(),
+                    Some(then_block.span.range()),
+                    parent,
+                    depth,
+                );
+                self.walk_block(then_block, Some(if_id), depth + 1);
+
+                if let Some(eb) = else_block {
+                    let else_start =
+                        find_else_keyword_start(self.source, then_block.span.end, eb.span.start);
+                    let else_id = self.push_control_node(
+                        UiWidgetKind::ElseBranch,
+                        "else",
+                        None,
+                        None,
+                        else_start..eb.span.end,
+                        Some(eb.span.range()),
+                        parent,
+                        depth,
+                    );
+                    self.walk_block(eb, Some(else_id), depth + 1);
+                }
+            }
+            ExprKind::IfLet {
+                clauses,
+                then_block,
+                else_block,
+            } => {
+                if parent.is_none()
+                    && !block_contains_widgets(then_block)
+                    && !else_block.as_ref().is_some_and(block_contains_widgets)
+                {
+                    return;
+                }
+                let clauses_span = clauses
+                    .first()
+                    .zip(clauses.last())
+                    .map(|(first, last)| first.span().start..last.span().end);
+                let clauses_raw = clauses_span
+                    .as_ref()
+                    .and_then(|r| self.source.get(r.clone()))
+                    .map(|s| s.trim().to_string());
+                let if_id = self.push_control_node(
+                    UiWidgetKind::IfBranch,
+                    "if",
+                    clauses_raw,
+                    clauses_span,
                     expr.span.range(),
                     Some(then_block.span.range()),
                     parent,
@@ -2822,7 +2901,7 @@ fn block_contains_widgets(block: &Block) -> bool {
                     return true;
                 }
             }
-            Stmt::While { body, .. } => {
+            Stmt::While { body, .. } | Stmt::WhileLet { body, .. } => {
                 if block_contains_widgets(body) {
                     return true;
                 }
@@ -2846,9 +2925,11 @@ fn expr_contains_widget(expr: &Expr) -> bool {
         }
     }
     match &expr.kind {
-        ExprKind::If { then_block, else_block, .. } => {
+        ExprKind::If { then_block, else_block, .. }
+        | ExprKind::IfLet { then_block, else_block, .. } => {
             block_contains_widgets(then_block) || else_block.as_ref().is_some_and(block_contains_widgets)
         }
+        ExprKind::When { arms, .. } => arms.iter().any(|arm| block_contains_widgets(&arm.body)),
         ExprKind::Block(b) | ExprKind::Lambda { body: b, .. } => block_contains_widgets(b),
         _ => false,
     }
@@ -2858,7 +2939,9 @@ fn extract_first_image_literal(block: &Block) -> Option<String> {
     for stmt in &block.statements {
         match stmt {
             Stmt::Expr(e) | Stmt::Return { value: Some(e), .. } => {
-                if let ExprKind::If { then_block, else_block, .. } = &e.kind {
+                if let ExprKind::If { then_block, else_block, .. }
+                | ExprKind::IfLet { then_block, else_block, .. } = &e.kind
+                {
                     if let Some(found) = extract_first_image_literal(then_block) {
                         return Some(found);
                     }
@@ -3177,6 +3260,15 @@ pub fn collect_ui_image_texture_ids(source: &str) -> Vec<String> {
                 visit_expr(condition, ids);
                 visit_block(body, ids);
             }
+            Stmt::WhileLet { clauses, body, .. } => {
+                for clause in clauses {
+                    match clause {
+                        hiraku_script::IfLetClause::Let { value, .. }
+                        | hiraku_script::IfLetClause::Condition(value) => visit_expr(value, ids),
+                    }
+                }
+                visit_block(body, ids);
+            }
             _ => {}
         }
     }
@@ -3217,9 +3309,28 @@ pub fn collect_ui_image_texture_ids(source: &str) -> Vec<String> {
                     visit_block(eb, ids);
                 }
             }
+            ExprKind::IfLet {
+                clauses,
+                then_block,
+                else_block,
+            } => {
+                for clause in clauses {
+                    match clause {
+                        hiraku_script::IfLetClause::Let { value, .. }
+                        | hiraku_script::IfLetClause::Condition(value) => visit_expr(value, ids),
+                    }
+                }
+                visit_block(then_block, ids);
+                if let Some(eb) = else_block {
+                    visit_block(eb, ids);
+                }
+            }
             ExprKind::When { value, arms } => {
                 visit_expr(value, ids);
                 for arm in arms {
+                    if let Some(guard) = &arm.guard {
+                        visit_expr(guard, ids);
+                    }
                     visit_block(&arm.body, ids);
                 }
             }
@@ -3334,6 +3445,14 @@ fn stmt_references_any_ident(stmt: &Stmt, names: &[&str]) -> bool {
         Stmt::While { condition, body, .. } => {
             expr_references_any_ident(condition, names) || block_references_any_ident(body, names)
         }
+        Stmt::WhileLet { clauses, body, .. } => {
+            clauses.iter().any(|clause| match clause {
+                hiraku_script::IfLetClause::Let { value, .. }
+                | hiraku_script::IfLetClause::Condition(value) => {
+                    expr_references_any_ident(value, names)
+                }
+            }) || block_references_any_ident(body, names)
+        }
         Stmt::Function { body, .. } => block_references_any_ident(body, names),
         _ => false,
     }
@@ -3377,11 +3496,29 @@ fn expr_references_any_ident(expr: &Expr, names: &[&str]) -> bool {
                     .as_ref()
                     .is_some_and(|b| block_references_any_ident(b, names))
         }
+        ExprKind::IfLet {
+            clauses,
+            then_block,
+            else_block,
+        } => {
+            clauses.iter().any(|clause| match clause {
+                hiraku_script::IfLetClause::Let { value, .. }
+                | hiraku_script::IfLetClause::Condition(value) => {
+                    expr_references_any_ident(value, names)
+                }
+            }) || block_references_any_ident(then_block, names)
+                || else_block
+                    .as_ref()
+                    .is_some_and(|b| block_references_any_ident(b, names))
+        }
         ExprKind::When { value, arms } => {
             expr_references_any_ident(value, names)
-                || arms
-                    .iter()
-                    .any(|a| block_references_any_ident(&a.body, names))
+                || arms.iter().any(|a| {
+                    a.guard
+                        .as_ref()
+                        .is_some_and(|g| expr_references_any_ident(g, names))
+                        || block_references_any_ident(&a.body, names)
+                })
         }
         ExprKind::Call {
             callee,

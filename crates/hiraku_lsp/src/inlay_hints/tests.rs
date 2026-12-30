@@ -841,3 +841,95 @@ fn r2_p2_05_and_06_exact_first_context_unification_and_parenthesized_callable_un
         "expected parenthesized callable arm in union hint, got: {type_hints:?}"
     );
 }
+
+#[test]
+fn nested_when_patterns_if_let_while_let_and_null_smart_cast_inlay_hints() {
+    let src = concat!(
+        "enum Leaf { val(Int), empty }\n",
+        "enum Tree { pair((Leaf, String?)) }\n",
+        "fn nextItem() -> String? { null }\n",
+        "fn demo(nested: Optional<Int?>, pair: (String?, Int?), tree: Tree, opt: Int?, flag: Bool) -> Int {\n",
+        "    let _a = when nested {\n",
+        "        .some(.some(t)) -> t\n",
+        "        .some(.none) -> 0\n",
+        "        .none -> -1\n",
+        "    }\n",
+        "    let _b = when pair {\n",
+        "        (.some(first), .none) -> first\n",
+        "        else -> \"\"\n",
+        "    }\n",
+        "    let _c = when tree {\n",
+        "        .pair((.val(leafNum), .some(label))) -> {\n",
+        "            let _ = label\n",
+        "            leafNum\n",
+        "        }\n",
+        "        else -> 0\n",
+        "    }\n",
+        "    let _d = when nested {\n",
+        "        .some(inner) if inner != null -> {\n",
+        "            let narrowedInner = inner\n",
+        "            narrowedInner\n",
+        "        }\n",
+        "        else -> 0\n",
+        "    }\n",
+        "    let _e = when opt {\n",
+        "        null if flag -> 0\n",
+        "        else -> {\n",
+        "            let stillOpt = opt\n",
+        "            stillOpt ?: 0\n",
+        "        }\n",
+        "    }\n",
+        "    let _f = when opt {\n",
+        "        null -> 0\n",
+        "        else -> {\n",
+        "            let nonNullElse = opt\n",
+        "            nonNullElse\n",
+        "        }\n",
+        "    }\n",
+        "    if let .some(ifInner) = nested, ifInner != null, let .some(ifNum) = opt {\n",
+        "        let sum = ifInner + ifNum\n",
+        "    }\n",
+        "    while let .some(item) = nextItem() {\n",
+        "        let copy = item\n",
+        "    }\n",
+        "    if let .none = opt { return 0 }\n",
+        "    let afterGuard = opt\n",
+        "    afterGuard\n",
+        "}\n",
+    );
+    let hints = hints_for(src);
+    let type_hints: Vec<(String, String)> = hints
+        .iter()
+        .filter(|h| h.kind == InlayHintKind::Type)
+        .map(|h| {
+            let ident = src[..h.offset]
+                .rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .next()
+                .unwrap()
+                .to_string();
+            (ident, h.label.clone())
+        })
+        .collect();
+
+    for expected in [
+        ("t", ": Int"),
+        ("first", ": String"),
+        ("leafNum", ": Int"),
+        ("label", ": String"),
+        ("inner", ": Int?"),
+        ("narrowedInner", ": Int"),
+        ("stillOpt", ": Int?"),
+        ("nonNullElse", ": Int"),
+        ("ifInner", ": Int?"),
+        ("ifNum", ": Int"),
+        ("sum", ": Int"),
+        ("item", ": String"),
+        ("copy", ": String"),
+        ("afterGuard", ": Int"),
+    ] {
+        assert!(
+            type_hints.contains(&(expected.0.into(), expected.1.into())),
+            "missing expected inlay hint {expected:?} in {type_hints:?}"
+        );
+    }
+}

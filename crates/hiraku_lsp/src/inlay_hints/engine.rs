@@ -3,8 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use hiraku_script::{
-    Argument, BinaryOp, Block, BoundCall, CastMode, Expr, ExprKind, FunctionParameter, NumberUnit,
-    Stmt, TypeExpr, WhenArm, WhenPattern,
+    Argument, BinaryOp, Block, BoundCall, CastMode, Expr, ExprKind, FunctionParameter, IfLetClause,
+    NumberUnit, Pattern, Stmt, TypeExpr, WhenPattern,
     ast::TuplePattern,
     bind_call_shape,
     cst::{SyntaxToken, SyntaxTree},
@@ -424,25 +424,49 @@ impl<'a> HintEngine<'a> {
                     self.walk_statements(&body.statements, &mut body_env, None);
                     last_ty = InferredType::Unit;
                 }
+                Stmt::WhileLet { clauses, body, .. } => {
+                    self.invalidate_assigned_in_block(body, env);
+                    let mut body_env = env.clone();
+                    self.walk_if_let_clauses(clauses, &mut body_env);
+                    self.walk_statements(&body.statements, &mut body_env, None);
+                    last_ty = InferredType::Unit;
+                }
                 Stmt::Expr(expr) => {
                     let exp = if is_tail { tail_expected } else { None };
                     last_ty = self.infer_expr(expr, exp, env);
 
-                    // Flow-sensitive early-exit guard narrowing (`if x == null { return }`):
-                    if let ExprKind::If {
-                        condition,
-                        then_block,
-                        else_block,
-                    } = &expr.kind
-                    {
-                        let (pos_refs, neg_refs) = self.condition_refinements(condition, env);
-                        let then_exits = block_always_exits(then_block);
-                        let else_exits = else_block.as_ref().is_some_and(block_always_exits);
-                        if then_exits && !else_exits {
-                            Self::apply_refinements(env, &neg_refs);
-                        } else if else_exits && !then_exits {
-                            Self::apply_refinements(env, &pos_refs);
+                    // Flow-sensitive early-exit guard narrowing (`if x == null { return }`,
+                    // `if let .none = x { return }`):
+                    match &expr.kind {
+                        ExprKind::If {
+                            condition,
+                            then_block,
+                            else_block,
+                        } => {
+                            let (pos_refs, neg_refs) = self.condition_refinements(condition, env);
+                            let then_exits = block_always_exits(then_block);
+                            let else_exits = else_block.as_ref().is_some_and(block_always_exits);
+                            if then_exits && !else_exits {
+                                Self::apply_refinements(env, &neg_refs);
+                            } else if else_exits && !then_exits {
+                                Self::apply_refinements(env, &pos_refs);
+                            }
                         }
+                        ExprKind::IfLet {
+                            clauses,
+                            then_block,
+                            else_block,
+                        } => {
+                            let (pos_refs, neg_refs) = self.if_let_null_refinements(clauses);
+                            let then_exits = block_always_exits(then_block);
+                            let else_exits = else_block.as_ref().is_some_and(block_always_exits);
+                            if then_exits && !else_exits {
+                                Self::apply_refinements(env, &neg_refs);
+                            } else if else_exits && !then_exits {
+                                Self::apply_refinements(env, &pos_refs);
+                            }
+                        }
+                        _ => {}
                     }
                 }
                 Stmt::Struct { ty, .. } => {
@@ -781,6 +805,29 @@ impl<'a> HintEngine<'a> {
                     merge_two_types(&then_ty, &else_ty)
                 }
             }
+            ExprKind::IfLet {
+                clauses,
+                then_block,
+                else_block,
+            } => {
+                let mut then_env = env.clone();
+                self.walk_if_let_clauses(clauses, &mut then_env);
+                let then_ty = self.infer_block(then_block, expected, &mut then_env);
+
+                let Some(else_blk) = else_block else {
+                    return InferredType::Unit;
+                };
+                let (_, neg_refs) = self.if_let_null_refinements(clauses);
+                let mut else_env = env.clone();
+                Self::apply_refinements(&mut else_env, &neg_refs);
+                let else_ty = self.infer_block(else_blk, expected, &mut else_env);
+
+                if matches!(then_ty, InferredType::Unit) || matches!(else_ty, InferredType::Unit) {
+                    InferredType::Unit
+                } else {
+                    merge_two_types(&then_ty, &else_ty)
+                }
+            }
             ExprKind::When { value, arms } => {
                 let subj_ty = self.infer_expr(value, None, env);
                 let subj_var = match &value.kind {
@@ -792,6 +839,7 @@ impl<'a> HintEngine<'a> {
 
                 for arm in arms {
                     let mut arm_env = env.clone();
+                    let unguarded = arm.guard.is_none();
                     match &arm.pattern {
                         WhenPattern::Is { ty } => {
                             let target_ty = from_type_expr(
@@ -803,39 +851,54 @@ impl<'a> HintEngine<'a> {
                             if let Some(var) = subj_var {
                                 Self::apply_narrowing(&mut arm_env, var, &Narrowing::Is(target_ty.clone()));
                             }
-                            remaining_ty = subtract_narrowed_type(&remaining_ty, &target_ty);
+                            if unguarded {
+                                remaining_ty = subtract_narrowed_type(&remaining_ty, &target_ty);
+                            }
                         }
                         WhenPattern::Null => {
                             if let Some(var) = subj_var {
                                 Self::apply_narrowing(&mut arm_env, var, &Narrowing::IsNull);
                             }
-                            remaining_ty = remaining_ty.unwrap_non_null();
+                            if unguarded {
+                                remaining_ty = remaining_ty.unwrap_non_null();
+                            }
                         }
                         WhenPattern::Variant {
                             name: vname,
-                            bindings,
+                            payload,
                         } => {
-                            if !bindings.is_empty() {
+                            if !payload.is_empty() {
                                 let payload_types =
                                     self.resolve_variant_payload_types(&subj_ty, vname);
-                                let binding_spans = self.find_when_variant_binding_spans(arm);
-                                for (idx, b_name) in bindings.iter().enumerate() {
+                                for (idx, pat) in payload.iter().enumerate() {
                                     let pty = payload_types
                                         .get(idx)
                                         .cloned()
                                         .unwrap_or(InferredType::Unknown);
-                                    arm_env.insert(b_name.clone(), pty.clone(), false);
-                                    if b_name != "_"
-                                        && let Some(&b_span) = binding_spans.get(idx)
-                                    {
-                                        self.emit_type_hint(b_span.end, &pty, false, None);
-                                    }
+                                    self.bind_pattern(pat, &pty, true, &mut arm_env);
                                 }
                             }
-                            if vname == "none" {
+                            if unguarded && vname == "none" && payload.is_empty() {
                                 remaining_ty = remaining_ty.unwrap_non_null();
                             }
                         }
+                        WhenPattern::Tuple { elements } => match &subj_ty {
+                            InferredType::Tuple(elem_tys) if elem_tys.len() == elements.len() => {
+                                for (sub_pat, elem_ty) in elements.iter().zip(elem_tys) {
+                                    self.bind_pattern(sub_pat, elem_ty, true, &mut arm_env);
+                                }
+                            }
+                            _ => {
+                                for sub_pat in elements {
+                                    self.bind_pattern(
+                                        sub_pat,
+                                        &InferredType::Unknown,
+                                        true,
+                                        &mut arm_env,
+                                    );
+                                }
+                            }
+                        },
                         WhenPattern::Else => {
                             if let Some(var) = subj_var
                                 && remaining_ty != subj_ty
@@ -848,6 +911,12 @@ impl<'a> HintEngine<'a> {
                                 );
                             }
                         }
+                    }
+
+                    if let Some(guard) = &arm.guard {
+                        let (guard_pos, _) = self.condition_refinements(guard, &arm_env);
+                        self.infer_condition_expr(guard, &mut arm_env);
+                        Self::apply_refinements(&mut arm_env, &guard_pos);
                     }
 
                     let arm_ty = self.infer_block(&arm.body, expected, &mut arm_env);
@@ -2047,24 +2116,116 @@ impl<'a> HintEngine<'a> {
         None
     }
 
-    fn find_when_variant_binding_spans(&self, arm: &WhenArm) -> Vec<Span> {
-        let start_idx = self
-            .non_trivia
-            .partition_point(|t| t.span.start < arm.span.start);
-        let mut in_parens = false;
-        let mut out = Vec::new();
-        for tok in &self.non_trivia[start_idx..] {
-            if tok.span.start >= arm.body.span.start {
-                break;
+    fn bind_pattern(
+        &mut self,
+        pattern: &Pattern,
+        ty: &InferredType,
+        emit_hints: bool,
+        env: &mut TypeEnv,
+    ) {
+        match pattern {
+            Pattern::Binding { name, span, .. } => {
+                env.insert(name.clone(), ty.clone(), false);
+                if emit_hints && name != "_" && name != "<error>" {
+                    self.emit_type_hint(span.end, ty, false, None);
+                }
             }
-            match tok.kind {
-                TokenKind::OpenParen => in_parens = true,
-                TokenKind::CloseParen => break,
-                TokenKind::Ident if in_parens => out.push(tok.span),
-                _ => {}
+            Pattern::Wildcard(_)
+            | Pattern::Null(_)
+            | Pattern::Unit(_)
+            | Pattern::Bool(_, _)
+            | Pattern::Int(_, _)
+            | Pattern::String(_, _) => {}
+            Pattern::Tuple { elements, .. } => match ty {
+                InferredType::Tuple(elem_tys) if elem_tys.len() == elements.len() => {
+                    for (sub_pat, elem_ty) in elements.iter().zip(elem_tys) {
+                        self.bind_pattern(sub_pat, elem_ty, emit_hints, env);
+                    }
+                }
+                _ => {
+                    for sub_pat in elements {
+                        self.bind_pattern(sub_pat, &InferredType::Unknown, emit_hints, env);
+                    }
+                }
+            },
+            Pattern::Variant { name, payload, .. } => {
+                let payload_types = self.resolve_variant_payload_types(ty, name);
+                for (idx, sub_pat) in payload.iter().enumerate() {
+                    let pty = payload_types
+                        .get(idx)
+                        .cloned()
+                        .unwrap_or(InferredType::Unknown);
+                    self.bind_pattern(sub_pat, &pty, emit_hints, env);
+                }
             }
         }
-        out
+    }
+
+    fn walk_if_let_clauses(&mut self, clauses: &[IfLetClause], env: &mut TypeEnv) {
+        for clause in clauses {
+            match clause {
+                IfLetClause::Let { pattern, value, .. } => {
+                    let val_ty = self.infer_expr(value, None, env);
+                    self.bind_pattern(pattern, &val_ty, true, env);
+                    if let ExprKind::Ident(var) = &value.kind {
+                        if matches!(pattern, Pattern::Null(_))
+                            || matches!(
+                                pattern,
+                                Pattern::Variant { name, payload, .. }
+                                    if name == "none" && payload.is_empty()
+                            )
+                        {
+                            Self::apply_narrowing(env, var, &Narrowing::IsNull);
+                        } else if matches!(
+                            pattern,
+                            Pattern::Variant { name, payload, .. }
+                                if name == "some" && payload.len() == 1
+                        ) {
+                            Self::apply_narrowing(env, var, &Narrowing::NonNull);
+                        }
+                    }
+                }
+                IfLetClause::Condition(cond) => {
+                    let (pos_refs, _) = self.condition_refinements(cond, env);
+                    self.infer_condition_expr(cond, env);
+                    Self::apply_refinements(env, &pos_refs);
+                }
+            }
+        }
+    }
+
+    fn if_let_null_refinements(&self, clauses: &[IfLetClause]) -> (Refinements, Refinements) {
+        if clauses.len() != 1 {
+            return (Vec::new(), Vec::new());
+        }
+        let IfLetClause::Let { pattern, value, .. } = &clauses[0] else {
+            return (Vec::new(), Vec::new());
+        };
+        let ExprKind::Ident(var) = &value.kind else {
+            return (Vec::new(), Vec::new());
+        };
+        if matches!(pattern, Pattern::Null(_))
+            || matches!(
+                pattern,
+                Pattern::Variant { name, payload, .. } if name == "none" && payload.is_empty()
+            )
+        {
+            (
+                vec![(var.clone(), Narrowing::IsNull)],
+                vec![(var.clone(), Narrowing::NonNull)],
+            )
+        } else if matches!(
+            pattern,
+            Pattern::Variant { name, payload, .. }
+                if name == "some" && payload.len() == 1 && !payload[0].is_refutable()
+        ) {
+            (
+                vec![(var.clone(), Narrowing::NonNull)],
+                vec![(var.clone(), Narrowing::IsNull)],
+            )
+        } else {
+            (Vec::new(), Vec::new())
+        }
     }
 
     fn condition_refinements(&self, cond: &Expr, env: &TypeEnv) -> (Refinements, Refinements) {

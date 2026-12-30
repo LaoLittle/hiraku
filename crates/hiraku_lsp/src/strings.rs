@@ -892,6 +892,30 @@ impl TemplateCollector<'_> {
                     self.expr(condition, &Value, return_position);
                     self.statements(&body.statements, &Statement, return_position);
                 }
+                Stmt::WhileLet { clauses, body, .. } => {
+                    let prev = self.with_context_shadowed;
+                    for clause in clauses {
+                        match clause {
+                            hiraku_script::IfLetClause::Let { pattern, value, .. } => {
+                                self.expr(value, &Value, return_position);
+                                let mut binds_with_context = false;
+                                pattern.for_each_binding(|name, _, _| {
+                                    if name == "withContext" {
+                                        binds_with_context = true;
+                                    }
+                                });
+                                if binds_with_context {
+                                    self.with_context_shadowed = true;
+                                }
+                            }
+                            hiraku_script::IfLetClause::Condition(cond) => {
+                                self.expr(cond, &Value, return_position);
+                            }
+                        }
+                    }
+                    self.statements(&body.statements, &Statement, return_position);
+                    self.with_context_shadowed = prev;
+                }
                 Stmt::Function {
                     context_parameters,
                     parameters,
@@ -954,6 +978,37 @@ impl TemplateCollector<'_> {
             } => {
                 self.expr(condition, &Value, return_position);
                 self.statements(&then_block.statements, position, return_position);
+                if let Some(block) = else_block {
+                    self.statements(&block.statements, position, return_position);
+                }
+            }
+            ExprKind::IfLet {
+                clauses,
+                then_block,
+                else_block,
+            } => {
+                let prev = self.with_context_shadowed;
+                for clause in clauses {
+                    match clause {
+                        hiraku_script::IfLetClause::Let { pattern, value, .. } => {
+                            self.expr(value, &Value, return_position);
+                            let mut binds_with_context = false;
+                            pattern.for_each_binding(|name, _, _| {
+                                if name == "withContext" {
+                                    binds_with_context = true;
+                                }
+                            });
+                            if binds_with_context {
+                                self.with_context_shadowed = true;
+                            }
+                        }
+                        hiraku_script::IfLetClause::Condition(cond) => {
+                            self.expr(cond, &Value, return_position);
+                        }
+                    }
+                }
+                self.statements(&then_block.statements, position, return_position);
+                self.with_context_shadowed = prev;
                 if let Some(block) = else_block {
                     self.statements(&block.statements, position, return_position);
                 }
@@ -1058,7 +1113,21 @@ impl TemplateCollector<'_> {
             ExprKind::When { value, arms } => {
                 self.expr(value, &Value, return_position);
                 for arm in arms {
+                    let prev = self.with_context_shadowed;
+                    let mut binds_with_context = false;
+                    arm.for_each_binding(|name, _, _| {
+                        if name == "withContext" {
+                            binds_with_context = true;
+                        }
+                    });
+                    if binds_with_context {
+                        self.with_context_shadowed = true;
+                    }
+                    if let Some(guard) = &arm.guard {
+                        self.expr(guard, &Value, return_position);
+                    }
                     self.statements(&arm.body.statements, position, return_position);
+                    self.with_context_shadowed = prev;
                 }
             }
             _ => {}

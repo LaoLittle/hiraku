@@ -124,8 +124,8 @@ pub mod vm;
 
 pub use ast::{
     Argument, Attribute, AutoOp, BinaryOp, Block, CastMode, EnvReference, Expr, ExprKind,
-    FunctionParameter, MapField, ModuleDeclaration, NumberUnit, Program, Stmt, SyntaxWarning,
-    TypeExpr, TypeExprKind, TypeField, WhenArm, WhenPattern,
+    FunctionParameter, IfLetClause, MapField, ModuleDeclaration, NumberUnit, Pattern, Program,
+    Stmt, SyntaxWarning, TuplePattern, TypeExpr, TypeExprKind, TypeField, WhenArm, WhenPattern,
 };
 pub use attributes::{
     AttributeClass, AttributeSpec, AttributeTarget, AttributeTargets, BuiltinAttributeRegistry,

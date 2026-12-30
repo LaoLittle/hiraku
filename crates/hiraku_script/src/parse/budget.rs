@@ -126,14 +126,20 @@ pub(super) fn is_member_continuation(tokens: &[super::Token], next: usize) -> bo
     // postfix continuation of the preceding arm's expression.
     let mut cursor = next + 2;
     if matches!(tokens.get(cursor).map(|token| &token.kind), Some(T::LParen)) {
+        let mut depth = 1usize;
         cursor += 1;
-        while !matches!(
-            tokens.get(cursor).map(|token| &token.kind),
-            None | Some(T::RParen | T::Eof)
-        ) {
+        while depth > 0 {
+            match tokens.get(cursor).map(|token| &token.kind) {
+                Some(T::LParen) => depth += 1,
+                Some(T::RParen) => depth -= 1,
+                None | Some(T::Eof) => break,
+                _ => {}
+            }
             cursor += 1;
         }
-        cursor += 1;
+    }
+    if matches!(tokens.get(cursor).map(|token| &token.kind), Some(T::Ident(name)) if name == "if") {
+        return false;
     }
     !(matches!(tokens.get(cursor).map(|token| &token.kind), Some(T::Minus))
         && matches!(tokens.get(cursor + 1).map(|token| &token.kind), Some(T::Gt)))

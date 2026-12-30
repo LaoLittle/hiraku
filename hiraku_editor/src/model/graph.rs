@@ -1591,6 +1591,88 @@ impl<'a> ScriptCfgBuilder<'a> {
                 continue;
             }
 
+            if let Stmt::WhileLet {
+                clauses,
+                body,
+                span,
+            } = &stmts[idx]
+            {
+                let start_line = self.lines.line_at(span.start);
+                let end_line = self.lines.line_at(span.end.saturating_sub(1).max(span.start));
+                let clauses_str = clauses
+                    .first()
+                    .zip(clauses.last())
+                    .map(|(first, last)| {
+                        slice_trimmed(self.source, first.span().start..last.span().end)
+                    })
+                    .unwrap_or_else(|| "pattern".to_string());
+                self.loop_counter += 1;
+                let loop_id = self.loop_counter;
+                let current_depth = self.loop_depth;
+                let start_node_count = self.nodes.len();
+                let loop_node = self.add_block(
+                    format!("Loop #{loop_id}"),
+                    format!("L{start_line}–L{end_line}"),
+                    BasicBlockKind::Loop,
+                    start_line,
+                    end_line,
+                    body.statements.len(),
+                    vec![format!("while {}", truncate_cfg_text(&clauses_str, 32))],
+                );
+                self.connect_all(incoming, loop_node);
+
+                let body_entry = PendingExit {
+                    from_node: loop_node,
+                    label: "body".to_string(),
+                    condition: Some(truncate_cfg_text(&clauses_str, 28)),
+                    conditional: true,
+                    is_call: false,
+                };
+                self.loop_frames.push(CfgLoopFrame {
+                    loop_node,
+                    break_exits: Vec::new(),
+                });
+                if !body.statements.is_empty() {
+                    self.loop_depth += 1;
+                    let body_exits = self.build_stmts(&body.statements, vec![body_entry]);
+                    self.loop_depth = self.loop_depth.saturating_sub(1);
+                    for mut back in body_exits {
+                        back.label = "repeat".to_string();
+                        back.conditional = true;
+                        back.is_call = true;
+                        self.connect_exit(back, loop_node);
+                    }
+                }
+                let break_exits = self
+                    .loop_frames
+                    .pop()
+                    .map(|frame| frame.break_exits)
+                    .unwrap_or_default();
+                let member_node_ids: Vec<String> = self.nodes[start_node_count..]
+                    .iter()
+                    .map(|n| n.id.clone())
+                    .collect();
+                self.groups.push(GraphGroupFrame {
+                    id: format!("loop_frame:{loop_id}"),
+                    title: format!("while {}", truncate_cfg_text(&clauses_str, 34)),
+                    kind: GraphGroupKind::Loop,
+                    depth: current_depth,
+                    member_node_ids,
+                });
+
+                let mut after_loop = vec![PendingExit {
+                    from_node: loop_node,
+                    label: "exit loop".to_string(),
+                    condition: None,
+                    conditional: true,
+                    is_call: false,
+                }];
+                after_loop.extend(break_exits);
+                incoming = after_loop;
+                idx += 1;
+                continue;
+            }
+
             // 2. Accumulate a maximal linear Sequence block until the next control-flow split or terminator.
             #[derive(Clone, Copy, PartialEq, Eq)]
             enum SeqTermination {
@@ -1609,7 +1691,7 @@ impl<'a> ScriptCfgBuilder<'a> {
             while idx < stmts.len() {
                 let s = &stmts[idx];
                 if extract_choice_stmt(s).is_some()
-                    || matches!(s, Stmt::While { .. })
+                    || matches!(s, Stmt::While { .. } | Stmt::WhileLet { .. })
                     || split_if(s, self.expand_all_ifs).is_some()
                 {
                     break;
@@ -1887,13 +1969,16 @@ fn is_micro_stmts(stmts: &[Stmt], count: &mut usize) -> bool {
         }
         match s {
             Stmt::While { .. }
+            | Stmt::WhileLet { .. }
             | Stmt::Return { .. }
             | Stmt::Break { .. }
             | Stmt::Continue { .. }
             | Stmt::Function { .. } => return false,
             _ => {
                 if let Some(expr) = stmt_value(s) {
-                    if let ExprKind::If { then_block, else_block, .. } = &expr.kind {
+                    if let ExprKind::If { then_block, else_block, .. }
+                    | ExprKind::IfLet { then_block, else_block, .. } = &expr.kind
+                    {
                         if !is_micro_stmts(&then_block.statements, count)
                             || else_block.as_ref().is_some_and(|eb| !is_micro_stmts(&eb.statements, count))
                         {
@@ -2201,6 +2286,22 @@ fn analyze_stmt_outcome(
                 can_break: false,
             })
         }
+        Stmt::WhileLet { clauses, body, .. } => {
+            let mut cond_out = BlockOutcome::NORMAL;
+            for clause in clauses {
+                let expr = match clause {
+                    hiraku_script::IfLetClause::Let { value, .. }
+                    | hiraku_script::IfLetClause::Condition(value) => value,
+                };
+                cond_out = cond_out.then(analyze_expr_outcome(script_path, expr, may_return));
+            }
+            let body_out = analyze_stmts_outcome(script_path, &body.statements, may_return);
+            cond_out.then(BlockOutcome {
+                can_fallthrough: true,
+                can_return: body_out.can_return,
+                can_break: false,
+            })
+        }
         Stmt::Assign { target, .. } => analyze_expr_outcome(script_path, target, may_return).then(value),
         _ => value,
     }
@@ -2259,9 +2360,29 @@ fn analyze_expr_outcome(
             });
             outcome(condition).then(truthy.union(falsy))
         }
+        ExprKind::IfLet { clauses, then_block, else_block } => {
+            let mut cond_out = BlockOutcome::NORMAL;
+            for clause in clauses {
+                let expr = match clause {
+                    hiraku_script::IfLetClause::Let { value, .. }
+                    | hiraku_script::IfLetClause::Condition(value) => value,
+                };
+                cond_out = cond_out.then(outcome(expr));
+            }
+            let truthy = analyze_stmts_outcome(script_path, &then_block.statements, may_return);
+            let falsy = else_block.as_ref().map_or(BlockOutcome::NORMAL, |block| {
+                analyze_stmts_outcome(script_path, &block.statements, may_return)
+            });
+            cond_out.then(truthy.union(falsy))
+        }
         ExprKind::When { value, arms } => {
             let alternatives = arms.iter().map(|arm| {
-                analyze_stmts_outcome(script_path, &arm.body.statements, may_return)
+                let body = analyze_stmts_outcome(script_path, &arm.body.statements, may_return);
+                if let Some(guard) = &arm.guard {
+                    outcome(guard).then(body)
+                } else {
+                    body
+                }
             }).reduce(BlockOutcome::union).unwrap_or(BlockOutcome::NORMAL);
             outcome(value).then(alternatives)
         }
@@ -2635,6 +2756,31 @@ fn walk_stmt_links(
                 conditions.pop();
             }
         }
+        Stmt::WhileLet { clauses, body, .. } => {
+            for clause in clauses {
+                let expr = match clause {
+                    hiraku_script::IfLetClause::Let { value, .. }
+                    | hiraku_script::IfLetClause::Condition(value) => value,
+                };
+                walk_expr_links(script_path, source, expr, may_return, conditions, out);
+            }
+            let clauses_text = clauses
+                .first()
+                .zip(clauses.last())
+                .and_then(|(first, last)| source.get(first.span().start..last.span().end))
+                .unwrap_or("pattern")
+                .trim();
+            conditions.push(format!("while {clauses_text}"));
+            walk_stmts_links(
+                script_path,
+                source,
+                &body.statements,
+                may_return,
+                conditions,
+                out,
+            );
+            conditions.pop();
+        }
         Stmt::Function { body, .. } => {
             walk_stmts_links(
                 script_path,
@@ -2885,7 +3031,74 @@ fn walk_expr_links(
             conditions.pop();
             if let Some(eb) = else_block {
                 // Flatten `else { if ... }` chains so labels read `if cond` instead of `else & if cond`.
-                if matches!(eb.statements.as_slice(), [Stmt::Expr(Expr { kind: ExprKind::If { .. }, .. })]) {
+                if matches!(
+                    eb.statements.as_slice(),
+                    [Stmt::Expr(Expr {
+                        kind: ExprKind::If { .. } | ExprKind::IfLet { .. },
+                        ..
+                    })]
+                ) {
+                    walk_stmt_links(
+                        script_path,
+                        source,
+                        &eb.statements[0],
+                        may_return,
+                        conditions,
+                        out,
+                    );
+                } else {
+                    conditions.push("else".to_string());
+                    walk_stmts_links(
+                        script_path,
+                        source,
+                        &eb.statements,
+                        may_return,
+                        conditions,
+                        out,
+                    );
+                    conditions.pop();
+                }
+            }
+        }
+        ExprKind::IfLet {
+            clauses,
+            then_block,
+            else_block,
+        } => {
+            for clause in clauses {
+                let expr = match clause {
+                    hiraku_script::IfLetClause::Let { value, .. }
+                    | hiraku_script::IfLetClause::Condition(value) => value,
+                };
+                walk_expr_links(script_path, source, expr, may_return, conditions, out);
+                if !analyze_expr_outcome(script_path, expr, may_return).can_fallthrough {
+                    return;
+                }
+            }
+            let clauses_text = clauses
+                .first()
+                .zip(clauses.last())
+                .and_then(|(first, last)| source.get(first.span().start..last.span().end))
+                .unwrap_or("pattern")
+                .trim();
+            conditions.push(format!("if {clauses_text}"));
+            walk_stmts_links(
+                script_path,
+                source,
+                &then_block.statements,
+                may_return,
+                conditions,
+                out,
+            );
+            conditions.pop();
+            if let Some(eb) = else_block {
+                if matches!(
+                    eb.statements.as_slice(),
+                    [Stmt::Expr(Expr {
+                        kind: ExprKind::If { .. } | ExprKind::IfLet { .. },
+                        ..
+                    })]
+                ) {
                     walk_stmt_links(
                         script_path,
                         source,
@@ -2911,7 +3124,19 @@ fn walk_expr_links(
         ExprKind::When { value, arms } => {
             walk_expr_links(script_path, source, value, may_return, conditions, out);
             for arm in arms {
-                conditions.push(format!("when {}", arm.variant));
+                if let Some(guard) = &arm.guard {
+                    walk_expr_links(script_path, source, guard, may_return, conditions, out);
+                }
+                let arm_label = match &arm.pattern {
+                    hiraku_script::WhenPattern::Variant { name, .. } => format!(".{name}"),
+                    hiraku_script::WhenPattern::Tuple { .. } => "(...)".to_string(),
+                    hiraku_script::WhenPattern::Is { ty } => {
+                        format!("is {}", slice_trimmed(source, ty.span.range()))
+                    }
+                    hiraku_script::WhenPattern::Null => "null".to_string(),
+                    hiraku_script::WhenPattern::Else => "else".to_string(),
+                };
+                conditions.push(format!("when {arm_label}"));
                 walk_stmts_links(
                     script_path,
                     source,

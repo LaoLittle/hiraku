@@ -2616,6 +2616,7 @@ fn initialization_orders(
                             | crate::Stmt::Assign { .. }
                             | crate::Stmt::Expr(_)
                             | crate::Stmt::While { .. }
+                            | crate::Stmt::WhileLet { .. }
                             | crate::Stmt::Return { .. }
                     )
                 }) {

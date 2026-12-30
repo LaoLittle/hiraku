@@ -586,6 +586,22 @@ impl Walker<'_> {
                 self.expr(condition, None, None);
                 self.block(body, &[]);
             }
+            Stmt::WhileLet { clauses, body, .. } => {
+                for clause in clauses {
+                    match clause {
+                        hiraku_script::IfLetClause::Let { pattern, value, .. } => {
+                            self.expr(value, None, None);
+                            pattern.for_each_binding(|name, mutable, span| {
+                                self.binding(name, mutable, None, span, Some(body.span));
+                            });
+                        }
+                        hiraku_script::IfLetClause::Condition(cond) => {
+                            self.expr(cond, None, None);
+                        }
+                    }
+                }
+                self.block(body, &[]);
+            }
             Stmt::Return { value: None, .. }
             | Stmt::Break { .. }
             | Stmt::Continue { .. }
@@ -653,11 +669,44 @@ impl Walker<'_> {
                     }
                 }
             }
+            E::IfLet {
+                clauses,
+                then_block,
+                else_block,
+            } => {
+                for clause in clauses {
+                    match clause {
+                        hiraku_script::IfLetClause::Let { pattern, value, .. } => {
+                            self.expr(value, None, None);
+                            pattern.for_each_binding(|name, mutable, span| {
+                                self.binding(name, mutable, None, span, Some(then_block.span));
+                            });
+                        }
+                        hiraku_script::IfLetClause::Condition(cond) => {
+                            self.expr(cond, None, None);
+                        }
+                    }
+                }
+                for branch in std::iter::once(then_block).chain(else_block) {
+                    for (index, stmt) in branch.statements.iter().enumerate() {
+                        if index + 1 == branch.statements.len()
+                            && let Stmt::Expr(tail) = stmt
+                        {
+                            self.expr(tail, expected, fallback);
+                        } else {
+                            self.statement(stmt, Some(branch.span));
+                        }
+                    }
+                }
+            }
             E::When { value, arms } => {
                 self.expr(value, None, None);
                 for arm in arms {
-                    for name in &arm.bindings {
-                        self.binding(name, false, None, arm.span, Some(arm.body.span));
+                    arm.for_each_binding(|name, mutable, span| {
+                        self.binding(name, mutable, None, span, Some(arm.body.span));
+                    });
+                    if let Some(guard) = &arm.guard {
+                        self.expr(guard, None, None);
                     }
                     self.block(&arm.body, &[]);
                 }

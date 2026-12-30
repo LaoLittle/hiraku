@@ -22,6 +22,8 @@ enum Node<'a> {
     Witness(&'a ProtocolWitness),
     LocatedText(&'a str, Span),
     TuplePattern(&'a TuplePattern),
+    Pattern(&'a Pattern),
+    IfLetClause(&'a IfLetClause),
 }
 
 struct Admission<'a> {
@@ -45,6 +47,8 @@ impl<'a> Admission<'a> {
             Node::Argument(value) => value.span,
             Node::LocatedText(_, span) => *span,
             Node::TuplePattern(pattern) => pattern.span(),
+            Node::Pattern(pattern) => pattern.span(),
+            Node::IfLetClause(clause) => clause.span(),
             Node::Statement(value) => crate::cst::statement_span(value),
             Node::Text(_) | Node::Bound(_) | Node::Witness(_) => Span { start: 0, end: 0 },
         };
@@ -240,6 +244,10 @@ impl<'a> Admission<'a> {
                         push!(Expression, condition);
                         push!(Block, body);
                     }
+                    Stmt::WhileLet { clauses, body, .. } => {
+                        many!(IfLetClause, clauses);
+                        push!(Block, body);
+                    }
                     Stmt::Break { .. } | Stmt::Continue { .. } => {}
                 },
                 Node::Expression(expression) => match &expression.kind {
@@ -249,6 +257,17 @@ impl<'a> Admission<'a> {
                         else_block,
                     } => {
                         push!(Expression, condition);
+                        push!(Block, then_block);
+                        if let Some(block) = else_block {
+                            push!(Block, block);
+                        }
+                    }
+                    ExprKind::IfLet {
+                        clauses,
+                        then_block,
+                        else_block,
+                    } => {
+                        many!(IfLetClause, clauses);
                         push!(Block, then_block);
                         if let Some(block) = else_block {
                             push!(Block, block);
@@ -396,10 +415,21 @@ impl<'a> Admission<'a> {
                     many!(Type, &value.fields);
                 }
                 Node::Arm(value) => {
-                    push!(Text, &value.variant);
-                    many!(Text, &value.bindings);
-                    if let WhenPattern::Is { ty } = &value.pattern {
-                        push!(Type, ty);
+                    match &value.pattern {
+                        WhenPattern::Variant { name, payload } => {
+                            push!(Text, name);
+                            many!(Pattern, payload);
+                        }
+                        WhenPattern::Tuple { elements } => {
+                            many!(Pattern, elements);
+                        }
+                        WhenPattern::Is { ty } => {
+                            push!(Type, ty);
+                        }
+                        WhenPattern::Null | WhenPattern::Else => {}
+                    }
+                    if let Some(guard) = &value.guard {
+                        push!(Expression, guard);
                     }
                     push!(Block, &value.body);
                 }
@@ -424,6 +454,27 @@ impl<'a> Admission<'a> {
                     TuplePattern::Ident { name, .. } => push!(Text, name),
                     TuplePattern::Wildcard(_) | TuplePattern::Unit(_) => {}
                     TuplePattern::Tuple { elements, .. } => many!(TuplePattern, elements),
+                },
+                Node::Pattern(pattern) => match pattern {
+                    Pattern::Binding { name, .. } => push!(Text, name),
+                    Pattern::String(text, _) => push!(Text, text),
+                    Pattern::Variant { name, payload, .. } => {
+                        push!(Text, name);
+                        many!(Pattern, payload);
+                    }
+                    Pattern::Tuple { elements, .. } => many!(Pattern, elements),
+                    Pattern::Wildcard(_)
+                    | Pattern::Null(_)
+                    | Pattern::Unit(_)
+                    | Pattern::Bool(_, _)
+                    | Pattern::Int(_, _) => {}
+                },
+                Node::IfLetClause(clause) => match clause {
+                    IfLetClause::Let { pattern, value, .. } => {
+                        push!(Pattern, pattern);
+                        push!(Expression, value);
+                    }
+                    IfLetClause::Condition(expr) => push!(Expression, expr),
                 },
                 Node::Text(_) | Node::LocatedText(_, _) => {
                     unreachable!("text is charged at admission")
