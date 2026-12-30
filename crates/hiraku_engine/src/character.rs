@@ -389,23 +389,26 @@ impl CharacterDefinition {
             _ => {}
         }
 
-        let mut selected = BTreeMap::<SelectionKey, Vec<String>>::new();
-        let basis = if self.basis.is_empty() {
-            self.default_expression.iter().cloned().collect::<Vec<_>>()
+        let mut selected = BTreeMap::<SelectionKey<'_>, Vec<&str>>::new();
+        let basis: &[String] = if !self.basis.is_empty() {
+            &self.basis
+        } else if let Some(default_expr) = &self.default_expression {
+            std::slice::from_ref(default_expr)
         } else {
-            self.basis.clone()
+            &[]
         };
         if basis.is_empty() && expressions.is_empty() {
             return Ok(self.parts.clone());
         }
 
+        let mut resolving = Vec::new();
         for expression in basis.iter().chain(expressions) {
-            self.apply_expression(expression, &mut selected, &mut Vec::new())?;
+            self.apply_expression(expression.as_str(), &mut selected, &mut resolving)?;
         }
 
         let selected_ids = selected
             .into_iter()
-            .flat_map(|(slot, ids)| ids.into_iter().map(move |id| (slot.clone(), id)))
+            .flat_map(|(slot, ids)| ids.into_iter().map(move |id| (slot, id)))
             .collect::<Vec<_>>();
         Ok(self
             .parts
@@ -413,7 +416,7 @@ impl CharacterDefinition {
             .filter_map(|part| {
                 let slot = selected_ids
                     .iter()
-                    .find_map(|(slot, id)| (id == &part.id).then_some(slot))?;
+                    .find_map(|(slot, id)| (*id == part.id.as_str()).then_some(slot))?;
                 let mut part = part.clone();
                 if let SelectionKey::Slot(index) = slot {
                     part.slot = Some(*index);
@@ -423,13 +426,13 @@ impl CharacterDefinition {
             .collect())
     }
 
-    fn apply_expression(
-        &self,
-        name: &str,
-        selected: &mut BTreeMap<SelectionKey, Vec<String>>,
-        resolving: &mut Vec<String>,
+    fn apply_expression<'a>(
+        &'a self,
+        name: &'a str,
+        selected: &mut BTreeMap<SelectionKey<'a>, Vec<&'a str>>,
+        resolving: &mut Vec<&'a str>,
     ) -> Result<(), String> {
-        if resolving.iter().any(|expression| expression == name) {
+        if resolving.contains(&name) {
             return Err(format!(
                 "character `{}` has a circular expression reference at `{name}`",
                 self.name
@@ -440,8 +443,8 @@ impl CharacterDefinition {
                 let key = part
                     .slot
                     .map(SelectionKey::Slot)
-                    .unwrap_or_else(|| SelectionKey::Expression(name.to_string()));
-                selected.insert(key, vec![name.to_string()]);
+                    .unwrap_or(SelectionKey::Expression(name));
+                selected.insert(key, vec![name]);
                 return Ok(());
             }
             return Err(format!(
@@ -449,21 +452,24 @@ impl CharacterDefinition {
                 self.name
             ));
         };
-        resolving.push(name.to_string());
+        resolving.push(name);
         for nested in &expression.expressions {
-            self.apply_expression(nested, selected, resolving)?;
+            self.apply_expression(nested.as_str(), selected, resolving)?;
         }
         resolving.pop();
 
         if let Some(slot) = expression.slot {
             // An explicitly slotted expression with no parts clears that slot.
             // This is required by presets such as `Pale1-Off`.
-            selected.insert(SelectionKey::Slot(slot), expression.parts.clone());
+            selected.insert(
+                SelectionKey::Slot(slot),
+                expression.parts.iter().map(String::as_str).collect(),
+            );
         } else {
             // Parts are the source of truth for slot ownership. Grouping is
             // important because one expression may intentionally contain
             // several layers in the same slot (for example an arm and shadow).
-            let mut grouped = BTreeMap::<SelectionKey, Vec<String>>::new();
+            let mut grouped = BTreeMap::<SelectionKey<'a>, Vec<&'a str>>::new();
             for part_id in &expression.parts {
                 let part = self.parts.iter().find(|part| &part.id == part_id).ok_or_else(|| {
                     format!(
@@ -474,8 +480,8 @@ impl CharacterDefinition {
                 let key = part
                     .slot
                     .map(SelectionKey::Slot)
-                    .unwrap_or_else(|| SelectionKey::Expression(part_id.clone()));
-                grouped.entry(key).or_default().push(part_id.clone());
+                    .unwrap_or(SelectionKey::Expression(part_id.as_str()));
+                grouped.entry(key).or_default().push(part_id.as_str());
             }
             selected.extend(grouped);
         }
@@ -699,10 +705,10 @@ fn natural_cmp(left: &str, right: &str) -> std::cmp::Ordering {
     }
 }
 
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
-enum SelectionKey {
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum SelectionKey<'a> {
     Slot(usize),
-    Expression(String),
+    Expression(&'a str),
 }
 
 #[derive(Debug, Error)]

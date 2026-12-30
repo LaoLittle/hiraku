@@ -1288,7 +1288,7 @@ pub(crate) fn process_script_commands(mut redraw: crate::redraw::Redraw, mut ctx
                 animation_id,
                 placement_animation_id,
             }) => {
-                let Some(character) = characters.characters.get(&character_name).cloned() else {
+                let Some(character) = characters.characters.get(&character_name) else {
                     fail_runtime(&mut script_runtime, &mut pending_script_commands, "character missing", &format!("character `{character_name}` not found in catalog"));
                     return;
                 };
@@ -1330,7 +1330,7 @@ pub(crate) fn process_script_commands(mut redraw: crate::redraw::Redraw, mut ctx
                     show_multi_mode_character(
                         &mut commands,
                         &mut stage,
-                        character,
+                        character.clone(),
                         actor_id,
                         expressions,
                         position,
@@ -1399,7 +1399,7 @@ pub(crate) fn process_script_commands(mut redraw: crate::redraw::Redraw, mut ctx
                     show_multi_mode_character(
                         &mut commands,
                         &mut stage,
-                        character,
+                        character.clone(),
                         actor_for_default,
                         Vec::new(),
                         position,

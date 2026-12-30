@@ -238,6 +238,33 @@ impl ScriptDependencies {
         Ok(false)
     }
 
+    fn image_bytes_for(&self, path: &str) -> Option<u64> {
+        let has_scheme = path.contains("://");
+        for (root, loaded) in self.manifests.iter().rev() {
+            let Some(loaded) = loaded else {
+                continue;
+            };
+            if root.is_empty() {
+                if let Some(&bytes) = loaded.manifest.image_bytes.get(path) {
+                    return Some(bytes);
+                }
+            } else {
+                if let Some(relative) = path.strip_prefix(root.as_str())
+                    && !relative.contains("://")
+                    && let Some(&bytes) = loaded.manifest.image_bytes.get(relative)
+                {
+                    return Some(bytes);
+                }
+                if has_scheme
+                    && let Some(&bytes) = loaded.manifest.image_bytes.get(path)
+                {
+                    return Some(bytes);
+                }
+            }
+        }
+        None
+    }
+
     fn move_window(&mut self, frontier: BTreeSet<(String, usize)>, assets: &AssetServer) {
         self.closed = false;
         if self.frontier == frontier {
@@ -246,7 +273,6 @@ impl ScriptDependencies {
         self.frontier = frontier;
         self.revision = self.revision.saturating_add(1);
         let mut ahead = Vec::new();
-        let mut costs = BTreeMap::new();
         for (root, loaded) in &self.manifests {
             let Some(loaded) = loaded else {
                 continue;
@@ -264,13 +290,6 @@ impl ScriptDependencies {
                     .into_iter()
                     .map(|path| asset_path(root, &path)),
             );
-            costs.extend(
-                loaded
-                    .manifest
-                    .image_bytes
-                    .iter()
-                    .map(|(path, bytes)| (asset_path(root, path), *bytes)),
-            );
         }
         // Near future wins the budget; recently traversed windows are lower priority.
         self.ahead = ahead.iter().cloned().collect();
@@ -286,7 +305,7 @@ impl ScriptDependencies {
             if remaining == 0 {
                 break;
             }
-            let Some(&cost) = costs.get(path) else {
+            let Some(cost) = self.image_bytes_for(path) else {
                 continue;
             };
             if cost != 0 && cost <= remaining && admitted.insert(path) {
@@ -438,6 +457,96 @@ pub(crate) fn loading_screen(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod lookup_tests {
+    use super::*;
+    use hiraku_hdp::dependencies::{ResourceGraph, ResourceNode};
+
+    #[test]
+    fn image_bytes_direct_lookup_handles_roots_schemes_and_budgets() {
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, bevy::asset::AssetPlugin::default()))
+            .init_asset::<Image>();
+        let assets = app.world().resource::<AssetServer>();
+
+        let hdp_manifest = DependencyManifest {
+            version: DEPENDENCY_VERSION,
+            image_bytes: BTreeMap::from([
+                ("bg/a.png".into(), 100),
+                ("bg/b.png".into(), 200),
+                ("hdp://shared.hdp/common.png".into(), 50),
+            ]),
+            exports: BTreeMap::new(),
+            resident: BTreeSet::new(),
+            conservative: BTreeMap::new(),
+            scripts: BTreeMap::new(),
+            windows: BTreeMap::from([(
+                "scripts/scn01.hks".into(),
+                ResourceGraph {
+                    entry: Some(0),
+                    functions: BTreeMap::new(),
+                    nodes: vec![ResourceNode {
+                        span: [0, 10],
+                        images: BTreeSet::from([
+                            "bg/a.png".into(),
+                            "bg/b.png".into(),
+                            "hdp://shared.hdp/common.png".into(),
+                        ]),
+                        next: vec![],
+                        calls: BTreeSet::new(),
+                    }],
+                },
+            )]),
+        };
+        let root_manifest = DependencyManifest {
+            version: DEPENDENCY_VERSION,
+            image_bytes: BTreeMap::from([("loose.png".into(), 64)]),
+            exports: BTreeMap::new(),
+            resident: BTreeSet::new(),
+            conservative: BTreeMap::new(),
+            scripts: BTreeMap::new(),
+            windows: BTreeMap::new(),
+        };
+
+        let mut state = ScriptDependencies {
+            preload_budget_bytes: 160,
+            lookahead_steps: 4,
+            ..default()
+        };
+        state
+            .budget
+            .limit(160, bevy::platform::time::Instant::now(), || Some(1024));
+        state
+            .manifests
+            .insert(String::new(), Some(LoadedManifest::new(root_manifest)));
+        state.manifests.insert(
+            "hdp://main.hdp/".into(),
+            Some(LoadedManifest::new(hdp_manifest)),
+        );
+
+        assert_eq!(state.image_bytes_for("loose.png"), Some(64));
+        assert_eq!(
+            state.image_bytes_for("hdp://main.hdp/bg/a.png"),
+            Some(100)
+        );
+        assert_eq!(
+            state.image_bytes_for("hdp://shared.hdp/common.png"),
+            Some(50)
+        );
+        assert_eq!(state.image_bytes_for("hdp://main.hdp/missing.png"), None);
+
+        state.move_window(
+            BTreeSet::from([("hdp://main.hdp/scripts/scn01.hks".into(), 0)]),
+            assets,
+        );
+        // Budget is 160: bg/a.png (100) + shared common.png (50) = 150 <= 160,
+        // while bg/b.png (200) is excluded by budget.
+        assert!(state.protects("hdp://main.hdp/bg/a.png"));
+        assert!(state.protects("hdp://shared.hdp/common.png"));
+        assert!(!state.protects("hdp://main.hdp/bg/b.png"));
+    }
+}
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod manifest_tests;

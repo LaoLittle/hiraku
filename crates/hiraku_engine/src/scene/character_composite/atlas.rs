@@ -34,12 +34,38 @@ pub(super) struct Region {
     pub(crate) rect: URect,
 }
 
+/// Cap speculative historical expression caching so a character atlas stays
+/// bounded (`<= 2048x2048`, ~16 MiB RGBA8) instead of accumulating every seen
+/// pose up to `8192x8192` (256 MiB) and stalling GPU uploads on pose swaps.
+/// Active `requested` parts that genuinely require more space still fall back
+/// to the device texture limit.
+const MAX_CACHE_DIMENSION: u32 = 2048;
+const MAX_CACHE_AREA: u64 = (MAX_CACHE_DIMENSION as u64) * (MAX_CACHE_DIMENSION as u64);
+const MAX_CACHED_EXTRA_PARTS: usize = 16;
+
 #[derive(Default)]
 pub(super) struct PackedAtlas {
     image: Option<Handle<Image>>,
     regions: Vec<Region>,
     rects: Vec<URect>,
+    last_used: Vec<u64>,
+    use_clock: u64,
     dirty: bool,
+}
+
+fn padded_size(region: Region) -> (u64, u64) {
+    (
+        u64::from(region.rect.width()) + 2,
+        u64::from(region.rect.height()) + 2,
+    )
+}
+
+/// Necessary geometric condition for two unrotated padded tiles to coexist
+/// inside a square texture of dimension `dim`.
+fn can_coexist_in_square(a: Region, b: Region, dim: u64) -> bool {
+    let (aw, ah) = padded_size(a);
+    let (bw, bh) = padded_size(b);
+    aw + bw <= dim || ah + bh <= dim
 }
 
 impl PackedAtlas {
@@ -75,43 +101,125 @@ impl PackedAtlas {
         let cached = !self.dirty
             && self.image.as_ref().is_some_and(|h| images.contains(h))
             && requested.iter().all(|r| self.regions.contains(r));
-        if !cached {
-            // Keep resident expressions for reuse, but never hold their source
-            // handles alive merely because they once appeared in this atlas.
-            let mut regions = self
+        if cached {
+            self.use_clock = self.use_clock.saturating_add(1);
+            let tick = self.use_clock;
+            let rects = requested
+                .iter()
+                .map(|r| {
+                    let idx = self
+                        .regions
+                        .iter()
+                        .position(|stored| stored == r)
+                        .expect("packed requested region");
+                    self.last_used[idx] = tick;
+                    self.rects[idx]
+                })
+                .collect();
+            return Ok((self.image.clone().expect("packed image"), rects));
+        }
+
+        let limit = limit.min(8192);
+        let cache_limit = limit.min(MAX_CACHE_DIMENSION);
+        let cache_area_budget =
+            (u64::from(cache_limit) * u64::from(cache_limit)).min(MAX_CACHE_AREA);
+
+        let mut requested_unique = Vec::with_capacity(requested.len());
+        let mut requested_area = 0u64;
+        let mut requested_fits_cache = true;
+        for &region in requested {
+            if !requested_unique.contains(&region) {
+                let (w, h) = padded_size(region);
+                if w > u64::from(cache_limit) || h > u64::from(cache_limit) {
+                    requested_fits_cache = false;
+                }
+                requested_area = requested_area.saturating_add(w * h);
+                requested_unique.push(region);
+            }
+        }
+        if requested_area > cache_area_budget {
+            requested_fits_cache = false;
+        }
+
+        // Pack all active requested parts, plus at most a small LRU-bounded
+        // set of resident historical parts that fit within `cache_limit`
+        // (`<= 2048x2048`). Never hold source handles alive merely because
+        // they once appeared in this atlas.
+        let mut regions = requested_unique.clone();
+        let mut prior_ticks = vec![0u64; requested_unique.len()];
+        if requested_fits_cache {
+            let mut historical = self
                 .regions
                 .iter()
                 .copied()
-                .filter(|r| r.image.get(images, sources).is_some())
+                .zip(self.last_used.iter().copied())
+                .filter(|(r, _)| {
+                    !requested_unique.contains(r) && r.image.get(images, sources).is_some()
+                })
                 .collect::<Vec<_>>();
-            for region in requested {
-                if !regions.contains(region) {
-                    regions.push(*region);
+            historical.sort_by(|a, b| b.1.cmp(&a.1));
+
+            let mut total_area = requested_area;
+            let mut kept_extra = 0usize;
+            for (region, last_tick) in historical {
+                if kept_extra >= MAX_CACHED_EXTRA_PARTS {
+                    break;
                 }
+                let (w, h) = padded_size(region);
+                if w > u64::from(cache_limit) || h > u64::from(cache_limit) {
+                    continue;
+                }
+                if !requested_unique
+                    .iter()
+                    .all(|active| can_coexist_in_square(region, *active, u64::from(cache_limit)))
+                {
+                    continue;
+                }
+                let area = w * h;
+                if total_area.saturating_add(area) > cache_area_budget {
+                    continue;
+                }
+                total_area += area;
+                kept_extra += 1;
+                regions.push(region);
+                prior_ticks.push(last_tick);
             }
-            let limit = limit.min(8192);
-            let built = pack(&regions, images, limit, sources);
-            let (layout, image) = match built {
-                Ok(value) => value,
-                Err(_) if regions.iter().any(|r| !requested.contains(r)) => {
-                    // Old expressions are a cache, not a reason to reject a
-                    // current expression which fits within the device budget.
-                    regions.retain(|r| requested.contains(r));
-                    pack(&regions, images, limit, sources)?
-                }
-                Err(error) => return Err(error),
-            };
-            let rects = layout
-                .textures
-                .iter()
-                .map(|r| URect::from_corners(r.min + UVec2::ONE, r.max - UVec2::ONE))
-                .collect();
-            // Publish only after every source is valid and the full pack succeeds.
-            self.image = Some(images.add(image));
-            self.regions = regions;
-            self.rects = rects;
-            self.dirty = false;
         }
+
+        let pack_limit = if regions.len() > requested_unique.len() {
+            cache_limit
+        } else {
+            limit
+        };
+        let built = pack(&regions, images, pack_limit, sources);
+        let (layout, image) = match built {
+            Ok(value) => value,
+            Err(_) if regions.len() > requested_unique.len() => {
+                // Old expressions are a cache, not a reason to reject or
+                // inflate a current expression beyond the bounded budget.
+                regions.truncate(requested_unique.len());
+                prior_ticks.truncate(requested_unique.len());
+                pack(&regions, images, limit, sources)?
+            }
+            Err(error) => return Err(error),
+        };
+        let rects = layout
+            .textures
+            .iter()
+            .map(|r| URect::from_corners(r.min + UVec2::ONE, r.max - UVec2::ONE))
+            .collect();
+        // Publish only after every source is valid and the full pack succeeds.
+        self.use_clock = self.use_clock.saturating_add(1);
+        let tick = self.use_clock;
+        for t in &mut prior_ticks[..requested_unique.len()] {
+            *t = tick;
+        }
+        self.image = Some(images.add(image));
+        self.regions = regions;
+        self.rects = rects;
+        self.last_used = prior_ticks;
+        self.dirty = false;
+
         let rects = requested
             .iter()
             .map(|r| {
@@ -339,6 +447,111 @@ mod tests {
                 .0,
             first
         );
+    }
+
+    fn sized_image(width: u32, height: u32, pixel: [u8; 4]) -> Image {
+        Image::new_fill(
+            Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            TextureDimension::D2,
+            &pixel,
+            TextureFormat::Rgba8UnormSrgb,
+            RenderAssetUsages::default(),
+        )
+    }
+
+    #[test]
+    fn atlas_stays_bounded_across_many_distinct_poses_and_hits_fast_path() {
+        let mut images = Assets::<Image>::default();
+        let mut cache = PackedAtlas::default();
+
+        // Simulate 24 distinct large body poses (1200x1200) paired with small
+        // eye expressions (128x64) under an 8192px device limit. Two 1200x1200
+        // bodies cannot coexist in a 2048x2048 cache atlas, so old bodies must
+        // be evicted instead of growing the atlas to 4096x4096 / 8192x8192.
+        let mut bodies = Vec::new();
+        let mut eyes = Vec::new();
+        for i in 0..24u8 {
+            let body = images.add(sized_image(1200, 1200, [i, 10, 20, 255]));
+            let eye = images.add(sized_image(128, 64, [200, i, 40, 255]));
+            bodies.push(Region {
+                image: body.id().into(),
+                rect: URect::new(0, 0, 1200, 1200),
+            });
+            eyes.push(Region {
+                image: eye.id().into(),
+                rect: URect::new(0, 0, 128, 64),
+            });
+        }
+
+        let mut last_handle = None;
+        for i in 0..24 {
+            let requested = [bodies[i], eyes[i]];
+            let (atlas, rects) = cache
+                .resolve(&requested, &mut images, 8192)
+                .expect("pack bounded pose");
+            let packed = images.get(&atlas).expect("packed atlas image");
+            assert!(
+                packed.width() <= MAX_CACHE_DIMENSION && packed.height() <= MAX_CACHE_DIMENSION,
+                "atlas grew beyond {MAX_CACHE_DIMENSION}px cap: {}x{}",
+                packed.width(),
+                packed.height()
+            );
+            assert!(
+                cache.regions.len() <= requested.len() + MAX_CACHED_EXTRA_PARTS,
+                "retained regions exceeded LRU cap: {}",
+                cache.regions.len()
+            );
+            assert_eq!(pixel(packed, rects[0].min), &[i as u8, 10, 20, 255]);
+            assert_eq!(pixel(packed, rects[1].min), &[200, i as u8, 40, 255]);
+            last_handle = Some((atlas, rects));
+        }
+
+        // Fast-path: resolving the same parts again must reuse the exact handle
+        // with zero repack and zero new Image asset insertions.
+        let count_before = images.len();
+        let (expected_handle, expected_rects) = last_handle.unwrap();
+        let (reused_handle, reused_rects) = cache
+            .resolve(&[bodies[23], eyes[23]], &mut images, 8192)
+            .expect("fast-path cache hit");
+        assert_eq!(reused_handle, expected_handle);
+        assert_eq!(reused_rects, expected_rects);
+        assert_eq!(images.len(), count_before);
+
+        // Recent small expressions on the same body are retained by LRU and
+        // also hit the fast-path without repacking.
+        let (reused_eye_handle, _) = cache
+            .resolve(&[bodies[23], eyes[22]], &mut images, 8192)
+            .expect("recent small eye still cached");
+        assert_eq!(reused_eye_handle, expected_handle);
+        assert_eq!(images.len(), count_before);
+    }
+
+    #[test]
+    fn active_parts_requiring_more_than_cache_cap_still_pack_within_device_limit() {
+        let mut images = Assets::<Image>::default();
+        let a = images.add(sized_image(1500, 1500, [10, 20, 30, 255]));
+        let b = images.add(sized_image(1500, 1500, [40, 50, 60, 255]));
+        let regions = [
+            Region {
+                image: a.id().into(),
+                rect: URect::new(0, 0, 1500, 1500),
+            },
+            Region {
+                image: b.id().into(),
+                rect: URect::new(0, 0, 1500, 1500),
+            },
+        ];
+        let mut cache = PackedAtlas::default();
+        let (atlas, rects) = cache
+            .resolve(&regions, &mut images, 4096)
+            .expect("active parts larger than 2048px cache cap fall back to device limit");
+        let packed = images.get(&atlas).expect("packed atlas");
+        assert_eq!(pixel(packed, rects[0].min), &[10, 20, 30, 255]);
+        assert_eq!(pixel(packed, rects[1].min), &[40, 50, 60, 255]);
     }
 }
 
