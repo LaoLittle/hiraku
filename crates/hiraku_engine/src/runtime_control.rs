@@ -499,6 +499,9 @@ pub(crate) struct HostCheckpointCache {
     active_script: Option<String>,
     last_recorded_line: Option<usize>,
     last_recorded_event_count: Option<u64>,
+    max_recorded_event_count: u64,
+    last_recorded_anchor: Option<crate::script::replay::ReplayAnchor>,
+    lineage_chain_verified: bool,
     root: PathBuf,
     script_root_prefix: String,
     overlay: VfsOverlay,
@@ -525,18 +528,29 @@ fn replay_lineage_compatible(
     if let Some(cp_journal) = cp.save.replay.as_ref() {
         let cp_anchor = cp.replay_anchor.clone().unwrap_or_else(|| cp_journal.anchor());
         if cp_anchor.event_index <= live_anchor.event_index {
-            live_journal.playback_from(&cp_anchor).is_ok()
+            live_journal.matches_anchor(&cp_anchor)
         } else {
-            cp_journal.playback_from(&live_anchor).is_ok()
+            cp_journal.matches_anchor(&live_anchor)
         }
     } else if let Some(cp_anchor) = cp.replay_anchor.as_ref() {
         if cp_anchor.event_index <= live_anchor.event_index {
-            live_journal.playback_from(cp_anchor).is_ok()
+            live_journal.matches_anchor(cp_anchor)
         } else {
             false
         }
     } else {
         true
+    }
+}
+
+fn fast_lineage_extends(
+    live_replay: Option<&crate::script::replay::ReplayJournal>,
+    last_anchor: Option<&crate::script::replay::ReplayAnchor>,
+) -> bool {
+    match (live_replay, last_anchor) {
+        (None, _) => true,
+        (Some(live), Some(last)) => live.matches_anchor(last),
+        (Some(_), None) => false,
     }
 }
 
@@ -548,6 +562,9 @@ impl HostCheckpointCache {
         self.active_script = None;
         self.last_recorded_line = None;
         self.last_recorded_event_count = None;
+        self.max_recorded_event_count = 0;
+        self.last_recorded_anchor = None;
+        self.lineage_chain_verified = true;
         self.root.clear();
         self.script_root_prefix.clear();
         self.overlay = VfsOverlay::default();
@@ -639,6 +656,9 @@ impl HostCheckpointCache {
             self.active_script = restored_script;
             self.last_recorded_line = None;
             self.last_recorded_event_count = Some(restored_event_count);
+            self.max_recorded_event_count = 0;
+            self.last_recorded_anchor = None;
+            self.lineage_chain_verified = true;
             return;
         }
 
@@ -665,6 +685,9 @@ impl HostCheckpointCache {
         let mut promoted_order = VecDeque::new();
         let mut latest_visit = self.script_visit.max(1);
         let mut latest_line = None;
+        let mut max_ev = 0u64;
+        let mut latest_anchor: Option<crate::script::replay::ReplayAnchor> = None;
+        let mut chain_verified = true;
 
         while let Some(mut key) = self.order.pop_front() {
             let Some(mut cp) = self.entries.remove(&key) else {
@@ -677,6 +700,23 @@ impl HostCheckpointCache {
             if keep {
                 key.execution_lineage = next_lineage;
                 cp.execution_lineage = next_lineage;
+                max_ev = max_ev.max(cp.event_count);
+                let cp_anchor = cp.replay_anchor.as_ref().cloned().or_else(|| {
+                    cp.save
+                        .replay
+                        .as_ref()
+                        .map(crate::script::replay::ReplayJournal::anchor)
+                });
+                if let Some(anchor) = cp_anchor {
+                    if latest_anchor
+                        .as_ref()
+                        .is_none_or(|prev| anchor.event_index >= prev.event_index)
+                    {
+                        latest_anchor = Some(anchor);
+                    } else {
+                        chain_verified = false;
+                    }
+                }
                 if restored_script.as_deref() == Some(key.script.as_str()) {
                     latest_visit = key.script_visit;
                     latest_line = Some(key.line);
@@ -689,6 +729,15 @@ impl HostCheckpointCache {
         self.execution_lineage = next_lineage;
         self.entries = promoted_entries;
         self.order = promoted_order;
+        self.max_recorded_event_count = max_ev;
+        self.last_recorded_anchor = latest_anchor;
+        self.lineage_chain_verified = chain_verified
+            && (self.entries.is_empty()
+                || live_replay.is_some_and(|live| {
+                    self.last_recorded_anchor
+                        .as_ref()
+                        .is_some_and(|last| live.matches_anchor(last))
+                }));
         if let Some(script) = restored_script {
             if self.active_script.as_deref() != Some(script.as_str()) {
                 latest_visit = latest_visit.wrapping_add(1).max(1);
@@ -790,23 +839,44 @@ impl HostCheckpointCache {
             line,
         };
 
-        // Check if this exact `(script, line)` is already cached at the identical `(event_count, replay_anchor)`
-        // (e.g. re-settling after a non-diverging host fast-jump backward). If NOT, and there exist
-        // cached checkpoints at `cp.event_count >= event_count` (or incompatible replay lineage),
-        // execution has branched onto a new timeline — purge all diverged future checkpoints!
-        let exact_existing_match = self.entries.get(&probe_key).is_some_and(|existing| {
-            existing.event_count == event_count && replay_lineage_compatible(live_replay, existing)
-        });
-        if !exact_existing_match {
-            let has_future_or_diverged = self.entries.values().any(|cp| {
-                cp.project_epoch == self.project_epoch
-                    && cp.execution_lineage == self.execution_lineage
-                    && ((event_count > 0 && cp.event_count >= event_count)
-                        || !replay_lineage_compatible(live_replay, cp))
+        // Fast path: on strictly monotonic forward progression where `event_count`
+        // exceeds all cached entries and `live_replay` extends the last verified
+        // anchor in O(1), every cached ancestor is guaranteed compatible by prefix
+        // transitivity — skip scanning all K cached entries.
+        let monotonic_forward = self.entries.is_empty()
+            || (self.lineage_chain_verified
+                && event_count > self.max_recorded_event_count
+                && fast_lineage_extends(live_replay, self.last_recorded_anchor.as_ref()));
+
+        if !monotonic_forward {
+            // Check if this exact `(script, line)` is already cached at the identical
+            // `(event_count, replay_anchor)` (e.g. re-settling after a non-diverging host
+            // fast-jump backward). If NOT, and there exist cached checkpoints at
+            // `cp.event_count >= event_count` (or incompatible replay lineage), execution
+            // has branched onto a new timeline — purge all diverged future checkpoints!
+            let exact_existing_match = self.entries.get(&probe_key).is_some_and(|existing| {
+                existing.event_count == event_count
+                    && replay_lineage_compatible(live_replay, existing)
             });
-            if has_future_or_diverged {
-                let cutoff = event_count.saturating_sub(1);
-                self.truncate_future_and_fork_lineage(cutoff, live_replay, Some(script.to_owned()));
+            if !exact_existing_match {
+                let has_future_or_diverged = self.entries.values().any(|cp| {
+                    cp.project_epoch == self.project_epoch
+                        && cp.execution_lineage == self.execution_lineage
+                        && ((event_count > 0 && cp.event_count >= event_count)
+                            || !replay_lineage_compatible(live_replay, cp))
+                });
+                if has_future_or_diverged {
+                    let cutoff = event_count.saturating_sub(1);
+                    self.truncate_future_and_fork_lineage(
+                        cutoff,
+                        live_replay,
+                        Some(script.to_owned()),
+                    );
+                } else if live_replay.is_some() {
+                    // Full scan just verified all surviving entries are compatible prefixes of
+                    // `live_replay` with event_count < current `event_count`.
+                    self.lineage_chain_verified = true;
+                }
             }
         }
 
@@ -826,6 +896,15 @@ impl HostCheckpointCache {
         checkpoint.project_epoch = key.project_epoch;
         checkpoint.execution_lineage = key.execution_lineage;
         checkpoint.script_visit = key.script_visit;
+        let cp_event_count = checkpoint.event_count;
+        let cp_anchor = checkpoint.replay_anchor.as_ref().cloned().or_else(|| {
+            checkpoint
+                .save
+                .replay
+                .as_ref()
+                .map(crate::script::replay::ReplayJournal::anchor)
+        });
+        let was_empty = self.entries.is_empty();
         if self.entries.insert(key.clone(), checkpoint).is_none() {
             self.order.push_back(key);
             let mut evicted = false;
@@ -837,6 +916,19 @@ impl HostCheckpointCache {
             }
             if evicted {
                 self.gc_shared_history_records();
+            }
+        }
+        self.max_recorded_event_count = self.max_recorded_event_count.max(cp_event_count);
+        if let Some(anchor) = cp_anchor {
+            if was_empty {
+                self.last_recorded_anchor = Some(anchor);
+                self.lineage_chain_verified = true;
+            } else if self
+                .last_recorded_anchor
+                .as_ref()
+                .is_none_or(|prev| anchor.event_index >= prev.event_index)
+            {
+                self.last_recorded_anchor = Some(anchor);
             }
         }
     }
@@ -1048,6 +1140,22 @@ pub enum RuntimeExitPolicy {
     #[default]
     ExitApplication,
     NotifyHost,
+}
+
+/// Explicit host opt-in enabling in-memory checkpoint caching for fast editor
+/// line-jumping (`PlayScriptAtLine` / `RestartWithOverlayAtLine`).
+///
+/// Disabled by default so standalone players (including launcher-hosted
+/// `hiraku-app` sessions using [`RuntimeExitPolicy::NotifyHost`]) do not record
+/// host jump checkpoints on every dialogue line.
+#[derive(Resource, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HostCheckpointRecording {
+    pub enabled: bool,
+}
+
+impl HostCheckpointRecording {
+    pub const ENABLED: Self = Self { enabled: true };
+    pub const DISABLED: Self = Self { enabled: false };
 }
 
 /// Emitted by the engine once a script- or UI-initiated `exit()` has finished
@@ -1364,6 +1472,7 @@ pub(crate) fn install(app: &mut App) {
         .add_message::<RuntimeProjectSwitchEvent>()
         .add_message::<HirakuExit>()
         .init_resource::<RuntimeExitPolicy>()
+        .init_resource::<HostCheckpointRecording>()
         .init_resource::<RuntimeControlStatus>()
         .init_resource::<HostSeekTarget>()
         .init_resource::<HostCheckpointCache>()
@@ -6361,5 +6470,128 @@ mod tests {
         });
         pump_until_request(&mut app, 5, RestartState::Restarted);
         assert_eq!(*app.world().resource::<crate::BlendSpace>(), crate::BlendSpace::Linear);
+    }
+
+    #[test]
+    fn host_checkpoint_cache_monotonic_forward_recording_and_branch_divergence() {
+        use crate::script::replay::{InputKind, ReplayJournal, ReplayPoint};
+        use crate::state::{SaveGameData, StoredValue};
+
+        struct Fixture(PathBuf);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let root = Fixture(
+            std::env::temp_dir().join(format!("hiraku-cp-monotonic-{}", uuid::Uuid::new_v4())),
+        );
+        std::fs::create_dir_all(&root.0).unwrap();
+        std::fs::write(root.0.join("settings.hson"), ".{ startup: \"long.hks\" }\n").unwrap();
+        std::fs::write(root.0.join("long.hks"), "\"Line 1\"\n").unwrap();
+
+        let vfs = HdpVfs::new_with_config(&root.0, "settings.hson", "long.hks");
+        let mut cache = HostCheckpointCache::default();
+        cache.reset_for_vfs(&vfs, 1, Some("long.hks"));
+
+        let mut journal = ReplayJournal::new("long.hks".into(), 12345);
+        journal.complete = true;
+
+        // Monotonically record 300 lines (exceeding MAX_HOST_CHECKPOINTS = 256).
+        let mut saved_at_260 = None;
+        for line in 1..=300usize {
+            journal
+                .dialogue(&ReplayPoint {
+                    script: "long.hks".into(),
+                    signature: format!("line_{line}"),
+                })
+                .unwrap();
+            let mut save = SaveGameData::default();
+            save.replay = Some(journal.clone());
+            let cp = CachedJumpCheckpoint::new_for_test(
+                Arc::new(save),
+                line as u64,
+                Some(journal.anchor()),
+            );
+            cache.record_for_epoch(&vfs, 1, "long.hks", line, Some(&journal), cp);
+            if line == 260 {
+                saved_at_260 = Some(journal.clone());
+            }
+        }
+
+        assert!(cache.lineage_chain_verified);
+        assert_eq!(cache.max_recorded_event_count, 300);
+        assert_eq!(cache.entries.len(), MAX_HOST_CHECKPOINTS);
+        // Line 300 is hit cleanly on the live journal.
+        assert_eq!(
+            cache
+                .best_at_or_before("long.hks", 300, Some(&journal))
+                .map(|(l, _)| l),
+            Some(300)
+        );
+        // Evicted line 10 is no longer present; line 260 is present.
+        assert_eq!(
+            cache
+                .best_at_or_before("long.hks", 260, Some(&journal))
+                .map(|(l, _)| l),
+            Some(260)
+        );
+
+        // Diverge after line 260 (take an alternate choice at event 261) and record line 261:
+        // must immediately purge lines 261..=300 while keeping surviving ancestors <= 260!
+        let mut branch_b = saved_at_260.expect("journal at 260");
+        branch_b.input(
+            InputKind::Choice,
+            ReplayPoint {
+                script: "long.hks".into(),
+                signature: "branch_choice".into(),
+            },
+            StoredValue::Int(1),
+        );
+        let mut save_b = SaveGameData::default();
+        save_b.replay = Some(branch_b.clone());
+        let cp_b = CachedJumpCheckpoint::new_for_test(
+            Arc::new(save_b),
+            261,
+            Some(branch_b.anchor()),
+        );
+        cache.record_for_epoch(&vfs, 1, "long.hks", 261, Some(&branch_b), cp_b);
+
+        assert_eq!(
+            cache
+                .best_at_or_before("long.hks", 300, Some(&branch_b))
+                .map(|(l, _)| l),
+            Some(261),
+            "diverged branch B must purge old lines 262..=300 and match new line 261"
+        );
+        assert_eq!(
+            cache
+                .best_at_or_before("long.hks", 260, Some(&branch_b))
+                .map(|(l, _)| l),
+            Some(260),
+            "common ancestor line 260 must survive divergence"
+        );
+        // Continuing monotonically forward on branch B re-enables O(1) fast-path extension.
+        branch_b
+            .dialogue(&ReplayPoint {
+                script: "long.hks".into(),
+                signature: "line_262_b".into(),
+            })
+            .unwrap();
+        let mut save_b2 = SaveGameData::default();
+        save_b2.replay = Some(branch_b.clone());
+        let cp_b2 = CachedJumpCheckpoint::new_for_test(
+            Arc::new(save_b2),
+            262,
+            Some(branch_b.anchor()),
+        );
+        cache.record_for_epoch(&vfs, 1, "long.hks", 262, Some(&branch_b), cp_b2);
+        assert_eq!(cache.max_recorded_event_count, 262);
+        assert_eq!(
+            cache
+                .best_at_or_before("long.hks", 300, Some(&branch_b))
+                .map(|(l, _)| l),
+            Some(262)
+        );
     }
 }

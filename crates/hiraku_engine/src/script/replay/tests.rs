@@ -421,3 +421,67 @@ fn changed_dialogue_and_partial_histories_are_not_silently_accepted() {
     journal.version += 1;
     assert!(matches!(journal.playback(), Err(ReplayError::Version(_))));
 }
+
+#[test]
+fn incremental_anchor_matches_prefix_semantics_and_legacy_v1_fallback() {
+    let mut journal = ReplayJournal::new("memory://chapter.hks".into(), 9001);
+    journal.complete = true;
+    let mut anchors = Vec::new();
+    anchors.push(journal.anchor());
+    for i in 0..100usize {
+        if i % 10 == 3 {
+            journal.input(
+                InputKind::Choice,
+                point(&format!("choice_{i}")),
+                StoredValue::Int((i % 3) as i64),
+            );
+        } else {
+            journal
+                .dialogue(&point(&format!("line_{i}")))
+                .expect("record dialogue");
+        }
+        anchors.push(journal.anchor());
+    }
+
+    // Every historical anchor matches in O(1) via `matches_anchor` and `playback_from`.
+    for (idx, anchor) in anchors.iter().enumerate() {
+        assert_eq!(anchor.event_index, idx as u64);
+        assert!(journal.matches_anchor(anchor));
+        assert!(journal.playback_from(anchor).is_ok());
+    }
+
+    // Fork at index 50 and diverge: anchors <= 50 remain valid, anchors > 50 must fail.
+    let mut diverged = journal.verified_prefix(50, None).expect("prefix 50");
+    diverged
+        .dialogue(&point("diverged_line_50"))
+        .expect("diverge");
+    for (idx, anchor) in anchors.iter().enumerate() {
+        let should_match = idx <= 50;
+        assert_eq!(
+            diverged.matches_anchor(anchor),
+            should_match,
+            "matches_anchor mismatch at prefix {idx}"
+        );
+        assert_eq!(
+            diverged.playback_from(anchor).is_ok(),
+            should_match,
+            "playback_from mismatch at prefix {idx}"
+        );
+    }
+
+    // Legacy v1 anchors stored in older save files remain accepted by `playback_from`.
+    let legacy_anchor = ReplayAnchor {
+        event_index: 50,
+        prefix_digest: journal.legacy_prefix_digest_v1(50),
+    };
+    assert_ne!(legacy_anchor.prefix_digest, anchors[50].prefix_digest);
+    assert!(journal.playback_from(&legacy_anchor).is_ok());
+    assert!(diverged.playback_from(&legacy_anchor).is_ok());
+
+    let legacy_after_fork = ReplayAnchor {
+        event_index: 51,
+        prefix_digest: journal.legacy_prefix_digest_v1(51),
+    };
+    assert!(journal.playback_from(&legacy_after_fork).is_ok());
+    assert!(diverged.playback_from(&legacy_after_fork).is_err());
+}

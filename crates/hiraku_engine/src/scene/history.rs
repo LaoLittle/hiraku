@@ -11,7 +11,7 @@ pub(crate) fn capture_checkpoint(
     commands: Option<Res<super::PendingScriptCommands>>,
     settings: Option<Res<super::UserSettings>>,
     vfs: Option<Res<crate::vfs::VfsResource>>,
-    exit_policy: Option<Res<crate::runtime_control::RuntimeExitPolicy>>,
+    host_checkpoint_recording: Option<Res<crate::runtime_control::HostCheckpointRecording>>,
     stage_provenance: Option<Res<crate::stage_inspect::StageProvenanceTable>>,
     mut host_checkpoints: Option<ResMut<crate::runtime_control::HostCheckpointCache>>,
     mut history: ResMut<DialogueHistoryState>,
@@ -38,7 +38,7 @@ pub(crate) fn capture_checkpoint(
     }
     let host_cache_target = if host_checkpoints.is_some()
         && vfs.is_some()
-        && exit_policy.as_deref() == Some(&crate::runtime_control::RuntimeExitPolicy::NotifyHost)
+        && host_checkpoint_recording.is_some_and(|recording| recording.enabled)
         && !story.has_active_calls()
     {
         runtime
@@ -323,10 +323,33 @@ mod tests {
     }
 
     #[test]
-    fn host_checkpoint_cache_records_only_under_notify_host_policy() {
-        for (policy, should_cache) in [
-            (crate::runtime_control::RuntimeExitPolicy::ExitApplication, false),
-            (crate::runtime_control::RuntimeExitPolicy::NotifyHost, true),
+    fn host_checkpoint_cache_requires_explicit_recording_opt_in_even_under_notify_host() {
+        for (policy, recording, should_cache) in [
+            (
+                crate::runtime_control::RuntimeExitPolicy::ExitApplication,
+                None,
+                false,
+            ),
+            (
+                crate::runtime_control::RuntimeExitPolicy::NotifyHost,
+                None,
+                false,
+            ),
+            (
+                crate::runtime_control::RuntimeExitPolicy::NotifyHost,
+                Some(crate::runtime_control::HostCheckpointRecording::DISABLED),
+                false,
+            ),
+            (
+                crate::runtime_control::RuntimeExitPolicy::ExitApplication,
+                Some(crate::runtime_control::HostCheckpointRecording::ENABLED),
+                true,
+            ),
+            (
+                crate::runtime_control::RuntimeExitPolicy::NotifyHost,
+                Some(crate::runtime_control::HostCheckpointRecording::ENABLED),
+                true,
+            ),
         ] {
             let code = crate::script::story::compile_story_bytecode("alice.hks", "\"Ready\"\n\"Next\"")
                 .expect("compile story");
@@ -358,6 +381,9 @@ mod tests {
                     ..default()
                 })
                 .add_systems(Update, capture_checkpoint);
+            if let Some(recording) = recording {
+                app.insert_resource(recording);
+            }
             app.update();
             let cache = app
                 .world()
@@ -370,7 +396,7 @@ mod tests {
             assert_eq!(
                 cache.best_at_or_before("alice.hks", 1, replay).is_some(),
                 should_cache,
-                "unexpected cache state for policy {policy:?}"
+                "unexpected cache state for policy={policy:?}, recording={recording:?}"
             );
         }
     }

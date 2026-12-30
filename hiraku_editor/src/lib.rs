@@ -28,7 +28,7 @@ use bevy::{
     window::{ExitCondition, WindowPlugin},
     winit::{WinitPlugin, WinitSettings},
 };
-use hiraku_engine::runtime_control::RuntimeExitPolicy;
+use hiraku_engine::runtime_control::{HostCheckpointRecording, RuntimeExitPolicy};
 #[cfg(target_arch = "wasm32")]
 use hiraku_engine::{HirakuPluginGroup, RuntimeLaunchConfig, configure_runtime_app};
 
@@ -233,6 +233,7 @@ pub fn build_editor_app_with_options(opts: EditorLaunchOptions) -> App {
         .insert_resource(LanguageState::new(initial_lang))
         .insert_resource(initial_theme_mgr)
         .insert_resource(RuntimeExitPolicy::NotifyHost)
+        .insert_resource(HostCheckpointRecording::ENABLED)
         .insert_resource(initial_view_mode)
         .insert_resource(hub_state)
         .insert_resource(project);

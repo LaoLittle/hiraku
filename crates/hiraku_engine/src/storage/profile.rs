@@ -53,16 +53,100 @@ impl ProfileDocument {
 }
 
 const MAX_CACHED_BACKENDS: usize = 16;
+const READ_PROGRESS_PREFIX: &str = "hiraku/read/";
 
 struct CachedProfile {
     store: PlatformStorage,
     stamp: hiraku_storage::CacheStamp,
     publishing: std::sync::atomic::AtomicBool,
-    dirty: bool,
+    dirty: std::sync::atomic::AtomicBool,
+    has_read_overlay: std::sync::atomic::AtomicBool,
+    read_overlay: std::sync::RwLock<std::collections::HashMap<String, i64>>,
     document: Result<std::sync::Arc<ProfileDocument>, String>,
 }
 
 impl CachedProfile {
+    fn new(
+        store: PlatformStorage,
+        stamp: hiraku_storage::CacheStamp,
+        dirty: bool,
+        document: Result<std::sync::Arc<ProfileDocument>, String>,
+    ) -> Self {
+        Self {
+            store,
+            stamp,
+            publishing: std::sync::atomic::AtomicBool::new(false),
+            dirty: std::sync::atomic::AtomicBool::new(dirty),
+            has_read_overlay: std::sync::atomic::AtomicBool::new(false),
+            read_overlay: std::sync::RwLock::new(std::collections::HashMap::new()),
+            document,
+        }
+    }
+
+    fn is_dirty(&self) -> bool {
+        self.dirty.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn lookup_entry(&self, key: &str) -> Result<Option<HsonValue>, StorageError> {
+        if key.starts_with(READ_PROGRESS_PREFIX)
+            && self
+                .has_read_overlay
+                .load(std::sync::atomic::Ordering::Acquire)
+        {
+            let overlay = self
+                .read_overlay
+                .read()
+                .unwrap_or_else(|error| error.into_inner());
+            if let Some(&bits) = overlay.get(key) {
+                return Ok(Some(scalar_record(&Value::Int(bits))?));
+            }
+        }
+        let doc = self
+            .document
+            .as_ref()
+            .map_err(|error| StorageError::Corrupt(error.clone()))?;
+        Ok(doc.entries.get(key).cloned())
+    }
+
+    fn read_progress_bits(&self, key: &str) -> Result<i64, StorageError> {
+        if self
+            .has_read_overlay
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            let overlay = self
+                .read_overlay
+                .read()
+                .unwrap_or_else(|error| error.into_inner());
+            if let Some(&bits) = overlay.get(key) {
+                return Ok(bits);
+            }
+        }
+        let doc = self
+            .document
+            .as_ref()
+            .map_err(|error| StorageError::Corrupt(error.clone()))?;
+        decode_int(doc.entries.get(key).cloned())
+    }
+
+    fn merge_read_overlay_into(&self, target: &mut ProfileDocument) -> Result<(), StorageError> {
+        if !self
+            .has_read_overlay
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Ok(());
+        }
+        let overlay = self
+            .read_overlay
+            .read()
+            .unwrap_or_else(|error| error.into_inner());
+        for (key, &bits) in overlay.iter() {
+            target
+                .entries
+                .insert(key.clone(), scalar_record(&Value::Int(bits))?);
+        }
+        Ok(())
+    }
+
     fn matches_live(&self, store: &PlatformStorage, stamp_before: hiraku_storage::CacheStamp) -> bool {
         self.stamp.identity == stamp_before.identity
             && (self.stamp.revision == stamp_before.revision
@@ -156,7 +240,7 @@ pub(crate) fn is_dirty() -> bool {
     cache
         .entries
         .iter()
-        .any(|entry| entry.dirty && entry.stamp == entry.store.cache_stamp())
+        .any(|entry| entry.is_dirty() && entry.stamp == entry.store.cache_stamp())
 }
 
 pub(crate) fn mutation_seq() -> u64 {
@@ -189,13 +273,12 @@ fn load_under_gate(
         if store.cache_stamp() != stamp {
             continue;
         }
-        let installed = std::sync::Arc::new(CachedProfile {
-            store: store.clone(),
+        let installed = std::sync::Arc::new(CachedProfile::new(
+            store.clone(),
             stamp,
-            publishing: std::sync::atomic::AtomicBool::new(false),
-            dirty: false,
+            false,
             document,
-        });
+        ));
         let next_cache = ProfileCache::with_upserted(snapshot.as_deref(), installed.clone());
         CACHE.store(Some(std::sync::Arc::new(next_cache)));
         return Ok(installed);
@@ -283,13 +366,7 @@ pub(super) fn cached_record(
         return Some(Err(error));
     }
     let entry = find_live_entry(store)?;
-    Some(
-        entry
-            .document
-            .as_ref()
-            .map(|document| document.entries.get(key).cloned())
-            .map_err(|error| StorageError::Corrupt(error.clone())),
-    )
+    Some(entry.lookup_entry(key))
 }
 
 pub(super) fn warm_backend(store: PlatformStorage) -> Result<(), StorageError> {
@@ -309,11 +386,7 @@ pub(crate) fn revision() -> (hiraku_storage::CacheStamp, u64) {
 fn read_record(id: &str) -> Result<Option<HsonValue>, StorageError> {
     let key = key(id)?;
     let cache = load_cached_or_warm(&backend())?;
-    let document = cache
-        .document
-        .as_ref()
-        .map_err(|error| StorageError::Corrupt(error.clone()))?;
-    Ok(document.entries.get(key).cloned())
+    cache.lookup_entry(key)
 }
 
 fn write_cached_locked(
@@ -330,11 +403,14 @@ fn write_cached_locked(
         .as_deref()
         .and_then(|cache| cache.find_identity(stamp.identity))
         .filter(|entry| entry.stamp == *stamp);
-    let was_dirty = publishing_entry.is_some_and(|entry| entry.dirty);
+    let was_dirty = publishing_entry.is_some_and(|entry| entry.is_dirty());
     if !was_dirty && document.entries.get(key) == Some(&value) {
         return Ok(());
     }
     let mut updated = (**document).clone();
+    if let Some(entry) = publishing_entry {
+        entry.merge_read_overlay_into(&mut updated)?;
+    }
     updated.entries.insert(key.to_owned(), value);
     // Keep the prior stamp on encoding or queue failure: uncertain publication
     // must reload the actual backend, never bless the speculative decoded document.
@@ -355,13 +431,12 @@ fn write_cached_locked(
     #[cfg(test)]
     DISK_FLUSH_COUNT.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     let updated = std::sync::Arc::new(updated);
-    let next_entry = std::sync::Arc::new(CachedProfile {
-        store: store.clone(),
-        stamp: accepted_stamp,
-        publishing: std::sync::atomic::AtomicBool::new(false),
-        dirty: false,
-        document: Ok(updated.clone()),
-    });
+    let next_entry = std::sync::Arc::new(CachedProfile::new(
+        store.clone(),
+        accepted_stamp,
+        false,
+        Ok(updated.clone()),
+    ));
     let next_cache = ProfileCache::with_upserted(snapshot.as_deref(), next_entry);
     CACHE.store(Some(std::sync::Arc::new(next_cache)));
     RAM_REVISION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
@@ -378,13 +453,12 @@ fn mark_dirty_in_cache_locked(
 ) {
     install_pre_durability_flush();
     let snapshot = CACHE.load_full();
-    let next_entry = std::sync::Arc::new(CachedProfile {
-        store: store.clone(),
+    let next_entry = std::sync::Arc::new(CachedProfile::new(
+        store.clone(),
         stamp,
-        publishing: std::sync::atomic::AtomicBool::new(false),
-        dirty: true,
-        document: Ok(std::sync::Arc::new(updated)),
-    });
+        true,
+        Ok(std::sync::Arc::new(updated)),
+    ));
     let next_cache = ProfileCache::with_upserted(snapshot.as_deref(), next_entry);
     CACHE.store(Some(std::sync::Arc::new(next_cache)));
     RAM_REVISION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
@@ -404,14 +478,24 @@ fn flush_store_locked(
     else {
         return Ok(None);
     };
-    if !entry.dirty {
+    if !entry.is_dirty() {
         return Ok(None);
     }
-    let document = entry
+    let base_document = entry
         .document
         .as_ref()
         .map_err(|error| StorageError::Corrupt(error.clone()))?
         .clone();
+    let document = if entry
+        .has_read_overlay
+        .load(std::sync::atomic::Ordering::Acquire)
+    {
+        let mut merged = (*base_document).clone();
+        entry.merge_read_overlay_into(&mut merged)?;
+        std::sync::Arc::new(merged)
+    } else {
+        base_document
+    };
     let payload = match document.encode() {
         Ok(payload) => payload,
         Err(error) => {
@@ -431,13 +515,12 @@ fn flush_store_locked(
     #[cfg(test)]
     DISK_FLUSH_COUNT.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     let accepted_stamp = queued.cache_stamp();
-    let next_entry = std::sync::Arc::new(CachedProfile {
-        store: store.clone(),
-        stamp: accepted_stamp,
-        publishing: std::sync::atomic::AtomicBool::new(false),
-        dirty: false,
-        document: Ok(document),
-    });
+    let next_entry = std::sync::Arc::new(CachedProfile::new(
+        store.clone(),
+        accepted_stamp,
+        false,
+        Ok(document),
+    ));
     let next_cache = ProfileCache::with_upserted(snapshot.as_deref(), next_entry);
     CACHE.store(Some(std::sync::Arc::new(next_cache)));
     Ok(Some(queued))
@@ -465,7 +548,7 @@ pub(crate) fn flush_all_dirty() -> Result<(), StorageError> {
             cache
                 .entries
                 .iter()
-                .filter(|entry| entry.dirty)
+                .filter(|entry| entry.is_dirty())
                 .map(|entry| entry.store.clone())
                 .collect()
         })
@@ -504,11 +587,12 @@ pub(crate) fn try_write_object_cached(
     let Some(existing) = find_live_entry(&store) else {
         return Err(NativeError::WouldBlock);
     };
-    let doc = existing
-        .document
+    if existing
+        .lookup_entry(key)
+        .map_err(|error| NativeError::message(error.to_string()))?
         .as_ref()
-        .map_err(|error| NativeError::message(StorageError::Corrupt(error.clone()).to_string()))?;
-    if doc.entries.get(key) == Some(&value) {
+        == Some(&value)
+    {
         return Ok(());
     }
     let gate = LOAD_GATE.lock().unwrap_or_else(|error| error.into_inner());
@@ -518,14 +602,22 @@ pub(crate) fn try_write_object_cached(
     let Some(existing) = find_live_entry(&store) else {
         return Err(NativeError::WouldBlock);
     };
+    if existing
+        .lookup_entry(key)
+        .map_err(|error| NativeError::message(error.to_string()))?
+        .as_ref()
+        == Some(&value)
+    {
+        return Ok(());
+    }
     let doc = existing
         .document
         .as_ref()
         .map_err(|error| NativeError::message(StorageError::Corrupt(error.clone()).to_string()))?;
-    if doc.entries.get(key) == Some(&value) {
-        return Ok(());
-    }
     let mut updated = (**doc).clone();
+    existing
+        .merge_read_overlay_into(&mut updated)
+        .map_err(|error| NativeError::message(error.to_string()))?;
     updated.entries.insert(key.to_owned(), value);
     mark_dirty_in_cache_locked(&gate, &store, existing.stamp, updated);
     Ok(())
@@ -627,19 +719,17 @@ pub(crate) fn reading_progress(section: &str, index: u32, complete: bool) -> Res
 }
 
 /// Coalesced/deferred reading-progress commit for live dialogue advancement.
-/// Updates the authoritative in-RAM profile bitset immediately and marks the
-/// profile dirty so rapid page advances share one debounced/boundary disk flush.
+/// Updates a lightweight per-cache read-progress overlay in O(1) without cloning
+/// `ProfileDocument` or bumping `RAM_REVISION` (so UI `profile` observers do not
+/// re-evaluate on internal `hiraku/read/*` bit flips), while marking the profile
+/// dirty so rapid page advances share one debounced/boundary disk flush.
 pub(crate) fn mark_reading_progress_deferred(section: &str, index: u32) -> Result<bool, StorageError> {
     let store = backend();
     let index = index.checked_sub(1).ok_or(StorageError::InvalidKey)?;
-    let id = format!("hiraku/read/{section}/{}", index / 64);
+    let id = format!("{READ_PROGRESS_PREFIX}{section}/{}", index / 64);
     let mask = 1_i64 << (index % 64);
     let fast_cache = load_cached_or_warm(&store)?;
-    let fast_doc = fast_cache
-        .document
-        .as_ref()
-        .map_err(|error| StorageError::Corrupt(error.clone()))?;
-    if decode_int(fast_doc.entries.get(&id).cloned())? & mask != 0 {
+    if fast_cache.read_progress_bits(&id)? & mask != 0 {
         return Ok(true);
     }
     let gate = LOAD_GATE.lock().unwrap_or_else(|error| error.into_inner());
@@ -648,28 +738,36 @@ pub(crate) fn mark_reading_progress_deferred(section: &str, index: u32) -> Resul
         .document
         .as_ref()
         .map_err(|error| StorageError::Corrupt(error.clone()))?;
-    let bits = decode_int(doc.entries.get(&id).cloned())?;
+    let mut overlay = cache
+        .read_overlay
+        .write()
+        .unwrap_or_else(|error| error.into_inner());
+    let bits = match overlay.get(&id).copied() {
+        Some(bits) => bits,
+        None => decode_int(doc.entries.get(&id).cloned())?,
+    };
     if bits & mask != 0 {
         return Ok(true);
     }
-    let mut updated = (**doc).clone();
-    updated
-        .entries
-        .insert(id, scalar_record(&Value::Int(bits | mask))?);
-    mark_dirty_in_cache_locked(&gate, &cache.store, cache.stamp, updated);
+    overlay.insert(id, bits | mask);
+    drop(overlay);
+    cache
+        .has_read_overlay
+        .store(true, std::sync::atomic::Ordering::Release);
+    cache
+        .dirty
+        .store(true, std::sync::atomic::Ordering::Release);
+    install_pre_durability_flush();
+    MUTATION_SEQ.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     Ok(false)
 }
 
 fn reading_progress_in(store: PlatformStorage, section: &str, index: u32, complete: bool) -> Result<bool, StorageError> {
     let index = index.checked_sub(1).ok_or(StorageError::InvalidKey)?;
-    let id = format!("hiraku/read/{section}/{}", index / 64);
+    let id = format!("{READ_PROGRESS_PREFIX}{section}/{}", index / 64);
     let mask = 1_i64 << (index % 64);
     let fast_cache = load_cached_or_warm(&store)?;
-    let fast_doc = fast_cache
-        .document
-        .as_ref()
-        .map_err(|error| StorageError::Corrupt(error.clone()))?;
-    let already_read = decode_int(fast_doc.entries.get(&id).cloned())? & mask != 0;
+    let already_read = fast_cache.read_progress_bits(&id)? & mask != 0;
     if already_read || !complete {
         return Ok(already_read);
     }
@@ -681,7 +779,7 @@ fn reading_progress_in(store: PlatformStorage, section: &str, index: u32, comple
         .map_err(|error| StorageError::Corrupt(error.clone()))?
         .clone();
     let mut stamp = cache.stamp;
-    let bits = decode_int(doc.entries.get(&id).cloned())?;
+    let bits = cache.read_progress_bits(&id)?;
     if bits & mask != 0 {
         return Ok(true);
     }
@@ -1249,6 +1347,118 @@ mod tests {
         assert_eq!(
             read_object("debounced_key", &symbols).unwrap(),
             Some(Value::Int(77))
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn deferred_read_progress_updates_overlay_without_bumping_ui_revision_and_persists_on_flush() {
+        const CHILD: &str = "HIRAKU_PROFILE_READ_OVERLAY_CHILD";
+        let test_name = format!(
+            "{}::deferred_read_progress_updates_overlay_without_bumping_ui_revision_and_persists_on_flush",
+            module_path!().split_once("::").unwrap().1
+        );
+        if std::env::var(CHILD).ok().as_deref() != Some(test_name.as_str()) {
+            let root = std::env::temp_dir()
+                .join(format!("hiraku-profile-overlay-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&root).unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &test_name, "--nocapture", "--test-threads=1"])
+                .current_dir(&root)
+                .env(CHILD, &test_name)
+                .status()
+                .unwrap();
+            let _ = std::fs::remove_dir_all(&root);
+            assert!(status.success(), "deferred read overlay subprocess failed");
+            return;
+        }
+
+        crate::storage::runtime::initialize_runtime_storage_for_namespace("read-overlay-test");
+        warm().expect("warm profile cache");
+        let symbols = SymbolManifest::default();
+
+        // Seed an unrelated user profile entry and flush so baseline cache is clean.
+        try_write_object_cached("gallery/cg_01", &Value::Bool(true), &symbols).unwrap();
+        flush().unwrap();
+        futures_lite::future::block_on(hiraku_storage::wait_for_durability()).unwrap();
+
+        let rev_before = revision();
+        let seq_before = mutation_seq();
+        let doc_ptr_before = find_live_entry(&backend())
+            .and_then(|e| e.document.as_ref().ok().cloned())
+            .expect("warm document");
+
+        // Mark 150 unread lines across multiple 64-bit chunks.
+        for i in 1..=150_u32 {
+            assert!(!mark_reading_progress_deferred("scn004", i).unwrap());
+        }
+        // Repeat calls return `true` immediately without mutating anything.
+        assert!(mark_reading_progress_deferred("scn004", 1).unwrap());
+        assert!(mark_reading_progress_deferred("scn004", 150).unwrap());
+
+        // 1. UI-visible `revision()` MUST NOT change for internal `hiraku/read/*` bits!
+        assert_eq!(
+            revision(),
+            rev_before,
+            "deferred read progress must not bump UI-visible profile revision"
+        );
+        // 2. Underlying `Arc<ProfileDocument>` MUST NOT have been cloned/replaced!
+        let doc_ptr_after = find_live_entry(&backend())
+            .and_then(|e| e.document.as_ref().ok().cloned())
+            .expect("warm document");
+        assert!(
+            std::sync::Arc::ptr_eq(&doc_ptr_before, &doc_ptr_after),
+            "deferred read progress must not clone ProfileDocument"
+        );
+        // 3. `is_dirty()` and `mutation_seq()` still track the pending flush.
+        assert!(is_dirty());
+        assert!(mutation_seq() > seq_before);
+
+        // 4. All read queries (`reading_progress`, `cached_record`, `read_object`) see
+        //    the exact up-to-date bits immediately BEFORE flushing to disk!
+        for i in 1..=150_u32 {
+            assert!(reading_progress("scn004", i, false).unwrap());
+        }
+        assert!(!reading_progress("scn004", 151, false).unwrap());
+        let expected_chunk_0 = !0_i64; // all 64 bits set for lines 1..=64
+        let store = backend();
+        let cached_chunk_0 = cached_record(&store, "hiraku/read/scn004/0")
+            .expect("warm cached_record")
+            .expect("valid entry");
+        assert_eq!(decode_int(cached_chunk_0).unwrap(), expected_chunk_0);
+        assert_eq!(
+            read_object("hiraku/read/scn004/0", &symbols).unwrap(),
+            Some(Value::Int(expected_chunk_0))
+        );
+
+        // 5. Explicit user profile write DOES bump `revision()` and preserves overlay bits!
+        try_write_object_cached("gallery/cg_02", &Value::Bool(true), &symbols).unwrap();
+        assert_ne!(
+            revision(),
+            rev_before,
+            "user-visible profile writes must still bump profile revision"
+        );
+        // Add one more deferred line AFTER the user write, then flush.
+        assert!(!mark_reading_progress_deferred("scn004", 151).unwrap());
+        flush().unwrap();
+        futures_lite::future::block_on(hiraku_storage::wait_for_durability()).unwrap();
+
+        // 6. Reload strictly from disk and verify 100% of read bits and user keys survived.
+        clear_cache();
+        for i in 1..=151_u32 {
+            assert!(
+                reading_progress("scn004", i, false).unwrap(),
+                "line {i} must persist accurately on flush"
+            );
+        }
+        assert!(!reading_progress("scn004", 152, false).unwrap());
+        assert_eq!(
+            read_object("gallery/cg_01", &symbols).unwrap(),
+            Some(Value::Bool(true))
+        );
+        assert_eq!(
+            read_object("gallery/cg_02", &symbols).unwrap(),
+            Some(Value::Bool(true))
         );
     }
 }

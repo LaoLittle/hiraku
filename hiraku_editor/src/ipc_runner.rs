@@ -42,9 +42,9 @@ use hiraku_engine::{
         HirakuPointerPhase, HirakuScrollInput, HirakuScrollUnit,
     },
     runtime_control::{
-        RestartState, RuntimeControl, RuntimeControlStatus, RuntimeExitPolicy,
-        RuntimeExitRequested, RuntimeProjectSwitchEvent, RuntimeStepFrame, SeekOutcome,
-        TaggedRuntimeControl,
+        HostCheckpointRecording, RestartState, RuntimeControl, RuntimeControlStatus,
+        RuntimeExitPolicy, RuntimeExitRequested, RuntimeProjectSwitchEvent, RuntimeStepFrame,
+        SeekOutcome, TaggedRuntimeControl,
     },
 };
 use hiraku_ipc::{
@@ -853,6 +853,7 @@ pub fn run_engine_ipc_runner(args: EngineRunnerArgs) -> ExitCode {
         ));
 
         app.insert_resource(RuntimeExitPolicy::NotifyHost);
+        app.insert_resource(HostCheckpointRecording::ENABLED);
         app.add_plugins(HirakuPluginGroup);
         let render_bridge = RenderIpcBridge::new(
             writer.clone(),
@@ -2868,6 +2869,7 @@ mod tests {
                     ScheduleRunnerPlugin::run_loop(Duration::from_millis(4)),
                 ));
                 app.insert_resource(RuntimeExitPolicy::NotifyHost);
+        app.insert_resource(HostCheckpointRecording::ENABLED);
                 app.add_plugins(HirakuPluginGroup);
                 let render_bridge = RenderIpcBridge::new(
                     writer.clone(),
@@ -3223,6 +3225,7 @@ mod tests {
                     ScheduleRunnerPlugin::run_loop(Duration::from_millis(4)),
                 ));
                 app.insert_resource(RuntimeExitPolicy::NotifyHost);
+        app.insert_resource(HostCheckpointRecording::ENABLED);
                 app.insert_resource(LateTextureTrigger(late_phase_runner));
                 app.add_plugins(HirakuPluginGroup);
                 let render_bridge = RenderIpcBridge::new(
@@ -3943,6 +3946,7 @@ mod tests {
                     ScheduleRunnerPlugin::run_loop(Duration::from_millis(4)),
                 ));
                 app.insert_resource(RuntimeExitPolicy::NotifyHost);
+        app.insert_resource(HostCheckpointRecording::ENABLED);
                 app.add_plugins(HirakuPluginGroup);
                 let render_bridge = RenderIpcBridge::new(
                     writer.clone(),

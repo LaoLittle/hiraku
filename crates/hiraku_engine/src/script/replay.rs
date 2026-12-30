@@ -289,6 +289,21 @@ impl ReplayJournal {
 
     fn prefix_digest(&self, end: usize) -> [u8; 32] {
         debug_assert!(end <= self.events.len());
+        let chain = self.events.prefix_chain_digest(end);
+        let mut hash = blake3::Hasher::new();
+        hash.update(b"hiraku/replay/anchor/v2\0");
+        hash.update(&self.random_seed.to_le_bytes());
+        hash_str(&mut hash, &self.entry_script);
+        hash.update(&(end as u64).to_le_bytes());
+        hash.update(&chain);
+        *hash.finalize().as_bytes()
+    }
+
+    /// Legacy O(N) anchor digest (`hiraku/replay/anchor/v1\0`) retained solely as
+    /// a fallback in `playback_from` so saved entry baselines created prior to
+    /// rolling prefix chains remain recoverable.
+    fn legacy_prefix_digest_v1(&self, end: usize) -> [u8; 32] {
+        debug_assert!(end <= self.events.len());
         let mut hash = blake3::Hasher::new();
         hash.update(b"hiraku/replay/anchor/v1\0");
         hash.update(&self.random_seed.to_le_bytes());
@@ -307,6 +322,17 @@ impl ReplayJournal {
             event_index: end as u64,
             prefix_digest: self.prefix_digest(end),
         }
+    }
+
+    /// Strict O(1) prefix-lineage verification against a live `ReplayAnchor`.
+    pub(crate) fn matches_anchor(&self, anchor: &ReplayAnchor) -> bool {
+        if self.validate_playable().is_err() {
+            return false;
+        }
+        let Ok(start) = usize::try_from(anchor.event_index) else {
+            return false;
+        };
+        start <= self.events.len() && self.prefix_digest(start) == anchor.prefix_digest
     }
 
     pub fn playback(&self) -> Result<ReplayCursor<'_>, ReplayError> {
@@ -332,7 +358,9 @@ impl ReplayJournal {
                 self.events.len()
             )));
         }
-        if self.prefix_digest(start) != anchor.prefix_digest {
+        if self.prefix_digest(start) != anchor.prefix_digest
+            && self.legacy_prefix_digest_v1(start) != anchor.prefix_digest
+        {
             return Err(ReplayError::InvalidAnchor(
                 "anchor prefix digest does not match journal".into(),
             ));

@@ -1043,244 +1043,11 @@ pub(super) fn finish_dialogue_advance(
     }
 }
 
-/// Up to 5 extra lines after the frame's primary advance (6 lines/frame max).
-const CTRL_FAST_FORWARD_MAX_EXTRA_LINES: usize = 5;
-#[cfg(not(target_arch = "wasm32"))]
-const CTRL_FAST_FORWARD_FRAME_BUDGET: std::time::Duration = std::time::Duration::from_millis(4);
-
-fn can_step_extra_fast_forward_line(world: &mut World) -> bool {
-    if !crate::storage::storage_ready() {
-        return false;
-    }
-    if world
-        .get_resource::<crate::runtime_control::ExitDrain>()
-        .is_some_and(|exit| exit.is_pending())
-    {
-        return false;
-    }
-    if world
-        .get_resource::<crate::dependencies::ScriptDependencies>()
-        .is_some_and(|deps| deps.loading)
-    {
-        return false;
-    }
-    if world
-        .get_resource::<crate::stage_inspect::HostPauseState>()
-        .is_some_and(|pause| pause.paused)
-    {
-        return false;
-    }
-    if world
-        .get_resource::<Time<super::clock::SceneClock>>()
-        .is_some_and(|clock| clock.context().paused)
-    {
-        return false;
-    }
-    if world
-        .get_resource::<crate::runtime_control::HostSeekTarget>()
-        .is_some_and(|seek| seek.current.is_some())
-    {
-        return false;
-    }
-    if world
-        .get_resource::<crate::input::HirakuTextFocus>()
-        .is_some_and(|focus| focus.0.is_some())
-    {
-        return false;
-    }
-    if world
-        .get_resource::<super::SceneChoiceState>()
-        .is_some_and(|choice| choice.waiting.is_some())
-    {
-        return false;
-    }
-    if world
-        .get_resource::<super::ScreenUiState>()
-        .is_some_and(|screens| screens.has_modal() || screens.interface_hidden)
-    {
-        return false;
-    }
-    if world
-        .get_resource::<super::PendingScriptCommands>()
-        .is_none_or(|pending| !pending.is_settled())
-    {
-        return false;
-    }
-    if world
-        .get_resource::<super::DialogueHistoryState>()
-        .is_some_and(|history| history.seek.forward.is_some())
-    {
-        return false;
-    }
-    let Some(pacing) = world.get_resource::<super::playback::FastForward>() else {
-        return false;
-    };
-    if !pacing.active || pacing.capturing_world || pacing.duration_scale != 0.0 {
-        return false;
-    }
-    let Some(dialogue) = world.get_resource::<DialogueState>() else {
-        return false;
-    };
-    if !dialogue.fast_forward_held {
-        return false;
-    }
-    let Some(waiting_request) = dialogue.waiting.as_ref().and_then(|wait| wait.request) else {
-        return false;
-    };
-    let Some(scene) = world.get_resource::<SceneSharedState>() else {
-        return false;
-    };
-    if !scene.0.input_mode.enabled
-        || !scene.0.input_mode.permissions.advance
-        || !scene.0.input_mode.permissions.fast_forward
-        || scene.0.exit_crossfade_pending
-    {
-        return false;
-    }
-    let policy = world
-        .get_resource::<UserSettings>()
-        .map(|settings| settings.reading)
-        .unwrap_or_default();
-    if !policy.skip_unread
-        && !policy.force_skip_unread
-        && scene.0.reading.is_some_and(|page| !page.previously_read)
-    {
-        return false;
-    }
-    let Some(runtime) = world.get_resource::<ScriptRuntimeState>() else {
-        return false;
-    };
-    if runtime.restore_pending
-        || runtime.is_failed()
-        || runtime.needs_failure_cleanup()
-        || runtime.entry_capture_pending()
-        || runtime.composition.active()
-        || runtime.pending_request() != Some(waiting_request)
-    {
-        return false;
-    }
-    if world
-        .get_resource::<super::PendingMovieWaits>()
-        .is_some_and(|movies| movies.is_waiting(runtime))
-    {
-        return false;
-    }
-    let Some(story) = runtime.story() else {
-        return false;
-    };
-    if story.navigation_pending()
-        || story.has_pending_native_io()
-        || story.awaits_choice(waiting_request)
-        || !story.at_snapshot_boundary()
-    {
-        return false;
-    }
-    let mut save_captures = world.query_filtered::<(), With<super::save_preview::PendingSlotMutation>>();
-    if save_captures.iter(world).next().is_some() {
-        return false;
-    }
-    true
-}
-
-fn advance_dialogue_for_fast_forward(
-    mut commands: Commands,
-    mut dialogue_state: ResMut<DialogueState>,
-    mut animations: ResMut<AnimationState>,
-    mut dialogue_chars: Query<&mut DialogueCharSpan>,
-    mut scene: Option<ResMut<SceneSharedState>>,
-    mut runtime: Option<ResMut<ScriptRuntimeState>>,
-    preferences: Res<UserSettings>,
-    printer_settings: Option<Res<crate::vfs::settings::PrinterSettings>>,
-    mut voices: Option<ResMut<VoiceState>>,
-) -> bool {
-    reveal_all_dialogue_chars(&mut dialogue_state, &mut dialogue_chars);
-    dialogue_state.auto_elapsed = 0.0;
-    dialogue_state.auto_waiting_voice = false;
-    let mut accepted = Vec::new();
-    dialogue_state.release_reveal_waits(None, |message| accepted.push(message));
-    let kept = dialogue_state.keep_on_advance;
-    let advanced = if let Some(waiting) = dialogue_state.waiting.take() {
-        dialogue_state.speech.stop();
-        if let Some(animation_id) = waiting.animation_id {
-            animations.completed.insert(animation_id);
-        }
-        if let Some(request) = waiting.request {
-            accepted.push(ScriptResponseMessage {
-                request,
-                response: ScriptResponse::Continue,
-            });
-        }
-        true
-    } else {
-        false
-    };
-    if let Some(runtime) = runtime.as_deref_mut() {
-        for message in accepted {
-            runtime.accept_response(message);
-        }
-    }
-    if advanced {
-        let clear_on_advance = printer_settings
-            .as_deref()
-            .is_some_and(|settings| settings.clear_on_advance);
-        finish_dialogue_advance(
-            &mut commands,
-            &mut dialogue_state,
-            scene.as_deref_mut(),
-            runtime.as_deref_mut(),
-            clear_on_advance,
-        );
-        if !kept
-            && cut_page_voice(&preferences, dialogue_state.auto_enabled)
-            && let Some(voices) = voices.as_deref_mut()
-        {
-            super::audio_runtime::finish_all_voices(&mut commands, &mut animations, voices);
-        }
-    }
-    advanced
-}
-
-/// During held Ctrl fast-forward (`delay == 0.0`), step up to a bounded number
-/// of additional dialogue lines within the same frame before UI recomposition
-/// and rendering, capturing rollback checkpoints for every intermediate line
-/// and stopping immediately at any choice, modal, movie, unread gate, or wait.
-pub(crate) fn fast_forward_extra_lines_in_frame(world: &mut World) {
-    #[cfg(not(target_arch = "wasm32"))]
-    let start = std::time::Instant::now();
-    let mut stepped_any = false;
-    for _ in 0..CTRL_FAST_FORWARD_MAX_EXTRA_LINES {
-        #[cfg(not(target_arch = "wasm32"))]
-        if start.elapsed() >= CTRL_FAST_FORWARD_FRAME_BUDGET {
-            break;
-        }
-        if !can_step_extra_fast_forward_line(world) {
-            break;
-        }
-        // Snapshot the current settled line before advancing past it so every
-        // intermediate line preserves its exact rollback checkpoint & history.
-        let _ = world.run_system_cached(super::poll_pending_character_shows);
-        let _ = world.run_system_cached(super::sync_scene_snapshot);
-        let _ = world.run_system_cached(super::story_loops::capture);
-        let _ = world.run_system_cached(crate::script::entry_baseline::capture_script_entry_baseline);
-        let _ = world.run_system_cached(super::history::capture_checkpoint);
-
-        let advanced = world
-            .run_system_cached(advance_dialogue_for_fast_forward)
-            .unwrap_or(false);
-        if !advanced {
-            break;
-        }
-        stepped_any = true;
-
-        let _ = world.run_system_cached(super::drive_story_runtime);
-        let _ = world.run_system_cached(super::process_script_commands);
-        let _ = world.run_system_cached(super::screen_ui::retire_unclaimed_handoff_screen_ui);
-        let _ = world.run_system_cached(super::apply_animation_cancellations);
-    }
-    if stepped_any {
-        world.write_message(bevy::window::RequestRedraw);
-    }
-}
+/// Held Ctrl fast-forward advances smoothly at 1 dialogue line per rendered
+/// frame (driven by `advance_dialogue_on_input` + `drive_story_runtime` +
+/// `process_script_commands`) so every line displays one-by-one without
+/// invisibly skipping intermediate lines inside a single frame.
+pub(crate) fn fast_forward_extra_lines_in_frame(_world: &mut World) {}
 
 pub(super) fn cut_page_voice(settings: &UserSettings, auto: bool) -> bool {
     settings.cut_voice_on_advance && !(auto && settings.reading.auto_voice == crate::storage::AutoVoice::NextVoiced)
@@ -1890,15 +1657,15 @@ mod preference_tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
-    fn ctrl_fast_forward_advances_multiple_lines_per_frame_and_stops_at_choice_and_unread() {
-        const CHILD: &str = "HIRAKU_CTRL_FF_MULTILINE_CHILD";
+    fn ctrl_fast_forward_advances_smoothly_one_line_per_frame_and_stops_at_choice_and_unread() {
+        const CHILD: &str = "HIRAKU_CTRL_FF_SMOOTH_CHILD";
         let test_name = format!(
-            "{}::ctrl_fast_forward_advances_multiple_lines_per_frame_and_stops_at_choice_and_unread",
+            "{}::ctrl_fast_forward_advances_smoothly_one_line_per_frame_and_stops_at_choice_and_unread",
             module_path!().split_once("::").unwrap().1
         );
         if std::env::var(CHILD).ok().as_deref() != Some(test_name.as_str()) {
             let root = std::env::temp_dir()
-                .join(format!("hiraku-ctrl-ff-multi-{}", uuid::Uuid::new_v4()));
+                .join(format!("hiraku-ctrl-ff-smooth-{}", uuid::Uuid::new_v4()));
             std::fs::create_dir_all(&root).unwrap();
             let status = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", &test_name, "--nocapture", "--test-threads=1"])
@@ -1907,7 +1674,7 @@ mod preference_tests {
                 .status()
                 .unwrap();
             let _ = std::fs::remove_dir_all(&root);
-            assert!(status.success(), "ctrl multi-line fast-forward subprocess failed");
+            assert!(status.success(), "ctrl smooth 1-line-per-frame fast-forward subprocess failed");
             return;
         }
 
@@ -2065,10 +1832,11 @@ mod preference_tests {
 
         let root = std::env::current_dir().unwrap();
 
-        // Case A: 12 lines + choice + post-choice line with `force_skip_unread = true`.
-        let mut script_a = String::new();
+        // Case A: 12 lines (with non-dialogue state updates between lines) + choice +
+        // post-choice line with `force_skip_unread = true`.
+        let mut script_a = String::from("global var counter: Int = 0\n");
         for i in 1..=12 {
-            script_a.push_str(&format!("\"Alice\": \"Line {i}\"\n"));
+            script_a.push_str(&format!("counter += 1\n\"Alice\": \"Line {i}\"\n"));
         }
         script_a.push_str(
             r#"
@@ -2079,40 +1847,61 @@ mod preference_tests {
             "Alice": "After choice"
             "#,
         );
-        let mut app_a = build_app(&root, "multi_choice.hks", &script_a, true);
+        let mut app_a = build_app(&root, "smooth_choice.hks", &script_a, true);
         // Frame 1: reach Line 1.
         app_a.update();
         assert_eq!(
             app_a.world().resource::<DialogueHistoryState>().entries.len(),
             1
         );
+        assert_eq!(
+            app_a.world().resource::<DialogueHistoryState>().entries[0].text,
+            "Line 1"
+        );
 
-        // Hold Ctrl fast-forward and run 1 frame: must advance > 1 line in a single tick!
+        // Hold Ctrl fast-forward: every rendered frame must advance smoothly by
+        // exactly 1 dialogue line (displaying every line without multi-line jumps),
+        // executing intervening non-dialogue commands cleanly within the same frame.
         app_a
             .world_mut()
             .write_message(HirakuActionInput(HirakuAction::FastForwardHeld(true)));
-        app_a
-            .world_mut()
-            .resource_mut::<Time>()
-            .advance_by(Duration::from_millis(16));
-        app_a.update();
+        for expected_line in 2..=12usize {
+            app_a
+                .world_mut()
+                .resource_mut::<Time>()
+                .advance_by(Duration::from_millis(16));
+            app_a.update();
 
-        let entries_after_one_tick = app_a
-            .world()
-            .resource::<DialogueHistoryState>()
-            .entries
-            .len();
-        assert!(
-            entries_after_one_tick > 2,
-            "Ctrl fast-forward must advance multiple dialogue lines in a single frame (got {entries_after_one_tick} total entries)"
-        );
-        // Every intermediate skipped line must retain its rollback checkpoint!
+            let history = app_a.world().resource::<DialogueHistoryState>();
+            assert_eq!(
+                history.entries.len(),
+                expected_line,
+                "Ctrl fast-forward must advance exactly 1 dialogue line per frame (expected {expected_line}, got {})",
+                history.entries.len()
+            );
+            assert_eq!(
+                history.entries.last().unwrap().text,
+                format!("Line {expected_line}")
+            );
+            assert_eq!(
+                app_a
+                    .world()
+                    .resource::<ScriptRuntimeState>()
+                    .story()
+                    .unwrap()
+                    .export_global("smooth_choice.counter")
+                    .unwrap(),
+                Some(hiraku_script::Value::Int(expected_line as i64)),
+                "non-dialogue statements between lines must execute cleanly in the same frame"
+            );
+        }
+        // Every displayed line must retain its rollback checkpoint!
         {
             let history = app_a.world().resource::<DialogueHistoryState>();
             for (idx, record) in history.records.iter().enumerate() {
                 assert!(
                     record.checkpoint.is_some(),
-                    "intermediate line #{idx} must preserve its rollback checkpoint"
+                    "line #{idx} must preserve its rollback checkpoint"
                 );
             }
         }
