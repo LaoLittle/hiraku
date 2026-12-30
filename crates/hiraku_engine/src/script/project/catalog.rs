@@ -355,6 +355,11 @@ impl ProjectCatalog {
             } else {
                 let resolved_path = if self.sources.iter().any(|s| s.path == component_ref) {
                     component_ref.to_owned()
+                } else if let Ok(module) =
+                    hiraku_script::project::canonical_module_name(component_ref)
+                    && let Some(id) = self.story.path_for_module(&module)
+                {
+                    self.sources[id].path.clone()
                 } else {
                     return Err(format!("UI component `{component_ref}` is missing"));
                 };

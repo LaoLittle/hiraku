@@ -34,7 +34,16 @@ impl StoryProgram {
             return None;
         };
         let module = program.modules.get(entry.0 as usize)?;
-        (module.bytecode.debug.source.as_ref()?.path == path).then(|| self.clone())
+        let source_path = module.bytecode.debug.source.as_ref()?.path.as_str();
+        if source_path == path {
+            return Some(self.clone());
+        }
+        let same_root = package_root(source_path) == package_root(path);
+        let matches = same_root
+            && module.name.as_deref().is_some_and(|name| {
+                hiraku_script::project::canonical_module_name(path).as_deref() == Ok(name)
+            });
+        matches.then(|| self.clone())
     }
 
     pub(super) fn link(self) -> Result<(LinkedProgram, ModuleId), ExecutionRuntimeError> {
@@ -66,6 +75,12 @@ impl StoryProgram {
             }
         }
     }
+}
+
+fn package_root(path: &str) -> &str {
+    path.strip_prefix("hdp://")
+        .and_then(|rest| rest.find('/'))
+        .map_or("", |slash| &path[.."hdp://".len() + slash + 1])
 }
 
 fn compile_sources(sources: Vec<ScriptSource>, entry: &str) -> Result<StoryProgram, String> {

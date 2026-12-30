@@ -10,7 +10,9 @@ use crate::{
 };
 
 mod relocation;
-use relocation::relocate_execution_symbols;
+use relocation::{
+    relocate_execution_symbols, relocate_execution_symbols_preserving_fingerprints,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct ModuleId(pub u32);
@@ -131,38 +133,30 @@ impl LinkedProgram {
     /// Converts this linked program into a serializable representation.
     /// When `strip_source_text` is true, raw `.hks` source text is removed while
     /// preserving module paths and precomputed fingerprints.
+    ///
+    /// Derived execution images (`execution_bytecode`, `execution_calls`,
+    /// `private_nominals`) and per-module copies of `global_layout` are omitted
+    /// and deterministically reconstructed during [`Self::from_serializable`]
+    /// while preserving exact precomputed fingerprints.
     pub fn to_serializable(&self, strip_source_text: bool) -> SerializedLinkedProgram {
         let modules = self
             .modules
             .iter()
             .map(|module| {
-                let same_exec = Arc::ptr_eq(&module.bytecode, &module.execution_bytecode)
-                    || module.bytecode == module.execution_bytecode;
-                let bytecode = if strip_source_text {
+                let mut bytecode = if strip_source_text {
                     strip_bytecode_source((*module.bytecode).clone())
                 } else {
                     (*module.bytecode).clone()
                 };
-                let execution_bytecode = if same_exec {
-                    None
-                } else {
-                    let exec = (*module.execution_bytecode).clone();
-                    Some(if strip_source_text {
-                        strip_bytecode_source(exec)
-                    } else {
-                        exec
-                    })
-                };
+                // Canonical layout is stored once at `SerializedLinkedProgram::globals`.
+                bytecode.global_layout = None;
                 SerializedLinkedModule {
                     fingerprint: module.fingerprint.clone(),
                     id: module.id,
                     bytecode,
-                    execution_bytecode,
-                    execution_calls: module
-                        .execution_calls
-                        .as_ref()
-                        .map(|map| map.iter().map(|(&k, &v)| (k, v)).collect()),
-                    private_nominals: module.private_nominals.to_vec(),
+                    execution_bytecode: None,
+                    execution_calls: None,
+                    private_nominals: Vec::new(),
                     execution_fingerprint: module.execution_fingerprint.clone(),
                     name: module.name.clone(),
                     initialization_order: module.initialization_order.to_vec(),
@@ -182,8 +176,10 @@ impl LinkedProgram {
         data: SerializedLinkedProgram,
         native_manifest: Arc<BuiltinManifest>,
     ) -> Result<Self, String> {
+        let globals = Arc::new(data.globals);
         let mut modules = Vec::with_capacity(data.modules.len());
-        for module in data.modules {
+        let mut needs_relocation = false;
+        for mut module in data.modules {
             if module.bytecode.version != crate::BYTECODE_VERSION {
                 return Err(format!(
                     "bytecode version mismatch: archive has v{}, runtime expects v{}",
@@ -191,14 +187,22 @@ impl LinkedProgram {
                     crate::BYTECODE_VERSION
                 ));
             }
-            if let Some(exec) = &module.execution_bytecode
-                && exec.version != crate::BYTECODE_VERSION
-            {
-                return Err(format!(
-                    "execution bytecode version mismatch: archive has v{}, runtime expects v{}",
-                    exec.version,
-                    crate::BYTECODE_VERSION
-                ));
+            if module.bytecode.global_layout.is_none() {
+                module.bytecode.global_layout = Some(Arc::clone(&globals));
+            }
+            if let Some(exec) = &mut module.execution_bytecode {
+                if exec.version != crate::BYTECODE_VERSION {
+                    return Err(format!(
+                        "execution bytecode version mismatch: archive has v{}, runtime expects v{}",
+                        exec.version,
+                        crate::BYTECODE_VERSION
+                    ));
+                }
+                if exec.global_layout.is_none() {
+                    exec.global_layout = Some(Arc::clone(&globals));
+                }
+            } else {
+                needs_relocation = true;
             }
             let bytecode = Arc::new(module.bytecode);
             let execution_bytecode = match module.execution_bytecode {
@@ -221,10 +225,20 @@ impl LinkedProgram {
                 calls: module.calls.into_iter().collect(),
             });
         }
+        if needs_relocation {
+            relocate_execution_symbols_preserving_fingerprints(&mut modules, &native_manifest)
+                .map_err(|errors| {
+                    errors
+                        .into_iter()
+                        .map(|err| err.message)
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                })?;
+        }
         install_linked_callable_table(&mut modules);
         Ok(Self {
             modules: modules.into(),
-            globals: Arc::new(data.globals),
+            globals,
             native_manifest,
         })
     }

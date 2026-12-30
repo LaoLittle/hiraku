@@ -243,11 +243,17 @@ impl StoryIndex {
         let mut full = BTreeSet::new();
         let mut shallow = BTreeSet::new();
         let mut pending = vec![entry_id];
-        pending.extend(
-            libraries
-                .iter()
-                .filter_map(|path| self.paths.get(path).or_else(|| self.modules.get(path)).copied()),
-        );
+        pending.extend(libraries.iter().filter_map(|path| {
+            self.paths
+                .get(path)
+                .or_else(|| self.modules.get(path))
+                .or_else(|| {
+                    canonical_module_name(path)
+                        .ok()
+                        .and_then(|module| self.modules.get(&module))
+                })
+                .copied()
+        }));
         let mut dynamic = false;
         while let Some(id) = pending.pop() {
             if !full.insert(id) {

@@ -1146,7 +1146,11 @@ impl ReplayCandidate {
                     reason: DivergenceReason::NavigationChanged,
                 }));
             }
-            self.path = next_path;
+            self.path = self
+                .story
+                .current_script()
+                .map(str::to_owned)
+                .unwrap_or(next_path);
             return Ok(None);
         }
 
@@ -1311,7 +1315,10 @@ impl ReplayCandidate {
         }
         next.synchronize_input_mode(&self.presentation.scene.input_mode);
         next.synchronize_ui_roles(&self.ui_registry);
-        self.path = next_path;
+        self.path = next
+            .entry_path()
+            .map(str::to_owned)
+            .unwrap_or(next_path);
         self.story = next;
         self.entry_baseline = None;
     }

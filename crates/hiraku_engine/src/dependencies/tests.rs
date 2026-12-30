@@ -41,7 +41,7 @@ fn prefetch_uses_cpu_assets_for_loose_parts_and_render_assets_for_atlases() {
         ..default()
     };
     state.set_cpu_sources(BTreeSet::from(["alice.png".into()]));
-    state.manifests.insert(String::new(), Some(manifest()));
+    state.manifests.insert(String::new(), Some(LoadedManifest::new(manifest())));
     state.move_window(BTreeSet::from([("scene.hks".into(), 0)]), assets);
     let demand = assets.load::<AtlasSource>("alice.png");
     assert_eq!(state.handles["alice.png"].id(), demand.id().untyped());
@@ -65,7 +65,7 @@ fn changing_the_ceiling_rebalances_current_and_historical_prefetch() {
     };
     // Supply a known headroom independent of the machine running this test.
     state.budget.limit(32, bevy::platform::time::Instant::now(), || Some(256));
-    state.manifests.insert(String::new(), Some(manifest()));
+    state.manifests.insert(String::new(), Some(LoadedManifest::new(manifest())));
     let frontier = |node| BTreeSet::from([("scene.hks".to_owned(), node)]);
     state.move_window(frontier(0), assets);
     state.move_window(frontier(1), assets);
@@ -100,7 +100,7 @@ fn navigation_does_not_wait_for_retained_background_prefetch() {
         .windows
         .insert("common.hks".into(), ResourceGraph::default());
     let mut state = ScriptDependencies::default();
-    state.manifests.insert(String::new(), Some(manifest));
+    state.manifests.insert(String::new(), Some(LoadedManifest::new(manifest)));
     state.move_window(BTreeSet::from([("scene.hks".into(), 0)]), assets);
     assert!(!state.handles.is_empty());
     let vfs = Arc::new(HdpVfs::new("unused-fixture-root"));
@@ -223,5 +223,101 @@ fn stage_preserving_navigation_loading_screen_blocks_input_without_black_flash()
             .iter(app.world())
             .next()
             .is_none()
+    );
+}
+
+#[test]
+fn hyphenated_hdp_scripts_resolve_in_prepare_move_window_and_lookahead() {
+    use crate::script::navigation::{NavigationRequest, resolve_navigation_path};
+    use hiraku_script::runtime::{BuiltinCall, BuiltinId, CallArgument, Value};
+
+    let mut app = App::new();
+    app.add_plugins((MinimalPlugins, bevy::asset::AssetPlugin::default()))
+        .init_asset::<Image>();
+    let assets = app.world().resource::<AssetServer>();
+
+    let manifest = DependencyManifest {
+        version: DEPENDENCY_VERSION,
+        image_bytes: BTreeMap::from([
+            ("bg/scn001-entry.png".into(), 16),
+            ("bg/scn001-next.png".into(), 16),
+            ("bg/unlock-ch01.png".into(), 16),
+        ]),
+        exports: BTreeMap::new(),
+        resident: BTreeSet::new(),
+        conservative: BTreeMap::new(),
+        scripts: BTreeMap::new(),
+        windows: BTreeMap::from([
+            (
+                "scripts/scn001-end.hks".into(),
+                ResourceGraph {
+                    entry: Some(0),
+                    functions: BTreeMap::new(),
+                    nodes: vec![
+                        node(0, "bg/scn001-entry.png", &[1]),
+                        node(10, "bg/scn001-next.png", &[]),
+                    ],
+                },
+            ),
+            (
+                "scripts/common/unlock-book-ch01.hks".into(),
+                ResourceGraph {
+                    entry: Some(0),
+                    functions: BTreeMap::new(),
+                    nodes: vec![node(0, "bg/unlock-ch01.png", &[])],
+                },
+            ),
+        ]),
+    };
+
+    let mut state = ScriptDependencies {
+        preload_budget_bytes: 1024,
+        lookahead_steps: 4,
+        ..default()
+    };
+    state
+        .budget
+        .limit(1024, bevy::platform::time::Instant::now(), || Some(4096));
+    state
+        .manifests
+        .insert("hdp://main.hdp/".into(), Some(LoadedManifest::new(manifest)));
+
+    let vfs = Arc::new(HdpVfs::new("unused-hyphen-fixture-root"));
+
+    // Simulate `story.goto(@scripts.scn001_end)` originating from inside `main.hdp`.
+    let goto_call = BuiltinCall {
+        builtin: BuiltinId(0),
+        receiver: None,
+        arguments: vec![CallArgument {
+            label: None,
+            value: Value::Module("scripts.scn001_end".into()),
+        }],
+    };
+    let request = NavigationRequest::from_goto_call(&goto_call).expect("goto request");
+    assert_eq!(request.path, "scripts/scn001_end.hks");
+    let resolved = resolve_navigation_path(&vfs, Some("hdp://main.hdp/startup.hks"), &request.path);
+    assert_eq!(resolved, "hdp://main.hdp/scripts/scn001_end.hks");
+
+    // `prepare` must resolve the hyphenated manifest key and populate BOTH entry and lookahead images.
+    let _ready = state
+        .prepare(&vfs, assets, &resolved)
+        .expect("prepare must resolve hyphenated script in dependency manifest");
+    assert!(
+        state.protects("hdp://main.hdp/bg/scn001-entry.png"),
+        "entry image should be admitted into preload window"
+    );
+    assert!(
+        state.protects("hdp://main.hdp/bg/scn001-next.png"),
+        "lookahead image from window::collect should be admitted into preload window"
+    );
+
+    // Direct `move_window` with an underscore path must also resolve via `LoadedManifest`.
+    state.move_window(
+        BTreeSet::from([("hdp://main.hdp/scripts/common/unlock_book_ch01.hks".into(), 0)]),
+        assets,
+    );
+    assert!(
+        state.protects("hdp://main.hdp/bg/unlock-ch01.png"),
+        "move_window must resolve hyphenated script key for lookahead"
     );
 }

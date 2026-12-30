@@ -169,11 +169,31 @@ impl UiDocument {
         native_manifest: Arc<BuiltinManifest>,
     ) -> Result<Self, String> {
         let program = LinkedProgram::from_serializable(data.program, native_manifest)?;
+        let execution_entry_symbol = match data.entry_symbol {
+            Some(symbol) => {
+                let entry_module = program.modules.get(data.entry.0 as usize).ok_or_else(|| {
+                    format!("UI entry module {} out of range", data.entry.0)
+                })?;
+                let index = entry_module
+                    .bytecode
+                    .function_index(symbol)
+                    .ok_or_else(|| "UI entry function missing from bytecode".to_string())?;
+                Some(
+                    entry_module
+                        .execution_bytecode()
+                        .functions()
+                        .get(index)
+                        .ok_or_else(|| "UI execution entry function missing".to_string())?
+                        .name,
+                )
+            }
+            None => data.execution_entry_symbol,
+        };
         Ok(Self {
             program,
             entry: data.entry,
             entry_symbol: data.entry_symbol,
-            execution_entry_symbol: data.execution_entry_symbol,
+            execution_entry_symbol,
             entry_mode: data.entry_mode,
             owned_globals: data.owned_globals,
             library_globals: data.library_globals,

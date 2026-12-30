@@ -7,6 +7,21 @@ pub(super) fn relocate_execution_symbols(
     modules: &mut [LinkedModule],
     natives: &BuiltinManifest,
 ) -> Result<(), Vec<LinkError>> {
+    relocate_execution_symbols_inner(modules, natives, true)
+}
+
+pub(super) fn relocate_execution_symbols_preserving_fingerprints(
+    modules: &mut [LinkedModule],
+    natives: &BuiltinManifest,
+) -> Result<(), Vec<LinkError>> {
+    relocate_execution_symbols_inner(modules, natives, false)
+}
+
+fn relocate_execution_symbols_inner(
+    modules: &mut [LinkedModule],
+    natives: &BuiltinManifest,
+    recompute_fingerprints: bool,
+) -> Result<(), Vec<LinkError>> {
     fn nominal_ids(ty: &crate::ScriptType, ids: &mut BTreeSet<SymbolId>) {
         use crate::ScriptType as T;
         match ty {
@@ -258,6 +273,9 @@ pub(super) fn relocate_execution_symbols(
         }
         module.execution_calls = Some(calls);
         relocated.push(index);
+    }
+    if !recompute_fingerprints {
+        return Ok(());
     }
     let jobs = relocated
         .iter()

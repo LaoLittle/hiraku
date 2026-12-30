@@ -13,6 +13,52 @@ pub struct LoadingScreen {
     pub custom: bool,
 }
 
+struct LoadedManifest {
+    manifest: DependencyManifest,
+    /// Canonical module name (e.g. `scripts.scn001_end`) -> real manifest key
+    /// (e.g. `scripts/scn001-end.hks`) so navigation requests derived from
+    /// `@scripts.scn001_end` resolve hyphenated `.hks` files cleanly.
+    by_module: BTreeMap<String, String>,
+}
+
+impl LoadedManifest {
+    fn new(manifest: DependencyManifest) -> Self {
+        let mut by_module = BTreeMap::new();
+        for key in manifest.windows.keys() {
+            if let Ok(module) = hiraku_script::project::canonical_module_name(key) {
+                by_module.entry(module).or_insert_with(|| key.clone());
+            }
+        }
+        Self {
+            manifest,
+            by_module,
+        }
+    }
+
+    fn resolve_window_key<'a>(&'a self, relative: &str) -> Option<&'a str> {
+        if let Some((key, _)) = self.manifest.windows.get_key_value(relative) {
+            return Some(key.as_str());
+        }
+        let module = hiraku_script::project::canonical_module_name(relative).ok()?;
+        self.by_module.get(&module).map(String::as_str)
+    }
+
+    fn window<'a>(
+        &'a self,
+        relative: &str,
+    ) -> Option<(&'a str, &'a hiraku_hdp::dependencies::ResourceGraph)> {
+        if let Some((key, graph)) = self.manifest.windows.get_key_value(relative) {
+            return Some((key.as_str(), graph));
+        }
+        let module = hiraku_script::project::canonical_module_name(relative).ok()?;
+        let key = self.by_module.get(&module)?;
+        self.manifest
+            .windows
+            .get_key_value(key)
+            .map(|(k, g)| (k.as_str(), g))
+    }
+}
+
 #[derive(Resource)]
 pub struct ScriptDependencies {
     /// Optional lower ceiling for speculative decoded image bytes; zero disables
@@ -22,8 +68,8 @@ pub struct ScriptDependencies {
     budget: budget::PreloadBudget,
     pub lookahead_steps: usize,
     pub retain_steps: usize,
-    manifests: BTreeMap<String, Option<DependencyManifest>>,
-    manifest_tasks: BTreeMap<String, crate::storage::StorageTask<Option<DependencyManifest>>>,
+    manifests: BTreeMap<String, Option<LoadedManifest>>,
+    manifest_tasks: BTreeMap<String, crate::storage::StorageTask<Option<LoadedManifest>>>,
     positions_pending: bool,
     waiting_manifest: bool,
     handles: BTreeMap<String, UntypedHandle>,
@@ -113,11 +159,11 @@ pub(crate) fn update_resource_window(
             }
         }
         let (root, relative) = package_path(&path);
-        if let Some(Some(manifest)) = state.manifests.get(&root)
-            && let Some(graph) = manifest.windows.get(&relative)
+        if let Some(Some(loaded)) = state.manifests.get(&root)
+            && let Some((resolved_key, graph)) = loaded.window(&relative)
             && let Some(node) = window::locate(graph, offset)
         {
-            frontier.insert((path, node));
+            frontier.insert((format!("{root}{resolved_key}"), node));
         }
     }
     if state.positions_pending { return; }
@@ -187,7 +233,7 @@ impl ScriptDependencies {
             if manifest.version != DEPENDENCY_VERSION {
                 return Err(format!("unsupported dependency manifest version {}; rebuild the package", manifest.version));
             }
-            Ok(Some(manifest))
+            Ok(Some(LoadedManifest::new(manifest)))
         }));
         Ok(false)
     }
@@ -201,21 +247,26 @@ impl ScriptDependencies {
         self.revision = self.revision.saturating_add(1);
         let mut ahead = Vec::new();
         let mut costs = BTreeMap::new();
-        for (root, manifest) in &self.manifests {
-            let Some(manifest) = manifest else {
+        for (root, loaded) in &self.manifests {
+            let Some(loaded) = loaded else {
                 continue;
             };
             let seeds = self.frontier.iter().filter_map(|(path, node)| {
                 let (owner, relative) = package_path(path);
-                (owner == *root).then_some((relative, *node))
+                if owner != *root {
+                    return None;
+                }
+                let resolved = loaded.resolve_window_key(&relative)?.to_owned();
+                Some((resolved, *node))
             });
             ahead.extend(
-                window::collect(manifest, seeds, self.lookahead_steps, 256)
+                window::collect(&loaded.manifest, seeds, self.lookahead_steps, 256)
                     .into_iter()
                     .map(|path| asset_path(root, &path)),
             );
             costs.extend(
-                manifest
+                loaded
+                    .manifest
                     .image_bytes
                     .iter()
                     .map(|(path, bytes)| (asset_path(root, path), *bytes)),
@@ -276,10 +327,12 @@ impl ScriptDependencies {
             }
             let mut frontier = BTreeSet::new();
             let (root, relative) = package_path(script);
-            if let Some(Some(manifest)) = self.manifests.get(&root) {
-                let graph = manifest.windows.get(&relative).ok_or_else(|| format!("script `{script}` is missing from the dependency manifest; rebuild the package"))?;
+            if let Some(Some(loaded)) = self.manifests.get(&root) {
+                let (resolved_key, graph) = loaded.window(&relative).ok_or_else(|| {
+                    format!("script `{script}` is missing from the dependency manifest; rebuild the package")
+                })?;
                 if let Some(entry) = graph.entry {
-                    frontier.insert((script.to_owned(), entry));
+                    frontier.insert((format!("{root}{resolved_key}"), entry));
                 }
             }
             self.move_window(frontier, assets);

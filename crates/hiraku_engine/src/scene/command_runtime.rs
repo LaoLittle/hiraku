@@ -1597,7 +1597,12 @@ pub(crate) fn process_script_commands(mut redraw: crate::redraw::Redraw, mut ctx
                             Err(_) => journal.complete = false,
                         }
                     }
-                    script_runtime.current_script = Some(target);
+                    let called_script = script_runtime
+                        .story()
+                        .and_then(StoryRuntime::current_script)
+                        .map(str::to_owned)
+                        .unwrap_or(target);
+                    script_runtime.current_script = Some(called_script);
                     frontend.runtime_started = true;
                     frontend.notice = None;
                     continue;
@@ -1771,9 +1776,14 @@ pub(crate) fn process_script_commands(mut redraw: crate::redraw::Redraw, mut ctx
                 } else {
                     script_runtime.initialize_input_mode(&shared_state.0.input_mode);
                 }
+                let entry_script = script_runtime
+                    .story()
+                    .and_then(StoryRuntime::entry_path)
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| target.clone());
                 if host_restart || navigation.reset == NavigationReset::Session {
                     script_runtime.replay = Some(crate::script::replay::ReplayJournal::recording(
-                        target.clone(),
+                        entry_script.clone(),
                     ));
                     script_runtime.replay_dialogue.clear();
                 }
@@ -1782,12 +1792,7 @@ pub(crate) fn process_script_commands(mut redraw: crate::redraw::Redraw, mut ctx
                     dependencies.error = None;
                     host_control.restart = crate::runtime_control::RestartState::Restarted;
                 }
-                let entry_script = script_runtime
-                    .story()
-                    .and_then(StoryRuntime::entry_path)
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| target.clone());
-                script_runtime.current_script = Some(target);
+                script_runtime.current_script = Some(entry_script.clone());
                 script_runtime.schedule_entry_capture(entry_script);
                 if let Some(ticket) = host_nav_ticket {
                     pending_script_commands.record_host_navigation_installed(ticket);

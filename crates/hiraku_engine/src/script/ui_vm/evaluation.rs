@@ -976,7 +976,7 @@ pub(crate) fn ui_manifest_for_bundle(
 pub(crate) fn compile_project_ui_documents(
     sources: &[hiraku_script::ScriptSource],
     story_models: StoryModelTypes,
-) -> Result<BTreeMap<String, crate::script::bytecode_bundle::SerializedUiBundleEntry>, String> {
+) -> Result<crate::script::bytecode_bundle::CompiledUiBundle, String> {
     let values = UiContext::default();
     let mut ui_entries: Vec<(String, Option<String>, Option<String>)> = Vec::new();
     let mut compiled_sources = vec![
@@ -1053,16 +1053,16 @@ pub(crate) fn compile_project_ui_documents(
         })
         .collect();
 
-    let mut out = BTreeMap::new();
-    let mut compiled_cache: BTreeMap<(String, Option<String>), crate::script::bytecode_bundle::SerializedUiBundleEntry> =
-        BTreeMap::new();
+    let mut documents = Vec::new();
+    let mut keys = BTreeMap::new();
+    let mut compiled_cache: BTreeMap<(String, Option<String>), usize> = BTreeMap::new();
     for (entry_path, entry_fn, key) in ui_entries {
         let Some(key) = key else {
             continue;
         };
         let cache_key = (entry_path.clone(), entry_fn.clone());
-        if let Some(existing) = compiled_cache.get(&cache_key) {
-            out.insert(key, existing.clone());
+        if let Some(&idx) = compiled_cache.get(&cache_key) {
+            keys.insert(key, idx);
             continue;
         }
         let selected = index.ui_sources_for(sources, &entry_path)?;
@@ -1104,10 +1104,12 @@ pub(crate) fn compile_project_ui_documents(
             namespaces: entry_namespaces,
             document: document.to_serializable(true),
         };
-        compiled_cache.insert(cache_key, bundle_entry.clone());
-        out.insert(key, bundle_entry);
+        let idx = documents.len();
+        documents.push(bundle_entry);
+        compiled_cache.insert(cache_key, idx);
+        keys.insert(key, idx);
     }
-    Ok(out)
+    Ok(crate::script::bytecode_bundle::CompiledUiBundle { documents, keys })
 }
 
 impl hiraku_script::hir::HirPass for StoryModelTypes {
