@@ -114,15 +114,57 @@ impl UiContext {
         &self.story
     }
 
-    pub(crate) fn update_models(&mut self, models: &crate::ui::UiModels) {
+    pub(crate) fn update_services(&mut self, models: &crate::ui::UiModels) {
         self.service_revisions.clone_from(&models.service_revisions);
         self.current_music.clone_from(&models.current_music);
-        self.fixed_pitch_families.clone_from(&models.fixed_pitch_families);
+        self.fixed_pitch_families
+            .clone_from(&models.fixed_pitch_families);
         self.font_collection.clone_from(&models.font_collection);
         self.localization.clone_from(&models.localization);
         self.voice_characters = models.voice_characters.clone();
         self.countdowns.clone_from(&models.countdowns);
         self.preferences.clone_from(&models.preferences);
+    }
+
+    /// Copies only the host services referenced by `\0service/<name>` dependencies.
+    pub(crate) fn update_selected_services(
+        &mut self,
+        models: &crate::ui::UiModels,
+        dependencies: &std::collections::BTreeSet<String>,
+    ) {
+        for dep in dependencies {
+            let Some(service) = dep.strip_prefix("\0service/") else {
+                continue;
+            };
+            match service {
+                "preferences" => {
+                    self.preferences.clone_from(&models.preferences);
+                    self.voice_characters = models.voice_characters.clone();
+                }
+                "localization" => {
+                    self.localization.clone_from(&models.localization);
+                }
+                "fonts" => {
+                    self.fixed_pitch_families
+                        .clone_from(&models.fixed_pitch_families);
+                    self.font_collection.clone_from(&models.font_collection);
+                }
+                "music" => {
+                    self.current_music.clone_from(&models.current_music);
+                }
+                "clock" => {
+                    self.countdowns.clone_from(&models.countdowns);
+                }
+                _ => {}
+            }
+            if let Some((&key, &revision)) = models.service_revisions.get_key_value(service) {
+                self.service_revisions.insert(key, revision);
+            }
+        }
+    }
+
+    pub(crate) fn update_models(&mut self, models: &crate::ui::UiModels) {
+        self.update_services(models);
         self.story.extend(
             models
                 .roots()

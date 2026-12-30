@@ -58,7 +58,7 @@ impl std::fmt::Debug for SymbolManifest {
 
 impl PartialEq for SymbolManifest {
     fn eq(&self, other: &Self) -> bool {
-        self.symbols == other.symbols
+        Arc::ptr_eq(&self.symbols, &other.symbols) || self.symbols == other.symbols
     }
 }
 impl Eq for SymbolManifest {}

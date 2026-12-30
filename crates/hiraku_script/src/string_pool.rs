@@ -52,6 +52,10 @@ impl SharedStrings {
         Arc::ptr_eq(&self.0, &other.0)
     }
 
+    pub(crate) fn is_default(&self) -> bool {
+        self.shares_storage_with(&Self::default())
+    }
+
     pub(crate) fn prepare(&self, strings: &StringPool, symbols: &crate::SymbolManifest) {
         for value in strings
             .strings()

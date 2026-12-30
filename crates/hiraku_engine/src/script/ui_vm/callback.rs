@@ -39,6 +39,8 @@ pub(crate) struct UiCallbackContinuation {
     committed_effect: u64,
     budget: u32,
     pending_call: Option<hiraku_script::BuiltinCall>,
+    export_vm_globals: bool,
+    initial_initialized_count: usize,
     goto: hiraku_script::BuiltinId,
     open: hiraku_script::BuiltinId,
 }
@@ -88,7 +90,7 @@ impl UiCallbackContinuation {
             }
         }
         let mut values = UiContext::default();
-        values.update_models(models);
+        values.update_services(models);
         let mut context = UiVmContext::new(values, TermCatalog::default());
         context.modifiers = callback.modifiers;
         context.dispatch_time = callback.dispatch_time;
@@ -107,16 +109,21 @@ impl UiCallbackContinuation {
         let mut vm =
             LinkedVm::from_callable(callback.program.clone(), &callback.callable, arguments)
                 .map_err(|error| UiVmError::Runtime(error.to_string()))?;
-        vm.set_current_globals(&current_globals)
-            .map_err(|error| UiVmError::Runtime(error.to_string()))?;
-        vm.set_initialized_modules(callback.initialized_modules.clone());
-        vm.set_read_only_globals(
-            current_globals
+        if !current_globals.is_empty() {
+            vm.set_current_globals(&current_globals)
+                .map_err(|error| UiVmError::Runtime(error.to_string()))?;
+            let read_only: std::collections::BTreeSet<String> = current_globals
                 .keys()
                 .filter(|name| !callback.owned_globals.contains(*name))
                 .cloned()
-                .collect(),
-        );
+                .collect();
+            if !read_only.is_empty() {
+                vm.set_read_only_globals(read_only);
+            }
+        }
+        if !callback.initialized_modules.is_empty() {
+            vm.set_initialized_modules(callback.initialized_modules.clone());
+        }
         let committed_effect = context.next_effect;
         Ok(Self {
             vm,
@@ -125,6 +132,8 @@ impl UiCallbackContinuation {
             committed_effect,
             budget: 100_000,
             pending_call: None,
+            export_vm_globals: !callback.owned_globals.is_empty(),
+            initial_initialized_count: callback.initialized_modules.len(),
             goto: hiraku_script::native::stable_builtin_id("story.goto"),
             open: hiraku_script::native::stable_builtin_id("ui.open"),
         })
@@ -272,10 +281,15 @@ impl UiCallbackContinuation {
     }
 
     fn complete(&mut self) -> Result<RunProgress, UiVmError> {
-        let mut globals = self
-            .vm
-            .current_globals()
-            .map_err(|error| UiVmError::Runtime(error.to_string()))?;
+        let mut globals = if self.export_vm_globals
+            || self.vm.initialized_modules().len() != self.initial_initialized_count
+        {
+            self.vm
+                .current_globals()
+                .map_err(|error| UiVmError::Runtime(error.to_string()))?
+        } else {
+            BTreeMap::new()
+        };
         for (key, value) in &self.context.local_globals {
             if key.starts_with("__ui_state.") {
                 globals.insert(key.clone(), value.clone());

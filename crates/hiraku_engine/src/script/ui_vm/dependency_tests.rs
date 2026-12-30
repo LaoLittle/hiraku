@@ -202,3 +202,306 @@ fn pure_state_ui_recomposes_in_frame_while_profile_reading_ui_uses_the_io_path()
         box { if show { text(profile.read("language") ?: "en") } }"#).composition.unwrap();
     assert!(reading.requires_io(), "composition-time profile reads keep the I/O path");
 }
+
+#[test]
+fn ui_callback_captures_only_transitively_reached_globals() {
+    let source = r#"
+global var glyphAge: Duration = 0s
+global var iconFaderMask: List<Int> = [1, 2, 3, 4, 5]
+global var clicks: Int = 0
+
+fn bumpClicks() {
+    clicks = clicks + 1
+}
+
+box {
+    button { text("Prev") }
+        .enabled(history.canPreviousScene)
+        .onClick { sfx("ui/ok") }
+    button { text("Bump") }
+        .onClick { bumpClicks() }
+}.onUpdate { dt: Duration ->
+    glyphAge = glyphAge + dt
+}
+"#;
+    let context = UiContext::new(BTreeMap::from([
+        ("history".into(), crate::scene::initial_history_model(None)),
+    ]));
+    let screen = evaluate_ui_component_named_with_args(
+        "memory://cb_scope.hks",
+        source,
+        context,
+        &TextureCatalog::default(),
+        &TermCatalog::default(),
+        &[StoredValue::Map(BTreeMap::new())],
+    )
+    .expect("screen renders");
+
+    let on_update = screen.on_update.as_ref().expect("onUpdate callback");
+    assert!(
+        on_update.required_globals.contains("cb_scope.glyphAge"),
+        "onUpdate must capture glyphAge: {:?}",
+        on_update.required_globals
+    );
+    assert!(
+        !on_update.required_globals.contains("history"),
+        "onUpdate must NOT capture unrelated `history`: {:?}",
+        on_update.required_globals
+    );
+    assert!(
+        !on_update.required_globals.contains("cb_scope.iconFaderMask"),
+        "onUpdate must NOT capture unrelated `iconFaderMask`: {:?}",
+        on_update.required_globals
+    );
+    assert!(
+        !on_update.required_globals.contains("cb_scope.clicks"),
+        "onUpdate must NOT capture unrelated `clicks`: {:?}",
+        on_update.required_globals
+    );
+
+    let ScreenNode::Button(prev_btn) = &screen.root_children()[0] else {
+        panic!("expected prev button");
+    };
+    let prev_click = prev_btn.on_click.as_ref().expect("prev onClick");
+    assert!(
+        prev_click.required_globals.is_empty(),
+        "sfx-only onClick must capture zero globals, got: {:?}",
+        prev_click.required_globals
+    );
+    assert!(prev_click.globals.is_empty());
+
+    let ScreenNode::Button(bump_btn) = &screen.root_children()[1] else {
+        panic!("expected bump button");
+    };
+    let bump_click = bump_btn.on_click.as_ref().expect("bump onClick");
+    assert_eq!(
+        bump_click.required_globals.as_ref(),
+        &std::collections::BTreeSet::from(["cb_scope.clicks".to_string()])
+    );
+    let (_, updated) = evaluate_ui_callback_with_args(
+        bump_click,
+        &BTreeMap::new(),
+        &crate::ui::UiModels::default(),
+        Vec::new(),
+    )
+    .expect("bump click executes");
+    assert_eq!(updated.get("cb_scope.clicks"), Some(&Value::Int(1)));
+}
+
+#[test]
+fn closure_children_and_reactive_binding_preserve_mutations_and_minimal_dependencies() {
+    let source = r#"
+global var seq: Int = 0
+global var bag = .{ count: 10 }
+global var bigUnused: List<Int> = [1, 2, 3, 4]
+
+box {
+    column {
+        seq = seq + 1
+        bag.count = bag.count + 1
+        text(f"first:{seq}:{bag.count}")
+    }
+    column {
+        seq = seq + 1
+        bag.count = bag.count + 1
+        text(f"second:{seq}:{bag.count}")
+    }
+    button { text("Seek") }.enabled(history.canPreviousScene)
+    text(dialogue.text)
+}
+"#;
+    let mut models = crate::ui::UiModels::default();
+    models.set(
+        "dialogue",
+        StoredValue::Map(BTreeMap::from([(
+            "text".into(),
+            StoredValue::String("hello".into()),
+        )])),
+    );
+    models.set(
+        "history",
+        StoredValue::Map(BTreeMap::from([
+            ("canPreviousScene".into(), StoredValue::Bool(false)),
+            ("entries".into(), StoredValue::Array(Vec::new())),
+        ])),
+    );
+    let mut context = UiContext::default();
+    context.update_models(&models);
+    let screen = evaluate_ui_component_named_with_args(
+        "memory://closure_mut.hks",
+        source,
+        context,
+        &TextureCatalog::default(),
+        &TermCatalog::default(),
+        &[StoredValue::Map(BTreeMap::new())],
+    )
+    .expect("screen with mutating closures renders");
+
+    let children = screen.root_children();
+    let ScreenNode::Column(first_col) = &children[0] else {
+        panic!("expected first column");
+    };
+    let ScreenNode::Text(first_text) = &first_col.children[0] else {
+        panic!("expected first text");
+    };
+    assert_eq!(first_text.text, "first:1:11");
+
+    let ScreenNode::Column(second_col) = &children[1] else {
+        panic!("expected second column");
+    };
+    let ScreenNode::Text(second_text) = &second_col.children[0] else {
+        panic!("expected second text");
+    };
+    assert_eq!(second_text.text, "second:2:12");
+
+    let ScreenNode::Button(seek_btn) = &children[2] else {
+        panic!("expected seek button");
+    };
+    let mut seek_binding = seek_btn
+        .reactive_enabled
+        .as_ref()
+        .expect("reactive enabled binding")
+        .clone();
+    assert_eq!(
+        seek_binding.dependencies,
+        std::collections::BTreeSet::from(["history".to_string()])
+    );
+    assert!(!seek_binding.globals.contains_key("dialogue"));
+    assert!(!seek_binding.globals.contains_key("closure_mut.bigUnused"));
+
+    // Verify refresh_ui_property_models + UiPropertyEvaluator::evaluate stay in sync
+    // across model revisions without redundant conversion.
+    let evaluator = UiPropertyEvaluator::default();
+    assert!(refresh_ui_property_models(&mut seek_binding, &models) || seek_binding.synced_models_revision == models.revision());
+    assert_eq!(
+        evaluator.evaluate(&seek_binding, &models).unwrap(),
+        Value::Bool(false)
+    );
+    // Repeated refresh at same revision is a no-op.
+    assert!(!refresh_ui_property_models(&mut seek_binding, &models));
+
+    models.set(
+        "history",
+        StoredValue::Map(BTreeMap::from([
+            ("canPreviousScene".into(), StoredValue::Bool(true)),
+            ("entries".into(), StoredValue::Array(Vec::new())),
+        ])),
+    );
+    assert!(refresh_ui_property_models(&mut seek_binding, &models));
+    assert_eq!(seek_binding.synced_models_revision, models.revision());
+    assert_eq!(
+        evaluator.evaluate(&seek_binding, &models).unwrap(),
+        Value::Bool(true)
+    );
+}
+
+#[test]
+fn reused_render_vm_isolates_reactive_bindings_and_preserves_nested_closure_mutations() {
+    // Interleave mutating nested closures with reactive bindings that allocate local
+    // mutable records and read the live owned globals.
+    let source = r#"
+global var seq: Int = 0
+global var bag = .{ count: 10 }
+
+global fn view() -> UiNode {
+    box {
+        column {
+            seq = seq + 1
+            bag.count = bag.count + 2
+            text({
+                var local = .{ v: bag.count }
+                local.v = local.v + seq
+                return f"step1:{local.v}"
+            }).visible(bag.count >= 12)
+        }
+        column {
+            seq = seq + 1
+            bag.count = bag.count + 3
+            text(f"step2:{seq}:{bag.count}").opacity(
+                if seq == 2 { 0.75 } else { 0.25 }
+            )
+        }
+    }
+}
+"#;
+    let first = evaluate_ui_component_named_with_args(
+        "memory://reused_vm.hks",
+        source,
+        UiContext::default(),
+        &TextureCatalog::default(),
+        &TermCatalog::default(),
+        &[],
+    )
+    .expect("first render succeeds");
+
+    let children = first.root_children();
+    let ScreenNode::Column(col1) = &children[0] else {
+        panic!("expected col1");
+    };
+    let ScreenNode::Text(t1) = &col1.children[0] else {
+        panic!("expected t1");
+    };
+    assert_eq!(t1.text, "step1:13");
+    assert!(!t1.layout.hidden);
+
+    let ScreenNode::Column(col2) = &children[1] else {
+        panic!("expected col2");
+    };
+    let ScreenNode::Text(t2) = &col2.children[0] else {
+        panic!("expected t2");
+    };
+    assert_eq!(t2.text, "step2:2:15");
+    assert_eq!(t2.layout.opacity, Some(0.75));
+
+    // Recompose the same mounted composition (exercises skipping already-initialized
+    // module initializer while preserving accumulated owned globals).
+    let comp = first.composition.as_ref().expect("composition");
+    let second = comp
+        .render(
+            &BTreeMap::new(),
+            &TextureCatalog::default(),
+            &TermCatalog::default(),
+        )
+        .expect("recompose succeeds");
+    let children2 = second.root_children();
+    let ScreenNode::Column(col1_2) = &children2[0] else {
+        panic!("expected col1_2");
+    };
+    let ScreenNode::Text(t1_2) = &col1_2.children[0] else {
+        panic!("expected t1_2");
+    };
+    assert_eq!(t1_2.text, "step1:20");
+    let ScreenNode::Column(col2_2) = &children2[1] else {
+        panic!("expected col2_2");
+    };
+    let ScreenNode::Text(t2_2) = &col2_2.children[0] else {
+        panic!("expected t2_2");
+    };
+    assert_eq!(t2_2.text, "step2:4:20");
+    assert_eq!(t2_2.layout.opacity, Some(0.25));
+
+    // Reactive binding attempting to mutate an owned global record must fail cleanly
+    // with a read-only runtime error under the reused render VM.
+    let bad_source = r#"
+global var bag = .{ count: 1 }
+box {
+    text({
+        bag.count = 99
+        return f"{bag.count}"
+    })
+}
+"#;
+    let err = evaluate_ui_component_named_with_args(
+        "memory://reused_vm_bad.hks",
+        bad_source,
+        UiContext::default(),
+        &TextureCatalog::default(),
+        &TermCatalog::default(),
+        &[StoredValue::Map(BTreeMap::new())],
+    )
+    .expect_err("reactive binding mutating owned global record must fail");
+    assert!(
+        err.to_string().contains("read-only"),
+        "expected read-only error, got: {err}"
+    );
+}

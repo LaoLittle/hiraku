@@ -79,9 +79,10 @@ pub(crate) fn admit_work(value: &Value) -> Result<ValueWork, VmError> {
         _ => { let bytes = shallow_bytes(value)?; Ok(ValueWork { values: 1, bytes, copy_bytes: bytes.saturating_add(copy_metadata(value)) }) },
     }
 }
-pub(crate) fn admit_work_at_depth(value: &Value, depth: usize) -> Result<ValueWork, VmError> {
+pub(crate) fn admit_work_at_depth<'a>(value: &'a Value, depth: usize) -> Result<ValueWork, VmError> {
     let mut pending = vec![(value, depth)];
     let mut total = ValueWork::default();
+    let scalar_copy = std::mem::size_of::<Value>();
     while let Some((value, depth)) = pending.pop() {
         if depth > MAX_VALUE_DEPTH { return Err(budget_error()); }
         let children = match value {
@@ -95,20 +96,75 @@ pub(crate) fn admit_work_at_depth(value: &Value, depth: usize) -> Result<ValueWo
         if total.values.saturating_add(pending.len()).saturating_add(children).saturating_add(1) > MAX_GRAPH_VALUES { return Err(budget_error()); }
         let bytes = shallow_bytes(value)?;
         total.add(ValueWork { values: 1, bytes, copy_bytes: bytes.saturating_add(copy_metadata(value)) })?;
-        let mut push = |value| pending.push((value, depth + 1));
+        let next_depth = depth + 1;
+        let mut push_child = |child: &'a Value| -> Result<(), VmError> {
+            match child {
+                Value::Unit
+                | Value::Null
+                | Value::Ellipsis
+                | Value::Bool(_)
+                | Value::Int(_)
+                | Value::UInt(_)
+                | Value::Number(_)
+                | Value::Duration(_)
+                | Value::Function { .. }
+                | Value::Handle { .. }
+                | Value::Task(_)
+                | Value::Uninitialized
+                | Value::Object(_) => {
+                    if next_depth > MAX_VALUE_DEPTH {
+                        return Err(budget_error());
+                    }
+                    total.add(ValueWork {
+                        values: 1,
+                        bytes: 0,
+                        copy_bytes: scalar_copy,
+                    })
+                }
+                Value::String(text)
+                | Value::Symbol(text)
+                | Value::Selector(text)
+                | Value::Module(text) => {
+                    if next_depth > MAX_VALUE_DEPTH {
+                        return Err(budget_error());
+                    }
+                    let b = text.len().saturating_add(STRING_OVERHEAD);
+                    if b > MAX_VALUE_BYTES {
+                        return Err(budget_error());
+                    }
+                    total.add(ValueWork {
+                        values: 1,
+                        bytes: b,
+                        copy_bytes: b.saturating_add(scalar_copy),
+                    })
+                }
+                _ => {
+                    pending.push((child, next_depth));
+                    Ok(())
+                }
+            }
+        };
         match value {
-            Value::Map(fields) => fields.values().for_each(&mut push),
-            Value::Tuple(values) | Value::List(values) => values.iter().for_each(&mut push),
-            Value::Typed { value, .. } | Value::Optional(Some(value)) => push(value),
-            Value::TextTemplate(template) => template.captures.values().for_each(&mut push),
+            Value::Map(fields) => {
+                for v in fields.values() { push_child(v)?; }
+            }
+            Value::Tuple(values) | Value::List(values) => {
+                for v in values { push_child(v)?; }
+            }
+            Value::Typed { value, .. } | Value::Optional(Some(value)) => push_child(value)?,
+            Value::TextTemplate(template) => {
+                for v in template.captures.values() { push_child(v)?; }
+            }
             Value::Closure { captures, objects, .. } => {
                 if let Some(heap) = objects {
                     let mut validator = super::GraphValidator { remaining: MAX_GRAPH_VALUES - total.values, remaining_bytes: MAX_VALUE_BYTES - total.bytes, max_depth: 0, copy_bytes: 0 };
-                    validator.heap(heap, captures, depth + 1)?;
+                    validator.heap(heap, captures, next_depth)?;
                     total.values = MAX_GRAPH_VALUES - validator.remaining;
                     total.bytes = MAX_VALUE_BYTES - validator.remaining_bytes;
                     total.copy_bytes = total.copy_bytes.saturating_add(validator.copy_bytes);
-                } else { captures.iter().for_each(&mut push); }
+                } else {
+                    for v in captures { push_child(v)?; }
+                }
             }
             _ => {}
         }

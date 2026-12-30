@@ -98,6 +98,7 @@ pub struct GlobalFrame {
     initialized_modules: BTreeSet<String>,
     pub(crate) dormant_metadata: Option<entry::DormantEntryMetadata>,
     freeze_pending: bool,
+    all_read_only: bool,
     session: u64,
     stores: u64,
 }
@@ -122,7 +123,7 @@ impl GlobalFrame {
             extra_names: Vec::new(), extra_slots: BTreeMap::new(),
             initialized_modules: BTreeSet::new(),
             dormant_metadata: None,
-            layout: Some(layout), freeze_pending: false, session, stores: 0,
+            layout: Some(layout), freeze_pending: false, all_read_only: false, session, stores: 0,
         }
     }
     pub(crate) fn detached() -> Self {
@@ -130,7 +131,7 @@ impl GlobalFrame {
             extra_names: Vec::new(), extra_slots: BTreeMap::new(),
             initialized_modules: BTreeSet::new(),
             dormant_metadata: None,
-            freeze_pending: false, session: 0, stores: 0 }
+            freeze_pending: false, all_read_only: false, session: 0, stores: 0 }
     }
     pub(crate) fn for_bytecode(code: &Bytecode, strings: crate::SharedStrings) -> Self {
         if code.global_layout.is_some() { Self::detached() } else { Self::with_strings(GlobalLayout::standalone(code), strings) }
@@ -259,6 +260,65 @@ impl GlobalFrame {
         self.changed();
         Ok(())
     }
+
+    /// Loads or updates a single global and configures its read-only bit in one step,
+    /// freezing only this value when `read_only` is true without rescanning other globals.
+    pub(crate) fn set_global_with_read_only(
+        &mut self,
+        name: &str,
+        value: Value,
+        read_only: bool,
+        objects: &mut ObjectHeap,
+    ) -> Result<(), VmError> {
+        if let Err(error) = crate::objects::graph::admit(&value) {
+            crate::objects::graph::discard(value);
+            return Err(error);
+        }
+        let layout = self.layout.as_ref().ok_or(VmError::FrameShapeMismatch)?;
+        let slot = match layout.slot(name).or_else(|| self.extra_slots.get(name).copied()) {
+            Some(slot) => slot,
+            None => {
+                let slot = u32::try_from(self.slots.len()).map_err(|_| VmError::FrameShapeMismatch)?;
+                self.slots.push(Value::Uninitialized)?;
+                self.extra_slots.insert(name.to_owned(), slot);
+                self.extra_names.push(name.to_owned());
+                self.read_only.resize(self.slots.len().div_ceil(64), 0);
+                slot
+            }
+        };
+        let old = self.slots.get(slot as usize).ok_or(VmError::InvalidGlobal(slot))?;
+        let mut staged_objects = objects.clone();
+        let value = staged_objects.update(&old, value)?;
+        let root_bytes = self
+            .slots
+            .value_bytes()
+            .saturating_sub(self.slots.bytes_at(slot as usize).unwrap_or(0))
+            .saturating_add(value.admitted_bytes()?);
+        if root_bytes.saturating_add(staged_objects.value_bytes()) > crate::limits::MAX_VALUE_BYTES {
+            return Err(crate::objects::graph::budget_error());
+        }
+        let word = slot as usize / 64;
+        let bit = 1u64 << (slot % 64);
+        if read_only {
+            staged_objects.freeze(&value)?;
+        }
+        self.slots
+            .set(slot as usize, value)
+            .map_err(|error| match error {
+                VmError::InvalidRegister(_) => VmError::InvalidGlobal(slot),
+                error => error,
+            })?;
+        if word < self.read_only.len() {
+            if read_only {
+                self.read_only[word] |= bit;
+            } else {
+                self.read_only[word] &= !bit;
+            }
+        }
+        *objects = staged_objects;
+        self.changed();
+        Ok(())
+    }
     pub fn export_global(&self, name: &str, objects: &ObjectHeap) -> Result<Option<Value>, VmError> {
         let Some(slot) = self.layout.as_ref().and_then(|layout| layout.slot(name))
             .or_else(|| self.extra_slots.get(name).copied()) else { return Ok(None); };
@@ -321,8 +381,15 @@ impl GlobalFrame {
         }
         self.freeze_pending = true;
     }
+    pub(crate) fn set_all_read_only(&mut self, read_only: bool) -> bool {
+        std::mem::replace(&mut self.all_read_only, read_only)
+    }
     pub(crate) fn is_read_only(&self, slot: u32) -> bool {
-        self.read_only.get(slot as usize / 64).is_some_and(|bits| bits & (1 << (slot % 64)) != 0)
+        self.all_read_only
+            || self
+                .read_only
+                .get(slot as usize / 64)
+                .is_some_and(|bits| bits & (1 << (slot % 64)) != 0)
     }
     pub(crate) fn freeze_read_only(&mut self, objects: &mut ObjectHeap) -> Result<(), VmError> {
         if self.freeze_pending {

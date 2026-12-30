@@ -1,6 +1,6 @@
 use crate::script::ui_vm::evaluation::{
-    closure_children, closure_children_with_args, context_globals_matching, evaluate_binding_value,
-    reactive_binding, stored_to_hks,
+    closure_children, closure_children_with_args, context_globals_for_names,
+    evaluate_binding_value, has_uninitialized_module_dependencies, reactive_binding, stored_to_hks,
 };
 use crate::script::ui_vm::registration::{
     decode_reactive_position_dim, decode_reactive_size_dim, finite_f32,
@@ -27,16 +27,35 @@ pub(crate) fn materialize_screen(
     context: &mut UiVmContext,
     textures: &TextureCatalog,
 ) -> Result<ScreenSpec, UiVmError> {
-    let draft = context
+    let mut draft = context
         .nodes
-        .get(&root.0)
-        .cloned()
+        .remove(&root.0)
         .ok_or_else(|| UiVmError::Invalid("UI root handle no longer exists".into()))?;
     if let Some(handler) = &draft.on_update {
         validate_input_handler(handler, &ScriptType::Duration, program)?;
     }
-    let root_node = materialize_node_inner(
-        root,
+    let viewport = draft.viewport;
+    let overlay = draft.overlay;
+    let overlay_order = draft.overlay_order;
+    let horizontal_focus = draft.horizontal_focus;
+    let confirm_on_faces = draft.confirm_on_faces;
+    let on_update = draft.on_update.take();
+    let on_advance = draft.on_advance.take();
+    let shortcuts = std::mem::take(&mut draft.shortcuts);
+    let on_back = draft.on_back.take();
+    let dismissible = draft.dismissible;
+    let on_two_finger_tap = draft.on_two_finger_tap.take();
+    let on_three_finger_press = draft.on_three_finger_press.take();
+    let on_swipe = draft.on_swipe.take();
+    let allowed_overlays = std::mem::take(&mut draft.allowed_overlays);
+    let timers_paused = draft.timers_paused;
+    let fade_duration = draft.fade_duration;
+    let content_fade_duration = draft.content_fade_duration;
+    let pauses_scene = draft.pauses_scene;
+    let timers = std::mem::take(&mut draft.timers);
+
+    let root_node = materialize_draft_inner(
+        draft,
         crate::ui::ButtonParentAxisConstraint::AuthoredRoot,
         program,
         registry,
@@ -45,47 +64,36 @@ pub(crate) fn materialize_screen(
     )?;
     Ok(ScreenSpec {
         root: root_node,
-        viewport: draft.viewport,
-        overlay: draft.overlay,
-        overlay_order: draft.overlay_order,
-        horizontal_focus: draft.horizontal_focus,
-        confirm_on_faces: draft.confirm_on_faces,
-        on_update: draft
-            .on_update
-            .map(|handler| ui_callback(handler, program, context)),
-        on_advance: draft
-            .on_advance
-            .map(|handler| ui_callback(handler, program, context)),
-        shortcuts: (!draft.shortcuts.is_empty()).then(|| {
+        viewport,
+        overlay,
+        overlay_order,
+        horizontal_focus,
+        confirm_on_faces,
+        on_update: on_update.map(|handler| ui_callback(handler, program, context)),
+        on_advance: on_advance.map(|handler| ui_callback(handler, program, context)),
+        shortcuts: (!shortcuts.is_empty()).then(|| {
             crate::input::shortcut::Bindings::new(
-                draft
-                    .shortcuts
+                shortcuts
                     .into_iter()
                     .map(|(key, handler)| (key, ui_callback(handler, program, context))),
             )
         }),
-        on_back: draft
-            .on_back
+        on_back: on_back.map(|handler| ui_callback(handler, program, context)),
+        dismissible,
+        on_two_finger_tap: on_two_finger_tap.map(|handler| ui_callback(handler, program, context)),
+        on_three_finger_press: on_three_finger_press
             .map(|handler| ui_callback(handler, program, context)),
-        dismissible: draft.dismissible,
-        on_two_finger_tap: draft
-            .on_two_finger_tap
-            .map(|handler| ui_callback(handler, program, context)),
-        on_three_finger_press: draft
-            .on_three_finger_press
-            .map(|handler| ui_callback(handler, program, context)),
-        on_swipe: draft.on_swipe.map(|handlers| {
+        on_swipe: on_swipe.map(|handlers| {
             Box::new((*handlers).map(|handler| {
                 handler.map(|handler| ui_callback(handler, program, context))
             }))
         }),
-        allowed_overlays: draft.allowed_overlays,
-        timers_paused: draft.timers_paused,
-        fade_duration: draft.fade_duration,
-        content_fade_duration: draft.content_fade_duration,
-        pauses_scene: draft.pauses_scene,
-        timers: draft
-            .timers
+        allowed_overlays,
+        timers_paused,
+        fade_duration,
+        content_fade_duration,
+        pauses_scene,
+        timers: timers
             .into_iter()
             .map(|(seconds, handler)| (seconds, ui_callback(handler, program, context)))
             .collect(),
@@ -116,69 +124,63 @@ pub(crate) fn ui_callback(
     program: &hiraku_script::LinkedProgram,
     context: &UiVmContext,
 ) -> UiCallback {
-    let mut required_globals: std::collections::BTreeSet<_> = context
-        .owned_globals
-        .union(&context.library_names)
-        .cloned()
-        .collect();
-    let owner = match handler.value() {
-        Value::Function { module, .. } | Value::Closure { module, .. } => module.unwrap_or(0),
-        _ => 0,
-    };
-    let dependencies = program
-        .modules
-        .get(owner as usize)
-        .map(|module| module.initialization_order.as_ref())
-        .unwrap_or(&[]);
-    for module in program
-        .modules
-        .iter()
-        .filter(|module| module.id.0 == owner || dependencies.contains(&module.id))
-    {
-        for instruction in module
-            .bytecode
-            .instructions
+    let access = context
+        .document
+        .as_ref()
+        .map(|doc| doc.callable_access(handler.value()))
+        .unwrap_or_else(|| {
+            std::sync::Arc::new(hiraku_ui::analyze_callable_access(
+                program,
+                handler.value(),
+                false,
+            ))
+        });
+    let uninitialized_deps = has_uninitialized_module_dependencies(
+        program,
+        &access.modules,
+        &context.initialized_modules,
+    );
+    let (required_globals, owned_globals) = if !access.opaque && !uninitialized_deps {
+        let required: std::collections::BTreeSet<String> =
+            access.all_globals().cloned().collect();
+        let owned: std::collections::BTreeSet<String> = required
             .iter()
-            .chain(
-                module
-                    .bytecode
-                    .functions()
-                    .iter()
-                    .flat_map(|function| &function.instructions),
-            )
-            .chain(
-                module
-                    .bytecode
-                    .regions
-                    .iter()
-                    .flat_map(|region| &region.instructions),
-            )
-        {
-            let global = match instruction {
-                hiraku_script::Instruction::LoadGlobal { global, .. }
-                | hiraku_script::Instruction::StoreGlobal { global, .. }
-                | hiraku_script::Instruction::GlobalInitialized { global, .. } => *global,
-                _ => continue,
-            };
-            if let Some(name) = module.bytecode.global_name(global) {
-                required_globals.insert(name.to_owned());
-            }
-        }
-    }
-    UiCallback {
-        modifiers: Default::default(),
-        dispatch_time: hiraku_script::ScriptDuration::ZERO,
-        owned_globals: context
+            .filter(|name| {
+                context.owned_globals.contains(*name) || context.library_names.contains(*name)
+            })
+            .cloned()
+            .collect();
+        (required, owned)
+    } else {
+        let owned: std::collections::BTreeSet<String> = context
             .owned_globals
             .union(&context.library_names)
             .cloned()
-            .collect(),
+            .collect();
+        let owner = match handler.value() {
+            Value::Function { module, .. } | Value::Closure { module, .. } => module.unwrap_or(0),
+            _ => 0,
+        };
+        let module_globals = context
+            .document
+            .as_ref()
+            .map(|doc| doc.module_referenced_globals(owner))
+            .unwrap_or_else(|| {
+                std::sync::Arc::new(hiraku_ui::collect_module_referenced_globals(program, owner))
+            });
+        let mut required = owned.clone();
+        required.extend(module_globals.iter().cloned());
+        (required, owned)
+    };
+    let globals = context_globals_for_names(context, &required_globals);
+    UiCallback {
+        modifiers: Default::default(),
+        dispatch_time: hiraku_script::ScriptDuration::ZERO,
+        owned_globals,
         initialized_modules: context.initialized_modules.clone(),
         program: program.clone(),
         callable: std::sync::Arc::new(handler.into_value()),
-        globals: std::sync::Arc::new(context_globals_matching(context, |name| {
-            required_globals.contains(name)
-        })),
+        globals: std::sync::Arc::new(globals),
         required_globals: std::sync::Arc::new(required_globals),
         origin: context.navigation_origin.clone(),
         role_codec: context.role_codec,
@@ -507,12 +509,22 @@ fn materialize_node_inner(
     context: &mut UiVmContext,
     textures: &TextureCatalog,
 ) -> Result<ScreenNode, UiVmError> {
-    let is_root = parent == crate::ui::ButtonParentAxisConstraint::AuthoredRoot;
-    let mut draft = context
+    let draft = context
         .nodes
-        .get(&handle.0)
-        .cloned()
+        .remove(&handle.0)
         .ok_or_else(|| UiVmError::Invalid(format!("unknown UiNode handle {}", handle.0)))?;
+    materialize_draft_inner(draft, parent, program, registry, context, textures)
+}
+
+fn materialize_draft_inner(
+    mut draft: UiDraft,
+    parent: crate::ui::ButtonParentAxisConstraint,
+    program: &hiraku_script::LinkedProgram,
+    registry: &NativeRegistry<UiVmContext>,
+    context: &mut UiVmContext,
+    textures: &TextureCatalog,
+) -> Result<ScreenNode, UiVmError> {
+    let is_root = parent == crate::ui::ButtonParentAxisConstraint::AuthoredRoot;
     if !is_root && let Some(modifier) = draft.root_metadata_modifier {
         return Err(UiVmError::Invalid(format!(
             "{modifier} is only valid on the root UI node"

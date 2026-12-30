@@ -252,6 +252,10 @@ impl RegisterFrame {
 
     pub(crate) fn from_values(mut values: Vec<Value>, strings: crate::SharedStrings) -> Result<Self, crate::VmError> {
         crate::objects::graph::admit_owned_values(&mut values)?;
+        Self::from_admitted_values(values, strings)
+    }
+
+    pub(crate) fn from_admitted_values(values: Vec<Value>, strings: crate::SharedStrings) -> Result<Self, crate::VmError> {
         let mut heap = crate::value_heap::ValueHeap::with_strings(strings);
         let registers: Box<[crate::nanbox::Slot]> = values.into_iter().map(|value| heap.pack(value)).collect::<Result<_, _>>()?;
         let immediate_values = registers.iter().filter(|slot| !crate::value_heap::has_payload(**slot)).count();
@@ -260,6 +264,52 @@ impl RegisterFrame {
     }
     pub(crate) fn strings(&self) -> crate::SharedStrings {
         self.heap.strings.clone()
+    }
+
+    #[inline]
+    pub(crate) fn uses_default_strings(&self) -> bool {
+        self.heap.strings.is_default()
+    }
+
+    /// Writes a pre-interned immediate slot (`STRING`/`SYMBOL`/`SELECTOR`/`MODULE`)
+    /// directly without allocating a `String` or hashing into `SharedStrings`.
+    #[inline]
+    pub(crate) fn write_interned(
+        &mut self,
+        register: Register,
+        tag: u16,
+        spur: lasso::Spur,
+        new_bytes: usize,
+    ) -> Result<(), crate::VmError> {
+        use lasso::Key;
+        let index = register.0 as usize;
+        if index >= self.registers.len() {
+            return Err(crate::VmError::InvalidRegister(register));
+        }
+        let previous = self.registers[index];
+        let old_work = if crate::value_heap::has_payload(previous) {
+            self.heap.value_work(previous)
+        } else {
+            1
+        };
+        let old_bytes = if crate::value_heap::has_payload(previous) {
+            self.heap.value_bytes(previous)
+        } else {
+            self.heap.immediate_bytes(previous)
+        };
+        if self.value_work().saturating_sub(old_work).saturating_add(1)
+            > crate::limits::MAX_GRAPH_VALUES
+            || self
+                .value_bytes()
+                .saturating_sub(old_bytes)
+                .saturating_add(new_bytes)
+                > crate::limits::MAX_VALUE_BYTES
+        {
+            return Err(crate::objects::graph::budget_error());
+        }
+        let slot = crate::nanbox::Slot::tagged(tag, spur.into_usize() as u32);
+        self.install(index, slot);
+        Ok(())
     }
 
     pub fn len(&self) -> usize {
@@ -296,6 +346,56 @@ impl RegisterFrame {
             .get(register.0 as usize)
             .ok_or(crate::VmError::InvalidRegister(register))?;
         Ok((slot, &self.heap))
+    }
+
+    #[inline]
+    pub(crate) fn slot_and_heap_at(
+        &self,
+        index: usize,
+    ) -> Option<(crate::nanbox::Slot, &crate::value_heap::ValueHeap)> {
+        self.registers.get(index).map(|slot| (*slot, &self.heap))
+    }
+
+    /// Directly builds a `Node::Closure` in `dst` from `locals`' compact slots
+    /// without unpacking/repacking `local_count` `Value::Uninitialized` entries.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn make_closure(
+        &mut self,
+        dst: Register,
+        locals: &Self,
+        capture_locals: &[u32],
+        local_count: usize,
+        module: Option<u32>,
+        region: u32,
+        type_bindings: Vec<(crate::SymbolId, crate::ScriptType)>,
+        type_bytes: usize,
+    ) -> Result<(), crate::VmError> {
+        let index = dst.0 as usize;
+        if index >= self.registers.len() {
+            return Err(crate::VmError::InvalidRegister(dst));
+        }
+        let previous = self.registers[index];
+        let outside_values =
+            self.immediate_values - usize::from(!crate::value_heap::has_payload(previous));
+        let outside_bytes = self.immediate_bytes - self.heap.immediate_bytes(previous);
+        let next = self.heap.pack_closure_from_locals(
+            previous,
+            &locals.registers,
+            &locals.heap,
+            capture_locals,
+            local_count,
+            module,
+            region,
+            type_bindings,
+            type_bytes,
+            outside_values,
+            outside_bytes,
+        )?;
+        self.registers[index] = next;
+        self.immediate_values =
+            outside_values + usize::from(!crate::value_heap::has_payload(next));
+        self.immediate_bytes = outside_bytes + self.heap.immediate_bytes(next);
+        Ok(())
     }
 
 

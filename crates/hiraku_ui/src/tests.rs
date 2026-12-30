@@ -1068,3 +1068,185 @@ global fn main(stop: Bool) {
     }
     assert_eq!(*displayed.borrow(), vec!["ok".to_string()]);
 }
+
+#[test]
+fn global_field_access_distinguishes_member_reads_from_whole_object_escapes() {
+    use hiraku_script::ScriptType;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let mut registry = NativeRegistry::<()>::new();
+    registry
+        .define_global(
+            "history",
+            ScriptType::Record(BTreeMap::from([
+                ("canPreviousScene".into(), ScriptType::Bool),
+                ("canNextScene".into(), ScriptType::Bool),
+                ("entries".into(), ScriptType::List(Box::new(ScriptType::String))),
+                ("text".into(), ScriptType::String),
+            ])),
+        )
+        .unwrap();
+    registry
+        .register_fn(
+            "flag",
+            hiraku_script::NativeEffect::Effect,
+            |_: &mut (), _value: HksBindable<bool>| Ok(()),
+        )
+        .unwrap();
+    registry
+        .register_fn(
+            "label",
+            hiraku_script::NativeEffect::Effect,
+            |_: &mut (), _value: HksBindable<String>| Ok(()),
+        )
+        .unwrap();
+
+    let lightweight = UiDocument::compile(
+        "lightweight.hks",
+        vec![ScriptSource {
+            path: "lightweight.hks".into(),
+            namespace: None,
+            source: r#"
+flag(history.canPreviousScene)
+flag(history.canNextScene)
+"#
+            .into(),
+        }],
+        &registry.manifest(),
+        RenderOptions::plain(),
+    )
+    .expect("lightweight history document compiles");
+    let access = lightweight.global_field_access("history");
+    assert!(!access.whole, "member-only reads must not mark whole escape");
+    assert_eq!(
+        access.fields,
+        BTreeSet::from(["canPreviousScene".into(), "canNextScene".into()])
+    );
+
+    let heavy = UiDocument::compile(
+        "heavy.hks",
+        vec![ScriptSource {
+            path: "heavy.hks".into(),
+            namespace: None,
+            source: "label(history.text)".into(),
+        }],
+        &registry.manifest(),
+        RenderOptions::plain(),
+    )
+    .expect("heavy history document compiles");
+    let heavy_access = heavy.global_field_access("history");
+    assert!(!heavy_access.whole);
+    assert_eq!(heavy_access.fields, BTreeSet::from(["text".into()]));
+
+    let whole = UiDocument::compile(
+        "whole.hks",
+        vec![ScriptSource {
+            path: "whole.hks".into(),
+            namespace: None,
+            source: r#"
+let h = history
+flag(h.canPreviousScene)
+"#
+            .into(),
+        }],
+        &registry.manifest(),
+        RenderOptions::plain(),
+    )
+    .expect("whole history document compiles");
+    assert!(
+        whole.global_field_access("history").whole,
+        "storing `history` into a local must conservatively mark whole escape"
+    );
+}
+
+#[test]
+fn callable_access_tracks_transitive_reads_writes_without_leaking_nested_closures() {
+    use hiraku_script::ScriptType;
+    use std::collections::BTreeSet;
+
+    let mut registry = NativeRegistry::<()>::new();
+    registry
+        .define_global("history", ScriptType::String)
+        .unwrap();
+    registry
+        .register_fn(
+            "noop",
+            hiraku_script::NativeEffect::Pure,
+            |_: &mut ()| Ok(()),
+        )
+        .unwrap();
+
+    let document = UiDocument::compile(
+        "callable_access.hks",
+        vec![ScriptSource {
+            path: "callable_access.hks".into(),
+            namespace: None,
+            source: r#"
+global var counter: Int = 0
+global var bigMask: List<Int> = [1, 2, 3]
+
+fn helper() {
+    counter = counter + 1
+}
+
+fn touchesCounter() {
+    helper()
+}
+
+fn pureHandler() {
+    noop()
+}
+
+fn dynamicCall(f: () -> Unit) {
+    f()
+}
+
+fn usesBigAndHistory() -> Int {
+    let _ = history
+    let _ = bigMask
+    0
+}
+"#
+            .into(),
+        }],
+        &registry.manifest(),
+        RenderOptions::plain(),
+    )
+    .expect("callable_access fixture compiles");
+
+    let fn_value = |name: &str| {
+        let code = document.program.modules[document.entry.0 as usize].execution_bytecode();
+        let sym = code
+            .symbols
+            .find(&format!("callable_access.{name}"))
+            .expect("function symbol");
+        Value::Function {
+            module: Some(document.entry.0),
+            symbol: sym,
+        }
+    };
+
+    let counter_access = document.callable_access(&fn_value("touchesCounter"));
+    assert!(!counter_access.opaque);
+    assert_eq!(
+        counter_access.reads,
+        BTreeSet::from(["callable_access.counter".into()])
+    );
+    assert_eq!(
+        counter_access.writes,
+        BTreeSet::from(["callable_access.counter".into()])
+    );
+    assert!(!counter_access.accesses("history"));
+    assert!(!counter_access.accesses("callable_access.bigMask"));
+
+    let pure_access = document.callable_access(&fn_value("pureHandler"));
+    assert!(!pure_access.opaque);
+    assert!(pure_access.reads.is_empty());
+    assert!(pure_access.writes.is_empty());
+
+    let dynamic_access = document.callable_access(&fn_value("dynamicCall"));
+    assert!(
+        dynamic_access.opaque,
+        "CallValue must conservatively mark callable access opaque"
+    );
+}

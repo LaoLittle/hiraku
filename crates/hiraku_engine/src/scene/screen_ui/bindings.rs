@@ -71,7 +71,9 @@ pub(crate) struct BuiltinUiModelInputs {
     profile: Option<(hiraku_storage::CacheStamp, u64)>,
     storage: Option<hiraku_storage::CacheStamp>,
     slot_view: Option<(hiraku_storage::CacheStamp, u64)>,
-    history_dirty: bool,
+    history_lightweight_dirty: bool,
+    history_heavy_dirty: bool,
+    history_has_heavy: bool,
 }
 
 pub(crate) fn update_builtin_ui_models(
@@ -284,35 +286,30 @@ pub(crate) fn update_builtin_ui_models(
     }
 
     // History changes per utterance, not per frame or revealed character.
-    // Skip rebuilding the history model entirely when no mounted screen
-    // observes `history`, and immediately refresh once one mounts.
-    let observes_history = compositions.iter().any(|composition| {
-        composition
-            .renderer
-            .document
-            .plan
-            .read_globals
-            .contains("history")
-            || composition
-                .renderer
-                .document
-                .plan
-                .structural_paths
-                .iter()
-                .any(|path| path == "history" || path.starts_with("history."))
-    });
+    // Skip rebuilding heavy history entries/text/scenes unless a mounted
+    // screen actually observes those heavy fields (or whole `history`).
+    let mut observes_history = false;
+    let mut observes_heavy_history = false;
+    for composition in &compositions {
+        if composition.renderer.observes_history() {
+            observes_history = true;
+            if composition.renderer.observes_heavy_history() {
+                observes_heavy_history = true;
+                break;
+            }
+        }
+    }
     let localization_revision = models.localization.revision;
     let scene_titles_unchanged = previous
         .scene_titles
         .as_ref()
         .is_some_and(|titles| std::sync::Arc::ptr_eq(titles, &scene.0.scene_titles));
+    let history_data_changed =
+        dialogue_history.is_changed() || previous.localization_revision != localization_revision;
     if !observes_history {
-        if dialogue_history.is_changed()
-            || previous.localization_revision != localization_revision
-            || !scene_titles_unchanged
-            || models.get("history").is_none()
-        {
-            previous.history_dirty = true;
+        if history_data_changed || !scene_titles_unchanged || models.get("history").is_none() {
+            previous.history_lightweight_dirty = true;
+            previous.history_heavy_dirty = true;
         }
         return;
     }
@@ -321,24 +318,78 @@ pub(crate) fn update_builtin_ui_models(
             .seek
             .available(runtime, &scene.0, &user_settings)
     });
-    if !previous.history_dirty
+    if observes_heavy_history {
+        if !previous.history_heavy_dirty
+            && previous.history_has_heavy
+            && previous.seek == seek
+            && !history_data_changed
+            && models.get("history").is_some()
+            && scene_titles_unchanged
+        {
+            return;
+        }
+        previous.history_heavy_dirty = false;
+        previous.history_lightweight_dirty = false;
+        previous.history_has_heavy = true;
+        previous.seek = seek;
+        previous.scene_titles = Some(scene.0.scene_titles.clone());
+        previous.localization_revision = localization_revision;
+        let history = dialogue_history.ui_model(&scene.0, seek, &models.localization);
+        models.set("history", history);
+        return;
+    }
+    if history_data_changed {
+        previous.history_heavy_dirty = true;
+    }
+    if !previous.history_lightweight_dirty
+        && !previous.history_has_heavy
         && previous.seek == seek
-        && !dialogue_history.is_changed()
         && models.get("history").is_some()
-        && previous.localization_revision == localization_revision
         && scene_titles_unchanged
     {
         return;
     }
-    previous.history_dirty = false;
+    previous.history_lightweight_dirty = false;
+    if previous.history_has_heavy {
+        previous.history_heavy_dirty = true;
+        previous.history_has_heavy = false;
+    }
     previous.seek = seek;
     previous.scene_titles = Some(scene.0.scene_titles.clone());
-    previous.localization_revision = localization_revision;
-    let history = dialogue_history.ui_model(&scene.0, seek, &models.localization);
+    let history = dialogue_history.lightweight_ui_model(&scene.0, seek);
     models.set("history", history);
 }
 
 impl DialogueHistoryState {
+    /// Lightweight projection exposing only seek flags and current scene titles
+    /// without materializing `entries`, `text`, or `scenes`.
+    pub(crate) fn lightweight_ui_model(
+        &self,
+        scene: &crate::state::SceneSnapshot,
+        seek: [bool; 4],
+    ) -> StoredValue {
+        StoredValue::Map(BTreeMap::from([
+            ("entries".into(), StoredValue::Array(Vec::new())),
+            ("text".into(), StoredValue::String(String::new())),
+            (
+                "currentSceneTitles".into(),
+                StoredValue::Array(
+                    scene
+                        .scene_titles
+                        .iter()
+                        .cloned()
+                        .map(StoredValue::String)
+                        .collect(),
+                ),
+            ),
+            ("scenes".into(), StoredValue::Array(Vec::new())),
+            ("canPreviousScene".into(), StoredValue::Bool(seek[0])),
+            ("canPreviousChoice".into(), StoredValue::Bool(seek[1])),
+            ("canNextScene".into(), StoredValue::Bool(seek[2])),
+            ("canNextChoice".into(), StoredValue::Bool(seek[3])),
+        ]))
+    }
+
     /// Project the recorder, including its stable IDs, into the authored history UI.
     pub(crate) fn ui_model(&self, scene: &crate::state::SceneSnapshot, seek: [bool; 4], localization: &crate::localization::Localization) -> StoredValue {
         let entries = self.entries.iter().enumerate().map(|(index, entry)| {
@@ -1192,5 +1243,165 @@ mod tests {
             })
             .expect("refreshed history text");
         assert!(refreshed_text.contains("Line 7"));
+    }
+
+    #[test]
+    fn lightweight_history_flags_skip_heavy_entries_until_entries_observer_mounts() {
+        use super::*;
+        use crate::glossary::TermCatalog;
+        use crate::script::ui::{UiContext, evaluate_ui_component_named_with_args};
+        use crate::state::DialogueSnapshot;
+        use crate::texture::TextureCatalog;
+
+        let compile_composition = |path: &str, source: &str| {
+            let context = UiContext::new(BTreeMap::from([
+                ("dialogue".into(), crate::scene::initial_dialogue_model(None)),
+                ("history".into(), crate::scene::initial_history_model(None)),
+            ]));
+            let screen = evaluate_ui_component_named_with_args(
+                path,
+                source,
+                context,
+                &TextureCatalog::default(),
+                &TermCatalog::default(),
+                &[StoredValue::Map(BTreeMap::new())],
+            )
+            .expect("compile test UI screen");
+            ScreenComposition {
+                renderer: screen
+                    .composition
+                    .expect("compiled screen carries composition"),
+                rendered: BTreeMap::new(),
+            }
+        };
+
+        let dialogue_screen = compile_composition(
+            "memory://dialogue_seek_only.hks",
+            r#"
+            box {
+                button { text("Prev") }.enabled(history.canPreviousScene)
+                button { text("Next") }.enabled(history.canNextScene)
+            }
+            "#,
+        );
+        assert!(dialogue_screen.renderer.observes_history());
+        assert!(
+            !dialogue_screen.renderer.observes_heavy_history(),
+            "reading only history.canPreviousScene/canNextScene must be lightweight"
+        );
+
+        let entries_screen = compile_composition(
+            "memory://history_entries_modal.hks",
+            r#"
+            box {
+                let n = count(history.entries)
+                text(f"entries: {n}")
+            }
+            "#,
+        );
+        assert!(entries_screen.renderer.observes_history());
+        assert!(
+            entries_screen.renderer.observes_heavy_history(),
+            "reading history.entries must require heavy history materialization"
+        );
+
+        let whole_history_screen = compile_composition(
+            "memory://history_whole_escape.hks",
+            r#"
+            box {
+                let h = history
+                button { text("Prev") }.enabled(h.canPreviousScene)
+            }
+            "#,
+        );
+        assert!(whole_history_screen.renderer.observes_heavy_history());
+
+        let mut app = App::new();
+        app.init_resource::<Time>()
+            .init_resource::<SceneSharedState>()
+            .init_resource::<DialogueState>()
+            .init_resource::<DialogueHistoryState>()
+            .init_resource::<UserSettings>()
+            .init_resource::<UiModels>()
+            .add_message::<bevy::window::RequestRedraw>()
+            .add_systems(Update, update_builtin_ui_models);
+
+        app.world_mut().spawn(dialogue_screen);
+        app.update();
+        let baseline_rev = app.world().resource::<UiModels>().revision();
+        assert_eq!(
+            app.world().resource::<UiModels>().get("history.entries"),
+            Some(&StoredValue::Array(Vec::new()))
+        );
+        assert_eq!(
+            app.world()
+                .resource::<UiModels>()
+                .get("history.canPreviousScene"),
+            Some(&StoredValue::Bool(false))
+        );
+
+        // Push 5 utterances while only the lightweight screen is mounted:
+        // heavy entries must stay empty and UiModels revision must not bump for history.
+        for i in 1..=5 {
+            app.world_mut()
+                .resource_mut::<DialogueHistoryState>()
+                .push(DialogueSnapshot {
+                    speaker: "Alice".into(),
+                    text: format!("Line {i}"),
+                    ..Default::default()
+                });
+            app.update();
+            assert_eq!(
+                app.world().resource::<UiModels>().get("history.entries"),
+                Some(&StoredValue::Array(Vec::new())),
+                "lightweight dialogue screen must not materialize history.entries (line {i})"
+            );
+            assert_eq!(
+                app.world().resource::<UiModels>().revision(),
+                baseline_rev,
+                "pushing utterances while only seek flags are observed must not bump UiModels revision"
+            );
+        }
+
+        // Mounting the History modal immediately populates full entries.
+        let modal = app.world_mut().spawn(entries_screen).id();
+        app.update();
+        let entries_len = match app.world().resource::<UiModels>().get("history.entries") {
+            Some(StoredValue::Array(entries)) => entries.len(),
+            other => panic!("expected populated history.entries, got {other:?}"),
+        };
+        assert_eq!(entries_len, 5);
+
+        // Closing the History modal while the dialogue screen stays mounted shrinks back
+        // to lightweight history and keeps skipping heavy rebuilds on new lines.
+        app.world_mut().despawn(modal);
+        app.update();
+        assert_eq!(
+            app.world().resource::<UiModels>().get("history.entries"),
+            Some(&StoredValue::Array(Vec::new())),
+            "closing heavy modal must shrink UiModels[\"history\"] back to lightweight"
+        );
+        let post_close_rev = app.world().resource::<UiModels>().revision();
+        app.world_mut()
+            .resource_mut::<DialogueHistoryState>()
+            .push(DialogueSnapshot {
+                speaker: "Bob".into(),
+                text: "Line 6".into(),
+                ..Default::default()
+            });
+        app.update();
+        assert_eq!(app.world().resource::<UiModels>().revision(), post_close_rev);
+
+        // Re-opening the History modal immediately populates all 6 entries.
+        app.world_mut().spawn(compile_composition(
+            "memory://history_entries_modal_reopen.hks",
+            r#"box { text(f"entries: {count(history.entries)}") }"#,
+        ));
+        app.update();
+        let reopened_len = match app.world().resource::<UiModels>().get("history.entries") {
+            Some(StoredValue::Array(entries)) => entries.len(),
+            other => panic!("expected populated history.entries on reopen, got {other:?}"),
+        };
+        assert_eq!(reopened_len, 6);
     }
 }

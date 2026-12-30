@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use hiraku_script::{
     BuiltinManifest, Expr, ExprKind, LinkedProgram, LinkedVm, LinkedVmError, ModuleId, Program,
@@ -8,6 +8,7 @@ use hiraku_script::{
     Value, parse_program, render_diagnostics,
 };
 
+use crate::analysis::{CallableAccess, DocumentAnalysisCache, GlobalFieldAccess};
 use crate::compiler::{FunctionRef, ModulePlan, UnitSummary};
 use crate::{CompositionPlan, UiCompiler};
 
@@ -129,6 +130,7 @@ pub struct UiDocument {
     pub library_globals: BTreeSet<String>,
     pub plan: CompositionPlan,
     wire_symbols: hiraku_script::SymbolManifest,
+    analysis: Arc<RwLock<DocumentAnalysisCache>>,
 }
 
 /// Serializable representation of a compiled [`UiDocument`] for bytecode HDP bundles.
@@ -199,6 +201,45 @@ impl UiDocument {
             library_globals: data.library_globals,
             plan: data.plan,
             wire_symbols: data.wire_symbols,
+            analysis: Arc::new(RwLock::new(DocumentAnalysisCache::default())),
+        })
+    }
+
+    /// Cached exact transitive global reads/writes and native calls for a callable
+    /// inside this document's linked program.
+    pub fn callable_access(&self, callable: &Value) -> Arc<CallableAccess> {
+        let mut cache = self
+            .analysis
+            .write()
+            .unwrap_or_else(|error| error.into_inner());
+        cache.callable_access(&self.program, callable)
+    }
+
+    /// Cached conservative module-wide global references for `owner` and its
+    /// `initialization_order` dependencies (fallback for opaque callables).
+    pub fn module_referenced_globals(&self, owner: u32) -> Arc<BTreeSet<String>> {
+        let mut cache = self
+            .analysis
+            .write()
+            .unwrap_or_else(|error| error.into_inner());
+        cache.module_referenced_globals(&self.program, owner)
+    }
+
+    /// Cached flow-sensitive summary of how this document accesses `global_name`
+    /// across all modules reachable from its entrypoint.
+    pub fn global_field_access(&self, global_name: &str) -> GlobalFieldAccess {
+        let mut cache = self
+            .analysis
+            .write()
+            .unwrap_or_else(|error| error.into_inner());
+        cache.global_field_access(&self.program, self.entry, global_name)
+    }
+
+    /// The execution callable value for this document's entrypoint function, if any.
+    pub fn entry_callable(&self) -> Option<Value> {
+        self.execution_entry_symbol.map(|symbol| Value::Function {
+            module: Some(self.entry.0),
+            symbol,
         })
     }
     /// Canonical wire names retaining the compiled entry's local symbol indices.
@@ -521,6 +562,7 @@ impl UiDocument {
             owned_globals,
             library_globals,
             plan,
+            analysis: Arc::new(RwLock::new(DocumentAnalysisCache::default())),
         })
     }
 

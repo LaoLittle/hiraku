@@ -161,7 +161,7 @@ impl Vm {
         if shared.is_some() && snapshot.objects.live_objects() != 0 {
             return Err(VmError::InvalidSnapshot("shared frame contains a private object heap".into()));
         }
-        crate::SharedStrings::default().prepare(&bytecode.strings, &bytecode.symbols);
+        bytecode.prepare_default_strings();
         if bytecode.version != BYTECODE_VERSION {
             return Err(VmError::UnsupportedBytecode(bytecode.version));
         }

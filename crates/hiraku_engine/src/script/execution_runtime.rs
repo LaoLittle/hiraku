@@ -309,14 +309,10 @@ impl ExecutionRuntime {
             .chain(state.callers.iter().rev().map(|(m, vm)| (*m, vm)))
             .chain(state.initializer.iter().map(|(_, m, _, vm)| (*m, vm)))
             .find(|(module, _)| self.is_user_story_module(*module))?;
-        let source = self.program.modules[module.0 as usize]
+        let (_, span) = vm.source_positions().next()?;
+        self.program.modules[module.0 as usize]
             .bytecode
-            .debug
-            .source
-            .as_ref()?;
-        let (_, span) = vm.source_positions().into_iter().next()?;
-        let clamped = span.start.min(source.text.len());
-        Some(source.text[..clamped].bytes().filter(|&b| b == b'\n').count() + 1)
+            .source_line(span.start)
     }
 
     pub(crate) fn user_story_frame_depth(&self, execution: ExecutionId) -> usize {
@@ -340,19 +336,12 @@ impl ExecutionRuntime {
             .chain(state.callers.iter().rev().map(|(m, vm)| (*m, vm)))
             .chain(state.initializer.iter().map(|(_, m, _, vm)| (*m, vm)))
             .find(|(module, _)| self.is_user_story_module(*module))?;
-        let source = self.program.modules[module.0 as usize]
-            .bytecode
-            .debug
-            .source
-            .as_ref()?;
+        let bytecode = &self.program.modules[module.0 as usize].bytecode;
+        let source = bytecode.debug.source.as_ref()?;
         let (_, span) = vm.source_positions().next()?;
         let clamped_start = span.start.min(source.text.len());
         let clamped_end = span.end.min(source.text.len()).max(clamped_start);
-        let line = source.text[..clamped_start]
-            .bytes()
-            .filter(|&b| b == b'\n')
-            .count()
-            + 1;
+        let line = bytecode.source_line(clamped_start)?;
         let in_helper_call = self.user_story_frame_depth(execution) > 1
             || (!execution.is_main() && self.user_story_frame_depth(ExecutionId::MAIN) > 1);
         Some(crate::stage_inspect::StageProvenance {
@@ -1029,3 +1018,36 @@ mod tests;
 
 #[cfg(test)]
 mod budget_tests;
+
+#[cfg(test)]
+mod source_line_tests {
+    use super::*;
+    use crate::script::story::compile_story_bytecode;
+
+    #[test]
+    fn current_source_line_and_provenance_match_exact_lines_with_crlf_and_utf8() {
+        let source = "\"第一行\"\r\n\r\n\"第二行 🚀\"\n\"第三行\"";
+        let code = compile_story_bytecode("scene.hks", source).expect("compile fixture");
+        let mut runtime = ExecutionRuntime::new(code).expect("runtime");
+
+        let mut lines = Vec::new();
+        for _ in 0..64 {
+            match runtime.step().expect("step") {
+                Some(ExecutionEvent::Statement { .. }) => {
+                    let line = runtime
+                        .current_source_line_for_execution(ExecutionId::MAIN)
+                        .expect("source line");
+                    let prov = runtime
+                        .provenance_for_execution(ExecutionId::MAIN)
+                        .expect("provenance");
+                    assert_eq!(prov.line, line);
+                    assert_eq!(prov.script_path, "scene.hks");
+                    lines.push(line);
+                }
+                Some(ExecutionEvent::Completed { .. }) => break,
+                _ => {}
+            }
+        }
+        assert_eq!(lines, vec![1, 3, 4]);
+    }
+}

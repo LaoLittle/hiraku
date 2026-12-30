@@ -12,7 +12,7 @@ use crate::texture::TextureCatalog;
 use crate::ui::{PropertyComputation, ScreenSpec};
 #[cfg(test)]
 use crate::ui::{UiCallback, UiEffect};
-use hiraku_script::native::{FromHksValue, HksBinding, HksCallable, IntoHksValue, NativeError, NativeRegistry};
+use hiraku_script::native::{FromHksValue, HksBinding, HksCallable, NativeError, NativeRegistry};
 use hiraku_script::{LinkedVm, RenderOptions, ScriptDuration, ScriptType, Value};
 use std::collections::BTreeMap;
 
@@ -445,6 +445,44 @@ impl UiComposition {
         saw_cached_read
     }
 
+    pub(crate) fn observes_history(&self) -> bool {
+        self.document.plan.read_globals.contains("history")
+            || self
+                .document
+                .plan
+                .structural_paths
+                .iter()
+                .any(|path| path == "history" || path.starts_with("history."))
+            || !self.document.global_field_access("history").is_empty()
+    }
+
+    /// True when this screen reads heavy `history` data (`entries`, `text`,
+    /// `scenes`, whole `history`, or any field outside the lightweight seek/title set).
+    pub(crate) fn observes_heavy_history(&self) -> bool {
+        const LIGHTWEIGHT_HISTORY_FIELDS: &[&str] = &[
+            "canPreviousScene",
+            "canPreviousChoice",
+            "canNextScene",
+            "canNextChoice",
+            "currentSceneTitles",
+        ];
+        if self.document.plan.structural_paths.iter().any(|path| {
+            path == "history"
+                || path.strip_prefix("history.").is_some_and(|rest| {
+                    let field = rest.split('.').next().unwrap_or(rest);
+                    !LIGHTWEIGHT_HISTORY_FIELDS.contains(&field)
+                })
+        }) {
+            return true;
+        }
+        let access = self.document.global_field_access("history");
+        access.whole
+            || access
+                .fields
+                .iter()
+                .any(|field| !LIGHTWEIGHT_HISTORY_FIELDS.contains(&field.as_str()))
+    }
+
     pub(crate) fn observes_service(&self, service: &str) -> bool {
         if service == "localization" {
             // Any text literal may have a translation id; language switches are rare.
@@ -616,7 +654,9 @@ impl UiComposition {
             .document
             .invocation(invocation_args)
             .map_err(|error| UiVmError::Runtime(error.to_string()))?;
-        let registry = ui_registry(&self.values);
+        static RENDER_REGISTRY: std::sync::LazyLock<NativeRegistry<UiVmContext>> =
+            std::sync::LazyLock::new(|| ui_registry(&UiContext::default()));
+        let registry: &NativeRegistry<UiVmContext> = &RENDER_REGISTRY;
         let materialize_program = self.document.program.clone();
         let mut context =
             UiVmContext::new(self.values.clone(), terms.clone()).with_navigation_origin(&self.path);
@@ -624,6 +664,7 @@ impl UiComposition {
         context.profile_reads = Some(Default::default());
         context.manifest = Some(self.document.program.native_manifest.clone());
         context.program = Some(self.document.program.clone());
+        context.document = Some(self.document.clone());
         context.in_callback = false;
         context.modal_instance_id = Some(self.modal_instance_id);
         context.role_codec = Some(self.role_codec);
@@ -653,19 +694,45 @@ impl UiComposition {
                 })
                 .map(|(name, value)| (name.clone(), value.clone())),
         );
-        if let Some(initializer) = self
-            .document
-            .initializer()
-            .map_err(|error| UiVmError::Runtime(error.to_string()))?
+        let entry_module = &self.document.program.modules[self.document.entry.0 as usize];
+        let needs_initializer = self.document.entry_symbol.is_some()
+            && (entry_module.name.is_none()
+                || entry_module.initialization_order().iter().any(|dep_id| {
+                    self.document
+                        .program
+                        .modules
+                        .get(dep_id.0 as usize)
+                        .and_then(|module| module.name.as_deref())
+                        .is_none_or(|name| !context.initialized_modules.contains(name))
+                }));
+        if needs_initializer
+            && let Some(initializer) = self
+                .document
+                .initializer()
+                .map_err(|error| UiVmError::Runtime(error.to_string()))?
         {
-            if !collect_nodes(initializer, &registry, &mut context)?.is_empty() {
+            if !collect_nodes(initializer, registry, &mut context)?.is_empty() {
                 return Err(UiVmError::Invalid(
                     "a UI document must emit nodes inside its entrypoint function, not at module scope"
                         .into(),
                 ));
             }
         }
-        let roots = collect_nodes(vm, &registry, &mut context)?;
+        let mut render_vm = UiRenderVm::new(vm);
+        let roots = if self.document.entry_mode != hiraku_ui::UiEntryMode::TopLevel
+            && let Some(entry_callable) = self.document.entry_callable()
+        {
+            collect_nodes_for_callable_reusing(
+                &mut render_vm,
+                &entry_callable,
+                &materialize_program,
+                registry,
+                &mut context,
+            )?
+        } else {
+            collect_nodes_reusing(&mut render_vm, registry, &mut context)?
+        };
+        context.render_vm = Some(render_vm);
         if roots.len() != 1 {
             return Err(UiVmError::Invalid(format!(
                 "a UI document must produce exactly one root node, got {}",
@@ -675,7 +742,7 @@ impl UiComposition {
         let mut screen = materialize_screen(
             roots[0],
             &materialize_program,
-            &registry,
+            registry,
             &mut context,
             textures,
         )?;
@@ -1455,20 +1522,240 @@ pub(crate) fn check_ui_source(path: &str, source: &str) -> Vec<hiraku_script::Di
     diagnostics
 }
 
-fn collect_nodes(
-    mut vm: LinkedVm,
+fn is_immutable_scalar(value: &Value) -> bool {
+    matches!(
+        value,
+        Value::Unit
+            | Value::Null
+            | Value::Bool(_)
+            | Value::Int(_)
+            | Value::UInt(_)
+            | Value::Number(_)
+            | Value::Duration(_)
+            | Value::String(_)
+    )
+}
+
+pub(crate) fn has_uninitialized_module_dependencies(
+    program: &hiraku_script::LinkedProgram,
+    modules: &std::collections::BTreeSet<u32>,
+    initialized_modules: &std::collections::BTreeSet<String>,
+) -> bool {
+    for &module_id in modules {
+        let Some(module) = program.modules.get(module_id as usize) else {
+            return true;
+        };
+        for dep_id in module.initialization_order() {
+            let Some(dep) = program.modules.get(dep_id.0 as usize) else {
+                return true;
+            };
+            if let Some(name) = dep.name.as_deref()
+                && !initialized_modules.contains(name)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Per-render reusable `LinkedVm` retaining already-imported globals and its
+/// `ObjectHeap` across nested `closure_children` and `evaluate_binding_value` calls.
+pub(super) struct UiRenderVm {
+    vm: LinkedVm,
+    loaded_globals: std::collections::BTreeSet<String>,
+    missing_readonly_globals: std::collections::BTreeSet<String>,
+    all_loaded: bool,
+}
+
+impl UiRenderVm {
+    fn new(vm: LinkedVm) -> Self {
+        Self {
+            vm,
+            loaded_globals: std::collections::BTreeSet::new(),
+            missing_readonly_globals: std::collections::BTreeSet::new(),
+            all_loaded: false,
+        }
+    }
+
+    fn ensure_global_loaded(
+        &mut self,
+        context: &UiVmContext,
+        name: &str,
+    ) -> Result<(), UiVmError> {
+        if name.starts_with('\0')
+            || self.loaded_globals.contains(name)
+            || self.missing_readonly_globals.contains(name)
+        {
+            return Ok(());
+        }
+        let value = if let Some(value) = context.library_globals.get(name) {
+            Some(value.clone())
+        } else if let Some(value) = context.local_globals.get(name) {
+            Some(value.clone())
+        } else {
+            cached_story_global(context, name)
+        };
+        let read_only =
+            !context.owned_globals.contains(name) && !context.library_names.contains(name);
+        if let Some(value) = value {
+            self.vm
+                .load_global(name, value, read_only)
+                .map_err(|error| UiVmError::Runtime(error.to_string()))?;
+            self.loaded_globals.insert(name.to_owned());
+        } else if read_only {
+            self.missing_readonly_globals.insert(name.to_owned());
+        }
+        Ok(())
+    }
+
+    fn ensure_all_globals_loaded(&mut self, context: &UiVmContext) -> Result<(), UiVmError> {
+        if self.all_loaded {
+            return Ok(());
+        }
+        for name in context.values.story_values().keys() {
+            if !context.library_names.contains(name) {
+                self.ensure_global_loaded(context, name)?;
+            }
+        }
+        for builtin in ["input", "history", "time"] {
+            self.ensure_global_loaded(context, builtin)?;
+        }
+        for name in context.local_globals.keys() {
+            self.ensure_global_loaded(context, name)?;
+        }
+        for name in context.library_globals.keys() {
+            self.ensure_global_loaded(context, name)?;
+        }
+        self.all_loaded = true;
+        Ok(())
+    }
+}
+
+fn collect_nodes_with_reusable_vm(
+    render_vm: &mut UiRenderVm,
+    registry: &NativeRegistry<UiVmContext>,
+    context: &mut UiVmContext,
+    owned: &std::collections::BTreeSet<String>,
+) -> Result<Vec<UiNodeHandle>, UiVmError> {
+    if &context.symbols != render_vm.vm.symbols() {
+        context.symbols = render_vm.vm.symbols().clone();
+    }
+    if render_vm.vm.initialized_modules() != &context.initialized_modules {
+        render_vm
+            .vm
+            .set_initialized_modules(context.initialized_modules.clone());
+    }
+    let mut nodes = Vec::new();
+    let mut committed_node = context.next_node;
+    let state = hiraku_ui::compose_prepared(
+        &mut render_vm.vm,
+        registry,
+        context,
+        owned,
+        100_000,
+        |context| {
+            nodes.extend(((committed_node + 1)..=context.next_node).map(UiNodeHandle));
+            committed_node = context.next_node;
+        },
+    )
+    .map_err(|error| match error {
+        hiraku_ui::CompositionError::Native(NativeError::WouldBlock) => UiVmError::Preparing,
+        error => UiVmError::Runtime(error.to_string()),
+    })?;
+    if let Some(state) = state {
+        for (name, value) in state {
+            render_vm.loaded_globals.insert(name.clone());
+            if context.library_names.contains(&name) {
+                context.library_globals.insert(name, value);
+            } else {
+                context.local_globals.insert(name, value);
+            }
+        }
+    }
+    if render_vm.vm.initialized_modules().len() != context.initialized_modules.len() {
+        context.initialized_modules = render_vm.vm.initialized_modules().clone();
+    }
+    Ok(nodes)
+}
+
+fn collect_nodes_reusing(
+    render_vm: &mut UiRenderVm,
     registry: &NativeRegistry<UiVmContext>,
     context: &mut UiVmContext,
 ) -> Result<Vec<UiNodeHandle>, UiVmError> {
-    if &context.symbols != vm.symbols() {
-        context.symbols = vm.symbols().clone();
-    }
-    let globals = context_globals(context);
-    let owned = context
+    render_vm.ensure_all_globals_loaded(context)?;
+    let owned: std::collections::BTreeSet<String> = context
         .owned_globals
         .union(&context.library_names)
         .cloned()
         .collect();
+    collect_nodes_with_reusable_vm(render_vm, registry, context, &owned)
+}
+
+fn collect_nodes_for_access_reusing(
+    render_vm: &mut UiRenderVm,
+    access: &hiraku_ui::CallableAccess,
+    program: &hiraku_script::LinkedProgram,
+    registry: &NativeRegistry<UiVmContext>,
+    context: &mut UiVmContext,
+) -> Result<Vec<UiNodeHandle>, UiVmError> {
+    if access.opaque
+        || has_uninitialized_module_dependencies(
+            program,
+            &access.modules,
+            &context.initialized_modules,
+        )
+    {
+        return collect_nodes_reusing(render_vm, registry, context);
+    }
+    for name in access.all_globals() {
+        render_vm.ensure_global_loaded(context, name)?;
+    }
+    let mut owned = std::collections::BTreeSet::new();
+    for name in access.all_globals() {
+        if context.owned_globals.contains(name) || context.library_names.contains(name) {
+            let needs_export = access.writes.contains(name)
+                || context
+                    .library_globals
+                    .get(name)
+                    .or_else(|| context.local_globals.get(name))
+                    .is_none_or(|value| !is_immutable_scalar(value));
+            if needs_export {
+                owned.insert(name.clone());
+            }
+        }
+    }
+    collect_nodes_with_reusable_vm(render_vm, registry, context, &owned)
+}
+
+fn collect_nodes_for_callable_reusing(
+    render_vm: &mut UiRenderVm,
+    callable: &Value,
+    program: &hiraku_script::LinkedProgram,
+    registry: &NativeRegistry<UiVmContext>,
+    context: &mut UiVmContext,
+) -> Result<Vec<UiNodeHandle>, UiVmError> {
+    let access = context
+        .document
+        .as_ref()
+        .map(|doc| doc.callable_access(callable))
+        .unwrap_or_else(|| {
+            std::sync::Arc::new(hiraku_ui::analyze_callable_access(program, callable, false))
+        });
+    collect_nodes_for_access_reusing(render_vm, &access, program, registry, context)
+}
+
+fn collect_nodes_with_globals(
+    mut vm: LinkedVm,
+    registry: &NativeRegistry<UiVmContext>,
+    context: &mut UiVmContext,
+    globals: &BTreeMap<String, Value>,
+    owned: &std::collections::BTreeSet<String>,
+) -> Result<Vec<UiNodeHandle>, UiVmError> {
+    if &context.symbols != vm.symbols() {
+        context.symbols = vm.symbols().clone();
+    }
     vm.set_initialized_modules(context.initialized_modules.clone());
     let mut nodes = Vec::new();
     let mut committed_node = context.next_node;
@@ -1476,8 +1763,8 @@ fn collect_nodes(
         &mut vm,
         registry,
         context,
-        &globals,
-        &owned,
+        globals,
+        owned,
         100_000,
         |context| {
             nodes.extend(((committed_node + 1)..=context.next_node).map(UiNodeHandle));
@@ -1495,8 +1782,63 @@ fn collect_nodes(
             context.local_globals.insert(name, value);
         }
     }
-    context.initialized_modules = vm.initialized_modules().clone();
+    if vm.initialized_modules().len() != context.initialized_modules.len() {
+        context.initialized_modules = vm.initialized_modules().clone();
+    }
     Ok(nodes)
+}
+
+fn collect_nodes(
+    vm: LinkedVm,
+    registry: &NativeRegistry<UiVmContext>,
+    context: &mut UiVmContext,
+) -> Result<Vec<UiNodeHandle>, UiVmError> {
+    let globals = context_globals(context);
+    let owned: std::collections::BTreeSet<String> = context
+        .owned_globals
+        .union(&context.library_names)
+        .cloned()
+        .collect();
+    collect_nodes_with_globals(vm, registry, context, &globals, &owned)
+}
+
+fn collect_nodes_for_callable(
+    vm: LinkedVm,
+    callable: &Value,
+    program: &hiraku_script::LinkedProgram,
+    registry: &NativeRegistry<UiVmContext>,
+    context: &mut UiVmContext,
+) -> Result<Vec<UiNodeHandle>, UiVmError> {
+    let access = context
+        .document
+        .as_ref()
+        .map(|doc| doc.callable_access(callable))
+        .unwrap_or_else(|| {
+            std::sync::Arc::new(hiraku_ui::analyze_callable_access(program, callable, false))
+        });
+    if access.opaque
+        || has_uninitialized_module_dependencies(
+            program,
+            &access.modules,
+            &context.initialized_modules,
+        )
+    {
+        return collect_nodes(vm, registry, context);
+    }
+    let needed: std::collections::BTreeSet<String> = access.all_globals().cloned().collect();
+    let globals = context_globals_for_names(context, &needed);
+    let owned: std::collections::BTreeSet<String> = needed
+        .iter()
+        .filter(|name| {
+            (context.owned_globals.contains(*name) || context.library_names.contains(*name))
+                && (access.writes.contains(*name)
+                    || globals
+                        .get(*name)
+                        .is_none_or(|value| !is_immutable_scalar(value)))
+        })
+        .cloned()
+        .collect();
+    collect_nodes_with_globals(vm, registry, context, &globals, &owned)
 }
 
 pub(crate) fn closure_children(
@@ -1508,10 +1850,7 @@ pub(crate) fn closure_children(
     let Some(closure) = closure else {
         return Ok(Vec::new());
     };
-    let callable = closure.into_hks_value();
-    let vm = LinkedVm::from_callable(program.clone(), &callable, Vec::new())
-        .map_err(|error| UiVmError::Runtime(error.to_string()))?;
-    collect_nodes(vm, registry, context)
+    closure_children_with_args(closure.0, Vec::new(), program, registry, context)
 }
 
 pub(crate) fn closure_children_with_args(
@@ -1522,9 +1861,43 @@ pub(crate) fn closure_children_with_args(
     context: &mut UiVmContext,
 ) -> Result<Vec<UiNodeHandle>, UiVmError> {
     let callable = callable.into_value();
+    if let Some(mut render_vm) = context.render_vm.take() {
+        let result = if std::sync::Arc::ptr_eq(&program.modules, &render_vm.vm.program().modules) {
+            let access = context
+                .document
+                .as_ref()
+                .map(|doc| doc.callable_access(&callable))
+                .unwrap_or_else(|| {
+                    std::sync::Arc::new(hiraku_ui::analyze_callable_access(
+                        program, &callable, false,
+                    ))
+                });
+            render_vm
+                .vm
+                .reset_for_owned_callable(callable, arguments)
+                .map_err(|error| UiVmError::Runtime(error.to_string()))
+                .and_then(|()| {
+                    collect_nodes_for_access_reusing(
+                        &mut render_vm,
+                        &access,
+                        program,
+                        registry,
+                        context,
+                    )
+                })
+        } else {
+            LinkedVm::from_callable(program.clone(), &callable, arguments)
+                .map_err(|error| UiVmError::Runtime(error.to_string()))
+                .and_then(|vm| {
+                    collect_nodes_for_callable(vm, &callable, program, registry, context)
+                })
+        };
+        context.render_vm = Some(render_vm);
+        return result;
+    }
     let vm = LinkedVm::from_callable(program.clone(), &callable, arguments)
         .map_err(|error| UiVmError::Runtime(error.to_string()))?;
-    collect_nodes(vm, registry, context)
+    collect_nodes_for_callable(vm, &callable, program, registry, context)
 }
 
 #[cfg(test)]
@@ -1536,6 +1909,73 @@ pub(crate) fn evaluate_ui_callback(
     evaluate_ui_callback_with_args(callback, globals, models, Vec::new())
 }
 
+fn cached_story_global(context: &UiVmContext, name: &str) -> Option<Value> {
+    if let Some(cached) = context.story_hks_cache.borrow().get(name) {
+        return Some(cached.clone());
+    }
+    if name == "time" {
+        let value = Value::Map(hiraku_script::IndexMap::from([
+            (
+                "elapsedSeconds".to_string(),
+                Value::Duration(ScriptDuration::ZERO),
+            ),
+            (
+                "unixSeconds".to_string(),
+                Value::Duration(ScriptDuration::ZERO),
+            ),
+        ]));
+        context
+            .story_hks_cache
+            .borrow_mut()
+            .insert(name.to_owned(), value.clone());
+        return Some(value);
+    }
+    if !context.library_names.contains(name)
+        && let Some(stored) = context.values.story_values().get(name)
+    {
+        let value = stored_to_hks(stored);
+        context
+            .story_hks_cache
+            .borrow_mut()
+            .insert(name.to_owned(), value.clone());
+        return Some(value);
+    }
+    if name == "input" {
+        let value = stored_to_hks(&crate::input::policy::InputMode::default().model());
+        context
+            .story_hks_cache
+            .borrow_mut()
+            .insert(name.to_owned(), value.clone());
+        return Some(value);
+    }
+    if name == "history" {
+        let value = stored_to_hks(&crate::scene::initial_history_model(None));
+        context
+            .story_hks_cache
+            .borrow_mut()
+            .insert(name.to_owned(), value.clone());
+        return Some(value);
+    }
+    None
+}
+
+pub(crate) fn context_globals_for_names(
+    context: &UiVmContext,
+    names: &std::collections::BTreeSet<String>,
+) -> BTreeMap<String, Value> {
+    let mut globals = BTreeMap::new();
+    for name in names {
+        if let Some(value) = context.library_globals.get(name) {
+            globals.insert(name.clone(), value.clone());
+        } else if let Some(value) = context.local_globals.get(name) {
+            globals.insert(name.clone(), value.clone());
+        } else if let Some(value) = cached_story_global(context, name) {
+            globals.insert(name.clone(), value);
+        }
+    }
+    globals
+}
+
 pub(super) fn context_globals(context: &UiVmContext) -> BTreeMap<String, Value> {
     context_globals_matching(context, |_| true)
 }
@@ -1544,36 +1984,25 @@ pub(crate) fn context_globals_matching(
     context: &UiVmContext,
     required: impl Fn(&str) -> bool,
 ) -> BTreeMap<String, Value> {
-    let mut globals = context
-        .values
-        .story_values()
-        .iter()
-        .filter(|(name, _)| required(name) && !context.library_names.contains(*name))
-        .map(|(name, value)| (name.clone(), stored_to_hks(value)))
-        .collect::<BTreeMap<_, _>>();
-    if required("input") {
-        globals
-            .entry("input".into())
-            .or_insert_with(|| stored_to_hks(&crate::input::policy::InputMode::default().model()));
+    let mut globals = BTreeMap::new();
+    for name in context.values.story_values().keys() {
+        if required(name)
+            && !context.library_names.contains(name)
+            && let Some(value) = cached_story_global(context, name)
+        {
+            globals.insert(name.clone(), value);
+        }
     }
-    if required("history") {
-        globals.entry("history".into())
-            .or_insert_with(|| stored_to_hks(&crate::scene::initial_history_model(None)));
-    }
-    if required("time") {
-        globals.insert(
-            "time".to_string(),
-            Value::Map(hiraku_script::IndexMap::from([
-                (
-                    "elapsedSeconds".to_string(),
-                    Value::Duration(ScriptDuration::ZERO),
-                ),
-                (
-                    "unixSeconds".to_string(),
-                    Value::Duration(ScriptDuration::ZERO),
-                ),
-            ])),
-        );
+    for builtin in ["input", "history", "time"] {
+        if required(builtin)
+            && let Some(value) = cached_story_global(context, builtin)
+        {
+            if builtin == "time" {
+                globals.insert(builtin.to_string(), value);
+            } else {
+                globals.entry(builtin.to_string()).or_insert(value);
+            }
+        }
     }
     globals.extend(
         context
@@ -1660,10 +2089,30 @@ pub(crate) fn reactive_binding<T>(
     context: &UiVmContext,
     registry: &NativeRegistry<UiVmContext>,
 ) -> PropertyComputation {
-    let mut property = PropertyComputation::with_native_reads(
+    let getter = binding.getter().value();
+    let access = context
+        .document
+        .as_ref()
+        .map(|doc| doc.callable_access(getter))
+        .unwrap_or_else(|| {
+            std::sync::Arc::new(hiraku_ui::analyze_callable_access(program, getter, false))
+        });
+    let uninitialized_deps = has_uninitialized_module_dependencies(
+        program,
+        &access.modules,
+        &context.initialized_modules,
+    );
+    let effective_access = if uninitialized_deps && !access.opaque {
+        let mut copy = (*access).clone();
+        copy.opaque = true;
+        std::borrow::Cow::Owned(copy)
+    } else {
+        std::borrow::Cow::Borrowed(access.as_ref())
+    };
+    let mut property = PropertyComputation::from_access(
         program.clone(),
-        binding.getter().value().clone(),
-        context_globals(context),
+        getter.clone(),
+        &effective_access,
         |builtin| {
             if registry.effect(builtin) == Some(hiraku_script::NativeEffect::Pure)
                 || registry.name(builtin) == Some("system::get#locale")
@@ -1680,17 +2129,23 @@ pub(crate) fn reactive_binding<T>(
             }
             None
         },
-        ["profile", "storage", "preferences", "clock", "fonts", "localization"]
-            .into_iter()
-            .map(|service| format!("\0service/{service}")),
+        [
+            "profile",
+            "storage",
+            "preferences",
+            "clock",
+            "fonts",
+            "localization",
+            "music",
+        ]
+        .into_iter()
+        .map(|service| format!("\0service/{service}")),
+        |needed| match needed {
+            Some(names) => context_globals_for_names(context, names),
+            None => context_globals(context),
+        },
     );
     property.initialized_modules = context.initialized_modules.clone();
-    property.globals.extend(
-        context
-            .library_globals
-            .iter()
-            .map(|(name, value)| (name.clone(), value.clone())),
-    );
     for name in &property.dependencies {
         if let Some(service) = name.strip_prefix("\0service/") {
             property.globals.insert(
@@ -1712,7 +2167,92 @@ pub(crate) fn evaluate_binding_value(
         _ => 0,
     };
     if let Some(module) = binding.program.modules.get(owner as usize) {
-        context.symbols = module.execution_bytecode().symbols.clone();
+        let target_symbols = &module.execution_bytecode().symbols;
+        if &context.symbols != target_symbols {
+            context.symbols = target_symbols.clone();
+        }
+    }
+    if let Some(mut render_vm) = context.render_vm.take() {
+        let target_module = match &binding.getter {
+            Value::Function {
+                module: Some(owner_id),
+                symbol,
+            } => binding
+                .program
+                .modules
+                .get(*owner_id as usize)
+                .and_then(|source| {
+                    if source.execution_bytecode().function_index(*symbol).is_some() {
+                        Some(*owner_id)
+                    } else if let Some(hiraku_script::LinkedFunction::Script { module, .. }) =
+                        source.resolve_execution(*symbol)
+                    {
+                        Some(module.0)
+                    } else {
+                        None
+                    }
+                }),
+            Value::Closure {
+                module: Some(owner_id),
+                ..
+            } => Some(*owner_id),
+            _ => None,
+        };
+        let can_reuse = std::sync::Arc::ptr_eq(
+            &binding.program.modules,
+            &render_vm.vm.program().modules,
+        ) && target_module.is_some_and(|entry_id| {
+            binding
+                .program
+                .modules
+                .get(entry_id as usize)
+                .is_some_and(|module| {
+                    module.initialization_order().iter().all(|dep_id| {
+                        binding
+                            .program
+                            .modules
+                            .get(dep_id.0 as usize)
+                            .and_then(|dep| dep.name.as_deref())
+                            .is_some_and(|name| {
+                                render_vm.vm.initialized_modules().contains(name)
+                            })
+                    })
+                })
+        });
+        if can_reuse {
+            let result = (|| {
+                for (name, value) in &binding.globals {
+                    if name.starts_with('\0') || render_vm.loaded_globals.contains(name) {
+                        continue;
+                    }
+                    let read_only = !context.owned_globals.contains(name)
+                        && !context.library_names.contains(name);
+                    render_vm
+                        .vm
+                        .load_global(name, value.clone(), read_only)
+                        .map_err(|error| UiVmError::Runtime(error.to_string()))?;
+                    render_vm.loaded_globals.insert(name.clone());
+                }
+                render_vm
+                    .vm
+                    .reset_for_callable(&binding.getter, Vec::new())
+                    .map_err(|error| UiVmError::Runtime(error.to_string()))?;
+                render_vm
+                    .vm
+                    .with_read_only_invocation(|vm| {
+                        PropertyComputation::run_on_vm(vm, registry, context, 100_000)
+                    })
+                    .map_err(|error| match error {
+                        hiraku_ui::PropertyError::Native(NativeError::WouldBlock) => {
+                            UiVmError::Preparing
+                        }
+                        error => UiVmError::Runtime(error.to_string()),
+                    })
+            })();
+            context.render_vm = Some(render_vm);
+            return result;
+        }
+        context.render_vm = Some(render_vm);
     }
     binding
         .evaluate(registry, context, 100_000)
@@ -1725,6 +2265,10 @@ pub(crate) fn refresh_ui_property_models(
     binding: &mut PropertyComputation,
     models: &crate::ui::UiModels,
 ) -> bool {
+    let revision = models.revision();
+    if binding.synced_models_revision == revision {
+        return false;
+    }
     let mut changed = false;
     for name in &binding.dependencies {
         let next = if let Some(service) = name.strip_prefix("\0service/") {
@@ -1739,6 +2283,7 @@ pub(crate) fn refresh_ui_property_models(
             changed = true;
         }
     }
+    binding.synced_models_revision = revision;
     changed
 }
 
@@ -1762,16 +2307,19 @@ impl UiPropertyEvaluator {
         binding: &PropertyComputation,
         models: &crate::ui::UiModels,
     ) -> Result<Value, UiVmError> {
+        let mut values = UiContext::default();
+        values.update_selected_services(models, &binding.dependencies);
+        let mut context = UiVmContext::new(values, TermCatalog::default());
+        context.read_mode = crate::storage::ui_queries::ReadMode::Prepare;
+        if binding.synced_models_revision == models.revision() {
+            return evaluate_binding_value(binding, &self.registry, &mut context);
+        }
         let mut binding = binding.clone();
         for name in &binding.dependencies {
             if let Some(value) = models.get(name) {
                 binding.globals.insert(name.clone(), stored_to_hks(value));
             }
         }
-        let mut values = UiContext::default();
-        values.update_models(models);
-        let mut context = UiVmContext::new(values, TermCatalog::default());
-        context.read_mode = crate::storage::ui_queries::ReadMode::Prepare;
         evaluate_binding_value(&binding, &self.registry, &mut context)
     }
 }
@@ -1781,7 +2329,9 @@ pub(crate) fn evaluate_ui_reactive_binding(
     binding: &PropertyComputation,
     models: &crate::ui::UiModels,
 ) -> Result<Value, UiVmError> {
-    UiPropertyEvaluator::default().evaluate(binding, models)
+    let mut binding = binding.clone();
+    binding.synced_models_revision = u64::MAX;
+    UiPropertyEvaluator::default().evaluate(&binding, models)
 }
 
 #[cfg(test)]

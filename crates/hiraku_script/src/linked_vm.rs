@@ -56,16 +56,29 @@ pub enum PreparedInvocation {
 pub fn prepare_invocation(
     program: &LinkedProgram,
     callable: Value,
-    mut arguments: Vec<crate::CallArgument>,
+    arguments: Vec<crate::CallArgument>,
     objects: &mut crate::ObjectHeap,
 ) -> Result<PreparedInvocation, LinkedVmError> {
-    let admission = crate::objects::graph::admit(&callable)
-        .and_then(|_| crate::objects::graph::admit_roots(arguments.iter().map(|argument| &argument.value)));
-    if let Err(error) = admission {
-        crate::objects::graph::discard(callable);
-        for argument in arguments { crate::objects::graph::discard(argument.value); }
-        return Err(error.into());
-    }
+    let callable_work = match crate::objects::graph::admit_work(&callable) {
+        Ok(work) => work,
+        Err(error) => {
+            crate::objects::graph::discard(callable);
+            for argument in arguments { crate::objects::graph::discard(argument.value); }
+            return Err(error.into());
+        }
+    };
+    let arg_works = arguments
+        .iter()
+        .map(|argument| crate::objects::graph::admit_work(&argument.value))
+        .collect::<Result<Vec<_>, _>>();
+    let arg_works = match arg_works {
+        Ok(works) => works,
+        Err(error) => {
+            crate::objects::graph::discard(callable);
+            for argument in arguments { crate::objects::graph::discard(argument.value); }
+            return Err(error.into());
+        }
+    };
     let owner = match &callable {
         Value::Function {
             module: Some(owner),
@@ -109,13 +122,10 @@ pub fn prepare_invocation(
     }
     // Import portable graphs into the execution's shared heap, not a temporary
     // callee heap which will be swapped out before the callee starts.
-    for argument in &mut arguments {
-        argument.value = objects.import(argument.value.clone())?;
+    let mut values = Vec::with_capacity(arguments.len());
+    for (argument, work) in arguments.into_iter().zip(arg_works) {
+        values.push(objects.import_admitted_with_work(argument.value, work)?);
     }
-    let values = arguments
-        .into_iter()
-        .map(|argument| argument.value)
-        .collect();
     let (module, mut vm) = match target {
         Some(LinkedFunction::Script { module, function }) => {
             let code = program
@@ -124,13 +134,28 @@ pub fn prepare_invocation(
                 .ok_or(LinkedVmError::UnknownModule(module))?
                 .execution_bytecode()
                 .clone();
-            (module, Vm::from_function(code, function, values)?)
+            (module, Vm::from_imported_function(code, function, values)?)
         }
         None => {
-            let callable = objects.import(callable)?;
+            let callable = objects.import_admitted_with_work(callable, callable_work)?;
+            let Value::Closure {
+                region,
+                captures,
+                type_bindings,
+                ..
+            } = callable
+            else {
+                return Err(VmError::TypeMismatch("expected Function").into());
+            };
             (
                 owner,
-                Vm::from_callable(source.execution_bytecode().clone(), &callable, values)?,
+                Vm::from_imported_closure(
+                    source.execution_bytecode().clone(),
+                    region,
+                    captures,
+                    type_bindings,
+                    values,
+                )?,
             )
         }
         Some(LinkedFunction::Native(_)) => unreachable!("native call returned above"),
@@ -255,6 +280,141 @@ impl LinkedVm {
 
     pub fn program(&self) -> &LinkedProgram {
         &self.program
+    }
+
+    /// Cheap invalidation token covering global stores, module initialization,
+    /// and aliased object mutations in this VM.
+    pub fn global_revision(&self) -> crate::GlobalRevision {
+        self.globals.revision(&self.objects)
+    }
+
+    /// Export a single global by name without exporting unrelated session globals.
+    pub fn export_global(&self, name: &str) -> Result<Option<Value>, LinkedVmError> {
+        self.globals
+            .export_global(name, &self.objects)
+            .map_err(|error| LinkedVmError::GlobalExport {
+                name: name.to_owned(),
+                error,
+            })
+    }
+
+    /// Loads or updates a single global and configures its read-only flag without
+    /// rescanning or re-freezing unrelated globals.
+    pub fn load_global(
+        &mut self,
+        name: &str,
+        value: Value,
+        read_only: bool,
+    ) -> Result<(), LinkedVmError> {
+        let mut globals = self.globals.clone();
+        let mut objects = self.objects.clone();
+        globals.set_global_with_read_only(name, value, read_only, &mut objects)?;
+        let frame_bytes = self
+            .frames
+            .iter()
+            .fold(0usize, |bytes, (_, vm)| bytes.saturating_add(vm.value_bytes()));
+        if frame_bytes
+            .saturating_add(globals.value_bytes())
+            .saturating_add(objects.value_bytes())
+            > crate::limits::MAX_VALUE_BYTES
+        {
+            return Err(crate::objects::graph::budget_error().into());
+        }
+        self.globals = globals;
+        self.objects = objects;
+        Ok(())
+    }
+
+    /// Resets the execution stack to invoke another callable in the same
+    /// `LinkedProgram`, preserving already-loaded `globals`, `initialized_modules`,
+    /// and the shared `ObjectHeap`.
+    pub fn reset_for_callable(
+        &mut self,
+        callable: &Value,
+        arguments: Vec<Value>,
+    ) -> Result<(), LinkedVmError> {
+        self.reset_for_owned_callable(callable.clone(), arguments)
+    }
+
+    /// Owned variant of [`Self::reset_for_callable`] avoiding an extra clone
+    /// of the closure and its capture vector when the caller owns `callable`.
+    pub fn reset_for_owned_callable(
+        &mut self,
+        callable: Value,
+        mut arguments: Vec<Value>,
+    ) -> Result<(), LinkedVmError> {
+        match &callable {
+            Value::Closure {
+                module: Some(_), ..
+            }
+            | Value::Function {
+                module: Some(_), ..
+            } => {}
+            Value::Closure { module: None, .. } => {
+                crate::objects::graph::discard(callable);
+                for value in arguments { crate::objects::graph::discard(value); }
+                return Err(LinkedVmError::UnboundClosureModule);
+            }
+            Value::Function { module: None, .. } => {
+                crate::objects::graph::discard(callable);
+                for value in arguments { crate::objects::graph::discard(value); }
+                return Err(LinkedVmError::UnboundFunctionModule);
+            }
+            _ => {
+                let err = crate::objects::graph::admit_owned_values(&mut arguments)
+                    .and_then(|()| crate::objects::graph::admit(&callable).map(|_| ()));
+                crate::objects::graph::discard(callable);
+                for value in arguments { crate::objects::graph::discard(value); }
+                err?;
+                return Err(LinkedVmError::Vm(VmError::TypeMismatch(
+                    "expected Function",
+                )));
+            }
+        }
+        self.frames.clear();
+        if self.objects.collection_due() {
+            self.objects.collect_with_roots(|visit| {
+                self.globals.visit_object_roots(visit);
+                Ok(())
+            })?;
+        }
+        let prepared = prepare_invocation(
+            &self.program,
+            callable,
+            arguments
+                .into_iter()
+                .map(|value| crate::CallArgument { label: None, value })
+                .collect(),
+            &mut self.objects,
+        )?;
+        let PreparedInvocation::Script { module, vm } = prepared else {
+            return Err(LinkedVmError::Vm(VmError::TypeMismatch(
+                "an independent VM entry requires a script callable",
+            )));
+        };
+        if vm.frame_slots().saturating_add(self.program.globals.len())
+            > crate::limits::MAX_GRAPH_VALUES
+        {
+            return Err(VmError::ResourceLimit("execution slot budget exhausted").into());
+        }
+        Self::validate_initialization_order(&self.program, module)?;
+        self.frames.push((module, vm));
+        self.initialization_index = 0;
+        self.initializing = false;
+        self.initialization_only = false;
+        Ok(())
+    }
+
+    /// Runs `f` with all globals treated as read-only and all pre-existing
+    /// objects in `self.objects` frozen (while still permitting freshly allocated
+    /// local objects during `f`), unconditionally restoring prior access guards.
+    pub fn with_read_only_invocation<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        let prev_globals_ro = self.globals.set_all_read_only(true);
+        let prev_below = self.objects.set_read_only_below(self.objects.next_id());
+        let result = f(self);
+        self.globals.set_all_read_only(prev_globals_ro);
+        self.objects.set_read_only_below(prev_below);
+        result
     }
 
     pub fn initialized_modules(&self) -> &std::collections::BTreeSet<String> {
@@ -514,7 +674,7 @@ impl LinkedVm {
                                 .into_iter()
                                 .map(|argument| bind_value_module(argument.value, module_id))
                                 .collect();
-                            let mut callee = Vm::from_function(bytecode, function, arguments)?;
+                            let mut callee = Vm::from_imported_function(bytecode, function, arguments)?;
                             callee.set_type_bindings(call.type_bindings)?;
                             self.frames.push((module, callee));
                         }
@@ -650,67 +810,74 @@ pub enum LinkedVmError {
     GlobalExport { name: String, error: VmError },
 }
 
-pub fn bind_value_module(value: Value, module: ModuleId) -> Value {
-    match value {
-        Value::TextTemplate(mut template) => {
-            template.captures = template
-                .captures
-                .iter()
-                .map(|(name, value)| (name.clone(), bind_value_module(value.clone(), module)))
-                .collect::<std::collections::BTreeMap<_, _>>()
-                .into();
-            Value::TextTemplate(template)
+pub fn bind_value_module_in_place(value: &mut Value, module: ModuleId) {
+    fn visit<'a>(v: &'a mut Value, module: ModuleId, stack: &mut Vec<&'a mut Value>) {
+        match v {
+            Value::Function { module: owner, .. } => {
+                if owner.is_none() {
+                    *owner = Some(module.0);
+                }
+            }
+            Value::Closure {
+                module: owner,
+                captures,
+                ..
+            } => {
+                if owner.is_none() {
+                    *owner = Some(module.0);
+                }
+                for cap in captures.iter_mut() {
+                    match cap {
+                        Value::Function { module: o, .. } => {
+                            if o.is_none() {
+                                *o = Some(module.0);
+                            }
+                        }
+                        Value::Closure { .. }
+                        | Value::Optional(Some(_))
+                        | Value::Typed { .. }
+                        | Value::Tuple(_)
+                        | Value::List(_)
+                        | Value::Map(_)
+                        | Value::TextTemplate(_) => stack.push(cap),
+                        _ => {}
+                    }
+                }
+            }
+            Value::Optional(Some(inner)) | Value::Typed { value: inner, .. } => {
+                stack.push(inner.as_mut());
+            }
+            Value::Tuple(items) | Value::List(items) => {
+                for item in items.iter_mut() {
+                    stack.push(item);
+                }
+            }
+            Value::Map(fields) => {
+                for item in fields.values_mut() {
+                    stack.push(item);
+                }
+            }
+            Value::TextTemplate(template) => {
+                if !template.captures.is_empty() {
+                    let map = std::sync::Arc::make_mut(&mut template.captures);
+                    for item in map.values_mut() {
+                        stack.push(item);
+                    }
+                }
+            }
+            _ => {}
         }
-        Value::Optional(value) => {
-            Value::Optional(value.map(|value| Box::new(bind_value_module(*value, module))))
-        }
-        Value::Function {
-            module: owner,
-            symbol,
-        } => Value::Function {
-            module: owner.or(Some(module.0)),
-            symbol,
-        },
-        Value::Closure {
-            type_bindings,
-            module: owner,
-            region,
-            captures,
-            objects,
-        } => Value::Closure {
-            type_bindings,
-            objects,
-            module: owner.or(Some(module.0)),
-            region,
-            captures: captures
-                .into_iter()
-                .map(|value| bind_value_module(value, module))
-                .collect(),
-        },
-        Value::Typed { type_id, value } => Value::Typed {
-            type_id,
-            value: Box::new(bind_value_module(*value, module)),
-        },
-        Value::Tuple(values) => Value::Tuple(
-            values
-                .into_iter()
-                .map(|value| bind_value_module(value, module))
-                .collect(),
-        ),
-        Value::List(values) => Value::List(
-            values
-                .into_iter()
-                .map(|value| bind_value_module(value, module))
-                .collect(),
-        ),
-        Value::Map(values) => Value::Map(
-            values
-                .into_iter()
-                .map(|(key, value)| (key, bind_value_module(value, module)))
-                .collect(),
-        ),
-        value => value,
     }
+    let mut stack: Vec<&mut Value> = Vec::new();
+    visit(value, module, &mut stack);
+    while let Some(v) = stack.pop() {
+        visit(v, module, &mut stack);
+    }
+}
+
+pub fn bind_value_module(mut value: Value, module: ModuleId) -> Value {
+    bind_value_module_in_place(&mut value, module);
+    value
 }
 
 impl From<VmError> for LinkedVmError {
@@ -955,5 +1122,117 @@ mod tests {
             child.step().expect("function executes"),
             Some(LinkedVmEvent::Completed(Value::String("value".into())))
         );
+    }
+
+    #[test]
+    fn reset_for_callable_and_read_only_invocation_preserve_isolation_and_mutability() {
+        let natives = BuiltinManifest::new(Vec::<(String, BuiltinId)>::new());
+        let project = crate::compile_project(
+            vec![crate::ScriptSource {
+                path: "main.hks".into(),
+                namespace: None,
+                source: r#"
+                    global var count: Int = 1
+                    global var bag = .{ n: 10 }
+
+                    global fn bump() -> Int {
+                        count = count + 1
+                        bag.n = bag.n + 5
+                        count * 100 + bag.n
+                    }
+
+                    global fn read_with_local() -> Int {
+                        var tmp = .{ v: bag.n }
+                        tmp.v = tmp.v + count
+                        tmp.v
+                    }
+
+                    global fn try_write_scalar() -> Int {
+                        count = 999
+                        count
+                    }
+
+                    global fn try_write_record() -> Int {
+                        bag.n = 999
+                        bag.n
+                    }
+
+                    global fn make_capturing_mutator() -> () -> Int {
+                        var captured = .{ x: 7 }
+                        {
+                            captured.x = captured.x + 1
+                            captured.x
+                        }
+                    }
+                "#
+                .into(),
+            }],
+            &natives,
+        )
+        .expect("project compiles");
+        let entry = project.paths["main.hks"];
+        let mut vm = LinkedVm::new(project.program.clone(), entry).expect("entry vm");
+        let run_to_completion = |vm: &mut LinkedVm| -> Result<Value, LinkedVmError> {
+            loop {
+                match vm.step()? {
+                    Some(LinkedVmEvent::Completed(value)) => return Ok(value),
+                    Some(LinkedVmEvent::Statement(_)) => {}
+                    other => panic!("unexpected event: {other:?}"),
+                }
+            }
+        };
+        run_to_completion(&mut vm).expect("module initializes");
+
+        let fn_val = |name: &str| {
+            let sym = project.program.modules[entry.0 as usize]
+                .execution_bytecode()
+                .symbols
+                .find(name)
+                .unwrap_or_else(|| panic!("missing symbol {name}"));
+            Value::Function {
+                module: Some(entry.0),
+                symbol: sym,
+            }
+        };
+
+        // 1. Writable composition call mutates both scalar and record globals.
+        vm.reset_for_callable(&fn_val("main.bump"), Vec::new())
+            .expect("reset bump");
+        assert_eq!(run_to_completion(&mut vm).unwrap(), Value::Int(215));
+
+        // 2. Read-only invocation can read updated globals AND mutate a freshly allocated local record.
+        vm.reset_for_callable(&fn_val("main.read_with_local"), Vec::new())
+            .expect("reset read_with_local");
+        let ro_val = vm
+            .with_read_only_invocation(|vm| run_to_completion(vm))
+            .expect("read_with_local succeeds in read-only scope");
+        assert_eq!(ro_val, Value::Int(17));
+
+        // 3. Read-only invocation rejects writing owned global scalar.
+        vm.reset_for_callable(&fn_val("main.try_write_scalar"), Vec::new())
+            .expect("reset try_write_scalar");
+        let scalar_err = vm.with_read_only_invocation(|vm| run_to_completion(vm));
+        assert_eq!(scalar_err, Err(LinkedVmError::Vm(VmError::ReadOnlyValue)));
+
+        // 4. Read-only invocation rejects mutating owned global record field.
+        vm.reset_for_callable(&fn_val("main.try_write_record"), Vec::new())
+            .expect("reset try_write_record");
+        let record_err = vm.with_read_only_invocation(|vm| run_to_completion(vm));
+        assert_eq!(record_err, Err(LinkedVmError::Vm(VmError::ReadOnlyValue)));
+
+        // 5. Read-only invocation rejects mutating a closure-captured record.
+        vm.reset_for_callable(&fn_val("main.make_capturing_mutator"), Vec::new())
+            .expect("reset make_capturing_mutator");
+        let captured_closure = run_to_completion(&mut vm).expect("create closure");
+        vm.reset_for_callable(&captured_closure, Vec::new())
+            .expect("reset captured closure");
+        let captured_err = vm.with_read_only_invocation(|vm| run_to_completion(vm));
+        assert_eq!(captured_err, Err(LinkedVmError::Vm(VmError::ReadOnlyValue)));
+
+        // 6. After read-only errors, outer owned globals remain intact AND writable!
+        vm.reset_for_owned_callable(fn_val("main.bump"), Vec::new())
+            .expect("reset bump again");
+        assert_eq!(run_to_completion(&mut vm).unwrap(), Value::Int(320));
+        assert_eq!(vm.export_global("main.count").unwrap(), Some(Value::Int(3)));
     }
 }

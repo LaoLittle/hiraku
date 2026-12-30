@@ -107,9 +107,110 @@ impl PartialEq for LinkedCallablesRef {
     }
 }
 
+#[derive(Debug)]
+struct SiteOrdinalSection {
+    base_ordinal: u32,
+    site_pcs: Vec<u32>,
+}
+
+#[derive(Debug)]
+struct SiteOrdinalIndex {
+    entry: SiteOrdinalSection,
+    functions: Vec<SiteOrdinalSection>,
+    regions: Vec<SiteOrdinalSection>,
+    total_sites: u32,
+}
+
+pub(crate) fn is_site_instruction(instruction: &Instruction) -> bool {
+    matches!(
+        instruction,
+        Instruction::Call(_)
+            | Instruction::CallValue(_)
+            | Instruction::Statement { string: true, .. }
+    )
+}
+
+impl SiteOrdinalIndex {
+    fn build(bytecode: &Bytecode) -> Self {
+        let mut ordinal: u32 = 0;
+        let mut build_section = |code: &[Instruction]| {
+            let base_ordinal = ordinal;
+            let mut site_pcs = Vec::new();
+            for (pc, instruction) in code.iter().enumerate() {
+                if is_site_instruction(instruction) {
+                    ordinal = ordinal.saturating_add(1);
+                    if let Ok(pc_u32) = u32::try_from(pc) {
+                        site_pcs.push(pc_u32);
+                    }
+                }
+            }
+            SiteOrdinalSection {
+                base_ordinal,
+                site_pcs,
+            }
+        };
+        let entry = build_section(&bytecode.instructions);
+        let functions = bytecode
+            .functions
+            .iter()
+            .map(|function| build_section(&function.instructions))
+            .collect();
+        let regions = bytecode
+            .regions
+            .iter()
+            .map(|region| build_section(&region.instructions))
+            .collect();
+        Self {
+            entry,
+            functions,
+            regions,
+            total_sites: ordinal,
+        }
+    }
+
+    fn ordinal(&self, location: CodeLocation, pc: usize) -> u32 {
+        let section = match location {
+            CodeLocation::Entry => Some(&self.entry),
+            CodeLocation::Function(index) => self.functions.get(index as usize),
+            CodeLocation::Region(index) => self.regions.get(index as usize),
+        };
+        if let Some(section) = section
+            && let Ok(pc_u32) = u32::try_from(pc)
+            && let Ok(idx) = section.site_pcs.binary_search(&pc_u32)
+        {
+            return section
+                .base_ordinal
+                .saturating_add(idx as u32)
+                .saturating_add(1);
+        }
+        self.total_sites.saturating_add(1)
+    }
+}
+
+fn compute_line_starts(text: &str) -> Vec<usize> {
+    let mut starts = vec![0usize];
+    for (idx, &byte) in text.as_bytes().iter().enumerate() {
+        if byte == b'\n' {
+            starts.push(idx + 1);
+        }
+    }
+    starts
+}
+
+#[derive(Debug)]
+struct PreparedDefaultSpurs {
+    strings: Box<[Option<lasso::Spur>]>,
+    symbols: Box<[Option<lasso::Spur>]>,
+}
+
 /// Derived execution metadata is neither persisted nor part of code identity.
 #[derive(Debug, Default)]
-pub(crate) struct PreparedFunctions(std::sync::OnceLock<BTreeMap<SymbolId, usize>>);
+pub(crate) struct PreparedFunctions {
+    function_indices: std::sync::OnceLock<BTreeMap<SymbolId, usize>>,
+    site_ordinals: std::sync::OnceLock<SiteOrdinalIndex>,
+    line_starts: std::sync::OnceLock<Vec<usize>>,
+    default_spurs: std::sync::OnceLock<PreparedDefaultSpurs>,
+}
 
 impl Clone for PreparedFunctions {
     fn clone(&self) -> Self {
@@ -130,13 +231,38 @@ impl Bytecode {
     }
 
     pub fn function_index(&self, name: SymbolId) -> Option<usize> {
-        self.prepared_functions.0.get_or_init(|| {
-            let mut indices = BTreeMap::new();
-            for (index, function) in self.functions.iter().enumerate() {
-                indices.entry(function.name).or_insert(index);
-            }
-            indices
-        }).get(&name).copied()
+        self.prepared_functions
+            .function_indices
+            .get_or_init(|| {
+                let mut indices = BTreeMap::new();
+                for (index, function) in self.functions.iter().enumerate() {
+                    indices.entry(function.name).or_insert(index);
+                }
+                indices
+            })
+            .get(&name)
+            .copied()
+    }
+
+    /// 1-based ordinal of a call or narration statement site at `(location, pc)`
+    /// via a lazily-built per-section sorted index (`O(log S)`).
+    pub fn site_ordinal(&self, location: CodeLocation, pc: usize) -> u32 {
+        self.prepared_functions
+            .site_ordinals
+            .get_or_init(|| SiteOrdinalIndex::build(self))
+            .ordinal(location, pc)
+    }
+
+    /// 1-based source line number for `byte_offset` in `debug.source`, computed
+    /// in `O(log L)` via precomputed line-start offsets.
+    pub fn source_line(&self, byte_offset: usize) -> Option<usize> {
+        let source = self.debug.source.as_ref()?;
+        let starts = self
+            .prepared_functions
+            .line_starts
+            .get_or_init(|| compute_line_starts(&source.text));
+        let clamped = byte_offset.min(source.text.len());
+        Some(starts.partition_point(|&start| start <= clamped))
     }
 
     fn instructions_at(&self, location: CodeLocation) -> &[Instruction] {
@@ -153,6 +279,57 @@ impl Bytecode {
             Some(layout) => layout.name(slot),
             None => self.globals.get(slot as usize).and_then(|symbol| self.symbols.resolve(*symbol)),
         }
+    }
+
+    pub(crate) fn prepare_strings(&self, strings: &crate::SharedStrings) {
+        if strings.is_default() {
+            self.prepare_default_strings();
+        } else {
+            strings.prepare(&self.strings, &self.symbols);
+        }
+    }
+
+    pub(crate) fn prepare_default_strings(&self) {
+        let _ = self.prepared_default_spurs();
+    }
+
+    fn prepared_default_spurs(&self) -> &PreparedDefaultSpurs {
+        self.prepared_functions.default_spurs.get_or_init(|| {
+            let pool = crate::SharedStrings::default();
+            let strings = self
+                .strings
+                .strings()
+                .iter()
+                .map(|s| pool.intern(s.as_str()))
+                .collect::<Vec<_>>()
+                .into_boxed_slice();
+            let symbols = self
+                .symbols
+                .symbols()
+                .iter()
+                .map(|s| pool.intern(s.as_str()))
+                .collect::<Vec<_>>()
+                .into_boxed_slice();
+            PreparedDefaultSpurs { strings, symbols }
+        })
+    }
+
+    #[inline]
+    pub(crate) fn default_string_spur(&self, id: StringId) -> Option<lasso::Spur> {
+        self.prepared_default_spurs()
+            .strings
+            .get(id.0 as usize)
+            .copied()
+            .flatten()
+    }
+
+    #[inline]
+    pub(crate) fn default_symbol_spur(&self, id: SymbolId) -> Option<lasso::Spur> {
+        self.prepared_default_spurs()
+            .symbols
+            .get(id.0 as usize)
+            .copied()
+            .flatten()
     }
 
     fn global_slot(&self, local: usize) -> usize {
@@ -1613,6 +1790,178 @@ impl std::fmt::Display for VmError {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod perf_index_tests {
+    use super::*;
+    use crate::{BuiltinId, BuiltinManifest, parse_program};
+
+    fn compile_test(source: &str) -> Bytecode {
+        let manifest = BuiltinManifest::new(Vec::<(String, BuiltinId)>::new());
+        compile_with_manifest(&parse_program(source).expect("source parses"), 91, &manifest)
+            .expect("compile script")
+    }
+
+    fn linear_site_ordinal(bytecode: &Bytecode, location: CodeLocation, pc: usize) -> u32 {
+        let target = (location, pc);
+        let mut ordinal: u32 = 0;
+        let scan = |loc: CodeLocation, code: &[Instruction], ordinal: &mut u32| -> Option<u32> {
+            for (idx, instruction) in code.iter().enumerate() {
+                if is_site_instruction(instruction) {
+                    *ordinal = ordinal.saturating_add(1);
+                    if (loc, idx) == target {
+                        return Some(*ordinal);
+                    }
+                }
+            }
+            None
+        };
+        if let Some(found) = scan(CodeLocation::Entry, &bytecode.instructions, &mut ordinal) {
+            return found;
+        }
+        for (index, function) in bytecode.functions.iter().enumerate() {
+            if let Some(found) = scan(
+                CodeLocation::Function(index as u32),
+                &function.instructions,
+                &mut ordinal,
+            ) {
+                return found;
+            }
+        }
+        for (index, region) in bytecode.regions.iter().enumerate() {
+            if let Some(found) = scan(
+                CodeLocation::Region(index as u32),
+                &region.instructions,
+                &mut ordinal,
+            ) {
+                return found;
+            }
+        }
+        ordinal.saturating_add(1)
+    }
+
+    #[test]
+    fn site_ordinal_index_matches_linear_scan_across_all_sections_and_vm_steps() {
+        let source = r#"
+fn helper(x: Int) -> Int {
+    "inside helper"
+    x + 1
+}
+
+fn make_closure(y: Int) -> () -> Int {
+    {
+        "inside closure"
+        helper(y)
+    }
+}
+
+"first line"
+let a = helper(1)
+let f = make_closure(a)
+let b = f()
+"last line"
+"#;
+        let bytecode = compile_test(source);
+        assert!(!bytecode.functions.is_empty());
+        assert!(!bytecode.regions.is_empty());
+
+        for pc in 0..=bytecode.instructions.len() + 1 {
+            assert_eq!(
+                bytecode.site_ordinal(CodeLocation::Entry, pc),
+                linear_site_ordinal(&bytecode, CodeLocation::Entry, pc),
+                "entry pc {pc}"
+            );
+        }
+        for (i, function) in bytecode.functions.iter().enumerate() {
+            let loc = CodeLocation::Function(i as u32);
+            for pc in 0..=function.instructions.len() + 1 {
+                assert_eq!(
+                    bytecode.site_ordinal(loc, pc),
+                    linear_site_ordinal(&bytecode, loc, pc),
+                    "function {i} pc {pc}"
+                );
+            }
+        }
+        for (i, region) in bytecode.regions.iter().enumerate() {
+            let loc = CodeLocation::Region(i as u32);
+            for pc in 0..=region.instructions.len() + 1 {
+                assert_eq!(
+                    bytecode.site_ordinal(loc, pc),
+                    linear_site_ordinal(&bytecode, loc, pc),
+                    "region {i} pc {pc}"
+                );
+            }
+        }
+        assert_eq!(
+            bytecode.site_ordinal(CodeLocation::Function(999), 0),
+            linear_site_ordinal(&bytecode, CodeLocation::Function(999), 0)
+        );
+        assert_eq!(
+            bytecode.site_ordinal(CodeLocation::Region(999), 0),
+            linear_site_ordinal(&bytecode, CodeLocation::Region(999), 0)
+        );
+
+        // Verify live VM `current_site_ordinal` across stepping through narration.
+        let mut vm = Vm::new(Arc::new(bytecode.clone())).expect("vm");
+        let mut seen = Vec::new();
+        loop {
+            let snap = vm.snapshot();
+            assert_eq!(
+                vm.current_site_ordinal(),
+                linear_site_ordinal(&bytecode, snap.location, snap.pc.saturating_sub(1))
+            );
+            match vm.step().expect("step") {
+                Some(VmEvent::Statement(
+                    StatementValue::String(_) | StatementValue::TextTemplate(_),
+                )) => {
+                    seen.push(vm.current_site_ordinal());
+                }
+                Some(VmEvent::Completed(_)) => break,
+                _ => {}
+            }
+        }
+        assert_eq!(seen.len(), 5);
+    }
+
+    #[test]
+    fn source_line_partition_point_matches_linear_newline_count_on_edge_cases() {
+        let cases = [
+            "",
+            "single line no newline",
+            "a\nb\nc",
+            "a\n",
+            "\n\n\n",
+            "a\r\nb\r\n\r\nc",
+            "日本語\nテスト\r\n🚀✨\nend",
+        ];
+        for text in cases {
+            let starts = compute_line_starts(text);
+            let mut bytecode = compile_test("\"hi\"");
+            Arc::make_mut(&mut bytecode.debug).source = Some(crate::debug::DebugSource {
+                path: "edge.hks".into(),
+                text: text.into(),
+            });
+            for offset in 0..=text.len() + 2 {
+                let clamped = offset.min(text.len());
+                let expected = text.as_bytes()[..clamped]
+                    .iter()
+                    .filter(|&&b| b == b'\n')
+                    .count()
+                    + 1;
+                assert_eq!(
+                    starts.partition_point(|&s| s <= clamped),
+                    expected,
+                    "text={text:?} offset={offset}"
+                );
+                assert_eq!(
+                    bytecode.source_line(offset),
+                    Some(expected),
+                    "bytecode.source_line text={text:?} offset={offset}"
+                );
+            }
+        }
+    }
+}
 mod type_binding_table {
     use std::collections::BTreeMap;
     use crate::SymbolId;

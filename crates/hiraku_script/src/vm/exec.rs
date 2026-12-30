@@ -11,7 +11,6 @@ use super::Vm;
 use super::VmError;
 use super::VmEvent;
 use super::VmStatus;
-use super::argument_matches;
 use super::cast_value_with_heap;
 use super::default_value;
 use super::deserialize_value_with_heap;
@@ -45,7 +44,7 @@ impl Vm {
             return Err(VmError::UnsupportedBytecode(bytecode.version));
         }
         Self::admit_initial_frame(&bytecode, bytecode.register_count)?;
-        strings.prepare(&bytecode.strings, &bytecode.symbols);
+        bytecode.prepare_strings(&strings);
         Ok(Self {
             module: None,
             linked_modules: Default::default(),
@@ -76,7 +75,7 @@ impl Vm {
     ) -> Result<Self, VmError> {
         let bytecode = bytecode.into();
         crate::objects::graph::admit(closure)?;
-        crate::SharedStrings::default().prepare(&bytecode.strings, &bytecode.symbols);
+        bytecode.prepare_default_strings();
         let mut objects = crate::ObjectHeap::default();
         let closure = objects.import(closure.clone())?;
         let Value::Closure {
@@ -169,7 +168,7 @@ impl Vm {
     ) -> Result<Self, VmError> {
         crate::objects::graph::admit_owned_values(&mut arguments)?;
         let bytecode = bytecode.into();
-        crate::SharedStrings::default().prepare(&bytecode.strings, &bytecode.symbols);
+        bytecode.prepare_default_strings();
         let metadata = bytecode
             .functions
             .get(function as usize)
@@ -213,6 +212,126 @@ impl Vm {
             vm.set_local(local, value)?;
         }
         Ok(vm)
+    }
+
+    /// Internal fast path for `LinkedVm` when `callable` and `arguments` have
+    /// already been admitted and imported into the linked execution's shared `ObjectHeap`.
+    pub(crate) fn from_imported_closure(
+        bytecode: Arc<Bytecode>,
+        region: u32,
+        captures: Vec<Value>,
+        type_bindings: Vec<(SymbolId, crate::ScriptType)>,
+        arguments: Vec<Value>,
+    ) -> Result<Self, VmError> {
+        if bytecode.version != BYTECODE_VERSION {
+            return Err(VmError::UnsupportedBytecode(bytecode.version));
+        }
+        bytecode.prepare_default_strings();
+        let code = bytecode
+            .regions
+            .get(region as usize)
+            .ok_or(VmError::UnknownRegion(region))?;
+        if code.parameters.len() != arguments.len() {
+            return Err(VmError::FunctionArity {
+                expected: code.parameters.len(),
+                actual: arguments.len(),
+            });
+        }
+        if captures.len() != bytecode.local_count as usize {
+            return Err(VmError::FrameShapeMismatch);
+        }
+        Self::admit_initial_frame(&bytecode, code.register_count)?;
+        let type_bytes =
+            crate::objects::graph::admit_types(type_bindings.iter().map(|(_, ty)| ty))?.1;
+        let mut locals = RegisterFrame::from_admitted_values(captures, Default::default())?;
+        for (index, value) in arguments.into_iter().enumerate() {
+            let local = code.parameters[index];
+            locals
+                .set(local as usize, value)
+                .map_err(|error| match error {
+                    VmError::InvalidRegister(_) => VmError::InvalidLocal(local),
+                    error => error,
+                })?;
+        }
+        Ok(Self {
+            module: None,
+            linked_modules: Default::default(),
+            outer_frame_depth: 0,
+            outer_frame_slots: 0,
+            suspended_slots: 0,
+            suspended_bytes: 0,
+            outer_value_bytes: 0,
+            type_bytes,
+            registers: RegisterFrame::new(code.register_count),
+            locals,
+            type_bindings: type_bindings.into_iter().collect(),
+            globals: crate::GlobalFrame::for_bytecode(&bytecode, Default::default()),
+            shared_globals: bytecode.global_layout.is_some(),
+            bytecode,
+            pc: 0,
+            waiting_destination: None,
+            status: VmStatus::Ready,
+            location: CodeLocation::Region(region),
+            call_stack: Vec::new(),
+            objects: crate::ObjectHeap::default(),
+        })
+    }
+
+    /// Internal fast path for `LinkedVm` when `arguments` have already been
+    /// admitted and imported into the linked execution's shared `ObjectHeap`.
+    pub(crate) fn from_imported_function(
+        bytecode: Arc<Bytecode>,
+        function: u32,
+        arguments: Vec<Value>,
+    ) -> Result<Self, VmError> {
+        if bytecode.version != BYTECODE_VERSION {
+            return Err(VmError::UnsupportedBytecode(bytecode.version));
+        }
+        bytecode.prepare_default_strings();
+        let metadata = bytecode
+            .functions
+            .get(function as usize)
+            .ok_or(VmError::UnknownFunction(function))?;
+        if metadata.parameters.len() != arguments.len() {
+            return Err(VmError::FunctionArity {
+                expected: metadata.parameters.len(),
+                actual: arguments.len(),
+            });
+        }
+        let register_count = metadata.register_count;
+        Self::admit_initial_frame(&bytecode, register_count)?;
+        let mut locals = RegisterFrame::with_len(bytecode.local_count as usize, Default::default());
+        for (index, value) in arguments.into_iter().enumerate() {
+            let local = metadata.parameters[index];
+            locals
+                .set(local as usize, value)
+                .map_err(|error| match error {
+                    VmError::InvalidRegister(_) => VmError::InvalidLocal(local),
+                    error => error,
+                })?;
+        }
+        Ok(Self {
+            module: None,
+            linked_modules: Default::default(),
+            outer_frame_depth: 0,
+            outer_frame_slots: 0,
+            suspended_slots: 0,
+            suspended_bytes: 0,
+            outer_value_bytes: 0,
+            type_bytes: 0,
+            type_bindings: Default::default(),
+            registers: RegisterFrame::new(register_count),
+            locals,
+            globals: crate::GlobalFrame::for_bytecode(&bytecode, Default::default()),
+            shared_globals: bytecode.global_layout.is_some(),
+            bytecode,
+            pc: 0,
+            waiting_destination: None,
+            status: VmStatus::Ready,
+            location: CodeLocation::Function(function),
+            call_stack: Vec::new(),
+            objects: crate::ObjectHeap::default(),
+        })
     }
 
     pub fn step(&mut self) -> Result<Option<VmEvent>, VmError> {
@@ -303,6 +422,30 @@ impl Vm {
                     ));
                 }
                 Instruction::Constant { dst, value } => {
+                    if self.registers.uses_default_strings() {
+                        let interned = match value {
+                            Constant::String(id) => bytecode
+                                .default_string_spur(id)
+                                .map(|spur| (crate::value_heap::STRING, spur, bytecode.strings.get(id).map_or(0, str::len))),
+                            Constant::Module(id) => bytecode
+                                .default_string_spur(id)
+                                .map(|spur| (crate::value_heap::MODULE, spur, bytecode.strings.get(id).map_or(0, str::len))),
+                            Constant::Symbol(symbol) => bytecode
+                                .default_symbol_spur(symbol)
+                                .map(|spur| (crate::value_heap::SYMBOL, spur, bytecode.symbols.resolve(symbol).map_or(0, str::len))),
+                            Constant::Selector(symbol) => bytecode
+                                .default_symbol_spur(symbol)
+                                .map(|spur| (crate::value_heap::SELECTOR, spur, bytecode.symbols.resolve(symbol).map_or(0, str::len))),
+                            _ => None,
+                        };
+                        if let Some((tag, spur, len)) = interned {
+                            let new_bytes = len.saturating_add(crate::objects::graph::STRING_OVERHEAD);
+                            let old_bytes = self.registers.bytes_at(dst.0 as usize).unwrap_or(0);
+                            self.admit_byte_update(old_bytes, new_bytes)?;
+                            self.registers.write_interned(dst, tag, spur, new_bytes)?;
+                            continue;
+                        }
+                    }
                     let value = self.constant_value(value)?;
                     self.write(dst, value)?;
                 }
@@ -320,27 +463,20 @@ impl Vm {
                         .ok_or(VmError::UnknownRegion(region))?;
                     let capture_bytes = code.captures.iter().try_fold(self.type_bytes, |bytes, local| Ok::<_, VmError>(bytes.saturating_add(self.locals.bytes_at(*local as usize).ok_or(VmError::InvalidLocal(*local))?)))?;
                     self.admit_byte_update(self.registers.bytes_at(dst.0 as usize).unwrap_or(0), capture_bytes)?;
-                    let mut captures =
-                        vec![Value::Uninitialized; self.bytecode.local_count as usize];
-                    for local in &code.captures {
-                        captures[*local as usize] = self
-                            .locals
-                            .get(*local as usize)
-                            .ok_or(VmError::InvalidLocal(*local))?;
-                    }
-                    self.write(
+                    let type_bindings = self
+                        .type_bindings
+                        .iter()
+                        .map(|(name, ty)| (*name, ty.clone()))
+                        .collect();
+                    self.registers.make_closure(
                         dst,
-                        Value::Closure {
-                            type_bindings: self
-                                .type_bindings
-                                .iter()
-                                .map(|(name, ty)| (*name, ty.clone()))
-                                .collect(),
-                            objects: None,
-                            module: self.module,
-                            region,
-                            captures,
-                        },
+                        &self.locals,
+                        &code.captures,
+                        self.bytecode.local_count as usize,
+                        self.module,
+                        region,
+                        type_bindings,
+                        self.type_bytes,
                     )?;
                 }
                 Instruction::LoadLocal { dst, local } => {
@@ -1730,49 +1866,8 @@ impl Vm {
 
     /// 1-based ordinal of the current call or narration statement site in this module's bytecode.
     pub fn current_site_ordinal(&self) -> u32 {
-        let target = (self.location, self.pc.saturating_sub(1));
-        let mut ordinal: u32 = 0;
-        let is_site = |instruction: &Instruction| {
-            matches!(
-                instruction,
-                Instruction::Call(_)
-                    | Instruction::CallValue(_)
-                    | Instruction::Statement { string: true, .. }
-            )
-        };
-        let scan = |loc: CodeLocation, code: &[Instruction], ordinal: &mut u32| -> Option<u32> {
-            for (pc, instruction) in code.iter().enumerate() {
-                if is_site(instruction) {
-                    *ordinal = ordinal.saturating_add(1);
-                    if (loc, pc) == target {
-                        return Some(*ordinal);
-                    }
-                }
-            }
-            None
-        };
-        if let Some(found) = scan(CodeLocation::Entry, &self.bytecode.instructions, &mut ordinal) {
-            return found;
-        }
-        for (index, function) in self.bytecode.functions.iter().enumerate() {
-            if let Some(found) = scan(
-                CodeLocation::Function(index as u32),
-                &function.instructions,
-                &mut ordinal,
-            ) {
-                return found;
-            }
-        }
-        for (index, region) in self.bytecode.regions.iter().enumerate() {
-            if let Some(found) = scan(
-                CodeLocation::Region(index as u32),
-                &region.instructions,
-                &mut ordinal,
-            ) {
-                return found;
-            }
-        }
-        ordinal.saturating_add(1)
+        self.bytecode
+            .site_ordinal(self.location, self.pc.saturating_sub(1))
     }
 
     /// Borrow source positions without cloning registers, heap, or source text.
@@ -1815,15 +1910,24 @@ impl Vm {
                 (&region.parameters, &region.signature)
             }
         };
+        if parameters.is_empty() {
+            return Ok(());
+        }
         let resolver = self.callable_resolver();
         let types = signature.receiver.iter().chain(&signature.parameters);
         for (index, (local, ty)) in parameters.iter().zip(types).enumerate() {
-            let ty = crate::hir::substitute_type(ty, &self.type_bindings)?;
-            if !argument_matches(
-                &self
-                    .locals
-                    .get(*local as usize)
-                    .ok_or(VmError::InvalidLocal(*local))?,
+            let ty = if self.type_bindings.is_empty() {
+                std::borrow::Cow::Borrowed(ty)
+            } else {
+                std::borrow::Cow::Owned(crate::hir::substitute_type(ty, &self.type_bindings)?)
+            };
+            let (slot, heap) = self
+                .locals
+                .slot_and_heap_at(*local as usize)
+                .ok_or(VmError::InvalidLocal(*local))?;
+            if !crate::value_heap::slot_matches_argument(
+                slot,
+                heap,
                 &ty,
                 &self.objects,
                 &resolver,

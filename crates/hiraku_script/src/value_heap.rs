@@ -12,14 +12,14 @@ mod boundary_tests;
 use pages::Pages;
 
 const NODE: u16 = 7;
-const STRING: u16 = 10;
-const SYMBOL: u16 = 11;
-const SELECTOR: u16 = 12;
+pub(crate) const STRING: u16 = 10;
+pub(crate) const SYMBOL: u16 = 11;
+pub(crate) const SELECTOR: u16 = 12;
 const INT64: u16 = 13;
 const UINT64: u16 = 14;
 const TASK: u16 = 16;
 const DURATION64: u16 = 18;
-const MODULE: u16 = 19;
+pub(crate) const MODULE: u16 = 19;
 
 // Record keys share their UTF-8 payload when a checkpointed map is edited.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -78,8 +78,7 @@ impl Node {
             Node::Tuple(values) | Node::List(values) => crate::objects::graph::packed_vec_bytes(values.len()) + values.iter().map(immediate).sum::<usize>(),
             Node::Map(fields) => crate::objects::graph::packed_map_bytes(fields.len()) + fields.iter().map(|(key, value)| key.len() + immediate(value)).sum::<usize>(),
             Node::Template { source, id, captures } => crate::objects::graph::packed_map_bytes(captures.len()) + immediate(source) + id.as_ref().map_or(0, |id| id.len()) + captures.iter().map(|(key, value)| key.len() + crate::objects::graph::admit_work(value).expect("admitted template capture").bytes).sum::<usize>(),
-            Node::Closure(closure) => crate::objects::graph::closure_bytes(closure.type_bindings.len(), closure.captures.len(), closure.objects.is_some()) + crate::objects::graph::admit_types(closure.type_bindings.iter().map(|(_, ty)| ty)).expect("admitted closure metadata").1
-                + closure.objects.as_ref().map_or(0, |heap| heap.value_bytes()) + closure.captures.iter().map(immediate).sum::<usize>(),
+            Node::Closure(closure) => closure.shallow_bytes,
             _ => 0,
         }
     }
@@ -90,8 +89,7 @@ impl Node {
             Node::Optional(value) | Node::Typed(_, value) => immediate(value),
             Node::Tuple(values) | Node::List(values) => values.iter().map(immediate).sum(),
             Node::Map(fields) => fields.values().map(immediate).sum(),
-            Node::Closure(closure) => closure.captures.iter().map(immediate).sum::<usize>()
-                + closure.objects.as_ref().map_or(0, |heap| heap.graph_work()),
+            Node::Closure(closure) => return closure.shallow_work,
             Node::Template { source, captures, .. } => {
                 let captures = captures.values().map(|value| crate::objects::graph::admit(value).expect("admitted template capture")).sum::<usize>();
                 return captures + usize::from(!has_payload(*source));
@@ -109,6 +107,11 @@ struct ClosurePayload {
     captures: Vec<Slot>,
     type_bindings: Vec<(SymbolId, crate::ScriptType)>,
     objects: Option<Box<crate::ObjectHeap>>,
+    shallow_work: usize,
+    shallow_bytes: usize,
+    total_work: usize,
+    total_bytes: usize,
+    has_payload_captures: bool,
 }
 
 pub(crate) const CLOSURE_BYTES: usize = std::mem::size_of::<ClosurePayload>() + 2 * std::mem::size_of::<usize>();
@@ -493,30 +496,204 @@ impl ValueHeap {
     /// Transfer ownership into another arena without materializing scalar Values.
     /// Heap indices are local; only immediates and shared interner keys may be copied verbatim.
     pub(crate) fn copy_from(&mut self, source: &Self, slot: Slot) -> Result<Slot, crate::VmError> {
-        Ok(match slot.tag() {
+        let same_strings = self.strings.shares_storage_with(&source.strings);
+        match slot.tag() {
             Some(INT64 | UINT64 | TASK | DURATION64) => {
                 self.reserve(1, 0)?;
-                self.number(slot.tag().expect("numeric tag"), source.numbers[slot.payload() as usize])
+                Ok(self.number(slot.tag().expect("numeric tag"), source.numbers[slot.payload() as usize]))
             }
-            Some(STRING | SYMBOL | SELECTOR)
-                if self.strings.shares_storage_with(&source.strings) =>
-            {
-                slot
+            Some(STRING | SYMBOL | SELECTOR | MODULE) if same_strings => Ok(slot),
+            Some(STRING | SYMBOL | SELECTOR | MODULE) => self.pack(source.unpack(slot)),
+            Some(NODE) => {
+                if !same_strings {
+                    return self.pack(source.unpack(slot));
+                }
+                let needed_work = source.value_work(slot);
+                let needed_bytes = source.value_bytes(slot);
+                self.reserve(needed_work, needed_bytes)?;
+                self.total_allocated_bytes = self.total_allocated_bytes.saturating_add(needed_bytes);
+                Ok(self.clone_slot_from_same_strings(source, slot))
             }
-            Some(NODE | STRING | SYMBOL | SELECTOR) => self.pack(source.unpack(slot))?,
-            _ => slot,
-        })
+            _ => Ok(slot),
+        }
     }
 
     pub(crate) fn duplicate(&mut self, slot: Slot) -> Result<Slot, crate::VmError> {
-        Ok(match slot.tag() {
+        match slot.tag() {
             Some(INT64 | UINT64 | TASK | DURATION64) => {
                 self.reserve(1, 0)?;
-                self.number(slot.tag().expect("numeric tag"), self.numbers[slot.payload() as usize])
+                Ok(self.number(slot.tag().expect("numeric tag"), self.numbers[slot.payload() as usize]))
             }
-            Some(NODE) => self.pack(self.unpack(slot))?,
+            Some(NODE) => {
+                let needed_work = self.value_work(slot);
+                let needed_bytes = self.value_bytes(slot);
+                self.reserve(needed_work, needed_bytes)?;
+                self.total_allocated_bytes = self.total_allocated_bytes.saturating_add(needed_bytes);
+                Ok(self.clone_slot_same_heap(slot))
+            }
+            _ => Ok(slot),
+        }
+    }
+
+    fn alloc_node(&mut self, node: Node) -> Slot {
+        let work = node.work();
+        let bytes = node.bytes(self);
+        self.charge(work, bytes);
+        let id = if let Some(id) = self.free_nodes.pop() {
+            self.nodes[id as usize] = Some(node);
+            id
+        } else {
+            let id = u32::try_from(self.nodes.len()).expect("value heap exhausted u32 indices");
+            self.nodes.push(Some(node));
+            id
+        };
+        Slot::tagged(NODE, id)
+    }
+
+    fn clone_slot_from_same_strings(&mut self, source: &Self, slot: Slot) -> Slot {
+        match slot.tag() {
+            Some(INT64 | UINT64 | TASK | DURATION64) => {
+                self.number(slot.tag().expect("numeric tag"), source.numbers[slot.payload() as usize])
+            }
+            Some(NODE) => {
+                let node = match source.nodes[slot.payload() as usize].as_ref().expect("live node") {
+                    Node::String(s) => Node::String(Arc::clone(s)),
+                    Node::Symbol(s) => Node::Symbol(Arc::clone(s)),
+                    Node::Selector(s) => Node::Selector(Arc::clone(s)),
+                    Node::Module(s) => Node::Module(Arc::clone(s)),
+                    Node::Function { module, symbol } => Node::Function { module: *module, symbol: *symbol },
+                    Node::Handle { type_id, id } => Node::Handle { type_id: *type_id, id: *id },
+                    Node::Optional(inner) => Node::Optional(self.clone_slot_from_same_strings(source, *inner)),
+                    Node::Typed(ty, inner) => Node::Typed(*ty, self.clone_slot_from_same_strings(source, *inner)),
+                    Node::Tuple(items) => {
+                        if items.iter().all(|s| !has_payload(*s)) {
+                            Node::Tuple(Arc::clone(items))
+                        } else {
+                            Node::Tuple(Arc::new(items.iter().map(|s| self.clone_slot_from_same_strings(source, *s)).collect()))
+                        }
+                    }
+                    Node::List(items) => {
+                        if items.iter().all(|s| !has_payload(*s)) {
+                            Node::List(Arc::clone(items))
+                        } else {
+                            Node::List(Arc::new(items.iter().map(|s| self.clone_slot_from_same_strings(source, *s)).collect()))
+                        }
+                    }
+                    Node::Map(fields) => {
+                        if fields.values().all(|s| !has_payload(*s)) {
+                            Node::Map(Arc::clone(fields))
+                        } else {
+                            Node::Map(Arc::new(fields.iter().map(|(k, v)| (k.clone(), self.clone_slot_from_same_strings(source, *v))).collect()))
+                        }
+                    }
+                    Node::Template { source: s, id, captures } => Node::Template {
+                        source: self.clone_slot_from_same_strings(source, *s),
+                        id: id.clone(),
+                        captures: captures.clone(),
+                    },
+                    Node::Closure(closure) => {
+                        if !closure.has_payload_captures {
+                            Node::Closure(Arc::clone(closure))
+                        } else {
+                            let mut captures = closure.captures.clone();
+                            for s in &mut captures {
+                                if has_payload(*s) {
+                                    *s = self.clone_slot_from_same_strings(source, *s);
+                                }
+                            }
+                            Node::Closure(Arc::new(ClosurePayload {
+                                module: closure.module,
+                                region: closure.region,
+                                captures,
+                                type_bindings: closure.type_bindings.clone(),
+                                objects: closure.objects.clone(),
+                                shallow_work: closure.shallow_work,
+                                shallow_bytes: closure.shallow_bytes,
+                                total_work: closure.total_work,
+                                total_bytes: closure.total_bytes,
+                                has_payload_captures: true,
+                            }))
+                        }
+                    }
+                };
+                self.alloc_node(node)
+            }
             _ => slot,
-        })
+        }
+    }
+
+    fn clone_slot_same_heap(&mut self, slot: Slot) -> Slot {
+        match slot.tag() {
+            Some(INT64 | UINT64 | TASK | DURATION64) => {
+                let value = self.numbers[slot.payload() as usize];
+                self.number(slot.tag().expect("numeric tag"), value)
+            }
+            Some(NODE) => {
+                let existing = self.nodes[slot.payload() as usize].as_ref().expect("live node").clone();
+                let node = match existing {
+                    Node::String(s) => Node::String(s),
+                    Node::Symbol(s) => Node::Symbol(s),
+                    Node::Selector(s) => Node::Selector(s),
+                    Node::Module(s) => Node::Module(s),
+                    Node::Function { module, symbol } => Node::Function { module, symbol },
+                    Node::Handle { type_id, id } => Node::Handle { type_id, id },
+                    Node::Optional(inner) => Node::Optional(self.clone_slot_same_heap(inner)),
+                    Node::Typed(ty, inner) => Node::Typed(ty, self.clone_slot_same_heap(inner)),
+                    Node::Tuple(items) => {
+                        if items.iter().all(|s| !has_payload(*s)) {
+                            Node::Tuple(items)
+                        } else {
+                            Node::Tuple(Arc::new(items.iter().map(|s| self.clone_slot_same_heap(*s)).collect()))
+                        }
+                    }
+                    Node::List(items) => {
+                        if items.iter().all(|s| !has_payload(*s)) {
+                            Node::List(items)
+                        } else {
+                            Node::List(Arc::new(items.iter().map(|s| self.clone_slot_same_heap(*s)).collect()))
+                        }
+                    }
+                    Node::Map(fields) => {
+                        if fields.values().all(|s| !has_payload(*s)) {
+                            Node::Map(fields)
+                        } else {
+                            Node::Map(Arc::new(fields.iter().map(|(k, v)| (k.clone(), self.clone_slot_same_heap(*v))).collect()))
+                        }
+                    }
+                    Node::Template { source: s, id, captures } => Node::Template {
+                        source: self.clone_slot_same_heap(s),
+                        id,
+                        captures,
+                    },
+                    Node::Closure(closure) => {
+                        if !closure.has_payload_captures {
+                            Node::Closure(closure)
+                        } else {
+                            let mut captures = closure.captures.clone();
+                            for s in &mut captures {
+                                if has_payload(*s) {
+                                    *s = self.clone_slot_same_heap(*s);
+                                }
+                            }
+                            Node::Closure(Arc::new(ClosurePayload {
+                                module: closure.module,
+                                region: closure.region,
+                                captures,
+                                type_bindings: closure.type_bindings.clone(),
+                                objects: closure.objects.clone(),
+                                shallow_work: closure.shallow_work,
+                                shallow_bytes: closure.shallow_bytes,
+                                total_work: closure.total_work,
+                                total_bytes: closure.total_bytes,
+                                has_payload_captures: true,
+                            }))
+                        }
+                    }
+                };
+                self.alloc_node(node)
+            }
+            _ => slot,
+        }
     }
 
     pub(crate) fn with_strings(strings: SharedStrings) -> Self {
@@ -608,13 +785,53 @@ impl ValueHeap {
                 region,
                 captures,
                 objects,
-            } => Node::Closure(Arc::new(ClosurePayload {
-                type_bindings,
-                module,
-                region,
-                objects,
-                captures: self.pack_many(captures),
-            })),
+            } => {
+                let packed_captures = self.pack_many(captures);
+                let mut imm_count = 0usize;
+                let mut imm_bytes = 0usize;
+                let mut has_payload_captures = false;
+                let mut child_work = 0usize;
+                let mut child_bytes = 0usize;
+                for &s in &packed_captures {
+                    if has_payload(s) {
+                        has_payload_captures = true;
+                        child_work += self.value_work(s);
+                        child_bytes += self.value_bytes(s);
+                    } else {
+                        imm_count += 1;
+                        imm_bytes += self.immediate_bytes(s);
+                    }
+                }
+                let type_bytes = if type_bindings.is_empty() {
+                    0
+                } else {
+                    crate::objects::graph::admit_types(type_bindings.iter().map(|(_, ty)| ty))
+                        .expect("admitted closure metadata")
+                        .1
+                };
+                let obj_work = objects.as_ref().map_or(0, |heap| heap.graph_work());
+                let obj_bytes = objects.as_ref().map_or(0, |heap| heap.value_bytes());
+                let shallow_work = 1 + imm_count + obj_work;
+                let shallow_bytes = crate::objects::graph::closure_bytes(
+                    type_bindings.len(),
+                    packed_captures.len(),
+                    objects.is_some(),
+                ) + type_bytes
+                    + obj_bytes
+                    + imm_bytes;
+                Node::Closure(Arc::new(ClosurePayload {
+                    type_bindings,
+                    module,
+                    region,
+                    objects,
+                    captures: packed_captures,
+                    shallow_work,
+                    shallow_bytes,
+                    total_work: shallow_work + child_work,
+                    total_bytes: shallow_bytes + child_bytes,
+                    has_payload_captures,
+                }))
+            }
             _ => unreachable!("all remaining variants are immediate"),
         };
         let work = node.work();
@@ -761,7 +978,9 @@ impl ValueHeap {
                 Node::Template { captures, .. } => total = total.saturating_add(crate::objects::graph::map_metadata_bytes(captures.len(), std::mem::size_of::<(String, Value)>())),
                 Node::Optional(value) | Node::Typed(_, value) => pending.push(*value),
                 Node::Tuple(values) | Node::List(values) => pending.extend(values.iter().copied()),
-                Node::Closure(closure) => pending.extend(closure.captures.iter().copied()),
+                Node::Closure(closure) if closure.has_payload_captures => {
+                    pending.extend(closure.captures.iter().copied().filter(|s| has_payload(*s)));
+                }
                 _ => {}
             }
         }
@@ -770,17 +989,27 @@ impl ValueHeap {
 
     pub(crate) fn value_bytes(&self, slot: Slot) -> usize {
         if slot.tag() != Some(NODE) { return self.immediate_bytes(slot); }
+        let first = self.nodes[slot.payload() as usize].as_ref().expect("live node");
+        match first {
+            Node::Closure(closure) => return closure.total_bytes,
+            Node::String(_) | Node::Symbol(_) | Node::Selector(_) | Node::Module(_)
+            | Node::Function { .. } | Node::Handle { .. } => return first.bytes(self),
+            _ => {}
+        }
         let mut total = 0usize;
         let mut pending = vec![slot];
         while let Some(slot) = pending.pop() {
             if slot.tag() != Some(NODE) { continue; }
             let node = self.nodes[slot.payload() as usize].as_ref().expect("live node");
+            if let Node::Closure(closure) = node {
+                total += closure.total_bytes;
+                continue;
+            }
             total += node.bytes(self);
             match node {
                 Node::Optional(value) | Node::Typed(_, value) => pending.push(*value),
                 Node::Tuple(values) | Node::List(values) => pending.extend(values.iter().copied()),
                 Node::Map(fields) => pending.extend(fields.values().copied()),
-                Node::Closure(closure) => pending.extend(closure.captures.iter().copied()),
                 Node::Template { source, .. } => pending.push(*source),
                 _ => {}
             }
@@ -802,8 +1031,145 @@ impl ValueHeap {
         Ok(self.pack_inner(value))
     }
 
+    /// Directly packs a closure from a caller's local `Slot` array without
+    /// materializing `local_count` `Value::Uninitialized` entries.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn pack_closure_from_locals(
+        &mut self,
+        previous: Slot,
+        source_slots: &[Slot],
+        source_heap: &ValueHeap,
+        capture_locals: &[u32],
+        local_count: usize,
+        module: Option<u32>,
+        region: u32,
+        type_bindings: Vec<(SymbolId, crate::ScriptType)>,
+        type_bytes: usize,
+        outside_values: usize,
+        outside_bytes: usize,
+    ) -> Result<Slot, crate::VmError> {
+        // Pre-validate budget using source slots before mutating `self`.
+        let mut child_work = 0usize;
+        let mut child_bytes = 0usize;
+        let mut payload_count = 0usize;
+        let mut imm_bytes = 0usize;
+        for &local in capture_locals {
+            let slot = *source_slots
+                .get(local as usize)
+                .ok_or(crate::VmError::InvalidLocal(local))?;
+            if has_payload(slot) {
+                payload_count += 1;
+                child_work = child_work.saturating_add(source_heap.value_work(slot));
+                child_bytes = child_bytes.saturating_add(source_heap.value_bytes(slot));
+            } else {
+                imm_bytes = imm_bytes.saturating_add(source_heap.immediate_bytes(slot));
+            }
+        }
+        let shallow_work = 1usize.saturating_add(local_count.saturating_sub(payload_count));
+        let shallow_bytes = crate::objects::graph::closure_bytes(
+            type_bindings.len(),
+            local_count,
+            false,
+        )
+        .saturating_add(type_bytes)
+        .saturating_add(imm_bytes);
+        let total_work = shallow_work.saturating_add(child_work);
+        let total_bytes = shallow_bytes.saturating_add(child_bytes);
+        let old_values = if has_payload(previous) {
+            self.value_work(previous)
+        } else {
+            0
+        };
+        let old_bytes = if has_payload(previous) {
+            self.value_bytes(previous)
+        } else {
+            0
+        };
+        if outside_values
+            .saturating_add(self.live_work)
+            .saturating_sub(old_values)
+            .saturating_add(total_work)
+            > crate::limits::MAX_GRAPH_VALUES
+            || outside_bytes
+                .saturating_add(self.live_bytes)
+                .saturating_sub(old_bytes)
+                .saturating_add(total_bytes)
+                > crate::limits::MAX_VALUE_BYTES
+        {
+            return Err(crate::objects::graph::budget_error());
+        }
+        self.release(previous);
+        let same_strings = self.strings.shares_storage_with(&source_heap.strings);
+        let mut captures = vec![Slot::EMPTY; local_count];
+        let mut has_payload_captures = false;
+        let mut copied_imm_bytes = 0usize;
+        let mut copied_payload_count = 0usize;
+        let mut copied_child_work = 0usize;
+        let mut copied_child_bytes = 0usize;
+        for &local in capture_locals {
+            let idx = local as usize;
+            let src_slot = source_slots[idx];
+            if src_slot == Slot::EMPTY {
+                continue;
+            }
+            let dst_slot = if !has_payload(src_slot)
+                && (same_strings
+                    || !matches!(
+                        src_slot.tag(),
+                        Some(STRING | SYMBOL | SELECTOR | MODULE)
+                    )) {
+                src_slot
+            } else {
+                match self.copy_from(source_heap, src_slot) {
+                    Ok(slot) => slot,
+                    Err(error) => {
+                        for slot in captures {
+                            self.release(slot);
+                        }
+                        return Err(error);
+                    }
+                }
+            };
+            if has_payload(dst_slot) {
+                has_payload_captures = true;
+                copied_payload_count += 1;
+                copied_child_work += self.value_work(dst_slot);
+                copied_child_bytes += self.value_bytes(dst_slot);
+            } else {
+                copied_imm_bytes += self.immediate_bytes(dst_slot);
+            }
+            captures[idx] = dst_slot;
+        }
+        let final_shallow_work = 1 + (local_count - copied_payload_count);
+        let final_shallow_bytes =
+            crate::objects::graph::closure_bytes(type_bindings.len(), local_count, false)
+                + type_bytes
+                + copied_imm_bytes;
+        self.total_allocated_bytes = self.total_allocated_bytes.saturating_add(final_shallow_bytes);
+        let node = Node::Closure(Arc::new(ClosurePayload {
+            module,
+            region,
+            captures,
+            type_bindings,
+            objects: None,
+            shallow_work: final_shallow_work,
+            shallow_bytes: final_shallow_bytes,
+            total_work: final_shallow_work + copied_child_work,
+            total_bytes: final_shallow_bytes + copied_child_bytes,
+            has_payload_captures,
+        }));
+        Ok(self.alloc_node(node))
+    }
+
     pub(crate) fn value_work(&self, slot: Slot) -> usize {
         if slot.tag() != Some(NODE) { return 1; }
+        let first = self.nodes[slot.payload() as usize].as_ref().expect("live node");
+        match first {
+            Node::Closure(closure) => return closure.total_work,
+            Node::String(_) | Node::Symbol(_) | Node::Selector(_) | Node::Module(_)
+            | Node::Function { .. } | Node::Handle { .. } => return first.work(),
+            _ => {}
+        }
         let mut work = 0usize;
         let mut pending = vec![slot];
         while let Some(slot) = pending.pop() {
@@ -811,13 +1177,16 @@ impl ValueHeap {
                 Some(INT64 | UINT64 | TASK | DURATION64) => work += 1,
                 Some(NODE) => {
                     let node = self.nodes[slot.payload() as usize].as_ref().expect("live node");
+                    if let Node::Closure(closure) = node {
+                        work += closure.total_work;
+                        continue;
+                    }
                     work += node.work();
                     let mut push = |slot: &Slot| { if has_payload(*slot) { pending.push(*slot); } };
                     match node {
                         Node::Optional(value) | Node::Typed(_, value) => push(value),
                         Node::List(values) | Node::Tuple(values) => values.iter().for_each(&mut push),
                         Node::Map(fields) => fields.values().for_each(&mut push),
-                        Node::Closure(closure) => closure.captures.iter().for_each(&mut push),
                         Node::Template { source, .. } => push(source),
                         _ => {}
                     }
@@ -923,6 +1292,29 @@ impl ValueHeap {
     pub(crate) fn release(&mut self, slot: Slot) {
         if !has_payload(slot) { return; }
         if matches!(slot.tag(), Some(INT64 | UINT64 | TASK | DURATION64)) { self.live_work -= 1; self.free_numbers.push(slot.payload()); return; }
+        // Fast path leaf nodes and closures with no payload captures without allocating `pending`.
+        if slot.tag() == Some(NODE) {
+            let idx = slot.payload() as usize;
+            let is_leaf = matches!(
+                self.nodes[idx].as_ref().expect("uniquely owned heap node"),
+                Node::String(_)
+                    | Node::Symbol(_)
+                    | Node::Selector(_)
+                    | Node::Module(_)
+                    | Node::Function { .. }
+                    | Node::Handle { .. }
+            ) || matches!(
+                self.nodes[idx].as_ref().expect("uniquely owned heap node"),
+                Node::Closure(c) if !c.has_payload_captures
+            );
+            if is_leaf {
+                let node = self.nodes[idx].take().expect("uniquely owned heap node");
+                self.live_bytes -= node.bytes(self);
+                self.live_work -= node.work();
+                self.free_nodes.push(slot.payload());
+                return;
+            }
+        }
         let mut pending = vec![slot];
         while let Some(slot) = pending.pop() {
             match slot.tag() {
@@ -938,7 +1330,9 @@ impl ValueHeap {
                     match &node {
                         Node::Optional(value) | Node::Typed(_, value) => pending.push(*value),
                         Node::Tuple(values) | Node::List(values) => pending.extend(values.iter().copied()),
-                        Node::Closure(value) => pending.extend(value.captures.iter().copied()),
+                        Node::Closure(value) if value.has_payload_captures => {
+                            pending.extend(value.captures.iter().copied().filter(|s| has_payload(*s)));
+                        }
                         Node::Map(values) => pending.extend(values.values().copied()),
                         Node::Template { source, .. } => pending.push(*source),
                         _ => {}
@@ -1237,4 +1631,435 @@ pub(crate) fn slot_matches_type(
         }
     }
     Ok(results.pop().expect("slot_matches_type result"))
+}
+
+/// Zero-allocation runtime argument type check matching `vm::matching::argument_matches`
+/// directly on compact `RegisterFrame` / `ObjectHeap` slots without unpacking closures.
+pub(crate) fn slot_matches_argument<'a>(
+    slot: Slot,
+    heap: &'a ValueHeap,
+    target: &'a crate::ScriptType,
+    objects: &'a crate::ObjectHeap,
+    resolver: &crate::vm::CallableResolver<'_>,
+) -> Result<bool, crate::VmError> {
+    use crate::ScriptType as T;
+    use crate::limits::{MAX_TYPE_WORK, MAX_VALUE_DEPTH};
+
+    // Fast path the most common flat parameter types without allocating work vectors.
+    if slot.tag() == Some(2) {
+        return Ok(false);
+    }
+    match target {
+        T::Any | T::TypeParameter(_) => return Ok(true),
+        T::Unit if slot.tag() == Some(0) => return Ok(true),
+        T::Bool if slot.tag() == Some(4) => return Ok(true),
+        T::Int if matches!(slot.tag(), Some(8 | INT64)) => return Ok(true),
+        T::UInt if matches!(slot.tag(), Some(9 | UINT64)) => return Ok(true),
+        T::Float if slot.tag().is_none() => return Ok(true),
+        T::Duration if matches!(slot.tag(), Some(17 | DURATION64)) => return Ok(true),
+        T::String if heap.string(slot).is_some() => return Ok(true),
+        T::TextTemplate
+            if heap.string(slot).is_some()
+                || matches!(live_node(heap, slot), Some(Node::Template { .. })) =>
+        {
+            return Ok(true);
+        }
+        T::Named(_)
+            if matches!(
+                live_node(heap, slot),
+                Some(Node::Handle { .. } | Node::Typed(_, _))
+            ) =>
+        {
+            return Ok(true);
+        }
+        T::Function | T::Callable { .. } => {
+            if let Some(node) = live_node(heap, slot) {
+                match node {
+                    Node::Function { module, symbol } => {
+                        return Ok(if resolver.has_context() {
+                            resolver
+                                .resolve(*module, crate::vm::CallableTarget::Function(*symbol))
+                                .is_some_and(|actual| target.accepts(&actual))
+                        } else {
+                            matches!(target, T::Function)
+                                || matches!(target, T::Callable { contexts, .. } if contexts.is_empty())
+                        });
+                    }
+                    Node::Closure(closure) => {
+                        return Ok(if resolver.has_context() {
+                            resolver
+                                .resolve(
+                                    closure.module,
+                                    crate::vm::CallableTarget::Closure {
+                                        region: closure.region,
+                                        type_bindings: &closure.type_bindings,
+                                    },
+                                )
+                                .is_some_and(|actual| target.accepts(&actual))
+                        } else {
+                            matches!(target, T::Function)
+                                || matches!(target, T::Callable { contexts, .. } if contexts.is_empty())
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+
+    let mut pending = vec![SlotMatchWork::Check(slot, heap, target, 0)];
+    let mut results = Vec::new();
+    let mut visiting = std::collections::BTreeSet::new();
+    let mut remaining = MAX_TYPE_WORK;
+
+    while let Some(work) = pending.pop() {
+        match work {
+            SlotMatchWork::Leave(id) => {
+                visiting.remove(&id);
+            }
+            SlotMatchWork::All(mut children, depth) => {
+                if let Some((child_slot, child_heap, child_ty)) = children.pop() {
+                    pending.push(SlotMatchWork::AllResult(children, depth));
+                    pending.push(SlotMatchWork::Check(child_slot, child_heap, child_ty, depth));
+                } else {
+                    results.push(true);
+                }
+            }
+            SlotMatchWork::AllResult(children, depth) => {
+                if results.pop().expect("structural argument match result") {
+                    pending.push(SlotMatchWork::All(children, depth));
+                } else {
+                    results.push(false);
+                }
+            }
+            SlotMatchWork::Union(u_slot, u_heap, types, index, depth) => {
+                if let Some(ty) = types.get(index) {
+                    pending.push(SlotMatchWork::UnionResult(u_slot, u_heap, types, index, depth));
+                    pending.push(SlotMatchWork::Check(u_slot, u_heap, ty, depth + 1));
+                } else {
+                    results.push(false);
+                }
+            }
+            SlotMatchWork::UnionResult(u_slot, u_heap, types, index, depth) => {
+                if results.pop().expect("union argument match result") {
+                    results.push(true);
+                } else {
+                    pending.push(SlotMatchWork::Union(u_slot, u_heap, types, index + 1, depth));
+                }
+            }
+            SlotMatchWork::Check(cur_slot, cur_heap, ty, depth) => {
+                if depth > MAX_VALUE_DEPTH || remaining == 0 {
+                    return Err(crate::objects::graph::budget_error());
+                }
+                remaining -= 1;
+                if matches!(ty, T::Any | T::TypeParameter(_)) {
+                    results.push(cur_slot.tag() != Some(2));
+                    continue;
+                }
+                if cur_slot.tag() == Some(2) {
+                    results.push(false);
+                    continue;
+                }
+                if cur_slot.tag() == Some(5) {
+                    let id = crate::ObjectId(cur_slot.payload());
+                    if !visiting.insert(id) {
+                        return Err(crate::VmError::CyclicHostValue);
+                    }
+                    let (obj_slot, obj_heap) = objects.slot_and_heap(id)?;
+                    pending.push(SlotMatchWork::Leave(id));
+                    pending.push(SlotMatchWork::Check(obj_slot, obj_heap, ty, depth));
+                    continue;
+                }
+                let chase_object_to_map = |mut s: Slot,
+                                           mut h: &'a ValueHeap,
+                                           rem: &mut usize|
+                 -> Result<Option<(&'a IndexMap<FieldName, Slot>, &'a ValueHeap)>, crate::VmError> {
+                    let mut seen = std::collections::BTreeSet::new();
+                    while s.tag() == Some(5) {
+                        *rem = rem
+                            .checked_sub(1)
+                            .ok_or_else(crate::objects::graph::budget_error)?;
+                        let id = crate::ObjectId(s.payload());
+                        if !seen.insert(id) {
+                            return Err(crate::VmError::CyclicHostValue);
+                        }
+                        let (next_slot, next_heap) = objects.slot_and_heap(id)?;
+                        s = next_slot;
+                        h = next_heap;
+                    }
+                    match live_node(h, s) {
+                        Some(Node::Map(entries)) => Ok(Some((entries.as_ref(), h))),
+                        _ => Ok(None),
+                    }
+                };
+                match ty {
+                    T::Unit => results.push(cur_slot.tag() == Some(0)),
+                    T::Ellipsis => results.push(cur_slot.tag() == Some(3)),
+                    T::Bool => results.push(cur_slot.tag() == Some(4)),
+                    T::Float => results.push(cur_slot.tag().is_none()),
+                    T::Int => results.push(matches!(cur_slot.tag(), Some(8 | INT64))),
+                    T::UInt => results.push(matches!(cur_slot.tag(), Some(9 | UINT64))),
+                    T::Task => results.push(cur_slot.tag() == Some(TASK)),
+                    T::Duration => results.push(matches!(cur_slot.tag(), Some(17 | DURATION64))),
+                    T::String => results.push(cur_heap.string(cur_slot).is_some()),
+                    T::TextTemplate => results.push(
+                        cur_heap.string(cur_slot).is_some()
+                            || matches!(live_node(cur_heap, cur_slot), Some(Node::Template { .. })),
+                    ),
+                    T::Symbol => results.push(cur_heap.symbol_str(cur_slot).is_some()),
+                    T::Selector => results.push(
+                        cur_slot.tag() == Some(SELECTOR)
+                            || matches!(live_node(cur_heap, cur_slot), Some(Node::Selector(_))),
+                    ),
+                    T::Module => results.push(
+                        cur_slot.tag() == Some(MODULE)
+                            || matches!(live_node(cur_heap, cur_slot), Some(Node::Module(_))),
+                    ),
+                    T::Tuple => results.push(matches!(
+                        live_node(cur_heap, cur_slot),
+                        Some(Node::Tuple(_))
+                    )),
+                    T::Named(_) => results.push(matches!(
+                        live_node(cur_heap, cur_slot),
+                        Some(Node::Handle { .. } | Node::Typed(_, _))
+                    )),
+                    T::Function | T::Callable { .. } => {
+                        let ok = match live_node(cur_heap, cur_slot) {
+                            Some(Node::Function { module, symbol }) => {
+                                if resolver.has_context() {
+                                    resolver
+                                        .resolve(*module, crate::vm::CallableTarget::Function(*symbol))
+                                        .is_some_and(|actual| ty.accepts(&actual))
+                                } else {
+                                    matches!(ty, T::Function)
+                                        || matches!(ty, T::Callable { contexts, .. } if contexts.is_empty())
+                                }
+                            }
+                            Some(Node::Closure(closure)) => {
+                                if resolver.has_context() {
+                                    resolver
+                                        .resolve(
+                                            closure.module,
+                                            crate::vm::CallableTarget::Closure {
+                                                region: closure.region,
+                                                type_bindings: &closure.type_bindings,
+                                            },
+                                        )
+                                        .is_some_and(|actual| ty.accepts(&actual))
+                                } else {
+                                    matches!(ty, T::Function)
+                                        || matches!(ty, T::Callable { contexts, .. } if contexts.is_empty())
+                                }
+                            }
+                            _ => false,
+                        };
+                        results.push(ok);
+                    }
+                    T::Optional(inner) => {
+                        if matches!(cur_slot.tag(), Some(1 | 6)) {
+                            results.push(true);
+                        } else if let Some(Node::Optional(inner_slot)) =
+                            live_node(cur_heap, cur_slot)
+                        {
+                            pending.push(SlotMatchWork::Check(
+                                *inner_slot,
+                                cur_heap,
+                                inner,
+                                depth + 1,
+                            ));
+                        } else {
+                            pending.push(SlotMatchWork::Check(cur_slot, cur_heap, inner, depth + 1));
+                        }
+                    }
+                    T::Union(arms) => {
+                        pending.push(SlotMatchWork::Union(cur_slot, cur_heap, arms, 0, depth));
+                    }
+                    T::TupleOf(types) => {
+                        let Some(Node::Tuple(items)) = live_node(cur_heap, cur_slot) else {
+                            results.push(false);
+                            continue;
+                        };
+                        if items.len() != types.len() {
+                            results.push(false);
+                            continue;
+                        }
+                        if items.len() > remaining {
+                            return Err(crate::objects::graph::budget_error());
+                        }
+                        let mut children: Vec<(Slot, &ValueHeap, &T)> = items
+                            .iter()
+                            .copied()
+                            .zip(types.iter())
+                            .map(|(s, t)| (s, cur_heap, t))
+                            .collect();
+                        children.reverse();
+                        pending.push(SlotMatchWork::All(children, depth + 1));
+                    }
+                    T::List(element) => {
+                        let Some(Node::List(items)) = live_node(cur_heap, cur_slot) else {
+                            results.push(false);
+                            continue;
+                        };
+                        if items.len() > remaining {
+                            return Err(crate::objects::graph::budget_error());
+                        }
+                        let mut children: Vec<(Slot, &ValueHeap, &T)> = items
+                            .iter()
+                            .copied()
+                            .map(|s| (s, cur_heap, element.as_ref()))
+                            .collect();
+                        children.reverse();
+                        pending.push(SlotMatchWork::All(children, depth + 1));
+                    }
+                    T::Record(fields) => {
+                        let map = match live_node(cur_heap, cur_slot) {
+                            Some(Node::Map(entries)) => Some((entries.as_ref(), cur_heap)),
+                            Some(Node::Typed(_, inner)) => {
+                                chase_object_to_map(*inner, cur_heap, &mut remaining)?
+                            }
+                            _ => None,
+                        };
+                        let Some((entries, entry_heap)) = map else {
+                            results.push(false);
+                            continue;
+                        };
+                        if entries.len() != fields.len()
+                            || !entries.keys().all(|k| fields.contains_key(&**k))
+                        {
+                            results.push(false);
+                            continue;
+                        }
+                        if entries.len() > remaining {
+                            return Err(crate::objects::graph::budget_error());
+                        }
+                        let mut children: Vec<(Slot, &ValueHeap, &T)> = entries
+                            .iter()
+                            .map(|(k, s)| (*s, entry_heap, &fields[&**k]))
+                            .collect();
+                        children.reverse();
+                        pending.push(SlotMatchWork::All(children, depth + 1));
+                    }
+                    T::PartialRecord(fields) => {
+                        let map = match live_node(cur_heap, cur_slot) {
+                            Some(Node::Map(entries)) => Some((entries.as_ref(), cur_heap)),
+                            Some(Node::Typed(_, inner)) => {
+                                chase_object_to_map(*inner, cur_heap, &mut remaining)?
+                            }
+                            _ => None,
+                        };
+                        let Some((entries, entry_heap)) = map else {
+                            results.push(false);
+                            continue;
+                        };
+                        if !entries.keys().all(|k| fields.contains_key(&**k)) {
+                            results.push(false);
+                            continue;
+                        }
+                        if entries.len() > remaining {
+                            return Err(crate::objects::graph::budget_error());
+                        }
+                        let mut children: Vec<(Slot, &ValueHeap, &T)> = entries
+                            .iter()
+                            .map(|(k, s)| (*s, entry_heap, &fields[&**k]))
+                            .collect();
+                        children.reverse();
+                        pending.push(SlotMatchWork::All(children, depth + 1));
+                    }
+                    T::Map(key, element) if **key == T::String => {
+                        let Some(Node::Map(entries)) = live_node(cur_heap, cur_slot) else {
+                            results.push(false);
+                            continue;
+                        };
+                        if entries.len() > remaining {
+                            return Err(crate::objects::graph::budget_error());
+                        }
+                        let mut children: Vec<(Slot, &ValueHeap, &T)> = entries
+                            .values()
+                            .copied()
+                            .map(|s| (s, cur_heap, element.as_ref()))
+                            .collect();
+                        children.reverse();
+                        pending.push(SlotMatchWork::All(children, depth + 1));
+                    }
+                    T::Enum { name, variants, .. } => {
+                        let Some(Node::Typed(type_id, payload)) = live_node(cur_heap, cur_slot)
+                        else {
+                            results.push(false);
+                            continue;
+                        };
+                        if type_id != name {
+                            results.push(false);
+                            continue;
+                        }
+                        let Some(Node::Tuple(fields)) = live_node(cur_heap, *payload) else {
+                            results.push(false);
+                            continue;
+                        };
+                        let Some(first) = fields.first() else {
+                            results.push(false);
+                            continue;
+                        };
+                        let Some(tag) = cur_heap.symbol_str(*first) else {
+                            results.push(false);
+                            continue;
+                        };
+                        let Some(types) = variants.get(tag) else {
+                            results.push(false);
+                            continue;
+                        };
+                        if types.len().checked_add(1) != Some(fields.len()) {
+                            results.push(false);
+                            continue;
+                        }
+                        if types.len() > remaining {
+                            return Err(crate::objects::graph::budget_error());
+                        }
+                        let mut children: Vec<(Slot, &ValueHeap, &T)> = fields[1..]
+                            .iter()
+                            .copied()
+                            .zip(types.iter())
+                            .map(|(s, t)| (s, cur_heap, t))
+                            .collect();
+                        children.reverse();
+                        pending.push(SlotMatchWork::All(children, depth + 1));
+                    }
+                    T::Struct { name, fields, .. } => {
+                        let Some(Node::Typed(type_id, inner)) = live_node(cur_heap, cur_slot)
+                        else {
+                            results.push(false);
+                            continue;
+                        };
+                        if type_id != name {
+                            results.push(false);
+                            continue;
+                        }
+                        let Some((entries, entry_heap)) =
+                            chase_object_to_map(*inner, cur_heap, &mut remaining)?
+                        else {
+                            results.push(false);
+                            continue;
+                        };
+                        if entries.len() != fields.len()
+                            || !entries.keys().all(|k| fields.contains_key(&**k))
+                        {
+                            results.push(false);
+                            continue;
+                        }
+                        if entries.len() > remaining {
+                            return Err(crate::objects::graph::budget_error());
+                        }
+                        let mut children: Vec<(Slot, &ValueHeap, &T)> = entries
+                            .iter()
+                            .map(|(k, s)| (*s, entry_heap, &fields[&**k]))
+                            .collect();
+                        children.reverse();
+                        pending.push(SlotMatchWork::All(children, depth + 1));
+                    }
+                    _ => results.push(false),
+                }
+            }
+        }
+    }
+    Ok(results.pop().expect("argument match result"))
 }

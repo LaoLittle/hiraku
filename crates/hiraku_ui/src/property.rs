@@ -1,3 +1,4 @@
+use crate::analysis::{CallableAccess, analyze_callable_access};
 use hiraku_script::native::{NativeError, NativeRegistry};
 use hiraku_script::{BuiltinId, LinkedProgram, LinkedVm, LinkedVmEvent, NativeEffect, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -14,6 +15,8 @@ pub struct PropertyComputation {
     /// Completed library initializers accompanying the captured global values.
     /// Hosts preserve this set when reusing a mounted document's session.
     pub initialized_modules: BTreeSet<String>,
+    /// Last `UiModels::revision()` synced into `globals` (`u64::MAX` if unsynced).
+    pub synced_models_revision: u64,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -55,118 +58,57 @@ impl PropertyComputation {
         native_reads: impl Fn(BuiltinId) -> Option<BTreeSet<String>>,
         opaque_reads: impl IntoIterator<Item = String>,
     ) -> Self {
-        let mut reads = BTreeSet::new();
-        let mut visited = BTreeSet::new();
-        let mut pending = vec![getter.clone()];
-        let mut opaque = false;
-        while let Some(callable) = pending.pop() {
-            use hiraku_script::{
-                linker::{LinkedFunction, ModuleId},
-                vm::{Constant, Instruction},
-            };
-            let (module, region, index) = match callable {
-                Value::Closure { module, region, .. } => (module.unwrap_or(0), true, region),
-                Value::Function { module, symbol } => {
-                    let Some(owner) = program.modules.get(module.unwrap_or(0) as usize) else {
-                        opaque = true;
-                        continue;
-                    };
-                    // A local function used only as a first-class value need
-                    // not have an entry in the direct-call linker table.
-                    let function = owner.execution_bytecode().function_index(symbol)
-                        .map(|function| LinkedFunction::Script {
-                            module: owner.id,
-                            function: function as u32,
-                        })
-                        .or_else(|| owner.resolve_execution(symbol));
-                    match function {
-                        Some(LinkedFunction::Script {
-                            module: ModuleId(module),
-                            function,
-                        }) => (module, false, function),
-                        Some(LinkedFunction::Native(builtin)) => {
-                            if let Some(dependencies) = native_reads(builtin) {
-                                reads.extend(dependencies);
-                            } else {
-                                opaque = true;
-                            }
-                            continue;
-                        }
-                        _ => {
-                            opaque = true;
-                            continue;
-                        }
-                    }
+        let access = analyze_callable_access(&program, &getter, true);
+        Self::from_access(
+            program,
+            getter,
+            &access,
+            native_reads,
+            opaque_reads,
+            |needed| {
+                if let Some(needed) = needed {
+                    globals.retain(|name, _| needed.contains(name));
                 }
-                _ => {
-                    opaque = true;
-                    continue;
-                }
-            };
-            if !visited.insert((module, region, index)) {
-                continue;
-            }
-            let Some(owner) = program.modules.get(module as usize) else {
-                opaque = true;
-                continue;
-            };
-            let code = owner.execution_bytecode();
-            let instructions = if region {
-                code.regions.get(index as usize).map(|r| &r.instructions)
+                globals
+            },
+        )
+    }
+
+    /// Builds a property computation from precomputed (e.g. document-cached)
+    /// [`CallableAccess`], resolving only the exact required globals lazily
+    /// instead of materializing every global before filtering.
+    pub fn from_access(
+        program: LinkedProgram,
+        getter: Value,
+        access: &CallableAccess,
+        native_reads: impl Fn(BuiltinId) -> Option<BTreeSet<String>>,
+        opaque_reads: impl IntoIterator<Item = String>,
+        resolve_globals: impl FnOnce(Option<&BTreeSet<String>>) -> BTreeMap<String, Value>,
+    ) -> Self {
+        let mut reads = access.reads.clone();
+        let mut opaque = access.opaque;
+        for &builtin in &access.native_calls {
+            if let Some(dependencies) = native_reads(builtin) {
+                reads.extend(dependencies);
             } else {
-                code.functions().get(index as usize).map(|f| &f.instructions)
-            };
-            let Some(instructions) = instructions else {
                 opaque = true;
-                continue;
-            };
-            for instruction in instructions {
-                match instruction {
-                    Instruction::LoadGlobal { global, .. }
-                    | Instruction::GlobalInitialized { global, .. } => {
-                        if let Some(name) = code.global_name(*global) {
-                            reads.insert(name.to_owned());
-                        }
-                    }
-                    Instruction::Call(call) => {
-                        pending.push(Value::Function {
-                            module: Some(module),
-                            symbol: call.function,
-                        });
-                    }
-                    Instruction::Constant {
-                        value: Constant::Function(function),
-                        ..
-                    } => {
-                        pending.push(Value::Function {
-                            module: Some(module),
-                            symbol: *function,
-                        });
-                    }
-                    Instruction::MakeClosure { region, .. } => pending.push(Value::Closure {
-                        module: Some(module),
-                        region: *region,
-                        captures: vec![],
-                        objects: None,
-                        type_bindings: vec![],
-                    }),
-                    // A dynamic callee or native host may read inputs not visible in bytecode.
-                    Instruction::CallValue(_) => opaque = true,
-                    _ => {}
-                }
             }
         }
-        if opaque {
+        let globals = if opaque {
+            let globals = resolve_globals(None);
             reads.extend(globals.keys().cloned());
             reads.extend(opaque_reads);
-        }
-        globals.retain(|name, _| reads.contains(name));
+            globals
+        } else {
+            resolve_globals(Some(&reads))
+        };
         Self {
             program,
             getter,
             globals,
             dependencies: reads,
             initialized_modules: BTreeSet::new(),
+            synced_models_revision: u64::MAX,
         }
     }
 
@@ -176,13 +118,42 @@ impl PropertyComputation {
         &self,
         registry: &NativeRegistry<C>,
         context: &mut C,
-        mut budget: u32,
+        budget: u32,
     ) -> Result<Value, PropertyError> {
         let mut vm = LinkedVm::from_callable(self.program.clone(), &self.getter, Vec::new())?;
-        vm.set_current_globals(&self.globals)?;
-        vm.set_initialized_modules(self.initialized_modules.clone());
-        vm.set_read_only_globals(self.globals.keys().cloned().collect());
+        if !self.globals.is_empty() {
+            let has_host_stamps = self.globals.keys().any(|name| name.starts_with('\0'));
+            if has_host_stamps {
+                let script_globals: BTreeMap<String, Value> = self
+                    .globals
+                    .iter()
+                    .filter(|(name, _)| !name.starts_with('\0'))
+                    .map(|(name, value)| (name.clone(), value.clone()))
+                    .collect();
+                if !script_globals.is_empty() {
+                    vm.set_current_globals(&script_globals)?;
+                    vm.set_read_only_globals(script_globals.keys().cloned().collect());
+                }
+            } else {
+                vm.set_current_globals(&self.globals)?;
+                vm.set_read_only_globals(self.globals.keys().cloned().collect());
+            }
+        }
+        if !self.initialized_modules.is_empty() {
+            vm.set_initialized_modules(self.initialized_modules.clone());
+        }
         vm.freeze_invocation_inputs()?;
+        Self::run_on_vm(&mut vm, registry, context, budget)
+    }
+
+    /// Runs a property getter on an already-configured `LinkedVm` whose
+    /// invocation frame and read-only guard are active.
+    pub fn run_on_vm<C>(
+        vm: &mut LinkedVm,
+        registry: &NativeRegistry<C>,
+        context: &mut C,
+        mut budget: u32,
+    ) -> Result<Value, PropertyError> {
         loop {
             match vm.step_with_budget(&mut budget)? {
                 Some(LinkedVmEvent::BudgetExhausted) => return Err(PropertyError::BudgetExceeded),
