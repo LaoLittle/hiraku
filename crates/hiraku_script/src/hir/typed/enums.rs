@@ -1044,10 +1044,14 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                 true
             }
             Pattern::Unit(span) => {
-                if !matches!(
-                    subject_type,
-                    ScriptType::Unit | ScriptType::Any | ScriptType::Never
-                ) {
+                if *subject_type == ScriptType::Any {
+                    self.error(
+                        "unit pattern `()` cannot match value of type Any; narrow with `as!`, `as?`, or `is` first",
+                        *span,
+                    );
+                    return false;
+                }
+                if !matches!(subject_type, ScriptType::Unit | ScriptType::Never) {
                     self.error(
                         format!("unit pattern `()` cannot match value of type {subject_type:?}"),
                         *span,

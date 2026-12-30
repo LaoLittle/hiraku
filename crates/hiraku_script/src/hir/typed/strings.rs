@@ -194,7 +194,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
         let ty = self.expression_type(value).clone();
         fn classify(ty: &ScriptType, spec: &crate::format_spec::FormatSpec) -> Result<(), ()> {
             match ty {
-                ScriptType::Never | ScriptType::Any => Ok(()),
+                ScriptType::Never => Ok(()),
                 ScriptType::Int | ScriptType::UInt => Ok(()),
                 ScriptType::Float if !spec.requires_integer() => Ok(()),
                 ScriptType::String if !spec.requires_number() => Ok(()),

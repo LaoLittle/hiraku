@@ -155,7 +155,7 @@ pub(super) fn admit(
                             .iter()
                             .rev()
                             .any(|parameters| parameters.contains_key(name));
-                        if !parameter {
+                        if !parameter && !lowerer.invalid_type_declarations.contains(name) {
                             match lowerer.type_declaration(name).map(Arc::as_ref) {
                                 Some(Stmt::TypeAlias {
                                     type_parameters,

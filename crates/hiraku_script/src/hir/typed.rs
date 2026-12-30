@@ -772,6 +772,7 @@ struct Lowerer<'hir, 'manifest> {
     static_methods: BTreeMap<(TypeId, SymbolId), HirFunctionId>,
     aliases: BTreeMap<String, Arc<Stmt>>,
     enums: BTreeMap<String, Arc<Stmt>>,
+    invalid_type_declarations: BTreeSet<String>,
     struct_constructions: BTreeMap<SymbolId, Arc<crate::call_binding::StructConstructionSpec>>,
     struct_constructions_by_name: BTreeMap<String, Arc<crate::call_binding::StructConstructionSpec>>,
     type_parameters: Vec<BTreeMap<String, ScriptType>>,
@@ -889,6 +890,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
             static_methods: BTreeMap::new(),
             aliases: BTreeMap::new(),
             enums: BTreeMap::new(),
+            invalid_type_declarations: BTreeSet::new(),
             struct_constructions: BTreeMap::new(),
             struct_constructions_by_name: BTreeMap::new(),
             type_parameters: Vec::new(),
@@ -1228,6 +1230,42 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
             declarations.insert(name.clone(), Arc::new(statement.clone()));
         }
 
+        // Eagerly validate every local struct and type alias for illegal direct
+        // value cycles so unused recursive declarations fail at declaration time.
+        let mut validated = BTreeSet::new();
+        for statement in &program.statements {
+            let (name, type_parameters, ty) = match statement {
+                Stmt::Struct {
+                    name,
+                    type_parameters,
+                    ty,
+                    ..
+                }
+                | Stmt::TypeAlias {
+                    name,
+                    type_parameters,
+                    ty,
+                    ..
+                } => (name, type_parameters, ty),
+                _ => continue,
+            };
+            if !self.aliases.contains_key(name) || !validated.insert(name.as_str()) {
+                continue;
+            }
+            self.type_expansions
+                .push((name.clone(), self.type_indirection_depth));
+            self.push_type_parameters(type_parameters);
+            let mut work = self.type_work;
+            let admission = type_admission::admit(self, ty, &mut work);
+            self.type_work = work;
+            self.type_parameters.pop();
+            self.type_expansions.pop();
+            if let Err(error) = admission {
+                self.errors.push(error);
+                self.invalid_type_declarations.insert(name.clone());
+            }
+        }
+
         // Second pass: validate nominal struct field attributes/defaults and build
         // sidecar StructConstructionSpec tables for both external and local structs.
         let external_structs: Vec<Arc<Stmt>> = self
@@ -1256,6 +1294,9 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
         else {
             return;
         };
+        if validate_local && self.invalid_type_declarations.contains(name) {
+            return;
+        }
         let TypeExprKind::Record(fields) = &ty.kind else {
             return;
         };
@@ -2820,12 +2861,14 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                     let actual = self.expression_type(value).clone();
                     self.check_assignment(&expected, &actual, value.span);
                 }
-                if let Some(local) = place_root_local(target) {
-                    if self.closure_depth > 0 {
-                        self.closure_mutated_locals.insert(local);
-                    }
+                if let Some(local) = place_root_local(target)
+                    && self.closure_depth > 0
+                {
+                    self.closure_mutated_locals.insert(local);
+                }
+                if let HirPlace::Local(local) = target {
                     for refinements in self.refinements.iter_mut().rev() {
-                        refinements.remove(&local);
+                        refinements.remove(local);
                     }
                 }
                 (HirStmtKind::Assign { target, value }, *span)
@@ -3415,6 +3458,67 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                         expression.span,
                     );
                 }
+                let inner_member_ty = match self.expression_type(object) {
+                    ScriptType::Optional(inner) => inner.as_ref().clone(),
+                    other => other.clone(),
+                };
+                let has_bound_method = self.methods.contains_key(&(object.ty, member))
+                    || self.external_methods.contains_key(&(object.ty, member))
+                    || self.protocol_methods.contains_key(&(object.ty, member))
+                    || self.external_protocol_methods.contains_key(&(object.ty, member));
+                if !self.direct_callee
+                    && inner_member_ty == ScriptType::Any
+                    && !self.methods.contains_key(&(object.ty, member))
+                    && !self.external_methods.contains_key(&(object.ty, member))
+                {
+                    self.error(
+                        format!(
+                            "cannot access member `{name}` on value of type Any; narrow with `as!`, `as?`, or `is` first"
+                        ),
+                        expression.span,
+                    );
+                    return self.alloc_expression(
+                        HirExprKind::Literal(HirLiteral::Unit),
+                        ScriptType::Never,
+                        expression.span,
+                    );
+                }
+                if !has_bound_method
+                    && let ScriptType::Union(arms) = &inner_member_ty
+                {
+                    if let Some((mut ty, optional_field)) =
+                        self.resolve_union_member_read(arms, name, safe, expression.span)
+                    {
+                        if optional_field {
+                            ty = ScriptType::Optional(Box::new(ty));
+                        }
+                        if safe {
+                            ty = ScriptType::Optional(Box::new(ty));
+                        }
+                        return self.alloc_expression(
+                            HirExprKind::Member {
+                                object,
+                                member,
+                                safe,
+                                optional_field,
+                            },
+                            ty,
+                            expression.span,
+                        );
+                    }
+                    self.error(
+                        format!(
+                            "cannot access member `{name}` on union type {}; narrow with `is` or `when` first",
+                            format_type_for_diagnostic(self, &inner_member_ty)
+                        ),
+                        expression.span,
+                    );
+                    return self.alloc_expression(
+                        HirExprKind::Literal(HirLiteral::Unit),
+                        ScriptType::Never,
+                        expression.span,
+                    );
+                }
                 let optional_field = partial_record_fields(self.expression_type(object)).is_some();
                 if let Some(fields) = partial_record_fields(self.expression_type(object))
                     && !fields.contains_key(name)
@@ -3500,7 +3604,16 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                             ScriptType::Never
                         }
                     }
-                    ScriptType::Tuple | ScriptType::Any => ScriptType::Any,
+                    ScriptType::Tuple => ScriptType::Any,
+                    ScriptType::Any => {
+                        self.error(
+                            format!(
+                                "cannot access tuple element `.{index}` on value of type Any; narrow with `as!`, `as?`, or `is` first"
+                            ),
+                            expression.span,
+                        );
+                        ScriptType::Never
+                    }
                     ScriptType::Unit => {
                         self.error(
                             format!("tuple index `{index}` is out of bounds for unit tuple `()`"),
@@ -4974,15 +5087,12 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                         && left_type == &ScriptType::String
                         && right_type == &ScriptType::String;
                     let numeric = |ty: &ScriptType| {
-                        // Preserve the existing numeric path for unresolved
-                        // host/global signatures; it still checks VM operands.
                         matches!(
                             ty,
                             ScriptType::Int
                                 | ScriptType::UInt
                                 | ScriptType::Float
                                 | ScriptType::Never
-                                | ScriptType::Any
                         )
                     };
                     if !strings && !(numeric(left_type) && numeric(right_type)) {
@@ -9971,15 +10081,54 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
             }
             ExprKind::Member { object, name } => {
                 let object = self.lower_place(object)?;
-                if let Some(ty) = self.place_type(object)
-                    && let Some(fields) = partial_record_fields(&ty)
-                    && !fields.contains_key(name)
-                {
-                    self.error(
-                        format!("unknown partial record field `{name}`"),
-                        expression.span,
-                    );
-                    return None;
+                if let Some(ty) = self.place_read_type(object) {
+                    let inner = match &ty {
+                        ScriptType::Optional(inner) => inner.as_ref(),
+                        other => other,
+                    };
+                    if inner == &ScriptType::Any {
+                        self.error(
+                            format!(
+                                "cannot assign member `{name}` on value of type Any; narrow with `as!`, `as?`, or `is` first"
+                            ),
+                            expression.span,
+                        );
+                        return None;
+                    }
+                    if let ScriptType::Union(arms) = inner {
+                        match self.resolve_union_member_write(arms, name, expression.span) {
+                            UnionMemberWrite::Assignable(_) => {}
+                            UnionMemberWrite::MissingField => {
+                                self.error(
+                                    format!(
+                                        "cannot assign member `{name}` on union type {}; narrow with `is` or `when` first",
+                                        format_type_for_diagnostic(self, inner)
+                                    ),
+                                    expression.span,
+                                );
+                                return None;
+                            }
+                            UnionMemberWrite::IncompatibleTypes => {
+                                self.error(
+                                    format!(
+                                        "cannot assign member `{name}` on union type {} with incompatible field types; narrow with `is` or `when` first",
+                                        format_type_for_diagnostic(self, inner)
+                                    ),
+                                    expression.span,
+                                );
+                                return None;
+                            }
+                        }
+                    }
+                    if let Some(fields) = partial_record_fields(&ty)
+                        && !fields.contains_key(name)
+                    {
+                        self.error(
+                            format!("unknown partial record field `{name}`"),
+                            expression.span,
+                        );
+                        return None;
+                    }
                 }
                 HirPlace::Member {
                     object,
@@ -10015,10 +10164,172 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                 .get(self.globals.get(global.0 as usize)?.ty)
                 .cloned(),
             HirPlace::Member { object, member } => {
-                let object = self.place_type(object)?;
+                let object = self.place_read_type(object)?;
                 let name = self.symbols.resolve(*member)?;
                 Some(member_type(&object, name))
             }
+        }
+    }
+
+    fn place_read_type(&self, place: &HirPlace<'hir>) -> Option<ScriptType> {
+        match place {
+            HirPlace::Local(local) => {
+                self.locals.get(local.0 as usize)?;
+                Some(self.effective_local_type(*local))
+            }
+            HirPlace::Global(global) => self
+                .types
+                .get(self.globals.get(global.0 as usize)?.ty)
+                .cloned(),
+            HirPlace::Member { object, member } => {
+                let object = self.place_read_type(object)?;
+                let name = self.symbols.resolve(*member)?;
+                Some(member_type(&object, name))
+            }
+        }
+    }
+
+    fn resolve_union_member_read(
+        &mut self,
+        arms: &[ScriptType],
+        member: &str,
+        safe: bool,
+        span: Span,
+    ) -> Option<(ScriptType, bool)> {
+        let mut field_types = Vec::new();
+        let mut any_partial = false;
+        let mut any_non_partial = false;
+        let mut saw_arm = false;
+        for arm in arms {
+            if matches!(arm, ScriptType::Never) {
+                continue;
+            }
+            saw_arm = true;
+            let resolved_arm = match arm {
+                ScriptType::Named(sym) => self
+                    .resolve_recursive_struct_named(*sym, None, span)
+                    .unwrap_or_else(|| arm.clone()),
+                other => other.clone(),
+            };
+            match &resolved_arm {
+                ScriptType::Struct {
+                    name,
+                    arguments,
+                    fields,
+                    ..
+                } => {
+                    let field_ty = fields.get(member)?;
+                    let unfolded = self.unfold_recursive_struct_type(
+                        field_ty,
+                        Some((*name, arguments.as_slice())),
+                        span,
+                    );
+                    any_non_partial = true;
+                    field_types.push(unfolded);
+                }
+                ScriptType::Record(fields) => {
+                    let field_ty = fields.get(member)?;
+                    let unfolded = self.unfold_recursive_struct_type(field_ty, None, span);
+                    any_non_partial = true;
+                    field_types.push(unfolded);
+                }
+                ScriptType::PartialRecord(fields) => {
+                    let field_ty = fields.get(member)?;
+                    let unfolded = self.unfold_recursive_struct_type(field_ty, None, span);
+                    any_partial = true;
+                    field_types.push(unfolded);
+                }
+                ScriptType::Optional(inner) if safe => {
+                    let (inner_ty, inner_partial) = self.resolve_union_member_read(
+                        std::slice::from_ref(inner.as_ref()),
+                        member,
+                        true,
+                        span,
+                    )?;
+                    if inner_partial {
+                        any_partial = true;
+                    } else {
+                        any_non_partial = true;
+                    }
+                    field_types.push(inner_ty);
+                }
+                ScriptType::Union(nested) => {
+                    let (nested_ty, nested_partial) =
+                        self.resolve_union_member_read(nested, member, safe, span)?;
+                    if nested_partial {
+                        any_partial = true;
+                    } else {
+                        any_non_partial = true;
+                    }
+                    field_types.push(nested_ty);
+                }
+                _ => return None,
+            }
+        }
+        if !saw_arm || (any_partial && any_non_partial) {
+            return None;
+        }
+        Some((assemble_type(field_types, false), any_partial))
+    }
+
+    fn resolve_union_member_write(
+        &mut self,
+        arms: &[ScriptType],
+        member: &str,
+        span: Span,
+    ) -> UnionMemberWrite {
+        let mut field_types = Vec::new();
+        for arm in arms {
+            if matches!(arm, ScriptType::Never) {
+                continue;
+            }
+            let resolved_arm = match arm {
+                ScriptType::Named(sym) => self
+                    .resolve_recursive_struct_named(*sym, None, span)
+                    .unwrap_or_else(|| arm.clone()),
+                other => other.clone(),
+            };
+            match &resolved_arm {
+                ScriptType::Struct {
+                    name,
+                    arguments,
+                    fields,
+                    ..
+                } => {
+                    let Some(field_ty) = fields.get(member) else {
+                        return UnionMemberWrite::MissingField;
+                    };
+                    field_types.push(self.unfold_recursive_struct_type(
+                        field_ty,
+                        Some((*name, arguments.as_slice())),
+                        span,
+                    ));
+                }
+                ScriptType::Record(fields) => {
+                    let Some(field_ty) = fields.get(member) else {
+                        return UnionMemberWrite::MissingField;
+                    };
+                    field_types.push(self.unfold_recursive_struct_type(field_ty, None, span));
+                }
+                ScriptType::Union(nested) => {
+                    match self.resolve_union_member_write(nested, member, span) {
+                        UnionMemberWrite::Assignable(ty) => field_types.push(ty),
+                        other => return other,
+                    }
+                }
+                _ => return UnionMemberWrite::MissingField,
+            }
+        }
+        if field_types.is_empty() {
+            return UnionMemberWrite::MissingField;
+        }
+        if let Some(common) = field_types
+            .iter()
+            .find(|candidate| field_types.iter().all(|target| target.accepts(candidate)))
+        {
+            UnionMemberWrite::Assignable(common.clone())
+        } else {
+            UnionMemberWrite::IncompatibleTypes
         }
     }
 
@@ -10880,7 +11191,12 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                 }));
             }
             crate::ast::TuplePattern::Unit(pat_span) => {
-                if !matches!(ty, ScriptType::Unit | ScriptType::Any | ScriptType::Never) {
+                if ty == ScriptType::Any {
+                    self.error(
+                        "cannot destructure value of type Any with unit pattern `()`; narrow with `as!`, `as?`, or `is` first",
+                        *pat_span,
+                    );
+                } else if !matches!(ty, ScriptType::Unit | ScriptType::Never) {
                     self.error(
                         format!(
                             "cannot destructure value of type {} with unit pattern `()`",
@@ -10906,26 +11222,6 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                     },
                     span,
                 }));
-                if ty == ScriptType::Any {
-                    let check_ref = self.alloc_typed_expression(
-                        HirExprKind::Local(tmp),
-                        self.locals[tmp.0 as usize].ty,
-                        *pat_span,
-                    );
-                    let check = self.alloc_expression(
-                        HirExprKind::Cast {
-                            value: check_ref,
-                            target: self.arena.alloc(ScriptType::Unit),
-                            mode: CastMode::Forced,
-                        },
-                        ScriptType::Unit,
-                        *pat_span,
-                    );
-                    out.push(self.arena.alloc(HirStmt {
-                        kind: HirStmtKind::Expr(check),
-                        span: *pat_span,
-                    }));
-                }
             }
             crate::ast::TuplePattern::Ident {
                 name,
@@ -11045,8 +11341,12 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                     );
                 }
             }
-            ScriptType::Tuple | ScriptType::Any => {
-                let shape_ty = Self::tuple_pattern_shape_type(pattern);
+            ScriptType::Tuple => {
+                let shape_elems: Vec<ScriptType> = elements
+                    .iter()
+                    .map(Self::tuple_pattern_shape_type)
+                    .collect();
+                let shape_ty = ScriptType::TupleOf(shape_elems.clone());
                 let source_ref = self.alloc_typed_expression(
                     HirExprKind::Local(source_local),
                     self.locals[source_local.0 as usize].ty,
@@ -11070,17 +11370,26 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                     },
                     span: *pat_span,
                 }));
-                for (index, sub_pattern) in elements.iter().enumerate() {
+                for (index, (sub_pattern, elem_ty)) in
+                    elements.iter().zip(shape_elems.iter()).enumerate()
+                {
                     self.bind_tuple_element(
                         sub_pattern,
                         checked_local,
                         index as u32,
-                        &ScriptType::Any,
+                        elem_ty,
                         stmt_mutable,
                         has_annotation,
                         out,
                     );
                 }
+            }
+            ScriptType::Any => {
+                self.error(
+                    "cannot destructure value of type Any with tuple pattern; narrow with `as!`, `as?`, or `is` first",
+                    *pat_span,
+                );
+                self.declare_pattern_error_bindings(pattern, stmt_mutable);
             }
             ScriptType::Never => {
                 self.declare_pattern_error_bindings(pattern, stmt_mutable);
@@ -11111,7 +11420,12 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
         match sub_pattern {
             crate::ast::TuplePattern::Wildcard(_) => {}
             crate::ast::TuplePattern::Unit(pat_span) => {
-                if !matches!(elem_ty, ScriptType::Unit | ScriptType::Any | ScriptType::Never) {
+                if *elem_ty == ScriptType::Any {
+                    self.error(
+                        "cannot destructure value of type Any with unit pattern `()`; narrow with `as!`, `as?`, or `is` first",
+                        *pat_span,
+                    );
+                } else if !matches!(elem_ty, ScriptType::Unit | ScriptType::Never) {
                     self.error(
                         format!(
                             "cannot destructure value of type {} with unit pattern `()`",
@@ -11119,34 +11433,6 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                         ),
                         *pat_span,
                     );
-                } else if *elem_ty == ScriptType::Any {
-                    let parent_ref = self.alloc_typed_expression(
-                        HirExprKind::Local(parent_local),
-                        self.locals[parent_local.0 as usize].ty,
-                        *pat_span,
-                    );
-                    let elem_expr = self.alloc_expression(
-                        HirExprKind::TupleIndex {
-                            object: parent_ref,
-                            index,
-                            safe: false,
-                        },
-                        ScriptType::Any,
-                        *pat_span,
-                    );
-                    let check = self.alloc_expression(
-                        HirExprKind::Cast {
-                            value: elem_expr,
-                            target: self.arena.alloc(ScriptType::Unit),
-                            mode: CastMode::Forced,
-                        },
-                        ScriptType::Unit,
-                        *pat_span,
-                    );
-                    out.push(self.arena.alloc(HirStmt {
-                        kind: HirStmtKind::Expr(check),
-                        span: *pat_span,
-                    }));
                 }
             }
             crate::ast::TuplePattern::Ident {
@@ -11737,6 +12023,9 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                 );
                 return None;
             }
+            if self.invalid_type_declarations.contains(name) {
+                return Some(ScriptType::Never);
+            }
             if let Some((_, entry_indirection)) = self
                 .type_expansions
                 .iter()
@@ -12321,6 +12610,12 @@ fn type_contains_any(ty: &ScriptType) -> bool {
     }
 }
 
+enum UnionMemberWrite {
+    Assignable(ScriptType),
+    MissingField,
+    IncompatibleTypes,
+}
+
 fn member_type(object: &ScriptType, member: &str) -> ScriptType {
     match object {
         ScriptType::Record(fields) | ScriptType::PartialRecord(fields) => {
@@ -12329,6 +12624,31 @@ fn member_type(object: &ScriptType, member: &str) -> ScriptType {
         ScriptType::Struct { fields, .. } => fields.get(member).cloned().unwrap_or(ScriptType::Any),
         ScriptType::Map(_, value) => (**value).clone(),
         ScriptType::Optional(inner) => member_type(inner, member),
+        ScriptType::Union(arms) => {
+            let mut field_types = Vec::new();
+            for arm in arms {
+                if matches!(arm, ScriptType::Never) {
+                    continue;
+                }
+                match arm {
+                    ScriptType::Struct { fields, .. } | ScriptType::Record(fields) => {
+                        let Some(ty) = fields.get(member) else {
+                            return ScriptType::Any;
+                        };
+                        field_types.push(ty.clone());
+                    }
+                    ScriptType::Union(_) => {
+                        field_types.push(member_type(arm, member));
+                    }
+                    _ => return ScriptType::Any,
+                }
+            }
+            field_types
+                .iter()
+                .find(|candidate| field_types.iter().all(|target| target.accepts(candidate)))
+                .cloned()
+                .unwrap_or(ScriptType::Any)
+        }
         _ => ScriptType::Any,
     }
 }

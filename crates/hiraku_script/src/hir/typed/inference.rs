@@ -58,6 +58,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
             static_methods: self.static_methods,
             aliases: self.aliases,
             enums: self.enums,
+            invalid_type_declarations: self.invalid_type_declarations,
             struct_constructions: self.struct_constructions,
             struct_constructions_by_name: self.struct_constructions_by_name,
             type_parameters: self.type_parameters,

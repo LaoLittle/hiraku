@@ -278,6 +278,15 @@ fn tuple_compile_errors_are_reported_cleanly() {
         ("let (a, (b, a)) = (1, (2, 3))", "duplicate binding `a` in tuple pattern"),
         // Invalid `var _` in tuple pattern.
         ("let (var _, b) = (1, 2)", "cannot mark wildcard `_` as `var`"),
+        // Any is a strong-typed top type: implicit tuple destructuring and indexing are rejected.
+        ("fn f(v: Any) { let (a, b) = v }", "cannot destructure value of type Any with tuple pattern"),
+        ("fn f(v: Any) { let (_, _) = v }", "cannot destructure value of type Any with tuple pattern"),
+        ("fn f(v: Any) { let () = v }", "cannot destructure value of type Any with unit pattern"),
+        ("fn f(v: Any) { let (a, ()) = (1, v) }", "cannot destructure value of type Any with unit pattern"),
+        ("fn f(v: Any) { let (a, (b, c)) = (1, v) }", "cannot destructure value of type Any with tuple pattern"),
+        ("fn f(v: Any) -> Any { v.0 }", "cannot access tuple element `.0` on value of type Any"),
+        ("fn f(v: Any) -> Any? { v?.0 }", "cannot access tuple element `.0` on value of type Any"),
+        ("fn f(v: Any?) -> Any? { v?.0 }", "cannot access tuple element `.0` on value of type Any"),
     ] {
         let errs = errors(src);
         assert!(
@@ -285,6 +294,94 @@ fn tuple_compile_errors_are_reported_cleanly() {
             "for `{src}`, expected error containing `{expected}`, got: {errs:?}"
         );
     }
+}
+
+#[test]
+fn any_top_type_rejects_implicit_dynamic_ops_and_accepts_explicit_narrowing() {
+    for (src, expected) in [
+        // Unit pattern in `if let` / `when` against Any.
+        ("fn f(v: Any) -> Bool { if let () = v { true } else { false } }", "unit pattern `()` cannot match value of type Any"),
+        ("fn f(p: (Any, Int)) -> Bool { if let ((), 1) = p { true } else { false } }", "unit pattern `()` cannot match value of type Any"),
+        // Arithmetic on Any.
+        ("fn f(v: Any) { let _ = v + 1 }", "arithmetic operator"),
+        ("fn f(v: Any) { let _ = 1 + v }", "arithmetic operator"),
+        ("fn f(v: Any) { let _ = v * 2 }", "arithmetic operator"),
+        ("fn f(v: Any) -> Float { v + 1 }", "expected Float, got Any"),
+        ("fn f(v: Any) { var x: Any = v\nx += 1 }", "arithmetic operator"),
+        // Format specifiers on Any.
+        ("fn f(v: Any) -> String { f\"{v:04x}\" }", "format specifier `04x` expects Int or UInt, got Any"),
+        ("fn f(v: Any) -> String { f\"{v:.2f}\" }", "format specifier `.2f` expects Int, UInt or Float, got Any"),
+        ("fn f(v: Any) -> String { f\"{v:>4}\" }", "format specifier `>4` expects Int, UInt, Float or String, got Any"),
+        // Member access and member assignment on Any.
+        ("fn f(v: Any) -> Any { v.foo }", "cannot access member `foo` on value of type Any"),
+        ("fn f(v: Any?) -> Any? { v?.foo }", "cannot access member `foo` on value of type Any"),
+        ("fn f(v: Any) { v.foo = 1 }", "cannot assign member `foo` on value of type Any"),
+    ] {
+        let errs = errors(src);
+        assert!(
+            errs.iter().any(|e| e.contains(expected)),
+            "for `{src}`, expected error containing `{expected}`, got: {errs:?}"
+        );
+    }
+
+    // Explicit narrowing with `as!`, `as?`, and `is` plus safe Any operations (`f"{v}"`, `==`) all work cleanly.
+    let out = run(r#"
+fn unpackAnyPair(v: Any) -> (Any, Any) {
+    let (a, b) = v as! (Any, Any)
+    (b, a)
+}
+fn unpackTyped(v: Any) -> String {
+    let (n, label) = v as! (Int, String)
+    f"{label}={n}"
+}
+fn unpackSmartCast(v: Any) -> Int {
+    if v is (Int, String) {
+        let (n, _) = v
+        n + v.0
+    } else {
+        0
+    }
+}
+fn unpackOptional(v: Any) -> Int {
+    if let .some((n, _)) = v as? (Int, String) {
+        n
+    } else {
+        -1
+    }
+}
+fn checkUnit(v: Any) -> Bool {
+    let () = v as! ()
+    true
+}
+fn plainFormatAndEq(v: Any) -> String {
+    let same = v == 42
+    f"{v}:{same}"
+}
+let swapped = unpackAnyPair((1, "x"))
+observe(swapped.0)
+observe(swapped.1)
+observe(unpackTyped((7, "ok")))
+observe(unpackSmartCast((5, "hi")))
+observe(unpackSmartCast("nope"))
+observe(unpackOptional((9, "yes")))
+observe(unpackOptional("no"))
+observe(checkUnit(()))
+observe(plainFormatAndEq(42))
+"#);
+    assert_eq!(
+        out,
+        vec![
+            Value::String("x".into()),
+            Value::Int(1),
+            Value::String("ok=7".into()),
+            Value::Int(10),
+            Value::Int(0),
+            Value::Int(9),
+            Value::Int(-1),
+            Value::Bool(true),
+            Value::String("42:true".into()),
+        ]
+    );
 }
 
 #[test]

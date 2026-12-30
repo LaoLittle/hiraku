@@ -768,13 +768,39 @@ observe(d + "x")
 
 #[test]
 fn p1_15_tuple_patterns_over_any_enforce_runtime_shape_and_arity() {
-    // Valid shapes succeed.
+    // Implicit tuple/unit destructuring of `Any` is rejected at compile time.
+    for (src, expected) in [
+        (
+            "fn bad(a: Any) { let (_, _) = a }",
+            "cannot destructure value of type Any with tuple pattern",
+        ),
+        (
+            "fn bad(b: Any) { let (x, ()) = b }",
+            "cannot destructure value of type Any with tuple pattern",
+        ),
+        (
+            "fn bad(c: Any) { let () = c }",
+            "cannot destructure value of type Any with unit pattern",
+        ),
+        (
+            "fn bad(v: Any) -> Any { v.0 }",
+            "cannot access tuple element `.0` on value of type Any",
+        ),
+    ] {
+        let errs = errors(src);
+        assert!(
+            errs.iter().any(|e| e.contains(expected)),
+            "for `{src}`, expected `{expected}`, got: {errs:?}"
+        );
+    }
+
+    // Valid shapes with explicit `as!` narrowing succeed.
     let out = run(
         r#"
 fn ok(a: Any, b: Any, c: Any) -> Any {
-    let (_, _) = a
-    let (x, ()) = b
-    let () = c
+    let (_, _) = a as! (Any, Any)
+    let (x, ()) = b as! (Any, ())
+    let () = c as! ()
     x
 }
 observe(ok((1, 2), (7, ()), ()))
@@ -782,42 +808,42 @@ observe(ok((1, 2), (7, ()), ()))
     );
     assert_eq!(out, vec![Value::Int(7)]);
 
-    // Non-tuple with wildcards fails at runtime.
+    // Non-tuple with explicit cast fails at runtime.
     let _ = run_expect_vm_err(
         r#"
 fn unpack(value: Any) {
-    let (_, _) = value
+    let (_, _) = value as! (Any, Any)
 }
 unpack(42)
 "#,
     );
 
-    // Wrong arity with wildcard fails at runtime.
+    // Wrong arity with explicit cast fails at runtime.
     let _ = run_expect_vm_err(
         r#"
 fn first(value: Any) -> Any {
-    let (x, _) = value
+    let (x, _) = value as! (Any, Any)
     x
 }
 let _ = first((1,))
 "#,
     );
 
-    // Non-unit element in Unit subpattern fails at runtime.
+    // Non-unit element in Unit slot fails at runtime.
     let _ = run_expect_vm_err(
         r#"
 fn checkUnit(value: Any) {
-    let (_, ()) = value
+    let (_, ()) = value as! (Any, ())
 }
 checkUnit((1, 2))
 "#,
     );
 
-    // Non-unit value in top-level Unit pattern fails at runtime.
+    // Non-unit value in top-level Unit cast fails at runtime.
     let _ = run_expect_vm_err(
         r#"
 fn checkTopUnit(value: Any) {
-    let () = value
+    let () = value as! ()
 }
 checkTopUnit(42)
 "#,
@@ -1802,11 +1828,25 @@ extend D: Callable<Never> {
 
 #[test]
 fn r2_p2_03_any_tuple_destructuring_consistent_between_wildcards_and_bindings() {
+    // Both wildcard and binding tuple patterns on `Any` are consistently rejected at compile time.
+    for src in [
+        "fn f(v: Any) { let (_, _) = v }",
+        "fn f(v: Any) -> Any { let (a, _) = v\na }",
+    ] {
+        let errs = errors(src);
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("cannot destructure value of type Any with tuple pattern")),
+            "expected compile error for `{src}`, got: {errs:?}"
+        );
+    }
+
+    // With explicit `as! (Any, Any)`, both wildcard and binding destructuring succeed consistently.
     let out = run(
         r#"
 fn testWildcardAndBinding(v: Any) -> Int {
-    let (_, _) = v
-    let (a, b) = v
+    let (_, _) = v as! (Any, Any)
+    let (a, b) = v as! (Any, Any)
     (a as! Int) + (b as! Int)
 }
 
@@ -2002,5 +2042,210 @@ let _ = copy(dynVal)
         errs.iter()
             .any(|e| e.contains("does not satisfy auto protocol `Serialize`")),
         "passing Any to T: Serialize must still fail, got: {errs:?}"
+    );
+}
+
+#[test]
+fn union_member_access_rejects_unnarrowed_and_allows_common_or_narrowed_fields() {
+    // 1. Unnarrowed union field reads where any arm lacks the field must fail
+    //    even without a return type annotation.
+    for source in [
+        "struct Token { id: Int }\nfn inspect(v: Token | String) { let x = v.id }",
+        "struct Token { id: Int }\nfn id(v: Token | String) -> Int { v.id }",
+        "struct Token { id: Int }\nfn safe_id(v: (Token | String)?) { let x = v?.id }",
+        "struct A { id: Int }\nstruct B { name: String }\nfn read(v: A | B) { let x = v.id }",
+    ] {
+        let errs = errors(source);
+        assert!(
+            errs.iter().any(|e| {
+                e.contains("cannot access member `id` on union type")
+                    && e.contains("narrow with `is` or `when` first")
+            }),
+            "expected unnarrowed union member read error for `{source}`, got: {errs:?}"
+        );
+    }
+
+    // 2. Unnarrowed union member assignment must reject missing fields and
+    //    incompatible field types across arms.
+    let missing_assign_errs = errors(
+        "struct Token { id: Int }\nfn set_id(v: Token | String) { v.id = 1 }",
+    );
+    assert!(
+        missing_assign_errs.iter().any(|e| {
+            e.contains("cannot assign member `id` on union type")
+                && e.contains("narrow with `is` or `when` first")
+        }),
+        "expected unnarrowed union member assign error, got: {missing_assign_errs:?}"
+    );
+
+    let incompatible_assign_errs = errors(
+        "struct A { id: Int }\nstruct B { id: String }\nfn set_id(v: A | B) { v.id = 1 }",
+    );
+    assert!(
+        incompatible_assign_errs.iter().any(|e| {
+            e.contains("cannot assign member `id` on union type")
+                && e.contains("incompatible field types")
+        }),
+        "expected incompatible union member assign error, got: {incompatible_assign_errs:?}"
+    );
+
+    let wrong_rhs_assign_errs = errors(
+        "struct A { id: Int }\nstruct B { id: Int }\nfn set_id(v: A | B) { v.id = \"bad\" }",
+    );
+    assert!(
+        wrong_rhs_assign_errs
+            .iter()
+            .any(|e| e.contains("expected Int, got String")),
+        "expected type mismatch when assigning wrong type to common union field, got: {wrong_rhs_assign_errs:?}"
+    );
+
+    // 3. Sound common-field read, common-field assignment, safe common-field read,
+    //    and narrowed read/assignment via `is` and `when` must all compile and run.
+    let out = run(
+        r#"
+struct Token { id: Int }
+struct Alpha { id: Int, tag: String }
+struct Beta { id: Int, score: Int }
+struct Gamma { id: String }
+
+fn commonId(v: Alpha | Beta) -> Int { v.id }
+fn mixedId(v: Alpha | Gamma) -> Int | String { v.id }
+fn safeCommonId(v: (Alpha | Beta)?) -> Int? { v?.id }
+fn setCommonId(v: Alpha | Beta, next: Int) { v.id = next }
+
+fn narrowedRead(v: Token | String) -> Int {
+    if v is Token {
+        v.id
+    } else {
+        0
+    }
+}
+
+fn narrowedWhen(v: Token | String) -> Int {
+    when v {
+        is Token -> v.id
+        is String -> -1
+    }
+}
+
+fn narrowedWrite(v: Token | String) -> Int {
+    if v is Token {
+        v.id = 99
+        v.id
+    } else {
+        0
+    }
+}
+
+let a = Alpha.{ id: 10, tag: "a" }
+let b = Beta.{ id: 20, score: 5 }
+let g = Gamma.{ id: "g-30" }
+let t = Token.{ id: 7 }
+
+observe(commonId(a))
+observe(commonId(b))
+setCommonId(a, 11)
+observe(a.id)
+
+let m1 = mixedId(a)
+let m2 = mixedId(g)
+observe(when m1 { is Int -> m1, is String -> -1 })
+observe(when m2 { is Int -> "int", is String -> m2 })
+
+let noneAB: (Alpha | Beta)? = null
+let someAB: (Alpha | Beta)? = b
+observe(safeCommonId(noneAB) == null)
+observe(safeCommonId(someAB) ?: 0)
+
+observe(narrowedRead(t))
+observe(narrowedRead("text"))
+observe(narrowedWhen(t))
+observe(narrowedWhen("text"))
+observe(narrowedWrite(t))
+observe(t.id)
+"#,
+    );
+    assert_eq!(
+        out,
+        vec![
+            Value::Int(10),
+            Value::Int(20),
+            Value::Int(11),
+            Value::Int(11),
+            Value::String("g-30".into()),
+            Value::Bool(true),
+            Value::Int(20),
+            Value::Int(7),
+            Value::Int(0),
+            Value::Int(7),
+            Value::Int(-1),
+            Value::Int(99),
+            Value::Int(99),
+        ]
+    );
+}
+
+#[test]
+fn eager_declaration_time_validation_of_recursive_structs_and_aliases() {
+    // Unused illegal recursive structs and type aliases must fail immediately.
+    for source in [
+        "struct Bad { next: Bad }",
+        "type Bad = Bad",
+        "type BadOpt = BadOpt?",
+        "struct MutualA { b: MutualB }\nstruct MutualB { a: MutualA }",
+        "type AliasA = AliasB\ntype AliasB = AliasA",
+        "struct BadGeneric<T> { next: BadGeneric<T> }",
+        "type BadGenericAlias<T> = BadGenericAlias<T>",
+    ] {
+        let errs = errors(source);
+        assert!(
+            errs.iter().any(|e| e.contains("requires an indirection type")),
+            "expected eager recursive type error for unused declaration `{source}`, got: {errs:?}"
+        );
+    }
+
+    // Valid generic structs/aliases, indirect recursive structs, and mutually
+    // recursive indirect structs (both unused and used) must remain valid.
+    let out = run(
+        r#"
+struct UnusedBox<T> { v: T }
+type UnusedPair<A, B> = (A, B)
+struct UnusedNode { next: UnusedNode? }
+struct UnusedTree { children: List<UnusedTree> }
+struct UnusedEven { next: UnusedOdd? }
+struct UnusedOdd { next: UnusedEven? }
+struct UnusedGenericNode<T> { value: T, next: UnusedGenericNode<T>? }
+
+struct Box<T> { v: T }
+type Pair<A, B> = (A, B)
+struct Node { value: Int, next: Node? }
+struct Tree { value: Int, children: List<Tree> }
+struct Even { value: Int, next: Odd? }
+struct Odd { value: Int, next: Even? }
+
+let b: Box<Int> = Box.{ v: 42 }
+let p: Pair<Int, String> = (1, "ok")
+let n = Node.{ value: 1, next: Node.{ value: 2, next: null } }
+let t = Tree.{ value: 10, children: [Tree.{ value: 20, children: [] }] }
+let e = Even.{ value: 2, next: Odd.{ value: 3, next: null } }
+
+std.testing.assertEquals(t.children, [Tree.{ value: 20, children: [] }])
+
+observe(b.v)
+observe(p.0)
+observe(n.next?.value ?: 0)
+observe(t.value)
+observe(e.next?.value ?: 0)
+"#,
+    );
+    assert_eq!(
+        out,
+        vec![
+            Value::Int(42),
+            Value::Int(1),
+            Value::Int(2),
+            Value::Int(10),
+            Value::Int(3),
+        ]
     );
 }
