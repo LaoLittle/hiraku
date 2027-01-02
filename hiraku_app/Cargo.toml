@@ -16,12 +16,15 @@ bevy = { workspace = true, features = ["android-game-activity"] }
 crossbeam-channel.workspace = true
 hiraku-engine.workspace = true
 hiraku-hdp.workspace = true
+hiraku-hson.workspace = true
 hiraku-storage.workspace = true
+hiraku-uastc.workspace = true
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 raw-window-handle = "0.6"
 
 [target.'cfg(all(not(target_arch = "wasm32"), not(target_os = "android"), not(target_os = "ios")))'.dependencies]
 rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
+winit = { version = "0.30", default-features = false }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-sys = { version = "0.101", features = ["Win32_Graphics_Dwm", "Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }

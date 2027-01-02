@@ -144,8 +144,8 @@ pub(crate) fn reset_window_for_launcher(world: &mut World) {
     let mut query =
         world.query_filtered::<(&mut Window, Option<&mut CursorOptions>), With<PrimaryWindow>>();
     for (mut window, cursor) in query.iter_mut(world) {
-        if window.title != "Hiraku" {
-            window.title = "Hiraku".to_string();
+        if window.title != crate::window_identity::DEFAULT_WINDOW_TITLE {
+            window.title = crate::window_identity::DEFAULT_WINDOW_TITLE.to_string();
         }
         if window.window_level != WindowLevel::Normal {
             window.window_level = WindowLevel::Normal;
@@ -165,4 +165,6 @@ pub(crate) fn reset_window_for_launcher(world: &mut World) {
             cursor.visible = true;
         }
     }
+
+    crate::window_identity::reset_window_icon_for_launcher(world);
 }

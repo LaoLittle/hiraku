@@ -26,6 +26,9 @@ mod shortcuts;
 pub mod text_input;
 mod touch;
 mod touch_capability;
+mod window_identity;
+
+pub use window_identity::{DecodedWindowIcon, launch_config_for_cli_path};
 
 #[derive(Component)]
 struct CanvasPresentation;
@@ -106,8 +109,10 @@ impl Plugin for HirakuPresentationPlugin {
         })
         .add_plugins(text_input::HirakuTextInputPlugin)
         .init_resource::<display::DisplayHostState>()
+        .init_resource::<window_identity::WindowIconState>()
         .init_resource::<shortcuts::CanvasMouse>()
         .init_resource::<hiraku_engine::input::shortcut::ClickModifiers>()
+        .add_systems(Last, window_identity::sync_window_icon)
         .add_systems(First, shortcuts::flush.in_set(hiraku_engine::input::HirakuHostInput).run_if(launcher::in_game))
         .add_systems(PreUpdate, shortcuts::collect.after(bevy::input::InputSystems)
             .before(bridge_host_actions).before(bevy::picking::PickingSystems::Hover).run_if(launcher::in_game))
@@ -162,7 +167,12 @@ pub fn build_launcher_app() -> App {
     app
 }
 
-pub fn build_app(config: RuntimeLaunchConfig) -> App {
+pub fn build_app(mut config: RuntimeLaunchConfig) -> App {
+    let initial_icon = if config.defer_hdp_load {
+        None
+    } else {
+        window_identity::resolve_and_apply_launch_identity(&mut config)
+    };
     let asset_root = config.asset_root.clone();
     let window_title = config.window_title.clone();
     let mut app = App::new();
@@ -187,7 +197,8 @@ pub fn build_app(config: RuntimeLaunchConfig) -> App {
                 ..default()
             }),
     )
-    .insert_resource(WinitSettings::desktop_app());
+    .insert_resource(WinitSettings::desktop_app())
+    .insert_resource(window_identity::WindowIconState::with_initial(initial_icon));
     app.add_plugins(HirakuPluginGroup);
     app.insert_resource(hiraku_engine::runtime_control::RuntimeExitPolicy::NotifyHost);
     app.add_plugins(HirakuPresentationPlugin);

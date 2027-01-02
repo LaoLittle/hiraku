@@ -333,6 +333,7 @@ impl Plugin for HirakuLauncherPlugin {
                 Last,
                 handle_launcher_hiraku_exit
                     .after(hiraku_engine::runtime_control::RuntimeExitSystems)
+                    .before(crate::window_identity::sync_window_icon)
                     .run_if(in_game),
             );
     }
@@ -534,10 +535,11 @@ fn execute_pending_launch(world: &mut World) {
 
     match open_result {
         Ok((archive, archive_path, storage_namespace)) => {
+            let archive = Arc::new(archive);
             let storage_root = library::game_data_dir(&storage_namespace);
             if let Err(error) = hiraku_engine::publish_hdp_archive(
                 world,
-                Arc::new(archive),
+                Arc::clone(&archive),
                 archive_path,
                 Some(storage_namespace),
                 Some(storage_root),
@@ -548,6 +550,8 @@ fn execute_pending_launch(world: &mut World) {
                 }
                 return;
             }
+            let identity = crate::window_identity::resolve_hdp_identity(&archive);
+            crate::window_identity::apply_identity_to_world(world, &identity);
             ui::teardown_launcher(world);
             world.insert_resource(AppStage::Game);
             world.write_message(RequestRedraw);
@@ -622,12 +626,24 @@ mod tests {
         dir
     }
 
-    fn write_test_hdp(dir: &std::path::Path, file_name: &str, id: &str, name: &str) -> PathBuf {
+    fn write_test_hdp_with_icon(
+        dir: &std::path::Path,
+        file_name: &str,
+        id: &str,
+        name: &str,
+        icon_png: Option<&[u8]>,
+    ) -> PathBuf {
         let mut builder = PackageBuilder::new();
-        let settings = format!(r#".{{ name: "{name}", id: "{id}" }}"#);
+        let settings = match icon_png {
+            Some(_) => format!(r#".{{ name: "{name}", id: "{id}", icon: "icon.png" }}"#),
+            None => format!(r#".{{ name: "{name}", id: "{id}" }}"#),
+        };
         builder
             .add_file("settings.hson", settings.as_bytes())
             .unwrap();
+        if let Some(bytes) = icon_png {
+            builder.add_file("icon.png", bytes).unwrap();
+        }
         builder
             .add_file("startup.hks", b"label start:\n    exit()\n")
             .unwrap();
@@ -635,6 +651,13 @@ mod tests {
         let path = dir.join(file_name);
         std::fs::write(&path, &pkg.volumes[0]).unwrap();
         path
+    }
+
+    fn test_png_bytes() -> Vec<u8> {
+        let img = image::RgbaImage::from_pixel(4, 4, image::Rgba([42, 128, 255, 255]));
+        let mut out = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut out, image::ImageFormat::Png).unwrap();
+        out.into_inner()
     }
 
     fn build_headless_launcher_app(insets: SafeAreaInsets) -> App {
@@ -689,8 +712,9 @@ mod tests {
         let root = temp_dir("roundtrip");
         let unique_a = format!("test_exit_a_{}", std::process::id());
         let unique_b = format!("test_exit_b_{}", std::process::id());
-        let hdp_a = write_test_hdp(&root, "game_a.hdp", &unique_a, "Game A");
-        let hdp_b = write_test_hdp(&root, "game_b.hdp", &unique_b, "Game B");
+        let hdp_a =
+            write_test_hdp_with_icon(&root, "game_a.hdp", &unique_a, "Game A", Some(&test_png_bytes()));
+        let hdp_b = write_test_hdp_with_icon(&root, "game_b.hdp", &unique_b, "Game B", None);
 
         let insets = SafeAreaInsets {
             top: 20.0,
@@ -758,8 +782,19 @@ mod tests {
             .single(app.world())
             .expect("primary window");
         {
+            let win = app.world().get::<Window>(primary).unwrap();
+            assert_eq!(
+                win.title, "Game A",
+                "launcher launch must automatically apply settings.hson name to Window.title"
+            );
+            let icon_state = app.world().resource::<crate::window_identity::WindowIconState>();
+            assert!(
+                icon_state.desired.is_some(),
+                "launcher launch must automatically apply settings.hson icon to WindowIconState"
+            );
+        }
+        {
             let mut win = app.world_mut().get_mut::<Window>(primary).unwrap();
-            win.title = "Game A".to_string();
             win.window_level = WindowLevel::AlwaysOnTop;
             win.ime_enabled = true;
         }
@@ -830,11 +865,18 @@ mod tests {
             !app.world().contains_resource::<hiraku_engine::HirakuCanvas>(),
             "unload_runtime_session must remove HirakuCanvas"
         );
-        // 3. Window, cursor, and ClearColor restored.
+        // 3. Window, icon, cursor, and ClearColor restored.
         let win = app.world().get::<Window>(primary).unwrap();
         assert_eq!(win.title, "Hiraku");
         assert_eq!(win.window_level, WindowLevel::Normal);
         assert!(!win.ime_enabled);
+        assert!(
+            app.world()
+                .resource::<crate::window_identity::WindowIconState>()
+                .desired
+                .is_none(),
+            "returning to launcher must clear custom game window icon"
+        );
         if let Some(cursor) = app.world().get::<CursorOptions>(primary) {
             assert!(cursor.visible);
         }
@@ -890,6 +932,18 @@ mod tests {
             }));
         app.update();
         assert_eq!(*app.world().resource::<AppStage>(), AppStage::Game);
+        assert_eq!(
+            app.world().get::<Window>(primary).unwrap().title,
+            "Game B",
+            "second game launch must update Window.title to Game B"
+        );
+        assert!(
+            app.world()
+                .resource::<crate::window_identity::WindowIconState>()
+                .desired
+                .is_none(),
+            "game without icon must leave WindowIconState cleared"
+        );
         assert!(
             app.world()
                 .resource::<ui::LauncherState>()
