@@ -7,6 +7,18 @@ use std::sync::Arc;
 #[derive(Default)]
 pub(crate) struct RecompositionJobs {
     pub(super) pending: BTreeMap<Entity, PendingRecomposition>,
+    pub(super) awaiting_assets: BTreeMap<Entity, AwaitingScreenAssets>,
+}
+
+/// Holds a freshly evaluated `ScreenSpec` and strong handles to its blocking
+/// textures/shaders while keeping the previous mounted subtree visible on `root`
+/// until CPU decoding + GPU upload complete (or fail cleanly).
+pub(super) struct AwaitingScreenAssets {
+    pub(super) generation: Option<RuntimeGeneration>,
+    pub(super) globals: Arc<BTreeMap<String, hiraku_script::Value>>,
+    pub(super) screen: ScreenSpec,
+    pub(super) wait_images: Vec<Handle<Image>>,
+    pub(super) wait_shaders: Vec<Handle<Shader>>,
 }
 
 pub(super) struct PendingRecomposition {

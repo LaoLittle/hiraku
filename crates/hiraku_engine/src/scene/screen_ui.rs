@@ -1,7 +1,7 @@
 pub(crate) mod deferred_image;
 mod materialization;
 pub(crate) use materialization::{
-    build_screen_ui_children, screen_root_node, UiSafeAreaTarget,
+    build_screen_ui_children, collect_blocking_screen_assets, screen_root_node, UiSafeAreaTarget,
 };
 #[cfg(test)]
 pub(crate) use materialization::apply_screen_layout;
@@ -86,6 +86,55 @@ impl OverlayReadiness<'_, '_> {
     #[allow(dead_code)]
     pub(crate) fn ready(&self, root: Entity) -> bool {
         !matches!(self.root_readiness(root), AssetReadiness::Pending)
+    }
+
+    /// Aggregate policy: `Pending` while any non-terminal image is still loading or
+    /// uploading, even if a sibling already failed; failures are reported only once
+    /// every dependency has settled.
+    pub(crate) fn images_aggregate_readiness(&self, handles: &[Handle<Image>]) -> AssetReadiness {
+        if handles.is_empty() {
+            return AssetReadiness::Ready;
+        }
+        let Some(images) = self.images.as_deref() else {
+            return AssetReadiness::Pending;
+        };
+        let mut first_error: Option<String> = None;
+        let mut any_pending = false;
+        for handle in handles {
+            match image_readiness_for_screen(images, self.uploads.as_deref(), handle) {
+                AssetReadiness::Ready => {}
+                AssetReadiness::Failed(error) => {
+                    first_error.get_or_insert(error);
+                }
+                AssetReadiness::Pending => {
+                    if !images.contains(handle)
+                        && let Some(bevy::asset::LoadState::Failed(error)) = self
+                            .server
+                            .as_deref()
+                            .and_then(|server| server.get_load_state(handle.id()))
+                    {
+                        first_error.get_or_insert_with(|| {
+                            format!(
+                                "failed to load {}: {error}",
+                                handle.path().map_or_else(
+                                    || format!("{:?}", handle.id()),
+                                    ToString::to_string
+                                )
+                            )
+                        });
+                    } else {
+                        any_pending = true;
+                    }
+                }
+            }
+        }
+        if any_pending {
+            AssetReadiness::Pending
+        } else if let Some(error) = first_error {
+            AssetReadiness::Failed(error)
+        } else {
+            AssetReadiness::Ready
+        }
     }
 
     pub(crate) fn images_readiness(&self, handles: &[Handle<Image>]) -> AssetReadiness {
@@ -213,6 +262,7 @@ pub(crate) struct FitText {
     align: f32,
     content: Option<String>,
     width: f32,
+    inverse_scale_factor: f32,
 }
 
 #[derive(Component)]
@@ -281,10 +331,15 @@ pub(crate) fn fit_screen_text(
             }
             continue;
         }
-        let measured_width = measured.size.x * node.inverse_scale_factor();
-        if fit.content.as_deref() != Some(content) || (fit.width - width).abs() > 0.01 {
+        let inv_scale = node.inverse_scale_factor();
+        let measured_width = measured.size.x * inv_scale;
+        if fit.content.as_deref() != Some(content)
+            || (fit.width - width).abs() > 0.01
+            || (fit.inverse_scale_factor - inv_scale).abs() > 1e-4
+        {
             fit.content = Some(content.to_owned());
             fit.width = width;
+            fit.inverse_scale_factor = inv_scale;
             if (current - fit.maximum).abs() > 0.05 {
                 // A different label may fit at the full authored size. Measure
                 // that size invisibly before deciding whether to shrink again.
@@ -794,12 +849,167 @@ fn preserve_scroll_positions(world: &mut World, root: Entity, next: &[Entity]) {
     }
 }
 
+const MAX_RETAINED_SCREEN_SESSION_IMAGES: usize = 256;
+
+/// Retains strong `Handle<Image>` references across in-place reactive UI
+/// recompositions (e.g. multi-tab system/gallery menus) for the lifetime of a
+/// mounted `ScreenUiRoot`, preventing `AssetEvent::Unused` eviction and GPU
+/// re-upload churn when revisiting tabs, while releasing everything on close.
+#[derive(Component, Default)]
+pub(crate) struct ScreenSessionImages {
+    handles: std::collections::VecDeque<Handle<Image>>,
+}
+
+impl ScreenSessionImages {
+    pub(crate) fn from_handles(handles: &[Handle<Image>]) -> Self {
+        let mut session = Self::default();
+        session.retain(handles);
+        session
+    }
+
+    pub(crate) fn retain(&mut self, incoming: &[Handle<Image>]) {
+        for handle in incoming {
+            if handle.id() == AssetId::default() {
+                continue;
+            }
+            if let Some(pos) = self.handles.iter().position(|h| h.id() == handle.id()) {
+                self.handles.remove(pos);
+            }
+            self.handles.push_back(handle.clone());
+            while self.handles.len() > MAX_RETAINED_SCREEN_SESSION_IMAGES {
+                self.handles.pop_front();
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn contains(&self, id: AssetId<Image>) -> bool {
+        self.handles.iter().any(|h| h.id() == id)
+    }
+}
+
+enum RecomposeReadiness {
+    Pending,
+    Settled {
+        errors: Vec<String>,
+        failed_images: Vec<AssetId<Image>>,
+        failed_shaders: Vec<AssetId<Shader>>,
+    },
+}
+
+#[derive(bevy::ecs::system::SystemParam)]
+pub(crate) struct RecomposeAssets<'w> {
+    server: Res<'w, AssetServer>,
+    images: Option<Res<'w, Assets<Image>>>,
+    uploads: Option<ResMut<'w, deferred_image::UploadedImages>>,
+    shaders: Option<Res<'w, Assets<Shader>>>,
+    preview_cache: Option<ResMut<'w, super::save_preview::SavePreviewCache>>,
+}
+
+impl RecomposeAssets<'_> {
+    fn drain_upload_receipts(&mut self) {
+        if self.uploads.as_ref().is_some_and(|u| u.has_pending_receipts())
+            && let Some(uploads) = self.uploads.as_deref_mut()
+        {
+            uploads.drain_receipts();
+        }
+    }
+
+    fn has_image_store(&self) -> bool {
+        self.images.is_some()
+    }
+
+    fn is_terminal_failed_image(&self, handle: &Handle<Image>) -> bool {
+        let Some(images) = self.images.as_deref() else {
+            return false;
+        };
+        if matches!(
+            image_readiness_for_screen(images, self.uploads.as_deref(), handle),
+            AssetReadiness::Failed(_)
+        ) {
+            return true;
+        }
+        !images.contains(handle)
+            && matches!(
+                self.server.get_load_state(handle.id()),
+                Some(bevy::asset::LoadState::Failed(_))
+            )
+    }
+
+    fn recompose_readiness(
+        &self,
+        wait_images: &[Handle<Image>],
+        wait_shaders: &[Handle<Shader>],
+    ) -> RecomposeReadiness {
+        let mut any_pending = false;
+        let mut errors = Vec::new();
+        let mut failed_images = Vec::new();
+        let mut failed_shaders = Vec::new();
+        if let Some(images) = self.images.as_deref() {
+            for handle in wait_images {
+                match image_readiness_for_screen(images, self.uploads.as_deref(), handle) {
+                    AssetReadiness::Ready => {}
+                    AssetReadiness::Failed(error) => {
+                        errors.push(error);
+                        failed_images.push(handle.id());
+                    }
+                    AssetReadiness::Pending => {
+                        if !images.contains(handle)
+                            && let Some(bevy::asset::LoadState::Failed(error)) =
+                                self.server.get_load_state(handle.id())
+                        {
+                            errors.push(format!(
+                                "failed to load {}: {error}",
+                                handle.path().map_or_else(
+                                    || format!("{:?}", handle.id()),
+                                    ToString::to_string,
+                                )
+                            ));
+                            failed_images.push(handle.id());
+                        } else {
+                            any_pending = true;
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(shaders) = self.shaders.as_deref() {
+            for handle in wait_shaders {
+                if shaders.contains(handle) {
+                    continue;
+                }
+                if let Some(bevy::asset::LoadState::Failed(error)) =
+                    self.server.get_load_state(handle.id())
+                {
+                    errors.push(format!(
+                        "failed to load {}: {error}",
+                        handle
+                            .path()
+                            .map_or_else(|| format!("{:?}", handle.id()), ToString::to_string)
+                    ));
+                    failed_shaders.push(handle.id());
+                } else {
+                    any_pending = true;
+                }
+            }
+        }
+        if any_pending {
+            RecomposeReadiness::Pending
+        } else {
+            RecomposeReadiness::Settled {
+                errors,
+                failed_images,
+                failed_shaders,
+            }
+        }
+    }
+}
+
 /// Re-evaluate structural branches when local state or an external model changes.
 /// Keep the modal root and its waiting request: rebuilding content is not ui.open.
 pub(crate) fn recompose_screen_ui(
     mut commands: Commands,
-    assets: Res<AssetServer>,
-    mut preview_cache: Option<ResMut<super::save_preview::SavePreviewCache>>,
+    mut recompose_assets: RecomposeAssets,
     textures: Res<TextureCatalog>,
     terms: Res<TermCatalog>,
     fonts: Res<UiFonts>,
@@ -822,16 +1032,21 @@ pub(crate) fn recompose_screen_ui(
         &mut ScreenComposition,
         Option<&printer_visibility::PrinterUiRoot>,
         Has<RetainedProjection>,
+        Option<&mut ScreenSessionImages>,
     )>,
 ) {
+    recompose_assets.drain_upload_receipts();
     if exit.as_ref().is_some_and(|exit| exit.is_pending()) {
         jobs.pending.clear();
+        jobs.awaiting_assets.clear();
         return;
     }
     let generation = runtime.as_ref().map(|runtime| runtime.generation());
     jobs.pending.retain(|root, job| screens.contains(*root)
         && job.generation == generation && job.is_current());
-    for (root, children, local, mut composition, printer, retained) in &mut screens {
+    jobs.awaiting_assets.retain(|root, job| screens.contains(*root)
+        && job.generation == generation);
+    for (root, children, local, mut composition, printer, retained, session_images) in &mut screens {
         // A mounted clock or reveal binding can change every frame while the
         // worker builds a different tab. Only structure invalidates its tree;
         // bindings read the current local state when the tree is installed.
@@ -844,12 +1059,21 @@ pub(crate) fn recompose_screen_ui(
         if jobs.pending.get(&root).is_some_and(|job| structure_changed(&job.globals)) {
             jobs.pending.remove(&root);
         }
-        let pending = jobs.pending.contains_key(&root);
+        let mut _superseded_assets = if jobs
+            .awaiting_assets
+            .get(&root)
+            .is_some_and(|job| structure_changed(&job.globals))
+        {
+            jobs.awaiting_assets.remove(&root)
+        } else {
+            None
+        };
         // A hidden printer keeps its mounted subtree and widget-owned state.
         // In particular, dialogue.visible must not retire an authored branch
         // merely because the retained root finished hiding.
         if printer.is_some_and(|printer| !printer.presented()) {
             jobs.pending.remove(&root);
+            jobs.awaiting_assets.remove(&root);
             continue;
         }
         if jobs.pending.get_mut(&root).is_some_and(|job| job.publish()) {
@@ -858,8 +1082,37 @@ pub(crate) fn recompose_screen_ui(
             redraw.request();
             continue;
         }
+        // If an external model updated while awaiting texture decode/GPU upload,
+        // re-evaluate a fresh ScreenSpec while keeping the in-flight handles alive.
+        if jobs.awaiting_assets.get(&root).is_some_and(|awaiting| {
+            awaiting
+                .screen
+                .composition
+                .as_ref()
+                .expect("rendered screen carries its composition")
+                .models_changed(&models)
+        }) {
+            _superseded_assets = jobs.awaiting_assets.remove(&root);
+        }
+        if let Some(awaiting) = jobs.awaiting_assets.get(&root)
+            && matches!(
+                recompose_assets.recompose_readiness(
+                    &awaiting.wait_images,
+                    &awaiting.wait_shaders,
+                ),
+                RecomposeReadiness::Pending
+            )
+        {
+            if !retained {
+                commands.entity(root).try_insert(RetainedProjection);
+            }
+            redraw.request();
+            continue;
+        }
+        let pending = jobs.pending.contains_key(&root);
+        let awaiting = jobs.awaiting_assets.contains_key(&root);
         let models_changed = composition.renderer.models_changed(&models);
-        if !pending && !models_changed && !structure_changed(&composition.rendered) {
+        if !pending && !awaiting && !models_changed && !structure_changed(&composition.rendered) {
             if retained { commands.entity(root).try_remove::<RetainedProjection>(); }
             continue;
         }
@@ -887,7 +1140,7 @@ pub(crate) fn recompose_screen_ui(
             && interactions.iter().any(|(entity, interaction)| {
                 *interaction == PickingInteraction::Pressed && belongs_to_root(entity)
             });
-        let structural = structure_changed(&composition.rendered) || pending;
+        let structural = structure_changed(&composition.rendered) || pending || awaiting;
         // Never invalidate a text-edit, gamepad-capture, or button-press session.
         // Active slider drags allow structural recomposition (preserving drag
         // ownership onto the replacement slider) while still deferring
@@ -900,47 +1153,136 @@ pub(crate) fn recompose_screen_ui(
             if !retained { commands.entity(root).try_insert(RetainedProjection); }
             continue;
         }
-        let mut screen = if let Some(job) = jobs.pending.get_mut(&root) {
-            let Some(result) = job.take_ready() else { continue; };
-            let job = jobs.pending.remove(&root).expect("polled recomposition");
-            // A worker can finish after the next dialogue/page was published.
-            // Keep the mounted screen instead of installing an obsolete tree
-            // for one frame. Local-only changes are guarded above.
-            if result.as_ref().is_ok_and(|screen| screen.composition.as_ref()
-                .expect("rendered screen carries its composition").models_changed(&models)) {
-                redraw.request();
-                continue;
-            }
-            composition.rendered = std::sync::Arc::unwrap_or_clone(job.globals);
-            match result {
-                Ok(screen) => screen,
-                Err(error) => {
-                    composition.renderer = job.renderer.failed_render();
-                    crate::script::emit_ui_diagnostic("UI recomposition failed", Some(&composition.renderer.path), &error);
-                    continue;
+        // Hold preflight strong handles alive across `build_screen_ui_children` and
+        // `ScreenSessionImages` retention so weak-cached handles (such as
+        // `SavePreviewCache` thumbnails) never drop to refcount 0 between preflight
+        // readiness and subtree materialization.
+        let mut _preflight_keepalive: Option<(Vec<Handle<Image>>, Vec<Handle<Shader>>)> = None;
+        // Terminal failures observed by preflight. Materialization re-requests every
+        // asset and Bevy resets `LoadState::Failed` to `Loading` on a new request, so
+        // these IDs must be captured before `build_screen_ui_children` runs.
+        let mut settled_failed_images: Vec<AssetId<Image>> = Vec::new();
+        let mut settled_failed_shaders: Vec<AssetId<Shader>> = Vec::new();
+        let mut screen = if let Some(awaiting) = jobs.awaiting_assets.remove(&root) {
+            if let RecomposeReadiness::Settled {
+                errors,
+                failed_images,
+                failed_shaders,
+            } = recompose_assets
+                .recompose_readiness(&awaiting.wait_images, &awaiting.wait_shaders)
+            {
+                settled_failed_images = failed_images;
+                settled_failed_shaders = failed_shaders;
+                for error in &errors {
+                    crate::script::emit_ui_diagnostic(
+                        "UI recomposition asset failed",
+                        Some(&composition.renderer.path),
+                        error,
+                    );
                 }
             }
+            composition.rendered = std::sync::Arc::unwrap_or_clone(awaiting.globals);
+            _preflight_keepalive = Some((awaiting.wait_images, awaiting.wait_shaders));
+            awaiting.screen
         } else {
-            let renderer = if models_changed || composition.renderer.pending_profile_revision(&models).is_some() {
-                std::sync::Arc::new(composition.renderer.with_models(&models))
+            let (rendered_globals, evaluated_screen) = if let Some(job) = jobs.pending.get_mut(&root)
+            {
+                let Some(result) = job.take_ready() else { continue; };
+                let job = jobs.pending.remove(&root).expect("polled recomposition");
+                // A worker can finish after the next dialogue/page was published.
+                // Keep the mounted screen instead of installing an obsolete tree
+                // for one frame. Local-only changes are guarded above.
+                if result.as_ref().is_ok_and(|screen| {
+                    screen
+                        .composition
+                        .as_ref()
+                        .expect("rendered screen carries its composition")
+                        .models_changed(&models)
+                }) {
+                    redraw.request();
+                    continue;
+                }
+                match result {
+                    Ok(screen) => (std::sync::Arc::unwrap_or_clone(job.globals), screen),
+                    Err(error) => {
+                        composition.rendered = std::sync::Arc::unwrap_or_clone(job.globals);
+                        composition.renderer = job.renderer.failed_render();
+                        crate::script::emit_ui_diagnostic(
+                            "UI recomposition failed",
+                            Some(&composition.renderer.path),
+                            &error,
+                        );
+                        continue;
+                    }
+                }
             } else {
-                composition.renderer.clone()
-            };
-            if renderer.requires_io() {
-                let mut cached_screen = None;
-                if renderer.can_try_sync_cached_recompose()
-                    && matches!(
-                        hiraku_storage::runtime_status(),
-                        hiraku_storage::RuntimeStorageStatus::Ready
-                            | hiraku_storage::RuntimeStorageStatus::Writing
-                    )
+                let renderer = if models_changed
+                    || composition.renderer.pending_profile_revision(&models).is_some()
                 {
-                    match renderer.render_cached(&local.0, &textures, &terms) {
-                        Ok(screen) => {
-                            composition.rendered = local.0.clone();
-                            cached_screen = Some(screen);
+                    std::sync::Arc::new(composition.renderer.with_models(&models))
+                } else {
+                    composition.renderer.clone()
+                };
+                if renderer.requires_io() {
+                    let mut cached_screen = None;
+                    if renderer.can_try_sync_cached_recompose()
+                        && matches!(
+                            hiraku_storage::runtime_status(),
+                            hiraku_storage::RuntimeStorageStatus::Ready
+                                | hiraku_storage::RuntimeStorageStatus::Writing
+                        )
+                    {
+                        match renderer.render_cached(&local.0, &textures, &terms) {
+                            Ok(screen) => {
+                                cached_screen = Some(screen);
+                            }
+                            Err(crate::script::ui::UiVmError::Preparing) => {}
+                            Err(error) => {
+                                composition.rendered = local.0.clone();
+                                composition.renderer = renderer.failed_render();
+                                error.report_property(&format!(
+                                    "UI recomposition failed in `{}`",
+                                    composition.renderer.path
+                                ));
+                                continue;
+                            }
                         }
-                        Err(crate::script::ui::UiVmError::Preparing) => {}
+                    }
+                    if let Some(screen) = cached_screen {
+                        (local.0.clone(), screen)
+                    } else {
+                        if !retained {
+                            commands.entity(root).try_insert(RetainedProjection);
+                        }
+                        if !crate::storage::storage_ready() {
+                            continue;
+                        }
+                        match recomposition::PendingRecomposition::start(
+                            generation,
+                            &local.0,
+                            renderer.clone(),
+                            textures.clone(),
+                            terms.clone(),
+                        ) {
+                            Ok(job) => {
+                                jobs.pending.insert(root, job);
+                            }
+                            Err(error) => {
+                                composition.rendered = local.0.clone();
+                                composition.renderer = renderer.failed_render();
+                                crate::script::emit_ui_diagnostic(
+                                    "UI recomposition failed",
+                                    Some(&composition.renderer.path),
+                                    &error,
+                                );
+                            }
+                        }
+                        continue;
+                    }
+                } else {
+                    // A failed input is attempted only once; leave its visible subtree.
+                    match renderer.render(&local.0, &textures, &terms) {
+                        Ok(screen) => (local.0.clone(), screen),
                         Err(error) => {
                             composition.rendered = local.0.clone();
                             composition.renderer = renderer.failed_render();
@@ -952,50 +1294,130 @@ pub(crate) fn recompose_screen_ui(
                         }
                     }
                 }
-                if let Some(screen) = cached_screen {
-                    screen
-                } else {
-                    if !retained { commands.entity(root).try_insert(RetainedProjection); }
-                    if !crate::storage::storage_ready() { continue; }
-                    match recomposition::PendingRecomposition::start(
-                        generation, &local.0, renderer.clone(), textures.clone(), terms.clone(),
-                    ) {
-                        Ok(job) => { jobs.pending.insert(root, job); }
-                        Err(error) => {
-                            composition.rendered = local.0.clone();
-                            composition.renderer = renderer.failed_render();
-                            crate::script::emit_ui_diagnostic("UI recomposition failed", Some(&composition.renderer.path), &error);
+            };
+            let has_previous = children.is_some_and(|c| !c.is_empty());
+            // Content transitions use the same aggregate readiness policy: previous
+            // content stays mounted until every non-terminal dependency (including
+            // blocking shaders) settles, instead of failing fast on one missing asset.
+            if has_previous && recompose_assets.has_image_store() {
+                let (wait_images, wait_shaders) = collect_blocking_screen_assets(
+                    &recompose_assets.server,
+                    recompose_assets.preview_cache.as_deref_mut(),
+                    &evaluated_screen,
+                );
+                match recompose_assets.recompose_readiness(&wait_images, &wait_shaders) {
+                    RecomposeReadiness::Pending => {
+                        if !retained {
+                            commands.entity(root).try_insert(RetainedProjection);
                         }
-                    }
-                    continue;
-                }
-            } else {
-                // A failed input is attempted only once; leave its visible subtree.
-                composition.rendered = local.0.clone();
-                match renderer.render(&local.0, &textures, &terms) {
-                    Ok(screen) => screen,
-                    Err(error) => {
-                        composition.renderer = renderer.failed_render();
-                        error.report_property(&format!("UI recomposition failed in `{}`", composition.renderer.path));
+                        redraw.request();
+                        jobs.awaiting_assets.insert(
+                            root,
+                            recomposition::AwaitingScreenAssets {
+                                generation,
+                                globals: std::sync::Arc::new(rendered_globals),
+                                screen: evaluated_screen,
+                                wait_images,
+                                wait_shaders,
+                            },
+                        );
                         continue;
+                    }
+                    RecomposeReadiness::Settled {
+                        errors,
+                        failed_images,
+                        failed_shaders,
+                    } => {
+                        for error in &errors {
+                            crate::script::emit_ui_diagnostic(
+                                "UI recomposition asset failed",
+                                Some(&composition.renderer.path),
+                                error,
+                            );
+                        }
+                        settled_failed_images = failed_images;
+                        settled_failed_shaders = failed_shaders;
+                        _preflight_keepalive = Some((wait_images, wait_shaders));
                     }
                 }
             }
+            composition.rendered = rendered_globals;
+            evaluated_screen
         };
         composition.renderer = screen.composition.take().expect("rendered screen carries its composition");
         if retained { commands.entity(root).try_remove::<RetainedProjection>(); }
         redraw.request();
+        // Clear any previous subtree's shader dependencies before materializing
+        // the replacement tree so obsolete or failed shaders never accumulate.
+        commands
+            .entity(root)
+            .try_remove::<crate::render::ui_quad::UiShaderAssets>();
         let mut handles = Vec::new();
         let next = build_screen_ui_children(
             &mut commands,
             root,
-            &assets,
-            preview_cache.as_deref_mut(),
+            &recompose_assets.server,
+            recompose_assets.preview_cache.as_deref_mut(),
             &fonts,
             &style,
             &screen,
             &mut handles,
         );
+        let mut clock_handles: Vec<Handle<Image>> = Vec::with_capacity(handles.len());
+        for handle in &handles {
+            if !settled_failed_images.contains(&handle.id())
+                && !recompose_assets.is_terminal_failed_image(handle)
+                && !clock_handles.iter().any(|h| h.id() == handle.id())
+            {
+                clock_handles.push(handle.clone());
+            }
+        }
+        let server_for_shaders = recompose_assets.server.clone();
+        commands.queue(move |world: &mut World| {
+            // Drop terminally failed shaders (captured by preflight, or no usable
+            // asset AND a failed load) so they never freeze `UiClock`.
+            let failed: Vec<AssetId<Shader>> = world
+                .get::<crate::render::ui_quad::UiShaderAssets>(root)
+                .map(|deps| {
+                    let shaders = world.get_resource::<Assets<Shader>>();
+                    deps.0
+                        .iter()
+                        .filter(|h| {
+                            let usable = shaders.is_some_and(|s| s.contains(*h));
+                            !usable
+                                && (settled_failed_shaders.contains(&h.id())
+                                    || matches!(
+                                        server_for_shaders.get_load_state(h.id()),
+                                        Some(bevy::asset::LoadState::Failed(_))
+                                    ))
+                        })
+                        .map(Handle::id)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if failed.is_empty() {
+                return;
+            }
+            let mut remove_empty = false;
+            if let Ok(mut root_ent) = world.get_entity_mut(root)
+                && let Some(mut deps) =
+                    root_ent.get_mut::<crate::render::ui_quad::UiShaderAssets>()
+            {
+                deps.0.retain(|h| !failed.contains(&h.id()));
+                remove_empty = deps.0.is_empty();
+            }
+            if remove_empty && let Ok(mut root_ent) = world.get_entity_mut(root) {
+                root_ent.remove::<crate::render::ui_quad::UiShaderAssets>();
+            }
+        });
+        if let Some(mut session) = session_images {
+            session.retain(&clock_handles);
+        } else if !clock_handles.is_empty() {
+            commands
+                .entity(root)
+                .try_insert(ScreenSessionImages::from_handles(&clock_handles));
+        }
+        drop(_preflight_keepalive);
         let next_scroll_roots = next.clone();
         commands.queue(move |world: &mut World| {
             preserve_scroll_positions(world, root, &next_scroll_roots);
@@ -1015,7 +1437,7 @@ pub(crate) fn recompose_screen_ui(
                     super::ui_visuals::ScreenFade::new(screen.content_fade_duration),
                     super::ui_visuals::ContentTransition {
                         previous: previous.clone(),
-                        images: handles.clone(),
+                        images: clock_handles.clone(),
                     },
                 ))
                 .id();
@@ -1087,7 +1509,7 @@ pub(crate) fn recompose_screen_ui(
         }
         commands
             .entity(root)
-            .try_insert(crate::render::ui_quad::UiImageAssets(handles.clone()));
+            .try_insert(crate::render::ui_quad::UiImageAssets(clock_handles.clone()));
         if let Some(callback) = &screen.on_advance {
             commands
                 .entity(root)
@@ -1111,7 +1533,7 @@ pub(crate) fn recompose_screen_ui(
         if let Some(callback) = &screen.on_update {
             commands.entity(root).try_insert((
                 super::ui_timers::UiUpdate(callback.clone()),
-                crate::render::ui_quad::UiImageAssets(handles.clone()),
+                crate::render::ui_quad::UiImageAssets(clock_handles),
             ));
         } else {
             commands.entity(root).try_remove::<super::ui_timers::UiUpdate>();
@@ -1376,6 +1798,11 @@ pub(super) fn spawn_screen_ui_with_cache(
     );
     commands.entity(root).add_children(&children);
 
+    if !image_handles.is_empty() {
+        commands
+            .entity(root)
+            .insert(ScreenSessionImages::from_handles(&image_handles));
+    }
     if !screen.timers.is_empty() || screen.on_update.is_some() {
         commands
             .entity(root)

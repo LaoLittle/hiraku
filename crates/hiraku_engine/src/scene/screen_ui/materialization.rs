@@ -1878,7 +1878,9 @@ pub(crate) fn spawn_screen_node_in_context(
                             if let Some(mut deps) =
                                 root.get_mut::<crate::render::ui_quad::UiShaderAssets>()
                             {
-                                deps.0.push(dependency);
+                                if !deps.0.iter().any(|h| h.id() == dependency.id()) {
+                                    deps.0.push(dependency);
+                                }
                             } else {
                                 root.insert(crate::render::ui_quad::UiShaderAssets(vec![
                                     dependency,
@@ -2480,6 +2482,189 @@ pub(crate) fn apply_live_layout_bindings_inner(
                 },
             ));
         }
+    }
+}
+
+/// Preloads and collects every blocking `Handle<Image>` and `Handle<Shader>` referenced by
+/// `screen` without spawning ECS entities, matching `build_screen_ui_children`'s exact
+/// blocking-asset policy (placeholder-backed textures remain non-blocking).
+pub(crate) fn collect_blocking_screen_assets(
+    asset_server: &AssetServer,
+    mut preview_cache: Option<&mut crate::scene::save_preview::SavePreviewCache>,
+    screen: &ScreenSpec,
+) -> (Vec<Handle<Image>>, Vec<Handle<Shader>>) {
+    let mut images = Vec::new();
+    let mut shaders = Vec::new();
+    collect_blocking_node_assets(
+        asset_server,
+        preview_cache.as_mut().map(|c| &mut **c),
+        &screen.root,
+        &mut images,
+        &mut shaders,
+    );
+    (images, shaders)
+}
+
+fn collect_blocking_node_assets(
+    asset_server: &AssetServer,
+    mut preview_cache: Option<&mut crate::scene::save_preview::SavePreviewCache>,
+    node: &ScreenNode,
+    images: &mut Vec<Handle<Image>>,
+    shaders: &mut Vec<Handle<Shader>>,
+) {
+    let mut push_image = |path: &str| {
+        images.push(crate::scene::save_preview::load_image(
+            asset_server,
+            preview_cache.as_mut().map(|c| &mut **c),
+            path,
+        ));
+    };
+    match node {
+        ScreenNode::Input(input) => {
+            if let Some((track, fill_texture, thumb)) = &input.slider_skin {
+                if let Some(track) = track {
+                    push_image(&track.path);
+                }
+                if matches!(input.kind, crate::ui::InputKind::Slider { .. })
+                    && let Some(fill) = fill_texture
+                {
+                    push_image(&fill.path);
+                }
+                push_image(&thumb.path);
+            }
+        }
+        ScreenNode::Box(ContainerNode { layout, children })
+        | ScreenNode::Row(ContainerNode { layout, children })
+        | ScreenNode::Column(ContainerNode { layout, children }) => {
+            if let Some(tex) = &layout.background_texture {
+                push_image(&tex.path);
+            }
+            drop(push_image);
+            for child in children {
+                collect_blocking_node_assets(
+                    asset_server,
+                    preview_cache.as_mut().map(|c| &mut **c),
+                    child,
+                    images,
+                    shaders,
+                );
+            }
+        }
+        ScreenNode::Grid(GridNode {
+            layout, children, ..
+        }) => {
+            if let Some(tex) = &layout.background_texture {
+                push_image(&tex.path);
+            }
+            drop(push_image);
+            for child in children {
+                collect_blocking_node_assets(
+                    asset_server,
+                    preview_cache.as_mut().map(|c| &mut **c),
+                    child,
+                    images,
+                    shaders,
+                );
+            }
+        }
+        ScreenNode::Scrollable(scrollable) => {
+            if let Some(tex) = &scrollable.layout.background_texture {
+                push_image(&tex.path);
+            }
+            drop(push_image);
+            for child in &scrollable.children {
+                collect_blocking_node_assets(
+                    asset_server,
+                    preview_cache.as_mut().map(|c| &mut **c),
+                    child,
+                    images,
+                    shaders,
+                );
+            }
+        }
+        ScreenNode::Text(TextNode { layout, .. }) => {
+            if let Some(underline) = &layout.text_underline {
+                push_image(&underline.texture.path);
+            }
+        }
+        ScreenNode::Button(button) => {
+            if let Some(tex) = &button.background_texture {
+                push_image(&tex.path);
+            } else if let Some(tex) = &button.layout.background_texture {
+                push_image(&tex.path);
+            }
+            if let Some(tex) = &button.hovered_background_texture {
+                push_image(&tex.path);
+            }
+            drop(push_image);
+            for child in &button.children {
+                collect_blocking_node_assets(
+                    asset_server,
+                    preview_cache.as_mut().map(|c| &mut **c),
+                    child,
+                    images,
+                    shaders,
+                );
+            }
+            for content in [&button.hovered_content, &button.pressed_content]
+                .into_iter()
+                .flatten()
+            {
+                collect_blocking_node_assets(
+                    asset_server,
+                    preview_cache.as_mut().map(|c| &mut **c),
+                    content,
+                    images,
+                    shaders,
+                );
+            }
+        }
+        ScreenNode::Image(crate::scene::ScreenImageNode {
+            texture,
+            placeholder,
+            layout,
+        }) => {
+            if placeholder.is_none() {
+                push_image(&texture.path);
+                if let Some(shader) = &layout.shader {
+                    shaders.push(asset_server.load(shader.path.clone()));
+                    for path in &shader.textures {
+                        push_image(path);
+                    }
+                }
+            }
+        }
+        ScreenNode::ImageButton(button) => {
+            let slot_has_placeholder = |idx: usize| {
+                button
+                    .placeholders
+                    .as_ref()
+                    .and_then(|states| states[idx].as_ref())
+                    .is_some()
+            };
+            if !slot_has_placeholder(0) {
+                push_image(&button.texture.path);
+            }
+            if let Some(hovered) = &button.hovered_texture
+                && !slot_has_placeholder(1)
+            {
+                push_image(&hovered.path);
+            }
+            if let Some(pressed) = &button.pressed_texture
+                && !slot_has_placeholder(2)
+            {
+                push_image(&pressed.path);
+            }
+        }
+        ScreenNode::Toggle(toggle) => {
+            if toggle.unchecked.placeholder.is_none() {
+                push_image(&toggle.unchecked.texture.path);
+            }
+            if toggle.checked.placeholder.is_none() {
+                push_image(&toggle.checked.texture.path);
+            }
+        }
+        ScreenNode::Bar(_) | ScreenNode::Spacer(_) => {}
     }
 }
 

@@ -1007,10 +1007,7 @@ fn modal_close_retains_handoff_until_replacement_show_screen_without_blank_frame
         &UiStyle::default(),
         &mut screen_state,
         &mut overlay_state,
-        &crate::HirakuCanvas {
-            image: Handle::default(),
-            size: UVec2::ONE,
-        },
+        &crate::HirakuCanvas::new(Handle::default(), UVec2::ONE),
         &mut preview,
         None,
         &mut scene,
@@ -2206,10 +2203,10 @@ fn consecutive_ui_opens_separated_by_async_native_io_retain_handoff_until_replac
         .init_asset::<crate::render::character_part::MultiplyMaterial>()
         .init_asset::<crate::render::world_sprite::WorldSpriteMaterial>()
         .insert_resource(VfsResource(Arc::new(vfs)))
-        .insert_resource(crate::HirakuCanvas {
-            image: Handle::default(),
-            size: UVec2::new(1280, 720),
-        })
+        .insert_resource(crate::HirakuCanvas::new(
+            Handle::default(),
+            UVec2::new(1280, 720),
+        ))
         .insert_resource(UiFonts {
             regular: Handle::default(),
             _fonts: vec![],
@@ -3069,4 +3066,928 @@ fn same_frame_despawn_of_keyframe_and_widget_targets_does_not_panic() {
     app.world_mut().entity_mut(keyframe_entity).despawn();
     app.update();
     assert!(app.world().get_entity(keyframe_entity).is_err());
+}
+
+fn gated_two_tab_texture_catalog(archive_name: &str) -> TextureCatalog {
+    use hiraku_hdp::{Archive, PackOptions, PackageBuilder};
+    use std::{path::PathBuf, sync::Arc};
+
+    let mut package = PackageBuilder::new();
+    package
+        .add_file("settings.hson", br#".{ texturesDir: "textures" }"#)
+        .expect("settings fixture");
+    package
+        .add_file(
+            "textures/sys_base.texture.hson",
+            br#".{ name: "ui/sys_base", image: "sys_base.png", regions: .{} }"#,
+        )
+        .expect("sys_base descriptor");
+    package
+        .add_file(
+            "textures/load_base.texture.hson",
+            br#".{ name: "ui/load_base", image: "load_base.png", regions: .{} }"#,
+        )
+        .expect("load_base descriptor");
+    let bytes = package
+        .build(PackOptions::default())
+        .expect("fixture package");
+    let archive =
+        Archive::from_bytes(Arc::<[u8]>::from(bytes.volumes[0].clone())).expect("fixture archive");
+    let store = crate::vfs::HdpArchiveStore::default();
+    store
+        .publish(Arc::new(archive), PathBuf::from(archive_name))
+        .expect("publish fixture");
+    let vfs = crate::vfs::HdpVfs::new_with_config_and_store(
+        "unused",
+        format!("hdp://{archive_name}/settings.hson"),
+        "startup.hks",
+        store,
+    );
+    crate::texture::load_texture_catalog(&vfs).expect("load texture catalog")
+}
+
+#[test]
+fn ui_set_state_tab_switch_holds_previous_image_until_new_texture_is_uploaded_and_retains_session_handles()
+{
+    use bevy::asset::io::{
+        AssetReader, AssetReaderError, AssetSourceBuilder, AssetSourceId, PathStream, Reader,
+        VecReader,
+    };
+    use std::path::Path;
+
+    struct HoldableHdpReader {
+        hold_rx: std::sync::Arc<
+            std::sync::Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
+        >,
+    }
+    impl AssetReader for HoldableHdpReader {
+        async fn read<'a>(&'a self, path: &'a Path) -> Result<impl Reader + 'a, AssetReaderError> {
+            if path.to_string_lossy().contains("load_base.png") {
+                let gate = self.hold_rx.lock().unwrap().take();
+                if let Some((started_tx, rx)) = gate {
+                    let _ = started_tx.send(());
+                    let _ = rx.recv();
+                }
+            }
+            Ok(VecReader::new(Vec::new()))
+        }
+        async fn read_meta<'a>(
+            &'a self,
+            path: &'a Path,
+        ) -> Result<impl Reader + 'a, AssetReaderError> {
+            Err::<VecReader, _>(AssetReaderError::NotFound(path.to_path_buf()))
+        }
+        async fn read_directory<'a>(
+            &'a self,
+            path: &'a Path,
+        ) -> Result<Box<PathStream>, AssetReaderError> {
+            Err(AssetReaderError::NotFound(path.to_path_buf()))
+        }
+        async fn is_directory<'a>(&'a self, _path: &'a Path) -> Result<bool, AssetReaderError> {
+            Ok(false)
+        }
+    }
+
+    #[derive(Default, bevy::reflect::TypePath)]
+    struct DummyPngLoader;
+    impl bevy::asset::AssetLoader for DummyPngLoader {
+        type Asset = Image;
+        type Settings = ();
+        type Error = std::io::Error;
+        async fn load(
+            &self,
+            reader: &mut dyn Reader,
+            _settings: &(),
+            _load_context: &mut bevy::asset::LoadContext<'_>,
+        ) -> Result<Image, Self::Error> {
+            let mut bytes = Vec::new();
+            reader.read_to_end(&mut bytes).await?;
+            Ok(Image::default())
+        }
+        fn extensions(&self) -> &[&str] {
+            &["png"]
+        }
+    }
+
+    let archive_name = "tab_switch_hold_test.hdp";
+    let catalog = gated_two_tab_texture_catalog(archive_name);
+    let screen = evaluate_ui_component_named_with_args(
+        "memory://system_menu.hks",
+        r#"
+        let activeTab: Int = ui.state("menu_tab", 2)
+        box {
+            if activeTab == 2 {
+                image("ui/sys_base").fill()
+                button { text("to_load") }.onClick { ui.setState("menu_tab", 1) }
+            } else {
+                image("ui/load_base").fill()
+                button { text("to_sys") }.onClick { ui.setState("menu_tab", 2) }
+            }
+        }
+        "#,
+        UiContext::default(),
+        &catalog,
+        &TermCatalog::default(),
+        &[StoredValue::Map(BTreeMap::new())],
+    )
+    .expect("tab switch screen compiles");
+
+    let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let hold_rx = std::sync::Arc::new(std::sync::Mutex::new(Some((started_tx, release_rx))));
+    let (uploads, upload_tx) = deferred_image::UploadedImages::channel();
+    let mut app = App::new();
+    let reader_hold = hold_rx.clone();
+    app.register_asset_source(
+        AssetSourceId::Name(crate::vfs::HDP_SOURCE_ID.into()),
+        AssetSourceBuilder::new(move || {
+            Box::new(HoldableHdpReader {
+                hold_rx: reader_hold.clone(),
+            })
+        }),
+    );
+    app.add_plugins((MinimalPlugins, bevy::asset::AssetPlugin::default()))
+        .init_asset::<Image>()
+        .register_asset_loader(DummyPngLoader)
+        .init_asset::<Shader>()
+        .insert_resource(uploads)
+        .insert_resource(catalog)
+        .init_resource::<TermCatalog>()
+        .init_resource::<UiStyle>()
+        .init_resource::<UiModels>()
+        .init_resource::<crate::input::HirakuTextFocus>()
+        .insert_resource(UiFonts {
+            regular: Handle::default(),
+            _fonts: vec![],
+        })
+        .add_message::<bevy::window::RequestRedraw>()
+        .add_systems(
+            Update,
+            (
+                deferred_image::invalidate_modified_uploads,
+                recompose_screen_ui,
+            )
+                .chain(),
+        );
+
+    let server = app.world().resource::<AssetServer>().clone();
+    let sys_path = format!("hdp://{archive_name}/textures/sys_base.png");
+    let load_path = format!("hdp://{archive_name}/textures/load_base.png");
+    let sys_handle: Handle<Image> = server.load(&sys_path);
+    let sys_id = sys_handle.id();
+
+    // Pre-populate `sys_base` as CPU-decoded + GPU-uploaded (just like `PendingScreenRoot` does on `ui.open`).
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !app.world().resource::<Assets<Image>>().contains(sys_id) {
+        assert!(std::time::Instant::now() < deadline, "sys_base initial load timed out");
+        std::thread::sleep(Duration::from_millis(2));
+        app.update();
+    }
+    upload_tx.send((sys_id, 1)).unwrap();
+
+    let fonts = app.world().resource::<UiFonts>().clone();
+    let style = app.world().resource::<UiStyle>().clone();
+    let spawned = spawn_screen_ui(
+        &mut app.world_mut().commands(),
+        &server,
+        &fonts,
+        &style,
+        &screen,
+        true,
+    );
+    app.world_mut().flush();
+    let root = spawned.root;
+    // Drop ALL external handles to `sys_base` so ONLY the live UI tree + `ScreenSessionImages` hold `sys_base`!
+    drop(sys_handle);
+    drop(spawned.image_handles);
+
+    let mounted_images = |app: &mut App| -> Vec<AssetId<Image>> {
+        let mut q = app.world_mut().query::<&ImageNode>();
+        q.iter(app.world()).map(|img| img.image.id()).collect()
+    };
+    assert_eq!(mounted_images(&mut app), vec![sys_id]);
+
+    // Simulate `ui.setState("menu_tab", 1)` (switching `SYSTEM -> LOAD`) while `load_base` is blocked in `HoldableHdpReader`!
+    app.world_mut()
+        .get_mut::<crate::scene::widgets::UiLocalState>(root)
+        .expect("local state")
+        .0
+        .insert("__ui_state.menu_tab".into(), hiraku_script::Value::Int(1));
+
+    // Frame 1 & Frame 2: `load_base` is stuck in async AssetReader::read (neither CPU-decoded nor GPU-uploaded).
+    // `sys_base` MUST remain mounted and visible (zero blank frames!).
+    app.update();
+    started_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("async load_base read started");
+    let load_id = server
+        .get_handle::<Image>(&load_path)
+        .expect("in-flight load_base handle")
+        .id();
+    app.update();
+    assert_eq!(
+        mounted_images(&mut app),
+        vec![sys_id],
+        "old tab image must remain visible while new tab texture is decoding"
+    );
+    assert!(
+        app.world().get::<RetainedProjection>(root).is_some(),
+        "root must mark RetainedProjection while awaiting new tab textures"
+    );
+
+    // Release `HoldableHdpReader` so `DummyPngLoader` finishes CPU decode into `Assets<Image>`,
+    // while GPU upload receipt (`UploadedImages`) has NOT arrived yet!
+    release_tx.send(()).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !app.world().resource::<Assets<Image>>().contains(load_id) {
+        assert!(std::time::Instant::now() < deadline, "load_base CPU decode timed out");
+        std::thread::sleep(Duration::from_millis(2));
+        app.update();
+    }
+    app.update();
+    assert_eq!(
+        mounted_images(&mut app),
+        vec![sys_id],
+        "old tab image must remain visible until GPU upload receipt arrives"
+    );
+
+    // Now `RenderApp` publishes GPU upload receipt for `load_base` -> atomic swap on this exact frame!
+    upload_tx.send((load_id, 2)).unwrap();
+    app.update();
+    assert_eq!(
+        mounted_images(&mut app),
+        vec![load_id],
+        "new tab image must mount atomically once GPU upload receipt is drained"
+    );
+    assert!(app.world().get::<RetainedProjection>(root).is_none());
+
+    // `ScreenSessionImages` on `root` MUST retain `sys_base` so Bevy does NOT evict `sys_base` or invalidate its GPU upload!
+    let session = app
+        .world()
+        .get::<ScreenSessionImages>(root)
+        .expect("ScreenSessionImages on root");
+    assert!(session.contains(sys_id));
+    assert!(session.contains(load_id));
+    assert!(
+        app.world().resource::<Assets<Image>>().contains(sys_id),
+        "visited tab texture must remain resident during screen session"
+    );
+    assert!(
+        app.world()
+            .resource::<deferred_image::UploadedImages>()
+            .is_uploaded(sys_id),
+        "visited tab GPU upload receipt must not be invalidated by AssetEvent::Unused"
+    );
+
+    // Switching back `LOAD -> SYSTEM` (`ui.setState("menu_tab", 2)`) swaps synchronously on the VERY FIRST frame!
+    app.world_mut()
+        .get_mut::<crate::scene::widgets::UiLocalState>(root)
+        .expect("local state")
+        .0
+        .insert("__ui_state.menu_tab".into(), hiraku_script::Value::Int(2));
+    app.update();
+    assert_eq!(
+        mounted_images(&mut app),
+        vec![sys_id],
+        "revisiting an already-loaded tab must swap immediately on the same frame with zero blank frames"
+    );
+
+    // Despawning the modal root releases `ScreenSessionImages` so textures are cleanly freed!
+    app.world_mut().despawn(root);
+    app.update();
+    assert!(
+        !app.world().resource::<Assets<Image>>().contains(load_id),
+        "closing the screen root must release retained session image handles"
+    );
+}
+
+#[test]
+fn ui_set_state_missing_texture_fails_through_without_deadlocking_or_spinning_redraws() {
+    let archive_name = "tab_switch_missing_tex.hdp";
+    let catalog = gated_two_tab_texture_catalog(archive_name);
+    let screen = evaluate_ui_component_named_with_args(
+        "memory://missing_tab.hks",
+        r#"
+        let activeTab: Int = ui.state("menu_tab", 2)
+        box {
+            if activeTab == 2 {
+                image("ui/sys_base").fill()
+            } else {
+                image("ui/load_base").fill()
+            }
+        }
+        "#,
+        UiContext::default(),
+        &catalog,
+        &TermCatalog::default(),
+        &[StoredValue::Map(BTreeMap::new())],
+    )
+    .expect("missing tab screen compiles");
+
+    // Note: `load_base.png` is NOT present in the HDP archive, so `hdp_asset_source_builder` will fail it with NotFound!
+    let store = {
+        use hiraku_hdp::{Archive, PackOptions, PackageBuilder};
+        use std::{path::PathBuf, sync::Arc};
+        let mut package = PackageBuilder::new();
+        package
+            .add_file("settings.hson", br#".{ texturesDir: "textures" }"#)
+            .unwrap();
+        let bytes = package.build(PackOptions::default()).unwrap();
+        let archive = Archive::from_bytes(Arc::<[u8]>::from(bytes.volumes[0].clone())).unwrap();
+        let store = crate::vfs::HdpArchiveStore::default();
+        store
+            .publish(Arc::new(archive), PathBuf::from(archive_name))
+            .unwrap();
+        store
+    };
+
+    let mut app = App::new();
+    app.register_asset_source(
+        bevy::asset::io::AssetSourceId::Name(crate::vfs::HDP_SOURCE_ID.into()),
+        crate::vfs::hdp_asset_source_builder("unused", store),
+    );
+    app.add_plugins((MinimalPlugins, bevy::asset::AssetPlugin::default()))
+        .init_asset::<Image>()
+        .init_asset::<Shader>()
+        .insert_resource(catalog)
+        .init_resource::<TermCatalog>()
+        .init_resource::<UiStyle>()
+        .init_resource::<UiModels>()
+        .init_resource::<crate::input::HirakuTextFocus>()
+        .insert_resource(UiFonts {
+            regular: Handle::default(),
+            _fonts: vec![],
+        })
+        .add_message::<bevy::window::RequestRedraw>()
+        .add_systems(Update, recompose_screen_ui);
+
+    let server = app.world().resource::<AssetServer>().clone();
+    let sys_handle: Handle<Image> =
+        server.load(format!("hdp://{archive_name}/textures/sys_base.png"));
+    let load_handle: Handle<Image> =
+        server.load(format!("hdp://{archive_name}/textures/load_base.png"));
+    let sys_id = sys_handle.id();
+    let load_id = load_handle.id();
+    app.world_mut()
+        .resource_mut::<Assets<Image>>()
+        .insert(sys_id, Image::default())
+        .unwrap();
+
+    let fonts = app.world().resource::<UiFonts>().clone();
+    let style = app.world().resource::<UiStyle>().clone();
+    let spawned = spawn_screen_ui(
+        &mut app.world_mut().commands(),
+        &server,
+        &fonts,
+        &style,
+        &screen,
+        true,
+    );
+    app.world_mut().flush();
+    let root = spawned.root;
+
+    app.world_mut()
+        .get_mut::<crate::scene::widgets::UiLocalState>(root)
+        .unwrap()
+        .0
+        .insert("__ui_state.menu_tab".into(), hiraku_script::Value::Int(1));
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let mut q = app.world_mut().query::<&ImageNode>();
+        let ids: Vec<_> = q.iter(app.world()).map(|img| img.image.id()).collect();
+        if ids == vec![load_id] {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "missing texture in reactive ui.setState must fail through cleanly instead of hanging"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+        app.update();
+    }
+    assert!(app.world().get::<RetainedProjection>(root).is_none());
+
+    // Subsequent idle frames must NOT spin RequestRedraw!
+    let mut cursor = bevy::ecs::message::MessageCursor::<bevy::window::RequestRedraw>::default();
+    let _ = cursor
+        .read(app.world().resource::<Messages<bevy::window::RequestRedraw>>())
+        .count();
+    app.update();
+    assert_eq!(
+        cursor
+            .read(app.world().resource::<Messages<bevy::window::RequestRedraw>>())
+            .count(),
+        0,
+        "settled failed recomposition must not spin RequestRedraw"
+    );
+    drop((sys_handle, load_handle));
+}
+
+#[test]
+fn ui_set_state_mixed_failed_and_pending_textures_waits_for_pending_and_keeps_timers_and_on_update_alive() {
+    use hiraku_hdp::{Archive, PackOptions, PackageBuilder};
+    use std::{path::PathBuf, sync::Arc};
+
+    let archive_name = "tab_switch_mixed_fail_timer.hdp";
+    // Build catalog with `ui/sys_base`, `ui/load_base`, and `ui/still_loading`.
+    let catalog = {
+        let mut package = PackageBuilder::new();
+        package
+            .add_file("settings.hson", br#".{ texturesDir: "textures" }"#)
+            .unwrap();
+        package
+            .add_file(
+                "textures/sys_base.texture.hson",
+                br#".{ name: "ui/sys_base", image: "sys_base.png", regions: .{} }"#,
+            )
+            .unwrap();
+        package
+            .add_file(
+                "textures/load_base.texture.hson",
+                br#".{ name: "ui/load_base", image: "load_base.png", regions: .{} }"#,
+            )
+            .unwrap();
+        package
+            .add_file(
+                "textures/still_loading.texture.hson",
+                br#".{ name: "ui/still_loading", image: "still_loading.png", regions: .{} }"#,
+            )
+            .unwrap();
+        let bytes = package.build(PackOptions::default()).unwrap();
+        let archive = Archive::from_bytes(Arc::<[u8]>::from(bytes.volumes[0].clone())).unwrap();
+        let store = crate::vfs::HdpArchiveStore::default();
+        store
+            .publish(Arc::new(archive), PathBuf::from(archive_name))
+            .unwrap();
+        let vfs = crate::vfs::HdpVfs::new_with_config_and_store(
+            "unused",
+            format!("hdp://{archive_name}/settings.hson"),
+            "startup.hks",
+            store,
+        );
+        crate::texture::load_texture_catalog(&vfs).expect("load texture catalog")
+    };
+
+    let screen = evaluate_ui_component_named_with_args(
+        "memory://mixed_fail_timer.hks",
+        r#"
+        let activeTab: Int = ui.state("menu_tab", 2)
+        box {
+            if activeTab == 2 {
+                image("ui/sys_base").fill()
+            } else {
+                image("ui/load_base").fill()
+                image("ui/still_loading").fill()
+            }
+        }
+        .after { }.time(40ms)
+        .onUpdate { dt: Duration -> }
+        "#,
+        UiContext::default(),
+        &catalog,
+        &TermCatalog::default(),
+        &[StoredValue::Map(BTreeMap::new())],
+    )
+    .expect("mixed fail + timer screen compiles");
+
+    // `load_base.png` is missing in the runtime HDP archive (fails immediately with NotFound),
+    // while `still_loading.png` is pre-inserted into CPU `Assets<Image>` and gated on `UploadedImages`!
+    let store = {
+        let mut package = PackageBuilder::new();
+        package
+            .add_file("settings.hson", br#".{ texturesDir: "textures" }"#)
+            .unwrap();
+        let bytes = package.build(PackOptions::default()).unwrap();
+        let archive = Archive::from_bytes(Arc::<[u8]>::from(bytes.volumes[0].clone())).unwrap();
+        let store = crate::vfs::HdpArchiveStore::default();
+        store
+            .publish(Arc::new(archive), PathBuf::from(archive_name))
+            .unwrap();
+        store
+    };
+
+    let (uploads, upload_tx) = deferred_image::UploadedImages::channel();
+    let mut app = App::new();
+    app.register_asset_source(
+        bevy::asset::io::AssetSourceId::Name(crate::vfs::HDP_SOURCE_ID.into()),
+        crate::vfs::hdp_asset_source_builder("unused", store),
+    );
+    app.add_plugins((MinimalPlugins, bevy::asset::AssetPlugin::default()))
+        .insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+            Duration::ZERO,
+        ))
+        .init_asset::<Image>()
+        .init_asset::<Shader>()
+        .insert_resource(uploads)
+        .insert_resource(catalog)
+        .init_resource::<TermCatalog>()
+        .init_resource::<UiStyle>()
+        .init_resource::<UiModels>()
+        .init_resource::<ScreenUiState>()
+        .init_resource::<OverlayUiState>()
+        .init_resource::<crate::input::HirakuTextFocus>()
+        .insert_resource(UiFonts {
+            regular: Handle::default(),
+            _fonts: vec![],
+        })
+        .add_message::<bevy::window::RequestRedraw>()
+        .add_message::<crate::scene::widgets::UiCallbackRequest>()
+        .add_systems(
+            Update,
+            (
+                recompose_screen_ui,
+                crate::scene::ui_timers::tick,
+                crate::scene::ui_timers::update,
+            )
+                .chain(),
+        );
+
+    let server = app.world().resource::<AssetServer>().clone();
+    let sys_handle: Handle<Image> =
+        server.load(format!("hdp://{archive_name}/textures/sys_base.png"));
+    let fail_handle: Handle<Image> =
+        server.load(format!("hdp://{archive_name}/textures/load_base.png"));
+    let pending_handle: Handle<Image> =
+        server.load(format!("hdp://{archive_name}/textures/still_loading.png"));
+    let sys_id = sys_handle.id();
+    let fail_id = fail_handle.id();
+    let pending_id = pending_handle.id();
+    {
+        let mut imgs = app.world_mut().resource_mut::<Assets<Image>>();
+        imgs.insert(sys_id, Image::default()).unwrap();
+        imgs.insert(pending_id, Image::default()).unwrap();
+    }
+    upload_tx.send((sys_id, 1)).unwrap();
+
+    let fonts = app.world().resource::<UiFonts>().clone();
+    let style = app.world().resource::<UiStyle>().clone();
+    let spawned = spawn_screen_ui(
+        &mut app.world_mut().commands(),
+        &server,
+        &fonts,
+        &style,
+        &screen,
+        true,
+    );
+    app.world_mut().flush();
+    let root = spawned.root;
+    app.world_mut().resource_mut::<ScreenUiState>().active_root = Some(root);
+
+    // Switch to Tab 1 (`load_base` fails, `still_loading` is still awaiting GPU upload).
+    app.world_mut()
+        .get_mut::<crate::scene::widgets::UiLocalState>(root)
+        .unwrap()
+        .0
+        .insert("__ui_state.menu_tab".into(), hiraku_script::Value::Int(1));
+
+    // Wait until `fail_handle` reaches LoadState::Failed while `pending_id` is still un-uploaded.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !matches!(
+        app.world().resource::<AssetServer>().get_load_state(fail_id),
+        Some(bevy::asset::LoadState::Failed(_))
+    ) {
+        assert!(std::time::Instant::now() < deadline, "expected load_base failure");
+        std::thread::sleep(Duration::from_millis(5));
+        app.update();
+    }
+
+    // Even after `load_base` has failed, recomposition MUST still keep Tab 2 mounted while
+    // `still_loading` has not finished its GPU upload!
+    app.update();
+    let mounted_before: Vec<_> = app
+        .world_mut()
+        .query::<&ImageNode>()
+        .iter(app.world())
+        .map(|img| img.image.id())
+        .collect();
+    assert_eq!(
+        mounted_before,
+        vec![sys_id],
+        "failed sibling asset must not short-circuit readiness wait for still-pending sibling"
+    );
+
+    // Now finish GPU upload for `still_loading` and mount Tab 1 on a zero-delta frame, so the
+    // 40ms `.after` timer has provably not advanced before the failed tree is mounted.
+    upload_tx.send((pending_id, 2)).unwrap();
+    app.update();
+
+    let mut cb_cursor =
+        bevy::ecs::message::MessageCursor::<crate::scene::widgets::UiCallbackRequest>::default();
+    let _ = cb_cursor
+        .read(app.world().resource::<Messages<crate::scene::widgets::UiCallbackRequest>>())
+        .count();
+
+    // Three 25ms updates (= 75ms >= 40ms timer) after mounting must fire `onUpdate` (1 Duration
+    // arg) every frame and the one-shot `.after` timer (0 args) exactly once, proving the failed
+    // asset does NOT freeze `UiClock`.
+    app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+        Duration::from_millis(25),
+    ));
+    app.update();
+    app.update();
+    app.update();
+
+    let mut mounted_after: Vec<_> = app
+        .world_mut()
+        .query::<&ImageNode>()
+        .iter(app.world())
+        .map(|img| img.image.id())
+        .collect();
+    mounted_after.sort();
+    let mut expected_after = vec![fail_id, pending_id];
+    expected_after.sort();
+    assert_eq!(mounted_after, expected_after);
+
+    let fired: Vec<_> = cb_cursor
+        .read(app.world().resource::<Messages<crate::scene::widgets::UiCallbackRequest>>())
+        .map(|req| req.arguments.len())
+        .collect();
+    // `ui_timers::update` only emits `onUpdate` when `UiClock::delta(root)` is non-zero, so
+    // callbacks on every post-mount frame prove the failed texture does not freeze the
+    // clock shared by `.after` timers and `onUpdate`.
+    assert!(
+        fired.iter().filter(|&&n| n == 1).count() >= 2,
+        "UiClock must keep advancing (onUpdate every frame) after a reactive texture fails: callbacks={fired:?}"
+    );
+    assert_eq!(
+        fired.iter().filter(|&&n| n == 0).count(),
+        1,
+        "one-shot `.after` timer must fire exactly once after a reactive texture fails: callbacks={fired:?}"
+    );
+    drop((sys_handle, fail_handle, pending_handle));
+}
+
+#[test]
+fn ui_set_state_preserves_weak_cached_save_thumbnail_handle_across_preflight_and_mount() {
+    let archive_name = "tab_switch_save_thumb.hdp";
+    let catalog = gated_two_tab_texture_catalog(archive_name);
+    let screen = evaluate_ui_component_named_with_args(
+        "memory://save_thumb_tab.hks",
+        r#"
+        let activeTab: Int = ui.state("menu_tab", 2)
+        box {
+            if activeTab == 2 {
+                image("ui/sys_base").fill()
+            } else {
+                image("save-thumbnail://p1_7_slot").fill()
+            }
+        }
+        "#,
+        UiContext::default(),
+        &catalog,
+        &TermCatalog::default(),
+        &[StoredValue::Map(BTreeMap::new())],
+    )
+    .expect("save thumbnail tab screen compiles");
+
+    let (uploads, upload_tx) = deferred_image::UploadedImages::channel();
+    let mut app = App::new();
+    app.add_plugins((MinimalPlugins, bevy::asset::AssetPlugin::default()))
+        .init_asset::<Image>()
+        .init_asset::<Shader>()
+        .insert_resource(uploads)
+        .insert_resource(catalog)
+        .init_resource::<TermCatalog>()
+        .init_resource::<UiStyle>()
+        .init_resource::<UiModels>()
+        .init_resource::<crate::scene::save_preview::SavePreviewCache>()
+        .init_resource::<crate::input::HirakuTextFocus>()
+        .insert_resource(UiFonts {
+            regular: Handle::default(),
+            _fonts: vec![],
+        })
+        .add_message::<bevy::window::RequestRedraw>()
+        .add_systems(Update, recompose_screen_ui);
+
+    let server = app.world().resource::<AssetServer>().clone();
+    let sys_handle: Handle<Image> =
+        server.load(format!("hdp://{archive_name}/textures/sys_base.png"));
+    let sys_id = sys_handle.id();
+    app.world_mut()
+        .resource_mut::<Assets<Image>>()
+        .insert(sys_id, Image::default())
+        .unwrap();
+    upload_tx.send((sys_id, 1)).unwrap();
+
+    let fonts = app.world().resource::<UiFonts>().clone();
+    let style = app.world().resource::<UiStyle>().clone();
+    let spawned = spawn_screen_ui(
+        &mut app.world_mut().commands(),
+        &server,
+        &fonts,
+        &style,
+        &screen,
+        true,
+    );
+    app.world_mut().flush();
+    let root = spawned.root;
+
+    // Switch to Tab 1 (`save-thumbnail://p1_7_slot`). Frame 1 creates the weak-cached thumbnail
+    // handle whose ONLY strong owner is `AwaitingScreenAssets`.
+    app.world_mut()
+        .get_mut::<crate::scene::widgets::UiLocalState>(root)
+        .unwrap()
+        .0
+        .insert("__ui_state.menu_tab".into(), hiraku_script::Value::Int(1));
+    app.update();
+
+    // Inspect the exact preflight `AssetId<Image>` by upgrading the weak cache entry and
+    // IMMEDIATELY dropping our temporary handle so `AwaitingScreenAssets` remains the sole owner.
+    let preflight_id = {
+        let mut cache = app
+            .world_mut()
+            .resource_mut::<crate::scene::save_preview::SavePreviewCache>();
+        let probe = crate::scene::save_preview::load_image(
+            &server,
+            Some(&mut cache),
+            "save-thumbnail://p1_7_slot",
+        );
+        probe.id()
+    };
+
+    // Materialize the thumbnail image in `Assets<Image>` + `UploadedImages` for `preflight_id`,
+    // then run `recompose_screen_ui` to mount Tab 1.
+    app.world_mut()
+        .resource_mut::<Assets<Image>>()
+        .insert(preflight_id, Image::default())
+        .unwrap();
+    upload_tx.send((preflight_id, 2)).unwrap();
+    app.update();
+
+    let mounted_ids: Vec<_> = app
+        .world_mut()
+        .query::<&ImageNode>()
+        .iter(app.world())
+        .map(|img| img.image.id())
+        .collect();
+    assert_eq!(
+        mounted_ids,
+        vec![preflight_id],
+        "mounted save-thumbnail ImageNode must reuse the exact preflight Handle<Image> without starting a second add_async"
+    );
+    drop(sys_handle);
+}
+
+#[test]
+fn ui_set_state_replaces_and_deduplicates_root_shader_dependencies_across_recompositions() {
+    let archive_name = "tab_switch_shaders.hdp";
+    let catalog = gated_two_tab_texture_catalog(archive_name);
+    let screen = evaluate_ui_component_named_with_args(
+        "memory://shader_tabs.hks",
+        r#"
+        let activeTab: Int = ui.state("menu_tab", 1)
+        box {
+            if activeTab == 1 {
+                image("ui/sys_base")
+                    .keyframes([.rect(0s, 0.0, 0.0, 200.0, 100.0, 1.0)])
+                    .shader("shaders/fx_a.wesl", [], [.at(0s, 0.0, 0.0, 0.0, 0.0)])
+                image("ui/sys_base")
+                    .keyframes([.rect(0s, 0.0, 0.0, 200.0, 100.0, 1.0)])
+                    .shader("shaders/fx_a.wesl", [], [.at(0s, 0.0, 0.0, 0.0, 0.0)])
+            } else {
+                image("ui/sys_base").fill()
+            }
+        }
+        "#,
+        UiContext::default(),
+        &catalog,
+        &TermCatalog::default(),
+        &[StoredValue::Map(BTreeMap::new())],
+    )
+    .expect("shader tab screen compiles");
+
+    // Serve `shaders/fx_a.wesl` from an in-memory default asset source with a trivial loader,
+    // so the shader is a genuinely loaded (usable) asset with a stable handle ID across
+    // re-requests during recomposition.
+    #[derive(Default, bevy::reflect::TypePath)]
+    struct DummyWeslLoader;
+    impl bevy::asset::AssetLoader for DummyWeslLoader {
+        type Asset = Shader;
+        type Settings = ();
+        type Error = std::io::Error;
+        async fn load(
+            &self,
+            reader: &mut dyn bevy::asset::io::Reader,
+            _settings: &(),
+            _load_context: &mut bevy::asset::LoadContext<'_>,
+        ) -> Result<Shader, Self::Error> {
+            let mut bytes = Vec::new();
+            reader.read_to_end(&mut bytes).await?;
+            Ok(Shader::from_wgsl(
+                "@compute @workgroup_size(1) fn main() {}",
+                "fx_a.wgsl",
+            ))
+        }
+        fn extensions(&self) -> &[&str] {
+            &["wesl"]
+        }
+    }
+    let mem_dir = bevy::asset::io::memory::Dir::default();
+    mem_dir.insert_asset_text(std::path::Path::new("shaders/fx_a.wesl"), "// fx_a");
+
+    let mut app = App::new();
+    app.register_asset_source(
+        bevy::asset::io::AssetSourceId::Name("memory".into()),
+        bevy::asset::io::AssetSourceBuilder::new(move || {
+            Box::new(bevy::asset::io::memory::MemoryAssetReader {
+                root: mem_dir.clone(),
+            })
+        }),
+    );
+    app.add_plugins((MinimalPlugins, bevy::asset::AssetPlugin::default()))
+        .init_asset::<Image>()
+        .init_asset::<Shader>()
+        .register_asset_loader(DummyWeslLoader)
+        .insert_resource(catalog)
+        .init_resource::<TermCatalog>()
+        .init_resource::<UiStyle>()
+        .init_resource::<UiModels>()
+        .init_resource::<crate::input::HirakuTextFocus>()
+        .insert_resource(UiFonts {
+            regular: Handle::default(),
+            _fonts: vec![],
+        })
+        .add_message::<bevy::window::RequestRedraw>()
+        .add_systems(Update, recompose_screen_ui);
+
+    let server = app.world().resource::<AssetServer>().clone();
+    let sys_handle: Handle<Image> =
+        server.load(format!("hdp://{archive_name}/textures/sys_base.png"));
+    // `shader_tabs.hks` lives at `memory://`, so its relative shader path resolves there.
+    let shader_a: Handle<Shader> = server.load("memory://shaders/fx_a.wesl");
+    app.world_mut()
+        .resource_mut::<Assets<Image>>()
+        .insert(sys_handle.id(), Image::default())
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !app.world().resource::<Assets<Shader>>().contains(shader_a.id()) {
+        assert!(std::time::Instant::now() < deadline, "fx_a.wesl load timed out");
+        std::thread::sleep(Duration::from_millis(2));
+        app.update();
+    }
+
+    let fonts = app.world().resource::<UiFonts>().clone();
+    let style = app.world().resource::<UiStyle>().clone();
+    let spawned = spawn_screen_ui(
+        &mut app.world_mut().commands(),
+        &server,
+        &fonts,
+        &style,
+        &screen,
+        true,
+    );
+    app.world_mut().flush();
+    let root = spawned.root;
+
+    // Initial Tab 1 mount deduplicates the two `fx_a.wesl` images down to 1 handle.
+    let deps_tab1 = app
+        .world()
+        .get::<crate::render::ui_quad::UiShaderAssets>(root)
+        .expect("tab 1 has UiShaderAssets");
+    assert_eq!(deps_tab1.0.len(), 1);
+    assert_eq!(deps_tab1.0[0].id(), shader_a.id());
+
+    // Switching to Tab 2 (no shaders) removes `UiShaderAssets` completely from `root`.
+    app.world_mut()
+        .get_mut::<crate::scene::widgets::UiLocalState>(root)
+        .unwrap()
+        .0
+        .insert("__ui_state.menu_tab".into(), hiraku_script::Value::Int(2));
+    app.update();
+    assert!(
+        app.world()
+            .get::<crate::render::ui_quad::UiShaderAssets>(root)
+            .is_none(),
+        "recomposition to shaderless tab must clear obsolete UiShaderAssets from root"
+    );
+
+    // Switching back to Tab 1 installs exactly 1 deduplicated shader handle (no accumulation).
+    app.world_mut()
+        .get_mut::<crate::scene::widgets::UiLocalState>(root)
+        .unwrap()
+        .0
+        .insert("__ui_state.menu_tab".into(), hiraku_script::Value::Int(1));
+    app.update();
+    // Readiness gating may hold the replacement tree for a few frames; bound the wait.
+    for _ in 0..10 {
+        if app
+            .world()
+            .get::<crate::render::ui_quad::UiShaderAssets>(root)
+            .is_some()
+        {
+            break;
+        }
+        app.update();
+    }
+    // Extra idle frames must not accumulate duplicate shader handles.
+    app.update();
+    app.update();
+    let deps_back = app
+        .world()
+        .get::<crate::render::ui_quad::UiShaderAssets>(root)
+        .expect("tab 1 restores UiShaderAssets");
+    assert_eq!(deps_back.0.len(), 1);
+    assert_eq!(deps_back.0[0].id(), shader_a.id());
+    drop((sys_handle, shader_a));
 }

@@ -130,7 +130,7 @@ pub(crate) fn tick(
     for (root, mut fade, result, overlay, content) in &mut fades {
         if settings.as_deref().is_some_and(|s| !s.screen_effects) { fade.duration = std::time::Duration::ZERO; }
         if let Some(content) = content {
-            match readiness.images_readiness(&content.images) {
+            match readiness.images_aggregate_readiness(&content.images) {
                 super::screen_ui::AssetReadiness::Pending => {
                     redraw.request();
                     continue;

@@ -183,6 +183,7 @@ pub(crate) struct UiClock<'w, 's> {
     roots: Query<'w, 's, (), With<crate::ui::ScreenUiRoot>>,
     paused: Query<'w, 's, &'static UiTimersPaused>,
     dependencies: Option<Res<'w, crate::dependencies::ScriptDependencies>>,
+    asset_server: Option<Res<'w, AssetServer>>,
     shaders: Option<Res<'w, Assets<Shader>>>,
     images: Option<Res<'w, Assets<Image>>>,
     image_dependencies: Query<'w, 's, &'static crate::render::ui_quad::UiImageAssets>,
@@ -215,20 +216,37 @@ impl UiClock<'_, '_> {
                 return std::time::Duration::ZERO;
             }
             if let Ok(deps) = self.image_dependencies.get(entity) {
-                if !self
-                    .images
-                    .as_ref()
-                    .is_some_and(|assets| deps.0.iter().all(|h| assets.contains(h)))
-                {
+                // CPU-resident images count as ready (pre-existing policy); absent images
+                // only settle on a genuine loader failure, never on a GPU-upload deadline
+                // that would otherwise start while CPU loading is still underway.
+                let image_ready_or_failed = |h: &Handle<Image>| {
+                    if self.images.as_ref().is_some_and(|assets| assets.contains(h)) {
+                        return true;
+                    }
+                    self.asset_server.as_ref().is_some_and(|server| {
+                        matches!(
+                            server.get_load_state(h.id()),
+                            Some(bevy::asset::LoadState::Failed(_))
+                        )
+                    })
+                };
+                if !deps.0.iter().all(image_ready_or_failed) {
                     return std::time::Duration::ZERO;
                 }
             }
             if let Ok(deps) = self.shader_dependencies.get(entity) {
-                if !self
-                    .shaders
-                    .as_ref()
-                    .is_some_and(|assets| deps.0.iter().all(|h| assets.contains(h)))
-                {
+                let shader_ready_or_failed = |h: &Handle<Shader>| {
+                    if self.shaders.as_ref().is_some_and(|assets| assets.contains(h)) {
+                        return true;
+                    }
+                    self.asset_server.as_ref().is_some_and(|server| {
+                        matches!(
+                            server.get_load_state(h.id()),
+                            Some(bevy::asset::LoadState::Failed(_))
+                        )
+                    })
+                };
+                if !deps.0.iter().all(shader_ready_or_failed) {
                     return std::time::Duration::ZERO;
                 }
             }
