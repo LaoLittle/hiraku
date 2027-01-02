@@ -689,6 +689,7 @@ mod tests {
                 uv_v: Vec4::Y,
                 parameters: Vec4::ZERO,
                 clock: Vec4::X,
+                pointer: Vec4::new(0.3, 0.7, 1.0, 1.0),
                 custom_uniform: None,
                 shader: None,
                 blend: default(),
@@ -748,6 +749,7 @@ mod tests {
         assert_eq!(m.shader.as_ref(), Some(&shader));
         assert_eq!(m.parameters, Vec4::new(1., 2., 3., 4.));
         assert_eq!(m.clock, Vec4::X);
+        assert_eq!(m.pointer, Vec4::new(0.3, 0.7, 1.0, 1.0));
         assert!(app.world().get::<PendingImages>(entity).is_none());
     }
 

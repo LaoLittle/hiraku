@@ -288,6 +288,7 @@ pub(crate) fn tick(
     >,
     mut materials: Option<ResMut<Assets<UiQuadMaterial>>>,
     images: Option<Res<Assets<Image>>>,
+    pointer_state: Option<Res<crate::input::CanvasPointerState>>,
     mut redraw: crate::redraw::Redraw,
 ) {
     for (entity, mut track, mut node, mut opacity, image, material, source, pending) in &mut tracks {
@@ -355,6 +356,14 @@ pub(crate) fn tick(
                         texture1: aux(0),
                         texture2: aux(1),
                         texture3: aux(2),
+                        pointer: if source.is_some() {
+                            pointer_state.as_deref().map_or(
+                                crate::render::ui_quad::DEFAULT_UI_POINTER,
+                                crate::input::CanvasPointerState::shader_vec4,
+                            )
+                        } else {
+                            crate::render::ui_quad::DEFAULT_UI_POINTER
+                        },
                         custom_uniform: source.and_then(|s| s.custom_uniform.clone()),
                         shader: source.map(|s| s.shader.clone()),
                     });
@@ -455,5 +464,128 @@ mod tests {
         assert_eq!(sample(&frames, 20.0), frames[1].values());
         assert!(!validate(&[]));
         assert!(!validate(&[frames[1], frames[0]]));
+    }
+
+    #[test]
+    fn keyframes_tick_initializes_and_preserves_custom_shader_pointer() {
+        use crate::input::{
+            CanvasPointerState, HirakuPointerId, HirakuPointerInput, HirakuPointerPhase,
+        };
+
+        let mut app = App::new();
+        app.init_resource::<Time>()
+            .init_resource::<Assets<Image>>()
+            .init_resource::<Assets<UiQuadMaterial>>()
+            .init_resource::<CanvasPointerState>()
+            .add_systems(Update, tick);
+
+        // Set an active pointer before the custom-shader UiQuadMaterial is created.
+        app.world_mut()
+            .resource_mut::<CanvasPointerState>()
+            .apply_sample(HirakuPointerInput {
+                pointer: HirakuPointerId::Pointer(0),
+                uv: Vec2::new(0.4, 0.6),
+                phase: HirakuPointerPhase::Press,
+            });
+
+        let keys = [
+            UiKeyframe::Rect(0., 0., 0., 100., 50., 1.),
+            UiKeyframe::Rect(1., 20., 10., 100., 50., 1.),
+        ];
+        let custom_entity = app
+            .world_mut()
+            .spawn((
+                UiKeyframes::new(&keys, true),
+                Node::default(),
+                Opacity(1.),
+                ImageNode::default(),
+                UiShaderSource {
+                    shader: Handle::default(),
+                    textures: vec![],
+                    keys: vec![crate::ui::UiShaderKeyframe::At(0., 1., 2., 3., 4.)],
+                    blend: crate::ui::UiShaderBlend::Alpha,
+                    alpha_blend: crate::ui::UiShaderAlphaBlend::Inherit,
+                    custom_uniform: None,
+                },
+            ))
+            .id();
+
+        let builtin_entity = app
+            .world_mut()
+            .spawn((
+                UiKeyframes::test_projected(vec![
+                    UiKeyframe::Quad(0., 0., 0., 10., 0., 0., 10., 1.),
+                    UiKeyframe::Quad(1., 10., 0., 10., 0., 0., 10., 1.),
+                ]),
+                Node::default(),
+                Opacity(1.),
+                ImageNode::default(),
+            ))
+            .id();
+
+        // First tick promotes ImageNode -> MaterialNode<UiQuadMaterial>.
+        app.update();
+        let custom_mat_handle = app
+            .world()
+            .get::<MaterialNode<UiQuadMaterial>>(custom_entity)
+            .expect("custom shader MaterialNode")
+            .0
+            .clone();
+        let builtin_mat_handle = app
+            .world()
+            .get::<MaterialNode<UiQuadMaterial>>(builtin_entity)
+            .expect("builtin projected MaterialNode")
+            .0
+            .clone();
+
+        assert_eq!(
+            app.world()
+                .resource::<Assets<UiQuadMaterial>>()
+                .get(&custom_mat_handle)
+                .unwrap()
+                .pointer,
+            Vec4::new(0.4, 0.6, 1.0, 1.0),
+            "newly created custom-shader UiQuadMaterial must initialize pointer from CanvasPointerState"
+        );
+        assert_eq!(
+            app.world()
+                .resource::<Assets<UiQuadMaterial>>()
+                .get(&builtin_mat_handle)
+                .unwrap()
+                .pointer,
+            crate::render::ui_quad::DEFAULT_UI_POINTER,
+            "newly created built-in quad must initialize pointer to DEFAULT_UI_POINTER"
+        );
+
+        // Mutate material.pointer directly, then advance keyframes clock multiple times:
+        // ui_keyframes::tick must NEVER overwrite material.pointer!
+        let custom_pointer = Vec4::new(0.75, 0.25, 0.0, 1.0);
+        app.world_mut()
+            .resource_mut::<Assets<UiQuadMaterial>>()
+            .get_mut(&custom_mat_handle)
+            .unwrap()
+            .pointer = custom_pointer;
+        app.world_mut()
+            .resource_mut::<Time>()
+            .advance_by(std::time::Duration::from_millis(250));
+        app.update();
+        app.world_mut()
+            .resource_mut::<Time>()
+            .advance_by(std::time::Duration::from_millis(250));
+        app.update();
+
+        let mat = app
+            .world()
+            .resource::<Assets<UiQuadMaterial>>()
+            .get(&custom_mat_handle)
+            .unwrap();
+        assert_eq!(
+            mat.pointer, custom_pointer,
+            "ui_keyframes::tick must preserve material.pointer across animation frames"
+        );
+        assert!(
+            mat.clock.x > 0.0,
+            "keyframes clock should have advanced while preserving pointer"
+        );
     }
 }

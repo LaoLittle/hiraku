@@ -208,6 +208,211 @@ pub(crate) fn cleanup_touch_pointers(
     }
 }
 
+/// Inactive/outside-canvas shader `pointer` uniform value:
+/// `xy = (-1.0, -1.0)` (outside), `z = 0.0` (not pressed), `w = 0.0` (not hovering).
+pub(crate) const INACTIVE_POINTER_UNIFORM: Vec4 = Vec4::new(-1.0, -1.0, 0.0, 0.0);
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ActivePointerEntry {
+    uv: Vec2,
+    pressed: bool,
+}
+
+/// Canonical canvas pointer state in normalized presentation UV space (`[0, 1] x [0, 1]`,
+/// top-left `(0, 0)` to bottom-right `(1, 1)`), maintained by [`bridge_virtual_pointers`].
+///
+/// Exposed to custom UI shaders via `@group(1) @binding(11) var<uniform> pointer: vec4<f32>`:
+/// - `xy`: normalized canvas UV `[0.0, 1.0]`, or `(-1.0, -1.0)` when cursor is outside/inactive
+/// - `z`: `1.0` when primary pointer/touch is pressed while active on canvas, `0.0` otherwise
+/// - `w`: `1.0` when pointer is inside/hovering the canvas, `0.0` otherwise
+#[derive(Resource, Clone, Debug, PartialEq)]
+pub struct CanvasPointerState {
+    entries: HashMap<HirakuPointerId, ActivePointerEntry>,
+    active: Option<HirakuPointerId>,
+    uniform: Vec4,
+}
+
+impl Default for CanvasPointerState {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+            active: None,
+            uniform: INACTIVE_POINTER_UNIFORM,
+        }
+    }
+}
+
+impl CanvasPointerState {
+    /// Returns the packed shader uniform `(u, v, pressed, inside)` or `(-1.0, -1.0, 0.0, 0.0)`
+    /// when outside/inactive.
+    pub fn shader_vec4(&self) -> Vec4 {
+        self.uniform
+    }
+
+    /// Returns the active normalized canvas UV in `[0.0, 1.0]` when inside the canvas.
+    pub fn uv(&self) -> Option<Vec2> {
+        self.active
+            .and_then(|id| self.entries.get(&id))
+            .map(|entry| entry.uv)
+    }
+
+    /// Returns `true` when the active pointer/touch is pressed on the canvas.
+    pub fn is_pressed(&self) -> bool {
+        self.active
+            .and_then(|id| self.entries.get(&id))
+            .is_some_and(|entry| entry.pressed)
+    }
+
+    /// Returns `true` when a pointer/touch is currently inside/hovering the canvas.
+    pub fn is_inside(&self) -> bool {
+        self.uv().is_some()
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+        self.active = None;
+        self.uniform = INACTIVE_POINTER_UNIFORM;
+    }
+
+    pub(crate) fn remove_pointer(&mut self, pointer: HirakuPointerId) {
+        if self.entries.remove(&pointer).is_some() {
+            if self.active == Some(pointer) {
+                self.active = None;
+            }
+            self.recompute();
+        }
+    }
+
+    pub(crate) fn apply_sample(&mut self, sample: HirakuPointerInput) {
+        if !sample.uv.is_finite() {
+            return;
+        }
+        let in_bounds =
+            sample.uv.cmpge(Vec2::ZERO).all() && sample.uv.cmple(Vec2::ONE).all();
+        let is_touch = matches!(sample.pointer, HirakuPointerId::Touch(_));
+        match sample.phase {
+            HirakuPointerPhase::Move => {
+                if !in_bounds {
+                    self.entries.remove(&sample.pointer);
+                    if self.active == Some(sample.pointer) {
+                        self.active = None;
+                    }
+                } else if is_touch {
+                    if let Some(entry) = self.entries.get_mut(&sample.pointer) {
+                        entry.uv = sample.uv;
+                        self.active = Some(sample.pointer);
+                    }
+                } else {
+                    self.entries
+                        .entry(sample.pointer)
+                        .and_modify(|entry| entry.uv = sample.uv)
+                        .or_insert(ActivePointerEntry {
+                            uv: sample.uv,
+                            pressed: false,
+                        });
+                    self.active = Some(sample.pointer);
+                }
+            }
+            HirakuPointerPhase::Reproject => {
+                if !in_bounds {
+                    self.entries.remove(&sample.pointer);
+                    if self.active == Some(sample.pointer) {
+                        self.active = None;
+                    }
+                } else if let Some(entry) = self.entries.get_mut(&sample.pointer) {
+                    entry.uv = sample.uv;
+                }
+            }
+            HirakuPointerPhase::Press => {
+                if !in_bounds {
+                    self.entries.remove(&sample.pointer);
+                    if self.active == Some(sample.pointer) {
+                        self.active = None;
+                    }
+                } else {
+                    self.entries.insert(
+                        sample.pointer,
+                        ActivePointerEntry {
+                            uv: sample.uv,
+                            pressed: true,
+                        },
+                    );
+                    self.active = Some(sample.pointer);
+                }
+            }
+            HirakuPointerPhase::Release => {
+                if is_touch || !in_bounds {
+                    self.entries.remove(&sample.pointer);
+                    if self.active == Some(sample.pointer) {
+                        self.active = None;
+                    }
+                } else {
+                    self.entries.insert(
+                        sample.pointer,
+                        ActivePointerEntry {
+                            uv: sample.uv,
+                            pressed: false,
+                        },
+                    );
+                    self.active = Some(sample.pointer);
+                }
+            }
+            HirakuPointerPhase::Cancel => {
+                self.entries.remove(&sample.pointer);
+                if self.active == Some(sample.pointer) {
+                    self.active = None;
+                }
+            }
+        }
+        self.recompute();
+    }
+
+    pub(crate) fn apply_scroll(&mut self, scroll: HirakuScrollInput) {
+        if !scroll.uv.is_finite()
+            || !scroll.uv.cmpge(Vec2::ZERO).all()
+            || !scroll.uv.cmple(Vec2::ONE).all()
+        {
+            return;
+        }
+        if matches!(scroll.pointer, HirakuPointerId::Pointer(_)) {
+            self.entries
+                .entry(scroll.pointer)
+                .and_modify(|entry| entry.uv = scroll.uv)
+                .or_insert(ActivePointerEntry {
+                    uv: scroll.uv,
+                    pressed: false,
+                });
+            self.active = Some(scroll.pointer);
+            self.recompute();
+        }
+    }
+
+    fn recompute(&mut self) {
+        if !self.active.is_some_and(|id| self.entries.contains_key(&id)) {
+            self.active = self
+                .entries
+                .iter()
+                .min_by_key(|(id, entry)| {
+                    let kind_and_id = match **id {
+                        HirakuPointerId::Pointer(n) => (0u8, n),
+                        HirakuPointerId::Touch(n) => (1u8, n),
+                    };
+                    (!entry.pressed, kind_and_id)
+                })
+                .map(|(id, _)| *id);
+        }
+        self.uniform = match self.active.and_then(|id| self.entries.get(&id)) {
+            Some(entry) => Vec4::new(
+                entry.uv.x,
+                entry.uv.y,
+                if entry.pressed { 1.0 } else { 0.0 },
+                1.0,
+            ),
+            None => INACTIVE_POINTER_UNIFORM,
+        };
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct VirtualPointerState {
     uv: Vec2,
@@ -2255,10 +2460,11 @@ fn inherits_default_ui_camera(
 pub(crate) fn bridge_virtual_pointers(
     mut redraw: crate::redraw::Redraw,
     mut commands: Commands,
-    (canvas, target, camera_views): (
+    (canvas, target, camera_views, mut pointer_state): (
         Option<Res<HirakuCanvas>>,
         Option<Res<HirakuInputTarget>>,
         Option<Res<crate::render::camera::CameraState>>,
+        Option<ResMut<CanvasPointerState>>,
     ),
     mut input: MessageReader<HirakuPointerInput>,
     mut scrolls: MessageReader<HirakuScrollInput>,
@@ -2290,6 +2496,9 @@ pub(crate) fn bridge_virtual_pointers(
             commands.entity(state.entity).try_insert(RetiredTouchPointer(false));
         }
         *presentation = PointerPresentationState::default();
+        if let Some(state) = pointer_state.as_deref_mut() {
+            state.clear();
+        }
         gestures.clear();
         input.clear();
         scrolls.clear();
@@ -2497,6 +2706,9 @@ pub(crate) fn bridge_virtual_pointers(
             } else {
                 cancel_touch_pick(pointer, &pointers, &target, &mut output);
             }
+            if let Some(state) = pointer_state.as_deref_mut() {
+                state.remove_pointer(pointer);
+            }
             gestures.remove(&pointer);
         }
     }
@@ -2513,6 +2725,9 @@ pub(crate) fn bridge_virtual_pointers(
     for sample in pointer_samples {
         if !sample.uv.is_finite() {
             continue;
+        }
+        if let Some(state) = pointer_state.as_deref_mut() {
+            state.apply_sample(sample);
         }
         redraw.request();
         let decision = multi_touch.sample(&sample, &mut commands);
@@ -2532,18 +2747,25 @@ pub(crate) fn bridge_virtual_pointers(
             }
             continue;
         }
+        let in_bounds =
+            sample.uv.cmpge(Vec2::ZERO).all() && sample.uv.cmple(Vec2::ONE).all();
         if matches!(sample.pointer, HirakuPointerId::Touch(_)) {
             if sample.phase != HirakuPointerPhase::Press && !pointers.contains_key(&sample.pointer) {
                 continue;
             }
             // Keep tracking the physical sequence, but leaving the canvas cancels
             // picking rather than dragging or clicking a clamped edge widget.
-            if !sample.uv.cmpge(Vec2::ZERO).all() || !sample.uv.cmple(Vec2::ONE).all() {
+            if !in_bounds {
                 cancel_touch_pick(sample.pointer, &pointers, &target, &mut output);
                 retire_touch_pointer(sample.pointer, &mut pointers, &mut commands);
                 gestures.remove(&sample.pointer);
                 continue;
             }
+        } else if sample.phase == HirakuPointerPhase::Cancel && !in_bounds {
+            // Host signalled that a non-touch pointer left the canvas (e.g. `PointerOut`
+            // with out-of-bounds UV). Cancel at its last known position without moving to (0, 0).
+            cancel_touch_pick(sample.pointer, &pointers, &target, &mut output);
+            continue;
         }
         let uv = sample.uv.clamp(Vec2::ZERO, Vec2::ONE);
         let position = ui_picking_position_for_size(
@@ -2769,6 +2991,9 @@ pub(crate) fn bridge_virtual_pointers(
     for scroll in scroll_samples {
         if !scroll.uv.is_finite() || !scroll.delta.is_finite() {
             continue;
+        }
+        if let Some(state) = pointer_state.as_deref_mut() {
+            state.apply_scroll(scroll);
         }
         redraw.request();
         let uv = scroll.uv.clamp(Vec2::ZERO, Vec2::ONE);

@@ -19,6 +19,9 @@ use bevy::{
 };
 
 pub(crate) const UI_QUAD_CUSTOM_UNIFORM_BINDING: u32 = 10;
+#[cfg(test)]
+pub(crate) const UI_QUAD_POINTER_BINDING: u32 = 11;
+pub(crate) const DEFAULT_UI_POINTER: Vec4 = crate::input::INACTIVE_POINTER_UNIFORM;
 
 pub(crate) fn custom_uniform_layout_entry() -> BindGroupLayoutEntry {
     BindGroupLayoutEntry {
@@ -63,6 +66,8 @@ pub(crate) struct UiQuadBindings {
     texture2: Handle<Image>,
     #[texture(9)]
     texture3: Handle<Image>,
+    #[uniform(11)]
+    pointer: Vec4,
 }
 
 #[derive(Asset, TypePath, Debug, Clone)]
@@ -80,6 +85,7 @@ pub(crate) struct UiQuadMaterial {
     pub texture1: Handle<Image>,
     pub texture2: Handle<Image>,
     pub texture3: Handle<Image>,
+    pub pointer: Vec4,
     pub custom_uniform: Option<EffectUniform>,
     pub shader: Option<Handle<Shader>>,
     pub blend: crate::ui::UiShaderBlend,
@@ -133,6 +139,7 @@ impl AsBindGroup for UiQuadMaterial {
             texture1: self.texture1.clone(),
             texture2: self.texture2.clone(),
             texture3: self.texture3.clone(),
+            pointer: self.pointer,
         }
         .build_bind_group(layout, device, param, force_no_bindless, output)?;
         let default_bytes = [0u8; 16];
@@ -151,6 +158,37 @@ impl AsBindGroup for UiQuadMaterial {
         ));
         Ok(())
     }
+}
+
+/// Synchronizes the canonical canvas pointer uniform (`@group(1) @binding(11)`) onto custom-shader
+/// `UiQuadMaterial` assets only (`material.shader.is_some()`), requesting a redraw strictly when
+/// at least one custom-shader material's `pointer` value changed.
+pub(crate) fn sync_ui_quad_pointer(
+    pointer_state: Option<Res<crate::input::CanvasPointerState>>,
+    materials: Option<ResMut<Assets<UiQuadMaterial>>>,
+    mut redraw: crate::redraw::Redraw,
+) {
+    let Some(mut materials) = materials else {
+        return;
+    };
+    let target = pointer_state
+        .as_deref()
+        .map_or(DEFAULT_UI_POINTER, crate::input::CanvasPointerState::shader_vec4);
+    let updates: Vec<AssetId<UiQuadMaterial>> = materials
+        .iter()
+        .filter_map(|(id, material)| {
+            (material.shader.is_some() && material.pointer != target).then_some(id)
+        })
+        .collect();
+    if updates.is_empty() {
+        return;
+    }
+    for id in updates {
+        if let Some(mut material) = materials.get_mut(id) {
+            material.pointer = target;
+        }
+    }
+    redraw.request();
 }
 
 pub(crate) fn image_uv_rect(rect: Option<Rect>, image_size: Vec2) -> Vec4 {
@@ -489,12 +527,315 @@ mod tests {
 
         let mut bindings: Vec<u32> = entries.iter().map(|e| e.binding).collect();
         bindings.sort_unstable();
-        assert_eq!(bindings, vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 14, 15]);
+        assert_eq!(bindings, vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 14, 15]);
 
         let custom = entries
             .iter()
-            .find(|e| e.binding == 10)
+            .find(|e| e.binding == UI_QUAD_CUSTOM_UNIFORM_BINDING)
             .expect("binding 10 must be present");
         assert_eq!(*custom, entry);
+
+        let pointer = entries
+            .iter()
+            .find(|e| e.binding == UI_QUAD_POINTER_BINDING)
+            .expect("binding 11 (pointer) must be present");
+        assert_eq!(
+            pointer.ty,
+            BindingType::Buffer {
+                ty: BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: std::num::NonZeroU64::new(16),
+            }
+        );
+    }
+
+    fn test_ui_quad_material(shader: Option<Handle<Shader>>) -> UiQuadMaterial {
+        UiQuadMaterial {
+            image_uv_rect: Vec4::new(0., 0., 1., 1.),
+            image_pixel_rect: None,
+            sampling: UVec4::ZERO,
+            color: LinearRgba::WHITE,
+            uv_u: Vec4::X,
+            uv_v: Vec4::Y,
+            image: Handle::default(),
+            parameters: Vec4::ZERO,
+            clock: Vec4::ZERO,
+            texture1: Handle::default(),
+            texture2: Handle::default(),
+            texture3: Handle::default(),
+            pointer: DEFAULT_UI_POINTER,
+            custom_uniform: None,
+            shader,
+            blend: crate::ui::UiShaderBlend::Alpha,
+            alpha_blend: crate::ui::UiShaderAlphaBlend::Inherit,
+        }
+    }
+
+    #[test]
+    fn custom_shader_quad_syncs_pointer_and_requests_redraw_only_on_change() {
+        use crate::input::{
+            CanvasPointerState, HirakuPointerId, HirakuPointerInput, HirakuPointerPhase,
+            bridge_virtual_pointers,
+        };
+        use bevy::{ecs::message::MessageCursor, window::RequestRedraw};
+
+        let mut app = App::new();
+        app.init_resource::<bevy::picking::pointer::PointerMap>()
+            .init_resource::<CanvasPointerState>()
+            .init_resource::<Assets<UiQuadMaterial>>()
+            .insert_resource(crate::HirakuCanvas::new(
+                Handle::default(),
+                UVec2::new(1280, 720),
+            ))
+            .insert_resource(crate::HirakuInputTarget(Handle::default()))
+            .add_message::<HirakuPointerInput>()
+            .add_message::<crate::input::HirakuScrollInput>()
+            .add_message::<bevy::picking::pointer::PointerInput>()
+            .add_message::<bevy::picking::events::PointerScroll>()
+            .add_message::<RequestRedraw>()
+            .add_systems(First, bridge_virtual_pointers)
+            .add_systems(Update, sync_ui_quad_pointer);
+
+        let custom_shader = Handle::<Shader>::default();
+        let mat_handle = app
+            .world_mut()
+            .resource_mut::<Assets<UiQuadMaterial>>()
+            .add(test_ui_quad_material(Some(custom_shader)));
+        let mut redraws = MessageCursor::<RequestRedraw>::default();
+
+        // Initial idle frame: already matches DEFAULT_UI_POINTER -> zero redraws.
+        app.update();
+        assert_eq!(
+            app.world()
+                .resource::<Assets<UiQuadMaterial>>()
+                .get(&mat_handle)
+                .unwrap()
+                .pointer,
+            Vec4::new(-1.0, -1.0, 0.0, 0.0)
+        );
+        assert_eq!(
+            redraws
+                .read(app.world().resource::<Messages<RequestRedraw>>())
+                .count(),
+            0
+        );
+
+        let send = |app: &mut App, pointer: HirakuPointerId, uv: Vec2, phase: HirakuPointerPhase| {
+            app.world_mut()
+                .write_message(HirakuPointerInput { pointer, uv, phase });
+        };
+
+        // 1. Move onto canvas -> (u, v, 0, 1)
+        send(
+            &mut app,
+            HirakuPointerId::Pointer(0),
+            Vec2::new(0.25, 0.75),
+            HirakuPointerPhase::Move,
+        );
+        app.update();
+        assert_eq!(
+            app.world()
+                .resource::<Assets<UiQuadMaterial>>()
+                .get(&mat_handle)
+                .unwrap()
+                .pointer,
+            Vec4::new(0.25, 0.75, 0.0, 1.0)
+        );
+        assert!(
+            redraws
+                .read(app.world().resource::<Messages<RequestRedraw>>())
+                .count()
+                > 0
+        );
+
+        // Idle frame with unchanged pointer -> zero redraws!
+        app.update();
+        assert_eq!(
+            redraws
+                .read(app.world().resource::<Messages<RequestRedraw>>())
+                .count(),
+            0,
+            "idle frame with unchanged pointer must emit zero redraw requests"
+        );
+
+        // 2. Press -> (u, v, 1, 1)
+        send(
+            &mut app,
+            HirakuPointerId::Pointer(0),
+            Vec2::new(0.25, 0.75),
+            HirakuPointerPhase::Press,
+        );
+        app.update();
+        assert_eq!(
+            app.world()
+                .resource::<Assets<UiQuadMaterial>>()
+                .get(&mat_handle)
+                .unwrap()
+                .pointer,
+            Vec4::new(0.25, 0.75, 1.0, 1.0)
+        );
+        assert!(
+            redraws
+                .read(app.world().resource::<Messages<RequestRedraw>>())
+                .count()
+                > 0
+        );
+
+        // 3. Move while pressed -> (0.5, 0.4, 1, 1)
+        send(
+            &mut app,
+            HirakuPointerId::Pointer(0),
+            Vec2::new(0.5, 0.4),
+            HirakuPointerPhase::Move,
+        );
+        app.update();
+        assert_eq!(
+            app.world()
+                .resource::<Assets<UiQuadMaterial>>()
+                .get(&mat_handle)
+                .unwrap()
+                .pointer,
+            Vec4::new(0.5, 0.4, 1.0, 1.0)
+        );
+        let _ = redraws
+            .read(app.world().resource::<Messages<RequestRedraw>>())
+            .count();
+
+        // 4. Release on canvas -> (0.5, 0.4, 0, 1)
+        send(
+            &mut app,
+            HirakuPointerId::Pointer(0),
+            Vec2::new(0.5, 0.4),
+            HirakuPointerPhase::Release,
+        );
+        app.update();
+        assert_eq!(
+            app.world()
+                .resource::<Assets<UiQuadMaterial>>()
+                .get(&mat_handle)
+                .unwrap()
+                .pointer,
+            Vec4::new(0.5, 0.4, 0.0, 1.0)
+        );
+        assert!(
+            redraws
+                .read(app.world().resource::<Messages<RequestRedraw>>())
+                .count()
+                > 0
+        );
+
+        // 5. Leave canvas (`Cancel` with out-of-bounds UV) -> (-1, -1, 0, 0)
+        send(
+            &mut app,
+            HirakuPointerId::Pointer(0),
+            Vec2::splat(-1.0),
+            HirakuPointerPhase::Cancel,
+        );
+        app.update();
+        assert_eq!(
+            app.world()
+                .resource::<Assets<UiQuadMaterial>>()
+                .get(&mat_handle)
+                .unwrap()
+                .pointer,
+            Vec4::new(-1.0, -1.0, 0.0, 0.0)
+        );
+        assert!(
+            redraws
+                .read(app.world().resource::<Messages<RequestRedraw>>())
+                .count()
+                > 0
+        );
+
+        // 6. Subsequent idle frame -> zero redraws!
+        app.update();
+        assert_eq!(
+            redraws
+                .read(app.world().resource::<Messages<RequestRedraw>>())
+                .count(),
+            0
+        );
+
+        // 7. Touch press -> (u, v, 1, 1), touch release -> (-1, -1, 0, 0) (no hover after lift)
+        send(
+            &mut app,
+            HirakuPointerId::Touch(1),
+            Vec2::new(0.6, 0.2),
+            HirakuPointerPhase::Press,
+        );
+        app.update();
+        assert_eq!(
+            app.world()
+                .resource::<Assets<UiQuadMaterial>>()
+                .get(&mat_handle)
+                .unwrap()
+                .pointer,
+            Vec4::new(0.6, 0.2, 1.0, 1.0)
+        );
+        send(
+            &mut app,
+            HirakuPointerId::Touch(1),
+            Vec2::new(0.6, 0.2),
+            HirakuPointerPhase::Release,
+        );
+        app.update();
+        assert_eq!(
+            app.world()
+                .resource::<Assets<UiQuadMaterial>>()
+                .get(&mat_handle)
+                .unwrap()
+                .pointer,
+            Vec4::new(-1.0, -1.0, 0.0, 0.0)
+        );
+    }
+
+    #[test]
+    fn builtin_quad_does_not_update_pointer_or_request_redraw_on_pointer_movement() {
+        use crate::input::{CanvasPointerState, HirakuPointerId, HirakuPointerInput, HirakuPointerPhase};
+        use bevy::{ecs::message::MessageCursor, window::RequestRedraw};
+
+        let mut app = App::new();
+        app.init_resource::<CanvasPointerState>()
+            .init_resource::<Assets<UiQuadMaterial>>()
+            .add_message::<RequestRedraw>()
+            .add_systems(Update, sync_ui_quad_pointer);
+
+        let builtin_handle = app
+            .world_mut()
+            .resource_mut::<Assets<UiQuadMaterial>>()
+            .add(test_ui_quad_material(None));
+        let mut redraws = MessageCursor::<RequestRedraw>::default();
+
+        for (uv, phase) in [
+            (Vec2::new(0.1, 0.2), HirakuPointerPhase::Move),
+            (Vec2::new(0.3, 0.4), HirakuPointerPhase::Press),
+            (Vec2::new(0.5, 0.6), HirakuPointerPhase::Release),
+            (Vec2::splat(-1.0), HirakuPointerPhase::Cancel),
+        ] {
+            app.world_mut()
+                .resource_mut::<CanvasPointerState>()
+                .apply_sample(HirakuPointerInput {
+                    pointer: HirakuPointerId::Pointer(0),
+                    uv,
+                    phase,
+                });
+            app.update();
+            assert_eq!(
+                app.world()
+                    .resource::<Assets<UiQuadMaterial>>()
+                    .get(&builtin_handle)
+                    .unwrap()
+                    .pointer,
+                DEFAULT_UI_POINTER,
+                "built-in shader: None quad must never mutate pointer"
+            );
+            assert_eq!(
+                redraws
+                    .read(app.world().resource::<Messages<RequestRedraw>>())
+                    .count(),
+                0,
+                "built-in shader: None quad must never request redraw on pointer movement"
+            );
+        }
     }
 }

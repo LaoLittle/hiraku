@@ -547,6 +547,7 @@ mod tests {
                 texture1: Handle::default(),
                 texture2: Handle::default(),
                 texture3: Handle::default(),
+                pointer: crate::render::ui_quad::DEFAULT_UI_POINTER,
                 custom_uniform: None,
                 shader: None,
                 blend: crate::ui::UiShaderBlend::Alpha,

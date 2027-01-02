@@ -888,6 +888,7 @@ impl Plugin for HirakuPlugin {
             .add_message::<scene::widgets::UiCallbackRequest>()
             .init_resource::<input::touch_hold::TouchHold>()
             .init_resource::<input::touch_hold::HoldVisual>()
+            .init_resource::<input::CanvasPointerState>()
             .init_resource::<input::HirakuTextFocus>()
             .init_resource::<ScriptRuntimeState>()
             .init_resource::<dependencies::ScriptDependencies>()
@@ -1068,6 +1069,9 @@ pub fn unload_runtime_session(world: &mut World) {
     }
     if let Some(mut text_focus) = world.get_resource_mut::<input::HirakuTextFocus>() {
         *text_focus = input::HirakuTextFocus::default();
+    }
+    if let Some(mut pointer_state) = world.get_resource_mut::<input::CanvasPointerState>() {
+        pointer_state.clear();
     }
     if let Some(mut modifiers) = world.get_resource_mut::<input::shortcut::ClickModifiers>() {
         *modifiers = input::shortcut::ClickModifiers::default();
@@ -1290,6 +1294,7 @@ fn register_runtime_frame(app: &mut App) {
             scene::screen_ui::sync_allowed_overlays,
             scene::screen_ui::deferred_image::promote,
             scene::ui_keyframes::tick,
+            render::ui_quad::sync_ui_quad_pointer,
             scene::ui_hover::animate_hover,
             update_runtime_menu_button_visuals,
             input::touch_hold::render,

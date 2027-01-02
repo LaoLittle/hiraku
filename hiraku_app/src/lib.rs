@@ -533,6 +533,28 @@ fn forward_canvas_cancel(
     }
 }
 
+fn forward_canvas_out(
+    event: On<PointerOut>,
+    canvas: Option<Res<HirakuCanvas>>,
+    buttons: Option<Res<ButtonInput<MouseButton>>>,
+    mut output: ResMut<shortcuts::CanvasMouse>,
+) {
+    if matches!(event.pointer.id, PointerId::Touch(_)) {
+        return;
+    }
+    if buttons.is_some_and(|b| b.pressed(MouseButton::Left)) {
+        return;
+    }
+    let (Some(pointer), Some(_canvas)) = (host_pointer_id(event.pointer.id), canvas.as_ref()) else {
+        return;
+    };
+    output.write(HirakuPointerInput {
+        pointer,
+        uv: Vec2::splat(-1.0),
+        phase: HirakuPointerPhase::Cancel,
+    });
+}
+
 
 fn backdrop_transform(canvas_size: UVec2) -> Transform {
     let extent = canvas_size.as_vec2().max(Vec2::ONE) * 32.0;
@@ -622,6 +644,7 @@ fn present_hiraku_canvas(
         .observe(forward_canvas_press)
         .observe(forward_canvas_release)
         .observe(forward_canvas_cancel)
+        .observe(forward_canvas_out)
         .observe(forward_canvas_scroll);
     commands.spawn((
         PresentationCamera,

@@ -60,6 +60,7 @@ pub(super) fn register_libraries(app: &mut App) {
     let mut shaders = app.world_mut().resource_mut::<Assets<Shader>>();
     let handles = [
         ("render", include_str!("shaders/render.wesl")),
+        ("ui", include_str!("../render/shaders/hiraku_ui.wesl")),
         (
             "effects/color_grade",
             include_str!("shaders/color_grade.wesl"),

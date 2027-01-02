@@ -448,3 +448,273 @@ fn yuv420_srgb_shader_links_and_validates_all_video_variants() {
         }
     }
 }
+
+#[test]
+fn custom_ui_quad_shader_links_pointer_and_custom_uniform_together() {
+    use bevy::prelude::*;
+
+    let mut cache = ShaderCache::new((), |_, source, _| match source {
+        ShaderCacheSource::Wgsl(source) => {
+            let module = naga::front::wgsl::parse_str(&source)
+                .unwrap_or_else(|error| panic!("{}", error.emit_to_string(&source)));
+            naga::valid::Validator::new(
+                naga::valid::ValidationFlags::all(),
+                naga::valid::Capabilities::all(),
+            )
+            .validate(&module)
+            .unwrap_or_else(|error| panic!("{}", error.emit_to_string(&source)));
+            Ok(source)
+        }
+        _ => panic!("expected linked WGSL"),
+    });
+    let id = |n| AssetId::Uuid {
+        uuid: uuid::Uuid::from_u128(n),
+    };
+    cache.set_shader(
+        id(1),
+        Shader::from_wesl(
+            "struct UiVertexOutput { @builtin(position) position: vec4<f32>, @location(0) uv: vec2<f32>, @location(1) color: vec4<f32>, };",
+            "embedded://bevy_ui_render/ui_vertex_output.wesl",
+        ),
+    );
+    let custom_ui_shader = id(2);
+    let source = r#"
+        import bevy_ui_render::ui_vertex_output::UiVertexOutput;
+
+        struct CustomUiParams {
+            radius: f32,
+            intensity: f32,
+        }
+
+        @group(1) @binding(0) var<uniform> tint: vec4<f32>;
+        @group(1) @binding(3) var source: texture_2d<f32>;
+        @group(1) @binding(4) var source_sampler: sampler;
+        @group(1) @binding(5) var<uniform> parameters: vec4<f32>;
+        @group(1) @binding(6) var<uniform> clock: vec4<f32>;
+        @group(1) @binding(10) var<uniform> custom: CustomUiParams;
+        @group(1) @binding(11) var<uniform> pointer: vec4<f32>;
+        @group(1) @binding(14) var<uniform> image_uv_rect: vec4<f32>;
+        @group(1) @binding(15) var<uniform> sampling: vec4<u32>;
+
+        @fragment
+        fn main(in: UiVertexOutput) -> @location(0) vec4<f32> {
+            let tex_uv = mix(image_uv_rect.xy, image_uv_rect.zw, in.uv);
+            let base = textureSample(source, source_sampler, tex_uv) * tint;
+            let inside = pointer.w;
+            let dist = length(in.uv - pointer.xy);
+            let glow = smoothstep(max(custom.radius, 0.001), 0.0, dist) * custom.intensity * inside;
+            let press_boost = mix(1.0, 1.5, pointer.z);
+            let pulse = 0.5 + 0.5 * sin(clock.x + parameters.x + f32(sampling.x) * 0.0);
+            return vec4<f32>(base.rgb + vec3<f32>(glow * press_boost * pulse), base.a);
+        }
+    "#;
+    cache.set_shader(
+        custom_ui_shader,
+        Shader::from_wesl(source, "embedded://fixture/custom_ui_pointer.wesl"),
+    );
+
+    let linked = cache
+        .get(0, custom_ui_shader, &[])
+        .expect("custom UI shader using @binding(10) and @binding(11) pointer must link and validate");
+    let module = naga::front::wgsl::parse_str(&linked).expect("validated custom UI WGSL");
+    assert_eq!(module.entry_points.len(), 1);
+    assert_eq!(module.entry_points[0].name, "main");
+    let mut group1_bindings: Vec<u32> = module
+        .global_variables
+        .iter()
+        .filter_map(|(_, var)| {
+            var.binding
+                .as_ref()
+                .filter(|b| b.group == 1)
+                .map(|b| b.binding)
+        })
+        .collect();
+    group1_bindings.sort_unstable();
+    assert!(
+        group1_bindings.contains(&crate::render::ui_quad::UI_QUAD_CUSTOM_UNIFORM_BINDING),
+        "custom_uniform binding 10 must be present"
+    );
+    assert!(
+        group1_bindings.contains(&crate::render::ui_quad::UI_QUAD_POINTER_BINDING),
+        "pointer binding 11 must be present"
+    );
+}
+
+#[test]
+fn hiraku_ui_module_eliminates_manual_bindings_for_custom_ui_shaders() {
+    use bevy::prelude::*;
+
+    // Load `hiraku::ui` through the real production `PostProcessPlugin` registration
+    // (no manual injection into `ShaderCache`) to verify runtime module availability.
+    let mut app = App::new();
+    app.add_plugins((MinimalPlugins, AssetPlugin::default()))
+        .init_asset::<Shader>()
+        .init_asset_loader::<bevy::shader::ShaderLoader>()
+        .init_asset::<Image>()
+        .add_plugins(crate::effect::post_process::PostProcessPlugin);
+    app.update();
+
+    assert!(
+        app.world()
+            .resource::<Assets<Shader>>()
+            .iter()
+            .any(|(_, shader)| shader.path == "embedded://hiraku/ui.wesl"),
+        "hiraku::ui module must be registered in Assets<Shader> on startup"
+    );
+
+    let mut cache = ShaderCache::new((), |_, source, _| match source {
+        ShaderCacheSource::Wgsl(source) => {
+            let module = naga::front::wgsl::parse_str(&source)
+                .unwrap_or_else(|error| panic!("{}", error.emit_to_string(&source)));
+            naga::valid::Validator::new(
+                naga::valid::ValidationFlags::all(),
+                naga::valid::Capabilities::all(),
+            )
+            .validate(&module)
+            .unwrap_or_else(|error| panic!("{}", error.emit_to_string(&source)));
+            Ok(source)
+        }
+        _ => panic!("expected linked WGSL"),
+    });
+    for (id, shader) in app.world().resource::<Assets<Shader>>().iter() {
+        cache.set_shader(id, shader.clone());
+    }
+    let id = |n| AssetId::Uuid {
+        uuid: uuid::Uuid::from_u128(n),
+    };
+    cache.set_shader(
+        id(1),
+        Shader::from_wesl(
+            "struct UiVertexOutput { @builtin(position) position: vec4<f32>, @location(0) uv: vec2<f32>, @location(1) color: vec4<f32>, };",
+            "embedded://bevy_ui_render/ui_vertex_output.wesl",
+        ),
+    );
+    cache.set_shader(
+        id(2),
+        Shader::from_wesl(
+            include_str!("../../../hiraku_sprite3d/src/sampling.wesl"),
+            "embedded://hiraku_sprite3d/sampling.wesl",
+        ),
+    );
+
+    // 1. Pure `hiraku::ui` import shader with ZERO `@group(...) @binding(...)` declarations!
+    let zero_binding_source = r#"
+        import hiraku::ui::{
+            VertexOutput,
+            Pointer,
+            pointer,
+            clock,
+            tint,
+            parameters,
+            texture1,
+            source_sampler,
+            localUv,
+            sampleSource,
+        };
+
+        fn pointer_glow(uv: vec2<f32>, p: Pointer) -> f32 {
+            let dist = length(uv - p.uv);
+            return smoothstep(0.25, 0.0, dist) * p.inside * mix(1.0, 1.5, p.pressed);
+        }
+
+        @fragment
+        fn main(in: VertexOutput) -> @location(0) vec4<f32> {
+            let uv = localUv(in);
+            let base = sampleSource(uv) * tint;
+            let aux = textureSample(texture1, source_sampler, uv);
+            let glow = pointer_glow(uv, pointer) * (0.5 + 0.5 * sin(clock.x + parameters.x));
+            return vec4<f32>(mix(base.rgb, aux.rgb, 0.1) + vec3<f32>(glow), base.a);
+        }
+    "#;
+    assert!(
+        !zero_binding_source.contains("@group(") && !zero_binding_source.contains("@binding("),
+        "author shader must contain zero manual @group/@binding annotations"
+    );
+    let zero_binding_id = id(10);
+    cache.set_shader(
+        zero_binding_id,
+        Shader::from_wesl(
+            zero_binding_source,
+            "embedded://fixture/custom_ui_hiraku_import.wesl",
+        ),
+    );
+    let linked = cache
+        .get(0, zero_binding_id, &[])
+        .expect("custom UI shader importing hiraku::ui with zero manual bindings must link and validate");
+    let module = naga::front::wgsl::parse_str(&linked).expect("validated hiraku::ui WGSL");
+    assert_eq!(module.entry_points.len(), 1);
+    assert_eq!(module.entry_points[0].name, "main");
+    let mut group1_bindings: Vec<u32> = module
+        .global_variables
+        .iter()
+        .filter_map(|(_, var)| {
+            var.binding
+                .as_ref()
+                .filter(|b| b.group == 1)
+                .map(|b| b.binding)
+        })
+        .collect();
+    group1_bindings.sort_unstable();
+    for required in [
+        0u32,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        crate::render::ui_quad::UI_QUAD_POINTER_BINDING,
+        14,
+        15,
+    ] {
+        assert!(
+            group1_bindings.contains(&required),
+            "expected linked hiraku::ui shader to emit @group(1) @binding({required}), got {group1_bindings:?}"
+        );
+    }
+
+    // 2. Coexistence: `hiraku::ui` import + user-defined `.shaderParam(...)` at `@group(1) @binding(10)`.
+    let with_custom_param = r#"
+        import hiraku::ui::{UiVertexOutput, pointer, tint, sampleSource};
+
+        struct CustomHoverUniform {
+            radius: f32,
+            strength: f32,
+        }
+        @group(1) @binding(10) var<uniform> params: CustomHoverUniform;
+
+        @fragment
+        fn main(in: UiVertexOutput) -> @location(0) vec4<f32> {
+            let base = sampleSource(in.uv) * tint;
+            let glow = smoothstep(max(params.radius, 0.001), 0.0, length(in.uv - pointer.uv))
+                * params.strength * pointer.inside;
+            return vec4<f32>(base.rgb + vec3<f32>(glow), base.a);
+        }
+    "#;
+    let with_param_id = id(11);
+    cache.set_shader(
+        with_param_id,
+        Shader::from_wesl(
+            with_custom_param,
+            "embedded://fixture/custom_ui_hiraku_import_with_param.wesl",
+        ),
+    );
+    let linked_param = cache
+        .get(1, with_param_id, &[])
+        .expect("hiraku::ui + @binding(10) custom_uniform shader must link and validate");
+    let module_param =
+        naga::front::wgsl::parse_str(&linked_param).expect("validated hiraku::ui + param WGSL");
+    let param_bindings: Vec<u32> = module_param
+        .global_variables
+        .iter()
+        .filter_map(|(_, var)| {
+            var.binding
+                .as_ref()
+                .filter(|b| b.group == 1)
+                .map(|b| b.binding)
+        })
+        .collect();
+    assert!(param_bindings.contains(&crate::render::ui_quad::UI_QUAD_CUSTOM_UNIFORM_BINDING));
+    assert!(param_bindings.contains(&crate::render::ui_quad::UI_QUAD_POINTER_BINDING));
+}

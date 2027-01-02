@@ -736,8 +736,28 @@ fn on_canvas_over(_: On<PointerOver>, mut state: ResMut<ViewportPlaybackState>) 
     state.hovered = true;
 }
 
-fn on_canvas_out(_: On<PointerOut>, mut state: ResMut<ViewportPlaybackState>) {
+fn on_canvas_out(
+    ev: On<PointerOut>,
+    mut state: ResMut<ViewportPlaybackState>,
+    pointers: Option<Res<ViewportPointerTracker>>,
+    mut out: MessageWriter<HirakuPointerInput>,
+) {
     state.hovered = false;
+    if state.paused {
+        return;
+    }
+    if let Some(pointer) = to_hiraku_pointer_id(ev.pointer.id)
+        && matches!(pointer, HirakuPointerId::Pointer(_))
+        && !pointers
+            .as_deref()
+            .is_some_and(|tracker| tracker.pressed.contains_key(&pointer))
+    {
+        out.write(HirakuPointerInput {
+            pointer,
+            uv: Vec2::splat(-1.0),
+            phase: HirakuPointerPhase::Cancel,
+        });
+    }
 }
 
 fn compute_image_uv(
