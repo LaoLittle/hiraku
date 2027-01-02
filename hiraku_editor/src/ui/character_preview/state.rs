@@ -2,7 +2,6 @@ use super::*;
 
 pub(super) const MAX_COMPOSITE_DIM: u32 = 1400;
 pub(super) const MAX_TEXTURE_LIGHTBOX_DIM: u32 = 1024;
-pub(super) const MAX_CACHED_SOURCE_IMAGES: usize = 6;
 pub(super) const MAX_VISIBLE_ROSTER_CHIPS: usize = 120;
 pub(super) const MAX_VISIBLE_POSE_CHIPS: usize = 96;
 pub(super) const CHAR_MIN_ZOOM: f32 = 0.25;
@@ -229,94 +228,12 @@ impl Default for HksChainOptions {
     }
 }
 
-/// Cached CPU-decoded RGBA8 source image (e.g. character sprite atlas or background PNG).
-#[derive(Clone, Debug)]
-pub struct DecodedRgbaImage {
-    pub width: u32,
-    pub height: u32,
-    pub rgba: Vec<u8>,
-}
-
-#[derive(Default)]
-pub(super) struct DecodedImageCache {
-    pub(super) entries: HashMap<PathBuf, DecodedRgbaImage>,
-    lru: VecDeque<PathBuf>,
-}
-
-impl DecodedImageCache {
-    pub(super) fn get_or_load(&mut self, path: &Path) -> Result<&DecodedRgbaImage, String> {
-        self.get_or_load_with_capacity(path, MAX_CACHED_SOURCE_IMAGES)
-    }
-
-    pub(super) fn get_or_load_with_capacity(
-        &mut self,
-        path: &Path,
-        max_entries: usize,
-    ) -> Result<&DecodedRgbaImage, String> {
-        let key = path.to_path_buf();
-        if self.entries.contains_key(&key) {
-            if let Some(pos) = self.lru.iter().position(|p| p == &key) {
-                self.lru.remove(pos);
-            }
-            self.lru.push_back(key.clone());
-            return Ok(self.entries.get(&key).expect("cached image entry"));
-        }
-
-        let bytes = std::fs::read(path)
-            .map_err(|err| format!("failed to read `{}`: {err}", path.display()))?;
-        let ext = path
-            .extension()
-            .and_then(|s| s.to_str())
-            .unwrap_or("png")
-            .to_ascii_lowercase();
-        let decoded = Image::from_buffer(
-            &bytes,
-            ImageType::Extension(&ext),
-            CompressedImageFormats::NONE,
-            true,
-            ImageSampler::linear(),
-            RenderAssetUsages::MAIN_WORLD,
-        )
-        .map_err(|err| format!("failed to decode `{}`: {err}", path.display()))?;
-
-        let rgba_img = if decoded.texture_descriptor.format == TextureFormat::Rgba8UnormSrgb
-            || decoded.texture_descriptor.format == TextureFormat::Rgba8Unorm
-        {
-            decoded
-        } else {
-            decoded
-                .convert(TextureFormat::Rgba8UnormSrgb)
-                .ok_or_else(|| format!("unsupported image format in `{}`", path.display()))?
-        };
-        let width = rgba_img.width();
-        let height = rgba_img.height();
-        let rgba = rgba_img
-            .data
-            .ok_or_else(|| format!("decoded image `{}` has no CPU pixel data", path.display()))?;
-
-        let cap = max_entries.max(MAX_CACHED_SOURCE_IMAGES);
-        while self.lru.len() >= cap {
-            if let Some(evict) = self.lru.pop_front() {
-                self.entries.remove(&evict);
-            }
-        }
-        self.lru.push_back(key.clone());
-        self.entries.insert(
-            key.clone(),
-            DecodedRgbaImage {
-                width,
-                height,
-                rgba,
-            },
-        );
-        Ok(self.entries.get(&key).expect("newly inserted image entry"))
-    }
-
-    fn clear(&mut self) {
-        self.entries.clear();
-        self.lru.clear();
-    }
-}
+pub use crate::model::texture_decode::DecodedRgbaImage;
+pub(super) use crate::model::texture_decode::{
+    DecodedImageCache, FileStamp, TextureCatalogStampMemo,
+    collect_texture_preview_dependency_stamps, collect_virtual_texture_dependency_stamps,
+    dependency_stamps_changed, overlay_fingerprint, probe_virtual_file_stamp,
+};
 
 /// Persistent editor state for the `Characters` workspace tab and the Texture Preview Lightbox.
 #[derive(Resource)]
@@ -364,6 +281,7 @@ pub struct CharacterPreviewState {
 
     pub(super) catalog: Option<AuthoringPreviewCatalog>,
     catalog_root: Option<PathBuf>,
+    catalog_overlay_sig: u64,
     pub(super) auto_pose_checked_for: Option<String>,
     pub(super) active_actor_kind: ActorKind,
     pub(super) active_actor_doc: Option<CharacterDocument>,
@@ -372,10 +290,17 @@ pub struct CharacterPreviewState {
     pub(super) live_bound_character: Option<String>,
     pub(super) live_auto_fitted: bool,
     pub(super) image_cache: DecodedImageCache,
+    pub(super) active_dependency_stamps: Vec<(String, FileStamp)>,
+    pub(super) active_catalog_stamp: Option<u64>,
+    pub(super) lightbox_dependency_stamps: Vec<(String, FileStamp)>,
+    pub(super) lightbox_catalog_stamp: Option<u64>,
     pub(super) panning: bool,
     pub(super) orbiting: bool,
     pub(super) orbit_button: Option<PointerButton>,
     pub(super) last_project_revision: u64,
+    pub(super) last_assets_revision: u64,
+    pub(super) last_overlay_sig: u64,
+    pub(super) last_blend_space: BlendSpace,
     pub(super) target_project_revision: u64,
     pub(super) last_target_root: Option<PathBuf>,
     pub(super) last_stage_size: Vec2,
@@ -429,6 +354,7 @@ impl Default for CharacterPreviewState {
 
             catalog: None,
             catalog_root: None,
+            catalog_overlay_sig: 0,
             auto_pose_checked_for: None,
             active_actor_kind: ActorKind::Layered2d,
             active_actor_doc: None,
@@ -437,10 +363,17 @@ impl Default for CharacterPreviewState {
             live_bound_character: None,
             live_auto_fitted: false,
             image_cache: DecodedImageCache::default(),
+            active_dependency_stamps: Vec::new(),
+            active_catalog_stamp: None,
+            lightbox_dependency_stamps: Vec::new(),
+            lightbox_catalog_stamp: None,
             panning: false,
             orbiting: false,
             orbit_button: None,
             last_project_revision: u64::MAX,
+            last_assets_revision: u64::MAX,
+            last_overlay_sig: 0,
+            last_blend_space: BlendSpace::Linear,
             target_project_revision: 0,
             last_target_root: None,
             last_stage_size: Vec2::ZERO,
@@ -457,7 +390,12 @@ impl CharacterPreviewState {
     pub(crate) fn invalidate_catalog(&mut self) {
         self.catalog = None;
         self.catalog_root = None;
+        self.catalog_overlay_sig = 0;
         self.image_cache.clear();
+        self.active_dependency_stamps.clear();
+        self.active_catalog_stamp = None;
+        self.lightbox_dependency_stamps.clear();
+        self.lightbox_catalog_stamp = None;
         self.target_project_revision = self.target_project_revision.wrapping_add(1);
         self.live_auto_fitted = false;
         self.ui_dirty = true;
@@ -501,13 +439,178 @@ impl CharacterPreviewState {
         asset_root: &Path,
         overlay: &hiraku_engine::VfsOverlay,
     ) -> Result<&AuthoringPreviewCatalog, String> {
-        let needs_reload =
-            self.catalog.is_none() || self.catalog_root.as_deref() != Some(asset_root);
+        let ov_sig = overlay_fingerprint(Some(overlay));
+        let needs_reload = self.catalog.is_none()
+            || self.catalog_root.as_deref() != Some(asset_root)
+            || self.catalog_overlay_sig != ov_sig;
         if needs_reload {
             let loaded = AuthoringPreviewCatalog::load_with_overlay(asset_root, overlay)?;
             self.catalog = Some(loaded);
             self.catalog_root = Some(asset_root.to_path_buf());
+            self.catalog_overlay_sig = ov_sig;
         }
         Ok(self.catalog.as_ref().expect("preview catalog loaded"))
+    }
+
+    /// Detects overlay mutations (including redirect-target file edits) or same-path disk edits
+    /// on any active character layer dependency, invalidating stale state without requiring an
+    /// explicit `assets_revision` bump (T6) while avoiding redraw loops after failures (Reg1).
+    #[cfg(test)]
+    pub(super) fn check_character_freshness(&mut self, project: &EditorProject) -> bool {
+        let mut catalog_memo = TextureCatalogStampMemo::new();
+        self.check_character_freshness_with_memo(project, &mut catalog_memo)
+    }
+
+    pub(super) fn check_character_freshness_with_memo(
+        &mut self,
+        project: &EditorProject,
+        catalog_memo: &mut TextureCatalogStampMemo,
+    ) -> bool {
+        let ov_sig = overlay_fingerprint(Some(&project.psd_overlay));
+        let overlay_changed = self.last_overlay_sig != ov_sig;
+        let deps_changed = !self.active_dependency_stamps.is_empty()
+            && dependency_stamps_changed(
+                &self.active_dependency_stamps,
+                &project.root,
+                Some(&project.psd_overlay),
+            );
+        let current_catalog_stamp = self
+            .active_catalog_stamp
+            .map(|_| catalog_memo.get(&project.root, Some(&project.psd_overlay)));
+        let catalog_changed = self
+            .active_catalog_stamp
+            .zip(current_catalog_stamp)
+            .is_some_and(|(prev, cur)| prev != cur);
+        if overlay_changed || deps_changed || catalog_changed {
+            self.last_overlay_sig = ov_sig;
+            self.catalog = None;
+            if overlay_changed {
+                self.image_cache.clear();
+            }
+            // Refresh recorded stamps immediately so a subsequent catalog/compose error cannot
+            // leave old stamps behind and re-trigger reload every frame (Reg1).
+            for (k, st) in &mut self.active_dependency_stamps {
+                *st = probe_virtual_file_stamp(k, &project.root, Some(&project.psd_overlay));
+            }
+            if let Some(cur) = current_catalog_stamp {
+                self.active_catalog_stamp = Some(cur);
+            }
+            self.ui_dirty = true;
+            self.render_dirty = true;
+            if self.texture_lightbox_open {
+                self.lightbox_dirty = true;
+            }
+            return true;
+        }
+        false
+    }
+
+    /// Records the current dependency and catalog state after a catalog load or character
+    /// composition failure so retries happen ONLY when files or overlays subsequently change (Reg1).
+    #[cfg(test)]
+    pub(super) fn record_character_failure_stamps(
+        &mut self,
+        asset_root: &Path,
+        overlay: Option<&hiraku_engine::VfsOverlay>,
+    ) {
+        let mut catalog_memo = TextureCatalogStampMemo::new();
+        self.record_character_failure_stamps_with_memo(asset_root, overlay, &mut catalog_memo);
+    }
+
+    pub(super) fn record_character_failure_stamps_with_memo(
+        &mut self,
+        asset_root: &Path,
+        overlay: Option<&hiraku_engine::VfsOverlay>,
+        catalog_memo: &mut TextureCatalogStampMemo,
+    ) {
+        for (k, st) in &mut self.active_dependency_stamps {
+            *st = probe_virtual_file_stamp(k, asset_root, overlay);
+        }
+        self.active_catalog_stamp = Some(catalog_memo.get(asset_root, overlay));
+    }
+
+    /// Records transitive file freshness stamps for all layers in `spec` (including `settings.hson`,
+    /// originating alias `.texture.hson` descriptors, and missing files: T6).
+    pub(super) fn record_character_dependency_stamps(
+        &mut self,
+        spec: &CharacterPreviewSpec,
+        asset_root: &Path,
+        overlay: Option<&hiraku_engine::VfsOverlay>,
+    ) {
+        let mut seen = std::collections::HashSet::new();
+        let mut stamps = Vec::new();
+        seen.insert("settings.hson".to_string());
+        stamps.push((
+            "settings.hson".to_string(),
+            probe_virtual_file_stamp("settings.hson", asset_root, overlay),
+        ));
+        for layer in &spec.layers {
+            if !layer.virtual_path.trim().is_empty() {
+                for (k, st) in collect_virtual_texture_dependency_stamps(
+                    &layer.virtual_path,
+                    asset_root,
+                    overlay,
+                ) {
+                    if seen.insert(k.clone()) {
+                        stamps.push((k, st));
+                    }
+                }
+            }
+            if let Some(desc) = layer.descriptor_path.as_deref()
+                && !desc.trim().is_empty()
+                && let Ok(norm_desc) =
+                    hiraku_engine::authoring::normalize_virtual_asset_path(desc)
+                && seen.insert(norm_desc.clone())
+            {
+                let st = probe_virtual_file_stamp(&norm_desc, asset_root, overlay);
+                stamps.push((norm_desc, st));
+            }
+        }
+        self.active_dependency_stamps = stamps;
+    }
+
+    #[cfg(test)]
+    pub(super) fn check_lightbox_freshness(&mut self, project: &EditorProject) -> bool {
+        let mut catalog_memo = TextureCatalogStampMemo::new();
+        self.check_lightbox_freshness_with_memo(project, &mut catalog_memo)
+    }
+
+    /// Detects overlay/redirect-target edits or disk/catalog changes for the Texture Lightbox (T6).
+    pub(super) fn check_lightbox_freshness_with_memo(
+        &mut self,
+        project: &EditorProject,
+        catalog_memo: &mut TextureCatalogStampMemo,
+    ) -> bool {
+        let ov_sig = overlay_fingerprint(Some(&project.psd_overlay));
+        let overlay_changed = self.last_overlay_sig != ov_sig;
+        let deps_changed = !self.lightbox_dependency_stamps.is_empty()
+            && dependency_stamps_changed(
+                &self.lightbox_dependency_stamps,
+                &project.root,
+                Some(&project.psd_overlay),
+            );
+        let current_catalog_stamp = self
+            .lightbox_catalog_stamp
+            .map(|_| catalog_memo.get(&project.root, Some(&project.psd_overlay)));
+        let catalog_changed = self
+            .lightbox_catalog_stamp
+            .zip(current_catalog_stamp)
+            .is_some_and(|(prev, cur)| prev != cur);
+        if overlay_changed || deps_changed || catalog_changed {
+            self.last_overlay_sig = ov_sig;
+            self.catalog = None;
+            if overlay_changed {
+                self.image_cache.clear();
+            }
+            for (k, st) in &mut self.lightbox_dependency_stamps {
+                *st = probe_virtual_file_stamp(k, &project.root, Some(&project.psd_overlay));
+            }
+            if let Some(cur) = current_catalog_stamp {
+                self.lightbox_catalog_stamp = Some(cur);
+            }
+            self.lightbox_dirty = true;
+            return true;
+        }
+        false
     }
 }

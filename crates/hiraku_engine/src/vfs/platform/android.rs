@@ -4,12 +4,10 @@ use std::{
     os::fd::{BorrowedFd, OwnedFd},
     os::unix::fs::FileExt,
     path::{Component, Path, PathBuf},
-    pin::Pin,
     sync::{
-        OnceLock,
+        Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
-    task::{Context, Poll},
 };
 
 use bevy::{
@@ -17,7 +15,7 @@ use bevy::{
         AssetApp,
         io::{
             AssetReader, AssetReaderError, AssetSourceBuilder, AssetSourceId, PathStream, Reader,
-            ReaderNotSeekableError, SeekableReader, VecReader,
+            VecReader,
         },
     },
     prelude::App,
@@ -235,74 +233,192 @@ fn apk_files(path: &Path, recursive: bool) -> io::Result<Vec<PathBuf>> {
     .map_err(io::Error::other)
 }
 
+pub(super) fn exists(_root: &Path, path: &Path) -> bool {
+    let Ok(name) = asset_path(path) else {
+        return false;
+    };
+    let Ok(application) = app() else {
+        return false;
+    };
+    application.asset_manager().open(&name).is_some()
+}
+
 pub(super) fn read(_root: &Path, path: &Path) -> io::Result<Vec<u8>> {
+    use std::io::Read;
     let name = asset_path(path)?;
     let manager = app()?.asset_manager();
-    manager
+    let mut asset = manager
         .open(&name)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, path.display().to_string()))?
-        .buffer()
-        .map(<[u8]>::to_vec)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, path.display().to_string()))?;
+    let cap = asset.length().min(1024 * 1024);
+    let mut buf = Vec::with_capacity(cap);
+    asset.read_to_end(&mut buf)?;
+    Ok(buf)
+}
+
+pub(super) fn read_bounded(_root: &Path, path: &Path, max_bytes: usize) -> io::Result<Vec<u8>> {
+    let name = asset_path(path)?;
+    let manager = app()?.asset_manager();
+    let asset = manager
+        .open(&name)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, path.display().to_string()))?;
+    let known_len = asset.length() as u64;
+    super::read_stream_bounded(asset, path, Some(known_len), max_bytes)
 }
 
 pub(super) fn list_files(_root: &Path, path: &Path, recursive: bool) -> io::Result<Vec<PathBuf>> {
     apk_files(path, recursive)
 }
 
-struct AndroidAssetReader;
+struct SendApkAsset(bevy::android::android_activity::ndk::asset::Asset);
 
-struct DocumentReader {
-    file: std::fs::File,
-    offset: u64,
+// SAFETY: Android's `AAsset` has no thread-local affinity; NDK marks it non-thread-safe only
+// against unsynchronized concurrent access, which `Mutex<SendApkAsset>` serializes.
+unsafe impl Send for SendApkAsset {}
+
+enum ApkAssetStream {
+    Fd {
+        file: std::fs::File,
+        base_offset: u64,
+        pos: u64,
+        len: u64,
+    },
+    Compressed(Mutex<SendApkAsset>),
 }
 
-impl futures_lite::io::AsyncRead for DocumentReader {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        _cx: &mut Context<'_>,
-        bytes: &mut [u8],
-    ) -> Poll<io::Result<usize>> {
-        loop {
-            match self.file.read_at(bytes, self.offset) {
-                Ok(count) => {
-                    self.offset += count as u64;
-                    return Poll::Ready(Ok(count));
+impl io::Read for ApkAssetStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        match self {
+            Self::Fd {
+                file,
+                base_offset,
+                pos,
+                len,
+            } => {
+                let remaining = len.saturating_sub(*pos);
+                if remaining == 0 {
+                    return Ok(0);
                 }
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                Err(error) => return Poll::Ready(Err(error)),
+                let max_chunk = usize::try_from(remaining).unwrap_or(usize::MAX);
+                let slice = if buf.len() > max_chunk {
+                    &mut buf[..max_chunk]
+                } else {
+                    buf
+                };
+                let file_offset = base_offset.checked_add(*pos).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "APK asset offset overflow")
+                })?;
+                loop {
+                    match file.read_at(slice, file_offset) {
+                        Ok(n) => {
+                            *pos = pos.saturating_add(n as u64);
+                            return Ok(n);
+                        }
+                        Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(err) => return Err(err),
+                    }
+                }
+            }
+            Self::Compressed(mutex) => {
+                let mut guard = mutex
+                    .lock()
+                    .map_err(|_| io::Error::other("APK asset stream lock poisoned"))?;
+                io::Read::read(&mut guard.0, buf)
             }
         }
     }
 }
 
-impl Reader for DocumentReader {
-    fn seekable(&mut self) -> Result<&mut dyn SeekableReader, ReaderNotSeekableError> {
-        Err(ReaderNotSeekableError)
+fn open_apk_bounded_reader(
+    path: &Path,
+    max_bytes: usize,
+) -> io::Result<super::BoundedStreamReader<ApkAssetStream>> {
+    let name = asset_path(path)?;
+    let manager = app()?.asset_manager();
+    let asset = manager
+        .open(&name)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, path.display().to_string()))?;
+    let total_len = asset.length() as u64;
+    if total_len > max_bytes as u64 {
+        return Err(super::file_too_large_io_error(path, total_len, max_bytes));
+    }
+    let stream = match asset.open_file_descriptor() {
+        Ok(desc) => {
+            let desc_len = desc.size as u64;
+            if desc_len > max_bytes as u64 {
+                return Err(super::file_too_large_io_error(path, desc_len, max_bytes));
+            }
+            ApkAssetStream::Fd {
+                file: std::fs::File::from(desc.fd),
+                base_offset: desc.offset as u64,
+                pos: 0,
+                len: desc_len,
+            }
+        }
+        Err(_) => ApkAssetStream::Compressed(Mutex::new(SendApkAsset(asset))),
+    };
+    super::BoundedStreamReader::new(stream, Some(total_len), max_bytes, path.to_path_buf())
+}
+
+struct AndroidAssetReader;
+
+struct DocumentStream {
+    file: std::fs::File,
+    offset: u64,
+}
+
+impl io::Read for DocumentStream {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        loop {
+            match self.file.read_at(bytes, self.offset) {
+                Ok(count) => {
+                    self.offset += count as u64;
+                    return Ok(count);
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            }
+        }
     }
 }
 
 impl AssetReader for AndroidAssetReader {
     async fn read<'a>(&'a self, path: &'a Path) -> Result<Box<dyn Reader + 'a>, AssetReaderError> {
-        match read(Path::new(""), path) {
-            Ok(bytes) => return Ok(Box::new(VecReader::new(bytes))),
+        let max_bytes = super::super::asset_byte_limit_for_path(path);
+        match open_apk_bounded_reader(path, max_bytes) {
+            Ok(reader) => return Ok(Box::new(reader)),
             Err(error)
                 if error.kind() == io::ErrorKind::NotFound && path == Path::new("main.hdp") => {}
             Err(error) => return Err(reader_error(error, path)),
         }
         let package = wait_for_selection().await?;
-        Ok(Box::new(DocumentReader {
-            file: package.main.try_clone()?,
-            offset: 0,
-        }))
+        let doc_reader = super::BoundedStreamReader::new(
+            DocumentStream {
+                file: package.main.try_clone()?,
+                offset: 0,
+            },
+            None,
+            max_bytes,
+            path.to_path_buf(),
+        )
+        .map_err(|error| reader_error(error, path))?;
+        Ok(Box::new(doc_reader))
     }
 
     async fn read_meta<'a>(&'a self, path: &'a Path) -> Result<VecReader, AssetReaderError> {
         let mut name = path.as_os_str().to_os_string();
         name.push(".meta");
         let meta = PathBuf::from(name);
-        read(Path::new(""), &meta)
-            .map(VecReader::new)
-            .map_err(|error| reader_error(error, &meta))
+        read_bounded(
+            Path::new(""),
+            &meta,
+            crate::texture::composite::MAX_DESCRIPTOR_BYTES,
+        )
+        .map(VecReader::new)
+        .map_err(|error| reader_error(error, &meta))
     }
 
     async fn read_directory<'a>(

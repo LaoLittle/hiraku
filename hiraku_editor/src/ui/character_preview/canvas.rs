@@ -581,6 +581,9 @@ pub(super) fn sync_characters_workspace_ui(
     if root_changed {
         state.last_target_root = Some(project.root.clone());
         state.last_project_revision = project.revision;
+        state.last_assets_revision = project.assets_revision;
+        state.last_overlay_sig = overlay_fingerprint(Some(&project.psd_overlay));
+        state.last_blend_space = project.blend_space;
         state.invalidate_catalog();
         state.selected_character = None;
         state.selected_poses.clear();
@@ -599,11 +602,33 @@ pub(super) fn sync_characters_workspace_ui(
         state.composite_layer_count = 0;
         state.canvas_size = UVec2::ZERO;
         state.canvas_has_image = false;
-    } else if state.last_project_revision != project.revision {
-        state.last_project_revision = project.revision;
-        state.catalog = None;
-        state.ui_dirty = true;
-        state.render_dirty = true;
+    } else {
+        if state.last_assets_revision != project.assets_revision {
+            state.last_assets_revision = project.assets_revision;
+            state.catalog = None;
+            state.image_cache.clear();
+            state.ui_dirty = true;
+            state.render_dirty = true;
+            if state.texture_lightbox_open {
+                state.lightbox_dirty = true;
+            }
+        }
+        if state.last_blend_space != project.blend_space {
+            state.last_blend_space = project.blend_space;
+            state.render_dirty = true;
+            if state.texture_lightbox_open {
+                state.lightbox_dirty = true;
+            }
+        }
+        if state.last_project_revision != project.revision {
+            state.last_project_revision = project.revision;
+            state.catalog = None;
+            state.ui_dirty = true;
+            state.render_dirty = true;
+            if state.texture_lightbox_open {
+                state.lightbox_dirty = true;
+            }
+        }
     }
 
     let chars_active =
@@ -620,6 +645,10 @@ pub(super) fn sync_characters_workspace_ui(
     if !chars_active {
         return;
     }
+
+    // T6: Detect overlay / redirect-target edits and same-path disk edits on active layers.
+    let mut catalog_memo = TextureCatalogStampMemo::new();
+    state.check_character_freshness_with_memo(&project, &mut catalog_memo);
 
     // Track stage viewport resizes so Fit mode always scales crisply to fill the window.
     let (_, stage_size) = measure_stage_viewport(&q_stage_computed, &panel_win);
@@ -812,10 +841,19 @@ pub(super) fn sync_characters_workspace_ui(
                             active_layers = spec.layers.clone();
                             active_display_name = Some(spec.display_name.clone());
                             if state.render_dirty {
+                                state.record_character_dependency_stamps(
+                                    &spec,
+                                    &project.root,
+                                    Some(&project.psd_overlay),
+                                );
                                 match render_character_preview_image(
                                     &spec,
                                     backdrop,
                                     &mut state.image_cache,
+                                    Some(&project.root),
+                                    Some(&project.psd_overlay),
+                                    project.assets_revision,
+                                    project.blend_space,
                                 ) {
                                     Ok((img, src_size)) => {
                                         let out_size = img.size();
@@ -826,21 +864,37 @@ pub(super) fn sync_characters_workspace_ui(
                                         state.composite_size = out_size;
                                         state.composite_source_size = src_size;
                                         state.composite_layer_count = spec.layers.len();
+                                        state.active_catalog_stamp = None;
                                         state.status_message = None;
                                     }
                                     Err(err) => {
+                                        state.record_character_failure_stamps_with_memo(
+                                            &project.root,
+                                            Some(&project.psd_overlay),
+                                            &mut catalog_memo,
+                                        );
                                         state.status_message = Some(err);
                                     }
                                 }
                             }
                         }
                         Err(err) => {
+                            state.record_character_failure_stamps_with_memo(
+                                &project.root,
+                                Some(&project.psd_overlay),
+                                &mut catalog_memo,
+                            );
                             state.status_message = Some(err);
                         }
                     }
                 }
             }
             Err(err) => {
+                state.record_character_failure_stamps_with_memo(
+                    &project.root,
+                    Some(&project.psd_overlay),
+                    &mut catalog_memo,
+                );
                 state.status_message = Some(err);
             }
         }

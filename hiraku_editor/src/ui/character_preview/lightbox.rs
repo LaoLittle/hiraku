@@ -277,6 +277,20 @@ pub(super) fn sync_texture_lightbox_ui(
         }
     }
 
+    let mut catalog_memo = TextureCatalogStampMemo::new();
+    if state.texture_lightbox_open {
+        if state.last_assets_revision != project.assets_revision
+            || state.last_blend_space != project.blend_space
+        {
+            state.last_assets_revision = project.assets_revision;
+            state.last_blend_space = project.blend_space;
+            state.catalog = None;
+            state.image_cache.clear();
+            state.lightbox_dirty = true;
+        }
+        state.check_lightbox_freshness_with_memo(&project, &mut catalog_memo);
+    }
+
     if !state.lightbox_dirty {
         return;
     }
@@ -304,7 +318,21 @@ pub(super) fn sync_texture_lightbox_ui(
             Ok(catalog) => match catalog.resolve_texture(&tex_id) {
                 Ok(spec) => {
                     state.texture_meta_path = spec.virtual_path.clone();
-                    match render_texture_preview_image(&spec, backdrop, &mut state.image_cache) {
+                    state.lightbox_dependency_stamps = collect_texture_preview_dependency_stamps(
+                        &spec,
+                        &project.root,
+                        Some(&project.psd_overlay),
+                    );
+                    state.lightbox_catalog_stamp = None;
+                    match render_texture_preview_image(
+                        &spec,
+                        backdrop,
+                        &mut state.image_cache,
+                        Some(&project.root),
+                        Some(&project.psd_overlay),
+                        project.assets_revision,
+                        project.blend_space,
+                    ) {
                         Ok((img, src_size)) => {
                             let out_size = img.size();
                             let handle = images.add(img);
@@ -316,15 +344,24 @@ pub(super) fn sync_texture_lightbox_ui(
                             state.texture_error = None;
                         }
                         Err(err) => {
+                            state.lightbox_catalog_stamp = Some(
+                                catalog_memo.get(&project.root, Some(&project.psd_overlay)),
+                            );
                             state.texture_error = Some(err);
                         }
                     }
                 }
                 Err(err) => {
+                    state.lightbox_dependency_stamps.clear();
+                    state.lightbox_catalog_stamp =
+                        Some(catalog_memo.get(&project.root, Some(&project.psd_overlay)));
                     state.texture_error = Some(err);
                 }
             },
             Err(err) => {
+                state.lightbox_dependency_stamps.clear();
+                state.lightbox_catalog_stamp =
+                    Some(catalog_memo.get(&project.root, Some(&project.psd_overlay)));
                 state.texture_error = Some(err);
             }
         }

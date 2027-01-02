@@ -357,12 +357,79 @@ pub struct CharacterPreviewMask {
     pub coverage: PreviewMaskCoverage,
 }
 
+/// Authoring semantic type of a texture, matching `textureType` in `.texture.hson`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum PreviewTextureType {
+    #[default]
+    Color,
+    Mask,
+    Data,
+}
+
+impl From<crate::texture::artwork::TextureType> for PreviewTextureType {
+    fn from(value: crate::texture::artwork::TextureType) -> Self {
+        match value {
+            crate::texture::artwork::TextureType::Color => Self::Color,
+            crate::texture::artwork::TextureType::Mask => Self::Mask,
+            crate::texture::artwork::TextureType::Data => Self::Data,
+        }
+    }
+}
+
+/// Authored color space of a texture, matching `colorSpace` in `.texture.hson`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum PreviewColorSpace {
+    #[default]
+    Srgb,
+    Linear,
+}
+
+impl From<crate::texture::artwork::ColorSpace> for PreviewColorSpace {
+    fn from(value: crate::texture::artwork::ColorSpace) -> Self {
+        match value {
+            crate::texture::artwork::ColorSpace::Srgb => Self::Srgb,
+            crate::texture::artwork::ColorSpace::Linear => Self::Linear,
+        }
+    }
+}
+
+/// Returns true when `path` refers to a `.texture.hson` descriptor (ignoring any `#label` suffix).
+pub fn is_texture_hson_str(path: &str) -> bool {
+    crate::texture::composite::is_texture_hson_str(path)
+}
+
+/// Validates a texture descriptor `image` reference using the exact runtime catalog/loader rules
+/// (rejecting nested `.texture.hson` including `inner.texture.hson#label.png`, URI schemes,
+/// trailing `#`, `#label` sub-assets, and malformed `AssetPath` syntax).
+pub fn validate_texture_image_reference(raw: &str, resolved: Option<&str>) -> Result<(), String> {
+    crate::texture::composite::validate_texture_image_reference(raw, resolved, false)
+}
+
+/// Normalizes a relative virtual asset path using `/` separators while rejecting rooted paths,
+/// URI schemes, `#` sub-asset labels, drive prefixes, and `..` traversals escaping the project asset root.
+pub fn normalize_virtual_asset_path(raw: &str) -> Result<String, String> {
+    crate::texture::composite::normalize_virtual_asset_path(raw)
+}
+
+/// Resolves a composite `.texture.hson` layer path against its descriptor's virtual path using
+/// the exact same containment rules as runtime composite loading.
+pub fn resolve_composite_layer_virtual_path(
+    descriptor_virtual_path: &str,
+    relative: &str,
+) -> Result<String, String> {
+    crate::texture::composite::resolve_layer_virtual_path(descriptor_virtual_path, relative)
+}
+
 /// One resolved layer in a composed character standing-art preview, sorted back-to-front by `layer`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CharacterPreviewLayer {
     pub part_id: String,
     pub slot_name: Option<String>,
     pub texture_id: String,
+    /// Authoritative virtual path within the project asset root (never redirected to physical disk).
+    pub virtual_path: String,
+    /// Originating `.texture.hson` descriptor virtual path when backed by a texture descriptor (T6).
+    pub descriptor_path: Option<String>,
     pub image_path: std::path::PathBuf,
     /// Optional sub-rectangle `[left, top, width, height]` in source image pixels when backed by an atlas.
     pub rect: Option<[f32; 4]>,
@@ -372,6 +439,8 @@ pub struct CharacterPreviewLayer {
     pub blend: PreviewBlendMode,
     pub mask: Option<CharacterPreviewMask>,
     pub color: [u8; 4],
+    pub texture_type: PreviewTextureType,
+    pub color_space: PreviewColorSpace,
 }
 
 /// A named category of poses/expressions derived structurally from a character's `.char.hson` slots.
@@ -398,16 +467,45 @@ pub struct CharacterPreviewSpec {
 pub struct TexturePreviewSpec {
     pub texture_id: String,
     pub virtual_path: String,
+    /// Originating `.texture.hson` descriptor virtual path when backed by a texture descriptor (T6).
+    pub descriptor_path: Option<String>,
     pub image_path: std::path::PathBuf,
     /// Optional sub-rectangle `[left, top, width, height]` in source image pixels for atlas regions.
     pub rect: Option<[f32; 4]>,
+    pub texture_type: PreviewTextureType,
+    pub color_space: PreviewColorSpace,
+}
+
+/// Resolves the project's configured `texturesDir` virtual path using runtime `settings.hson` rules,
+/// falling back to `"textures"` when `settings.hson` is absent or invalid.
+///
+/// Inspects `overlay` by reference for `"settings.hson"` without cloning `overlay`'s file buffers.
+pub fn resolve_textures_dir_virtual_path(
+    asset_root: &std::path::Path,
+    overlay: Option<&crate::vfs::VfsOverlay>,
+) -> String {
+    let mut vfs = crate::vfs::HdpVfs::new_with_config(asset_root, "settings.hson", "startup.hks");
+    if let Some(ov) = overlay
+        && let Some(override_res) =
+            crate::vfs::lookup_overlay_settings_override(ov, "settings.hson")
+    {
+        match override_res {
+            Ok(pinned_bytes) => {
+                vfs = vfs.with_pinned_settings_bytes(pinned_bytes);
+            }
+            Err(()) => return "textures".to_string(),
+        }
+    }
+    vfs.load_textures_dir_path()
+        .map(|p| p.trim_start_matches('/').replace('\\', "/"))
+        .unwrap_or_else(|_| "textures".to_string())
 }
 
 /// Cached read-only preview catalog for fast repeated pose composition and texture lookups in editors.
 #[derive(Clone, Debug)]
 pub struct AuthoringPreviewCatalog {
     asset_root: std::path::PathBuf,
-    overlay: crate::vfs::VfsOverlay,
+    overlay: std::sync::Arc<crate::vfs::VfsOverlay>,
     textures: crate::texture::TextureCatalog,
     characters: crate::character::CharacterCatalog,
 }
@@ -426,13 +524,14 @@ impl AuthoringPreviewCatalog {
     ) -> Result<Self, String> {
         let vfs = crate::vfs::HdpVfs::new_with_config(asset_root, "settings.hson", "startup.hks")
             .with_overlay(overlay.clone());
+        let overlay_arc = vfs.overlay();
         let textures = crate::texture::load_texture_catalog(&vfs)
             .map_err(|err| format!("failed to load texture catalog: {err}"))?;
         let characters = crate::character::load_character_catalog(&vfs)
             .map_err(|err| format!("failed to load character catalog: {err}"))?;
         Ok(Self {
             asset_root: asset_root.to_path_buf(),
-            overlay: overlay.clone(),
+            overlay: overlay_arc,
             textures,
             characters,
         })
@@ -547,10 +646,24 @@ impl AuthoringPreviewCatalog {
                         }
                     },
                 });
+                let meta = self.textures.metadata_for_path(&part.path);
+                let texture_type = PreviewTextureType::from(meta.texture_type);
+                let color_space = PreviewColorSpace::from(
+                    meta.color_space
+                        .unwrap_or(crate::texture::artwork::ColorSpace::Srgb),
+                );
+                let virtual_path = part.path.trim_start_matches('/').replace('\\', "/");
+                let descriptor_path = self
+                    .textures
+                    .resolve(&texture_id)
+                    .and_then(|def| def.descriptor_path.as_deref())
+                    .map(|p| p.trim_start_matches('/').replace('\\', "/"));
                 CharacterPreviewLayer {
                     part_id: part.id,
                     slot_name,
                     texture_id,
+                    virtual_path,
+                    descriptor_path,
                     image_path,
                     rect,
                     offset: [part.offset.x, part.offset.y],
@@ -558,6 +671,8 @@ impl AuthoringPreviewCatalog {
                     blend,
                     mask,
                     color: part.color,
+                    texture_type,
+                    color_space,
                 }
             })
             .collect();
@@ -579,46 +694,62 @@ impl AuthoringPreviewCatalog {
         })
     }
 
-    /// Resolve a texture catalog ID (such as a background or still) to its backing disk image path and optional sub-rect.
+    /// Resolve a texture catalog ID (such as a background, still, atlas region, or composite
+    /// `.texture.hson`) to its authoritative virtual path, disk path, region rect, and color
+    /// metadata without collapsing composite descriptors to their first layer.
     pub fn resolve_texture(&self, texture_id: &str) -> Result<TexturePreviewSpec, String> {
         let def = self
             .textures
             .resolve(texture_id)
             .ok_or_else(|| format!("texture `{texture_id}` is not defined"))?;
-        let (virtual_path, rect) =
-            resolve_texture_preview_target(&self.asset_root, &self.overlay, &def.path, def.rect);
-        Ok(TexturePreviewSpec {
-            texture_id: texture_id.to_string(),
-            image_path: resolve_virtual_image_path(&self.asset_root, &self.overlay, &virtual_path),
-            virtual_path,
-            rect,
-        })
+        Ok(self.build_texture_preview_spec(
+            texture_id.to_string(),
+            &def.path,
+            def.rect,
+            def.descriptor_path.as_deref(),
+        ))
     }
 
-    /// Resolve all declared textures in the project for browsing/previewing.
+    /// Resolve all declared textures in the project for browsing/previewing, preserving
+    /// authoritative `.texture.hson` composite paths, atlas regions, and color metadata.
     pub fn all_textures(&self) -> Vec<TexturePreviewSpec> {
         self.textures
-            .entries_with_rects()
+            .entries_with_details()
             .into_iter()
-            .map(|(texture_id, raw_path, raw_rect)| {
-                let (virtual_path, rect) = resolve_texture_preview_target(
-                    &self.asset_root,
-                    &self.overlay,
+            .map(|(texture_id, raw_path, raw_rect, descriptor_path)| {
+                self.build_texture_preview_spec(
+                    texture_id,
                     &raw_path,
                     raw_rect,
-                );
-                TexturePreviewSpec {
-                    texture_id,
-                    image_path: resolve_virtual_image_path(
-                        &self.asset_root,
-                        &self.overlay,
-                        &virtual_path,
-                    ),
-                    virtual_path,
-                    rect,
-                }
+                    descriptor_path.as_deref(),
+                )
             })
             .collect()
+    }
+
+    fn build_texture_preview_spec(
+        &self,
+        texture_id: String,
+        raw_path: &str,
+        rect: Option<[f32; 4]>,
+        raw_descriptor_path: Option<&str>,
+    ) -> TexturePreviewSpec {
+        let meta = self.textures.metadata_for_path(raw_path);
+        let virtual_path = raw_path.trim_start_matches('/').replace('\\', "/");
+        let descriptor_path =
+            raw_descriptor_path.map(|p| p.trim_start_matches('/').replace('\\', "/"));
+        TexturePreviewSpec {
+            texture_id,
+            image_path: resolve_virtual_image_path(&self.asset_root, &self.overlay, &virtual_path),
+            virtual_path,
+            descriptor_path,
+            rect,
+            texture_type: PreviewTextureType::from(meta.texture_type),
+            color_space: PreviewColorSpace::from(
+                meta.color_space
+                    .unwrap_or(crate::texture::artwork::ColorSpace::Srgb),
+            ),
+        }
     }
 }
 
@@ -632,34 +763,6 @@ fn resolve_virtual_image_path(
         return target.clone();
     }
     asset_root.join(trimmed)
-}
-
-fn resolve_texture_preview_target(
-    asset_root: &std::path::Path,
-    overlay: &crate::vfs::VfsOverlay,
-    virtual_path: &str,
-    rect: Option<[f32; 4]>,
-) -> (String, Option<[f32; 4]>) {
-    // Composite `.texture.hson` textures store the descriptor path itself; resolve their
-    // base layer image for static preview when possible.
-    if virtual_path.ends_with(".texture.hson") {
-        let vfs = crate::vfs::HdpVfs::new_with_config(asset_root, "settings.hson", "startup.hks")
-            .with_overlay(overlay.clone());
-        if let Ok(source) = vfs.read_text(virtual_path)
-            && let Ok(file) = hiraku_script::hson::from_str::<crate::texture::TextureFile>(&source)
-            && let Some(layers) = file.layers
-            && let Some(first) = layers.first()
-        {
-            let resolved = vfs.resolve_path(Some(virtual_path), &first.image);
-            let layer_rect = rect.or_else(|| {
-                first
-                    .rect
-                    .map(|[x, y, w, h]| [x as f32, y as f32, w as f32, h as f32])
-            });
-            return (resolved, layer_rect);
-        }
-    }
-    (virtual_path.to_string(), rect)
 }
 
 /// Compose a character's layered standing-art preview specification from `asset_root`,
@@ -2582,6 +2685,87 @@ mod tests {
         let all = resolve_all_texture_previews(&root).expect("all textures");
         assert!(all.iter().any(|t| t.texture_id == "bg/courtyard"));
         assert!(all.iter().any(|t| t.texture_id == "hero/body"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn t5_t10_authoritative_catalog_preserves_composite_alias_regions_and_color_metadata() {
+        let root = std::env::temp_dir().join(format!(
+            "hiraku_authoring_t5_t10_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("textures/stand")).unwrap();
+        std::fs::write(root.join("settings.hson"), ".{ texturesDir: \"textures\" }\n").unwrap();
+        std::fs::write(
+            root.join("textures/stand/sheet_01.texture.hson"),
+            r#".{
+                name: "aliases/custom_composite",
+                textureType: "color",
+                colorSpace: "linear",
+                layers: [
+                    .{ image: "base.png" },
+                    .{ image: "diff.png", offset: (4, 4), blend: "replace" },
+                ],
+                regions: .{
+                    "aliases/crop_a": [0, 0, 16, 16],
+                },
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("textures/stand/mask_01.texture.hson"),
+            r#".{
+                name: "masks/alpha",
+                textureType: "mask",
+                image: "mask.png",
+            }"#,
+        )
+        .unwrap();
+
+        let catalog = AuthoringPreviewCatalog::load(&root).expect("load catalog");
+        let comp = catalog
+            .resolve_texture("aliases/custom_composite")
+            .expect("custom composite alias resolves");
+        assert_eq!(comp.virtual_path, "textures/stand/sheet_01.texture.hson");
+        assert_eq!(comp.rect, None);
+        assert_eq!(comp.texture_type, PreviewTextureType::Color);
+        assert_eq!(comp.color_space, PreviewColorSpace::Linear);
+
+        let region = catalog
+            .resolve_texture("aliases/crop_a")
+            .expect("composite atlas region resolves without first-layer collapse");
+        assert_eq!(region.virtual_path, "textures/stand/sheet_01.texture.hson");
+        assert_eq!(region.rect, Some([0.0, 0.0, 16.0, 16.0]));
+        assert_eq!(region.color_space, PreviewColorSpace::Linear);
+
+        let mask = catalog
+            .resolve_texture("masks/alpha")
+            .expect("mask metadata preserved");
+        assert_eq!(mask.texture_type, PreviewTextureType::Mask);
+        assert_eq!(mask.color_space, PreviewColorSpace::Linear);
+
+        // Shared virtual resolver parity check.
+        assert_eq!(
+            resolve_composite_layer_virtual_path("textures/stand/sheet_01.texture.hson", "base.png")
+                .unwrap(),
+            "textures/stand/base.png"
+        );
+        assert!(
+            resolve_composite_layer_virtual_path(
+                "textures/stand/sheet_01.texture.hson",
+                "../../../etc/passwd"
+            )
+            .is_err()
+        );
+        assert!(
+            resolve_composite_layer_virtual_path(
+                "textures/stand/sheet_01.texture.hson",
+                "/textures/base.png"
+            )
+            .is_err()
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }

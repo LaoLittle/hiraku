@@ -394,6 +394,12 @@ pub(crate) struct HdpVfs {
 pub(crate) enum VfsError {
     #[error("path not found: {0}")]
     NotFound(String),
+    #[error("file `{path}` size ({size} bytes) exceeds maximum allowed {limit} bytes")]
+    FileTooLarge {
+        path: String,
+        size: u64,
+        limit: usize,
+    },
     #[error("failed to read file: {0}")]
     Io(#[from] std::io::Error),
     #[error("failed to read HDP archive: {0}")]
@@ -402,6 +408,112 @@ pub(crate) enum VfsError {
     Utf8(#[from] std::string::FromUtf8Error),
     #[error("failed to load settings data `{path}`: {message}")]
     SettingsData { path: String, message: String },
+}
+
+pub(crate) const MAX_VIDEO_ASSET_READ_BYTES: usize = 256 * 1024 * 1024; // 256 MiB
+pub(crate) const MAX_ARCHIVE_STREAM_READ_BYTES: usize = 512 * 1024 * 1024; // 512 MiB
+
+fn is_top_level_hdp_archive_or_volume(lower: &str) -> bool {
+    if let Some((_, entry)) = split_hdp_asset_path(lower) {
+        return entry.is_empty();
+    }
+    if lower.ends_with(".hdp") {
+        return true;
+    }
+    if let Some((stem, ext)) = lower.rsplit_once('.')
+        && stem.ends_with(".hdp")
+        && ext.len() == 3
+        && ext.bytes().all(|b| b.is_ascii_digit())
+    {
+        return true;
+    }
+    false
+}
+
+/// Returns the hard maximum encoded byte size permitted when reading `path` through an
+/// [`AssetReader`]. Unknown or arbitrary extensions remain strictly capped at
+/// [`crate::texture::composite::MAX_ENCODED_LAYER_BYTES`] (never uncapped).
+pub(crate) fn asset_byte_limit_for_path(path: &Path) -> usize {
+    let lower = path.to_string_lossy().trim().to_ascii_lowercase();
+    if lower.ends_with(".texture.hson") {
+        return crate::texture::composite::MAX_DESCRIPTOR_BYTES;
+    }
+    if is_top_level_hdp_archive_or_volume(&lower) {
+        return MAX_ARCHIVE_STREAM_READ_BYTES;
+    }
+    let ext = Path::new(&lower)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("");
+    if matches!(
+        ext,
+        "mkv" | "webm" | "mkva" | "webma" | "mp4" | "mov" | "m4v"
+    ) {
+        return MAX_VIDEO_ASSET_READ_BYTES;
+    }
+    crate::texture::composite::MAX_ENCODED_LAYER_BYTES
+}
+
+/// Looks up a `settings.hson` override, deletion, or redirect inside `overlay` by reference
+/// without cloning the overlay's multi-megabyte file map.
+///
+/// Returns:
+/// - `None` when `overlay` has no entry matching `settings_key` (caller should read from disk).
+/// - `Some(Ok(None))` when `settings_key` is hidden/deleted in `overlay` or redirected to a missing file.
+/// - `Some(Ok(Some(bytes)))` when `settings_key` is overridden in memory or redirected to an existing file.
+/// - `Some(Err(()))` when reading a redirected `settings_key` fails with a non-`NotFound` error.
+pub(crate) fn lookup_overlay_settings_override(
+    overlay: &VfsOverlay,
+    settings_key: &str,
+) -> Option<Result<Option<Arc<[u8]>>, ()>> {
+    if overlay.is_empty() {
+        return None;
+    }
+    let norm_target = normalize_overlay_key(settings_key);
+    if norm_target.is_empty() {
+        return None;
+    }
+    let file_name = Path::new(&norm_target)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(&norm_target);
+    let key_could_match = |raw: &str| -> bool {
+        raw == norm_target
+            || (raw.len() >= file_name.len()
+                && raw.to_ascii_lowercase().contains(file_name)
+                && normalize_overlay_key(raw) == norm_target)
+    };
+
+    if overlay.deleted.contains(&norm_target) || overlay.deleted.iter().any(|k| key_could_match(k))
+    {
+        return Some(Ok(None));
+    }
+    if let Some(bytes) = overlay.files.get(&norm_target) {
+        return Some(Ok(Some(Arc::<[u8]>::from(bytes.as_slice()))));
+    }
+    if let Some((_, bytes)) = overlay.files.iter().find(|(k, _)| key_could_match(k)) {
+        return Some(Ok(Some(Arc::<[u8]>::from(bytes.as_slice()))));
+    }
+    let redirect_target = overlay.redirects.get(&norm_target).or_else(|| {
+        overlay
+            .redirects
+            .iter()
+            .find(|(k, _)| key_could_match(k))
+            .map(|(_, v)| v)
+    });
+    if let Some(target) = redirect_target {
+        return Some(
+            match platform::read_redirect_bounded(
+                target,
+                crate::texture::composite::MAX_DESCRIPTOR_BYTES,
+            ) {
+                Ok(bytes) => Ok(Some(Arc::<[u8]>::from(bytes))),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(_) => Err(()),
+            },
+        );
+    }
+    None
 }
 
 fn invalid_settings_data(path: &str, message: String) -> VfsError {
@@ -910,6 +1022,83 @@ impl HdpVfs {
         Ok(String::from_utf8(self.read_bytes(path)?)?)
     }
 
+    pub(crate) fn read_text_bounded(&self, path: &str, max_bytes: usize) -> Result<String, VfsError> {
+        Ok(String::from_utf8(self.read_bytes_bounded(path, max_bytes)?)?)
+    }
+
+    pub(crate) fn read_bytes_bounded(
+        &self,
+        path: &str,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, VfsError> {
+        if let Some(ref pinned) = self.pinned_settings
+            && path == self.settings_path
+        {
+            return match pinned {
+                Some(bytes) => {
+                    if bytes.len() > max_bytes {
+                        return Err(VfsError::FileTooLarge {
+                            path: path.to_string(),
+                            size: bytes.len() as u64,
+                            limit: max_bytes,
+                        });
+                    }
+                    Ok(bytes.to_vec())
+                }
+                None => Err(VfsError::NotFound(path.to_string())),
+            };
+        }
+        if !self.overlay.is_empty() && split_hdp_asset_path(path).is_none() {
+            let key = normalize_overlay_key(path);
+            if self.overlay.deleted.contains(&key) {
+                return Err(VfsError::NotFound(path.to_string()));
+            }
+            if let Some(bytes) = self.overlay.files.get(&key) {
+                if bytes.len() > max_bytes {
+                    return Err(VfsError::FileTooLarge {
+                        path: path.to_string(),
+                        size: bytes.len() as u64,
+                        limit: max_bytes,
+                    });
+                }
+                return Ok(bytes.clone());
+            }
+            if let Some(target) = self.overlay.redirects.get(&key) {
+                return platform::read_redirect_bounded(target, max_bytes)
+                    .map_err(|err| map_fs_not_found(err, target.display().to_string()));
+            }
+        }
+        if let Some((archive_name, entry)) = split_hdp_asset_path(path) {
+            if let Some(archive) = self.archive_store.archive() {
+                if let Some(meta) = archive.index().files.get(&entry)
+                    && meta.decoded_size > max_bytes as u64
+                {
+                    return Err(VfsError::FileTooLarge {
+                        path: format!("{archive_name}!{entry}"),
+                        size: meta.decoded_size,
+                        limit: max_bytes,
+                    });
+                }
+                let bytes = archive
+                    .read_file(&entry)
+                    .map_err(|error| map_hdp_not_found(error, format!("{archive_name}!{entry}")))?;
+                if bytes.len() > max_bytes {
+                    return Err(VfsError::FileTooLarge {
+                        path: format!("{archive_name}!{entry}"),
+                        size: bytes.len() as u64,
+                        limit: max_bytes,
+                    });
+                }
+                return Ok(bytes);
+            }
+            return Err(VfsError::NotFound(archive_name));
+        }
+
+        let full_path = self.root.join(path);
+        platform::read_bounded(&self.root, Path::new(path), max_bytes)
+            .map_err(|err| map_fs_not_found(err, full_path.display().to_string()))
+    }
+
     pub(crate) fn read_bytes(&self, path: &str) -> Result<Vec<u8>, VfsError> {
         if let Some(ref pinned) = self.pinned_settings
             && path == self.settings_path
@@ -946,16 +1135,49 @@ impl HdpVfs {
             .map_err(|err| map_fs_not_found(err, full_path.display().to_string()))
     }
 
+    #[cfg(test)]
     async fn read_bytes_async(&self, path: &str) -> Result<Vec<u8>, VfsError> {
+        self.read_bytes_async_with_limit(path, None).await
+    }
+
+    async fn read_bytes_async_with_limit(
+        &self,
+        path: &str,
+        max_bytes: Option<usize>,
+    ) -> Result<Vec<u8>, VfsError> {
         let Some((archive_name, entry)) = split_hdp_asset_path(path) else {
-            return self.read_bytes(path);
+            return match max_bytes {
+                Some(limit) => self.read_bytes_bounded(path, limit),
+                None => self.read_bytes(path),
+            };
         };
         loop {
             let Some(archive) = self.archive_store.archive() else {
                 return Err(VfsError::NotFound(archive_name));
             };
+            if let Some(limit) = max_bytes
+                && let Some(meta) = archive.index().files.get(&entry)
+                && meta.decoded_size > limit as u64
+            {
+                return Err(VfsError::FileTooLarge {
+                    path: format!("{archive_name}!{entry}"),
+                    size: meta.decoded_size,
+                    limit,
+                });
+            }
             match archive.read_file(&entry) {
-                Ok(bytes) => return Ok(bytes),
+                Ok(bytes) => {
+                    if let Some(limit) = max_bytes
+                        && bytes.len() > limit
+                    {
+                        return Err(VfsError::FileTooLarge {
+                            path: format!("{archive_name}!{entry}"),
+                            size: bytes.len() as u64,
+                            limit,
+                        });
+                    }
+                    return Ok(bytes);
+                }
                 Err(HdpError::MissingVolume(volume)) => {
                     self.archive_store.wait_for_volume(volume).await?;
                 }
@@ -1114,8 +1336,9 @@ impl HdpAssetReader {
     }
 
     async fn read_virtual_bytes_async(&self, path: &Path) -> Result<Vec<u8>, AssetReaderError> {
+        let limit = asset_byte_limit_for_path(path);
         self.vfs
-            .read_bytes_async(&path.to_string_lossy())
+            .read_bytes_async_with_limit(&path.to_string_lossy(), Some(limit))
             .await
             .map_err(vfs_to_reader_error)
     }
@@ -1283,6 +1506,12 @@ fn map_hdp_not_found(error: HdpError, path: String) -> VfsError {
 fn vfs_to_reader_error(error: VfsError) -> AssetReaderError {
     match error {
         VfsError::NotFound(path) => AssetReaderError::NotFound(PathBuf::from(path)),
+        VfsError::FileTooLarge { path, size, limit } => AssetReaderError::from(
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("file `{path}` size ({size} bytes) exceeds maximum allowed {limit} bytes"),
+            ),
+        ),
         VfsError::Io(error) => AssetReaderError::from(error),
         VfsError::Hdp(error) => {
             AssetReaderError::from(std::io::Error::new(std::io::ErrorKind::InvalidData, error))
@@ -1501,5 +1730,37 @@ mod tests {
             .expect("republish after clear must succeed");
         assert!(store.is_ready());
         assert_eq!(vfs.read_bytes("hdp://main.hdp/data.txt").unwrap(), b"game-b");
+    }
+
+    #[test]
+    fn t1_asset_byte_limit_never_leaves_unknown_extensions_uncapped() {
+        assert_eq!(
+            asset_byte_limit_for_path(Path::new("textures/cg/ev01.texture.hson")),
+            crate::texture::composite::MAX_DESCRIPTOR_BYTES
+        );
+        assert_eq!(
+            asset_byte_limit_for_path(Path::new("textures/huge.png")),
+            crate::texture::composite::MAX_ENCODED_LAYER_BYTES
+        );
+        assert_eq!(
+            asset_byte_limit_for_path(Path::new("textures/huge.bin")),
+            crate::texture::composite::MAX_ENCODED_LAYER_BYTES
+        );
+        assert_eq!(
+            asset_byte_limit_for_path(Path::new("textures/no_extension_payload")),
+            crate::texture::composite::MAX_ENCODED_LAYER_BYTES
+        );
+        assert_eq!(
+            asset_byte_limit_for_path(Path::new("main.hdp/textures/huge.bin")),
+            crate::texture::composite::MAX_ENCODED_LAYER_BYTES
+        );
+        assert_eq!(
+            asset_byte_limit_for_path(Path::new("main.hdp")),
+            MAX_ARCHIVE_STREAM_READ_BYTES
+        );
+        assert_eq!(
+            asset_byte_limit_for_path(Path::new("main.hdp.001")),
+            MAX_ARCHIVE_STREAM_READ_BYTES
+        );
     }
 }

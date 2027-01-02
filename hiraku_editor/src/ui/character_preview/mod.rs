@@ -27,9 +27,7 @@ mod state;
 #[cfg(test)]
 mod tests;
 
-use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 
 use bevy::{
     asset::RenderAssetUsages,
@@ -39,7 +37,7 @@ use bevy::{
         constants::{fonts, size},
         font_styles::InheritableFont,
     },
-    image::{CompressedImageFormats, ImageSampler, ImageType},
+    image::ImageSampler,
     input::mouse::{MouseMotion, MouseScrollUnit, MouseWheel},
     input_focus::InputFocus,
     picking::{cursor::EntityCursor, hover::HoverMap},
@@ -53,10 +51,13 @@ use hiraku_petals::{
     PetalsButton, PetalsButtonVariant, PetalsTextInput, PetalsTextInputContainer, PetalsToolButton,
     petals_caption,
 };
-use hiraku_engine::authoring::{
-    AuthoringPreviewCatalog, CharacterPoseGroup, CharacterPreviewLayer, CharacterPreviewMask,
-    CharacterPreviewSpec, PreviewBlendMode, PreviewMaskCoverage, PreviewMaskKind,
-    TexturePreviewSpec,
+use hiraku_engine::{
+    BlendSpace,
+    authoring::{
+        AuthoringPreviewCatalog, CharacterPoseGroup, CharacterPreviewLayer, CharacterPreviewMask,
+        CharacterPreviewSpec, PreviewBlendMode, PreviewColorSpace, PreviewMaskCoverage,
+        PreviewMaskKind, PreviewTextureType, TexturePreviewSpec,
+    },
 };
 
 use crate::ui::file_dialog::{
@@ -107,9 +108,14 @@ use self::components::{
 };
 pub use self::components::{CharactersWorkspaceRoot, TexturePreviewLightbox};
 pub use self::composite::{
-    CompositeBounds, composite_layers_rgba, compute_composite_bounds, compute_display_dimensions,
+    CompositeBounds, composite_layers_rgba, composite_layers_rgba_with_blend_space,
+    compute_composite_bounds, compute_display_dimensions,
 };
-use self::composite::{render_character_preview_image, render_texture_preview_image};
+use self::composite::{
+    render_character_preview_image, render_texture_preview_image,
+};
+#[cfg(test)]
+use self::composite::render_character_preview_image_with_budget;
 use self::lightbox::sync_texture_lightbox_ui;
 pub use self::lightbox::texture_preview_lightbox_scene;
 use self::observers::{
@@ -138,8 +144,9 @@ pub use self::snippets::{
 };
 use self::state::{
     CHAR_MAX_ZOOM, CHAR_MIN_ZOOM, DecodedImageCache, LIGHTBOX_H, LIGHTBOX_STAGE_H,
-    LIGHTBOX_STAGE_W, LIGHTBOX_W, MAX_CACHED_SOURCE_IMAGES, MAX_COMPOSITE_DIM, MAX_ORBIT_PITCH,
-    MAX_TEXTURE_LIGHTBOX_DIM, MAX_VISIBLE_POSE_CHIPS, MAX_VISIBLE_ROSTER_CHIPS, ORBIT_SENSITIVITY,
+    LIGHTBOX_STAGE_W, LIGHTBOX_W, MAX_COMPOSITE_DIM, MAX_ORBIT_PITCH, MAX_TEXTURE_LIGHTBOX_DIM,
+    MAX_VISIBLE_POSE_CHIPS, MAX_VISIBLE_ROSTER_CHIPS, ORBIT_SENSITIVITY, TextureCatalogStampMemo,
+    collect_texture_preview_dependency_stamps, overlay_fingerprint,
 };
 pub use self::state::{
     CharacterPreviewSet, CharacterPreviewState, CharacterPreviewTarget, DecodedRgbaImage,

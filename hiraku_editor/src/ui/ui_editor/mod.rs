@@ -43,6 +43,9 @@ use bevy::prelude::{App, IntoScheduleConfigs, Plugin, Update};
 
 pub(super) const MAX_UI_TEXTURE_CACHE: usize = 64;
 pub(super) const MAX_UI_PREVIEW_TEXTURE_DIM: u32 = 1024;
+/// Aggregate byte budget for all composited depth-slice images of one UI canvas rebuild
+/// (R4b-P1). Exceeding it degrades to one coarse trailing slice instead of allocating more.
+pub(super) const MAX_UI_PREVIEW_SLICE_BYTES: usize = 24 << 20;
 
 pub struct UiEditorPlugin;
 

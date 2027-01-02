@@ -1,15 +1,19 @@
+use super::{MAX_UI_PREVIEW_SLICE_BYTES, MAX_UI_PREVIEW_TEXTURE_DIM};
 use super::components::{
-    PreviewStateChip, UiCanvasResizeHandle, UiCanvasStageRoot, UiCanvasWidgetBox,
-    UiCenterHeaderLabel, UiCodeEditorInput, UiCodePane, UiFieldSeed, UiInspectorBody, UiLeftBody,
-    UiModeToggleLabel, UiVisualViewport, UiZoomLabel,
+    PreviewStateChip, UiCanvasCompositedLayer, UiCanvasResizeHandle, UiCanvasStageRoot,
+    UiCanvasVisualNode, UiCanvasWidgetBox, UiCenterHeaderLabel, UiCodeEditorInput, UiCodePane,
+    UiFieldSeed, UiInspectorBody, UiLeftBody, UiModeToggleLabel, UiVisualViewport, UiZoomLabel,
 };
 use super::inspector::rebuild_right_inspector;
 use super::outline::{on_canvas_resize_press, on_canvas_widget_press, rebuild_left_pane};
-use super::state::{UiEditorState, UiPreviewState};
+use super::state::{
+    ActiveUiDrag, UiCanvasCompositor, UiCanvasSliceImage, UiDepthFlush, UiDragKind, UiEditorState,
+    UiPreviewState,
+};
 use crate::icons::Icon;
 use crate::layout::WorkbenchWorkspaceTab;
 use crate::model::EditorProject;
-use crate::model::ui_document::UiWidgetKind;
+use crate::model::ui_document::{UiWidgetKind, UiWidgetNode};
 use crate::theme::colors;
 use crate::ui::multi_window::{DetachablePanel, MultiWindowManager};
 use crate::ui::start_screen::AppViewMode;
@@ -241,56 +245,114 @@ pub(super) fn rebuild_center_canvas(
     let Ok((stage_ent, mut stage_node)) = q_stage.single_mut() else {
         return;
     };
-    stage_node.width = px((cw * scale).round());
-    stage_node.height = px((ch * scale).round());
+    let stage_w_px = (cw * scale).round().max(1.0);
+    let stage_h_px = (ch * scale).round().max(1.0);
+    stage_node.width = px(stage_w_px);
+    stage_node.height = px(stage_h_px);
     commands.entity(stage_ent).despawn_children();
 
+    // Reuse previous slice image handles in paint order (R4b-P1): live-drag rebuilds overwrite
+    // existing assets in place instead of churning new handles every frame.
+    let mut reusable_handles = std::mem::take(&mut state.composited_canvas_handles).into_iter();
+
     if state.code_mode {
+        for old in reusable_handles {
+            images.remove(&old);
+        }
+        state.compositor_scratch = None;
         return;
     }
 
-    // Optional subtle 3x3 guide grid
-    if state.show_grid {
-        let grid_color = Color::srgba(1.0, 1.0, 1.0, 0.06);
-        for frac in [0.25f32, 0.5, 0.75] {
-            let vline = commands
-                .spawn((
-                    Node {
-                        position_type: PositionType::Absolute,
-                        left: percent(frac * 100.0),
-                        top: px(0),
-                        width: px(1),
-                        height: percent(100),
-                        ..default()
-                    },
-                    BackgroundColor(grid_color),
-                    Pickable::IGNORE,
-                ))
-                .id();
-            let hline = commands
-                .spawn((
-                    Node {
-                        position_type: PositionType::Absolute,
-                        left: px(0),
-                        top: percent(frac * 100.0),
-                        width: percent(100),
-                        height: px(1),
-                        ..default()
-                    },
-                    BackgroundColor(grid_color),
-                    Pickable::IGNORE,
-                ))
-                .id();
-            commands.entity(stage_ent).add_children(&[vline, hline]);
-        }
-    }
-
     let nodes_snapshot = state.model.nodes.clone();
+    let paint_order = compute_ui_widget_paint_order(&nodes_snapshot);
+    let active_doc = state.active_doc.clone();
+    let active_drag = state.drag.clone();
     let selected_id = state.selected_widget;
     let preview_state = state.preview_state;
 
-    for w in &nodes_snapshot {
-        let [x, y, rw, rh] = w.resolved_rect;
+    // Destination-aware working-space compositor for widget surfaces and textures (T10),
+    // matching runtime `crates/hiraku_engine/src/render/color_ui.rs` in BOTH Linear and Srgb modes,
+    // flushed in ordered depth slices around interleaved non-composited widgets (`Text`, etc.: P1-8).
+    // Each slice is cropped to its dirty bounds and positioned at its canvas rect; the aggregate
+    // slice bytes are capped by `MAX_UI_PREVIEW_SLICE_BYTES` (R4b-P1).
+    let comp_scale = (f64::from(MAX_UI_PREVIEW_TEXTURE_DIM)
+        / f64::from(stage_w_px.max(stage_h_px)))
+    .min(1.0) as f32;
+    let comp_w = ((stage_w_px * comp_scale).round() as u32).clamp(1, MAX_UI_PREVIEW_TEXTURE_DIM);
+    let comp_h = ((stage_h_px * comp_scale).round() as u32).clamp(1, MAX_UI_PREVIEW_TEXTURE_DIM);
+    let clear_srgb = [0.05, 0.055, 0.07];
+    let mut compositor = match state.compositor_scratch.take() {
+        Some(mut scratch) => {
+            scratch.reset(comp_w, comp_h, clear_srgb, project.blend_space);
+            scratch
+        }
+        None => UiCanvasCompositor::new(comp_w, comp_h, clear_srgb, project.blend_space),
+    };
+    compositor.set_slice_byte_budget(MAX_UI_PREVIEW_SLICE_BYTES);
+    let mut slice_handles: Vec<Handle<BevyImage>> = Vec::new();
+    // Uncomposited visuals deferred above the coarse trailing slice once the budget is exhausted.
+    let mut deferred_visuals: Vec<Entity> = Vec::new();
+    // One cache sync + one `settings.hson` probe shared by every texture of this rebuild (R4b-P2).
+    let mut texture_pass = state.begin_texture_pass(project);
+
+    let spawn_compositor_slice = |slice: UiCanvasSliceImage,
+                                  images: &mut Assets<BevyImage>,
+                                  reusable: &mut std::vec::IntoIter<Handle<BevyImage>>,
+                                  handles: &mut Vec<Handle<BevyImage>>,
+                                  commands: &mut Commands| {
+        let rect = slice.rect;
+        let bevy_img = slice.into_bevy_image();
+        let comp_handle = match reusable.next() {
+            Some(old) if images.contains(&old) => {
+                if let Some(mut existing) = images.get_mut(&old) {
+                    *existing = bevy_img;
+                }
+                old
+            }
+            _ => images.add(bevy_img),
+        };
+        let idx = handles.len();
+        handles.push(comp_handle.clone());
+        let pct = |v: u32, total: u32| percent(v as f32 / total as f32 * 100.0);
+        let surface_ent = commands
+            .spawn((
+                Node {
+                    position_type: PositionType::Absolute,
+                    left: pct(rect[0], comp_w),
+                    top: pct(rect[1], comp_h),
+                    width: pct(rect[2], comp_w),
+                    height: pct(rect[3], comp_h),
+                    ..default()
+                },
+                ImageNode::new(comp_handle),
+                UiCanvasCompositedLayer(idx, rect),
+                Pickable::IGNORE,
+            ))
+            .id();
+        commands.entity(stage_ent).add_child(surface_ent);
+    };
+
+    struct WidgetPaintSpec {
+        widget_id: usize,
+        sx: f32,
+        sy: f32,
+        sw: f32,
+        sh: f32,
+        is_sel: bool,
+    }
+    let mut paint_specs: Vec<WidgetPaintSpec> = Vec::with_capacity(paint_order.len());
+
+    // 1. Authored visual paint stack: interleave working-space composited artwork/surface slices
+    //    with non-composited Bevy UI visual previews (`Text`, placeholders, slider/checkbox glyphs)
+    //    in exact runtime tree + `.zIndex(...)` order.
+    for &wid in &paint_order {
+        let w = &nodes_snapshot[wid];
+        let [x, y, rw, rh] = effective_preview_rect_for_widget(
+            &nodes_snapshot,
+            wid,
+            active_doc.as_deref(),
+            active_drag.as_ref(),
+        );
         let sx = (x * scale).round();
         let sy = (y * scale).round();
         let sw = (rw * scale).round().max(12.0);
@@ -343,10 +405,15 @@ pub(super) fn rebuild_center_canvas(
                 .and_then(|b| b.literal.as_deref()),
             _ => None,
         };
-        let tex_handle =
-            tex_id.and_then(|id| state.resolve_texture_handle(id, project, images));
+        let decoded_tex =
+            tex_id.and_then(|id| {
+                state.resolve_decoded_texture_with(id, project, images, &mut texture_pass)
+            });
 
-        let bg_color = if w.kind == UiWidgetKind::Button
+        let bg_color = if w.kind.is_control_flow() {
+            // Structural `if`/`else`/`while` guides render in the editor overlay layer above.
+            Color::NONE
+        } else if w.kind == UiWidgetKind::Button
             && preview_state == UiPreviewState::Hovered
             && let Some(hs) = &w.hovered_surface_color
         {
@@ -355,7 +422,7 @@ pub(super) fn rebuild_center_canvas(
             Color::srgba(sf.r, sf.g, sf.b, sf.a * alpha_mult)
         } else if let Some(ov) = &w.overlay_color {
             Color::srgba(ov.r, ov.g, ov.b, ov.a * alpha_mult)
-        } else if tex_handle.is_some() {
+        } else if decoded_tex.is_some() {
             Color::NONE
         } else {
             match w.kind {
@@ -381,14 +448,292 @@ pub(super) fn rebuild_center_canvas(
                     Color::srgba(0.16, 0.22, 0.30, 0.75 * alpha_mult)
                 }
                 UiWidgetKind::Spacer => Color::srgba(0.45, 0.55, 0.65, 0.08),
-                UiWidgetKind::IfBranch | UiWidgetKind::ElseBranch => {
-                    Color::srgba(0.60, 0.38, 0.88, 0.08)
-                }
-                UiWidgetKind::LoopBlock => Color::srgba(0.22, 0.72, 0.72, 0.08),
                 UiWidgetKind::Text => Color::NONE,
                 _ => Color::srgba(0.18, 0.20, 0.24, 0.45),
             }
         };
+
+        let comp_rect = [
+            sx * comp_scale,
+            sy * comp_scale,
+            sw * comp_scale,
+            sh * comp_scale,
+        ];
+        let bg_srgba = bg_color.to_srgba();
+        if bg_srgba.alpha > 0.0 {
+            compositor.fill_rect(
+                comp_rect,
+                [bg_srgba.red, bg_srgba.green, bg_srgba.blue, bg_srgba.alpha],
+            );
+        }
+        if let Some(ref decoded) = decoded_tex {
+            let tint = w
+                .tint_color
+                .as_ref()
+                .map(|c| [c.r, c.g, c.b, c.a * alpha_mult])
+                .unwrap_or([1.0, 1.0, 1.0, alpha_mult]);
+            compositor.draw_image(comp_rect, decoded, tint);
+        }
+
+        let has_texture = decoded_tex.is_some();
+        let needs_uncomposited_visual = !has_texture
+            && matches!(
+                w.kind,
+                UiWidgetKind::Text
+                    | UiWidgetKind::Image
+                    | UiWidgetKind::Slider
+                    | UiWidgetKind::Progress
+                    | UiWidgetKind::TextInput
+                    | UiWidgetKind::Toggle
+                    | UiWidgetKind::Checkbox
+            );
+        if needs_uncomposited_visual {
+            let deferred = match compositor.request_depth_flush() {
+                UiDepthFlush::Slice(slice) => {
+                    spawn_compositor_slice(
+                        slice,
+                        images,
+                        &mut reusable_handles,
+                        &mut slice_handles,
+                        commands,
+                    );
+                    false
+                }
+                UiDepthFlush::Empty => false,
+                UiDepthFlush::Coarse => true,
+            };
+            let visual_ent = commands
+                .spawn((
+                    Node {
+                        position_type: PositionType::Absolute,
+                        left: px(sx),
+                        top: px(sy),
+                        width: px(sw),
+                        height: px(sh),
+                        overflow: Overflow::clip(),
+                        display: Display::Flex,
+                        align_items: if matches!(
+                            w.kind,
+                            UiWidgetKind::Button
+                                | UiWidgetKind::TextInput
+                                | UiWidgetKind::Checkbox
+                        ) {
+                            AlignItems::Center
+                        } else {
+                            AlignItems::FlexStart
+                        },
+                        justify_content: if matches!(
+                            w.kind,
+                            UiWidgetKind::Button | UiWidgetKind::Checkbox
+                        ) {
+                            JustifyContent::Center
+                        } else {
+                            JustifyContent::FlexStart
+                        },
+                        ..default()
+                    },
+                    BackgroundColor(Color::NONE),
+                    UiCanvasVisualNode(w.id),
+                    Pickable::IGNORE,
+                ))
+                .id();
+
+            if w.kind == UiWidgetKind::Text {
+                let preview_txt =
+                    mock_preview_text(w.content_literal.as_deref(), w.content_raw.as_deref());
+                let fs = (w.font_size.as_ref().map_or(36.0, |f| f.value) * scale).clamp(8.0, 72.0);
+                let col = w
+                    .color
+                    .as_ref()
+                    .map_or(Color::WHITE, |c| Color::srgba(c.r, c.g, c.b, c.a));
+                let txt_ent = commands
+                    .spawn_scene(bsn! {
+                        Text({preview_txt})
+                        TextFont {
+                            font: FontSourceTemplate::Handle(fonts::REGULAR),
+                            font_size: FontSize::Px(fs),
+                        }
+                        TextColor({col})
+                        Pickable::IGNORE
+                    })
+                    .id();
+                commands.entity(visual_ent).add_child(txt_ent);
+            } else if w.kind == UiWidgetKind::Image {
+                let ph = w
+                    .content_literal
+                    .clone()
+                    .or_else(|| w.content_raw.clone())
+                    .unwrap_or_else(|| "Image".into());
+                let lbl_ent = commands
+                    .spawn_scene(bsn! {
+                        Text({ph})
+                        TextFont {
+                            font: FontSourceTemplate::Handle(fonts::MONO),
+                            font_size: FontSize::Px(10.0),
+                        }
+                        TextColor({colors::TEXT_MUTED})
+                        Pickable::IGNORE
+                    })
+                    .id();
+                commands.entity(visual_ent).add_child(lbl_ent);
+            } else if matches!(w.kind, UiWidgetKind::Slider | UiWidgetKind::Progress) {
+                let is_vertical = w.modifiers.iter().any(|m| m.method == "vertical");
+                let fill_ent = commands
+                    .spawn((
+                        Node {
+                            position_type: PositionType::Absolute,
+                            left: px(0),
+                            bottom: px(0),
+                            width: if is_vertical { percent(100) } else { percent(55) },
+                            height: if is_vertical { percent(55) } else { percent(100) },
+                            ..default()
+                        },
+                        BackgroundColor(colors::CALL_CYAN.with_alpha(0.55 * alpha_mult)),
+                        Pickable::IGNORE,
+                    ))
+                    .id();
+                commands.entity(visual_ent).add_child(fill_ent);
+                if w.kind == UiWidgetKind::Slider {
+                    let thumb = commands
+                        .spawn((
+                            Node {
+                                position_type: PositionType::Absolute,
+                                left: if is_vertical { percent(25) } else { percent(52) },
+                                top: if is_vertical { percent(42) } else { px(1) },
+                                width: px(10),
+                                height: px(10),
+                                border_radius: BorderRadius::all(px(5)),
+                                ..default()
+                            },
+                            BackgroundColor(Color::srgba(0.95, 0.98, 1.0, alpha_mult)),
+                            Pickable::IGNORE,
+                        ))
+                        .id();
+                    commands.entity(visual_ent).add_child(thumb);
+                }
+            } else if w.kind == UiWidgetKind::TextInput {
+                let placeholder = w
+                    .modifiers
+                    .iter()
+                    .find(|m| m.method == "placeholder")
+                    .map(|m| m.args_raw.trim_matches('"').to_string())
+                    .or_else(|| w.content_literal.clone())
+                    .unwrap_or_else(|| "TextInput...".to_string());
+                let ph_ent = commands
+                    .spawn_scene(bsn! {
+                        Text({placeholder})
+                        TextFont { font: FontSourceTemplate::Handle(fonts::REGULAR), font_size: FontSize::Px(10.5) }
+                        TextColor({colors::TEXT_MUTED})
+                        Pickable::IGNORE
+                    })
+                    .id();
+                commands.entity(visual_ent).add_child(ph_ent);
+            } else if matches!(w.kind, UiWidgetKind::Toggle | UiWidgetKind::Checkbox) {
+                let mark = if w.kind == UiWidgetKind::Checkbox {
+                    "✓"
+                } else {
+                    "ON"
+                };
+                let lbl_ent = commands
+                    .spawn_scene(bsn! {
+                        Text(mark)
+                        TextFont { font: FontSourceTemplate::Handle(fonts::BOLD), font_size: FontSize::Px(10.0) }
+                        TextColor({colors::CALL_CYAN.with_alpha(alpha_mult)})
+                        Pickable::IGNORE
+                    })
+                    .id();
+                commands.entity(visual_ent).add_child(lbl_ent);
+            }
+
+            if deferred {
+                // Coarse fallback: paint above the merged trailing slice (keeps text legible).
+                deferred_visuals.push(visual_ent);
+            } else {
+                commands.entity(stage_ent).add_child(visual_ent);
+                compositor.mark_uncomposited_rect(comp_rect);
+            }
+        }
+
+        paint_specs.push(WidgetPaintSpec {
+            widget_id: wid,
+            sx,
+            sy,
+            sw,
+            sh,
+            is_sel,
+        });
+    }
+
+    // Flush any remaining pending artwork slice (either Slice 0 when no uncomposited widgets were
+    // emitted, or the trailing artwork slice painted above the last `Text` / uncomposited widget,
+    // or the coarse merged slice once the byte budget was exhausted).
+    if let Some(slice) = compositor.flush_slice() {
+        spawn_compositor_slice(
+            slice,
+            images,
+            &mut reusable_handles,
+            &mut slice_handles,
+            commands,
+        );
+    }
+    if !deferred_visuals.is_empty() {
+        commands.entity(stage_ent).add_children(&deferred_visuals);
+    }
+    for stale in reusable_handles {
+        images.remove(&stale);
+    }
+    state.composited_canvas_handles = slice_handles;
+    // Retain compositor scratch allocations only across live-drag frames.
+    state.compositor_scratch = active_drag.is_some().then_some(compositor);
+
+    // 2. Optional subtle 3x3 editor guide grid above visual paint layers.
+    if state.show_grid {
+        let grid_color = Color::srgba(1.0, 1.0, 1.0, 0.06);
+        for frac in [0.25f32, 0.5, 0.75] {
+            let vline = commands
+                .spawn((
+                    Node {
+                        position_type: PositionType::Absolute,
+                        left: percent(frac * 100.0),
+                        top: px(0),
+                        width: px(1),
+                        height: percent(100),
+                        ..default()
+                    },
+                    BackgroundColor(grid_color),
+                    Pickable::IGNORE,
+                ))
+                .id();
+            let hline = commands
+                .spawn((
+                    Node {
+                        position_type: PositionType::Absolute,
+                        left: px(0),
+                        top: percent(frac * 100.0),
+                        width: percent(100),
+                        height: px(1),
+                        ..default()
+                    },
+                    BackgroundColor(grid_color),
+                    Pickable::IGNORE,
+                ))
+                .id();
+            commands.entity(stage_ent).add_children(&[vline, hline]);
+        }
+    }
+
+    // 3. Separate top editor overlay layer: selection outlines, wireframe borders, control-flow
+    //    badges, resize handles, and interactive widget hit-test boxes in paint order.
+    for spec in &paint_specs {
+        let WidgetPaintSpec {
+            widget_id,
+            sx,
+            sy,
+            sw,
+            sh,
+            is_sel,
+        } = *spec;
+        let w = &nodes_snapshot[widget_id];
 
         let border_col = if is_sel {
             colors::GRAPH_NODE_SELECTED_BORDER
@@ -405,6 +750,13 @@ pub(super) fn rebuild_center_canvas(
         } else {
             Color::srgba(0.55, 0.65, 0.80, 0.28)
         };
+        let overlay_bg = match w.kind {
+            UiWidgetKind::IfBranch | UiWidgetKind::ElseBranch => {
+                Color::srgba(0.60, 0.38, 0.88, 0.08)
+            }
+            UiWidgetKind::LoopBlock => Color::srgba(0.22, 0.72, 0.72, 0.08),
+            _ => Color::NONE,
+        };
         let border_w = if is_sel { 2.0 } else { 1.0 };
 
         let mut ent_cmd = commands.spawn((
@@ -417,22 +769,11 @@ pub(super) fn rebuild_center_canvas(
                 border: UiRect::all(px(border_w)),
                 overflow: Overflow::clip(),
                 display: Display::Flex,
-                align_items: if matches!(
-                    w.kind,
-                    UiWidgetKind::Button | UiWidgetKind::TextInput | UiWidgetKind::Checkbox
-                ) {
-                    AlignItems::Center
-                } else {
-                    AlignItems::FlexStart
-                },
-                justify_content: if matches!(w.kind, UiWidgetKind::Button | UiWidgetKind::Checkbox) {
-                    JustifyContent::Center
-                } else {
-                    JustifyContent::FlexStart
-                },
+                align_items: AlignItems::FlexStart,
+                justify_content: JustifyContent::FlexStart,
                 ..default()
             },
-            BackgroundColor(bg_color),
+            BackgroundColor(overlay_bg),
             BorderColor::all(border_col),
             UiCanvasWidgetBox(w.id),
             EntityCursor::System(
@@ -446,134 +787,7 @@ pub(super) fn rebuild_center_canvas(
         ent_cmd.observe(on_canvas_widget_press);
         let w_ent = ent_cmd.id();
 
-        if let Some(handle) = tex_handle {
-            let tint = w
-                .tint_color
-                .as_ref()
-                .map(|c| Color::srgba(c.r, c.g, c.b, c.a * alpha_mult))
-                .unwrap_or_else(|| Color::srgba(1.0, 1.0, 1.0, alpha_mult));
-            let img_ent = commands
-                .spawn((
-                    Node {
-                        width: percent(100),
-                        height: percent(100),
-                        ..default()
-                    },
-                    ImageNode {
-                        image: handle,
-                        color: tint,
-                        ..default()
-                    },
-                    Pickable::IGNORE,
-                ))
-                .id();
-            commands.entity(w_ent).add_child(img_ent);
-        } else if w.kind == UiWidgetKind::Text {
-            let preview_txt =
-                mock_preview_text(w.content_literal.as_deref(), w.content_raw.as_deref());
-            let fs = (w.font_size.as_ref().map_or(36.0, |f| f.value) * scale).clamp(8.0, 72.0);
-            let col = w
-                .color
-                .as_ref()
-                .map_or(Color::WHITE, |c| Color::srgba(c.r, c.g, c.b, c.a));
-            let txt_ent = commands
-                .spawn_scene(bsn! {
-                    Text({preview_txt})
-                    TextFont {
-                        font: FontSourceTemplate::Handle(fonts::REGULAR),
-                        font_size: FontSize::Px(fs),
-                    }
-                    TextColor({col})
-                    Pickable::IGNORE
-                })
-                .id();
-            commands.entity(w_ent).add_child(txt_ent);
-        } else if w.kind == UiWidgetKind::Image {
-            let ph = w
-                .content_literal
-                .clone()
-                .or_else(|| w.content_raw.clone())
-                .unwrap_or_else(|| "Image".into());
-            let lbl_ent = commands
-                .spawn_scene(bsn! {
-                    Text({ph})
-                    TextFont {
-                        font: FontSourceTemplate::Handle(fonts::MONO),
-                        font_size: FontSize::Px(10.0),
-                    }
-                    TextColor({colors::TEXT_MUTED})
-                    Pickable::IGNORE
-                })
-                .id();
-            commands.entity(w_ent).add_child(lbl_ent);
-        } else if matches!(w.kind, UiWidgetKind::Slider | UiWidgetKind::Progress) {
-            let is_vertical = w.modifiers.iter().any(|m| m.method == "vertical");
-            let fill_ent = commands
-                .spawn((
-                    Node {
-                        position_type: PositionType::Absolute,
-                        left: px(0),
-                        bottom: px(0),
-                        width: if is_vertical { percent(100) } else { percent(55) },
-                        height: if is_vertical { percent(55) } else { percent(100) },
-                        ..default()
-                    },
-                    BackgroundColor(colors::CALL_CYAN.with_alpha(0.55 * alpha_mult)),
-                    Pickable::IGNORE,
-                ))
-                .id();
-            commands.entity(w_ent).add_child(fill_ent);
-            if w.kind == UiWidgetKind::Slider {
-                let thumb = commands
-                    .spawn((
-                        Node {
-                            position_type: PositionType::Absolute,
-                            left: if is_vertical { percent(25) } else { percent(52) },
-                            top: if is_vertical { percent(42) } else { px(1) },
-                            width: px(10),
-                            height: px(10),
-                            border_radius: BorderRadius::all(px(5)),
-                            ..default()
-                        },
-                        BackgroundColor(Color::srgba(0.95, 0.98, 1.0, alpha_mult)),
-                        Pickable::IGNORE,
-                    ))
-                    .id();
-                commands.entity(w_ent).add_child(thumb);
-            }
-        } else if w.kind == UiWidgetKind::TextInput {
-            let placeholder = w
-                .modifiers
-                .iter()
-                .find(|m| m.method == "placeholder")
-                .map(|m| m.args_raw.trim_matches('"').to_string())
-                .or_else(|| w.content_literal.clone())
-                .unwrap_or_else(|| "TextInput...".to_string());
-            let ph_ent = commands
-                .spawn_scene(bsn! {
-                    Text({placeholder})
-                    TextFont { font: FontSourceTemplate::Handle(fonts::REGULAR), font_size: FontSize::Px(10.5) }
-                    TextColor({colors::TEXT_MUTED})
-                    Pickable::IGNORE
-                })
-                .id();
-            commands.entity(w_ent).add_child(ph_ent);
-        } else if matches!(w.kind, UiWidgetKind::Toggle | UiWidgetKind::Checkbox) {
-            let mark = if w.kind == UiWidgetKind::Checkbox {
-                "✓"
-            } else {
-                "ON"
-            };
-            let lbl_ent = commands
-                .spawn_scene(bsn! {
-                    Text(mark)
-                    TextFont { font: FontSourceTemplate::Handle(fonts::BOLD), font_size: FontSize::Px(10.0) }
-                    TextColor({colors::CALL_CYAN.with_alpha(alpha_mult)})
-                    Pickable::IGNORE
-                })
-                .id();
-            commands.entity(w_ent).add_child(lbl_ent);
-        } else if w.kind.is_control_flow() {
+        if w.kind.is_control_flow() {
             let tag_text = match w.kind {
                 UiWidgetKind::LoopBlock => format!("{} (1×)", w.label),
                 _ => w.label.clone(),
@@ -627,6 +841,118 @@ pub(super) fn rebuild_center_canvas(
 
         commands.entity(stage_ent).add_child(w_ent);
     }
+}
+
+/// Computes the deterministic visual paint order of `nodes`, visiting each container before its
+/// children, flattening transparent control-flow blocks (`if`/`else`/`while`), and stably sorting
+/// visual siblings by `.zIndex(...)` (breaking ties by authored order).
+pub(super) fn compute_ui_widget_paint_order(nodes: &[UiWidgetNode]) -> Vec<usize> {
+    fn collect_flattened_children(
+        nodes: &[UiWidgetNode],
+        child_ids: &[usize],
+        control_flow_out: &mut Vec<usize>,
+        visual_out: &mut Vec<usize>,
+    ) {
+        for &cid in child_ids {
+            let Some(child) = nodes.get(cid) else {
+                continue;
+            };
+            if child.kind.is_control_flow() {
+                control_flow_out.push(cid);
+                collect_flattened_children(nodes, &child.children, control_flow_out, visual_out);
+            } else {
+                visual_out.push(cid);
+            }
+        }
+    }
+
+    fn visit_node(
+        nodes: &[UiWidgetNode],
+        id: usize,
+        visited: &mut [bool],
+        out: &mut Vec<usize>,
+    ) {
+        if id >= nodes.len() || visited[id] {
+            return;
+        }
+        visited[id] = true;
+        out.push(id);
+        let mut cf_ids = Vec::new();
+        let mut visual_children = Vec::new();
+        collect_flattened_children(
+            nodes,
+            &nodes[id].children,
+            &mut cf_ids,
+            &mut visual_children,
+        );
+        for cf_id in cf_ids {
+            if cf_id < nodes.len() && !visited[cf_id] {
+                visited[cf_id] = true;
+                out.push(cf_id);
+            }
+        }
+        visual_children.sort_by_key(|&cid| nodes[cid].layout.z_index);
+        for cid in visual_children {
+            visit_node(nodes, cid, visited, out);
+        }
+    }
+
+    let mut out = Vec::with_capacity(nodes.len());
+    let mut visited = vec![false; nodes.len()];
+    for id in 0..nodes.len() {
+        if nodes[id].parent_id.is_none() {
+            visit_node(nodes, id, &mut visited, &mut out);
+        }
+    }
+    for id in 0..nodes.len() {
+        if !visited[id] {
+            visit_node(nodes, id, &mut visited, &mut out);
+        }
+    }
+    out
+}
+
+fn is_widget_descendant_of(nodes: &[UiWidgetNode], widget_id: usize, ancestor_id: usize) -> bool {
+    let mut cur = nodes.get(widget_id).and_then(|n| n.parent_id);
+    let mut steps = 0usize;
+    while let Some(pid) = cur {
+        if pid == ancestor_id {
+            return true;
+        }
+        steps += 1;
+        if steps > nodes.len() {
+            break;
+        }
+        cur = nodes.get(pid).and_then(|n| n.parent_id);
+    }
+    false
+}
+
+/// Resolves the live preview rectangle `[x, y, width, height]` for `widget_id`, applying an
+/// in-flight canvas move/resize gesture (`active_drag.current_rect`, plus subtree translation for
+/// descendants of a moved container) so composited artwork and visual content track the cursor live.
+pub(super) fn effective_preview_rect_for_widget(
+    nodes: &[UiWidgetNode],
+    widget_id: usize,
+    active_doc: Option<&str>,
+    active_drag: Option<&ActiveUiDrag>,
+) -> [f32; 4] {
+    let base = nodes.get(widget_id).map_or([0.0; 4], |n| n.resolved_rect);
+    let Some(drag) = active_drag else {
+        return base;
+    };
+    if active_doc != Some(drag.doc_path.as_str()) || drag.widget_id >= nodes.len() {
+        return base;
+    }
+    if drag.widget_id == widget_id {
+        return drag.current_rect;
+    }
+    if drag.kind == UiDragKind::Move && is_widget_descendant_of(nodes, widget_id, drag.widget_id) {
+        let dx = drag.current_rect[0] - drag.start_rect[0];
+        let dy = drag.current_rect[1] - drag.start_rect[1];
+        return [base[0] + dx, base[1] + dy, base[2], base[3]];
+    }
+    base
 }
 
 pub(super) fn seed_ui_editor_inputs(

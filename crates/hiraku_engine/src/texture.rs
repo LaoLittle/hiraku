@@ -41,6 +41,8 @@ pub(crate) struct TextureDefinition {
     pub(crate) path: String,
     /// `[left, top, width, height]` source pixels, when this is a subtexture.
     pub(crate) rect: Option<[f32; 4]>,
+    /// Originating `.texture.hson` descriptor path when indexed from a descriptor file (T6).
+    pub(crate) descriptor_path: Option<String>,
 }
 
 impl TextureCatalog {
@@ -74,14 +76,31 @@ impl TextureCatalog {
             .collect()
     }
 
-    pub(crate) fn entries_with_rects(&self) -> Vec<(String, String, Option<[f32; 4]>)> {
+    pub(crate) fn entries_with_details(
+        &self,
+    ) -> Vec<(String, String, Option<[f32; 4]>, Option<String>)> {
         let Some(data) = self.0.as_ref() else {
             return Vec::new();
         };
         data.textures
             .iter()
-            .map(|(id, def)| (id.clone(), def.path.clone(), def.rect))
+            .map(|(id, def)| {
+                (
+                    id.clone(),
+                    def.path.clone(),
+                    def.rect,
+                    def.descriptor_path.clone(),
+                )
+            })
             .collect()
+    }
+
+    pub(crate) fn metadata_for_path(&self, path: &str) -> artwork::TextureMetadata {
+        self.0
+            .as_ref()
+            .and_then(|data| data.metadata.get(path).copied())
+            .unwrap_or_default()
+            .canonical()
     }
 }
 
@@ -147,7 +166,15 @@ pub(crate) fn load_texture_catalog(vfs: &HdpVfs) -> Result<TextureCatalog, Textu
     let mut metadata = BTreeMap::new();
     let mut variants = BTreeMap::new();
     for descriptor_path in descriptor_paths {
-        let source = vfs.read_text(&descriptor_path)?;
+        let source = vfs
+            .read_text_bounded(&descriptor_path, composite::MAX_DESCRIPTOR_BYTES)
+            .map_err(|err| match err {
+                VfsError::FileTooLarge { size, limit, .. } => TextureCatalogError::Data {
+                    path: descriptor_path.clone(),
+                    message: format!("descriptor byte length {size} exceeds maximum {limit}"),
+                },
+                other => TextureCatalogError::Read(other),
+            })?;
         let texture: TextureFile =
             hson::from_str(&source).map_err(|error| TextureCatalogError::Data {
                 path: descriptor_path.clone(),
@@ -170,7 +197,13 @@ pub(crate) fn load_texture_catalog(vfs: &HdpVfs) -> Result<TextureCatalog, Textu
                         "`size` is only supported on composite textures with `layers`".into(),
                     ));
                 }
-                vfs.resolve_path(Some(&descriptor_path), image)
+                let trimmed = image.trim();
+                composite::validate_texture_image_reference(trimmed, None, false)
+                    .map_err(invalid)?;
+                let resolved = vfs.resolve_path(Some(&descriptor_path), trimmed);
+                composite::validate_texture_image_reference(trimmed, Some(&resolved), true)
+                    .map_err(invalid)?;
+                resolved
             }
             (None, Some(layers)) => {
                 composite::validate_composite_definition(texture.size, layers).map_err(invalid)?;
@@ -203,21 +236,24 @@ pub(crate) fn load_texture_catalog(vfs: &HdpVfs) -> Result<TextureCatalog, Textu
                 TextureDefinition {
                     path: path.clone(),
                     rect: None,
+                    descriptor_path: Some(descriptor_path.clone()),
                 },
                 &descriptor_path,
             )?;
         }
         for (name, region) in texture.regions {
-            let rect = match region {
+            let raw_rect = match region {
                 TextureRegionFile::Rect(rect) => rect,
                 TextureRegionFile::Definition { rect } => rect,
             };
+            let rect = validate_atlas_region_rect(&name, raw_rect).map_err(invalid)?;
             insert_texture(
                 &mut textures,
                 name,
                 TextureDefinition {
                     path: path.clone(),
-                    rect: Some(rect.map(|value| value as f32)),
+                    rect: Some(rect),
+                    descriptor_path: Some(descriptor_path.clone()),
                 },
                 &descriptor_path,
             )?;
@@ -231,6 +267,29 @@ pub(crate) fn load_texture_catalog(vfs: &HdpVfs) -> Result<TextureCatalog, Textu
     } else {
         TextureCatalog(Some(std::sync::Arc::new(TextureCatalogData { textures, metadata, variants })), Default::default())
     })
+}
+
+fn validate_atlas_region_rect(name: &str, rect: [f64; 4]) -> Result<[f32; 4], String> {
+    if rect
+        .iter()
+        .any(|v| !v.is_finite() || *v < 0.0 || v.fract() != 0.0 || *v > u32::MAX as f64)
+    {
+        return Err(format!(
+            "atlas region `{name}` rect {rect:?} must contain finite non-negative integer coordinates within u32 range"
+        ));
+    }
+    let [x, y, w, h] = rect.map(|v| v as u32);
+    if w == 0 || h == 0 {
+        return Err(format!(
+            "atlas region `{name}` rect [{x}, {y}, {w}, {h}] width and height must be positive"
+        ));
+    }
+    if x.checked_add(w).is_none() || y.checked_add(h).is_none() {
+        return Err(format!(
+            "atlas region `{name}` rect [{x}, {y}, {w}, {h}] overflows u32 bounds"
+        ));
+    }
+    Ok([x as f32, y as f32, w as f32, h as f32])
 }
 
 fn insert_texture(
@@ -259,7 +318,7 @@ mod tests {
             metadata: Default::default(), variants: Default::default(),
             textures: [("wipe", None), ("region", Some([0.0, 0.0, 1.0, 1.0]))]
                 .into_iter().map(|(key, rect)| (key.into(), TextureDefinition {
-                    path: "textures/rules.png".into(), rect,
+                    path: "textures/rules.png".into(), rect, descriptor_path: None,
                 })).collect(),
         })), Default::default());
         let reveal = |name: &str| CompositionCommand::Reveal {
@@ -345,6 +404,7 @@ mod tests {
                         TextureDefinition {
                             path: "memory://controls.png".into(),
                             rect: Some([0.0, 0.0, 32.0, 16.0]),
+                            descriptor_path: None,
                         },
                     )
                 })
@@ -388,6 +448,7 @@ mod tests {
                 TextureDefinition {
                     path: "hdp://main.hdp/textures/backgrounds/Background_016_001.png".to_string(),
                     rect: None,
+                    descriptor_path: None,
                 },
             )]),
         })), Default::default());
@@ -408,5 +469,211 @@ mod tests {
             })
                 if path == "hdp://main.hdp/textures/backgrounds/Background_016_001.png"
         ));
+    }
+
+    #[test]
+    fn t2_atlas_region_rect_validation_rejects_huge_negative_fractional_and_zero_rects() {
+        assert_eq!(
+            validate_atlas_region_rect("ok", [8.0, 16.0, 32.0, 48.0]).unwrap(),
+            [8.0, 16.0, 32.0, 48.0]
+        );
+        for bad in [
+            [0.0, 0.0, 1e12, 1e12],
+            [0.0, 0.0, f64::INFINITY, 10.0],
+            [0.0, 0.0, f64::NAN, 10.0],
+            [-1.0, 0.0, 10.0, 10.0],
+            [0.5, 0.0, 10.0, 10.0],
+            [0.0, 0.0, 0.0, 10.0],
+            [u32::MAX as f64, 0.0, 10.0, 10.0],
+        ] {
+            assert!(
+                validate_atlas_region_rect("bad", bad).is_err(),
+                "expected invalid rect {bad:?} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn t9_catalog_rejects_nested_texture_hson_in_single_image_alias() {
+        use hiraku_hdp::{Archive, PackOptions, PackageBuilder};
+        use std::{path::PathBuf, sync::Arc};
+
+        let mut package = PackageBuilder::new();
+        package
+            .add_file("settings.hson", br#".{ texturesDir: "textures" }"#)
+            .expect("settings fixture");
+        package
+            .add_file(
+                "textures/inner.texture.hson",
+                br#".{ name: "inner", image: "base.png" }"#,
+            )
+            .expect("inner descriptor");
+        package
+            .add_file(
+                "textures/outer.texture.hson",
+                br#".{ name: "outer", image: "inner.texture.hson" }"#,
+            )
+            .expect("outer nested alias");
+        let bytes = package.build(PackOptions::default()).expect("package");
+        let archive = Archive::from_bytes(Arc::<[u8]>::from(bytes.volumes[0].clone()))
+            .expect("archive");
+        let store = crate::vfs::HdpArchiveStore::default();
+        store
+            .publish(Arc::new(archive), PathBuf::from("nested_alias.hdp"))
+            .expect("publish");
+        let vfs = HdpVfs::new_with_config_and_store(
+            "unused",
+            "hdp://nested_alias.hdp/settings.hson",
+            "startup.hks",
+            store,
+        );
+        let err = load_texture_catalog(&vfs)
+            .expect_err("single-image alias pointing to nested .texture.hson must be rejected");
+        assert!(
+            err.to_string().contains("nested `.texture.hson`"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn t9_catalog_rejects_labeled_nested_alias_and_trailing_hash_without_panicking() {
+        use hiraku_hdp::{Archive, PackOptions, PackageBuilder};
+        use std::{path::PathBuf, sync::Arc};
+
+        let check_image = |image_expr: &str| {
+            let mut package = PackageBuilder::new();
+            package
+                .add_file("settings.hson", br#".{ texturesDir: "textures" }"#)
+                .unwrap();
+            package
+                .add_file(
+                    "textures/bad.texture.hson",
+                    format!(r#".{{ name: "bad", image: "{image_expr}" }}"#).as_bytes(),
+                )
+                .unwrap();
+            let bytes = package.build(PackOptions::default()).unwrap();
+            let archive =
+                Archive::from_bytes(Arc::<[u8]>::from(bytes.volumes[0].clone())).unwrap();
+            let store = crate::vfs::HdpArchiveStore::default();
+            store
+                .publish(Arc::new(archive), PathBuf::from("labeled.hdp"))
+                .unwrap();
+            let vfs = HdpVfs::new_with_config_and_store(
+                "unused",
+                "hdp://labeled.hdp/settings.hson",
+                "startup.hks",
+                store,
+            );
+            load_texture_catalog(&vfs)
+        };
+
+        let nested_labeled = check_image("inner.texture.hson#label")
+            .expect_err("labeled nested .texture.hson alias must be rejected");
+        assert!(
+            nested_labeled.to_string().contains("nested `.texture.hson`"),
+            "unexpected error: {nested_labeled}"
+        );
+
+        let trailing_hash = check_image("foo.png#")
+            .expect_err("trailing `#` must fail fallibly instead of panicking");
+        assert!(
+            trailing_hash.to_string().contains("not a valid asset path")
+                || trailing_hash.to_string().contains("#"),
+            "unexpected error: {trailing_hash}"
+        );
+
+        let labeled_png = check_image("foo.png#sub")
+            .expect_err("`#label` sub-asset alias must be rejected");
+        assert!(
+            labeled_png.to_string().contains("sub-asset label"),
+            "unexpected error: {labeled_png}"
+        );
+    }
+
+    #[test]
+    fn t1_catalog_rejects_oversized_descriptor_before_reading_full_file() {
+        let root =
+            std::env::temp_dir().join(format!("hiraku-t1-cat-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("textures")).unwrap();
+        let big = root.join("textures/huge.texture.hson");
+        std::fs::File::create(&big)
+            .unwrap()
+            .set_len((composite::MAX_DESCRIPTOR_BYTES + 1) as u64)
+            .unwrap();
+
+        let vfs = HdpVfs::new_with_config(&root, "settings.hson", "startup.hks");
+        let err = load_texture_catalog(&vfs)
+            .expect_err("oversized descriptor must fail before reading into RAM");
+        assert!(
+            err.to_string().contains("exceeds maximum"),
+            "unexpected error: {err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn t4_catalog_rejects_symlinked_textures_dir_and_file_while_allowing_redirect() {
+        use std::os::unix::fs::symlink;
+
+        let root_dir_link =
+            std::env::temp_dir().join(format!("hiraku-t4-cat-dir-{}", uuid::Uuid::new_v4()));
+        let root_file_link =
+            std::env::temp_dir().join(format!("hiraku-t4-cat-file-{}", uuid::Uuid::new_v4()));
+        let outside =
+            std::env::temp_dir().join(format!("hiraku-t4-cat-ext-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root_dir_link).unwrap();
+        std::fs::create_dir_all(root_file_link.join("textures")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(
+            outside.join("leak.texture.hson"),
+            br#".{ name: "leak", image: "leak.png" }"#,
+        )
+        .unwrap();
+
+        // 1. Symlinked textures/ directory pointing outside root is rejected.
+        symlink(&outside, root_dir_link.join("textures")).unwrap();
+        let vfs_dir = HdpVfs::new_with_config(&root_dir_link, "settings.hson", "startup.hks");
+        assert!(
+            load_texture_catalog(&vfs_dir).is_err(),
+            "symlinked textures/ dir must be rejected by catalog indexing"
+        );
+
+        // 2. Symlinked descriptor file inside textures/ pointing outside root is rejected.
+        symlink(
+            outside.join("leak.texture.hson"),
+            root_file_link.join("textures/leak.texture.hson"),
+        )
+        .unwrap();
+        let vfs_file = HdpVfs::new_with_config(&root_file_link, "settings.hson", "startup.hks");
+        assert!(
+            load_texture_catalog(&vfs_file).is_err(),
+            "symlinked descriptor file must be rejected by catalog indexing"
+        );
+
+        // 3. Explicit VfsOverlay redirect to an external descriptor still works.
+        let root_ok =
+            std::env::temp_dir().join(format!("hiraku-t4-cat-redir-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root_ok.join("textures")).unwrap();
+        let mut overlay = crate::vfs::VfsOverlay::default();
+        overlay.redirect_file(
+            "textures/allowed.texture.hson",
+            outside.join("leak.texture.hson"),
+        );
+        let vfs_ok = HdpVfs::new_with_config(&root_ok, "settings.hson", "startup.hks")
+            .with_overlay(overlay);
+        let cat = load_texture_catalog(&vfs_ok)
+            .expect("explicit VfsOverlay redirect must remain allowed");
+        let def = cat.resolve("leak").expect("redirected descriptor loaded");
+        assert_eq!(
+            def.descriptor_path.as_deref(),
+            Some("textures/allowed.texture.hson")
+        );
+
+        let _ = std::fs::remove_dir_all(&root_dir_link);
+        let _ = std::fs::remove_dir_all(&root_file_link);
+        let _ = std::fs::remove_dir_all(&root_ok);
+        let _ = std::fs::remove_dir_all(&outside);
     }
 }

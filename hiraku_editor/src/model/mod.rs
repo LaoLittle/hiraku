@@ -11,6 +11,7 @@ pub mod layout_engine;
 pub mod project;
 pub mod psd;
 pub mod settings_doc;
+pub mod texture_decode;
 pub mod ui_document;
 pub mod ui_preview_layout;
 pub mod universal_inspector;

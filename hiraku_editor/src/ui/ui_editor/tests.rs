@@ -2121,3 +2121,1219 @@ fn r2_p2_9_allow_overlay_serializes_unquoted_function_ref_and_rejects_quoted_str
     );
     assert!(bad.is_err(), "file path string must be rejected for UiComponent target");
 }
+
+#[test]
+fn t5_t6_t10_t11_ui_editor_texture_cache_invalidation_color_format_and_premul_downsample() {
+    use bevy::render::render_resource::TextureFormat;
+
+    let tmp = std::env::temp_dir().join(format!(
+        "hiraku_ui_t6_t10_t11_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(tmp.join("textures")).unwrap();
+    std::fs::write(
+        tmp.join("settings.hson"),
+        ".{ canvasSize: [1280, 720], paths: .{ textures: \"textures\" } }\n",
+    )
+    .unwrap();
+
+    // Linear mask texture declared with a custom name differing from filename.
+    image::RgbaImage::from_pixel(16, 16, image::Rgba([128, 128, 128, 255]))
+        .save(tmp.join("textures/raw_mask.png"))
+        .unwrap();
+    std::fs::write(
+        tmp.join("textures/mask_file.texture.hson"),
+        ".{ name: \"ui/linear_mask\", textureType: \"mask\", colorSpace: \"linear\", image: \"raw_mask.png\" }\n",
+    )
+    .unwrap();
+
+    // Oversized 2048x8 white-to-transparent edge texture for T11 premultiplied linear downsampling.
+    let mut big = image::RgbaImage::new(2048, 8);
+    for y in 0..8 {
+        for x in 0..2048 {
+            let px = if x < 1024 {
+                [255, 255, 255, 255]
+            } else {
+                [0, 0, 0, 0]
+            };
+            big.put_pixel(x, y, image::Rgba(px));
+        }
+    }
+    big.save(tmp.join("textures/edge_banner.png")).unwrap();
+    std::fs::write(
+        tmp.join("textures/edge_banner.texture.hson"),
+        ".{ name: \"ui/edge_banner\", image: \"edge_banner.png\" }\n",
+    )
+    .unwrap();
+
+    let mut project = EditorProject::load_embedded_demo();
+    project.root = tmp.clone();
+    project.canvas_size = (1280, 720);
+    project.assets_revision = 1;
+
+    let mut state = UiEditorState::default();
+    let mut images = Assets::<bevy::image::Image>::default();
+
+    // 1. T6: Failed lookup for missing texture is cached as None, then recovers after assets_revision bump!
+    let src_missing = "global fn view() -> UiNode { box { image(\"ui/late_icon\") } }\n";
+    let env0 = state.build_preview_environment(&project, src_missing);
+    assert!(env0.image_sizes.get("ui/late_icon").is_none());
+    assert!(state.resolve_texture_handle("ui/late_icon", &project, &mut images).is_none());
+
+    // Now create `ui/late_icon` on disk (40x20) and bump `assets_revision`.
+    image::RgbaImage::from_pixel(40, 20, image::Rgba([20, 200, 40, 255]))
+        .save(tmp.join("textures/late_icon.png"))
+        .unwrap();
+    std::fs::write(
+        tmp.join("textures/late_icon.texture.hson"),
+        ".{ name: \"ui/late_icon\", image: \"late_icon.png\" }\n",
+    )
+    .unwrap();
+    project.assets_revision = 2;
+
+    let env1 = state.build_preview_environment(&project, src_missing);
+    assert_eq!(env1.image_sizes.get("ui/late_icon").copied(), Some(Vec2::new(40.0, 20.0)));
+    let h1 = state
+        .resolve_texture_handle("ui/late_icon", &project, &mut images)
+        .expect("failed lookup must clear on assets_revision change");
+    assert_eq!(images.get(&h1).unwrap().size(), UVec2::new(40, 20));
+
+    // Same-path replacement (40x20 -> 64x32) with assets_revision bump updates both measurement and image!
+    image::RgbaImage::from_pixel(64, 32, image::Rgba([200, 20, 20, 255]))
+        .save(tmp.join("textures/late_icon.png"))
+        .unwrap();
+    project.assets_revision = 3;
+    let env2 = state.build_preview_environment(&project, src_missing);
+    assert_eq!(env2.image_sizes.get("ui/late_icon").copied(), Some(Vec2::new(64.0, 32.0)));
+    let h2 = state
+        .resolve_texture_handle("ui/late_icon", &project, &mut images)
+        .expect("same-path edit re-decodes");
+    assert_eq!(images.get(&h2).unwrap().size(), UVec2::new(64, 32));
+
+    // 2. T10: Linear mask texture produces TextureFormat::Rgba8Unorm (not Rgba8UnormSrgb).
+    let mask_h = state
+        .resolve_texture_handle("ui/linear_mask", &project, &mut images)
+        .expect("linear mask resolves");
+    let mask_img = images.get(&mask_h).unwrap();
+    assert_eq!(mask_img.texture_descriptor.format, TextureFormat::Rgba8Unorm);
+
+    // 3. T11: Oversized sRGB edge texture downsamples to <= 1024px with premultiplied linear filter
+    // (pure white RGB on semi-transparent boundary pixels, zero dark fringes!).
+    let banner_h = state
+        .resolve_texture_handle("ui/edge_banner", &project, &mut images)
+        .expect("edge banner resolves");
+    let banner_img = images.get(&banner_h).unwrap();
+    assert_eq!(banner_img.texture_descriptor.format, TextureFormat::Rgba8UnormSrgb);
+    assert!(banner_img.width() <= super::MAX_UI_PREVIEW_TEXTURE_DIM);
+    assert!(banner_img.height() <= super::MAX_UI_PREVIEW_TEXTURE_DIM);
+    let bdata = banner_img.data.as_ref().unwrap();
+    // Every pixel with non-zero alpha must remain pure white (no dark straight-alpha fringe!).
+    for px in bdata.chunks_exact(4) {
+        if px[3] > 0 {
+            assert!(
+                px[0] >= 250 && px[1] >= 250 && px[2] >= 250,
+                "premultiplied linear downsample must not produce dark edge fringe: {px:?}"
+            );
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn n2_image_free_ui_document_stabilizes_after_one_sync_without_per_frame_rebuild() {
+    let project = EditorProject::load_embedded_demo();
+    let mut state = UiEditorState::default();
+    let src = "global fn view() -> UiNode {\n    box {\n        text(\"No images here\")\n    }\n}\n";
+
+    // First sync initializes `synced_project_root` while keeping `catalog_root == None` (lazy).
+    let first_changed = state.sync_asset_caches(&project);
+    assert!(first_changed, "initial sync must detect project root setup");
+    let env = state.build_preview_environment(&project, src);
+    assert!(env.image_sizes.is_empty());
+    assert!(
+        state.catalog_root.is_none(),
+        "image-free doc must not eagerly load texture catalog"
+    );
+
+    // Subsequent frames must NOT re-trigger invalidation or rebuilds!
+    for frame in 0..5 {
+        assert!(
+            !state.sync_asset_caches(&project),
+            "image-free UI doc must stay stable on frame {frame} without per-frame invalidation"
+        );
+    }
+}
+
+#[test]
+fn t6_ui_editor_detects_same_path_edit_redirect_edit_and_missing_then_created_without_revision_bump() {
+    let tmp = std::env::temp_dir().join(format!(
+        "hiraku_ui_t6_fresh_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let outside = std::env::temp_dir().join(format!(
+        "hiraku_ui_t6_redir_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let _ = std::fs::remove_dir_all(&outside);
+    std::fs::create_dir_all(tmp.join("textures")).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(
+        tmp.join("settings.hson"),
+        ".{ canvasSize: [1280, 720], paths: .{ textures: \"textures\" } }\n",
+    )
+    .unwrap();
+
+    let mut project = EditorProject::load_embedded_demo();
+    project.root = tmp.clone();
+    project.canvas_size = (1280, 720);
+    project.assets_revision = 1;
+
+    let mut state = UiEditorState::default();
+    let mut images = Assets::<bevy::image::Image>::default();
+    let src = "global fn view() -> UiNode { box { image(\"ui/live_icon\") } }\n";
+
+    // 1. Missing-then-created asset recovers WITHOUT bumping project.assets_revision!
+    assert!(state.resolve_texture_handle("ui/live_icon", &project, &mut images).is_none());
+    let env0 = state.build_preview_environment(&project, src);
+    assert!(env0.image_sizes.get("ui/live_icon").is_none());
+
+    image::RgbaImage::from_pixel(24, 12, image::Rgba([20, 180, 60, 255]))
+        .save(tmp.join("textures/live_icon.png"))
+        .unwrap();
+    std::fs::write(
+        tmp.join("textures/live_icon.texture.hson"),
+        ".{ name: \"ui/live_icon\", image: \"live_icon.png\" }\n",
+    )
+    .unwrap();
+    // Do NOT bump project.assets_revision!
+    let env1 = state.build_preview_environment(&project, src);
+    assert_eq!(env1.image_sizes.get("ui/live_icon").copied(), Some(Vec2::new(24.0, 12.0)));
+    let h1 = state
+        .resolve_texture_handle("ui/live_icon", &project, &mut images)
+        .expect("missing-then-created asset must invalidate cached None without revision bump");
+    assert_eq!(images.get(&h1).unwrap().size(), UVec2::new(24, 12));
+
+    // 2. Same-path disk edit updates dimensions and image WITHOUT bumping assets_revision!
+    image::RgbaImage::from_pixel(48, 32, image::Rgba([220, 40, 40, 255]))
+        .save(tmp.join("textures/live_icon.png"))
+        .unwrap();
+    let env2 = state.build_preview_environment(&project, src);
+    assert_eq!(env2.image_sizes.get("ui/live_icon").copied(), Some(Vec2::new(48.0, 32.0)));
+    let h2 = state
+        .resolve_texture_handle("ui/live_icon", &project, &mut images)
+        .expect("same-path disk edit refreshes handle without revision bump");
+    assert_eq!(images.get(&h2).unwrap().size(), UVec2::new(48, 32));
+
+    // 3. Redirect-target edit refreshes image WITHOUT changing overlay map or assets_revision!
+    let redir = outside.join("redir_icon.png");
+    image::RgbaImage::from_pixel(16, 16, image::Rgba([10, 10, 240, 255]))
+        .save(&redir)
+        .unwrap();
+    project
+        .psd_overlay
+        .redirect_file("textures/live_icon.png", redir.clone());
+    let h3 = state
+        .resolve_texture_handle("ui/live_icon", &project, &mut images)
+        .expect("redirect resolves");
+    assert_eq!(images.get(&h3).unwrap().size(), UVec2::new(16, 16));
+
+    image::RgbaImage::from_pixel(32, 20, image::Rgba([240, 200, 10, 255]))
+        .save(&redir)
+        .unwrap();
+    let h4 = state
+        .resolve_texture_handle("ui/live_icon", &project, &mut images)
+        .expect("redirect target edit invalidates stale cache automatically");
+    assert_eq!(images.get(&h4).unwrap().size(), UVec2::new(32, 20));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+    let _ = std::fs::remove_dir_all(&outside);
+}
+
+#[test]
+fn t10_ui_preview_honors_project_blend_space_matching_runtime_color_ui_math() {
+    use super::state::UiCanvasCompositor;
+    use hiraku_engine::BlendSpace;
+
+    let tmp = std::env::temp_dir().join(format!(
+        "hiraku_ui_t10_blend_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(tmp.join("textures")).unwrap();
+    std::fs::write(
+        tmp.join("settings.hson"),
+        ".{ canvasSize: [1280, 720], texturesDir: \"textures\" }\n",
+    )
+    .unwrap();
+
+    // 3x1 PNG:
+    // - pixel 0: opaque gray [128, 128, 128, 255]
+    // - pixel 1: ~50% alpha gray [128, 128, 128, 128]
+    // - pixel 2: ~50% alpha black [0, 0, 0, 128]
+    let mut img = image::RgbaImage::new(3, 1);
+    img.put_pixel(0, 0, image::Rgba([128, 128, 128, 255]));
+    img.put_pixel(1, 0, image::Rgba([128, 128, 128, 128]));
+    img.put_pixel(2, 0, image::Rgba([0, 0, 0, 128]));
+    img.save(tmp.join("textures/gray.png")).unwrap();
+    std::fs::write(
+        tmp.join("textures/gray.texture.hson"),
+        ".{ name: \"ui/gray\", image: \"gray.png\" }\n",
+    )
+    .unwrap();
+
+    let mut project = EditorProject::load_embedded_demo();
+    project.root = tmp.clone();
+    let mut state = UiEditorState::default();
+    let mut images = Assets::<bevy::image::Image>::default();
+
+    let decoded = state
+        .resolve_decoded_texture("ui/gray", &project, &mut images)
+        .expect("resolve decoded texture");
+
+    // 1. Over BLACK [0, 0, 0] destination:
+    // - Linear: opaque=128, 50% gray over black ≈ 92
+    // - Srgb:   opaque=128, 50% gray over black == 64
+    let mut comp_lin_black = UiCanvasCompositor::new(3, 1, [0.0, 0.0, 0.0], BlendSpace::Linear);
+    comp_lin_black.draw_image([0.0, 0.0, 3.0, 1.0], &decoded, [1.0, 1.0, 1.0, 1.0]);
+    let lin_black = comp_lin_black.finish_rgba8();
+    assert_eq!(lin_black[0], 128);
+    assert_eq!(lin_black[3], 255);
+    assert!(
+        (lin_black[4] as i32 - 92).abs() <= 1,
+        "Linear 50% gray over black must be ~92, got {}",
+        lin_black[4]
+    );
+
+    let mut comp_srgb_black = UiCanvasCompositor::new(3, 1, [0.0, 0.0, 0.0], BlendSpace::Srgb);
+    comp_srgb_black.draw_image([0.0, 0.0, 3.0, 1.0], &decoded, [1.0, 1.0, 1.0, 1.0]);
+    let srgb_black = comp_srgb_black.finish_rgba8();
+    assert_eq!(srgb_black[0], 128);
+    assert_eq!(srgb_black[3], 255);
+    assert_eq!(srgb_black[4], 64);
+
+    // 2. Over WHITE [255, 255, 255] destination (T10 critical regression!):
+    // - 50%-alpha black [0, 0, 0, 128] over white:
+    //   - BlendSpace::Linear: ~187..188
+    //   - BlendSpace::Srgb:   ~127..128 (NOT ~188!)
+    let mut comp_lin_white = UiCanvasCompositor::new(3, 1, [1.0, 1.0, 1.0], BlendSpace::Linear);
+    comp_lin_white.draw_image([0.0, 0.0, 3.0, 1.0], &decoded, [1.0, 1.0, 1.0, 1.0]);
+    let lin_white = comp_lin_white.finish_rgba8();
+    assert!(
+        (lin_white[8] as i32 - 188).abs() <= 1,
+        "Linear 50% black over white must be ~188, got {}",
+        lin_white[8]
+    );
+
+    let mut comp_srgb_white = UiCanvasCompositor::new(3, 1, [1.0, 1.0, 1.0], BlendSpace::Srgb);
+    comp_srgb_white.draw_image([0.0, 0.0, 3.0, 1.0], &decoded, [1.0, 1.0, 1.0, 1.0]);
+    let srgb_white = comp_srgb_white.finish_rgba8();
+    assert!(
+        (srgb_white[8] as i32 - 128).abs() <= 1,
+        "Srgb 50% black over white must be ~128, got {}",
+        srgb_white[8]
+    );
+
+    // 3. Solid surface fill_rect: 50% black over white box -> 188 (Linear) vs 128 (Srgb).
+    let mut fill_lin = UiCanvasCompositor::new(2, 2, [0.0, 0.0, 0.0], BlendSpace::Linear);
+    fill_lin.fill_rect([0.0, 0.0, 2.0, 2.0], [1.0, 1.0, 1.0, 1.0]);
+    fill_lin.fill_rect([0.0, 0.0, 2.0, 2.0], [0.0, 0.0, 0.0, 0.5]);
+    assert_eq!(fill_lin.finish_rgba8()[0], 188);
+
+    let mut fill_srgb = UiCanvasCompositor::new(2, 2, [0.0, 0.0, 0.0], BlendSpace::Srgb);
+    fill_srgb.fill_rect([0.0, 0.0, 2.0, 2.0], [1.0, 1.0, 1.0, 1.0]);
+    fill_srgb.fill_rect([0.0, 0.0, 2.0, 2.0], [0.0, 0.0, 0.0, 0.5]);
+    assert_eq!(fill_srgb.finish_rgba8()[0], 128);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn t6_ui_preview_invalidates_inplace_alias_edits_and_custom_textures_dir_subdirs() {
+    let tmp = std::env::temp_dir().join(format!(
+        "hiraku_ui_t6_alias_custom_dir_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(tmp.join("custom_art/nested")).unwrap();
+    std::fs::write(
+        tmp.join("settings.hson"),
+        ".{ canvasSize: [1280, 720], texturesDir: \"custom_art\" }\n",
+    )
+    .unwrap();
+    image::RgbaImage::from_pixel(16, 16, image::Rgba([255, 0, 0, 255]))
+        .save(tmp.join("custom_art/nested/atlas.png"))
+        .unwrap();
+    image::RgbaImage::from_pixel(24, 12, image::Rgba([0, 255, 0, 255]))
+        .save(tmp.join("custom_art/nested/alt.png"))
+        .unwrap();
+
+    // Start with an invalid descriptor inside custom `texturesDir` nested subdirectory.
+    std::fs::write(
+        tmp.join("custom_art/nested/icon.texture.hson"),
+        ".{ broken_syntax\n",
+    )
+    .unwrap();
+
+    let mut project = EditorProject::load_embedded_demo();
+    project.root = tmp.clone();
+    project.assets_revision = 1;
+    let mut state = UiEditorState::default();
+    let mut images = Assets::<bevy::image::Image>::default();
+
+    // 1. Cached missing/failed lookup under custom `texturesDir/nested`.
+    assert!(
+        state
+            .resolve_texture_handle("ui/alias_region", &project, &mut images)
+            .is_none()
+    );
+
+    // 2. Repair the descriptor in place inside `custom_art/nested/` without touching assets_revision!
+    std::fs::write(
+        tmp.join("custom_art/nested/icon.texture.hson"),
+        ".{ image: \"atlas.png\", regions: .{ \"ui/alias_region\": (0, 0, 8, 8) } }\n",
+    )
+    .unwrap();
+    let h1 = state
+        .resolve_texture_handle("ui/alias_region", &project, &mut images)
+        .expect("in-place repair in custom texturesDir nested subdir must invalidate cached None");
+    assert_eq!(images.get(&h1).unwrap().size(), UVec2::new(8, 8));
+
+    // 3. Edit the single-image alias descriptor's `regions` rect in place (raster file untouched!).
+    std::fs::write(
+        tmp.join("custom_art/nested/icon.texture.hson"),
+        ".{ image: \"atlas.png\", regions: .{ \"ui/alias_region\": (0, 0, 12, 6) } }\n",
+    )
+    .unwrap();
+    let h2 = state
+        .resolve_texture_handle("ui/alias_region", &project, &mut images)
+        .expect("in-place alias region edit must invalidate cached handle");
+    assert_eq!(images.get(&h2).unwrap().size(), UVec2::new(12, 6));
+
+    // 4. Edit the single-image alias descriptor's `image` target in place!
+    std::fs::write(
+        tmp.join("custom_art/nested/icon.texture.hson"),
+        ".{ name: \"ui/alias_region\", image: \"alt.png\" }\n",
+    )
+    .unwrap();
+    let h3 = state
+        .resolve_texture_handle("ui/alias_region", &project, &mut images)
+        .expect("in-place alias image switch must invalidate cached handle");
+    assert_eq!(images.get(&h3).unwrap().size(), UVec2::new(24, 12));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn t6_editing_settings_hson_textures_dir_invalidates_cached_successful_previews() {
+    let tmp = std::env::temp_dir().join(format!(
+        "hiraku_ui_t6_settings_textures_dir_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(tmp.join("art_v1")).unwrap();
+    std::fs::create_dir_all(tmp.join("art_v2")).unwrap();
+
+    image::RgbaImage::from_pixel(20, 10, image::Rgba([255, 0, 0, 255]))
+        .save(tmp.join("art_v1/banner.png"))
+        .unwrap();
+    std::fs::write(
+        tmp.join("art_v1/banner.texture.hson"),
+        ".{ name: \"ui/banner\", image: \"banner.png\" }\n",
+    )
+    .unwrap();
+
+    image::RgbaImage::from_pixel(64, 32, image::Rgba([0, 200, 255, 255]))
+        .save(tmp.join("art_v2/banner.png"))
+        .unwrap();
+    std::fs::write(
+        tmp.join("art_v2/banner.texture.hson"),
+        ".{ name: \"ui/banner\", image: \"banner.png\" }\n",
+    )
+    .unwrap();
+
+    std::fs::write(
+        tmp.join("settings.hson"),
+        ".{ canvasSize: (1280, 720), texturesDir: \"art_v1\" }\n",
+    )
+    .unwrap();
+
+    let mut project = EditorProject::load_embedded_demo();
+    project.psd_overlay = Default::default();
+    project.root = tmp.clone();
+    project.canvas_size = (1280, 720);
+    project.assets_revision = 1;
+
+    let mut state = UiEditorState::default();
+    let mut images = Assets::<bevy::image::Image>::default();
+    let src = "global fn view() -> UiNode { box { image(\"ui/banner\") } }\n";
+
+    // 1. Successful preview cached from `art_v1` (20x10 red).
+    let env1 = state.build_preview_environment(&project, src);
+    assert_eq!(
+        env1.image_sizes.get("ui/banner").copied(),
+        Some(Vec2::new(20.0, 10.0))
+    );
+    let h1 = state
+        .resolve_texture_handle("ui/banner", &project, &mut images)
+        .expect("resolve art_v1 banner");
+    assert_eq!(images.get(&h1).unwrap().size(), UVec2::new(20, 10));
+
+    // 2. Edit `settings.hson` to switch `texturesDir` to `art_v2` WITHOUT touching `art_v1` files
+    //    or bumping `project.assets_revision`: cached successful preview MUST invalidate!
+    std::fs::write(
+        tmp.join("settings.hson"),
+        ".{ canvasSize: (1280, 720), texturesDir: \"art_v2\" }\n",
+    )
+    .unwrap();
+
+    let env2 = state.build_preview_environment(&project, src);
+    assert_eq!(
+        env2.image_sizes.get("ui/banner").copied(),
+        Some(Vec2::new(64.0, 32.0)),
+        "changing texturesDir in settings.hson must invalidate cached preview image sizes"
+    );
+    let h2 = state
+        .resolve_texture_handle("ui/banner", &project, &mut images)
+        .expect("resolve art_v2 banner after settings.hson update");
+    let img2 = images.get(&h2).unwrap();
+    assert_eq!(img2.size(), UVec2::new(64, 32));
+    assert_eq!(&img2.data.as_ref().unwrap()[0..4], &[0, 200, 255, 255]);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn p1_8_ui_preview_preserves_authored_interleaved_paint_order_and_blend_space() {
+    use super::components::{
+        UiCanvasCompositedLayer, UiCanvasStageRoot, UiCanvasVisualNode, UiCanvasWidgetBox,
+    };
+    use crate::layout::WorkbenchWorkspaceTab;
+    use crate::model::ui_document::parse_ui_document_entry_with_env;
+    use crate::ui::multi_window::MultiWindowManager;
+    use crate::ui::start_screen::AppViewMode;
+    use hiraku_engine::BlendSpace;
+
+    let tmp = std::env::temp_dir().join(format!(
+        "hiraku_ui_p1_8_order_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(tmp.join("textures")).unwrap();
+    std::fs::write(
+        tmp.join("settings.hson"),
+        ".{ canvasSize: [200, 100], texturesDir: \"textures\" }\n",
+    )
+    .unwrap();
+
+    // Create an opaque red image, an opaque blue image, and a 50%-alpha black overlay image.
+    image::RgbaImage::from_pixel(80, 60, image::Rgba([220, 30, 40, 255]))
+        .save(tmp.join("textures/opaque_red.png"))
+        .unwrap();
+    std::fs::write(
+        tmp.join("textures/opaque_red.texture.hson"),
+        ".{ name: \"ui/opaque_red\", image: \"opaque_red.png\" }\n",
+    )
+    .unwrap();
+    image::RgbaImage::from_pixel(80, 60, image::Rgba([30, 90, 230, 255]))
+        .save(tmp.join("textures/opaque_blue.png"))
+        .unwrap();
+    std::fs::write(
+        tmp.join("textures/opaque_blue.texture.hson"),
+        ".{ name: \"ui/opaque_blue\", image: \"opaque_blue.png\" }\n",
+    )
+    .unwrap();
+    image::RgbaImage::from_pixel(200, 100, image::Rgba([0, 0, 0, 128]))
+        .save(tmp.join("textures/dim_half.png"))
+        .unwrap();
+    std::fs::write(
+        tmp.join("textures/dim_half.texture.hson"),
+        ".{ name: \"ui/dim_half\", image: \"dim_half.png\" }\n",
+    )
+    .unwrap();
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum StageChildRole {
+        CompositedSlice(usize),
+        VisualWidget(usize),
+        EditorOverlayBox(usize),
+    }
+
+    let inspect_stage = |src: &str, blend_space: BlendSpace| {
+        let mut app = App::new();
+        app.add_plugins((
+            TaskPoolPlugin::default(),
+            bevy::asset::AssetPlugin::default(),
+            bevy::scene::ScenePlugin,
+        ))
+        .init_asset::<Font>()
+        .init_asset::<bevy::image::Image>();
+        let mut project = EditorProject::load_embedded_demo();
+        project.root = tmp.clone();
+        project.canvas_size = (200, 100);
+        project.blend_space = blend_space;
+        project.documents.insert(
+            "ui/order_test.hks".into(),
+            ScriptDocument::from_source("ui/order_test.hks".into(), src.into(), false),
+        );
+
+        let mut state = UiEditorState::default();
+        state.active_doc = Some("ui/order_test.hks".into());
+        state.show_grid = false;
+        let env = state.build_preview_environment(&project, src);
+        state.model = parse_ui_document_entry_with_env(src, &env, None);
+        state.canvas_dirty = true;
+        state.left_dirty = false;
+        state.inspector_dirty = false;
+
+        let stage_ent = app
+            .world_mut()
+            .spawn((Node::default(), UiCanvasStageRoot))
+            .id();
+
+        app.insert_resource(AppViewMode::Workbench)
+            .insert_resource(WorkbenchWorkspaceTab::Ui)
+            .init_resource::<MultiWindowManager>()
+            .insert_resource(project)
+            .insert_resource(state)
+            .init_resource::<Assets<bevy::image::Image>>()
+            .add_message::<bevy::window::RequestRedraw>();
+
+        app.world_mut()
+            .run_system_once(rebuild_ui_editor_views)
+            .unwrap();
+
+        let children: Vec<Entity> = app
+            .world()
+            .get::<Children>(stage_ent)
+            .expect("stage children")
+            .iter()
+            .collect();
+        let mut roles = Vec::new();
+        let mut slice_images: Vec<(usize, Vec<u8>, UVec2, [u32; 4])> = Vec::new();
+        let images = app.world().resource::<Assets<bevy::image::Image>>();
+        for child in children {
+            if let Some(layer) = app.world().get::<UiCanvasCompositedLayer>(child) {
+                roles.push(StageChildRole::CompositedSlice(layer.0));
+                let img_node = app.world().get::<ImageNode>(child).unwrap();
+                let img = images.get(&img_node.image).unwrap();
+                assert_eq!(
+                    img.size(),
+                    UVec2::new(layer.1[2], layer.1[3]),
+                    "slice image must be sized to its cropped dirty rect"
+                );
+                slice_images.push((layer.0, img.data.clone().unwrap(), img.size(), layer.1));
+            } else if let Some(vis) = app.world().get::<UiCanvasVisualNode>(child) {
+                roles.push(StageChildRole::VisualWidget(vis.0));
+            } else if let Some(wbox) = app.world().get::<UiCanvasWidgetBox>(child) {
+                roles.push(StageChildRole::EditorOverlayBox(wbox.0));
+            }
+        }
+        (roles, slice_images, app)
+    };
+
+    // Case A: `Text` authored BEFORE overlapping opaque `Image`:
+    // Expected order under `UiCanvasStageRoot`:
+    //   Slice(0) [backdrop] -> VisualWidget(text_id=1) -> Slice(1) [opaque red image] -> EditorOverlayBoxes!
+    let src_text_then_image = "global fn view() -> UiNode {\n    box {\n        text(\"Covered\").position(20, 20).size(80, 40)\n        image(\"ui/opaque_red\").position(20, 20).size(80, 60)\n    }\n}\n";
+    let (roles_a, slices_a, _app_a) = inspect_stage(src_text_then_image, BlendSpace::Linear);
+    assert_eq!(
+        roles_a,
+        vec![
+            StageChildRole::CompositedSlice(0),
+            StageChildRole::VisualWidget(1),
+            StageChildRole::CompositedSlice(1),
+            StageChildRole::EditorOverlayBox(0),
+            StageChildRole::EditorOverlayBox(1),
+            StageChildRole::EditorOverlayBox(2),
+        ],
+        "opaque Image authored after Text must spawn in a composited slice AFTER Text while keeping editor boxes on top"
+    );
+    assert_eq!(slices_a.len(), 2);
+    // Slice 1 is cropped to the red image's dirty bounds `(20, 20, 80, 60)` (R4b-P1) and holds
+    // opaque red `[220, 30, 40, 255]` there (covering Text); everything outside is untouched.
+    let (_, ref slice1_rgba, slice1_sz, slice1_rect) = slices_a[1];
+    assert_eq!(slice1_rect, [20, 20, 80, 60]);
+    assert_eq!(slice1_sz, UVec2::new(80, 60));
+    assert_eq!(slice_px(slice1_rgba, slice1_rect, 30, 30), [220, 30, 40, 255]);
+    assert_eq!(slice_px(slice1_rgba, slice1_rect, 5, 5), [0, 0, 0, 0]);
+
+    // Case B: `Image` authored BEFORE `Text`:
+    // Expected order: Slice(0) [backdrop + blue image] -> VisualWidget(text_id=2) -> EditorOverlayBoxes (only 1 slice!).
+    let src_image_then_text = "global fn view() -> UiNode {\n    box {\n        image(\"ui/opaque_blue\").position(20, 20).size(80, 60)\n        text(\"On Top\").position(20, 20).size(80, 40)\n    }\n}\n";
+    let (roles_b, slices_b, _app_b) = inspect_stage(src_image_then_text, BlendSpace::Linear);
+    assert_eq!(
+        roles_b,
+        vec![
+            StageChildRole::CompositedSlice(0),
+            StageChildRole::VisualWidget(2),
+            StageChildRole::EditorOverlayBox(0),
+            StageChildRole::EditorOverlayBox(1),
+            StageChildRole::EditorOverlayBox(2),
+        ],
+        "Image authored before Text must paint in Slice 0 beneath Text with no redundant trailing slice"
+    );
+    assert_eq!(slices_b.len(), 1);
+
+    // Case C: Translucent 50% black image authored AFTER `Text` over a white root `box`:
+    // - Inside `Text` rect `(20, 20, 60, 30)`: Slice 1 stays translucent so `Text` glyphs dim
+    //   underneath, with destination-aware alpha so the linear-blending editor camera reproduces
+    //   the exact working-space result over the non-glyph backdrop (R4b-P2: no seam).
+    // - Outside `Text` rect `(150, 50)`: Slice 1 preserves exact destination-blended color (`~128` in Srgb vs `~188` in Linear)!
+    let src_translucent_over_text = "global fn view() -> UiNode {\n    box {\n        text(\"Dimmed\").position(20, 20).size(60, 30)\n        image(\"ui/dim_half\").position(0, 0).size(200, 100)\n    }.surface(1.0, 1.0, 1.0, 1.0)\n}\n";
+    let (_roles_c, slices_c, _app_c) = inspect_stage(src_translucent_over_text, BlendSpace::Srgb);
+    assert_eq!(slices_c.len(), 2);
+    let (_, ref srgb_slice0, _, srgb_rect0) = slices_c[0];
+    let (_, ref srgb_slice1, _, srgb_rect1) = slices_c[1];
+    let over_text = slice_px(srgb_slice1, srgb_rect1, 30, 25);
+    let over_white_bg = slice_px(srgb_slice1, srgb_rect1, 150, 50);
+    assert!(
+        over_text[3] >= 127 && over_text[3] < 255,
+        "translucent overlay over Text rect must stay translucent with >= 50% coverage, got {}",
+        over_text[3]
+    );
+    let backdrop = slice_px(srgb_slice0, srgb_rect0, 30, 25);
+    let displayed = camera_linear_blend_srgb8(over_text, backdrop);
+    assert!(
+        (displayed[0] as i32 - 128).abs() <= 2,
+        "BlendSpace::Srgb: camera-blended non-glyph pixel inside Text rect must match ~128 outside, got {}",
+        displayed[0]
+    );
+    assert_eq!(over_white_bg[3], 255);
+    assert!(
+        (over_white_bg[0] as i32 - 128).abs() <= 1,
+        "BlendSpace::Srgb 50% black over white outside Text rect must stay ~128 (not 188), got {}",
+        over_white_bg[0]
+    );
+
+    let (_roles_c_lin, slices_c_lin, _app_c_lin) =
+        inspect_stage(src_translucent_over_text, BlendSpace::Linear);
+    let (_, ref lin_slice1, _, lin_rect1) = slices_c_lin[1];
+    let lin_over_white_bg = slice_px(lin_slice1, lin_rect1, 150, 50);
+    assert_eq!(lin_over_white_bg[3], 255);
+    assert!(
+        (lin_over_white_bg[0] as i32 - 188).abs() <= 1,
+        "BlendSpace::Linear 50% black over white outside Text rect must stay ~188, got {}",
+        lin_over_white_bg[0]
+    );
+    let lin_over_text = slice_px(lin_slice1, lin_rect1, 30, 25);
+    assert!(
+        (lin_over_text[3] as i32 - 128).abs() <= 1,
+        "BlendSpace::Linear overlay over Text rect keeps exact ~50% alpha, got {}",
+        lin_over_text[3]
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn t10_live_ui_canvas_drag_recomposes_artwork_at_current_rect_before_release() {
+    use super::canvas_gestures::handle_ui_canvas_drag;
+    use super::components::{UiCanvasCompositedLayer, UiCanvasStageRoot};
+    use super::state::{ActiveUiDrag, UiDragKind, quick_hash};
+    use crate::layout::WorkbenchWorkspaceTab;
+    use crate::model::ui_document::parse_ui_document_entry_with_env;
+    use crate::ui::multi_window::MultiWindowManager;
+    use crate::ui::start_screen::AppViewMode;
+    use bevy::input::mouse::MouseMotion;
+    use bevy::window::PrimaryWindow;
+
+    let tmp = std::env::temp_dir().join(format!(
+        "hiraku_ui_live_drag_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(tmp.join("textures")).unwrap();
+    std::fs::write(
+        tmp.join("settings.hson"),
+        ".{ canvasSize: [200, 100], texturesDir: \"textures\" }\n",
+    )
+    .unwrap();
+    image::RgbaImage::from_pixel(40, 40, image::Rgba([40, 220, 80, 255]))
+        .save(tmp.join("textures/chip.png"))
+        .unwrap();
+    std::fs::write(
+        tmp.join("textures/chip.texture.hson"),
+        ".{ name: \"ui/chip\", image: \"chip.png\" }\n",
+    )
+    .unwrap();
+
+    let src = "global fn view() -> UiNode {\n    box {\n        image(\"ui/chip\").position(10, 10).size(40, 40)\n    }\n}\n";
+    let mut project = EditorProject::load_embedded_demo();
+    project.root = tmp.clone();
+    project.canvas_size = (200, 100);
+    project.documents.insert(
+        "ui/drag_test.hks".into(),
+        ScriptDocument::from_source("ui/drag_test.hks".into(), src.into(), false),
+    );
+
+    let mut state = UiEditorState::default();
+    state.active_doc = Some("ui/drag_test.hks".into());
+    state.show_grid = false;
+    let env = state.build_preview_environment(&project, src);
+    state.model = parse_ui_document_entry_with_env(src, &env, None);
+    state.canvas_dirty = true;
+    state.left_dirty = false;
+    state.inspector_dirty = false;
+
+    let mut app = App::new();
+    let stage_ent = app
+        .world_mut()
+        .spawn((Node::default(), UiCanvasStageRoot))
+        .id();
+    let mut win = Window::default();
+    win.set_physical_cursor_position(Some(bevy::math::DVec2::new(120.0, 45.0)));
+    app.world_mut().spawn((win, PrimaryWindow));
+
+    let mut mouse = ButtonInput::<MouseButton>::default();
+    mouse.press(MouseButton::Left);
+
+    app.insert_resource(AppViewMode::Workbench)
+        .insert_resource(WorkbenchWorkspaceTab::Ui)
+        .init_resource::<MultiWindowManager>()
+        .insert_resource(mouse)
+        .insert_resource(project)
+        .insert_resource(state)
+        .init_resource::<Assets<bevy::image::Image>>()
+        .add_message::<MouseMotion>()
+        .add_message::<bevy::window::RequestRedraw>()
+        .add_systems(
+            Update,
+            (handle_ui_canvas_drag, rebuild_ui_editor_views).chain(),
+        );
+
+    // Initial build: green artwork sits at `(10, 10, 40, 40)`, NOT at `(130, 30)`.
+    app.update();
+    let sample_stage_pixel = |app: &App, x: u32, y: u32| -> [u8; 4] {
+        let children = app.world().get::<Children>(stage_ent).unwrap();
+        let slice_ent = children
+            .iter()
+            .find(|&e| app.world().get::<UiCanvasCompositedLayer>(e).is_some())
+            .expect("composited layer");
+        let img_node = app.world().get::<ImageNode>(slice_ent).unwrap();
+        let img = app
+            .world()
+            .resource::<Assets<bevy::image::Image>>()
+            .get(&img_node.image)
+            .unwrap();
+        let idx = ((y * img.width() + x) as usize) * 4;
+        img.data.as_ref().unwrap()[idx..idx + 4].try_into().unwrap()
+    };
+    assert_eq!(sample_stage_pixel(&app, 20, 20), [40, 220, 80, 255]);
+    assert_ne!(sample_stage_pixel(&app, 140, 40), [40, 220, 80, 255]);
+
+    // Begin an active Move drag on widget 1 (`image("ui/chip")`) while Left mouse remains held,
+    // and move cursor by `(+120 * scale, +20 * scale)` -> new rect `(130, 30, 40, 40)`!
+    let scale = app.world().resource::<UiEditorState>().canvas_scale;
+    {
+        let doc = &app.world().resource::<EditorProject>().documents["ui/drag_test.hks"];
+        let doc_gen = doc.source_generation;
+        let doc_hash = quick_hash(&doc.source);
+        let mut st = app.world_mut().resource_mut::<UiEditorState>();
+        let node = st.model.nodes[1].clone();
+        let snapshot = st.model.clone();
+        st.drag = Some(ActiveUiDrag {
+            doc_path: "ui/drag_test.hks".into(),
+            source_generation: doc_gen,
+            source_hash: doc_hash,
+            widget_id: 1,
+            kind: UiDragKind::Move,
+            is_flow_child: false,
+            entry_name: st.model.outline.active_entry_name.clone(),
+            callee_name: node.callee_name,
+            invocation_span: node.invocation_span,
+            weighted_axis: None,
+            layout_snapshot: snapshot,
+            start_cursor: Vec2::new(100.0, 100.0),
+            start_rect: [10.0, 10.0, 40.0, 40.0],
+            current_rect: [10.0, 10.0, 40.0, 40.0],
+        });
+    }
+    {
+        let mut q_win = app
+            .world_mut()
+            .query_filtered::<&mut Window, With<PrimaryWindow>>();
+        let mut win = q_win.single_mut(app.world_mut()).unwrap();
+        win.set_physical_cursor_position(Some(
+            Vec2::new(100.0 + 120.0 * scale, 100.0 + 20.0 * scale).as_dvec2(),
+        ));
+    }
+    app.world_mut()
+        .write_message(MouseMotion { delta: Vec2::new(12.0, 4.0) });
+
+    app.update();
+
+    // While mouse is STILL pressed (before source commit!), composited artwork must have moved
+    // out of `(20, 20)` and into `(140, 40)`!
+    assert!(
+        app.world().resource::<UiEditorState>().drag.is_some(),
+        "drag must still be active while mouse button is held"
+    );
+    assert_ne!(
+        sample_stage_pixel(&app, 20, 20),
+        [40, 220, 80, 255],
+        "old artwork rect must clear during live drag"
+    );
+    assert_eq!(
+        sample_stage_pixel(&app, 140, 40),
+        [40, 220, 80, 255],
+        "composited artwork must track drag.current_rect live during drag"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// Samples a cropped composited slice at canvas/compositor pixel `(x, y)`; pixels outside the
+/// slice's crop rect are fully transparent by construction.
+fn slice_px(rgba: &[u8], rect: [u32; 4], x: u32, y: u32) -> [u8; 4] {
+    let [rx, ry, rw, rh] = rect;
+    if x < rx || y < ry || x >= rx + rw || y >= ry + rh {
+        return [0, 0, 0, 0];
+    }
+    let idx = (((y - ry) * rw + (x - rx)) as usize) * 4;
+    rgba[idx..idx + 4].try_into().unwrap()
+}
+
+/// Simulates the editor UI camera: straight-alpha `Rgba8UnormSrgb` `src` blended over opaque
+/// `dst` in LINEAR light, re-encoded to sRGB8.
+fn camera_linear_blend_srgb8(src: [u8; 4], dst: [u8; 4]) -> [u8; 3] {
+    use crate::model::texture_decode::{linear_to_srgb_u8, srgb_to_linear_f32};
+    let a = f32::from(src[3]) / 255.0;
+    std::array::from_fn(|c| {
+        let s = srgb_to_linear_f32(f32::from(src[c]) / 255.0);
+        let d = srgb_to_linear_f32(f32::from(dst[c]) / 255.0);
+        linear_to_srgb_u8(s * a + d * (1.0 - a))
+    })
+}
+
+#[test]
+fn r4b_p1_compositor_slices_are_cropped_to_dirty_bounds_and_byte_budgeted() {
+    use super::MAX_UI_PREVIEW_SLICE_BYTES;
+    use super::state::{UiCanvasCompositor, UiDepthFlush};
+    use hiraku_engine::BlendSpace;
+
+    // A) 1024x1024 canvas, 100 alternating small artwork / text groups: every overlay slice is
+    //    cropped to its own 48x40 dirty rect instead of a full 4 MiB canvas image.
+    let mut comp = UiCanvasCompositor::new(1024, 1024, [0.1, 0.1, 0.1], BlendSpace::Linear);
+    let mut slices = Vec::new();
+    for i in 0..100u32 {
+        let rect = [((i % 10) * 100) as f32 + 3.0, ((i / 10) * 100) as f32 + 5.0, 48.0, 40.0];
+        comp.fill_rect(rect, [0.8, 0.2, 0.3, 0.6]);
+        match comp.request_depth_flush() {
+            UiDepthFlush::Slice(s) => slices.push((i, s)),
+            UiDepthFlush::Empty => panic!("painted slice must not be empty"),
+            UiDepthFlush::Coarse => panic!("small slices must fit the budget"),
+        }
+        comp.mark_uncomposited_rect(rect);
+    }
+    assert!(comp.flush_slice().is_none(), "no trailing artwork -> no empty trailing slice");
+    assert_eq!(slices.len(), 100);
+    // Slice 0: opaque full-canvas backdrop (includes group 0's artwork).
+    assert_eq!(slices[0].1.rect, [0, 0, 1024, 1024]);
+    let mut total = 0usize;
+    for (i, s) in &slices {
+        assert_eq!(s.byte_len(), (s.rect[2] * s.rect[3] * 4) as usize);
+        total += s.byte_len();
+        if *i > 0 {
+            assert_eq!(
+                s.rect,
+                [(i % 10) * 100 + 3, (i / 10) * 100 + 5, 48, 40],
+                "overlay slice {i} must be cropped to its dirty bounds"
+            );
+        }
+    }
+    assert_eq!(total, comp.emitted_slice_bytes());
+    assert_eq!(total, 1024 * 1024 * 4 + 99 * 48 * 40 * 4);
+    assert!(total <= MAX_UI_PREVIEW_SLICE_BYTES);
+    assert!(!comp.is_coarse_merge());
+
+    // B) 100 alternating LARGE artwork / text groups (naively ~144 MiB of slices): the aggregate
+    //    slice bytes stay within the budget by degrading to one coarse trailing slice.
+    let mut comp = UiCanvasCompositor::new(1024, 1024, [0.1, 0.1, 0.1], BlendSpace::Srgb);
+    let budget = comp.effective_slice_byte_budget();
+    assert_eq!(budget, MAX_UI_PREVIEW_SLICE_BYTES);
+    let mut total = 0usize;
+    let mut slice_count = 0usize;
+    let mut coarse_groups = 0usize;
+    for i in 0..100u32 {
+        let off = (i % 7) as f32 * 20.0;
+        let rect = [off, off, 600.0, 600.0];
+        comp.fill_rect(rect, [0.2, 0.4, 0.9, 0.5]);
+        match comp.request_depth_flush() {
+            UiDepthFlush::Slice(s) => {
+                assert_eq!(s.byte_len(), (s.rect[2] * s.rect[3] * 4) as usize);
+                if slice_count > 0 {
+                    assert_eq!(&s.rect[2..], &[600, 600], "overlay slice sized to dirty bounds");
+                }
+                total += s.byte_len();
+                slice_count += 1;
+                comp.mark_uncomposited_rect(rect);
+            }
+            UiDepthFlush::Empty => panic!("painted slice must not be empty"),
+            UiDepthFlush::Coarse => coarse_groups += 1,
+        }
+    }
+    let trailing = comp.flush_slice().expect("coarse trailing slice");
+    total += trailing.byte_len();
+    slice_count += 1;
+    assert!(comp.is_coarse_merge(), "budget overflow must switch to coarse merging");
+    assert!(coarse_groups > 0);
+    assert!(slice_count < 20, "coarse merging must bound the slice count, got {slice_count}");
+    assert_eq!(total, comp.emitted_slice_bytes());
+    assert!(
+        total <= budget,
+        "aggregate slice bytes {total} must stay within budget {budget}"
+    );
+}
+
+#[test]
+fn r4b_p1_ui_preview_rebuild_emits_cropped_positioned_slices_for_alternating_groups() {
+    use super::components::{UiCanvasCompositedLayer, UiCanvasStageRoot, UiCanvasVisualNode};
+    use super::MAX_UI_PREVIEW_SLICE_BYTES;
+    use crate::layout::WorkbenchWorkspaceTab;
+    use crate::model::ui_document::parse_ui_document_entry_with_env;
+    use crate::ui::multi_window::MultiWindowManager;
+    use crate::ui::start_screen::AppViewMode;
+
+    let mut src = String::from("global fn view() -> UiNode {\n    box {\n");
+    let mut rects = Vec::new();
+    for i in 0..30u32 {
+        let (x, y) = ((i % 10) * 20, (i / 10) * 30);
+        rects.push([x, y, 16, 12]);
+        src.push_str(&format!(
+            "        box {{ }}.position({x}, {y}).size(16, 12).surface(0.9, 0.2, 0.1, 0.5)\n        text(\"t{i}\").position({x}, {y}).size(16, 12)\n"
+        ));
+    }
+    src.push_str("    }\n}\n");
+
+    let mut app = App::new();
+    app.add_plugins((
+        TaskPoolPlugin::default(),
+        bevy::asset::AssetPlugin::default(),
+        bevy::scene::ScenePlugin,
+    ))
+    .init_asset::<Font>()
+    .init_asset::<bevy::image::Image>();
+    let mut project = EditorProject::load_embedded_demo();
+    project.canvas_size = (200, 100);
+    project.documents.insert(
+        "ui/slices_test.hks".into(),
+        ScriptDocument::from_source("ui/slices_test.hks".into(), src.clone(), false),
+    );
+    let mut state = UiEditorState::default();
+    state.active_doc = Some("ui/slices_test.hks".into());
+    state.show_grid = false;
+    let env = state.build_preview_environment(&project, &src);
+    state.model = parse_ui_document_entry_with_env(&src, &env, None);
+    state.canvas_dirty = true;
+    state.left_dirty = false;
+    state.inspector_dirty = false;
+    let stage_ent = app
+        .world_mut()
+        .spawn((Node::default(), UiCanvasStageRoot))
+        .id();
+    app.insert_resource(AppViewMode::Workbench)
+        .insert_resource(WorkbenchWorkspaceTab::Ui)
+        .init_resource::<MultiWindowManager>()
+        .insert_resource(project)
+        .insert_resource(state)
+        .init_resource::<Assets<bevy::image::Image>>()
+        .add_message::<bevy::window::RequestRedraw>();
+    app.world_mut()
+        .run_system_once(rebuild_ui_editor_views)
+        .unwrap();
+
+    let children: Vec<Entity> = app
+        .world()
+        .get::<Children>(stage_ent)
+        .expect("stage children")
+        .iter()
+        .collect();
+    let images = app.world().resource::<Assets<bevy::image::Image>>();
+    let mut slices = Vec::new();
+    let mut visual_count = 0usize;
+    for child in children {
+        if let Some(layer) = app.world().get::<UiCanvasCompositedLayer>(child) {
+            let img = images
+                .get(&app.world().get::<ImageNode>(child).unwrap().image)
+                .unwrap();
+            assert_eq!(img.size(), UVec2::new(layer.1[2], layer.1[3]));
+            let node = app.world().get::<Node>(child).unwrap();
+            assert_eq!(node.position_type, PositionType::Absolute);
+            slices.push((layer.0, layer.1, img.data.as_ref().unwrap().len()));
+        } else if app.world().get::<UiCanvasVisualNode>(child).is_some() {
+            visual_count += 1;
+        }
+    }
+    assert_eq!(visual_count, 30);
+    // Slice 0 (full backdrop incl. group 0 artwork) + one cropped slice per later group.
+    assert_eq!(slices.len(), 30, "slices: {slices:?}");
+    assert_eq!(slices[0].1, [0, 0, 200, 100]);
+    for (k, (idx, rect, bytes)) in slices.iter().enumerate() {
+        assert_eq!(*idx, k);
+        assert_eq!(*bytes, (rect[2] * rect[3] * 4) as usize);
+        if k > 0 {
+            assert_eq!(*rect, rects[k], "slice {k} must be cropped to its widget's dirty rect");
+        }
+    }
+    let total: usize = slices.iter().map(|s| s.2).sum();
+    assert_eq!(total, 200 * 100 * 4 + 29 * 16 * 12 * 4);
+    assert!(total <= MAX_UI_PREVIEW_SLICE_BYTES);
+    assert_eq!(
+        app.world()
+            .resource::<UiEditorState>()
+            .composited_canvas_handles
+            .len(),
+        30
+    );
+}
+
+#[test]
+fn r4b_p2_srgb_overlay_inside_uncomposited_rect_matches_outside_after_camera_blend() {
+    use super::state::UiCanvasCompositor;
+    use hiraku_engine::BlendSpace;
+
+    for (backdrop, overlay) in [
+        ([1.0, 1.0, 1.0], [0.0, 0.0, 0.0, 0.5]),
+        ([0.2, 0.6, 0.9], [0.95, 0.1, 0.2, 0.3]),
+        ([0.05, 0.05, 0.05], [1.0, 1.0, 1.0, 0.5]),
+    ] {
+        for blend_space in [BlendSpace::Srgb, BlendSpace::Linear] {
+            let mut comp = UiCanvasCompositor::new(4, 1, backdrop, blend_space);
+            let base = comp.flush_slice().expect("base slice");
+            // Uncomposited `Text` widget rect covers pixels 0..2 (empty non-glyph regions).
+            comp.mark_uncomposited_rect([0.0, 0.0, 2.0, 1.0]);
+            comp.fill_rect([0.0, 0.0, 4.0, 1.0], overlay);
+            let slice = comp.flush_slice().expect("overlay slice");
+            assert_eq!(slice.rect, [0, 0, 4, 1]);
+            let inside = slice_px(&slice.rgba, slice.rect, 0, 0);
+            let outside = slice_px(&slice.rgba, slice.rect, 3, 0);
+            assert_eq!(outside[3], 255, "outside uncomposited rects stays opaque-exact");
+            assert!(inside[3] < 255, "inside stays translucent so glyphs show through");
+            assert!(
+                f32::from(inside[3]) >= overlay[3] * 255.0 - 1.0,
+                "glyphs must be covered by at least the authored coverage"
+            );
+            let displayed =
+                camera_linear_blend_srgb8(inside, slice_px(&base.rgba, base.rect, 0, 0));
+            for c in 0..3 {
+                assert!(
+                    (i32::from(displayed[c]) - i32::from(outside[c])).abs() <= 2,
+                    "{blend_space:?} backdrop {backdrop:?} overlay {overlay:?}: camera-blended \
+                     channel {c} inside rect {} must match outside {}",
+                    displayed[c],
+                    outside[c]
+                );
+            }
+            if blend_space == BlendSpace::Linear {
+                assert!(
+                    (f32::from(inside[3]) - overlay[3] * 255.0).abs() <= 1.0,
+                    "Linear mode keeps the exact authored alpha"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn r4b_p3_texture_freshness_pass_syncs_and_probes_settings_once_per_rebuild() {
+    let tmp = std::env::temp_dir().join(format!(
+        "hiraku_ui_r4b_p3_freshness_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(tmp.join("textures")).unwrap();
+    std::fs::write(
+        tmp.join("settings.hson"),
+        ".{ canvasSize: [200, 100], texturesDir: \"textures\" }\n",
+    )
+    .unwrap();
+    let names = ["ui/a", "ui/b", "ui/c", "ui/missing"];
+    for (i, name) in names.iter().take(3).enumerate() {
+        let file = name.trim_start_matches("ui/");
+        image::RgbaImage::from_pixel(8 + i as u32, 8, image::Rgba([10, 20, 30, 255]))
+            .save(tmp.join(format!("textures/{file}.png")))
+            .unwrap();
+        std::fs::write(
+            tmp.join(format!("textures/{file}.texture.hson")),
+            format!(".{{ name: \"{name}\", image: \"{file}.png\" }}\n"),
+        )
+        .unwrap();
+    }
+    let mut project = EditorProject::load_embedded_demo();
+    project.psd_overlay = Default::default();
+    project.root = tmp.clone();
+    project.canvas_size = (200, 100);
+    let mut state = UiEditorState::default();
+    let mut images = Assets::<bevy::image::Image>::default();
+
+    // First rebuild: cold caches; one shared pass resolves every texture (twice each).
+    let mut pass = state.begin_texture_pass(&project);
+    for _ in 0..2 {
+        for name in &names[..3] {
+            assert!(
+                state
+                    .resolve_texture_handle_with(name, &project, &mut images, &mut pass)
+                    .is_some()
+            );
+        }
+        assert!(
+            state
+                .resolve_texture_handle_with("ui/missing", &project, &mut images, &mut pass)
+                .is_none()
+        );
+    }
+    assert_eq!(pass.settings_probes, 1, "settings.hson probed once per rebuild pass");
+
+    // Second rebuild: warm caches verified once by the sync; lookups reuse the verification.
+    let mut pass = state.begin_texture_pass(&project);
+    assert!(pass.cache_verified);
+    for name in &names[..3] {
+        assert!(
+            state
+                .resolve_texture_handle_with(name, &project, &mut images, &mut pass)
+                .is_some()
+        );
+    }
+    assert_eq!(pass.settings_probes, 1, "warm rebuild still probes settings.hson once");
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

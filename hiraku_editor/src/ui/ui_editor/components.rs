@@ -112,6 +112,14 @@ pub(super) struct SelectUiWidgetRow(pub(super) usize);
 #[derive(Component, Clone, Copy, Default)]
 pub(super) struct UiCanvasWidgetBox(pub(super) usize);
 
+#[derive(Component, Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// Composited depth slice `.0` (paint-order index) cropped to `.1 = [x, y, width, height]` in
+/// compositor pixels (R4b-P1).
+pub(super) struct UiCanvasCompositedLayer(pub(super) usize, pub(super) [u32; 4]);
+
+#[derive(Component, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct UiCanvasVisualNode(pub(super) usize);
+
 #[derive(Component, Clone, Copy, Default)]
 pub(super) struct UiCanvasResizeHandle(pub(super) usize);
 

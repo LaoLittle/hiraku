@@ -418,10 +418,10 @@ mod tests {
             let offscreen = images.add(crate::render::camera::new_canvas_target_image(32, 32));
             (canvas, sprite, offscreen)
         };
-        app.insert_resource(crate::HirakuCanvas {
-            image: canvas_image.clone(),
-            size: UVec2::splat(64),
-        });
+        app.insert_resource(crate::HirakuCanvas::new(
+            canvas_image.clone(),
+            UVec2::splat(64),
+        ));
 
         let mat_handle = {
             let sprite = WorldSprite::from_image(sprite_image.clone());

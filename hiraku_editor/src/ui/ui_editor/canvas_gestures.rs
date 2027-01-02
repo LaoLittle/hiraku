@@ -162,6 +162,7 @@ pub(super) fn handle_ui_canvas_drag(
     let scale = state.canvas_scale.max(0.05);
     if mouse.pressed(MouseButton::Left) {
         if moved && let Some(cursor) = panel_win.cursor(DetachablePanel::UiEditor) {
+            let prev_rect = drag.current_rect;
             let delta = (cursor - drag.start_cursor) / scale;
             match drag.kind {
                 UiDragKind::Move => {
@@ -191,6 +192,9 @@ pub(super) fn handle_ui_canvas_drag(
                     node.height = px((drag.current_rect[3] * scale).round().max(12.0));
                     break;
                 }
+            }
+            if drag.current_rect != prev_rect {
+                state.canvas_dirty = true;
             }
             state.drag = Some(drag);
             redraw.write(RequestRedraw);
