@@ -381,3 +381,72 @@ fn replay_restore_strips_stale_picture_clips_across_clear_and_hide() {
         "clips folded into recovered scene must not also emit residual Clip effects"
     );
 }
+
+#[test]
+fn recorded_date_time_survives_save_payload_and_replays_against_a_moved_clock() {
+    use crate::script::capabilities::system_time::TestClockController;
+
+    // 2027-01-02T09:15:35.250Z at UTC+8.
+    let (clock, _guard) = TestClockController::new(1_798_881_335_250, 480);
+    let source = r#"
+            global var stamp = time.local()
+            global var iso = stamp.toString()
+            global var parts = (stamp.year, stamp.month, stamp.day, stamp.hour, stamp.weekday)
+            "first"
+            "second"
+        "#;
+    let recorded = record(&[("alice.hks", source)], 1);
+    let journal = recorded.replay.as_ref().expect("journal");
+    assert!(journal.complete, "DateTime native results must keep the journal complete");
+    assert!(journal.events.iter().any(|event| matches!(
+        event,
+        crate::script::replay::ReplayEvent::Input { kind: InputKind::Native, .. }
+    )));
+
+    // Persist through the execution payload (storage/payload.rs) and reload.
+    let bytes = crate::storage::encode_save_data(&recorded);
+    let save = crate::storage::decode_save_data(&bytes).expect("decode save payload");
+    assert_eq!(save.replay, recorded.replay, "journal must round-trip through the save payload");
+
+    // Move the wall clock and timezone; changed bytecode forces journal replay.
+    clock.set(1_900_000_000_000, -300);
+    let changed = format!("let unused = 17\n{source}");
+    let vfs = fixture(&[("alice.hks", &changed)]);
+    let mut live = ScriptRuntimeState::default();
+    start_story_runtime(
+        &vfs,
+        &mut live,
+        ScriptBootstrap::from_save(&save).expect("bootstrap"),
+        &UserSettings::default(),
+    )
+    .expect("replay DateTime journal");
+    let story = live.story().expect("recovered runtime");
+    let export = |name: &str| {
+        story
+            .export_global(name)
+            .expect("export global")
+            .expect("global initialized")
+    };
+    assert_eq!(
+        export("alice.iso"),
+        Value::String("2027-01-02T17:15:35.250+08:00".into())
+    );
+    assert_eq!(
+        export("alice.parts"),
+        Value::Tuple(vec![
+            Value::Int(2027),
+            Value::Int(1),
+            Value::Int(2),
+            Value::Int(17),
+            Value::Int(6),
+        ])
+    );
+    let Value::Typed { value, .. } = export("alice.stamp") else {
+        panic!("replayed stamp must be a DateTime struct");
+    };
+    let Value::Map(fields) = value.as_ref() else {
+        panic!("DateTime payload must be a field map");
+    };
+    assert_eq!(fields.get("unixMillis"), Some(&Value::Int(1_798_881_335_250)));
+    assert_eq!(fields.get("utcOffsetMinutes"), Some(&Value::Int(480)));
+}

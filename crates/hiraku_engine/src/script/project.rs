@@ -1,6 +1,8 @@
 //! Story entry points share a statically checked set of script modules.
 use super::{
-    capabilities::story_manifest, execution_runtime::ExecutionRuntimeError,
+    capabilities::{story_manifest, story_manifest_with_modules},
+    custom_modules::CustomNativeModules,
+    execution_runtime::ExecutionRuntimeError,
     ui_contracts::{is_ui_module_source, story_stub_for_ui_module},
 };
 use hiraku_script::{Bytecode, LinkedProgram, ModuleId, ScriptSource};
@@ -47,6 +49,13 @@ impl StoryProgram {
     }
 
     pub(super) fn link(self) -> Result<(LinkedProgram, ModuleId), ExecutionRuntimeError> {
+        self.link_with_manifest(&story_manifest())
+    }
+
+    pub(super) fn link_with_manifest(
+        self,
+        manifest: &hiraku_script::BuiltinManifest,
+    ) -> Result<(LinkedProgram, ModuleId), ExecutionRuntimeError> {
         match self {
             Self::Single(code) => {
                 let mut policy = hiraku_script::LinkPolicy::default();
@@ -59,7 +68,7 @@ impl StoryProgram {
                 Ok((
                     hiraku_script::link_named_modules_with_policy(
                         vec![(None, code), (None, library)],
-                        &story_manifest(),
+                        manifest,
                         &policy,
                     )
                     .map_err(ExecutionRuntimeError::Link)?,
@@ -83,8 +92,21 @@ fn package_root(path: &str) -> &str {
         .map_or("", |slash| &path[.."hdp://".len() + slash + 1])
 }
 
+#[cfg(test)]
 fn compile_sources(sources: Vec<ScriptSource>, entry: &str) -> Result<StoryProgram, String> {
-    let project = compile_library_project(sources, hiraku_script::RenderOptions::terminal())?;
+    compile_sources_with_modules(sources, entry, &CustomNativeModules::default())
+}
+
+fn compile_sources_with_modules(
+    sources: Vec<ScriptSource>,
+    entry: &str,
+    modules: &CustomNativeModules,
+) -> Result<StoryProgram, String> {
+    let project = compile_library_project_with_modules(
+        sources,
+        hiraku_script::RenderOptions::terminal(),
+        modules,
+    )?;
     story_entry(&project, entry)
 }
 
@@ -173,6 +195,14 @@ pub(super) fn compile_library_project(
     sources: Vec<ScriptSource>,
     options: hiraku_script::RenderOptions,
 ) -> Result<hiraku_script::CompiledProject, String> {
+    compile_library_project_with_modules(sources, options, &CustomNativeModules::default())
+}
+
+pub(super) fn compile_library_project_with_modules(
+    sources: Vec<ScriptSource>,
+    options: hiraku_script::RenderOptions,
+    modules: &CustomNativeModules,
+) -> Result<hiraku_script::CompiledProject, String> {
     let mut source_map = hiraku_script::SourceMap::new();
     for source in sources.iter().chain(
         [
@@ -187,7 +217,7 @@ pub(super) fn compile_library_project(
             source_map.insert(&source.path, &source.source);
         }
     }
-    compile_library_project_checked(sources).map_err(|errors| {
+    compile_library_project_checked_with_modules(sources, modules).map_err(|errors| {
         let diagnostics = errors
             .into_iter()
             .map(|error| {
@@ -200,17 +230,33 @@ pub(super) fn compile_library_project(
     })
 }
 
+#[cfg(test)]
 pub(crate) fn compile_library_project_checked(
     sources: Vec<ScriptSource>,
 ) -> Result<hiraku_script::CompiledProject, Vec<hiraku_script::ProjectError>> {
     compile_library_project_with_pass(sources, None)
 }
 
+pub(crate) fn compile_library_project_checked_with_modules(
+    sources: Vec<ScriptSource>,
+    modules: &CustomNativeModules,
+) -> Result<hiraku_script::CompiledProject, Vec<hiraku_script::ProjectError>> {
+    compile_library_project_with_pass_and_modules(sources, None, modules)
+}
+
 pub(crate) fn compile_library_project_with_pass(
     sources: Vec<ScriptSource>,
     pass: Option<&mut dyn hiraku_script::hir::HirPass>,
 ) -> Result<hiraku_script::CompiledProject, Vec<hiraku_script::ProjectError>> {
-    let manifest = story_manifest();
+    compile_library_project_with_pass_and_modules(sources, pass, &CustomNativeModules::default())
+}
+
+pub(crate) fn compile_library_project_with_pass_and_modules(
+    sources: Vec<ScriptSource>,
+    pass: Option<&mut dyn hiraku_script::hir::HirPass>,
+    modules: &CustomNativeModules,
+) -> Result<hiraku_script::CompiledProject, Vec<hiraku_script::ProjectError>> {
+    let manifest = story_manifest_with_modules(modules);
     let story_sources: Vec<ScriptSource> = sources
         .into_iter()
         .map(|source| {

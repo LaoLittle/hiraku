@@ -15,7 +15,7 @@ pub(crate) use super::command::{
     StageCommand, UiCommand, VideoCommand, VoicePlaybackMode,
 };
 pub(crate) use super::project::{
-    StoryProgram, compile_library_project_with_pass, compile_story_program,
+    StoryProgram, compile_library_project_with_pass_and_modules, compile_story_program,
 };
 #[cfg(test)]
 pub(crate) use super::project::{UNIT_UI_FIXTURE, compile_story_fixture};
@@ -36,15 +36,28 @@ pub(crate) fn compile_story_bytecode(
     path: &str,
     source: &str,
 ) -> Result<hiraku_script::Bytecode, String> {
+    compile_story_bytecode_with_modules(
+        path,
+        source,
+        &super::custom_modules::CustomNativeModules::default(),
+    )
+}
+
+pub(crate) fn compile_story_bytecode_with_modules(
+    path: &str,
+    source: &str,
+    modules: &super::custom_modules::CustomNativeModules,
+) -> Result<hiraku_script::Bytecode, String> {
     if !path.ends_with(".hks") {
         return Err(format!(
             "executable scripts must use the `.hks` extension: `{path}`"
         ));
     }
-    capabilities::compile_story_bytecode_with_options(
+    capabilities::compile_story_bytecode_with_options_and_modules(
         path,
         source,
         hiraku_script::RenderOptions::terminal(),
+        modules,
     )
 }
 pub(crate) fn script_command_from_effect(
@@ -717,9 +730,11 @@ pub(super) fn start_checkpoint_runtime(
         entry_baseline,
     } = bootstrap;
     let mut story = if let Some(snapshot) = snapshot {
-        StoryRuntime::restore(bytecode, snapshot).map_err(|error| error.to_string())?
+        StoryRuntime::restore_with_modules(bytecode, snapshot, vfs.0.custom_modules())
+            .map_err(|error| error.to_string())?
     } else {
-        let mut story = StoryRuntime::new(bytecode).map_err(|error| error.to_string())?;
+        let mut story = StoryRuntime::new_with_modules(bytecode, vfs.0.custom_modules())
+            .map_err(|error| error.to_string())?;
         let mut globals = capabilities::engine_globals(user_settings);
         for (name, value) in values {
             globals.insert(name, stored_value_to_hks(value));

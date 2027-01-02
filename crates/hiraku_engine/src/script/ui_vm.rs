@@ -41,7 +41,7 @@ struct UiNodeHandle(u64);
 
 #[derive(Clone, Copy, hiraku_script::HksHandle)]
 #[hks(name = "UiEffect", handle_type = UI_EFFECT_HANDLE_TYPE)]
-struct UiEffectHandle(u64);
+pub(crate) struct UiEffectHandle(u64);
 
 /// A no-argument UI callback. Keep its signature in the native manifest so
 /// closures are checked (and their statement results discarded) at compile time.
@@ -306,7 +306,7 @@ impl UiDraft {
     }
 }
 
-struct UiVmContext {
+pub(crate) struct UiVmContext {
     symbols: hiraku_script::symbol::SymbolManifest,
     read_mode: crate::storage::ui_queries::ReadMode,
     // Populated only while rendering a tree, not by deferred handlers or properties.
@@ -316,17 +316,17 @@ struct UiVmContext {
     document: Option<std::sync::Arc<hiraku_ui::UiDocument>>,
     render_vm: Option<evaluation::UiRenderVm>,
     story_hks_cache: std::cell::RefCell<BTreeMap<String, Value>>,
-    in_callback: bool,
+    pub(crate) in_callback: bool,
     modal_instance_id: Option<u64>,
     modal_close_consumed: bool,
     role_codec: Option<crate::script::capabilities::ui_roles::UiRoleCodec>,
-    ui_call_origin: Option<String>,
+    pub(crate) ui_call_origin: Option<String>,
     owned_globals: std::collections::BTreeSet<String>,
     local_globals: BTreeMap<String, Value>,
     library_globals: BTreeMap<String, Value>,
     library_names: std::collections::BTreeSet<String>,
     initialized_modules: std::collections::BTreeSet<String>,
-    values: UiContext,
+    pub(crate) values: UiContext,
     modifiers: crate::input::shortcut::Modifiers,
     dispatch_time: hiraku_script::ScriptDuration,
     terms: TermCatalog,
@@ -336,7 +336,7 @@ struct UiVmContext {
     next_effect: u64,
     effects: BTreeMap<u64, UiEffect>,
     audio: audio::AudioDrafts,
-    navigation_origin: Option<String>,
+    pub(crate) navigation_origin: Option<String>,
 }
 
 impl UiVmContext {
@@ -424,20 +424,25 @@ mod dependency_tests;
 mod tests;
 
 mod registration;
-pub(crate) use registration::{decode_reactive_position_dim, decode_reactive_size_dim};
+pub(crate) use registration::{
+    decode_reactive_position_dim, decode_reactive_size_dim, ui_registry as build_ui_registry,
+};
 #[cfg(test)]
 use registration::ui_registry;
 
 mod evaluation;
 pub(super) use evaluation::validate_ui_project_entry;
 #[cfg(test)]
-pub(crate) use evaluation::{evaluate_ui_component_named_with_args};
+pub(crate) use evaluation::{check_ui_source, evaluate_ui_component_named_with_args};
 pub(crate) use evaluation::{
     StoryModelTypes, UiComposition, UiProjectSources, UiPropertyEvaluator, authoring_api,
-    base_ui_manifest_hash, check_ui_entry_project_source, check_ui_project_sources,
-    check_ui_source, compile_project_ui_documents, evaluate_ui_project_with_args,
-    project_error_text, refresh_ui_property_models, ui_manifest_for_bundle,
-    ui_stdlib_source, validate_ui_source,
+    authoring_api_with_modules, base_ui_manifest_hash_with_modules,
+    check_ui_entry_project_source, check_ui_entry_project_source_with_modules,
+    check_ui_project_sources, check_ui_project_sources_with_modules,
+    check_ui_source_with_modules, compile_project_ui_documents_with_modules,
+    evaluate_ui_project_with_args, project_error_text, refresh_ui_property_models,
+    ui_manifest_for_bundle, ui_stdlib_source, validate_ui_source,
+    validate_ui_source_with_modules,
 };
 pub(crate) use evaluation::{collect_ui_texts, prepare_ui_project_with_args};
 #[cfg(test)]

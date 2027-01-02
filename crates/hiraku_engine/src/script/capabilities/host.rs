@@ -14,16 +14,34 @@ use crate::script::story::{CameraEffectScope, CameraProjectionMode};
 use hiraku_script::native::{NativeError, NativeRegistry};
 use hiraku_script::{BuiltinCall, BuiltinId, StatementValue, TextTemplate, Value};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, time::Duration};
+use std::{collections::BTreeMap, ops::Deref, sync::Arc, time::Duration};
 use thiserror::Error;
+
+pub(crate) enum StoryRegistryRef {
+    Static(&'static NativeRegistry<StoryHostContext>),
+    Custom(Arc<NativeRegistry<StoryHostContext>>),
+}
+
+impl Deref for StoryRegistryRef {
+    type Target = NativeRegistry<StoryHostContext>;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Static(registry) => registry,
+            Self::Custom(registry) => registry,
+        }
+    }
+}
+
 /// Stateful native-function host for the HKS runtime.
 ///
 /// It owns statement-scoped actor builders and exposes effects as plain data so
 /// an ECS system can dispatch them without giving native functions world access.
 pub(crate) struct StoryNativeHost {
     pub(crate) context: StoryHostContext,
-    pub(crate) registry: &'static NativeRegistry<StoryHostContext>,
+    pub(crate) registry: StoryRegistryRef,
     pub(crate) controls: &'static StoryControlBuiltins,
+    pub(crate) custom_modules: crate::script::custom_modules::CustomNativeModules,
 }
 
 impl Default for StoryNativeHost {
@@ -140,14 +158,29 @@ impl StoryNativeHost {
     }
 
     pub(crate) fn new() -> Self {
+        Self::with_modules(&crate::script::custom_modules::CustomNativeModules::default())
+    }
+
+    pub(crate) fn with_modules(
+        modules: &crate::script::custom_modules::CustomNativeModules,
+    ) -> Self {
         let schema = story_host_schema();
         let mut context = StoryHostContext::default();
         context.role_codec = Some(schema.role_codec);
+        let registry = match modules.story_registry() {
+            Some(custom) => StoryRegistryRef::Custom(custom),
+            None => StoryRegistryRef::Static(&schema.registry),
+        };
         Self {
             context,
-            registry: &schema.registry,
+            registry,
             controls: &schema.controls,
+            custom_modules: modules.clone(),
         }
+    }
+
+    pub(crate) fn custom_modules(&self) -> &crate::script::custom_modules::CustomNativeModules {
+        &self.custom_modules
     }
 
     pub(crate) fn call(&mut self, call: &BuiltinCall) -> Result<StoryCallOutcome, StoryHostError> {
@@ -534,7 +567,21 @@ impl StoryNativeHost {
     }
 
     pub(crate) fn restore(snapshot: StoryNativeHostSnapshot) -> Self {
+        Self::restore_with_modules(
+            snapshot,
+            &crate::script::custom_modules::CustomNativeModules::default(),
+        )
+    }
+
+    pub(crate) fn restore_with_modules(
+        snapshot: StoryNativeHostSnapshot,
+        modules: &crate::script::custom_modules::CustomNativeModules,
+    ) -> Self {
         let schema = story_host_schema();
+        let registry = match modules.story_registry() {
+            Some(custom) => StoryRegistryRef::Custom(custom),
+            None => StoryRegistryRef::Static(&schema.registry),
+        };
         Self {
             context: StoryHostContext {
                 canvas_size: None,
@@ -575,8 +622,9 @@ impl StoryNativeHost {
                 scene_visuals: snapshot.scene_visuals,
                 clock: snapshot.clock,
             },
-            registry: &schema.registry,
+            registry,
             controls: &schema.controls,
+            custom_modules: modules.clone(),
         }
     }
 }

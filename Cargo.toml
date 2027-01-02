@@ -132,7 +132,7 @@ features = ["3d", "audio", "ui", "vorbis", "jpeg", "complex_script_segmentation"
 
 [workspace.dependencies.time]
 version = "0.3"
-features = ["wasm-bindgen"]
+features = ["local-offset", "wasm-bindgen"]
 
 [workspace.dependencies.crossbeam-channel]
 version = "0.5"

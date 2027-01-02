@@ -259,8 +259,13 @@ fn domain_exclusive_apis() -> &'static DomainExclusiveApis {
                 story_idents.insert(name);
             }
         }
-        for name in story.globals().keys() {
+        for (name, ty) in story.globals() {
             story_idents.insert(name.clone());
+            if let ScriptType::Record(fields) | ScriptType::PartialRecord(fields) = ty {
+                for field in fields.keys() {
+                    story_selectors.insert((name.clone(), field.clone()));
+                }
+            }
         }
         collect_manifest_types(&story, &mut story_types);
         collect_source_exports(
@@ -292,8 +297,13 @@ fn domain_exclusive_apis() -> &'static DomainExclusiveApis {
                 ui_idents.insert(name);
             }
         }
-        for name in ui.globals().keys() {
+        for (name, ty) in ui.globals() {
             ui_idents.insert(name.clone());
+            if let ScriptType::Record(fields) | ScriptType::PartialRecord(fields) = ty {
+                for field in fields.keys() {
+                    ui_selectors.insert((name.clone(), field.clone()));
+                }
+            }
         }
         collect_manifest_types(&ui, &mut ui_types);
         collect_source_exports(
@@ -308,14 +318,31 @@ fn domain_exclusive_apis() -> &'static DomainExclusiveApis {
             &mut ui_types,
         );
 
+        let story_selector_owners: std::collections::BTreeSet<&str> = story_selectors
+            .iter()
+            .map(|(owner, _)| owner.as_str())
+            .collect();
+        let ui_selector_owners: std::collections::BTreeSet<&str> = ui_selectors
+            .iter()
+            .map(|(owner, _)| owner.as_str())
+            .collect();
+
         DomainExclusiveApis {
             story_only: DomainApi {
-                idents: story_idents.difference(&ui_idents).cloned().collect(),
+                idents: story_idents
+                    .difference(&ui_idents)
+                    .filter(|ident| !ui_selector_owners.contains(ident.as_str()))
+                    .cloned()
+                    .collect(),
                 selectors: story_selectors.difference(&ui_selectors).cloned().collect(),
                 types: story_types.difference(&ui_types).cloned().collect(),
             },
             ui_only: DomainApi {
-                idents: ui_idents.difference(&story_idents).cloned().collect(),
+                idents: ui_idents
+                    .difference(&story_idents)
+                    .filter(|ident| !story_selector_owners.contains(ident.as_str()))
+                    .cloned()
+                    .collect(),
                 selectors: ui_selectors.difference(&story_selectors).cloned().collect(),
                 types: ui_types.difference(&story_types).cloned().collect(),
             },

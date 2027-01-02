@@ -269,14 +269,27 @@ impl StoryRuntime {
         Ok(snapshot)
     }
 
+    #[cfg(test)]
     pub(crate) fn restore(
         bytecode: impl Into<crate::script::story::StoryProgram>,
+        snapshot: StoryRuntimeSnapshot,
+    ) -> Result<Self, StoryRuntimeError> {
+        Self::restore_with_modules(
+            bytecode,
+            snapshot,
+            &crate::script::custom_modules::CustomNativeModules::default(),
+        )
+    }
+
+    pub(crate) fn restore_with_modules(
+        bytecode: impl Into<crate::script::story::StoryProgram>,
         mut snapshot: StoryRuntimeSnapshot,
+        modules: &crate::script::custom_modules::CustomNativeModules,
     ) -> Result<Self, StoryRuntimeError> {
         if snapshot.host.suspend_slot.as_deref().is_some_and(|slot| crate::storage::sanitize_slot_name(slot).is_err()) {
             return Err(StoryRuntimeError::InvalidSnapshot("invalid suspend slot"));
         }
-        let execution = ExecutionRuntime::restore(bytecode, snapshot.execution)?;
+        let execution = ExecutionRuntime::restore_with_modules(bytecode, snapshot.execution, modules)?;
         let mut instances = std::collections::BTreeSet::new();
         for (task, effects) in &snapshot.active_task_effects {
             if effects.is_empty()
@@ -518,7 +531,7 @@ impl StoryRuntime {
             .iter()
             .flat_map(|(task, effects)| effects.keys().map(|instance| (*instance, (*task, None))))
             .collect();
-        let mut host = StoryNativeHost::restore(snapshot.host);
+        let mut host = StoryNativeHost::restore_with_modules(snapshot.host, modules);
         host.set_symbols(execution.canonical_symbols().clone());
         host.set_program(execution.linked_program().clone());
         host.validate_scopes(execution.scope_tokens())

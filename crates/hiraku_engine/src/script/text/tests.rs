@@ -159,3 +159,73 @@ fn translated_lines_keep_values_frozen_at_issue_time() {
         );
     }
 }
+
+#[test]
+fn dialogue_templates_and_fstrings_enforce_display_and_render_localized_values() {
+    use crate::script::capabilities::system_time::TestClockGuard;
+    use crate::script::story::{StoryRuntime, StoryRuntimeEvent};
+
+    // 2027-01-02T09:15:35Z at UTC+8 -> 2027-01-02T17:15:35+08:00
+    let _guard = TestClockGuard::fixed(1_798_881_335_000, 480);
+    let source = r##"
+struct Title { label: String }
+extend Title: Display {
+    fn toString(self) -> String { f"<{self.label}>" }
+}
+global let stamp = time.local()
+global let badge = Title.{ label: "Captain" }
+"Alice": "#id[line.env]Saved #env.stamp by #env.badge"
+"Alice": f"Now {stamp} ({badge})"
+"##;
+    let code = crate::script::story::compile_story_bytecode("display_dialogue.hks", source)
+        .expect("Display dialogue compiles");
+    let mut runtime = StoryRuntime::new(code).expect("story runtime");
+    let mut spoken = Vec::new();
+    let mut records = Vec::new();
+    for _ in 0..128 {
+        match runtime.step().expect("step") {
+            Some(StoryRuntimeEvent::Effect(crate::script::capabilities::StoryEffect::Say {
+                text,
+                ..
+            })) => {
+                spoken.push(text);
+                records.extend(runtime.take_text_records());
+            }
+            Some(StoryRuntimeEvent::Wait(_)) => runtime.resume(Value::Unit).expect("advance"),
+            Some(StoryRuntimeEvent::Completed(_)) => break,
+            Some(_) | None => {}
+        }
+    }
+    let plain: Vec<String> = spoken
+        .iter()
+        .map(|line| hiraku_text::parse(line).expect("parse rendered markup").text)
+        .collect();
+    assert_eq!(
+        plain,
+        vec![
+            "Saved 2027-01-02T17:15:35+08:00 by <Captain>",
+            "Now 2027-01-02T17:15:35+08:00 (<Captain>)",
+        ]
+    );
+    let localized = records
+        .iter()
+        .find(|r| r.text.key.as_deref() == Some("line.env"))
+        .expect("recorded localized #env line")
+        .text
+        .render_with(|_, _| Ok("保存于 #env.stamp (#env.badge)".into()))
+        .expect("localized render");
+    assert_eq!(localized.text, "保存于 2027-01-02T17:15:35+08:00 (<Captain>)");
+
+    // Non-Display types must fail compile on both dialogue f-strings and `#env`.
+    for bad in [
+        "let maybe: Int? = 1\n\"Alice\": f\"v={maybe}\"",
+        "global let maybe: Int? = 1\n\"Alice\": \"v=#env.maybe\"",
+    ] {
+        let err = crate::script::story::compile_story_bytecode("bad_display.hks", bad)
+            .expect_err("non-Display dialogue interpolation must fail");
+        assert!(
+            err.to_string().contains("does not conform to `Display`"),
+            "{bad}: {err}"
+        );
+    }
+}

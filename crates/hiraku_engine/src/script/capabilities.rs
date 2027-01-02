@@ -16,9 +16,12 @@ mod host;
 mod schema;
 pub(crate) use host::{StoryHostError, StoryNativeHost, StoryNativeHostSnapshot};
 pub(crate) use host::StoryHostContext;
-pub(crate) use schema::{compile_story_bytecode_with_options, engine_globals, story_manifest};
+pub(crate) use schema::{
+    build_story_registry, compile_story_bytecode_with_options_and_modules, engine_globals,
+    story_manifest, story_manifest_with_modules,
+};
 #[cfg(test)]
-pub(crate) use schema::compile_story_bytecode;
+pub(crate) use schema::{compile_story_bytecode, compile_story_bytecode_with_modules};
 use host::recorded_operation_kind;
 mod actor_patch;
 mod geometry;
@@ -33,6 +36,7 @@ mod scene_visuals;
 mod sound;
 mod storage;
 mod spatial_stage;
+pub(crate) mod system_time;
 pub(crate) mod ui_overlay;
 pub(crate) mod ui_roles;
 mod scoped_api;

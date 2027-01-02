@@ -35,7 +35,7 @@ pub mod display;
 pub use scene::DialogueHistoryState;
 pub use scene::clock::SceneClock;
 pub use scene::playback::FastForward;
-mod script;
+pub mod script;
 pub mod stage;
 pub mod stage_inspect;
 pub use stage_inspect::{
@@ -54,7 +54,16 @@ mod ui;
 mod vfs;
 
 pub use audio::{EngineAudioLoader, EngineAudioSource};
-pub use script::bytecode_bundle::{BYTECODE_BUNDLE_PATH, compile_project_bytecode_bundle};
+pub use script::bytecode_bundle::{
+    BYTECODE_BUNDLE_PATH, compile_project_bytecode_bundle,
+    compile_project_bytecode_bundle_with_modules,
+};
+pub use script::custom_modules::{
+    CustomNativeModule, CustomNativeModuleError, CustomNativeModules, CustomStoryCallContext,
+    CustomStoryFunction, CustomStoryHandler, CustomUiCallContext, CustomUiFunction,
+    CustomUiHandler, FunctionSignature, HirakuNativeModulesAppExt, NativeAuthoringMeta,
+    NativeEffect, NativeError, NativeParamAuthoringMeta, NativeReplayPolicy, ScriptType, Value,
+};
 pub use script::{ui::{UiContext, UiIntent, UiPayload}};
 pub use state::{ClipState, InputMode, MovieSnapshot, PictureState, StoredValue, StoryRuntimeSnapshot};
 pub use ui::{UiModels, UiSafeAreaInsets};
@@ -65,6 +74,16 @@ pub fn validate_story_source(path: &str, source: &str) -> Result<(), String> {
     crate::script::story::compile_story_bytecode(path, source).map(|_| ())
 }
 
+/// Type-check a standalone story source against built-ins plus host-registered
+/// [`CustomNativeModules`].
+pub fn validate_story_source_with_modules(
+    path: &str,
+    source: &str,
+    modules: &CustomNativeModules,
+) -> Result<(), String> {
+    crate::script::story::compile_story_bytecode_with_modules(path, source, modules).map(|_| ())
+}
+
 /// Compile and link the project's story modules without starting the game.
 pub fn validate_story_project(
     root: &std::path::Path,
@@ -72,6 +91,18 @@ pub fn validate_story_project(
     entry: &str,
 ) -> Result<(), String> {
     let vfs = vfs::HdpVfs::new_with_config(root, settings, entry);
+    crate::script::project::validate_full_story_project(&vfs, entry)
+}
+
+/// Compile and link the project's story modules with host-registered [`CustomNativeModules`].
+pub fn validate_story_project_with_modules(
+    root: &std::path::Path,
+    settings: &str,
+    entry: &str,
+    modules: &CustomNativeModules,
+) -> Result<(), String> {
+    let vfs = vfs::HdpVfs::new_with_config(root, settings, entry)
+        .with_custom_modules(modules.clone());
     crate::script::project::validate_full_story_project(&vfs, entry)
 }
 
@@ -86,6 +117,19 @@ pub fn validate_configured_story_project(
     fallback: &str,
 ) -> Result<(), String> {
     let vfs = vfs::HdpVfs::new_with_config(root, settings, fallback);
+    let entry = vfs.load_startup_script_path().map_err(|error| error.to_string())?;
+    crate::script::project::validate_full_story_project(&vfs, &entry)
+}
+
+/// Validate the configured story project with host-registered [`CustomNativeModules`].
+pub fn validate_configured_story_project_with_modules(
+    root: &std::path::Path,
+    settings: &str,
+    fallback: &str,
+    modules: &CustomNativeModules,
+) -> Result<(), String> {
+    let vfs = vfs::HdpVfs::new_with_config(root, settings, fallback)
+        .with_custom_modules(modules.clone());
     let entry = vfs.load_startup_script_path().map_err(|error| error.to_string())?;
     crate::script::project::validate_full_story_project(&vfs, &entry)
 }
@@ -252,6 +296,15 @@ pub fn validate_ui_source(path: &str, source: &str) -> Result<(), String> {
     crate::script::ui::validate_ui_source(path, source)
 }
 
+/// Type-check a UI source with built-in widgets plus host-registered [`CustomNativeModules`].
+pub fn validate_ui_source_with_modules(
+    path: &str,
+    source: &str,
+    modules: &CustomNativeModules,
+) -> Result<(), String> {
+    crate::script::ui::validate_ui_source_with_modules(path, source, modules)
+}
+
 /// Build a declarative UI document against loose project descriptors, without
 /// rendering or dispatching its effects. Also checks textures and callbacks.
 /// Standard UI models are supplied as empty data; project-specific globals
@@ -262,6 +315,44 @@ pub fn validate_ui_document(
     path: &str,
 ) -> Result<(), String> {
     validate_ui_documents(root, settings, [(path, StoredValue::Map(Default::default()))])
+}
+
+/// Same as [`validate_ui_document`], including host-registered [`CustomNativeModules`].
+pub fn validate_ui_document_with_modules(
+    root: &std::path::Path,
+    settings: &str,
+    path: &str,
+    modules: &CustomNativeModules,
+) -> Result<(), String> {
+    use state::StoredValue as V;
+    use std::collections::BTreeMap;
+    let vfs = vfs::HdpVfs::new_with_config(root, settings, "startup.hks")
+        .with_custom_modules(modules.clone());
+    let localization = localization::Localization::load(&vfs, None, None).unwrap_or_default();
+    let context = UiContext::new(BTreeMap::from([
+        ("dialogue".into(), scene::initial_dialogue_model(None)),
+        ("history".into(), scene::initial_history_model(None)),
+        (
+            "choice".into(),
+            V::Map(BTreeMap::from([
+                ("prompt".into(), V::String(String::new())),
+                ("options".into(), V::Array(vec![V::String("Option".into())])),
+                ("enabled".into(), V::Array(vec![V::Bool(true)])),
+            ])),
+        ),
+    ]))
+    .with_localization_state(localization)
+    .with_custom_modules(modules.clone());
+    let textures = texture::load_texture_catalog(&vfs).map_err(|error| error.to_string())?;
+    let terms = glossary::load_term_catalog(&vfs).map_err(|error| error.to_string())?;
+    check_ui_entry(
+        &vfs,
+        path,
+        context,
+        &textures,
+        &terms,
+        &StoredValue::Map(Default::default()),
+    )
 }
 
 /// Construct multiple typed UI entries using a single VFS, texture and term catalog.
@@ -686,6 +777,25 @@ impl Plugin for HirakuAssetSourcePlugin {
 
 pub struct HirakuPlugin;
 
+impl HirakuPlugin {
+    /// Builds a [`HirakuConfiguredPlugin`] that installs `modules` alongside [`HirakuPlugin`].
+    pub fn with_native_modules(modules: CustomNativeModules) -> HirakuConfiguredPlugin {
+        HirakuConfiguredPlugin { modules }
+    }
+}
+
+/// Configured variant of [`HirakuPlugin`] carrying host-registered [`CustomNativeModules`].
+pub struct HirakuConfiguredPlugin {
+    modules: CustomNativeModules,
+}
+
+impl Plugin for HirakuConfiguredPlugin {
+    fn build(&self, app: &mut App) {
+        app.insert_resource(self.modules.clone());
+        HirakuPlugin.build(app);
+    }
+}
+
 #[derive(Resource)]
 #[expect(
     dead_code,
@@ -784,6 +894,7 @@ impl Plugin for HirakuPlugin {
             .init_resource::<memory::MemoryDiagnostics>()
             .init_resource::<dependencies::LoadingScreen>()
             .init_resource::<UiModels>()
+            .init_resource::<CustomNativeModules>()
             .init_resource::<localization::Localization>()
             .init_resource::<scene::PendingMovieWaits>()
             .init_resource::<scene::effect_wait::SceneEffectOwners>()
@@ -810,8 +921,11 @@ impl Plugin for HirakuPlugin {
             .add_systems(First, storage::poll_runtime_storage)
             .add_systems(
                 PreStartup,
-                storage::initialize_runtime_storage
-                    .run_if(|config: Res<RuntimeLaunchConfig>| !config.defer_hdp_load),
+                (
+                    sync_custom_native_modules,
+                    storage::initialize_runtime_storage
+                        .run_if(|config: Res<RuntimeLaunchConfig>| !config.defer_hdp_load),
+                ),
             )
             .add_systems(Last, (input::cleanup_touch_pointers, input::request_input_redraw))
             .add_systems(Update, stream_requested_hdp_volumes
@@ -1011,6 +1125,10 @@ pub fn unload_runtime_session(world: &mut World) {
             )
         };
 
+    let custom_modules = world
+        .get_resource::<CustomNativeModules>()
+        .cloned()
+        .unwrap_or_default();
     if let Some(store) = world.get_resource::<HdpArchiveStore>().cloned() {
         store.clear();
         let fresh_vfs = vfs::HdpVfs::new_with_config_and_store(
@@ -1018,10 +1136,14 @@ pub fn unload_runtime_session(world: &mut World) {
             settings_path,
             default_startup_script,
             store,
-        );
+        )
+        .with_custom_modules(custom_modules.clone());
         if let Some(mut vfs_res) = world.get_resource_mut::<VfsResource>() {
             vfs_res.0 = Arc::new(fresh_vfs);
         }
+    }
+    if let Some(mut models) = world.get_resource_mut::<UiModels>() {
+        models.set_custom_modules(custom_modules);
     }
 
     storage::reset_runtime_storage();
@@ -1319,6 +1441,25 @@ pub fn configure_runtime_app(app: &mut App, mut config: RuntimeLaunchConfig) {
     app.insert_resource(ClearColor(Color::BLACK));
     if asset_mode == RuntimeAssetMode::Hdp {
         app.add_plugins(HirakuAssetSourcePlugin);
+    }
+}
+
+fn sync_custom_native_modules(
+    modules: Option<Res<CustomNativeModules>>,
+    mut vfs: Option<ResMut<VfsResource>>,
+    mut models: Option<ResMut<UiModels>>,
+) {
+    let Some(modules) = modules else {
+        return;
+    };
+    if modules.is_empty() {
+        return;
+    }
+    if let Some(vfs) = vfs.as_deref_mut() {
+        vfs.0 = Arc::new(vfs.0.with_custom_modules(modules.clone()));
+    }
+    if let Some(models) = models.as_deref_mut() {
+        models.set_custom_modules(modules.clone());
     }
 }
 
@@ -1649,7 +1790,8 @@ fn boot_runtime(
     };
     *finished = true;
     let story = result.and_then(|program| {
-        let mut story = StoryRuntime::new(program).map_err(|error| error.to_string())?;
+        let mut story = StoryRuntime::new_with_modules(program, vfs.0.custom_modules())
+            .map_err(|error| error.to_string())?;
         story
             .set_globals(crate::script::capabilities::engine_globals(&user_settings))
             .map_err(|error| error.to_string())?;

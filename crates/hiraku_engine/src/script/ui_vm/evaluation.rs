@@ -100,11 +100,14 @@ pub(in crate::script) fn validate_ui_project_entry(
 pub(crate) fn evaluate_ui_project_with_args(
     vfs: &crate::vfs::HdpVfs,
     path: &str,
-    values: UiContext,
+    mut values: UiContext,
     textures: &TextureCatalog,
     terms: &TermCatalog,
     arguments: &[crate::script::ui::UiPayload],
 ) -> Result<ScreenSpec, UiVmError> {
+    if !values.custom_modules().has_ui_functions() && vfs.custom_modules().has_ui_functions() {
+        values = values.with_custom_modules(vfs.custom_modules().clone());
+    }
     let (entry_path, document) = project_ui_document(vfs, path, &values)?;
     evaluate_ui_document(&entry_path, document, values, textures, terms, arguments)
 }
@@ -112,11 +115,14 @@ pub(crate) fn evaluate_ui_project_with_args(
 pub(crate) async fn prepare_ui_project_with_args(
     vfs: &crate::vfs::HdpVfs,
     path: &str,
-    values: UiContext,
+    mut values: UiContext,
     textures: &TextureCatalog,
     terms: &TermCatalog,
     arguments: &[crate::script::ui::UiPayload],
 ) -> Result<ScreenSpec, UiVmError> {
+    if !values.custom_modules().has_ui_functions() && vfs.custom_modules().has_ui_functions() {
+        values = values.with_custom_modules(vfs.custom_modules().clone());
+    }
     let (entry_path, document) = project_ui_document(vfs, path, &values)?;
     evaluate_ui_document(&entry_path, document, values, textures, terms, arguments)
 }
@@ -656,7 +662,10 @@ impl UiComposition {
             .map_err(|error| UiVmError::Runtime(error.to_string()))?;
         static RENDER_REGISTRY: std::sync::LazyLock<NativeRegistry<UiVmContext>> =
             std::sync::LazyLock::new(|| ui_registry(&UiContext::default()));
-        let registry: &NativeRegistry<UiVmContext> = &RENDER_REGISTRY;
+        let custom_registry = self.values.custom_modules().ui_registry();
+        let registry: &NativeRegistry<UiVmContext> = custom_registry
+            .as_deref()
+            .unwrap_or(&*RENDER_REGISTRY);
         let materialize_program = self.document.program.clone();
         let mut context =
             UiVmContext::new(self.values.clone(), terms.clone()).with_navigation_origin(&self.path);
@@ -887,7 +896,17 @@ fn modal_helper_callable(
 }
 
 pub(crate) fn authoring_api() -> (hiraku_script::BuiltinManifest, hiraku_script::ScriptSource) {
-    let manifest = ui_registry(&UiContext::default()).manifest();
+    authoring_api_with_modules(&crate::script::custom_modules::CustomNativeModules::default())
+}
+
+pub(crate) fn authoring_api_with_modules(
+    modules: &crate::script::custom_modules::CustomNativeModules,
+) -> (hiraku_script::BuiltinManifest, hiraku_script::ScriptSource) {
+    let manifest = if modules.has_ui_functions() {
+        modules.ui_manifest()
+    } else {
+        ui_registry(&UiContext::default()).manifest()
+    };
     (manifest, ui_stdlib_source())
 }
 
@@ -1023,10 +1042,16 @@ pub(crate) fn ui_project_sources(
 #[derive(Default)]
 pub(crate) struct StoryModelTypes(pub(crate) BTreeMap<String, ScriptType>);
 
-pub(crate) fn base_ui_manifest_hash() -> u64 {
-    super::registration::ui_registry(&UiContext::default())
-        .manifest()
-        .hash()
+pub(crate) fn base_ui_manifest_hash_with_modules(
+    modules: &crate::script::custom_modules::CustomNativeModules,
+) -> u64 {
+    if modules.has_ui_functions() {
+        modules.ui_manifest().hash()
+    } else {
+        super::registration::ui_registry(&UiContext::default())
+            .manifest()
+            .hash()
+    }
 }
 
 pub(crate) fn ui_manifest_for_bundle(
@@ -1040,11 +1065,12 @@ pub(crate) fn ui_manifest_for_bundle(
     .manifest()
 }
 
-pub(crate) fn compile_project_ui_documents(
+pub(crate) fn compile_project_ui_documents_with_modules(
     sources: &[hiraku_script::ScriptSource],
     story_models: StoryModelTypes,
+    modules: &crate::script::custom_modules::CustomNativeModules,
 ) -> Result<crate::script::bytecode_bundle::CompiledUiBundle, String> {
-    let values = UiContext::default();
+    let values = UiContext::default().with_custom_modules(modules.clone());
     let mut ui_entries: Vec<(String, Option<String>, Option<String>)> = Vec::new();
     let mut compiled_sources = vec![
         crate::script::stdlib::ui_types_source(crate::authoring::ScriptDomain::Ui),
@@ -1216,13 +1242,24 @@ impl hiraku_script::hir::HirPass for StoryModelTypes {
 pub(crate) fn check_ui_project_sources(
     sources: Vec<hiraku_script::ScriptSource>,
 ) -> Vec<hiraku_script::Diagnostic> {
+    check_ui_project_sources_with_modules(
+        sources,
+        &crate::script::custom_modules::CustomNativeModules::default(),
+    )
+}
+
+pub(crate) fn check_ui_project_sources_with_modules(
+    sources: Vec<hiraku_script::ScriptSource>,
+    modules: &crate::script::custom_modules::CustomNativeModules,
+) -> Vec<hiraku_script::Diagnostic> {
     let mut diagnostics = Vec::new();
     let mut story_models = StoryModelTypes::default();
-    let _ = crate::script::project::compile_library_project_with_pass(
+    let _ = crate::script::project::compile_library_project_with_pass_and_modules(
         sources.clone(),
         Some(&mut story_models),
+        modules,
     );
-    let values = UiContext::default();
+    let values = UiContext::default().with_custom_modules(modules.clone());
     let mut ui_entries = Vec::new();
     let mut compiled_sources = vec![
         crate::script::stdlib::ui_types_source(crate::authoring::ScriptDomain::Ui),
@@ -1336,6 +1373,18 @@ pub(crate) fn check_ui_entry_project_source(
     entry_path: &str,
     sources: &[hiraku_script::ScriptSource],
 ) -> Vec<hiraku_script::Diagnostic> {
+    check_ui_entry_project_source_with_modules(
+        entry_path,
+        sources,
+        &crate::script::custom_modules::CustomNativeModules::default(),
+    )
+}
+
+pub(crate) fn check_ui_entry_project_source_with_modules(
+    entry_path: &str,
+    sources: &[hiraku_script::ScriptSource],
+    modules: &crate::script::custom_modules::CustomNativeModules,
+) -> Vec<hiraku_script::Diagnostic> {
     let Some(entry_src) = sources.iter().find(|s| s.path == entry_path) else {
         return Vec::new();
     };
@@ -1381,7 +1430,7 @@ pub(crate) fn check_ui_entry_project_source(
             entry_sources.push(crate::script::ui_contracts::ui_stub_for_story_module(src));
         }
     }
-    let values = UiContext::default();
+    let values = UiContext::default().with_custom_modules(modules.clone());
     let manifest = super::registration::registry_with_models(&values, |name| {
         name.rsplit_once('.')
             .is_none_or(|(owner, _)| !namespaces.contains(owner))
@@ -1476,7 +1525,19 @@ pub(crate) fn collect_ui_texts(
 
 /// Offline validation uses the same compiler and entrypoint rules as mounting.
 pub(crate) fn validate_ui_source(path: &str, source: &str) -> Result<(), String> {
-    let diagnostics = check_ui_source(path, source);
+    validate_ui_source_with_modules(
+        path,
+        source,
+        &crate::script::custom_modules::CustomNativeModules::default(),
+    )
+}
+
+pub(crate) fn validate_ui_source_with_modules(
+    path: &str,
+    source: &str,
+    modules: &crate::script::custom_modules::CustomNativeModules,
+) -> Result<(), String> {
+    let diagnostics = check_ui_source_with_modules(path, source, modules);
     if diagnostics.is_empty() {
         return Ok(());
     }
@@ -1489,9 +1550,22 @@ pub(crate) fn validate_ui_source(path: &str, source: &str) -> Result<(), String>
     ))
 }
 
+#[cfg(test)]
 pub(crate) fn check_ui_source(path: &str, source: &str) -> Vec<hiraku_script::Diagnostic> {
+    check_ui_source_with_modules(
+        path,
+        source,
+        &crate::script::custom_modules::CustomNativeModules::default(),
+    )
+}
+
+pub(crate) fn check_ui_source_with_modules(
+    path: &str,
+    source: &str,
+    modules: &crate::script::custom_modules::CustomNativeModules,
+) -> Vec<hiraku_script::Diagnostic> {
     let sources = ui_sources(path, source);
-    let manifest = authoring_api().0;
+    let manifest = authoring_api_with_modules(modules).0;
     let policy = ui_project_policy(path, &sources);
     let ui_fns = hiraku_script::parse_program(source)
         .map(|p| hiraku_ui::exported_ui_functions(&p))
@@ -2080,6 +2154,7 @@ fn ui_native_service(name: &str, capability: Option<&str>) -> Option<&'static st
         | "audio.characterVoiceMuted"
         | "audio.voiceEnabled" => Some("preferences"),
         "clock.remaining" => Some("clock"),
+        "time.local" | "time.utc" | "time.unixMillis" => Some("time"),
         _ => None,
     }
 }
@@ -2135,6 +2210,7 @@ pub(crate) fn reactive_binding<T>(
             "storage",
             "preferences",
             "clock",
+            "time",
             "fonts",
             "localization",
             "music",
@@ -2310,10 +2386,14 @@ impl UiPropertyEvaluator {
     ) -> Result<Value, UiVmError> {
         let mut values = UiContext::default();
         values.update_selected_services(models, &binding.dependencies);
+        let custom_registry = models.custom_modules.ui_registry();
+        let registry: &NativeRegistry<UiVmContext> = custom_registry
+            .as_deref()
+            .unwrap_or(&self.registry);
         let mut context = UiVmContext::new(values, TermCatalog::default());
         context.read_mode = crate::storage::ui_queries::ReadMode::Prepare;
         if binding.synced_models_revision == models.revision() {
-            return evaluate_binding_value(binding, &self.registry, &mut context);
+            return evaluate_binding_value(binding, registry, &mut context);
         }
         let mut binding = binding.clone();
         for name in &binding.dependencies {
@@ -2321,7 +2401,7 @@ impl UiPropertyEvaluator {
                 binding.globals.insert(name.clone(), stored_to_hks(value));
             }
         }
-        evaluate_binding_value(&binding, &self.registry, &mut context)
+        evaluate_binding_value(&binding, registry, &mut context)
     }
 }
 

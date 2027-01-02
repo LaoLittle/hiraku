@@ -85,7 +85,16 @@ pub fn script_domain_for_source(path: &str, source: &str) -> Option<ScriptDomain
 }
 
 pub fn check_story_sources(sources: Vec<ScriptSource>) -> Vec<hiraku_script::Diagnostic> {
-    check_story_sources_impl(sources, None)
+    check_story_sources_impl(sources, None, &crate::script::custom_modules::CustomNativeModules::default())
+}
+
+/// Checks story `.hks` sources against built-in capabilities plus host-registered
+/// [`crate::CustomNativeModules`].
+pub fn check_story_sources_with_modules(
+    sources: Vec<ScriptSource>,
+    modules: &crate::script::custom_modules::CustomNativeModules,
+) -> Vec<hiraku_script::Diagnostic> {
+    check_story_sources_impl(sources, None, modules)
 }
 
 /// Runs a trusted tooling pass with the same standard library and capability
@@ -95,12 +104,17 @@ pub fn check_story_sources_with_hir_pass(
     sources: Vec<ScriptSource>,
     pass: &mut dyn hiraku_script::hir::HirPass,
 ) -> Vec<hiraku_script::Diagnostic> {
-    check_story_sources_impl(sources, Some(pass))
+    check_story_sources_impl(
+        sources,
+        Some(pass),
+        &crate::script::custom_modules::CustomNativeModules::default(),
+    )
 }
 
 fn check_story_sources_impl(
     sources: Vec<ScriptSource>,
     pass: Option<&mut dyn hiraku_script::hir::HirPass>,
+    modules: &crate::script::custom_modules::CustomNativeModules,
 ) -> Vec<hiraku_script::Diagnostic> {
     let mut diagnostics = Vec::new();
     for source in &sources {
@@ -113,7 +127,9 @@ fn check_story_sources_impl(
             );
         }
     }
-    if let Err(errors) = crate::script::story::compile_library_project_with_pass(sources, pass) {
+    if let Err(errors) =
+        crate::script::story::compile_library_project_with_pass_and_modules(sources, pass, modules)
+    {
         diagnostics.extend(errors.into_iter().map(|error| {
             let source = hiraku_script::SourceId::new(error.path);
             let mut diagnostic = error.error.diagnostic(source.clone());
@@ -129,6 +145,20 @@ fn check_story_sources_impl(
 }
 
 pub fn check_ui_source(path: &str, source: &str) -> Vec<hiraku_script::Diagnostic> {
+    check_ui_source_with_modules(
+        path,
+        source,
+        &crate::script::custom_modules::CustomNativeModules::default(),
+    )
+}
+
+/// Checks one standalone UI `.hks` source against built-ins plus host-registered
+/// [`crate::CustomNativeModules`].
+pub fn check_ui_source_with_modules(
+    path: &str,
+    source: &str,
+    modules: &crate::script::custom_modules::CustomNativeModules,
+) -> Vec<hiraku_script::Diagnostic> {
     let mut diagnostics = Vec::new();
     match hiraku_script::parse_program(source) {
         Ok(program) => diagnostics.extend(program.warnings.iter()
@@ -136,7 +166,7 @@ pub fn check_ui_source(path: &str, source: &str) -> Vec<hiraku_script::Diagnosti
         Err(errors) => return errors.into_iter()
             .map(|error| error.diagnostic(hiraku_script::SourceId::new(path))).collect(),
     }
-    diagnostics.extend(crate::script::ui::check_ui_source(path, source));
+    diagnostics.extend(crate::script::ui::check_ui_source_with_modules(path, source, modules));
     diagnostics
 }
 
@@ -144,6 +174,14 @@ pub fn check_ui_source(path: &str, source: &str) -> Vec<hiraku_script::Diagnosti
 /// Story model inference and neutral-library classification run once.
 pub fn check_ui_sources(sources: Vec<ScriptSource>) -> Vec<hiraku_script::Diagnostic> {
     crate::script::ui::check_ui_project_sources(sources)
+}
+
+/// Same as [`check_ui_sources`], including host-registered [`crate::CustomNativeModules`].
+pub fn check_ui_sources_with_modules(
+    sources: Vec<ScriptSource>,
+    modules: &crate::script::custom_modules::CustomNativeModules,
+) -> Vec<hiraku_script::Diagnostic> {
+    crate::script::ui::check_ui_project_sources_with_modules(sources, modules)
 }
 
 /// Fast single-entry UI diagnostic check for interactive UI editing.
@@ -156,6 +194,15 @@ pub fn check_ui_entry_source(
     sources: &[ScriptSource],
 ) -> Vec<hiraku_script::Diagnostic> {
     crate::script::ui::check_ui_entry_project_source(entry_path, sources)
+}
+
+/// Same as [`check_ui_entry_source`], including host-registered [`crate::CustomNativeModules`].
+pub fn check_ui_entry_source_with_modules(
+    entry_path: &str,
+    sources: &[ScriptSource],
+    modules: &crate::script::custom_modules::CustomNativeModules,
+) -> Vec<hiraku_script::Diagnostic> {
+    crate::script::ui::check_ui_entry_project_source_with_modules(entry_path, sources, modules)
 }
 
 /// Native signatures and standard-library declarations for one script domain.
@@ -173,8 +220,16 @@ pub struct ScriptApi {
 /// Describe story (`false`) or declarative UI (`true`) scripting without loading
 /// game assets. Reuse this result; native registration need not run per keystroke.
 pub fn script_api(ui: bool) -> ScriptApi {
+    script_api_with_modules(ui, &crate::script::custom_modules::CustomNativeModules::default())
+}
+
+/// Same as [`script_api`], including host-registered [`crate::CustomNativeModules`].
+pub fn script_api_with_modules(
+    ui: bool,
+    modules: &crate::script::custom_modules::CustomNativeModules,
+) -> ScriptApi {
     if ui {
-        let (manifest, source) = crate::script::ui::authoring_api();
+        let (manifest, source) = crate::script::ui::authoring_api_with_modules(modules);
         ScriptApi {
             manifest,
             sources: vec![
@@ -185,7 +240,7 @@ pub fn script_api(ui: bool) -> ScriptApi {
         }
     } else {
         ScriptApi {
-            manifest: crate::script::capabilities::story_manifest(),
+            manifest: crate::script::capabilities::story_manifest_with_modules(modules),
             sources: vec![
                 crate::script::story::dialogue_source(),
                 crate::script::story::ui_types_source(ScriptDomain::Story),

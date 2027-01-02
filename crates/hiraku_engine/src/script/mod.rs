@@ -9,6 +9,12 @@ pub(crate) mod animation;
 pub(crate) mod bytecode_bundle;
 pub(crate) mod capabilities;
 mod command;
+pub mod custom_modules;
+pub use custom_modules::{
+    CustomNativeModule, CustomNativeModuleError, CustomNativeModules, CustomStoryCallContext,
+    CustomStoryFunction, CustomStoryHandler, CustomUiCallContext, CustomUiFunction,
+    CustomUiHandler, HirakuNativeModulesAppExt,
+};
 pub(crate) mod entry_baseline;
 mod execution_runtime;
 pub(crate) mod navigation;

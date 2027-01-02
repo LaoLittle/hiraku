@@ -7,12 +7,13 @@
 mod wire;
 
 use crate::script::{
-    capabilities::story_manifest,
-    project::{StoryProgram, compile_library_project_with_pass},
+    capabilities::story_manifest_with_modules,
+    custom_modules::CustomNativeModules,
+    project::{StoryProgram, compile_library_project_with_pass_and_modules},
     ui::UiContext,
     ui_vm::{
-        StoryModelTypes, base_ui_manifest_hash, compile_project_ui_documents,
-        ui_manifest_for_bundle,
+        StoryModelTypes, base_ui_manifest_hash_with_modules,
+        compile_project_ui_documents_with_modules, ui_manifest_for_bundle,
     },
 };
 use hiraku_script::{
@@ -208,10 +209,23 @@ fn render_project_errors(
 /// Raw `.hks` source text is stripped from debug metadata while retaining
 /// module paths and exact precomputed fingerprints.
 pub fn compile_project_bytecode_bundle(root: &Path) -> Result<Vec<u8>, String> {
+    compile_project_bytecode_bundle_with_modules(root, &CustomNativeModules::default())
+}
+
+/// Same as [`compile_project_bytecode_bundle`], including host-registered
+/// [`CustomNativeModules`] in the Story and UI compilation manifests.
+pub fn compile_project_bytecode_bundle_with_modules(
+    root: &Path,
+    modules: &CustomNativeModules,
+) -> Result<Vec<u8>, String> {
     let sources = collect_project_hks_sources(root)?;
     let mut story_models = StoryModelTypes::default();
-    let compiled_story = compile_library_project_with_pass(sources.clone(), Some(&mut story_models))
-        .map_err(|errors| render_project_errors(&sources, errors))?;
+    let compiled_story = compile_library_project_with_pass_and_modules(
+        sources.clone(),
+        Some(&mut story_models),
+        modules,
+    )
+    .map_err(|errors| render_project_errors(&sources, errors))?;
 
     let story_paths: BTreeMap<String, ModuleId> = compiled_story
         .paths
@@ -220,13 +234,13 @@ pub fn compile_project_bytecode_bundle(root: &Path) -> Result<Vec<u8>, String> {
         .map(|(path, &id)| (path.clone(), id))
         .collect();
 
-    let ui = compile_project_ui_documents(&sources, story_models)?;
+    let ui = compile_project_ui_documents_with_modules(&sources, story_models, modules)?;
 
     let bundle = BytecodeBundle {
         format_version: BUNDLE_FORMAT_VERSION,
         bytecode_version: BYTECODE_VERSION,
-        story_manifest_hash: story_manifest().hash(),
-        ui_base_manifest_hash: base_ui_manifest_hash(),
+        story_manifest_hash: story_manifest_with_modules(modules).hash(),
+        ui_base_manifest_hash: base_ui_manifest_hash_with_modules(modules),
         story: compiled_story.program.to_serializable(true),
         story_paths,
         ui_documents: ui.documents,
@@ -258,9 +272,18 @@ fn prepend_root_to_program(root: &str, program: &mut SerializedLinkedProgram) {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn load_bytecode_bundle(
     bytes: &[u8],
     root: &str,
+) -> Result<LoadedBytecodeBundle, String> {
+    load_bytecode_bundle_with_modules(bytes, root, &CustomNativeModules::default())
+}
+
+pub(crate) fn load_bytecode_bundle_with_modules(
+    bytes: &[u8],
+    root: &str,
+    modules: &CustomNativeModules,
 ) -> Result<LoadedBytecodeBundle, String> {
     if bytes.starts_with(hiraku_script::bhson::MAGIC) {
         return Err(
@@ -284,14 +307,15 @@ pub(crate) fn load_bytecode_bundle(
             bundle.bytecode_version
         ));
     }
-    let expected_story_hash = story_manifest().hash();
+    let expected_story_manifest = story_manifest_with_modules(modules);
+    let expected_story_hash = expected_story_manifest.hash();
     if bundle.story_manifest_hash != expected_story_hash {
         return Err(
             "precompiled story bytecode was built for a different engine API version; repack the HDP archive"
                 .to_string(),
         );
     }
-    let expected_ui_hash = base_ui_manifest_hash();
+    let expected_ui_hash = base_ui_manifest_hash_with_modules(modules);
     if bundle.ui_base_manifest_hash != expected_ui_hash {
         return Err(
             "precompiled UI bytecode was built for a different engine API version; repack the HDP archive"
@@ -300,7 +324,7 @@ pub(crate) fn load_bytecode_bundle(
     }
 
     prepend_root_to_program(root, &mut bundle.story);
-    let story = LinkedProgram::from_serializable(bundle.story, Arc::new(story_manifest()))?;
+    let story = LinkedProgram::from_serializable(bundle.story, Arc::new(expected_story_manifest))?;
 
     let mut story_paths = BTreeMap::new();
     let mut story_modules = BTreeMap::new();
@@ -368,7 +392,7 @@ mod tests {
     use crate::{
         glossary::TermCatalog,
         script::{
-            project::compile_story_program,
+            project::{compile_library_project_with_pass, compile_story_program},
             story::{StoryRuntime, StoryRuntimeEvent},
             ui_vm::evaluate_ui_project_with_args,
         },

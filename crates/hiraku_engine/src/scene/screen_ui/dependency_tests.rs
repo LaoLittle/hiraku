@@ -201,6 +201,183 @@ fn clock_observers_schedule_a_deadline_but_keep_exact_duration_samples() {
 }
 
 #[test]
+fn ui_time_queries_preserve_backward_compat_and_lazy_redraw_scheduling() {
+    use crate::script::capabilities::system_time::{TestClockController, TestClockGuard};
+
+    // 2026-07-05T22:30:45.789Z, UTC+9 -> local 2026-07-06 07:30:45 (ISO Mon=1)
+    let initial_ms = 1_783_290_645_789_i64;
+    let (clock, _guard) = TestClockController::new(initial_ms, 540);
+
+    let ui_source = r#"
+global fn view() -> UiNode {
+    let loc = time.local()
+    let u = time.utc()
+    let ms = time.unixMillis()
+    box {
+        text(f"{loc.year}-{loc.month}-{loc.day} {loc.hour}:{loc.minute}:{loc.second} wd={loc.weekday} off={loc.utcOffsetMinutes}")
+        text(f"{u.year}-{u.month}-{u.day} {u.hour}:{u.minute}:{u.second} off={u.utcOffsetMinutes} ms={ms}")
+        text(f"iso={loc} same={loc == u}")
+        text(f"compat={time.elapsedSeconds.toString()}/{time.unixSeconds.toString()}")
+    }
+}
+"#;
+    let screen = crate::script::ui::evaluate_ui_component_named_with_args(
+        "memory://ui_time.hks",
+        ui_source,
+        crate::script::ui::UiContext::default(),
+        &TextureCatalog::default(),
+        &TermCatalog::default(),
+        &[StoredValue::Map(BTreeMap::new())],
+    )
+    .expect("UI component using both legacy time fields and new time.* queries compiles and renders");
+
+    let rendered_debug = format!("{screen:?}");
+    assert!(
+        rendered_debug.contains("2026-7-6 7:30:45 wd=1 off=540"),
+        "expected local wall-clock text in rendered UI: {rendered_debug}"
+    );
+    assert!(
+        rendered_debug.contains("2026-7-5 22:30:45 off=0 ms=1783290645789"),
+        "expected UTC wall-clock & millis text in rendered UI: {rendered_debug}"
+    );
+    assert!(
+        rendered_debug.contains("iso=2026-07-06T07:30:45.789+09:00 same=true"),
+        "expected DateTime toString/equality text in rendered UI: {rendered_debug}"
+    );
+    assert!(
+        rendered_debug.contains("compat="),
+        "expected backward-compatible elapsedSeconds/unixSeconds text in rendered UI: {rendered_debug}"
+    );
+
+    // Screen observing `time.local()` only (without reading `time.elapsedSeconds`) MUST schedule
+    // a 1-second redraw deadline and update `models` without requesting immediate redraws.
+    let local_only = crate::script::ui::evaluate_ui_component_named_with_args(
+        "memory://ui_time_local_only.hks",
+        r#"global fn view() -> UiNode { box { text({ time.local().second.toString() }) } }"#,
+        crate::script::ui::UiContext::default(),
+        &TextureCatalog::default(),
+        &TermCatalog::default(),
+        &[StoredValue::Map(BTreeMap::new())],
+    )
+    .expect("reactive time.local() UI compiles");
+    let local_renderer = local_only.composition.unwrap();
+    assert!(local_renderer.observes_service("time"));
+
+    // Screen NOT reading `time` at all must emit 0 redraw deadlines and 0 idle redraws.
+    let static_screen = crate::script::ui::evaluate_ui_component_named_with_args(
+        "memory://static_no_time.hks",
+        r#"global fn view() -> UiNode { box { text("static") } }"#,
+        crate::script::ui::UiContext::default(),
+        &TextureCatalog::default(),
+        &TermCatalog::default(),
+        &[StoredValue::Map(BTreeMap::new())],
+    )
+    .expect("static UI compiles");
+    let static_renderer = static_screen.composition.unwrap();
+    assert!(!static_renderer.observes_service("time"));
+    assert!(!static_renderer.document.plan.read_globals.contains("time"));
+
+    let mut app = App::new();
+    app.edit_schedule(Update, |schedule| {
+        schedule.set_executor(bevy::ecs::schedule::SingleThreadedExecutor::new());
+    });
+    app.init_resource::<Time>()
+        .init_resource::<SceneSharedState>()
+        .init_resource::<DialogueState>()
+        .init_resource::<DialogueHistoryState>()
+        .init_resource::<UserSettings>()
+        .init_resource::<UiModels>()
+        .init_resource::<crate::redraw::RuntimeRedrawDeadline>()
+        .add_message::<bevy::window::RequestRedraw>()
+        .add_systems(Update, update_builtin_ui_models);
+
+    // Mount only the static screen first: zero deadlines, zero redraw messages after initial seed.
+    let static_entity = app
+        .world_mut()
+        .spawn(ScreenComposition {
+            rendered: static_renderer.globals.clone(),
+            renderer: static_renderer,
+        })
+        .id();
+    app.update();
+    assert!(
+        app.world_mut()
+            .resource_mut::<crate::redraw::RuntimeRedrawDeadline>()
+            .take()
+            .is_none(),
+        "screen not observing time must not schedule clock redraw deadlines"
+    );
+    assert!(
+        app.world()
+            .resource::<Messages<bevy::window::RequestRedraw>>()
+            .is_empty()
+    );
+    let rev_before_idle = app.world().resource::<UiModels>().revision();
+    app.world_mut()
+        .resource_mut::<Time>()
+        .advance_by(std::time::Duration::from_millis(250));
+    app.update();
+    assert_eq!(
+        app.world().resource::<UiModels>().revision(),
+        rev_before_idle,
+        "static screen must not dirty UiModels on clock ticks"
+    );
+    assert!(
+        app.world_mut()
+            .resource_mut::<crate::redraw::RuntimeRedrawDeadline>()
+            .take()
+            .is_none()
+    );
+
+    // Now mount the `time.local()` observer: deadline is scheduled and unixSeconds reflects test clock.
+    app.world_mut().entity_mut(static_entity).despawn();
+    let _observer = app
+        .world_mut()
+        .spawn(ScreenComposition {
+            rendered: local_renderer.globals.clone(),
+            renderer: local_renderer,
+        })
+        .id();
+    clock.advance_millis(1_000);
+    app.world_mut()
+        .resource_mut::<Time>()
+        .advance_by(std::time::Duration::from_millis(100));
+    app.update();
+    assert!(
+        app.world_mut()
+            .resource_mut::<crate::redraw::RuntimeRedrawDeadline>()
+            .take()
+            .is_some(),
+        "time.local() observer must schedule lazy 1-second redraw deadline"
+    );
+    assert!(
+        app.world()
+            .resource::<Messages<bevy::window::RequestRedraw>>()
+            .is_empty(),
+        "time.local() observer must not request immediate frame redraw"
+    );
+    assert_eq!(
+        app.world().resource::<UiModels>().get("time.unixSeconds"),
+        Some(&StoredValue::Duration(
+            hiraku_script::ScriptDuration::from_nanos((initial_ms + 1_000) * 1_000_000)
+        ))
+    );
+
+    // Verify TestClockGuard fixed override restores cleanly on drop.
+    {
+        let _inner = TestClockGuard::fixed(1_700_000_000_000, 0);
+        assert_eq!(
+            crate::script::capabilities::system_time::now_unix_millis(),
+            1_700_000_000_000
+        );
+    }
+    assert_eq!(
+        crate::script::capabilities::system_time::now_unix_millis(),
+        initial_ms + 1_000
+    );
+}
+
+#[test]
 fn fast_forward_button_applies_its_displayed_action_after_press_interrupts_playback() {
     let model = |enabled| StoredValue::Map(BTreeMap::from([
         ("fastForwardEnabled".into(), StoredValue::Bool(enabled)),

@@ -136,6 +136,7 @@ pub(crate) fn update_builtin_ui_models(
             .plan
             .read_globals
             .contains("time")
+            || composition.renderer.observes_service("time")
     });
     if observes_clock {
         redraw.request_after(std::time::Duration::from_nanos(
@@ -144,8 +145,8 @@ pub(crate) fn update_builtin_ui_models(
     }
     if observes_clock || models.get("time").is_none() {
         let unix = hiraku_script::ScriptDuration::from_nanos(
-            i64::try_from(time::OffsetDateTime::now_utc().unix_timestamp_nanos())
-                .expect("UI unix clock must fit Duration"),
+            i64::try_from(crate::script::capabilities::system_time::now_unix_nanos())
+                .unwrap_or(i64::MAX),
         );
         models.set(
             "time",
@@ -154,6 +155,9 @@ pub(crate) fn update_builtin_ui_models(
                 ("unixSeconds".to_string(), StoredValue::Duration(unix)),
             ])),
         );
+        if observes_clock {
+            models.invalidate_service("time");
+        }
     }
 
     if previous.input.as_ref().is_none_or(|previous| {

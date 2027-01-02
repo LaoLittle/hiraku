@@ -441,8 +441,24 @@ impl ExecutionRuntime {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn new(code: impl Into<crate::script::story::StoryProgram>) -> Result<Self, ExecutionRuntimeError> {
-        let (program, entry) = code.into().link()?;
+        Self::new_with_modules(
+            code,
+            &crate::script::custom_modules::CustomNativeModules::default(),
+        )
+    }
+
+    pub(crate) fn new_with_modules(
+        code: impl Into<crate::script::story::StoryProgram>,
+        modules: &crate::script::custom_modules::CustomNativeModules,
+    ) -> Result<Self, ExecutionRuntimeError> {
+        let (program, entry) = if modules.has_story_functions() {
+            let manifest = crate::script::capabilities::story_manifest_with_modules(modules);
+            code.into().link_with_manifest(&manifest)?
+        } else {
+            code.into().link()?
+        };
         let linked = program.modules[entry.0 as usize].clone();
         let vm = Vm::new(linked.execution_bytecode().clone())?;
         let objects = hiraku_script::ObjectHeap::default();

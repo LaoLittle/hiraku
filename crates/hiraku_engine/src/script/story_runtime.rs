@@ -850,8 +850,18 @@ impl StoryRuntime {
         Ok(())
     }
     pub(crate) fn new(bytecode: impl Into<crate::script::story::StoryProgram>) -> Result<Self, StoryRuntimeError> {
-        let execution = ExecutionRuntime::new(bytecode)?;
-        let mut host = StoryNativeHost::new();
+        Self::new_with_modules(
+            bytecode,
+            &crate::script::custom_modules::CustomNativeModules::default(),
+        )
+    }
+
+    pub(crate) fn new_with_modules(
+        bytecode: impl Into<crate::script::story::StoryProgram>,
+        modules: &crate::script::custom_modules::CustomNativeModules,
+    ) -> Result<Self, StoryRuntimeError> {
+        let execution = ExecutionRuntime::new_with_modules(bytecode, modules)?;
+        let mut host = StoryNativeHost::with_modules(modules);
         host.set_symbols(execution.canonical_symbols().clone());
         host.set_program(execution.linked_program().clone());
         Ok(Self {
@@ -899,6 +909,10 @@ impl StoryRuntime {
         self.host.canvas_size()
     }
 
+    pub(crate) fn custom_modules(&self) -> &crate::script::custom_modules::CustomNativeModules {
+        self.host.custom_modules()
+    }
+
     pub(crate) fn transfer_globals(&mut self, previous: &Self) -> Result<(), StoryRuntimeError> {
         Ok(self.execution.transfer_globals(&previous.execution)?)
     }
@@ -911,7 +925,10 @@ impl StoryRuntime {
         request: &crate::script::navigation::NavigationRequest,
         settings: &crate::storage::UserSettings,
     ) -> Result<Self, StoryRuntimeError> {
-        let mut next = Self::new(program)?;
+        let mut next = match previous {
+            Some(previous) => Self::new_with_modules(program, previous.custom_modules())?,
+            None => Self::new(program)?,
+        };
         if let Some(previous) = previous {
             next.set_canvas_size(previous.canvas_size());
         }

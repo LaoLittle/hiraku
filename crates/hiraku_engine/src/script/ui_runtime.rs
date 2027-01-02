@@ -16,6 +16,7 @@ pub struct UiContext {
     voice_characters: std::sync::Arc<BTreeMap<String, String>>,
     service_revisions: BTreeMap<&'static str, u64>,
     countdowns: BTreeMap<String, std::time::Duration>,
+    custom_modules: crate::script::custom_modules::CustomNativeModules,
 }
 
 impl UiContext {
@@ -46,6 +47,20 @@ impl UiContext {
             .get(service)
             .copied()
             .unwrap_or_default()
+    }
+
+    /// Attaches custom Story / UI native modules so UI evaluation resolves
+    /// host-registered UI native functions.
+    pub fn with_custom_modules(
+        mut self,
+        modules: crate::script::custom_modules::CustomNativeModules,
+    ) -> Self {
+        self.custom_modules = modules;
+        self
+    }
+
+    pub fn custom_modules(&self) -> &crate::script::custom_modules::CustomNativeModules {
+        &self.custom_modules
     }
 
     /// Host settings are native context, not implicit script global declarations.
@@ -124,6 +139,9 @@ impl UiContext {
         self.voice_characters = models.voice_characters.clone();
         self.countdowns.clone_from(&models.countdowns);
         self.preferences.clone_from(&models.preferences);
+        if models.custom_modules.has_ui_functions() {
+            self.custom_modules = models.custom_modules.clone();
+        }
     }
 
     /// Copies only the host services referenced by `\0service/<name>` dependencies.
@@ -160,6 +178,9 @@ impl UiContext {
             if let Some((&key, &revision)) = models.service_revisions.get_key_value(service) {
                 self.service_revisions.insert(key, revision);
             }
+        }
+        if models.custom_modules.has_ui_functions() {
+            self.custom_modules = models.custom_modules.clone();
         }
     }
 

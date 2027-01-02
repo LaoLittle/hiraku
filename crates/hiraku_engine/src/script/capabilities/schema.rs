@@ -17,7 +17,21 @@ use std::collections::BTreeMap;
 /// Manifest used by the direct whole-story HKS runtime. Async capabilities are
 /// registered here so the generic compiler can resolve them without engine AST lowering.
 pub(crate) fn story_manifest() -> BuiltinManifest {
-    story_registry().manifest()
+    story_host_schema().registry.manifest()
+}
+
+pub(crate) fn story_manifest_with_modules(
+    modules: &crate::script::custom_modules::CustomNativeModules,
+) -> BuiltinManifest {
+    if modules.has_story_functions() {
+        modules.story_manifest()
+    } else {
+        story_manifest()
+    }
+}
+
+pub(crate) fn build_story_registry() -> NativeRegistry<StoryHostContext> {
+    story_registry()
 }
 
 #[cfg(test)]
@@ -25,10 +39,34 @@ pub(crate) fn compile_story_bytecode(path: &str, source: &str) -> Result<Bytecod
     compile_story_bytecode_with_options(path, source, RenderOptions::plain())
 }
 
+#[cfg(test)]
+pub(crate) fn compile_story_bytecode_with_modules(
+    path: &str,
+    source: &str,
+    modules: &crate::script::custom_modules::CustomNativeModules,
+) -> Result<Bytecode, String> {
+    compile_story_bytecode_with_options_and_modules(path, source, RenderOptions::plain(), modules)
+}
+
+#[cfg(test)]
 pub(crate) fn compile_story_bytecode_with_options(
     path: &str,
     source: &str,
     render_options: RenderOptions,
+) -> Result<Bytecode, String> {
+    compile_story_bytecode_with_options_and_modules(
+        path,
+        source,
+        render_options,
+        &crate::script::custom_modules::CustomNativeModules::default(),
+    )
+}
+
+pub(crate) fn compile_story_bytecode_with_options_and_modules(
+    path: &str,
+    source: &str,
+    render_options: RenderOptions,
+    modules: &crate::script::custom_modules::CustomNativeModules,
 ) -> Result<Bytecode, String> {
     let mut sources = SourceMap::new();
     let source_id = sources.insert(path, source);
@@ -48,13 +86,14 @@ pub(crate) fn compile_story_bytecode_with_options(
         let rendered = render_diagnostics(&diagnostics, &sources, render_options);
         crate::script::emit_script_diagnostic("HKS compiler warning:", &rendered);
     }
-    let project = crate::script::project::compile_library_project(
+    let project = crate::script::project::compile_library_project_with_modules(
         vec![hiraku_script::ScriptSource {
             path: path.into(),
             source: source.into(),
             namespace: None,
         }],
         render_options,
+        modules,
     )?;
     Ok((*project.program.modules[project.paths[path].0 as usize].bytecode).clone())
 }
@@ -217,6 +256,7 @@ fn registry() -> NativeRegistry<StoryHostContext> {
     register_localization(&mut registry);
     display_query::register_hks(&mut registry).expect("display query registers once");
     clock::register(&mut registry);
+    super::system_time::register_story(&mut registry);
     scene_visuals::register(&mut registry);
     post_process::register(&mut registry);
     spatial_stage::register(&mut registry);

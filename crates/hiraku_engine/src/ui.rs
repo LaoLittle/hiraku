@@ -1228,9 +1228,17 @@ pub struct UiModels {
     pub(crate) font_collection: crate::fonts::FontCollection,
     pub(crate) localization: crate::localization::Localization,
     pub(crate) voice_characters: std::sync::Arc<BTreeMap<String, String>>,
+    pub(crate) custom_modules: crate::script::custom_modules::CustomNativeModules,
 }
 
 impl UiModels {
+    pub(crate) fn set_custom_modules(
+        &mut self,
+        modules: crate::script::custom_modules::CustomNativeModules,
+    ) {
+        self.custom_modules = modules;
+    }
+
     pub(crate) fn set_voice_characters(&mut self, characters: std::sync::Arc<BTreeMap<String, String>>) {
         self.voice_characters = characters;
     }

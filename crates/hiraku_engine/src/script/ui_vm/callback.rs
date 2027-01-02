@@ -35,6 +35,7 @@ enum RunProgress {
 pub(crate) struct UiCallbackContinuation {
     vm: LinkedVm,
     context: UiVmContext,
+    custom_registry: Option<std::sync::Arc<NativeRegistry<UiVmContext>>>,
     effects: Vec<UiEffect>,
     committed_effect: u64,
     budget: u32,
@@ -124,10 +125,12 @@ impl UiCallbackContinuation {
         if !callback.initialized_modules.is_empty() {
             vm.set_initialized_modules(callback.initialized_modules.clone());
         }
+        let custom_registry = models.custom_modules.ui_registry();
         let committed_effect = context.next_effect;
         Ok(Self {
             vm,
             context,
+            custom_registry,
             effects: Vec::new(),
             committed_effect,
             budget: 100_000,
@@ -170,7 +173,8 @@ impl UiCallbackContinuation {
                     ));
                 }
                 Some(LinkedVmEvent::Call(call)) => {
-                    let name = REGISTRY.name(call.builtin);
+                    let registry = self.custom_registry.as_deref().unwrap_or(&*REGISTRY);
+                    let name = registry.name(call.builtin);
                     if call.builtin == self.open
                         && matches!(
                             call.arguments.first().map(|argument| &argument.value),
@@ -206,13 +210,13 @@ impl UiCallbackContinuation {
                             && matches!(mode, RunMode::Worker)
                             && matches!(name, Some("storage.exists" | "storage.thumbnail" | "storage.problem" | "storage.details")));
                     if probe {
-                        if REGISTRY.effect(call.builtin) != Some(hiraku_script::NativeEffect::Query)
+                        if registry.effect(call.builtin) != Some(hiraku_script::NativeEffect::Query)
                         {
                             self.pending_call = Some(call);
                             return Ok(RunProgress::Io);
                         }
                         self.context.read_mode = crate::storage::ui_queries::ReadMode::Cached;
-                        let result = REGISTRY.call(&mut self.context, &call);
+                        let result = registry.call(&mut self.context, &call);
                         self.context.read_mode = crate::storage::ui_queries::ReadMode::Blocking;
                         match result {
                             Err(NativeError::WouldBlock) => {
@@ -238,7 +242,7 @@ impl UiCallbackContinuation {
                         self.effects.push(UiEffect::Navigate(request));
                         return self.complete();
                     }
-                    let value = REGISTRY
+                    let value = registry
                         .call(&mut self.context, &call)
                         .map_err(|error| UiVmError::Runtime(error.to_string()))?;
                     self.vm

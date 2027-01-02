@@ -3,7 +3,10 @@
 use super::{StoryProgram, index::StoryIndex, story_entry};
 use crate::{
     script::{
-        bytecode_bundle::{BYTECODE_BUNDLE_PATH, LoadedBytecodeBundle, load_bytecode_bundle},
+        bytecode_bundle::{
+            BYTECODE_BUNDLE_PATH, LoadedBytecodeBundle, load_bytecode_bundle_with_modules,
+        },
+        custom_modules::CustomNativeModules,
         ui::UiContext,
         ui_contracts::{is_ui_module_source, ui_stub_for_story_module},
         ui_vm::UiProjectSources,
@@ -113,7 +116,11 @@ fn read_catalog_from_snapshot(
     snapshot: &crate::vfs::VfsCompileSnapshot,
 ) -> Result<Arc<ProjectCatalog>, String> {
     if let Some(bytes) = snapshot.bundle_bytes.as_deref() {
-        let precompiled = Arc::new(load_bytecode_bundle(bytes, &snapshot.root_prefix)?);
+        let precompiled = Arc::new(load_bytecode_bundle_with_modules(
+            bytes,
+            &snapshot.root_prefix,
+            &CustomNativeModules::default(),
+        )?);
         let story = StoryIndex::new(&[])?;
         return Ok(Arc::new(ProjectCatalog {
             sources: Vec::new(),
@@ -151,7 +158,11 @@ fn read_catalog(vfs: &HdpVfs, root: &str) -> Result<Arc<ProjectCatalog>, String>
     let bundle_path = format!("{root}{BYTECODE_BUNDLE_PATH}");
     if vfs.exists(&bundle_path) {
         let bytes = vfs.read_bytes(&bundle_path).map_err(|error| error.to_string())?;
-        let precompiled = Arc::new(load_bytecode_bundle(&bytes, root)?);
+        let precompiled = Arc::new(load_bytecode_bundle_with_modules(
+            &bytes,
+            root,
+            vfs.custom_modules(),
+        )?);
         let story = StoryIndex::new(&[])?;
         return Ok(Arc::new(ProjectCatalog {
             sources: Vec::new(),
@@ -228,7 +239,7 @@ impl ProjectCatalog {
 
     fn compile(
         &self,
-        _vfs: &HdpVfs,
+        vfs: &HdpVfs,
         entry: &str,
         libraries: &[String],
     ) -> Result<StoryProgram, String> {
@@ -246,14 +257,14 @@ impl ProjectCatalog {
                 }
             })
             .collect();
-        let project = super::compile_library_project_checked(sources)
+        let project = super::compile_library_project_checked_with_modules(sources, vfs.custom_modules())
             .map_err(|errors| self.diagnostics(errors))?;
         story_entry(&project, entry)
     }
 
     fn compile_detailed(
         &self,
-        _vfs: &HdpVfs,
+        vfs: &HdpVfs,
         entry: &str,
     ) -> Result<StoryProgram, (String, Vec<crate::runtime_control::RuntimeDiagnostic>)> {
         if let Some(bundle) = &self.precompiled {
@@ -311,7 +322,9 @@ impl ProjectCatalog {
                 }
             })
             .collect();
-        let project = super::compile_library_project_checked(sources).map_err(|errors| {
+        let project =
+            super::compile_library_project_checked_with_modules(sources, vfs.custom_modules())
+                .map_err(|errors| {
             let structured = self.structured_diagnostics(&errors);
             let rendered = self.diagnostics(errors);
             (rendered, structured)
@@ -519,13 +532,17 @@ pub(crate) fn compile_full_story_program(
         return bundle.story_entry(entry);
     }
     let full = project.full.get_or_init(|| {
-        super::compile_library_project_checked(project.sources.clone())
-            .map_err(|errors| project.diagnostics(errors))
+        super::compile_library_project_checked_with_modules(
+            project.sources.clone(),
+            vfs.custom_modules(),
+        )
+        .map_err(|errors| project.diagnostics(errors))
     });
     story_entry(full.as_ref().map_err(String::clone)?, entry)
 }
 
 /// Offline authoring is intentionally strict even for unreachable chapters.
 pub(crate) fn validate_full_story_project(vfs: &HdpVfs, entry: &str) -> Result<(), String> {
-    super::compile_sources(read_sources(vfs, root(entry))?, entry).map(|_| ())
+    super::compile_sources_with_modules(read_sources(vfs, root(entry))?, entry, vfs.custom_modules())
+        .map(|_| ())
 }

@@ -444,3 +444,64 @@ box {
         assert!(err.is_err(), "expected setRenderScale({bad}) to fail");
     }
 }
+
+#[test]
+fn ui_text_interpolation_enforces_display_and_rejects_uncalled_methods() {
+    use crate::script::capabilities::system_time::TestClockGuard;
+
+    let _guard = TestClockGuard::fixed(1_798_881_335_000, 480);
+    let ok_src = r#"
+struct Tag { name: String }
+extend Tag: Display {
+    fn toString(self) -> String { f"[{self.name}]" }
+}
+global fn view() -> UiNode {
+    let now = time.local()
+    let tag = Tag.{ name: "Clock" }
+    box {
+        text(f"{tag} {now}")
+    }
+}
+"#;
+    let screen = evaluate_ui_component_named(
+        "memory://ui_display_ok.hks",
+        ok_src,
+        UiContext::default(),
+        &TextureCatalog::default(),
+        &TermCatalog::default(),
+    )
+    .expect("UI component with Display interpolation compiles and renders");
+    let rendered = format!("{screen:?}");
+    assert!(
+        rendered.contains("[Clock] 2027-01-02T17:15:35+08:00"),
+        "expected Display-formatted UI text, got: {rendered}"
+    );
+
+    for (bad_src, expected) in [
+        (
+            "global fn view() -> UiNode { let maybe: Int? = 1; box { text(f\"{maybe}\") } }",
+            "does not conform to `Display`",
+        ),
+        (
+            "global fn view() -> UiNode { let now = time.local(); box { text(f\"{now.toUtc}\") } }",
+            "`toUtc` is a method of `DateTime`; call it as `now.toUtc()`",
+        ),
+        (
+            "global fn view() -> UiNode { let now = time.local(); box { text(f\"{now.nonexistent}\") } }",
+            "type `DateTime` has no field or property `nonexistent`",
+        ),
+    ] {
+        let err = evaluate_ui_component_named(
+            "memory://ui_display_bad.hks",
+            bad_src,
+            UiContext::default(),
+            &TextureCatalog::default(),
+            &TermCatalog::default(),
+        )
+        .expect_err("invalid UI interpolation must fail to compile");
+        assert!(
+            err.to_string().contains(expected),
+            "for `{bad_src}`, expected `{expected}`, got: {err}"
+        );
+    }
+}

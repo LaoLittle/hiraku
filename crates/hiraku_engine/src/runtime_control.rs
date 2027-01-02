@@ -4459,7 +4459,10 @@ mod tests {
                 });
                 continue;
             }
-            match crate::script::story::StoryRuntime::new(program) {
+            match crate::script::story::StoryRuntime::new_with_modules(
+                program,
+                vfs.0.custom_modules(),
+            ) {
                 Ok(story) => {
                     runtime.start_story(story);
                     runtime.current_script = Some(resolved_path);

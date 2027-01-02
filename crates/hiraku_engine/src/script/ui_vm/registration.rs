@@ -2792,7 +2792,7 @@ mod input_event {
     }
 }
 
-pub(super) fn ui_registry(values: &UiContext) -> NativeRegistry<UiVmContext> {
+pub(crate) fn ui_registry(values: &UiContext) -> NativeRegistry<UiVmContext> {
     registry_with_models(values, |_| true)
 }
 
@@ -3123,6 +3123,7 @@ pub(super) fn registry_with_models(values: &UiContext, expose: impl Fn(&str) -> 
             ])),
         )
         .expect("built-in UI time model must be defined once");
+    crate::script::capabilities::system_time::register_ui(&mut registry);
     registry
         .define_global(
             "dialogue",
@@ -3203,6 +3204,12 @@ pub(super) fn registry_with_models(values: &UiContext, expose: impl Fn(&str) -> 
         registry
             .define_global(name, stored_value_type(value))
             .expect("UI context keys must be unique");
+    }
+    if values.custom_modules().has_ui_functions() {
+        values
+            .custom_modules()
+            .apply_to_ui_registry(&mut registry)
+            .expect("pre-validated custom UI modules must register cleanly");
     }
     registry
 }

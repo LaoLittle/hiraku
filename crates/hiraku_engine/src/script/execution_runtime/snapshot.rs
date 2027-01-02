@@ -19,12 +19,30 @@ impl ExecutionRuntimeSnapshot {
 }
 
 impl ExecutionRuntime {
+    #[cfg(test)]
     pub(crate) fn restore(
         code: impl Into<crate::script::story::StoryProgram>,
         snapshot: ExecutionRuntimeSnapshot,
     ) -> Result<Self, ExecutionRuntimeError> {
+        Self::restore_with_modules(
+            code,
+            snapshot,
+            &crate::script::custom_modules::CustomNativeModules::default(),
+        )
+    }
+
+    pub(crate) fn restore_with_modules(
+        code: impl Into<crate::script::story::StoryProgram>,
+        snapshot: ExecutionRuntimeSnapshot,
+        modules: &crate::script::custom_modules::CustomNativeModules,
+    ) -> Result<Self, ExecutionRuntimeError> {
         snapshot.admit_resources()?;
-        let (program, entry) = code.into().link()?;
+        let (program, entry) = if modules.has_story_functions() {
+            let manifest = crate::script::capabilities::story_manifest_with_modules(modules);
+            code.into().link_with_manifest(&manifest)?
+        } else {
+            code.into().link()?
+        };
         let linked = program.modules[entry.0 as usize].clone();
         if !snapshot.matches_program(&program, entry) {
             return Err(VmError::ProgramFingerprintMismatch.into());

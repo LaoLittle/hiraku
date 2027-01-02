@@ -168,7 +168,8 @@ impl ReplayCandidate {
                 .and_then(|p| p.for_path(&entry_path))
                 .ok_or(error)
         })?;
-        let mut story = StoryRuntime::new(program).map_err(|error| error.to_string())?;
+        let mut story = StoryRuntime::new_with_modules(program, vfs.0.custom_modules())
+            .map_err(|error| error.to_string())?;
         story.set_canvas_size(canvas_size_from_vfs(&vfs.0));
         story.set_screen_effects(settings.screen_effects);
         story

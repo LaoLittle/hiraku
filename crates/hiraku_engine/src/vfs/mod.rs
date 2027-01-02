@@ -387,6 +387,7 @@ pub(crate) struct HdpVfs {
     archive_store: HdpArchiveStore,
     overlay: Arc<VfsOverlay>,
     pinned_settings: Option<Option<Arc<[u8]>>>,
+    custom_modules: crate::script::custom_modules::CustomNativeModules,
     pub(crate) scripts: Arc<crate::script::project::ProjectCatalogs>,
 }
 
@@ -541,6 +542,7 @@ impl HdpVfs {
             archive_store: HdpArchiveStore::default(),
             overlay: Arc::default(),
             pinned_settings: None,
+            custom_modules: Default::default(),
             scripts: Default::default(),
         }
     }
@@ -558,6 +560,7 @@ impl HdpVfs {
             archive_store,
             overlay: Arc::default(),
             pinned_settings: None,
+            custom_modules: Default::default(),
             scripts: Default::default(),
         }
     }
@@ -570,6 +573,7 @@ impl HdpVfs {
             archive_store: self.archive_store.clone(),
             overlay: Arc::default(),
             pinned_settings: None,
+            custom_modules: self.custom_modules.clone(),
             scripts: Default::default(),
         }
     }
@@ -582,8 +586,29 @@ impl HdpVfs {
             archive_store: self.archive_store.clone(),
             overlay: Arc::new(overlay.normalized()),
             pinned_settings: None,
+            custom_modules: self.custom_modules.clone(),
             scripts: Default::default(),
         }
+    }
+
+    pub(crate) fn with_custom_modules(
+        &self,
+        custom_modules: crate::script::custom_modules::CustomNativeModules,
+    ) -> Self {
+        Self {
+            root: self.root.clone(),
+            settings_path: self.settings_path.clone(),
+            default_startup_script: self.default_startup_script.clone(),
+            archive_store: self.archive_store.clone(),
+            overlay: Arc::clone(&self.overlay),
+            pinned_settings: self.pinned_settings.clone(),
+            custom_modules,
+            scripts: Default::default(),
+        }
+    }
+
+    pub(crate) fn custom_modules(&self) -> &crate::script::custom_modules::CustomNativeModules {
+        &self.custom_modules
     }
 
     /// Returns a shallow clone pinning `self.settings_path` reads to `settings_bytes` during a
@@ -596,6 +621,7 @@ impl HdpVfs {
             archive_store: self.archive_store.clone(),
             overlay: Arc::clone(&self.overlay),
             pinned_settings: Some(settings_bytes),
+            custom_modules: self.custom_modules.clone(),
             scripts: Arc::clone(&self.scripts),
         }
     }
