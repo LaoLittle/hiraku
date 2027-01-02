@@ -829,12 +829,14 @@ fn build_layers(
             .0
             .rect
             .unwrap_or([0.0, 0.0, image_size.x as f32, image_size.y as f32]);
-        if r.iter()
-            .any(|v| !v.is_finite() || *v < 0.0 || v.fract() != 0.0)
+        const ATLAS_BOUND_EPS: f32 = 1e-3;
+        if r.iter().any(|v| !v.is_finite() || *v < 0.0)
+            || image_size.x == 0
+            || image_size.y == 0
             || r[2] <= r[0]
             || r[3] <= r[1]
-            || r[2] > image_size.x as f32
-            || r[3] > image_size.y as f32
+            || r[2] > image_size.x as f32 + ATLAS_BOUND_EPS
+            || r[3] > image_size.y as f32 + ATLAS_BOUND_EPS
         {
             return Err(format!(
                 "part `{}` has an invalid atlas rectangle",
@@ -853,12 +855,11 @@ fn build_layers(
         minimum = minimum.min(center - half);
         maximum = maximum.max(center + half);
         regions.push((center - half, center + half));
-        source.push(URect::new(
-            r[0] as u32,
-            r[1] as u32,
-            r[2] as u32,
-            r[3] as u32,
-        ));
+        let x0 = (r[0].floor() as u32).min(image_size.x - 1);
+        let y0 = (r[1].floor() as u32).min(image_size.y - 1);
+        let x1 = ((r[2] - ATLAS_BOUND_EPS).max(0.0).ceil() as u32).clamp(x0 + 1, image_size.x);
+        let y1 = ((r[3] - ATLAS_BOUND_EPS).max(0.0).ceil() as u32).clamp(y0 + 1, image_size.y);
+        source.push(URect::new(x0, y0, x1, y1));
         requested.push(atlas::Region {
             image: part_image,
             rect: *source.last().expect("part rectangle"),

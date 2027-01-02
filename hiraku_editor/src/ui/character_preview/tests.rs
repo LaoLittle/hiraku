@@ -1050,14 +1050,29 @@ bg("bg/room")
     #[test]
     fn t2_rejects_huge_or_invalid_atlas_rects_and_hard_caps_output_axes() {
         let src = solid_rgba(16, 16, [100, 150, 200, 255]);
+        // Fractional SpriteAtlas rect is accepted and safely aligned to pixel bounds.
+        let frac_layer = make_layer(
+            "frac",
+            [0.0, 0.0],
+            Some([0.5, 0.25, 8.0, 7.75]),
+            0.0,
+            PreviewBlendMode::Normal,
+            None,
+            [255, 255, 255, 255],
+        );
+        assert!(
+            composite_layers_rgba(&[(&frac_layer, &src)], 1024, PreviewBackdrop::Dark).is_ok(),
+            "fractional atlas rect within bounds must be accepted"
+        );
+
         for bad_rect in [
             [0.0, 0.0, 1e12, 1e12],
             [0.0, 0.0, f32::INFINITY, 16.0],
             [0.0, 0.0, f32::NAN, 16.0],
             [-1.0, 0.0, 8.0, 8.0],
-            [0.5, 0.0, 8.0, 8.0],
             [0.0, 0.0, 0.0, 8.0],
             [8.0, 0.0, 12.0, 8.0], // exceeds width 16
+            [8.5, 0.0, 8.0, 8.0],  // fractional sum 16.5 exceeds width 16
         ] {
             let layer = make_layer(
                 "bad",

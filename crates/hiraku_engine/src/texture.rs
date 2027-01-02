@@ -270,26 +270,27 @@ pub(crate) fn load_texture_catalog(vfs: &HdpVfs) -> Result<TextureCatalog, Textu
 }
 
 fn validate_atlas_region_rect(name: &str, rect: [f64; 4]) -> Result<[f32; 4], String> {
-    if rect
-        .iter()
-        .any(|v| !v.is_finite() || *v < 0.0 || v.fract() != 0.0 || *v > u32::MAX as f64)
-    {
+    let max = u32::MAX as f64;
+    if rect.iter().any(|v| !v.is_finite() || *v < 0.0 || *v > max) {
         return Err(format!(
-            "atlas region `{name}` rect {rect:?} must contain finite non-negative integer coordinates within u32 range"
+            "atlas region `{name}` rect {rect:?} must contain finite non-negative coordinates within u32 range"
         ));
     }
-    let [x, y, w, h] = rect.map(|v| v as u32);
-    if w == 0 || h == 0 {
+    let [x, y, w, h] = rect;
+    let [xf, yf, wf, hf] = [x as f32, y as f32, w as f32, h as f32];
+    if w <= 0.0 || h <= 0.0 || wf <= 0.0 || hf <= 0.0 {
         return Err(format!(
-            "atlas region `{name}` rect [{x}, {y}, {w}, {h}] width and height must be positive"
+            "atlas region `{name}` rect {rect:?} width and height must be positive"
         ));
     }
-    if x.checked_add(w).is_none() || y.checked_add(h).is_none() {
+    let x_end = x + w;
+    let y_end = y + h;
+    if !x_end.is_finite() || x_end > max || !y_end.is_finite() || y_end > max {
         return Err(format!(
-            "atlas region `{name}` rect [{x}, {y}, {w}, {h}] overflows u32 bounds"
+            "atlas region `{name}` rect {rect:?} overflows u32 bounds"
         ));
     }
-    Ok([x as f32, y as f32, w as f32, h as f32])
+    Ok([xf, yf, wf, hf])
 }
 
 fn insert_texture(
@@ -472,25 +473,82 @@ mod tests {
     }
 
     #[test]
-    fn t2_atlas_region_rect_validation_rejects_huge_negative_fractional_and_zero_rects() {
+    fn t2_atlas_region_rect_validation_accepts_fractional_and_rejects_invalid_rects() {
         assert_eq!(
             validate_atlas_region_rect("ok", [8.0, 16.0, 32.0, 48.0]).unwrap(),
             [8.0, 16.0, 32.0, 48.0]
+        );
+        assert_eq!(
+            validate_atlas_region_rect("frac", [0.5, 0.25, 10.5, 20.75]).unwrap(),
+            [0.5, 0.25, 10.5, 20.75]
+        );
+        // Regression: Unity SpriteAtlas exported fractional coordinates (project_mano book-frame).
+        assert_eq!(
+            validate_atlas_region_rect(
+                "ui/book/personoverlay",
+                [3382.0, 789.01291, 697.0, 217.98709],
+            )
+            .unwrap(),
+            [3382.0, 789.01291_f64 as f32, 697.0, 217.98709_f64 as f32]
         );
         for bad in [
             [0.0, 0.0, 1e12, 1e12],
             [0.0, 0.0, f64::INFINITY, 10.0],
             [0.0, 0.0, f64::NAN, 10.0],
             [-1.0, 0.0, 10.0, 10.0],
-            [0.5, 0.0, 10.0, 10.0],
             [0.0, 0.0, 0.0, 10.0],
+            [0.0, 0.0, -5.0, 10.0],
+            [0.0, 0.0, 1e-300, 10.0],
             [u32::MAX as f64, 0.0, 10.0, 10.0],
+            [u32::MAX as f64 - 0.5, 0.0, 1.0, 10.0],
         ] {
             assert!(
                 validate_atlas_region_rect("bad", bad).is_err(),
                 "expected invalid rect {bad:?} to be rejected"
             );
         }
+    }
+
+    #[test]
+    fn catalog_loads_fractional_unity_sprite_atlas_region_rect() {
+        use hiraku_hdp::{Archive, PackOptions, PackageBuilder};
+        use std::{path::PathBuf, sync::Arc};
+        let mut package = PackageBuilder::new();
+        package
+            .add_file("settings.hson", br#".{ texturesDir: "textures" }"#)
+            .expect("settings fixture");
+        package
+            .add_file(
+                "textures/book/book-frame.texture.hson",
+                br#".{
+                    "image": "book.png",
+                    "regions": .{
+                        "ui/book/personoverlay": (3382, 789.01291, 697, 217.98709)
+                    }
+                }"#,
+            )
+            .expect("descriptor fixture");
+        let bytes = package.build(PackOptions::default()).expect("package");
+        let archive =
+            Archive::from_bytes(Arc::<[u8]>::from(bytes.volumes[0].clone())).expect("archive");
+        let store = crate::vfs::HdpArchiveStore::default();
+        store
+            .publish(Arc::new(archive), PathBuf::from("fractional_atlas.hdp"))
+            .expect("publish");
+        let vfs = HdpVfs::new_with_config_and_store(
+            "unused",
+            "hdp://fractional_atlas.hdp/settings.hson",
+            "startup.hks",
+            store,
+        );
+        let catalog = load_texture_catalog(&vfs).expect("fractional atlas catalog loads");
+        let entry = catalog
+            .resolve("ui/book/personoverlay")
+            .expect("region registered");
+        assert_eq!(
+            entry.rect,
+            Some([3382.0, 789.01291_f64 as f32, 697.0, 217.98709_f64 as f32])
+        );
     }
 
     #[test]

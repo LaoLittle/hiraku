@@ -240,22 +240,21 @@ pub fn checked_rgba_byte_len(width: u32, height: u32) -> Result<usize, String> {
     Ok(bytes)
 }
 
-/// Validates an atlas sub-rectangle `[x, y, w, h]` against a source image of size `(src_w, src_h)`.
+/// Validates an atlas sub-rectangle `[x, y, w, h]` against a source image of size `(src_w, src_h)`
+/// and returns safe integer pixel crop bounds `[x0, y0, crop_w, crop_h]`.
 ///
-/// Matches runtime `character_composite.rs` rules: finite, non-negative, integral coordinates,
-/// positive width and height, no u32 overflow, and strictly in bounds of `(src_w, src_h)`.
+/// Supports fractional Unity SpriteAtlas coordinates by taking `floor(x, y)` and `ceil(x + w, y + h)`
+/// clamped to `(src_w, src_h)` with guaranteed `crop_w >= 1` and `crop_h >= 1`, while rejecting
+/// non-finite, negative, non-positive-size, or out-of-bounds rectangles.
 pub fn validate_atlas_rect_in_bounds(
     rect: [f32; 4],
     src_w: u32,
     src_h: u32,
     label: &str,
 ) -> Result<[u32; 4], String> {
-    if rect
-        .iter()
-        .any(|v| !v.is_finite() || *v < 0.0 || v.fract() != 0.0)
-    {
+    if rect.iter().any(|v| !v.is_finite() || *v < 0.0) {
         return Err(format!(
-            "invalid atlas rect {rect:?} for `{label}`: coordinates must be finite non-negative integers"
+            "invalid atlas rect {rect:?} for `{label}`: coordinates must be finite and non-negative"
         ));
     }
     let [rx, ry, rw, rh] = rect;
@@ -264,27 +263,36 @@ pub fn validate_atlas_rect_in_bounds(
             "invalid atlas rect {rect:?} for `{label}`: width and height must be positive"
         ));
     }
-    if rx > src_w as f32 || ry > src_h as f32 || rw > src_w as f32 || rh > src_h as f32 {
+    if src_w == 0 || src_h == 0 {
         return Err(format!(
             "atlas rect {rect:?} for `{label}` exceeds source image {src_w}x{src_h}"
         ));
     }
-    let x = rx as u32;
-    let y = ry as u32;
-    let w = rw as u32;
-    let h = rh as u32;
-    let x_end = x
-        .checked_add(w)
-        .ok_or_else(|| format!("atlas rect overflow for `{label}`"))?;
-    let y_end = y
-        .checked_add(h)
-        .ok_or_else(|| format!("atlas rect overflow for `{label}`"))?;
-    if x_end > src_w || y_end > src_h {
+    const BOUND_EPS: f64 = 1e-3;
+    let x_f = f64::from(rx);
+    let y_f = f64::from(ry);
+    let end_x_f = x_f + f64::from(rw);
+    let end_y_f = y_f + f64::from(rh);
+    let src_w_f = f64::from(src_w);
+    let src_h_f = f64::from(src_h);
+    if !end_x_f.is_finite()
+        || !end_y_f.is_finite()
+        || x_f >= src_w_f
+        || y_f >= src_h_f
+        || end_x_f > src_w_f + BOUND_EPS
+        || end_y_f > src_h_f + BOUND_EPS
+    {
         return Err(format!(
-            "atlas rect [{x}, {y}, {w}, {h}] for `{label}` exceeds source image {src_w}x{src_h}"
+            "atlas rect {rect:?} for `{label}` exceeds source image {src_w}x{src_h}"
         ));
     }
-    Ok([x, y, w, h])
+    let x0 = (x_f.floor() as u64).min(u64::from(src_w - 1)) as u32;
+    let y0 = (y_f.floor() as u64).min(u64::from(src_h - 1)) as u32;
+    let x1 = ((end_x_f - BOUND_EPS).max(0.0).ceil() as u64)
+        .clamp(u64::from(x0) + 1, u64::from(src_w)) as u32;
+    let y1 = ((end_y_f - BOUND_EPS).max(0.0).ceil() as u64)
+        .clamp(u64::from(y0) + 1, u64::from(src_h)) as u32;
+    Ok([x0, y0, x1 - x0, y1 - y0])
 }
 
 /// Crops a decoded RGBA8 image to a validated atlas rectangle `[x, y, w, h]`.
@@ -4059,5 +4067,54 @@ mod tests {
         let mut ok = DecodedImageCache::with_limits(64, 1024 * 1024).with_request_budget(320);
         assert!(ok.get_or_load_virtual("textures/mix.texture.hson", &dir, None, 1).is_ok());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fractional_atlas_rect_validation_and_crop_align_safely_within_bounds() {
+        // Unity SpriteAtlas regression case from project_mano book-frame.texture.hson.
+        assert_eq!(
+            validate_atlas_rect_in_bounds(
+                [3382.0, 789.01291_f64 as f32, 697.0, 217.98709_f64 as f32],
+                4096,
+                2048,
+                "ui/book/personoverlay",
+            )
+            .unwrap(),
+            [3382, 789, 697, 218]
+        );
+        // Sub-pixel rect always produces at least 1x1 pixel crop without panic.
+        assert_eq!(
+            validate_atlas_rect_in_bounds([0.25, 0.25, 0.5, 0.5], 16, 16, "subpixel").unwrap(),
+            [0, 0, 1, 1]
+        );
+        // Edge-touching fractional rect stays strictly within image bounds, including tiny f32 ULP drift.
+        assert_eq!(
+            validate_atlas_rect_in_bounds([15.5, 15.5, 0.5, 0.5], 16, 16, "edge").unwrap(),
+            [15, 15, 1, 1]
+        );
+        assert_eq!(
+            validate_atlas_rect_in_bounds(
+                [1830.01291_f64 as f32, 0.0, 217.98709_f64 as f32, 1.0],
+                2048,
+                16,
+                "edge_ulp",
+            )
+            .unwrap(),
+            [1830, 0, 218, 1]
+        );
+        // Out-of-bounds fractional rect is still rejected.
+        assert!(validate_atlas_rect_in_bounds([15.5, 0.0, 0.75, 1.0], 16, 16, "oob").is_err());
+
+        // Crop a 16x16 image with fractional coordinates and confirm dimensions & pixels.
+        let src = DecodedRgbaImage {
+            width: 16,
+            height: 16,
+            rgba: vec![200u8; 16 * 16 * 4],
+            texture_type: PreviewTextureType::Color,
+            color_space: PreviewColorSpace::Srgb,
+        };
+        let cropped = crop_decoded_rgba(&src, [1.25, 2.75, 4.5, 3.25], "frac_crop").unwrap();
+        assert_eq!((cropped.width, cropped.height), (5, 4));
+        assert_eq!(cropped.rgba.len(), 5 * 4 * 4);
     }
 }
