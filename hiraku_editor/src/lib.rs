@@ -313,12 +313,17 @@ pub fn build_editor_app_with_options(opts: EditorLaunchOptions) -> App {
     app.add_systems(Startup, preload_editor_fonts);
 
     #[cfg(target_arch = "wasm32")]
-    app.add_systems(
-        PostUpdate,
-        remap_generic_fonts_for_web
-            .after(bevy::app::PropagateSet::<TextFont>::default())
-            .before(bevy::ui::UiSystems::Content),
-    );
+    app.init_resource::<WebCjkFallbackFont>()
+        .add_systems(Startup, start_web_cjk_font_fetch)
+        .add_systems(Update, poll_web_cjk_font_fetch)
+        .add_systems(
+            PostUpdate,
+            (remap_generic_fonts_for_web, attach_web_cjk_fallback_fonts)
+                .chain()
+                .after(bevy::app::PropagateSet::<TextFont>::default())
+                .before(bevy::text::detect_text_needs_rerender)
+                .before(bevy::ui::UiSystems::Content),
+        );
 
     app
 }
@@ -338,10 +343,77 @@ fn preload_editor_fonts(mut commands: Commands, asset_server: Res<AssetServer>) 
     ]));
 }
 
+/// Replaces `FontSource::Generic(_)` entries (top-level or nested inside `FontSource::List`)
+/// with bundled Bevy Feathers handles for `wasm32` where `system_font_discovery` is unavailable,
+/// while preserving explicit `Handle`, `Family`, and `Families` entries intact.
+#[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+fn remap_generic_font_source(
+    source: &mut bevy::text::FontSource,
+    load_regular: &mut impl FnMut() -> Handle<Font>,
+    load_mono: &mut impl FnMut() -> Handle<Font>,
+) -> bool {
+    use bevy::text::{FontSource, GenericFontFamily};
+    match source {
+        FontSource::Generic(generic) => {
+            let handle = match generic {
+                GenericFontFamily::Monospace | GenericFontFamily::UiMonospace => load_mono(),
+                _ => load_regular(),
+            };
+            *source = FontSource::Handle(handle);
+            true
+        }
+        FontSource::List(list) => {
+            let mut changed = false;
+            for entry in list.iter_mut() {
+                if remap_generic_font_source(entry, load_regular, load_mono) {
+                    changed = true;
+                }
+            }
+            changed
+        }
+        FontSource::Handle(_) | FontSource::Family(_) | FontSource::Families(_) => false,
+    }
+}
+
+/// Appends `cjk_handle` as a fallback source on `text_font` (without duplicating it) and populates
+/// an explicit `wght` variation matching `text_font.weight` when none is set so variable CJK fonts
+/// (whose `fvar` default master may be Thin 100) render at crisp Regular/Bold weight while static
+/// primary fonts safely ignore variation coordinates.
+#[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+fn append_cjk_fallback_handle(text_font: &mut TextFont, cjk_handle: &Handle<Font>) -> bool {
+    use bevy::text::{FontSource, FontVariationTag, FontVariations};
+
+    let already_present = text_font
+        .font
+        .flatten()
+        .into_iter()
+        .any(|src| matches!(src, FontSource::Handle(h) if h.id() == cjk_handle.id()));
+    if already_present {
+        return false;
+    }
+
+    let fallback = FontSource::Handle(cjk_handle.clone());
+    match &mut text_font.font {
+        FontSource::List(list) => list.push(fallback),
+        other => {
+            let primary = std::mem::take(other);
+            *other = FontSource::List(vec![primary, fallback]);
+        }
+    }
+
+    if text_font.font_variations == FontVariations::default() {
+        let weight = text_font.weight.clamp().0 as f32;
+        text_font.font_variations = FontVariations::builder()
+            .set(FontVariationTag::WEIGHT, weight)
+            .build();
+    }
+    true
+}
+
 /// On `wasm32`, `system_font_discovery` is unavailable, so generic system fonts (`SystemUi`,
-/// `SansSerif`, `Monospace`, etc.) would fail to render. Remap any newly spawned or mutated
-/// `TextFont` using a generic family to Bevy Feathers' bundled FiraSans/FiraMono handles,
-/// while preserving any explicit `FontSource::Handle(_)` entries (including inside `List`).
+/// `SansSerif`, `Monospace`, etc.) cannot resolve. Remap only `FontSource::Generic(_)` entries
+/// to Bevy Feathers' bundled FiraSans/FiraMono handles while preserving explicit `Handle` and
+/// `Family` entries (including game UI `.font(...)` and CJK fallback lists).
 #[cfg(target_arch = "wasm32")]
 fn remap_generic_fonts_for_web(
     asset_server: Res<AssetServer>,
@@ -349,7 +421,7 @@ fn remap_generic_fonts_for_web(
     mut mono: Local<Option<Handle<Font>>>,
     mut q_fonts: Query<&mut TextFont, Changed<TextFont>>,
 ) {
-    use bevy::{feathers::constants::fonts, text::FontSource};
+    use bevy::feathers::constants::fonts;
     let mut load_mono = || {
         mono.get_or_insert_with(|| asset_server.load(fonts::MONO))
             .clone()
@@ -360,34 +432,272 @@ fn remap_generic_fonts_for_web(
             .clone()
     };
     for mut tf in &mut q_fonts {
-        match &tf.font {
-            FontSource::Handle(_) => continue,
-            FontSource::List(list) => {
-                if let Some(first_handle) = list
-                    .iter()
-                    .find(|src| matches!(src, FontSource::Handle(_)))
-                    .cloned()
-                {
-                    tf.font = first_handle;
-                } else if list
-                    .iter()
-                    .any(|src| *src == FontSource::monospace() || *src == FontSource::ui_monospace())
-                {
-                    tf.font = FontSource::Handle(load_mono());
-                } else {
-                    tf.font = FontSource::Handle(load_regular());
-                }
+        let _ = remap_generic_font_source(&mut tf.font, &mut load_regular, &mut load_mono);
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+const WEB_CJK_FALLBACK_FONT_URL: &str = "./fonts/NotoSansSC-VariableFont_wght.ttf";
+
+/// Holds the asynchronously fetched CJK fallback font handle on `wasm32` so both Editor UI
+/// (`简体中文` locale, Chinese script/dialogue text) and embedded Game Viewport (`Hani` fallback)
+/// render CJK glyphs crisply without bloating the `.wasm` binary.
+#[cfg(target_arch = "wasm32")]
+#[derive(Resource, Default)]
+struct WebCjkFallbackFont {
+    rx: Option<crossbeam_channel::Receiver<Result<Vec<u8>, String>>>,
+    handle: Option<Handle<Font>>,
+    just_loaded: bool,
+}
+
+#[cfg(target_arch = "wasm32")]
+fn start_web_cjk_font_fetch(mut state: ResMut<WebCjkFallbackFont>) {
+    use wasm_bindgen::JsCast;
+    use wasm_bindgen_futures::JsFuture;
+
+    if state.rx.is_some() || state.handle.is_some() {
+        return;
+    }
+    let (tx, rx) = crossbeam_channel::bounded(1);
+    state.rx = Some(rx);
+
+    wasm_bindgen_futures::spawn_local(async move {
+        let result: Result<Vec<u8>, String> = async {
+            let window = web_sys::window().ok_or_else(|| "missing browser window".to_string())?;
+            let resp_val = JsFuture::from(window.fetch_with_str(WEB_CJK_FALLBACK_FONT_URL))
+                .await
+                .map_err(|e| format!("fetch failed: {e:?}"))?;
+            let resp: web_sys::Response = resp_val
+                .dyn_into()
+                .map_err(|_| "fetch result was not a Response".to_string())?;
+            if !resp.ok() {
+                return Err(format!("HTTP {}", resp.status()));
             }
-            src if *src == FontSource::monospace() || *src == FontSource::ui_monospace() => {
-                tf.font = FontSource::Handle(load_mono());
+            let buf_promise = resp
+                .array_buffer()
+                .map_err(|e| format!("array_buffer failed: {e:?}"))?;
+            let buf_val = JsFuture::from(buf_promise)
+                .await
+                .map_err(|e| format!("array_buffer await failed: {e:?}"))?;
+            let bytes = js_sys::Uint8Array::new(&buf_val).to_vec();
+            if bytes.is_empty() {
+                return Err("empty font response".to_string());
             }
-            _ => {
-                tf.font = FontSource::Handle(load_regular());
+            Ok(bytes)
+        }
+        .await;
+        let _ = tx.send(result);
+    });
+}
+
+#[cfg(target_arch = "wasm32")]
+fn poll_web_cjk_font_fetch(
+    mut state: ResMut<WebCjkFallbackFont>,
+    mut fonts: ResMut<Assets<Font>>,
+    mut redraw: MessageWriter<bevy::window::RequestRedraw>,
+) {
+    let Some(rx) = state.rx.as_ref() else {
+        return;
+    };
+    match rx.try_recv() {
+        Ok(Ok(bytes)) => {
+            let len = bytes.len();
+            let handle = fonts.add(Font::from_bytes(bytes));
+            state.handle = Some(handle);
+            state.rx = None;
+            state.just_loaded = true;
+            redraw.write(bevy::window::RequestRedraw);
+            bevy::log::info!(
+                "Loaded web CJK fallback font ({len} bytes) from {WEB_CJK_FALLBACK_FONT_URL}"
+            );
+        }
+        Ok(Err(err)) => {
+            state.rx = None;
+            bevy::log::warn!(
+                "Web CJK fallback font unavailable at {WEB_CJK_FALLBACK_FONT_URL}: {err}"
+            );
+        }
+        Err(crossbeam_channel::TryRecvError::Empty) => {}
+        Err(crossbeam_channel::TryRecvError::Disconnected) => {
+            state.rx = None;
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+#[allow(clippy::type_complexity)]
+fn attach_web_cjk_fallback_fonts(
+    mut state: ResMut<WebCjkFallbackFont>,
+    editor_camera: Option<Res<crate::layout::EditorCamera>>,
+    q_target_cams: Query<&ComputedUiTargetCamera>,
+    mut p_fonts: ParamSet<(
+        Query<
+            (Option<&ComputedUiTargetCamera>, Option<&ChildOf>, &mut TextFont),
+            Without<crate::icons::LucideIconGlyph>,
+        >,
+        Query<
+            (Option<&ComputedUiTargetCamera>, Option<&ChildOf>, &mut TextFont),
+            (
+                Or<(Changed<TextFont>, Changed<ComputedUiTargetCamera>, Added<TextSpan>)>,
+                Without<crate::icons::LucideIconGlyph>,
+            ),
+        >,
+    )>,
+    mut redraw: MessageWriter<bevy::window::RequestRedraw>,
+) {
+    let Some(cjk_handle) = state.handle.clone() else {
+        return;
+    };
+    let Some(camera) = editor_camera else {
+        return;
+    };
+    let targets_editor = |target_cam: Option<&ComputedUiTargetCamera>, parent: Option<&ChildOf>| {
+        if let Some(cam) = target_cam {
+            return cam.get() == Some(camera.0);
+        }
+        parent
+            .and_then(|p| q_target_cams.get(p.parent()).ok())
+            .is_some_and(|cam| cam.get() == Some(camera.0))
+    };
+    let mut updated = false;
+    if state.just_loaded {
+        state.just_loaded = false;
+        for (target_cam, parent, mut text_font) in &mut p_fonts.p0() {
+            if !targets_editor(target_cam, parent) {
+                continue;
+            }
+            if append_cjk_fallback_handle(&mut text_font, &cjk_handle) {
+                updated = true;
             }
         }
+    } else {
+        for (target_cam, parent, mut text_font) in &mut p_fonts.p1() {
+            if !targets_editor(target_cam, parent) {
+                continue;
+            }
+            if append_cjk_fallback_handle(&mut text_font, &cjk_handle) {
+                updated = true;
+            }
+        }
+    }
+    if updated {
+        redraw.write(bevy::window::RequestRedraw);
     }
 }
 
 pub fn run_editor_with_options(opts: EditorLaunchOptions) -> AppExit {
     build_editor_app_with_options(opts).run()
+}
+
+#[cfg(test)]
+mod web_font_tests {
+    use super::*;
+    use bevy::asset::AssetId;
+    use bevy::text::{FontSource, FontVariationTag, FontVariations, FontWeight};
+
+    #[test]
+    fn remap_generic_font_source_only_replaces_generics_and_preserves_handles_and_families() {
+        let mut fonts = Assets::<Font>::default();
+        let regular = fonts.add(Font::from_bytes(b"regular".to_vec()));
+        let mono = fonts.add(Font::from_bytes(b"mono".to_vec()));
+        let custom = fonts.add(Font::from_bytes(b"custom".to_vec()));
+
+        let mut load_reg = || regular.clone();
+        let mut load_mono = || mono.clone();
+
+        // Top-level Generic fonts remap to bundled regular / mono handles.
+        let mut sys = FontSource::system_ui();
+        assert!(remap_generic_font_source(&mut sys, &mut load_reg, &mut load_mono));
+        assert_eq!(sys, FontSource::Handle(regular.clone()));
+
+        let mut mono_generic = FontSource::ui_monospace();
+        assert!(remap_generic_font_source(&mut mono_generic, &mut load_reg, &mut load_mono));
+        assert_eq!(mono_generic, FontSource::Handle(mono.clone()));
+
+        // Explicit Handle, Family, and Families stay untouched.
+        let mut handle_src = FontSource::Handle(custom.clone());
+        assert!(!remap_generic_font_source(&mut handle_src, &mut load_reg, &mut load_mono));
+        assert_eq!(handle_src, FontSource::Handle(custom.clone()));
+
+        let mut family_src = FontSource::family("Source Han Sans SC");
+        assert!(!remap_generic_font_source(&mut family_src, &mut load_reg, &mut load_mono));
+        assert_eq!(family_src, FontSource::family("Source Han Sans SC"));
+
+        // Game UI `List([Family, Handle])` is preserved intact (no stripping of custom family).
+        let mut game_list = FontSource::List(vec![
+            FontSource::family("MyGameFont"),
+            FontSource::Handle(Handle::default()),
+        ]);
+        assert!(!remap_generic_font_source(&mut game_list, &mut load_reg, &mut load_mono));
+        assert_eq!(
+            game_list,
+            FontSource::List(vec![
+                FontSource::family("MyGameFont"),
+                FontSource::Handle(Handle::default()),
+            ])
+        );
+
+        // Mixed list replaces ONLY generic entries in place.
+        let mut mixed = FontSource::List(vec![
+            FontSource::Handle(custom.clone()),
+            FontSource::system_ui(),
+        ]);
+        assert!(remap_generic_font_source(&mut mixed, &mut load_reg, &mut load_mono));
+        assert_eq!(
+            mixed,
+            FontSource::List(vec![
+                FontSource::Handle(custom),
+                FontSource::Handle(regular),
+            ])
+        );
+    }
+
+    #[test]
+    fn append_cjk_fallback_handle_appends_once_and_sets_variable_weight() {
+        let mut fonts = Assets::<Font>::default();
+        let primary = fonts.add(Font::from_bytes(b"latin".to_vec()));
+        let cjk = fonts.add(Font::from_bytes(b"cjk".to_vec()));
+
+        let mut tf = TextFont {
+            font: FontSource::Handle(primary.clone()),
+            weight: FontWeight::BOLD,
+            ..default()
+        };
+
+        assert!(append_cjk_fallback_handle(&mut tf, &cjk));
+        assert_eq!(
+            tf.font,
+            FontSource::List(vec![
+                FontSource::Handle(primary.clone()),
+                FontSource::Handle(cjk.clone()),
+            ])
+        );
+        assert_eq!(
+            tf.font_variations,
+            FontVariations::builder()
+                .set(FontVariationTag::WEIGHT, 700.0)
+                .build()
+        );
+
+        // Idempotent on second call.
+        assert!(!append_cjk_fallback_handle(&mut tf, &cjk));
+    }
+
+    #[test]
+    fn petals_plugin_does_not_wipe_bevy_default_font_for_in_process_runtime() {
+        let mut app = App::new();
+        app.add_plugins((
+            MinimalPlugins,
+            AssetPlugin::default(),
+            bevy::text::TextPlugin,
+            hiraku_petals::PetalsPlugin,
+        ));
+        assert!(
+            app.world()
+                .resource::<Assets<Font>>()
+                .get(AssetId::default())
+                .is_some(),
+            "Bevy TextPlugin default font must remain in Assets<Font> after adding PetalsPlugin"
+        );
+    }
 }

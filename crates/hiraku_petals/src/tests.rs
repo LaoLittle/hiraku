@@ -3884,3 +3884,28 @@ fn regression_r2_p1_15_cancel_preserves_precise_committed_fallback_behind_rounde
         Some(&(PetalsDimensionUnit::Px, Some(precise), "0".into(), true))
     );
 }
+
+#[test]
+fn petals_plugin_preserves_existing_default_font_asset() {
+    use bevy::asset::AssetId;
+
+    let mut app = App::new();
+    app.add_plugins((MinimalPlugins, AssetPlugin::default()))
+        .init_asset::<Font>();
+
+    let sentinel_bytes = b"sentinel-default-font".to_vec();
+    app.world_mut()
+        .resource_mut::<Assets<Font>>()
+        .insert(AssetId::default(), Font::from_bytes(sentinel_bytes.clone()))
+        .expect("insert default font asset");
+
+    // Adding PetalsPlugin after TextPlugin/init_asset::<Font> must NOT overwrite `Assets<Font>`
+    // or wipe out Bevy's built-in `AssetId::default()` font handle.
+    app.add_plugins(PetalsPlugin);
+
+    let fonts = app.world().resource::<Assets<Font>>();
+    let default_font = fonts
+        .get(AssetId::default())
+        .expect("PetalsPlugin must preserve pre-existing AssetId::default() font");
+    assert_eq!(default_font.data.as_ref(), sentinel_bytes.as_slice());
+}

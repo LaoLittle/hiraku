@@ -119,7 +119,9 @@ impl Plugin for PetalsPlugin {
                 lucide_icons::LUCIDE_FONT_BYTES,
             );
         }
-        if app.world().contains_resource::<AssetServer>() {
+        if app.world().contains_resource::<AssetServer>()
+            && !app.world().contains_resource::<Assets<Font>>()
+        {
             app.init_asset::<Font>();
         }
         if !app.is_plugin_added::<theme::PetalsThemePlugin>() {
