@@ -4,14 +4,16 @@ use bevy::prelude::*;
 use bevy::ui::UiGlobalTransform;
 use bevy::window::{RequestRedraw, SystemCursorIcon};
 use crate::theme::{color_to_linear_vec4, colors};
+use crate::ui::viewport::ViewportPlaybackState;
+use hiraku_engine::runtime_control::RuntimeControlStatus;
 use super::{MIN_ZOOM, REROUTE_WORLD_OFFSET_X, reroute_dot_visual_diameter_px};
 use super::components::{
     GraphGroupBadge, GraphGroupFrameView, GraphGroupLabel, GraphInputPortAnchor, GraphNodeCard,
     GraphOutputPortAnchor, GraphRerouteDot, GraphViewport, GraphWirePortalPill, GraphWireView,
-    PORTAL_PALETTE, PortalPillDot, PortalPillText, WireRole,
+    NodeGraphPanelRoot, PORTAL_PALETTE, PortalPillDot, PortalPillText, WireRole,
 };
 use super::materials::ConnectionMaterial;
-use super::selection::wire_style_params;
+use super::selection::{NodeGraphVisibility, is_runtime_actively_playing, wire_style_params};
 use super::state::GraphCanvasView;
 use super::wire_bezier::{
     CardOccluderPhys, TruncatedEdgeMeta, apply_wire_bezier, compute_full_wire_bezier,
@@ -47,6 +49,7 @@ pub(super) struct WireOverlayQueries<'w, 's> {
         ),
         (
             Without<GraphViewport>,
+            Without<NodeGraphPanelRoot>,
             Without<GraphWireView>,
             Without<PortalPillDot>,
             Without<GraphGroupFrameView>,
@@ -60,6 +63,8 @@ pub(super) struct WireOverlayQueries<'w, 's> {
         's,
         (&'static PortalPillDot, &'static mut Node, &'static mut BackgroundColor),
         (
+            Without<GraphViewport>,
+            Without<NodeGraphPanelRoot>,
             Without<GraphWirePortalPill>,
             Without<GraphWireView>,
             Without<GraphGroupFrameView>,
@@ -101,6 +106,7 @@ pub(super) struct WireOverlayQueries<'w, 's> {
         (
             With<GraphGroupBadge>,
             Without<GraphViewport>,
+            Without<NodeGraphPanelRoot>,
             Without<GraphWireView>,
             Without<GraphWirePortalPill>,
             Without<PortalPillDot>,
@@ -121,6 +127,9 @@ pub(super) struct WireOverlayQueries<'w, 's> {
 /// and portal badge matches the exact physical-pixel centers of its port dots on the same frame.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(super) fn update_wire_endpoints(
+    graph_vis: NodeGraphVisibility,
+    playback: Option<Res<ViewportPlaybackState>>,
+    runtime_status: Option<Res<RuntimeControlStatus>>,
     view: Res<GraphCanvasView>,
     time: Res<Time>,
     mut materials: ResMut<Assets<ConnectionMaterial>>,
@@ -135,6 +144,7 @@ pub(super) fn update_wire_endpoints(
         ),
         (
             Without<GraphViewport>,
+            Without<NodeGraphPanelRoot>,
             Without<GraphWirePortalPill>,
             Without<PortalPillDot>,
             Without<GraphGroupFrameView>,
@@ -148,6 +158,7 @@ pub(super) fn update_wire_endpoints(
         (&GraphGroupFrameView, &mut Node, &mut Visibility),
         (
             Without<GraphViewport>,
+            Without<NodeGraphPanelRoot>,
             Without<GraphWireView>,
             Without<GraphWirePortalPill>,
             Without<PortalPillDot>,
@@ -160,6 +171,7 @@ pub(super) fn update_wire_endpoints(
         (&GraphNodeCard, &ComputedNode, &UiGlobalTransform),
         (
             Without<GraphViewport>,
+            Without<NodeGraphPanelRoot>,
             Without<GraphWireView>,
             Without<GraphWirePortalPill>,
             Without<PortalPillDot>,
@@ -173,6 +185,9 @@ pub(super) fn update_wire_endpoints(
     q_vp: Query<(&ComputedNode, &UiGlobalTransform), With<GraphViewport>>,
     mut redraw: MessageWriter<RequestRedraw>,
 ) {
+    if !graph_vis.is_active() {
+        return;
+    }
     let Ok((vp_computed, vp_tf)) = q_vp.single() else {
         return;
     };
@@ -185,6 +200,8 @@ pub(super) fn update_wire_endpoints(
     let inv = vp_computed.inverse_scale_factor();
     let scale_factor = if inv > 0.0 { 1.0 / inv } else { 1.0 };
     let elapsed = time.elapsed_secs();
+    let actively_playing =
+        is_runtime_actively_playing(playback.as_deref(), runtime_status.as_deref());
 
     // Index live card selection, playing state, physical AABBs, and inflated capsule occluders.
     let zoom = view.zoom.max(MIN_ZOOM);
@@ -582,7 +599,6 @@ pub(super) fn update_wire_endpoints(
     }
 
     // Pass 2: Update all GPU Bezier wires (full wires, hover previews, fading portal stubs, external rays, drag preview).
-    let mut async_arc_active = false;
     let mut drag_preview_active = false;
     for (wire, mat_node, mut style, mut vis, wire_computed, wire_tf) in &mut q_wires {
         match wire.role {
@@ -663,7 +679,8 @@ pub(super) fn update_wire_endpoints(
                 let dst_center = src_center + Vec2::new(ray_len, 0.0);
                 let dx = ray_len * 0.42;
                 let highlighted = selected_ids.contains(wire.source_node_id.as_str());
-                let connected_to_playing = playing_ids.contains(wire.source_node_id.as_str());
+                let connected_to_playing =
+                    actively_playing && playing_ids.contains(wire.source_node_id.as_str());
                 let (color, width, dash_count, dash_ratio) = wire_style_params(
                     wire.is_call,
                     wire.conditional,
@@ -672,7 +689,7 @@ pub(super) fn update_wire_endpoints(
                     scale_factor,
                     zoom,
                 );
-                let dash_offset = if highlighted || connected_to_playing {
+                let dash_offset = if connected_to_playing {
                     elapsed * 1.45
                 } else {
                     0.0
@@ -724,6 +741,14 @@ pub(super) fn update_wire_endpoints(
                         );
                         // Reveal the full curve cleanly with subtle transparency over occluded nodes.
                         color.w *= 0.84;
+                        let connected_to_playing = actively_playing
+                            && (playing_ids.contains(wire.source_node_id.as_str())
+                                || playing_ids.contains(wire.target_node_id.as_str()));
+                        let dash_offset = if connected_to_playing {
+                            elapsed * 1.85
+                        } else {
+                            0.0
+                        };
                         apply_wire_bezier(
                             p0,
                             p1,
@@ -733,7 +758,7 @@ pub(super) fn update_wire_endpoints(
                             width,
                             dash_count,
                             dash_ratio,
-                            elapsed * 1.85,
+                            dash_offset,
                             0.0,
                             wire.source_node_id.as_str(),
                             wire.target_node_id.as_str(),
@@ -788,8 +813,9 @@ pub(super) fn update_wire_endpoints(
                 let approx_len = cubic_approx_len(src_center, p1, p2, dst_center);
                 let highlighted = selected_ids.contains(wire.source_node_id.as_str())
                     || selected_ids.contains(wire.target_node_id.as_str());
-                let connected_to_playing = playing_ids.contains(wire.source_node_id.as_str())
-                    || playing_ids.contains(wire.target_node_id.as_str());
+                let connected_to_playing = actively_playing
+                    && (playing_ids.contains(wire.source_node_id.as_str())
+                        || playing_ids.contains(wire.target_node_id.as_str()));
                 let (color, width, dash_count, dash_ratio) = wire_style_params(
                     wire.is_call,
                     wire.conditional,
@@ -798,7 +824,7 @@ pub(super) fn update_wire_endpoints(
                     scale_factor,
                     zoom,
                 );
-                let dash_offset = if highlighted || connected_to_playing {
+                let dash_offset = if connected_to_playing {
                     elapsed * 1.45
                 } else {
                     0.0
@@ -857,8 +883,9 @@ pub(super) fn update_wire_endpoints(
                 }
                 let highlighted = selected_ids.contains(wire.source_node_id.as_str())
                     || selected_ids.contains(wire.target_node_id.as_str());
-                let connected_to_playing = playing_ids.contains(wire.source_node_id.as_str())
-                    || playing_ids.contains(wire.target_node_id.as_str());
+                let connected_to_playing = actively_playing
+                    && (playing_ids.contains(wire.source_node_id.as_str())
+                        || playing_ids.contains(wire.target_node_id.as_str()));
                 let ((p0, p1, p2, p3), fade_end, stub_is_call, stub_cond) =
                     if wire.role == WireRole::PortalSourceStub {
                         (meta.src_stub, 1.0_f32, wire.is_call, wire.conditional)
@@ -882,7 +909,7 @@ pub(super) fn update_wire_endpoints(
                     scale_factor,
                     zoom,
                 );
-                let dash_offset = if is_hovered || highlighted || connected_to_playing {
+                let dash_offset = if connected_to_playing {
                     elapsed * 1.65
                 } else {
                     0.0
@@ -937,7 +964,14 @@ pub(super) fn update_wire_endpoints(
                     }
                     continue;
                 };
-                async_arc_active = true;
+                let connected_to_playing = actively_playing
+                    && (playing_ids.contains(wire.source_node_id.as_str())
+                        || playing_ids.contains(wire.target_node_id.as_str()));
+                let dash_offset = if connected_to_playing {
+                    elapsed * 1.65
+                } else {
+                    0.0
+                };
                 let p0 = Vec2::new((src_min.x + src_max.x) * 0.5, src_min.y);
                 let p3 = Vec2::new((dst_min.x + dst_max.x) * 0.5, dst_min.y);
                 let dist = p0.distance(p3);
@@ -959,7 +993,7 @@ pub(super) fn update_wire_endpoints(
                     width,
                     dash_count,
                     0.55,
-                    elapsed * 1.65,
+                    dash_offset,
                     0.0,
                     wire.source_node_id.as_str(),
                     wire.target_node_id.as_str(),
@@ -1004,7 +1038,7 @@ pub(super) fn update_wire_endpoints(
                     scale_factor,
                     zoom,
                 );
-                let dash_offset = if highlighted || rr.any_playing {
+                let dash_offset = if actively_playing && rr.any_playing {
                     elapsed * 1.45
                 } else {
                     0.0
@@ -1052,7 +1086,7 @@ pub(super) fn update_wire_endpoints(
         .and_then(|ek| truncated_map.get(&ek))
         .map(|m| m.target_channel_key.clone());
 
-    let mut need_redraw = drag_preview_active || async_arc_active;
+    let mut need_redraw = drag_preview_active;
     let margin_phys = 180.0 * scale_factor;
     let pill_scale = zoom.clamp(0.48, 1.70);
     let pill_h = (20.0 * pill_scale).round().clamp(11.0, 34.0);

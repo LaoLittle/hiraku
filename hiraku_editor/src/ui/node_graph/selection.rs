@@ -1,24 +1,158 @@
+use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 use bevy::window::RequestRedraw;
+use crate::layout::{EditorLayoutState, WorkbenchWorkspaceTab};
 use crate::model::{EditorProject, GraphScope};
 use crate::theme::{color_to_linear_vec4, colors};
-use crate::ui::multi_window::{DetachablePanel, PanelWindowQuery};
+use crate::ui::multi_window::{DetachablePanel, MultiWindowManager, PanelWindowQuery};
+use crate::ui::start_screen::AppViewMode;
+use crate::ui::viewport::ViewportPlaybackState;
 use hiraku_engine::runtime_control::RuntimeControlStatus;
 use super::reroute_dot_offset_from_anchor_center_x;
-use super::components::{FolderScriptItem, GraphNodeCard, GraphRerouteDot, MinimapNodeRect};
+use super::components::{
+    FolderScriptItem, GraphGroupFrameView, GraphNodeCard, GraphRerouteDot, GraphViewport,
+    GraphWireView, MinimapNodeRect, NodeGraphPanelRoot,
+};
 use super::state::{GraphCanvasView, GraphSyncState};
 
+/// Resolves whether the Story Flow Node Graph panel itself is currently visible and active
+/// (neither hidden by Hub mode, another workspace tab, a maximized viewport, a collapsed slot,
+/// nor an explicit `Display::None` / `Visibility::Hidden` on its root, viewport, or ancestors).
+#[derive(SystemParam)]
+pub(super) struct NodeGraphVisibility<'w, 's> {
+    pub(super) view_mode: Option<Res<'w, AppViewMode>>,
+    pub(super) workspace_tab: Option<Res<'w, WorkbenchWorkspaceTab>>,
+    pub(super) layout: Option<Res<'w, EditorLayoutState>>,
+    pub(super) multi_window: Option<Res<'w, MultiWindowManager>>,
+    pub(super) parents: Query<'w, 's, &'static ChildOf>,
+    pub(super) ancestor_vis: Query<
+        'w,
+        's,
+        &'static Visibility,
+        (
+            Without<GraphNodeCard>,
+            Without<GraphWireView>,
+            Without<GraphGroupFrameView>,
+        ),
+    >,
+    pub(super) panel_roots: Query<
+        'w,
+        's,
+        (Entity, Option<&'static Node>, Option<&'static Visibility>),
+        With<NodeGraphPanelRoot>,
+    >,
+    pub(super) viewports: Query<
+        'w,
+        's,
+        (Entity, Option<&'static Node>, Option<&'static Visibility>),
+        With<GraphViewport>,
+    >,
+}
+
+impl<'w, 's> NodeGraphVisibility<'w, 's> {
+    pub(super) fn is_active(&self) -> bool {
+        if self.view_mode.as_deref() == Some(&AppViewMode::Hub) {
+            return false;
+        }
+        let graph_detached = self
+            .multi_window
+            .as_deref()
+            .is_some_and(|mw| mw.is_detached(DetachablePanel::NodeGraph));
+        if !graph_detached {
+            if self
+                .workspace_tab
+                .as_deref()
+                .is_some_and(|tab| *tab != WorkbenchWorkspaceTab::Story)
+            {
+                return false;
+            }
+            let vp_detached = self
+                .multi_window
+                .as_deref()
+                .is_some_and(|mw| mw.is_detached(DetachablePanel::GameViewport));
+            if self
+                .layout
+                .as_deref()
+                .is_some_and(|l| (!vp_detached && l.viewport_maximized) || l.viewport_ratio >= 0.999)
+            {
+                return false;
+            }
+        }
+        let has_hidden_ancestor = |entity: Entity| {
+            self.parents.iter_ancestors(entity).any(|anc| {
+                self.ancestor_vis
+                    .get(anc)
+                    .is_ok_and(|v| *v == Visibility::Hidden)
+            })
+        };
+        for (entity, node, vis) in &self.panel_roots {
+            if node.is_some_and(|n| {
+                n.display == Display::None
+                    || matches!(n.width, Val::Px(w) if w <= 1.0)
+                    || matches!(n.height, Val::Px(h) if h <= 1.0)
+            }) || vis == Some(&Visibility::Hidden)
+                || has_hidden_ancestor(entity)
+            {
+                return false;
+            }
+        }
+        for (entity, node, vis) in &self.viewports {
+            if node.is_some_and(|n| {
+                n.display == Display::None
+                    || matches!(n.width, Val::Px(w) if w <= 1.0)
+                    || matches!(n.height, Val::Px(h) if h <= 1.0)
+            }) || vis == Some(&Visibility::Hidden)
+                || has_hidden_ancestor(entity)
+            {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// Returns `true` only when the embedded/IPC runtime is actively executing (not paused and not
+/// quarantined by a pending or failed project switch).
+#[inline]
+pub(super) fn is_runtime_actively_playing(
+    playback: Option<&ViewportPlaybackState>,
+    runtime_status: Option<&RuntimeControlStatus>,
+) -> bool {
+    playback.is_none_or(|p| !p.paused)
+        && !runtime_status.is_some_and(RuntimeControlStatus::is_switch_quarantined)
+}
+
 /// Subtle breathing border pulse on the currently executing Story Graph node
-/// and smooth wire dash animation ticking while the window is focused.
+/// and smooth wire dash animation ticking at ~30 Hz ONLY while a live non-paused runtime
+/// is actively executing a visible node and the hosting window is focused.
 pub(super) fn animate_playing_node_pulse(
-    view_mode: Option<Res<crate::ui::start_screen::AppViewMode>>,
+    graph_vis: NodeGraphVisibility,
+    playback: Option<Res<ViewportPlaybackState>>,
+    runtime_status: Option<Res<RuntimeControlStatus>>,
     time: Res<Time>,
     panel_win: PanelWindowQuery,
-    mut q_cards: Query<(&GraphNodeCard, &Visibility, &mut BorderColor)>,
+    mut q_cards: Query<(&GraphNodeCard, Option<&Visibility>, &mut BorderColor)>,
     mut redraw: MessageWriter<RequestRedraw>,
-    mut last_tick: Local<f32>,
+    mut last_tick: Local<Option<f32>>,
 ) {
-    if view_mode.as_deref() == Some(&crate::ui::start_screen::AppViewMode::Hub) {
+    if !graph_vis.is_active() {
+        return;
+    }
+    if panel_win
+        .window(DetachablePanel::NodeGraph)
+        .is_some_and(|w| !w.visible)
+    {
+        return;
+    }
+    let actively_playing =
+        is_runtime_actively_playing(playback.as_deref(), runtime_status.as_deref());
+    if !actively_playing {
+        let static_active = BorderColor::all(colors::GRAPH_NODE_ACTIVE_BORDER);
+        for (card, _, mut border) in &mut q_cards {
+            if card.is_playing && *border != static_active {
+                *border = static_active;
+            }
+        }
         return;
     }
     let focused = panel_win
@@ -29,14 +163,14 @@ pub(super) fn animate_playing_node_pulse(
         return;
     }
     let now = time.elapsed_secs();
-    // Pace idle breathing pulse & flowing wire dash animation to ~30 Hz without pegging GPU.
-    if (now - *last_tick) < (1.0 / 30.0) {
+    // Pace active playback breathing pulse & flowing wire dash animation to ~30 Hz.
+    if last_tick.is_some_and(|prev| now >= prev && (now - prev) < (1.0 / 30.0)) {
         return;
     }
     let pulse = 0.72 + 0.28 * (now * 3.0).sin();
     let mut needs_animation_tick = false;
     for (card, vis, mut border) in &mut q_cards {
-        if *vis == Visibility::Hidden {
+        if vis == Some(&Visibility::Hidden) {
             continue;
         }
         if card.is_playing {
@@ -48,13 +182,10 @@ pub(super) fn animate_playing_node_pulse(
                 (c.blue * (0.85 + 0.20 * pulse)).min(1.0),
                 0.78 + 0.22 * pulse,
             ));
-        } else if card.is_selected {
-            // Selected nodes animate connected wire dashes & traveling highlight pulses.
-            needs_animation_tick = true;
         }
     }
     if needs_animation_tick {
-        *last_tick = now;
+        *last_tick = Some(now);
         redraw.write(RequestRedraw);
     }
 }
@@ -64,11 +195,19 @@ pub(super) fn animate_playing_node_pulse(
 /// Command List <-> Basic Block and Runtime Line -> Basic Block sync in Level-3 Script CFG!
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(super) fn sync_graph_selection_and_playing_styles(
+    graph_vis: NodeGraphVisibility,
     project: Res<EditorProject>,
     view: Res<GraphCanvasView>,
     runtime_status: Option<Res<RuntimeControlStatus>>,
     mut sync: ResMut<GraphSyncState>,
-    mut q_cards: Query<(&mut GraphNodeCard, &mut Node, &mut BorderColor), Without<GraphRerouteDot>>,
+    mut q_cards: Query<
+        (&mut GraphNodeCard, &mut Node, &mut BorderColor),
+        (
+            Without<GraphRerouteDot>,
+            Without<NodeGraphPanelRoot>,
+            Without<GraphViewport>,
+        ),
+    >,
     mut q_reroutes: Query<(&GraphRerouteDot, &mut UiTransform)>,
     mut q_folder_items: Query<
         (&FolderScriptItem, &mut BackgroundColor, &mut BorderColor),
@@ -96,10 +235,11 @@ pub(super) fn sync_graph_selection_and_playing_styles(
     };
 
     let node_changed = sync.last_selected_node != project.selected_graph_node;
+    let multi_sel_changed = sync.last_multi_selected_nodes != view.multi_selected_nodes;
     let cmd_changed = sync.last_selected_cmd != project.selected_command;
     if !node_changed
+        && !multi_sel_changed
         && !cmd_changed
-        && !view.is_changed()
         && sync.last_active_tab == project.active_tab
         && sync.last_runtime_script.as_deref() == runtime_script
         && sync.last_runtime_line == effective_rt_line
@@ -107,6 +247,7 @@ pub(super) fn sync_graph_selection_and_playing_styles(
         return;
     }
     sync.last_selected_node = project.selected_graph_node.clone();
+    sync.last_multi_selected_nodes = view.multi_selected_nodes.clone();
     sync.last_selected_cmd = project.selected_command;
     sync.last_active_tab = project.active_tab.clone();
     sync.last_runtime_script = runtime_script.map(ToString::to_string);
@@ -262,7 +403,9 @@ pub(super) fn sync_graph_selection_and_playing_styles(
         }
     }
 
-    redraw.write(RequestRedraw);
+    if graph_vis.is_active() {
+        redraw.write(RequestRedraw);
+    }
 }
 
 /// Computes wire color, physical-pixel stroke width, dash count, and dash fill ratio.

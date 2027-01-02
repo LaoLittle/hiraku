@@ -328,14 +328,14 @@ pub(super) fn update_command_list_drag(
             }
         };
 
-    let CommandDragState {
-        active: drag_active,
-        pending_paused_jump,
-    } = &mut *drag;
-    let Some(active) = drag_active.as_mut() else {
+    if drag.active.is_none() {
         hide_overlays(&mut q_indicator, &mut q_ghost);
+        // Consume a pending paused jump on release regardless of the current pause state
+        // (so a stale request can never fire later), then dispatch only if still paused.
+        // The `is_some()` guard keeps idle frames from mutably dereferencing `drag`.
         if !mouse.pressed(MouseButton::Left)
-            && let Some((path, target_line)) = pending_paused_jump.take()
+            && drag.pending_paused_jump.is_some()
+            && let Some((path, target_line)) = drag.pending_paused_jump.take()
             && jump.playback.as_deref().is_some_and(|p| p.paused)
         {
             jump.preview_req.write(PreviewLaunchRequest {
@@ -347,6 +347,14 @@ pub(super) fn update_command_list_drag(
             });
             redraw.write(RequestRedraw);
         }
+        return;
+    }
+
+    let CommandDragState {
+        active: drag_active,
+        pending_paused_jump,
+    } = &mut *drag;
+    let Some(active) = drag_active.as_mut() else {
         return;
     };
 
@@ -507,25 +515,72 @@ pub(super) fn on_bottom_append_out(
 }
 
 /// Gently pulses the warm amber outline on the currently playing Command List row
-/// and keeps smooth animations ticking while the editor window is focused.
+/// at ~30 Hz ONLY while runtime playback is actively running and the panel & window are visible/focused.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(super) fn animate_playing_command_pulse(
+    view_mode: Option<Res<crate::ui::start_screen::AppViewMode>>,
+    workspace_tab: Option<Res<WorkbenchWorkspaceTab>>,
+    layout: Option<Res<crate::layout::EditorLayoutState>>,
+    multi_window: Option<Res<crate::ui::multi_window::MultiWindowManager>>,
+    playback: Option<Res<ViewportPlaybackState>>,
+    runtime_status: Option<Res<RuntimeControlStatus>>,
     time: Res<Time>,
     windows: Query<&Window, With<PrimaryWindow>>,
-    mut rows: Query<(&CommandRowButton, &mut BorderColor)>,
+    q_panel: Query<(Option<&Node>, Option<&Visibility>), With<CommandListPanelRoot>>,
+    mut rows: Query<(&CommandRowButton, Option<&Visibility>, &mut BorderColor)>,
     mut redraw: MessageWriter<RequestRedraw>,
-    mut last_tick: Local<f32>,
+    mut last_tick: Local<Option<f32>>,
 ) {
-    let focused = windows.single().is_ok_and(|w| w.focused);
+    if view_mode.as_deref() == Some(&crate::ui::start_screen::AppViewMode::Hub) {
+        return;
+    }
+    if workspace_tab
+        .as_deref()
+        .is_some_and(|tab| *tab != WorkbenchWorkspaceTab::Story)
+    {
+        return;
+    }
+    let vp_detached = multi_window
+        .as_deref()
+        .is_some_and(|mw| mw.is_detached(crate::ui::multi_window::DetachablePanel::GameViewport));
+    if layout
+        .as_deref()
+        .is_some_and(|l| !vp_detached && l.viewport_maximized)
+    {
+        return;
+    }
+    for (node, vis) in &q_panel {
+        if node.is_some_and(|n| n.display == Display::None) || vis == Some(&Visibility::Hidden) {
+            return;
+        }
+    }
+    let actively_playing = playback.as_deref().is_none_or(|p| !p.paused)
+        && !runtime_status
+            .as_deref()
+            .is_some_and(RuntimeControlStatus::is_switch_quarantined);
+    if !actively_playing {
+        let static_playing = BorderColor::all(colors::ROW_PLAYING_BORDER);
+        for (row, _, mut border) in &mut rows {
+            if row.playing && *border != static_playing {
+                *border = static_playing;
+            }
+        }
+        return;
+    }
+    let focused = windows.single().is_ok_and(|w| w.visible && w.focused);
     if !focused {
         return;
     }
     let now = time.elapsed_secs();
-    if (now - *last_tick) < (1.0 / 30.0) {
+    if last_tick.is_some_and(|prev| now >= prev && (now - prev) < (1.0 / 30.0)) {
         return;
     }
     let pulse = 0.72 + 0.28 * (now * 3.0).sin();
     let mut has_playing = false;
-    for (row, mut border) in &mut rows {
+    for (row, vis, mut border) in &mut rows {
+        if vis == Some(&Visibility::Hidden) {
+            continue;
+        }
         if row.playing {
             has_playing = true;
             let c = colors::ROW_PLAYING_BORDER.to_srgba();
@@ -538,7 +593,7 @@ pub(super) fn animate_playing_command_pulse(
         }
     }
     if has_playing {
-        *last_tick = now;
+        *last_tick = Some(now);
         redraw.write(RequestRedraw);
     }
 }

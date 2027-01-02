@@ -116,10 +116,10 @@ impl Plugin for StoryGraphPlugin {
             (
                 ensure_grid_material,
                 rebuild_graph_ui_on_change,
-                rebuild_context_menu_on_change,
                 sync_graph_selection_and_playing_styles,
                 handle_graph_shortcuts,
                 handle_graph_pan_zoom_and_node_drag,
+                rebuild_context_menu_on_change,
                 animate_graph_camera_and_nodes,
                 apply_canvas_transform_and_grid,
                 animate_playing_node_pulse,

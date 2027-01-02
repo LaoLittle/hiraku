@@ -7,13 +7,12 @@ use bevy::ui::LayoutConfig;
 use bevy::window::{RequestRedraw, SystemCursorIcon};
 use crate::icons;
 use crate::icons::Icon;
-use crate::layout::{Tooltip, WorkbenchWorkspaceTab};
+use crate::layout::Tooltip;
 use crate::model::{EditorProject, GraphGroupKind, GraphNodeKind, GraphScope, StoryGraph};
 use crate::model::graph::{
     build_folder_subgraph_cached, build_script_cfg_graph, display_script_name, nested_story_folder,
 };
 use crate::theme::colors;
-use crate::ui::multi_window::{DetachablePanel, MultiWindowManager};
 use hiraku_engine::runtime_control::RuntimeControlStatus;
 use super::{
     REROUTE_DOT_WORLD_BORDER, REROUTE_DOT_WORLD_SIZE, reroute_dot_local_scale,
@@ -22,10 +21,10 @@ use super::{
 use super::components::{
     BreadcrumbFolderButton, BreadcrumbHomeButton, ExpandIfsToggleIcon, GraphBreadcrumbBar,
     GraphGroupBadge, GraphGroupFrameView, GraphGroupLabel, GraphGroupLayer, GraphMinimapSurface,
-    GraphMinimapViewportFrame, GraphRerouteDot, GraphWireLayer, GraphWirePortalLayer,
-    GraphWirePortalPill, GraphWireView, GraphWorldLayer, MinimapMaskStrip, MinimapNodeRect,
-    PORTAL_PALETTE, PortalPillDot, PortalPillText, ShowCallWiresIcon, WireRole,
-    truncate_portal_label,
+    GraphMinimapViewportFrame, GraphRerouteDot, GraphViewport, GraphWireLayer,
+    GraphWirePortalLayer, GraphWirePortalPill, GraphWireView, GraphWorldLayer, MinimapMaskStrip,
+    MinimapNodeRect, NodeGraphPanelRoot, PORTAL_PALETTE, PortalPillDot, PortalPillText,
+    ShowCallWiresIcon, WireRole, truncate_portal_label,
 };
 use super::materials::ConnectionMaterial;
 use super::minimap::{on_minimap_frame_out, on_minimap_frame_over, on_minimap_frame_press};
@@ -34,7 +33,7 @@ use super::navigation::{
     on_reroute_dot_press, on_wire_portal_out, on_wire_portal_over, on_wire_portal_press,
 };
 use super::node_card::spawn_graph_node_card;
-use super::selection::wire_style_params;
+use super::selection::{NodeGraphVisibility, wire_style_params};
 use super::state::{GraphCanvasView, GraphSyncState};
 
 pub(super) fn active_display_graph(project: &EditorProject) -> StoryGraph {
@@ -82,15 +81,22 @@ pub(super) struct GraphLayerEntities<'w, 's> {
     pub(super) portals: Query<'w, 's, Entity, With<GraphWirePortalLayer>>,
 }
 
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(super) fn rebuild_graph_ui_on_change(
-    workspace_tab: Option<Res<WorkbenchWorkspaceTab>>,
-    multi_window: Option<Res<MultiWindowManager>>,
+    graph_vis: NodeGraphVisibility,
     project: Res<EditorProject>,
     runtime_status: Option<Res<RuntimeControlStatus>>,
     mut sync: ResMut<GraphSyncState>,
     mut view: ResMut<GraphCanvasView>,
     layers: GraphLayerEntities,
-    mut q_breadcrumbs: Query<(Entity, &mut Node), With<GraphBreadcrumbBar>>,
+    mut q_breadcrumbs: Query<
+        (Entity, &mut Node),
+        (
+            With<GraphBreadcrumbBar>,
+            Without<NodeGraphPanelRoot>,
+            Without<GraphViewport>,
+        ),
+    >,
     q_minimap: Query<Entity, With<GraphMinimapSurface>>,
     mut q_call_toggle_icon: Query<
         &mut TextColor,
@@ -104,15 +110,7 @@ pub(super) fn rebuild_graph_ui_on_change(
     mut redraw: MessageWriter<RequestRedraw>,
     mut commands: Commands,
 ) {
-    let graph_visible = workspace_tab
-        .as_deref()
-        .copied()
-        .unwrap_or(WorkbenchWorkspaceTab::Story)
-        == WorkbenchWorkspaceTab::Story
-        || multi_window
-            .as_deref()
-            .is_some_and(|mw| mw.is_detached(DetachablePanel::NodeGraph));
-    if !graph_visible {
+    if !graph_vis.is_active() {
         return;
     }
     if sync.last_graph_revision == project.graph_revision {
@@ -138,6 +136,7 @@ pub(super) fn rebuild_graph_ui_on_change(
 
     sync.last_graph_revision = project.graph_revision;
     sync.last_selected_node = project.selected_graph_node.clone();
+    sync.last_multi_selected_nodes = view.multi_selected_nodes.clone();
     sync.last_selected_cmd = project.selected_command;
     sync.last_active_tab = project.active_tab.clone();
     sync.last_runtime_script = runtime_script.clone();
@@ -388,7 +387,7 @@ pub(super) fn rebuild_graph_ui_on_change(
     let mut input_anchors: std::collections::BTreeMap<(String, Option<String>), (Entity, bool, f32)> =
         std::collections::BTreeMap::new();
     for node in &display_graph.nodes {
-        let is_selected = if in_script_scope {
+        let primary_selected = if in_script_scope {
             if explicit_sel_in_scope {
                 project.selected_graph_node.as_deref() == Some(node.id.as_str())
             } else {
@@ -397,6 +396,7 @@ pub(super) fn rebuild_graph_ui_on_change(
         } else {
             project.selected_graph_node.as_deref() == Some(node.id.as_str())
         };
+        let is_selected = primary_selected || view.multi_selected_nodes.contains(&node.id);
         let is_playing = match &node.kind {
             GraphNodeKind::Script { path } => runtime_script.as_deref() == Some(path.as_str()),
             GraphNodeKind::Folder { scripts, .. } => runtime_script
@@ -446,7 +446,8 @@ pub(super) fn rebuild_graph_ui_on_change(
             .or_default() += 1;
         let highlighted = project.selected_graph_node.as_deref().is_some_and(|sel| {
             sel == edge.source_node_id || sel == edge.target_node_id
-        });
+        }) || view.multi_selected_nodes.contains(&edge.source_node_id)
+            || view.multi_selected_nodes.contains(&edge.target_node_id);
         let (color, width, dash_count, dash_ratio) =
             wire_style_params(edge.is_call, edge.conditional, highlighted, 220.0, 1.0, 1.0);
         let mat_handle = wire_materials.add(ConnectionMaterial {
@@ -874,12 +875,12 @@ pub(super) fn rebuild_graph_ui_on_change(
         commands.entity(minimap_entity).despawn_children();
         if !display_graph.nodes.is_empty() {
             for node in &display_graph.nodes {
-                let is_selected = if in_script_scope {
+                let is_selected = (if in_script_scope {
                     selected_block_from_cmd == Some(node.id.as_str())
                         || project.selected_graph_node.as_deref() == Some(node.id.as_str())
                 } else {
                     project.selected_graph_node.as_deref() == Some(node.id.as_str())
-                };
+                }) || view.multi_selected_nodes.contains(&node.id);
                 let is_playing = match &node.kind {
                     GraphNodeKind::Script { path } => runtime_script.as_deref() == Some(path.as_str()),
                     GraphNodeKind::Folder { scripts, .. } => runtime_script

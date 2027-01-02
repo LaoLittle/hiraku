@@ -298,7 +298,7 @@ pub(super) fn apply_wire_bezier(
     vis: &mut Visibility,
     wire_computed: &ComputedNode,
     wire_tf: &UiGlobalTransform,
-    materials: &mut Assets<ConnectionMaterial>,
+    materials: &mut ResMut<Assets<ConnectionMaterial>>,
 ) {
     let p0_vp = p0_phys - vp_top_left;
     let p1_vp = p1_phys - vp_top_left;

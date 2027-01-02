@@ -6,7 +6,8 @@ use bevy::window::RequestRedraw;
 use crate::model::EditorProject;
 use crate::ui::multi_window::{DetachablePanel, PanelWindowQuery};
 use super::{MAX_ZOOM, MIN_ZOOM};
-use super::components::{GraphNodeAnim, GraphNodeCard, GraphViewport};
+use super::components::{GraphNodeAnim, GraphNodeCard, GraphViewport, NodeGraphPanelRoot};
+use super::selection::NodeGraphVisibility;
 use super::state::{ContextMenuTarget, GraphCanvasView, GraphContextMenuState, GraphSyncState};
 use crate::ui::widgets::Overlay;
 
@@ -38,6 +39,7 @@ pub(super) fn handle_graph_pan_zoom_and_node_drag(
     mut project: ResMut<EditorProject>,
     mut sync: ResMut<GraphSyncState>,
     mut menu: ResMut<GraphContextMenuState>,
+    mut redraw: MessageWriter<RequestRedraw>,
     mut q_cards: Query<(
         &GraphNodeCard,
         &mut Node,
@@ -106,6 +108,7 @@ pub(super) fn handle_graph_pan_zoom_and_node_drag(
 
         if !mouse_buttons.pressed(MouseButton::Left) {
             if let Some(drag) = view.wire_drag.take() {
+                redraw.write(RequestRedraw);
                 let world_pos = (drag.cursor_screen_logical - view.offset) / view.zoom.max(MIN_ZOOM);
                 if let Some((_, target_script)) = drag.hovered_target {
                     if target_script != drag.source_script && drag.source_line > 0 {
@@ -134,10 +137,14 @@ pub(super) fn handle_graph_pan_zoom_and_node_drag(
     }
 
     if !mouse_buttons.pressed(MouseButton::Left) && !mouse_buttons.pressed(MouseButton::Middle) {
-        view.panning = false;
-        view.dragging_node = None;
-        view.dragging_minimap = false;
-    } else if !mouse_buttons.pressed(MouseButton::Left) {
+        if view.panning || view.dragging_node.is_some() || view.dragging_minimap {
+            view.panning = false;
+            view.dragging_node = None;
+            view.dragging_minimap = false;
+        }
+    } else if !mouse_buttons.pressed(MouseButton::Left)
+        && (view.dragging_node.is_some() || view.dragging_minimap)
+    {
         view.dragging_node = None;
         view.dragging_minimap = false;
     }
@@ -259,15 +266,42 @@ pub(super) fn step_coupled_camera_damping(view: &mut GraphCanvasView, factor: f3
 
 /// Smoothly damps graph camera pan/zoom and auto-layout node card positions at 60/120fps.
 pub(super) fn animate_graph_camera_and_nodes(
+    graph_vis: NodeGraphVisibility,
     time: Res<Time>,
     mut view: ResMut<GraphCanvasView>,
     mut sync: ResMut<GraphSyncState>,
-    mut q_cards: Query<(&GraphNodeCard, &mut Node, &mut GraphNodeAnim)>,
+    mut q_cards: Query<
+        (&GraphNodeCard, &mut Node, &mut GraphNodeAnim),
+        (Without<NodeGraphPanelRoot>, Without<GraphViewport>),
+    >,
     mut redraw: MessageWriter<RequestRedraw>,
 ) {
+    let panel_active = graph_vis.is_active();
+    if !panel_active {
+        if view.offset != view.target_offset || view.zoom != view.target_zoom {
+            view.offset = view.target_offset;
+            view.zoom = view.target_zoom;
+        }
+        for (card, mut style, mut anim) in &mut q_cards {
+            if anim.current != anim.target {
+                anim.current = anim.target;
+                style.left = px(anim.current.x);
+                style.top = px(anim.current.y);
+                sync.last_rendered_positions
+                    .insert(card.node_id.clone(), anim.current);
+                sync.pending_camera_sync = sync.pending_camera_sync.max(1);
+            }
+        }
+        return;
+    }
+
     let dt = time.delta_secs().clamp(0.0, 0.05);
     let factor = 1.0 - (-16.0 * dt).exp();
-    let mut animating = step_coupled_camera_damping(&mut view, factor);
+    let mut animating = if view.offset != view.target_offset || view.zoom != view.target_zoom {
+        step_coupled_camera_damping(&mut view, factor)
+    } else {
+        false
+    };
 
     for (card, mut style, mut anim) in &mut q_cards {
         if anim.current.distance(anim.target) > 0.25 {
@@ -288,7 +322,7 @@ pub(super) fn animate_graph_camera_and_nodes(
         }
     }
 
-    if animating || view.hovered_portal_edge.is_some() || view.hovered_portal_channel.is_some() {
+    if animating {
         redraw.write(RequestRedraw);
     }
 }

@@ -234,3 +234,126 @@ choice("Next") {
         assert!(app.world().resource::<CommandContextMenuState>().open.is_none());
         assert!(app.world().resource::<OverlayStack>().entries.is_empty());
     }
+
+    #[test]
+    fn command_pulse_only_emits_redraw_when_actively_playing_and_visible() {
+        let mut app = App::new();
+        app.add_plugins(bevy::time::TimePlugin)
+            .insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+                std::time::Duration::from_millis(40),
+            ))
+            .insert_resource(WorkbenchWorkspaceTab::Story)
+            .insert_resource(ViewportPlaybackState {
+                paused: true,
+                focused: false,
+                hovered: false,
+            })
+            .add_message::<RequestRedraw>()
+            .add_systems(Update, animate_playing_command_pulse);
+
+        app.world_mut().spawn((
+            Window {
+                focused: true,
+                ..default()
+            },
+            PrimaryWindow,
+        ));
+        let row_ent = app
+            .world_mut()
+            .spawn((
+                CommandRowButton {
+                    row_position: 0,
+                    command_index: 0,
+                    selected: true,
+                    playing: true,
+                    is_invalid_await: false,
+                },
+                Visibility::Inherited,
+                BorderColor::all(colors::ROW_PLAYING_BORDER),
+            ))
+            .id();
+
+        // 1. Paused runtime (`paused: true`) with `row.playing: true` emits ZERO RequestRedraw.
+        for _ in 0..4 {
+            app.world_mut().resource_mut::<Messages<RequestRedraw>>().clear();
+            app.update();
+            assert!(
+                app.world().resource::<Messages<RequestRedraw>>().is_empty(),
+                "paused Command List must not emit idle 30 Hz RequestRedraw"
+            );
+        }
+
+        // 2. Unpaused runtime (`paused: false`) pulses at 30 Hz cadence.
+        app.world_mut().resource_mut::<ViewportPlaybackState>().paused = false;
+        app.world_mut().resource_mut::<Messages<RequestRedraw>>().clear();
+        app.update();
+        assert_eq!(
+            app.world().resource::<Messages<RequestRedraw>>().len(),
+            1,
+            "active playing command row must emit RequestRedraw on 30 Hz tick"
+        );
+
+        // Sub-33ms step (`10ms`) must be throttled.
+        app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+            std::time::Duration::from_millis(10),
+        ));
+        app.world_mut().resource_mut::<Messages<RequestRedraw>>().clear();
+        app.update();
+        assert!(
+            app.world().resource::<Messages<RequestRedraw>>().is_empty(),
+            "sub-33ms frame must not emit RequestRedraw"
+        );
+
+        // Completing the 33ms period (`+25ms = 35ms`) emits the next 30 Hz tick.
+        app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+            std::time::Duration::from_millis(25),
+        ));
+        app.world_mut().resource_mut::<Messages<RequestRedraw>>().clear();
+        app.update();
+        assert_eq!(app.world().resource::<Messages<RequestRedraw>>().len(), 1);
+
+        // 3. Switching away from Story tab stops redraws even while unpaused.
+        app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+            std::time::Duration::from_millis(40),
+        ));
+        app.insert_resource(WorkbenchWorkspaceTab::Script);
+        app.world_mut().resource_mut::<Messages<RequestRedraw>>().clear();
+        app.update();
+        assert!(app.world().resource::<Messages<RequestRedraw>>().is_empty());
+
+        // 4. Returning to Story tab and pausing snaps border back to static ROW_PLAYING_BORDER with 0 redraws.
+        app.insert_resource(WorkbenchWorkspaceTab::Story);
+        app.world_mut().resource_mut::<ViewportPlaybackState>().paused = true;
+        app.world_mut().resource_mut::<Messages<RequestRedraw>>().clear();
+        app.update();
+        assert!(app.world().resource::<Messages<RequestRedraw>>().is_empty());
+        assert_eq!(
+            *app.world().get::<BorderColor>(row_ent).unwrap(),
+            BorderColor::all(colors::ROW_PLAYING_BORDER)
+        );
+    }
+
+    #[test]
+    fn inactive_command_list_drag_does_not_bump_drag_resource_change_tick() {
+        let mut app = App::new();
+        app.add_plugins(bevy::time::TimePlugin)
+            .init_resource::<ButtonInput<MouseButton>>()
+            .init_resource::<ButtonInput<KeyCode>>()
+            .insert_resource(EditorProject::load_embedded_demo())
+            .init_resource::<CommandListSyncState>()
+            .init_resource::<CommandDragState>()
+            .add_message::<PreviewLaunchRequest>()
+            .add_message::<RequestRedraw>()
+            .add_systems(Update, drag::update_command_list_drag);
+
+        // Settle initial resource insertion tick.
+        app.update();
+
+        for step in 0..4 {
+            app.update();
+            assert!(
+                !app.world().is_resource_changed::<CommandDragState>(),
+                "inactive update_command_list_drag bumped CommandDragState change tick on idle step {step}"
+            );
+        }
+    }

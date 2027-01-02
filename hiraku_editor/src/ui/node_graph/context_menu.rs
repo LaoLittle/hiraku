@@ -17,6 +17,7 @@ use super::components::{
     GraphContextAction, GraphContextMenuOverlay, GraphContextMenuRoot, GraphViewport,
 };
 use super::rebuild::active_display_graph;
+use super::selection::NodeGraphVisibility;
 use super::state::{ContextMenuTarget, GraphCanvasView, GraphContextMenuState};
 
 /// Converts the viewport-local menu anchor into window-logical coordinates for the shared
@@ -38,6 +39,7 @@ pub(super) fn viewport_to_window_logical(
 /// its OS window through `PanelWindowQuery` from the in-viewport [`GraphContextMenuOverlay`]
 /// anchor, and blocks picking beneath it so wheel input never zooms the graph behind it.
 pub(super) fn rebuild_context_menu_on_change(
+    graph_vis: NodeGraphVisibility,
     project: Res<EditorProject>,
     mut menu: ResMut<GraphContextMenuState>,
     q_vp: Query<(&ComputedNode, &UiGlobalTransform), With<GraphViewport>>,
@@ -52,15 +54,19 @@ pub(super) fn rebuild_context_menu_on_change(
     let Ok(anchor) = q_anchor.single() else {
         return;
     };
+    let panel_active = graph_vis.is_active();
     menu.last_built_revision = menu.revision;
-    redraw.write(RequestRedraw);
+    if panel_active {
+        redraw.write(RequestRedraw);
+    }
 
     for root in &q_open {
         commands.queue(move |world: &mut World| {
             dismiss_overlay(world, root, OverlayDismissReason::Programmatic)
         });
     }
-    if !menu.open {
+    if !menu.open || !panel_active {
+        menu.open = false;
         return;
     }
 

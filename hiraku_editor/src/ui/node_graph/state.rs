@@ -125,6 +125,7 @@ impl GraphContextMenuState {
 pub(super) struct GraphSyncState {
     pub(super) last_graph_revision: u64,
     pub(super) last_selected_node: Option<String>,
+    pub(super) last_multi_selected_nodes: std::collections::BTreeSet<String>,
     pub(super) last_selected_cmd: Option<usize>,
     pub(super) last_active_tab: Option<String>,
     pub(super) last_runtime_script: Option<String>,
