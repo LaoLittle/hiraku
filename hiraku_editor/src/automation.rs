@@ -1503,10 +1503,16 @@ fn query_editor_state(world: &mut World) -> Value {
             )
         })
         .unwrap_or((0, 0, false, false, false));
-    let canvas_size = world
+    let (canvas_size, canvas_render_size, canvas_render_scale) = world
         .get_resource::<hiraku_engine::HirakuCanvas>()
-        .map(|c| [c.size.x, c.size.y])
-        .unwrap_or([0, 0]);
+        .map(|c| {
+            (
+                [c.logical_size().x, c.logical_size().y],
+                [c.render_size().x, c.render_size().y],
+                c.render_scale(),
+            )
+        })
+        .unwrap_or(([0, 0], [0, 0], 1.0));
 
     let mut out = json!({
         "ok": true,
@@ -1573,6 +1579,8 @@ fn query_editor_state(world: &mut World) -> Value {
             json!(stage_has_editable_elements),
         );
         map.insert("canvas_size".into(), json!(canvas_size));
+        map.insert("canvas_render_size".into(), json!(canvas_render_size));
+        map.insert("canvas_render_scale".into(), json!(canvas_render_scale));
     }
     out
 }
@@ -1843,6 +1851,8 @@ mod tests {
         world.insert_resource(hiraku_engine::StageInspectSnapshot {
             revision: 12,
             canvas_size: [1920, 1080],
+            stage_uv_rect: [0.0, 0.0, 1.0, 1.0],
+            camera_2d_inv_basis: [[1.0, 0.0], [0.0, 1.0]],
             elements: Vec::new(),
             camera_3d: None,
             active_modal_ui: true,

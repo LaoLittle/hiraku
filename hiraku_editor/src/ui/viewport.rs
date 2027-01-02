@@ -15,7 +15,7 @@ use bevy::{
     asset::RenderAssetUsages,
     render::{
         render_resource::TextureFormat,
-        view::screenshot::{Screenshot, ScreenshotCaptured},
+        view::screenshot::ScreenshotCaptured,
     },
 };
 use bevy::platform::time::Instant as BevyInstant;
@@ -122,6 +122,10 @@ pub struct ViewportSeekFreezeState {
     pub pending_launch: Option<PendingSeekLaunch>,
     pub capture_entity: Option<Entity>,
     pub frozen_frame: Option<Handle<Image>>,
+    /// Logical canvas dimensions captured alongside `frozen_frame` so the viewport
+    /// preserves the frozen image's own aspect ratio even if live `HirakuCanvas.size`
+    /// changes before the freeze releases.
+    pub frozen_logical_size: Option<UVec2>,
     pub awaiting_seek_finish: bool,
     pub awaiting_target_present: bool,
     pub observed_seek_active: bool,
@@ -147,6 +151,7 @@ impl Default for ViewportSeekFreezeState {
             pending_launch: None,
             capture_entity: None,
             frozen_frame: None,
+            frozen_logical_size: None,
             awaiting_seek_finish: false,
             awaiting_target_present: false,
             observed_seek_active: false,
@@ -200,6 +205,7 @@ impl ViewportSeekFreezeState {
                 }
             }
         }
+        self.frozen_logical_size = None;
         self.pending_launch = None;
         self.awaiting_seek_finish = false;
         self.awaiting_target_present = false;
@@ -291,13 +297,14 @@ impl ViewportSeekFreezeState {
 
         std::cfg_select! {
             target_arch = "wasm32" => {
+                let captured_logical_size = canvas.logical_size();
                 let capture_ent = commands
-                    .spawn(Screenshot::image(canvas.image.clone()))
+                    .spawn(canvas.screenshot())
                     .observe(
-                        |ev: On<ScreenshotCaptured>,
-                         mut freeze: ResMut<ViewportSeekFreezeState>,
-                         mut images: ResMut<Assets<Image>>,
-                         mut redraw: MessageWriter<RequestRedraw>| {
+                        move |ev: On<ScreenshotCaptured>,
+                              mut freeze: ResMut<ViewportSeekFreezeState>,
+                              mut images: ResMut<Assets<Image>>,
+                              mut redraw: MessageWriter<RequestRedraw>| {
                             if freeze.capture_entity != Some(ev.entity) {
                                 return;
                             }
@@ -311,6 +318,7 @@ impl ViewportSeekFreezeState {
                                 frozen.texture_descriptor.format = TextureFormat::Rgba8UnormSrgb;
                             }
                             freeze.frozen_frame = Some(images.add(frozen));
+                            freeze.frozen_logical_size = Some(captured_logical_size);
                             redraw.write(RequestRedraw);
                         },
                     )
@@ -326,6 +334,7 @@ impl ViewportSeekFreezeState {
             _ => {
                 // Native IPC: hold the double-buffered front slot handle directly with zero readback.
                 self.frozen_frame = Some(canvas.image.clone());
+                self.frozen_logical_size = Some(canvas.logical_size());
                 self.pending_launch = None;
                 self.awaiting_seek_finish = true;
                 control.write(command);
@@ -1179,6 +1188,7 @@ fn tick_seek_freeze_state(
 
 fn sync_canvas_image_and_aspect(
     canvas: Option<Res<HirakuCanvas>>,
+    images: Option<Res<Assets<Image>>>,
     playback: Res<ViewportPlaybackState>,
     freeze: Res<ViewportSeekFreezeState>,
     status: Option<Res<RuntimeControlStatus>>,
@@ -1202,12 +1212,20 @@ fn sync_canvas_image_and_aspect(
     let Some(canvas) = canvas else {
         return;
     };
-    let display_image = if freeze.is_frozen()
+    let (display_image, display_logical_size) = if freeze.is_frozen()
         && let Some(frozen) = freeze.frozen_frame.as_ref()
     {
-        frozen
+        let frozen_size = freeze.frozen_logical_size.unwrap_or_else(|| {
+            images
+                .as_deref()
+                .and_then(|imgs| imgs.get(frozen))
+                .map(Image::size)
+                .filter(|s| s.x > 0 && s.y > 0)
+                .unwrap_or(canvas.size)
+        });
+        (frozen, frozen_size)
     } else {
-        &canvas.image
+        (&canvas.image, canvas.size)
     };
     if image_node.image != *display_image {
         image_node.image = display_image.clone();
@@ -1231,7 +1249,8 @@ fn sync_canvas_image_and_aspect(
     if avail.x <= 16.0 || avail.y <= 16.0 {
         return;
     }
-    let aspect = (canvas.size.x.max(1) as f32) / (canvas.size.y.max(1) as f32);
+    let aspect =
+        (display_logical_size.x.max(1) as f32) / (display_logical_size.y.max(1) as f32);
     let (w, h) = if avail.x / avail.y > aspect {
         (avail.y * aspect, avail.y)
     } else {
@@ -2074,5 +2093,67 @@ mod tests {
         assert!(live.drawing_live_canvas);
         assert_eq!(live.presented_request_id, 21);
         assert_eq!(live.presented_frame_seq, 120);
+    }
+
+    #[test]
+    fn frozen_frame_uses_its_own_logical_aspect_when_live_canvas_changes() {
+        let mut app = App::new();
+        app.init_resource::<Assets<Image>>()
+            .init_resource::<ViewportPlaybackState>()
+            .init_resource::<ViewportSeekFreezeState>()
+            .add_message::<RequestRedraw>()
+            .add_systems(Update, sync_canvas_image_and_aspect);
+
+        let frozen_handle = app
+            .world_mut()
+            .resource_mut::<Assets<Image>>()
+            .add(Image::default());
+        let live_handle = app
+            .world_mut()
+            .resource_mut::<Assets<Image>>()
+            .add(Image::default());
+
+        // Frozen image was captured from a 16:9 (1280x720) frame, while live canvas has
+        // already changed to 4:3 (1280x960) before the seek unfreezes.
+        app.insert_resource(HirakuCanvas::new(live_handle.clone(), UVec2::new(1280, 960)));
+        {
+            let mut freeze = app.world_mut().resource_mut::<ViewportSeekFreezeState>();
+            freeze.frozen_frame = Some(frozen_handle.clone());
+            freeze.frozen_logical_size = Some(UVec2::new(1280, 720));
+            freeze.awaiting_target_present = true;
+        }
+
+        // Frame available area: 808x608 -> avail = 800x600 (4:3).
+        let mut frame_comp = ComputedNode::default();
+        frame_comp.size = Vec2::new(808.0, 608.0);
+        app.world_mut().spawn((GameViewportFrame, frame_comp));
+        let img_ent = app
+            .world_mut()
+            .spawn((
+                GameViewportImage,
+                ImageNode::default(),
+                Node::default(),
+                BorderColor::default(),
+            ))
+            .id();
+
+        app.update();
+        let node = app.world().get::<Node>(img_ent).unwrap();
+        let img_node = app.world().get::<ImageNode>(img_ent).unwrap();
+        assert_eq!(img_node.image, frozen_handle);
+        // 16:9 fitted inside 800x600 must be 800x450, NOT 800x600 (live 4:3 canvas)!
+        assert_eq!(node.width, px(800.0));
+        assert_eq!(node.height, px(450.0));
+
+        // Once unfrozen, live 4:3 canvas fits 800x600.
+        app.world_mut()
+            .resource_mut::<ViewportSeekFreezeState>()
+            .awaiting_target_present = false;
+        app.update();
+        let node = app.world().get::<Node>(img_ent).unwrap();
+        let img_node = app.world().get::<ImageNode>(img_ent).unwrap();
+        assert_eq!(img_node.image, live_handle);
+        assert_eq!(node.width, px(800.0));
+        assert_eq!(node.height, px(600.0));
     }
 }

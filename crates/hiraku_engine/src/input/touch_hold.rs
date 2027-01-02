@@ -34,6 +34,7 @@ pub(crate) struct TouchHold {
     pressed: HashSet<HirakuPointerId>,
     swallowed: HashSet<HirakuPointerId>,
     visual: Option<(Vec2, f32, bool)>,
+    last_geometry: Option<(UVec2, UVec2, u32)>,
 }
 
 impl TouchHold {
@@ -58,8 +59,11 @@ impl TouchHold {
 pub(crate) fn update(
     mut state: ResMut<TouchHold>,
     time: Res<Time<Real>>,
-    canvas: Option<Res<HirakuCanvas>>,
-    target: Option<Res<HirakuInputTarget>>,
+    (canvas, target, camera_views): (
+        Option<Res<HirakuCanvas>>,
+        Option<Res<HirakuInputTarget>>,
+        Option<Res<crate::render::camera::CameraState>>,
+    ),
     mut input: MessageReader<HirakuPointerInput>,
     mut actions: MessageWriter<HirakuActionInput>,
     mut picking: MessageWriter<PointerInput>,
@@ -94,6 +98,23 @@ pub(crate) fn update(
         || focus.0.is_some();
     let pressed = state.pressed.clone();
     state.swallowed.retain(|pointer| pressed.contains(pointer));
+    // Cancel any active or pending hold when canvas presentation geometry changes
+    // (aspect switch, logical resize, or render_scale change) so TouchHold never
+    // retains stale presentation UVs or renders its indicator at an obsolete position.
+    let current_geometry = canvas.as_deref().map(|c| {
+        (
+            c.logical_size(),
+            c.render_size(),
+            c.render_scale().to_bits(),
+        )
+    });
+    if state.last_geometry.is_some() && state.last_geometry != current_geometry {
+        if state.hold.is_some() || state.visual.is_some() {
+            state.cancel(&mut actions);
+            redraw.request();
+        }
+    }
+    state.last_geometry = current_geometry;
     for sample in input.read() {
         if !matches!(sample.pointer, HirakuPointerId::Touch(_)) {
             continue;
@@ -122,6 +143,18 @@ pub(crate) fn update(
                         && (!sample.uv.is_finite() || sample.uv.distance(hold.uv) > MOTION_SLOP)
                 }) {
                     state.cancel(&mut actions);
+                }
+            }
+            HirakuPointerPhase::Reproject => {
+                // Presentation geometry shifted underneath a stationary contact; cancel any
+                // pending/active hold for this finger so TouchHold never renders at a stale UV.
+                if state
+                    .hold
+                    .as_ref()
+                    .is_some_and(|hold| hold.pointer == sample.pointer)
+                {
+                    state.cancel(&mut actions);
+                    redraw.request();
                 }
             }
             HirakuPointerPhase::Release | HirakuPointerPhase::Cancel => {
@@ -177,14 +210,18 @@ pub(crate) fn update(
     if now - hold.started >= DELAY + FILL && !hold.active {
         let pointer = hold.pointer;
         let uv = hold.uv;
-        let Some(target) = RenderTarget::Image(target.0.clone().into()).normalize(None) else {
+        let Some(target) = RenderTarget::Image(bevy::camera::ImageRenderTarget {
+            handle: target.0.clone(),
+            scale_factor: canvas.render_scale(),
+        })
+        .normalize(None) else {
             return;
         };
         picking.write(PointerInput::new(
             pointer.picking_id(),
             Location {
                 target,
-                position: uv * canvas.size.as_vec2(),
+                position: crate::input::ui_picking_position(uv, &canvas, camera_views.as_deref()),
             },
             PointerAction::Cancel,
         ));
@@ -276,6 +313,7 @@ pub(crate) fn render(
     state: Res<TouchHold>,
     time: Res<Time<Real>>,
     canvas: Option<Res<HirakuCanvas>>,
+    camera_views: Option<Res<crate::render::camera::CameraState>>,
     cameras: Query<Entity, With<IsDefaultUiCamera>>,
     mut visual: ResMut<HoldVisual>,
     mut images: ResMut<Assets<Image>>,
@@ -305,7 +343,7 @@ pub(crate) fn render(
     } else {
         1.0
     };
-    let size = (canvas.size.y as f32 * 0.085).clamp(48.0, 128.0);
+    let size = (canvas.picking_logical_size().y * 0.085).clamp(48.0, 128.0);
     let transform = UiTransform {
         scale: Vec2::splat(scale),
         ..default()
@@ -335,12 +373,13 @@ pub(crate) fn render(
         visual.painted = Some((progress, active, glow));
         redraw.request();
     }
+    let pos = crate::input::ui_picking_position(uv, &canvas, camera_views.as_deref());
     let node = Node {
         position_type: PositionType::Absolute,
         width: Val::Px(size),
         height: Val::Px(size),
-        left: Val::Px(uv.x * canvas.size.x as f32 - size / 2.0),
-        top: Val::Px(uv.y * canvas.size.y as f32 - size / 2.0),
+        left: Val::Px(pos.x - size / 2.0),
+        top: Val::Px(pos.y - size / 2.0),
         ..default()
     };
     if let Some(entity) = visual.entity
@@ -382,10 +421,10 @@ mod tests {
             .init_resource::<crate::script::story::ScriptRuntimeState>()
             .init_resource::<crate::dependencies::ScriptDependencies>()
             .init_resource::<HirakuTextFocus>()
-            .insert_resource(HirakuCanvas {
-                image: Handle::default(),
-                size: UVec2::new(1920, 1080),
-            })
+            .insert_resource(HirakuCanvas::new(
+                Handle::default(),
+                UVec2::new(1920, 1080),
+            ))
             .insert_resource(HirakuInputTarget(Handle::default()))
             .add_message::<HirakuPointerInput>()
             .add_message::<HirakuActionInput>()
@@ -427,10 +466,10 @@ mod tests {
             .run_if(not(resource_exists::<crate::scene::FrontendState>)),
         );
         app.update();
-        app.insert_resource(HirakuCanvas {
-            image: Handle::default(),
-            size: UVec2::new(1920, 1080),
-        })
+        app.insert_resource(HirakuCanvas::new(
+            Handle::default(),
+            UVec2::new(1920, 1080),
+        ))
         .insert_resource(HirakuInputTarget(Handle::default()));
         sample(
             &mut app,
@@ -626,5 +665,34 @@ mod tests {
                 kind == 0
             );
         }
+    }
+
+    #[test]
+    fn canvas_geometry_change_cancels_active_and_pending_touch_hold() {
+        let mut app = app();
+        let pointer = HirakuPointerId::Touch(9);
+        sample(&mut app, pointer, HirakuPointerPhase::Press, Vec2::new(0.125, 0.5));
+        advance(&mut app, 750);
+        assert!(app.world().resource::<TouchHold>().consumed(pointer));
+        assert!(app.world().resource::<TouchHold>().visual.is_some());
+
+        // Switching presentation geometry (e.g. 16:9 -> 4:3) cancels the hold cleanly
+        // and emits FastForwardHeld(false) rather than keeping a stale UV.
+        app.world_mut()
+            .resource_mut::<Messages<HirakuActionInput>>()
+            .clear();
+        app.world_mut().resource_mut::<HirakuCanvas>().size = UVec2::new(1920, 1440);
+        app.world_mut().resource_mut::<HirakuCanvas>().render_size = UVec2::new(1920, 1440);
+        app.update();
+
+        assert!(app.world().resource::<TouchHold>().hold.is_none());
+        assert!(app.world().resource::<TouchHold>().visual.is_none());
+        let actions: Vec<HirakuAction> = app
+            .world_mut()
+            .resource_mut::<Messages<HirakuActionInput>>()
+            .drain()
+            .map(|a| a.0)
+            .collect();
+        assert_eq!(actions, vec![HirakuAction::FastForwardHeld(false)]);
     }
 }

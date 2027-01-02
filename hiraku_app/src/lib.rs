@@ -382,20 +382,23 @@ fn forward_pointer(
     target: Entity,
     hit: &bevy::picking::backend::HitData,
     phase: HirakuPointerPhase,
-    targets: &Query<&GlobalTransform, With<CanvasPresentation>>,
+    targets: &Query<(&GlobalTransform, Option<&Sprite>), With<CanvasPresentation>>,
     canvas: &Option<Res<HirakuCanvas>>,
     output: &mut shortcuts::CanvasMouse,
 ) -> bool {
     // Physical touches are forwarded from ordered window events, not hit-test observations.
     if matches!(pointer_id, PointerId::Touch(_)) { return false; }
-    let (Some(pointer), Some(canvas), Ok(transform)) = (
+    let (Some(pointer), Some(canvas), Ok((transform, sprite))) = (
         host_pointer_id(pointer_id),
         canvas.as_ref(),
         targets.get(target),
     ) else {
         return false;
     };
-    let Some(uv) = canvas_uv(hit, transform, canvas.size.as_vec2()) else {
+    let sprite_size = sprite
+        .and_then(|s| s.custom_size)
+        .unwrap_or_else(|| canvas.logical_size().as_vec2());
+    let Some(uv) = canvas_uv(hit, transform, sprite_size) else {
         return false;
     };
     output.write(HirakuPointerInput { pointer, uv, phase });
@@ -404,7 +407,7 @@ fn forward_pointer(
 
 fn forward_canvas_move(
     mut event: On<PointerMove>,
-    targets: Query<&GlobalTransform, With<CanvasPresentation>>,
+    targets: Query<(&GlobalTransform, Option<&Sprite>), With<CanvasPresentation>>,
     canvas: Option<Res<HirakuCanvas>>,
     mut output: ResMut<shortcuts::CanvasMouse>,
 ) {
@@ -423,7 +426,7 @@ fn forward_canvas_move(
 
 fn forward_canvas_press(
     mut event: On<PointerPress>,
-    targets: Query<&GlobalTransform, With<CanvasPresentation>>,
+    targets: Query<(&GlobalTransform, Option<&Sprite>), With<CanvasPresentation>>,
     canvas: Option<Res<HirakuCanvas>>,
     mut output: ResMut<shortcuts::CanvasMouse>,
 ) {
@@ -444,7 +447,7 @@ fn forward_canvas_press(
 
 fn forward_canvas_release(
     mut event: On<PointerRelease>,
-    targets: Query<&GlobalTransform, With<CanvasPresentation>>,
+    targets: Query<(&GlobalTransform, Option<&Sprite>), With<CanvasPresentation>>,
     canvas: Option<Res<HirakuCanvas>>,
     mut output: ResMut<shortcuts::CanvasMouse>,
 ) {
@@ -465,20 +468,23 @@ fn forward_canvas_release(
 
 fn forward_canvas_scroll(
     mut event: On<PointerScroll>,
-    targets: Query<&GlobalTransform, With<CanvasPresentation>>,
+    targets: Query<(&GlobalTransform, Option<&Sprite>), With<CanvasPresentation>>,
     canvas: Option<Res<HirakuCanvas>>,
     mut output: MessageWriter<HirakuScrollInput>,
     mut shortcuts: mouse_shortcuts::WheelShortcuts,
     mut commands: Commands,
 ) {
-    let (Some(pointer), Some(canvas), Ok(transform)) = (
+    let (Some(pointer), Some(canvas), Ok((transform, sprite))) = (
         host_pointer_id(event.pointer.id),
         canvas.as_ref(),
         targets.get(event.event_target()),
     ) else {
         return;
     };
-    let Some(uv) = canvas_uv(&event.hit, transform, canvas.size.as_vec2()) else {
+    let sprite_size = sprite
+        .and_then(|s| s.custom_size)
+        .unwrap_or_else(|| canvas.logical_size().as_vec2());
+    let Some(uv) = canvas_uv(&event.hit, transform, sprite_size) else {
         return;
     };
     if event.pointer.id == PointerId::Mouse && shortcuts.handle(&event, &mut commands) {
@@ -499,7 +505,7 @@ fn forward_canvas_scroll(
 
 fn forward_canvas_cancel(
     mut event: On<PointerCancel>,
-    targets: Query<&GlobalTransform, With<CanvasPresentation>>,
+    targets: Query<(&GlobalTransform, Option<&Sprite>), With<CanvasPresentation>>,
     canvas: Option<Res<HirakuCanvas>>,
     mut output: ResMut<shortcuts::CanvasMouse>,
 ) {
@@ -525,7 +531,7 @@ fn backdrop_transform(canvas_size: UVec2) -> Transform {
 fn present_hiraku_canvas(
     mut commands: Commands,
     canvas: Option<Res<HirakuCanvas>>,
-    presentation: Query<(), With<CanvasPresentation>>,
+    mut presentation: Query<&mut Sprite, With<CanvasPresentation>>,
     mut backdrops: Query<&mut Transform, With<CanvasBackdrop>>,
     mut cameras: Query<&mut Projection, With<PresentationCamera>>,
     meshes: Option<ResMut<Assets<Mesh>>>,
@@ -533,18 +539,28 @@ fn present_hiraku_canvas(
     mut redraw: Option<MessageWriter<bevy::window::RequestRedraw>>,
 ) {
     let Some(canvas) = canvas else { return };
+    let logical_size = canvas.logical_size();
     if !presentation.is_empty() {
         if canvas.is_changed() {
+            if let Ok(mut sprite) = presentation.single_mut() {
+                if sprite.image != canvas.image {
+                    sprite.image = canvas.image.clone();
+                }
+                let desired_size = Some(logical_size.as_vec2());
+                if sprite.custom_size != desired_size {
+                    sprite.custom_size = desired_size;
+                }
+            }
             if let Ok(mut lens) = cameras.single_mut()
                 && let Projection::Orthographic(ortho) = lens.as_mut()
             {
                 ortho.scaling_mode = ScalingMode::AutoMin {
-                    min_width: canvas.size.x as f32,
-                    min_height: canvas.size.y as f32,
+                    min_width: logical_size.x as f32,
+                    min_height: logical_size.y as f32,
                 };
             }
             if let Ok(mut transform) = backdrops.single_mut() {
-                *transform = backdrop_transform(canvas.size);
+                *transform = backdrop_transform(logical_size);
             }
             if let Some(redraw) = redraw.as_mut() {
                 redraw.write(bevy::window::RequestRedraw);
@@ -565,7 +581,7 @@ fn present_hiraku_canvas(
                 alpha_mode: bevy::sprite_render::AlphaMode2d::Opaque,
                 ..default()
             })),
-            backdrop_transform(canvas.size),
+            backdrop_transform(logical_size),
             bevy::camera::visibility::NoFrustumCulling,
             Pickable::IGNORE,
             layer.clone(),
@@ -575,7 +591,11 @@ fn present_hiraku_canvas(
         .spawn((
             CanvasPresentation,
             mouse_shortcuts::Captures::default(),
-            Sprite::from_image(canvas.image.clone()),
+            Sprite {
+                image: canvas.image.clone(),
+                custom_size: Some(logical_size.as_vec2()),
+                ..default()
+            },
             Pickable::default(),
             layer.clone(),
         ))
@@ -606,8 +626,8 @@ fn present_hiraku_canvas(
         },
         Projection::Orthographic(OrthographicProjection {
             scaling_mode: ScalingMode::AutoMin {
-                min_width: canvas.size.x as f32,
-                min_height: canvas.size.y as f32,
+                min_width: logical_size.x as f32,
+                min_height: logical_size.y as f32,
             },
             ..OrthographicProjection::default_2d()
         }),
@@ -767,10 +787,10 @@ mod tests {
     #[test]
     fn picking_does_not_duplicate_raw_window_touches() {
         let mut app = App::new();
-        app.insert_resource(HirakuCanvas {
-            image: Handle::default(),
-            size: UVec2::new(800, 600),
-        })
+        app.insert_resource(HirakuCanvas::new(
+            Handle::default(),
+            UVec2::new(800, 600),
+        ))
         .init_resource::<shortcuts::CanvasMouse>();
         let surface = app
             .world_mut()
@@ -811,10 +831,10 @@ mod tests {
     #[test]
     fn canvas_scroll_observer_forwards_physical_input_but_not_virtual_input() {
         let mut app = App::new();
-        app.insert_resource(HirakuCanvas {
-            image: Handle::default(),
-            size: UVec2::new(800, 600),
-        })
+        app.insert_resource(HirakuCanvas::new(
+            Handle::default(),
+            UVec2::new(800, 600),
+        ))
         .add_message::<HirakuScrollInput>();
         let surface = app
             .world_mut()
@@ -870,10 +890,10 @@ mod tests {
         let mut app = App::new();
         app.init_resource::<Assets<Mesh>>()
             .init_resource::<Assets<ColorMaterial>>()
-            .insert_resource(HirakuCanvas {
-                image: Handle::default(),
-                size: UVec2::new(1920, 1080),
-            })
+            .insert_resource(HirakuCanvas::new(
+                Handle::default(),
+                UVec2::new(1920, 1080),
+            ))
             .add_systems(Update, present_hiraku_canvas);
 
         app.update();
@@ -933,10 +953,10 @@ mod tests {
                     bevy::render::render_resource::TextureFormat::Rgba8Unorm,
                     Some(bevy::render::render_resource::TextureFormat::Rgba8UnormSrgb),
                 ));
-            app.insert_resource(HirakuCanvas {
-                image: canvas_image.clone(),
-                size: UVec2::new(1280, 720),
-            });
+            app.insert_resource(HirakuCanvas::new(
+                canvas_image.clone(),
+                UVec2::new(1280, 720),
+            ));
 
             app.update();
 
@@ -1032,10 +1052,10 @@ mod tests {
             .init_resource::<shortcuts::CanvasMouse>()
             .init_resource::<hiraku_engine::input::shortcut::ClickModifiers>()
             .insert_resource(launcher::AppStage::Launcher)
-            .insert_resource(HirakuCanvas {
-                image: Handle::default(),
-                size: UVec2::new(1280, 720),
-            })
+            .insert_resource(HirakuCanvas::new(
+                Handle::default(),
+                UVec2::new(1280, 720),
+            ))
             .add_systems(Update, present_hiraku_canvas.run_if(launcher::in_game));
 
         app.update();
@@ -1159,5 +1179,64 @@ mod tests {
                 )
             );
         }
+    }
+
+    #[test]
+    fn presentation_sprite_uses_logical_custom_size_independent_of_render_scale() {
+        let mut app = App::new();
+        app.init_resource::<Assets<Mesh>>()
+            .init_resource::<Assets<ColorMaterial>>()
+            .insert_resource(HirakuCanvas::with_render_scale(
+                Handle::default(),
+                UVec2::new(1280, 720),
+                2.0,
+            ))
+            .add_systems(Update, present_hiraku_canvas);
+
+        app.update();
+
+        let sprite = app
+            .world_mut()
+            .query_filtered::<&Sprite, With<CanvasPresentation>>()
+            .single(app.world())
+            .expect("canvas presentation sprite");
+        assert_eq!(
+            sprite.custom_size,
+            Some(Vec2::new(1280.0, 720.0)),
+            "presentation sprite must use logical_size even when physical render_size is 2560x1440"
+        );
+
+        let Projection::Orthographic(ortho) = app
+            .world_mut()
+            .query_filtered::<&Projection, With<PresentationCamera>>()
+            .single(app.world())
+            .expect("presentation camera")
+        else {
+            panic!("expected orthographic projection");
+        };
+        assert!(
+            matches!(
+                ortho.scaling_mode,
+                ScalingMode::AutoMin { min_width, min_height }
+                    if (min_width - 1280.0).abs() < 1e-6 && (min_height - 720.0).abs() < 1e-6
+            ),
+            "unexpected scaling_mode: {:?}",
+            ortho.scaling_mode
+        );
+
+        // Switching to 4:3 (1280x960) at 0.5x (640x480) updates sprite custom_size & camera to logical 1280x960.
+        *app.world_mut().resource_mut::<HirakuCanvas>() = HirakuCanvas::with_render_scale(
+            Handle::default(),
+            UVec2::new(1280, 960),
+            0.5,
+        );
+        app.update();
+
+        let sprite = app
+            .world_mut()
+            .query_filtered::<&Sprite, With<CanvasPresentation>>()
+            .single(app.world())
+            .expect("canvas presentation sprite");
+        assert_eq!(sprite.custom_size, Some(Vec2::new(1280.0, 960.0)));
     }
 }

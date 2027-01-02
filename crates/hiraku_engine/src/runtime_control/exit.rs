@@ -132,8 +132,8 @@ fn complete_exit(
             Ok(Some(save)) => {
                 state.suspend = Some(save);
                 if let Some(canvas) = canvas {
-                    use bevy::render::view::screenshot::{Screenshot, ScreenshotCaptured};
-                    let entity = commands.spawn(Screenshot::image(canvas.image.clone())).observe(
+                    use bevy::render::view::screenshot::ScreenshotCaptured;
+                    let entity = commands.spawn(canvas.screenshot()).observe(
                         |event: On<ScreenshotCaptured>, mut drain: ResMut<ExitDrain>| {
                             if drain.screenshot == Some(event.entity) {
                                 drain.screenshot = None;

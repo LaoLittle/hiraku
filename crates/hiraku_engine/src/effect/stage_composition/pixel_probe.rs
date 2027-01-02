@@ -172,6 +172,190 @@ fn stage_composition_gpu_pixels() {
 /// Generic headless Metal GPU frame-by-frame probe driven by environment variables:
 /// - `HIRAKU_PROBE_PROJECT`: project directory
 /// - `HIRAKU_PROBE_SCRIPT`: relative script path to seek into
+#[derive(Resource, Default)]
+struct ProbeFrame {
+    active_generation: u64,
+    generation: u64,
+    size: UVec2,
+    rgba: Vec<u8>,
+}
+
+/// Metadata captured when a GPU readback entity is issued so asynchronous completion
+/// callbacks always unpack against the issued dimensions and reject stale generations.
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
+struct ReadbackMeta {
+    generation: u64,
+    size: UVec2,
+}
+
+fn apply_probe_readback(frame: &mut ProbeFrame, meta: ReadbackMeta, raw_data: &[u8]) -> bool {
+    if meta.generation == 0
+        || meta.generation != frame.active_generation
+        || meta.size.x == 0
+        || meta.size.y == 0
+        || raw_data.is_empty()
+    {
+        return false;
+    }
+    let Some(rgba) = unpack_readback_rgba8(raw_data, meta.size) else {
+        return false;
+    };
+    frame.generation = meta.generation;
+    frame.size = meta.size;
+    frame.rgba = rgba;
+    true
+}
+
+fn analyze_probe_frame(bytes: &[u8], size: UVec2) -> Option<(f32, f32, [u8; 3])> {
+    let w = usize::try_from(size.x).ok()?;
+    let h = usize::try_from(size.y).ok()?;
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let expected_len = w.checked_mul(h)?.checked_mul(4)?;
+    if bytes.len() < expected_len {
+        return None;
+    }
+    // Sample every 16th pixel for fast exact stats.
+    let mut sum = 0.0f64;
+    let mut dark = 0usize;
+    let mut count = 0usize;
+    for chunk in bytes[..expected_len].chunks_exact(4).step_by(16) {
+        let luma = (chunk[0] as f64 + chunk[1] as f64 + chunk[2] as f64) / (3.0 * 255.0);
+        sum += luma;
+        if chunk[0] < 8 && chunk[1] < 8 && chunk[2] < 8 {
+            dark += 1;
+        }
+        count += 1;
+    }
+    let cx = w / 2;
+    let cy = h / 2;
+    let ci = (cy * w + cx) * 4;
+    let center = bytes.get(ci..ci + 3)?;
+    Some((
+        (sum / count.max(1) as f64) as f32,
+        dark as f32 / count.max(1) as f32,
+        [center[0], center[1], center[2]],
+    ))
+}
+
+/// Unpacks an RGBA8 GPU readback buffer into tightly packed `size.x * size.y * 4` bytes,
+/// stripping wgpu's 256-byte row-stride padding when present. Returns `None` if `raw.len()`
+/// matches neither tightly packed nor 256-byte padded layout for `size`.
+fn unpack_readback_rgba8(raw: &[u8], size: UVec2) -> Option<Vec<u8>> {
+    let w = size.x as usize;
+    let h = size.y as usize;
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let row_bytes = w.checked_mul(4)?;
+    let tight_len = row_bytes.checked_mul(h)?;
+    if raw.len() == tight_len {
+        return Some(raw.to_vec());
+    }
+    let padded_row = row_bytes.div_ceil(256).checked_mul(256)?;
+    let padded_len = padded_row.checked_mul(h)?;
+    if raw.len() != padded_len {
+        return None;
+    }
+    let mut out = Vec::with_capacity(tight_len);
+    for row in 0..h {
+        let start = row * padded_row;
+        out.extend_from_slice(&raw[start..start + row_bytes]);
+    }
+    Some(out)
+}
+
+#[test]
+fn unpack_readback_rgba8_strips_256_byte_row_padding() {
+    // 641 * 4 = 2564 useful bytes -> padded to 2816 bytes per row (252 bytes padding).
+    let size = UVec2::new(641, 3);
+    let row_bytes: usize = 641 * 4;
+    let padded_row = row_bytes.div_ceil(256) * 256;
+    assert_eq!(padded_row, 2816);
+    let mut raw = vec![0xEEu8; padded_row * 3];
+    for y in 0..3 {
+        for x in 0..641 {
+            let off = y * padded_row + x * 4;
+            raw[off] = (x & 0xFF) as u8;
+            raw[off + 1] = ((x >> 8) & 0xFF) as u8;
+            raw[off + 2] = y as u8;
+            raw[off + 3] = 255;
+        }
+    }
+    let unpacked = unpack_readback_rgba8(&raw, size).expect("valid padded readback");
+    assert_eq!(unpacked.len(), row_bytes * 3);
+    // Verify center pixel of row 1 is unaffected by row padding.
+    let ci = (1 * 641 + 320) * 4;
+    assert_eq!(&unpacked[ci..ci + 4], &[(320 & 0xFF) as u8, 1, 1, 255]);
+    // Wrong dimensions must be rejected instead of mis-indexing rows.
+    assert!(unpack_readback_rgba8(&raw, UVec2::new(640, 3)).is_none());
+}
+
+#[test]
+fn probe_readback_rejects_stale_generations_uses_issued_dimensions_and_guards_empty_frames() {
+    // Empty initial frame and truncated frames must never panic on center pixel indexing.
+    assert!(analyze_probe_frame(&[], UVec2::ZERO).is_none());
+    assert!(analyze_probe_frame(&[], UVec2::new(64, 32)).is_none());
+    assert!(analyze_probe_frame(&[255; 12], UVec2::new(2, 2)).is_none());
+
+    let mut frame = ProbeFrame {
+        active_generation: 2,
+        ..default()
+    };
+    let gen1_size = UVec2::new(4, 2);
+    let gen1_data = vec![0xAA; (gen1_size.x * gen1_size.y * 4) as usize];
+    let gen2_size = UVec2::new(2, 2);
+    let gen2_data = vec![0x40; (gen2_size.x * gen2_size.y * 4) as usize];
+
+    // Stale generation 1 callback arriving after active_generation moved to 2 must be discarded.
+    assert!(!apply_probe_readback(
+        &mut frame,
+        ReadbackMeta {
+            generation: 1,
+            size: gen1_size,
+        },
+        &gen1_data,
+    ));
+    assert_eq!(frame.generation, 0);
+    assert!(frame.rgba.is_empty());
+
+    // Empty or wrong-sized payload for active generation must be discarded.
+    assert!(!apply_probe_readback(
+        &mut frame,
+        ReadbackMeta {
+            generation: 2,
+            size: gen2_size,
+        },
+        &[],
+    ));
+    assert!(!apply_probe_readback(
+        &mut frame,
+        ReadbackMeta {
+            generation: 2,
+            size: gen2_size,
+        },
+        &gen1_data,
+    ));
+
+    // Matching generation + issued dimensions unpacks cleanly and analyzes safely.
+    assert!(apply_probe_readback(
+        &mut frame,
+        ReadbackMeta {
+            generation: 2,
+            size: gen2_size,
+        },
+        &gen2_data,
+    ));
+    assert_eq!(frame.generation, 2);
+    assert_eq!(frame.size, gen2_size);
+    let (luma, dark_frac, center) =
+        analyze_probe_frame(&frame.rgba, frame.size).expect("valid populated frame");
+    assert!(luma > 0.2);
+    assert_eq!(dark_frac, 0.0);
+    assert_eq!(center, [0x40, 0x40, 0x40]);
+}
+
 /// - `HIRAKU_PROBE_LINE`: 1-based line number to seek to
 /// - `HIRAKU_PROBE_CLICK_UV`: optional `"x,y"` normalized UV to click when a modal opens
 /// - `HIRAKU_PROBE_DUMP_DIR`: optional directory to save anomalous/key frames as PNG
@@ -231,7 +415,7 @@ fn project_transition_frame_probe() {
             .disable::<bevy::render::pipelined_rendering::PipelinedRenderingPlugin>(),
     )
     .add_plugins(HirakuPluginGroup)
-    .init_resource::<Frame>();
+    .init_resource::<ProbeFrame>();
 
     while app.plugins_state() == PluginsState::Adding {
         bevy::tasks::tick_global_task_pools_on_main_thread();
@@ -251,16 +435,47 @@ fn project_transition_frame_probe() {
     }
 
     // Attach GPU readback to HirakuCanvas image (ensure COPY_SRC)
-    let canvas_image = app.world().resource::<HirakuCanvas>().image.clone();
-    let canvas_size = app.world().resource::<HirakuCanvas>().size;
-    if let Some(mut img) = app.world_mut().resource_mut::<Assets<Image>>().get_mut(&canvas_image) {
-        img.texture_descriptor.usage |= TextureUsages::COPY_SRC;
-    }
-    app.world_mut().spawn(Readback::texture(canvas_image)).observe(
-        |e: On<ReadbackComplete>, mut frame: ResMut<Frame>| {
-            frame.0.clone_from(&e.data);
-        },
-    );
+    let mut readback_generation: u64 = 1;
+    let attach_readback = |app: &mut App, generation: u64| -> (Entity, UVec2) {
+        let canvas_image = app.world().resource::<HirakuCanvas>().image.clone();
+        let canvas_size = app.world().resource::<HirakuCanvas>().render_size();
+        if let Some(mut img) = app
+            .world_mut()
+            .resource_mut::<Assets<Image>>()
+            .get_mut(&canvas_image)
+        {
+            img.texture_descriptor.usage |= TextureUsages::COPY_SRC;
+        }
+        {
+            let mut probe = app.world_mut().resource_mut::<ProbeFrame>();
+            probe.active_generation = generation;
+            probe.generation = 0;
+            probe.size = UVec2::ZERO;
+            probe.rgba.clear();
+        }
+        let ent = app
+            .world_mut()
+            .spawn((
+                Readback::texture(canvas_image),
+                ReadbackMeta {
+                    generation,
+                    size: canvas_size,
+                },
+            ))
+            .observe(
+                |e: On<ReadbackComplete>,
+                 metas: Query<&ReadbackMeta>,
+                 mut frame: ResMut<ProbeFrame>| {
+                    let Ok(&meta) = metas.get(e.entity) else {
+                        return;
+                    };
+                    apply_probe_readback(&mut frame, meta, &e.data);
+                },
+            )
+            .id();
+        (ent, canvas_size)
+    };
+    let (mut readback_entity, mut canvas_size) = attach_readback(&mut app, readback_generation);
 
     // Wait until startup.hks has booted and registered UI roles before seeking
     for _ in 0..300 {
@@ -308,29 +523,6 @@ fn project_transition_frame_probe() {
         app.update();
         std::thread::sleep(Duration::from_millis(16));
     }
-
-    let analyze_frame = |bytes: &[u8], w: u32, h: u32| -> (f32, f32, [u8; 3]) {
-        if bytes.len() < (w * h * 4) as usize {
-            return (0.0, 1.0, [0, 0, 0]);
-        }
-        // Sample every 16th pixel for fast exact stats
-        let mut sum = 0.0f64;
-        let mut dark = 0usize;
-        let mut count = 0usize;
-        for chunk in bytes.chunks_exact(4).step_by(16) {
-            let luma = (chunk[0] as f64 + chunk[1] as f64 + chunk[2] as f64) / (3.0 * 255.0);
-            sum += luma;
-            if chunk[0] < 8 && chunk[1] < 8 && chunk[2] < 8 {
-                dark += 1;
-            }
-            count += 1;
-        }
-        let cx = (w / 2) as usize;
-        let cy = (h / 2) as usize;
-        let ci = (cy * w as usize + cx) * 4;
-        let center = [bytes[ci], bytes[ci + 1], bytes[ci + 2]];
-        ((sum / count.max(1) as f64) as f32, dark as f32 / count.max(1) as f32, center)
-    };
 
     let mut black_frames = Vec::new();
     let mut seen_initial_scene = false;
@@ -387,9 +579,25 @@ fn project_transition_frame_probe() {
         app.update();
         std::thread::sleep(Duration::from_millis(16));
 
+        let live_render_size = app.world().resource::<HirakuCanvas>().render_size();
+        if live_render_size != canvas_size {
+            app.world_mut().entity_mut(readback_entity).despawn();
+            readback_generation += 1;
+            let (ent, sz) = attach_readback(&mut app, readback_generation);
+            readback_entity = ent;
+            canvas_size = sz;
+        }
+
         let world = app.world();
-        let bytes = world.resource::<Frame>().0.clone();
-        let (mean_luma, dark_frac, center_rgb) = analyze_frame(&bytes, canvas_size.x, canvas_size.y);
+        let probe_frame = world.resource::<ProbeFrame>();
+        if probe_frame.generation != readback_generation {
+            continue;
+        }
+        let bytes = probe_frame.rgba.clone();
+        let frame_size = probe_frame.size;
+        let Some((mean_luma, dark_frac, center_rgb)) = analyze_probe_frame(&bytes, frame_size) else {
+            continue;
+        };
         let status = world.resource::<RuntimeControlStatus>();
         let script = status.current_script.clone().unwrap_or_default();
         let line = status.current_line.unwrap_or(0);
@@ -445,8 +653,8 @@ fn project_transition_frame_probe() {
         if anomaly_black {
             black_frames.push((step, script.clone(), line, comp_name, gpu_status, loading_roots.len(), nav_prep, deps_loading));
             if let Some(dir) = &dump_dir {
-                if bytes.len() == (canvas_size.x * canvas_size.y * 4) as usize {
-                    let img = image::RgbaImage::from_raw(canvas_size.x, canvas_size.y, bytes).unwrap();
+                if bytes.len() == (frame_size.x * frame_size.y * 4) as usize {
+                    let img = image::RgbaImage::from_raw(frame_size.x, frame_size.y, bytes).unwrap();
                     let _ = img.save(dir.join(format!("black_{step:03}.png")));
                 }
             }
@@ -457,9 +665,14 @@ fn project_transition_frame_probe() {
             post_choice_frames += 1;
             if post_choice_frames >= 35 {
                 if let Some(dir) = &dump_dir {
-                    let bytes = app.world().resource::<Frame>().0.clone();
-                    if bytes.len() == (canvas_size.x * canvas_size.y * 4) as usize {
-                        let img = image::RgbaImage::from_raw(canvas_size.x, canvas_size.y, bytes).unwrap();
+                    let probe = app.world().resource::<ProbeFrame>();
+                    if probe.rgba.len() == (probe.size.x * probe.size.y * 4) as usize {
+                        let img = image::RgbaImage::from_raw(
+                            probe.size.x,
+                            probe.size.y,
+                            probe.rgba.clone(),
+                        )
+                        .unwrap();
                         let _ = img.save(dir.join("post_choice_final.png"));
                     }
                 }

@@ -419,14 +419,200 @@ pub enum RuntimeAssetMode {
     Directory,
 }
 
-/// Fixed-resolution image produced by Hiraku's scene and UI camera.
+/// Fixed-resolution logical canvas and physical offscreen render target produced by
+/// Hiraku's scene and UI camera.
 ///
-/// Host games present this image in their own window camera, which keeps the engine independent
+/// Host games present `image` in their own window camera, which keeps the engine independent
 /// from window sizing and platform-specific letterboxing.
+///
+/// - `size` ([`Self::logical_size`]) is the authored design resolution in logical canvas units
+///   (e.g. `1280×720`, or extended `1280×960` when 4:3 mode is active). It drives camera
+///   orthographic `viewport_height`, UI layout coordinates (`px`/`vw`/`vh`), story host
+///   `canvasSize`, and logical pointer coordinates.
+/// - `render_size` ([`Self::render_size`]) is the physical pixel extent of `image`, computed
+///   from `logical_size` × `render_scale` and clamped to GPU texture dimension limits.
+/// - `render_scale` ([`Self::render_scale`]) is the effective physical-to-logical scale factor
+///   bound to Bevy's [`bevy::camera::ImageRenderTarget::scale_factor`].
 #[derive(Clone, Debug, Resource)]
 pub struct HirakuCanvas {
     pub image: Handle<Image>,
+    /// Authored logical design canvas size (logical design units).
     pub size: UVec2,
+    /// Physical offscreen render target dimensions in pixels.
+    pub render_size: UVec2,
+    /// Effective physical-to-logical render scale factor.
+    pub render_scale: f32,
+}
+
+impl HirakuCanvas {
+    /// Minimum supported internal render scale factor.
+    pub const MIN_RENDER_SCALE: f32 = 0.25;
+    /// Maximum supported internal render scale factor.
+    pub const MAX_RENDER_SCALE: f32 = 4.0;
+    /// Conservative upper bound on offscreen render target dimensions (pixels per axis).
+    pub const MAX_RENDER_DIMENSION: u32 = 8192;
+
+    /// Computes physical `(render_size, effective_scale)` for a logical design size and
+    /// requested render scale, clamping invalid or excessive values safely.
+    pub fn resolve_render_resolution(logical_size: UVec2, requested_scale: f32) -> (UVec2, f32) {
+        Self::resolve_render_resolution_with_limit(
+            logical_size,
+            requested_scale,
+            Self::MAX_RENDER_DIMENSION,
+        )
+    }
+
+    /// Same as [`Self::resolve_render_resolution`], using an explicit per-axis GPU pixel limit.
+    ///
+    /// Anchors integer rounding on the shorter axis (which has the largest relative quantization
+    /// step) and resolves `(render_size, effective_scale)` as a single consistent candidate so
+    /// `render_size / effective_scale` stays tightly aligned with `logical_size` on both axes
+    /// without aspect warp (e.g. `8192×3 @ 0.5×` resolves to `5461×2 @ 2/3×`, and GPU-limited
+    /// `32768×7` with `max_dimension = 8192` resolves to `4681×1 @ 1/7×` rather than clamping
+    /// `effective_scale` independently to `0.25×` and warping picking height from `7` to `4`).
+    pub fn resolve_render_resolution_with_limit(
+        logical_size: UVec2,
+        requested_scale: f32,
+        max_dimension: u32,
+    ) -> (UVec2, f32) {
+        let logical = logical_size.max(UVec2::ONE);
+        let limit = max_dimension.clamp(1, Self::MAX_RENDER_DIMENSION);
+        let clamped_scale = if requested_scale.is_finite() && requested_scale > 0.0 {
+            requested_scale.clamp(Self::MIN_RENDER_SCALE, Self::MAX_RENDER_SCALE)
+        } else {
+            1.0
+        };
+        let short_logical = logical.min_element() as f32;
+        let long_logical = logical.max_element() as f32;
+        let max_scale_for_gpu = (limit as f32) / long_logical;
+        let target_scale = clamped_scale.min(max_scale_for_gpu);
+        let raw_short = short_logical * target_scale;
+
+        let candidate = |short_px_f: f32| -> Option<(u32, u32, f32)> {
+            let short_px = short_px_f.clamp(1.0, limit as f32);
+            let scale = short_px / short_logical;
+            if !scale.is_finite() || scale <= 0.0 || scale > Self::MAX_RENDER_SCALE {
+                return None;
+            }
+            let long_px = (long_logical * scale).round();
+            if long_px < 1.0 || long_px > limit as f32 {
+                return None;
+            }
+            Some((short_px as u32, long_px as u32, scale))
+        };
+
+        // Tier 1: consistent candidate honoring `[MIN_RENDER_SCALE, MAX_RENDER_SCALE]` and GPU limit.
+        let preferred = [raw_short.round(), raw_short.ceil(), raw_short.floor()]
+            .into_iter()
+            .filter_map(candidate)
+            .find(|&(_, _, scale)| scale >= Self::MIN_RENDER_SCALE);
+
+        // Tier 2: when GPU `max_dimension` forces a scale below `MIN_RENDER_SCALE`, still pick a
+        // consistent `(short_px, long_px, scale)` tuple instead of snapping `scale` independently.
+        let gpu_fallback = preferred.or_else(|| {
+            [
+                raw_short.round(),
+                raw_short.floor(),
+                (raw_short.floor() - 1.0).max(1.0),
+                raw_short.ceil(),
+            ]
+            .into_iter()
+            .find_map(candidate)
+        });
+
+        // Tier 3: extreme aspect ratios (`long_logical / short_logical > limit`) where even a
+        // 1px short axis exceeds `limit` on the long axis; clamp to `(1, limit)` and anchor
+        // `effective_scale` to the long axis.
+        let (short_px, long_px, effective_scale) =
+            gpu_fallback.unwrap_or((1, limit, max_scale_for_gpu));
+
+        let render_size = if logical.x <= logical.y {
+            UVec2::new(short_px, long_px)
+        } else {
+            UVec2::new(long_px, short_px)
+        };
+        (render_size, effective_scale)
+    }
+
+    /// Constructs a `HirakuCanvas` at `1.0x` render scale (`render_size == logical_size`).
+    pub fn new(image: Handle<Image>, logical_size: UVec2) -> Self {
+        let logical = logical_size.max(UVec2::ONE);
+        Self {
+            image,
+            size: logical,
+            render_size: logical,
+            render_scale: 1.0,
+        }
+    }
+
+    /// Constructs a `HirakuCanvas` with the requested render scale (clamped to valid limits).
+    pub fn with_render_scale(
+        image: Handle<Image>,
+        logical_size: UVec2,
+        requested_scale: f32,
+    ) -> Self {
+        let logical = logical_size.max(UVec2::ONE);
+        let (render_size, render_scale) =
+            Self::resolve_render_resolution(logical, requested_scale);
+        Self {
+            image,
+            size: logical,
+            render_size,
+            render_scale,
+        }
+    }
+
+    /// Authored logical design size (in logical canvas units).
+    #[inline]
+    pub fn logical_size(&self) -> UVec2 {
+        self.size
+    }
+
+    /// Physical offscreen render target extent (in GPU texture pixels).
+    #[inline]
+    pub fn render_size(&self) -> UVec2 {
+        self.render_size
+    }
+
+    /// Effective physical-to-logical render scale factor.
+    #[inline]
+    pub fn render_scale(&self) -> f32 {
+        self.render_scale
+    }
+
+    /// Builds the Bevy [`bevy::camera::ImageRenderTarget`] matching this canvas's image and scale.
+    #[inline]
+    pub fn image_render_target(&self) -> bevy::camera::ImageRenderTarget {
+        bevy::camera::ImageRenderTarget {
+            handle: self.image.clone(),
+            scale_factor: self.render_scale,
+        }
+    }
+
+    /// Builds a Bevy [`bevy::render::view::screenshot::Screenshot`] targeting this canvas's exact
+    /// [`bevy::camera::ImageRenderTarget`] (including `scale_factor`) so screenshots match the
+    /// active camera's normalized render-target key at any render scale.
+    #[inline]
+    pub fn screenshot(&self) -> bevy::render::view::screenshot::Screenshot {
+        bevy::render::view::screenshot::Screenshot(bevy::camera::RenderTarget::Image(
+            self.image_render_target(),
+        ))
+    }
+
+    /// Logical viewport size as seen by Bevy's UI picking backend (`render_size / render_scale`).
+    ///
+    /// Equal to `logical_size()` whenever `logical_size * render_scale` is integer, and keeps
+    /// `uv * picking_logical_size() * render_scale <= render_size` for fractional scales so
+    /// boundary samples are never clipped by `Camera::physical_viewport_rect()`.
+    #[inline]
+    pub(crate) fn picking_logical_size(&self) -> Vec2 {
+        let scale = if self.render_scale.is_finite() && self.render_scale > 0.0 {
+            self.render_scale
+        } else {
+            1.0
+        };
+        self.render_size.max(UVec2::ONE).as_vec2() / scale
+    }
 }
 
 #[derive(Clone, Debug, Resource)]
@@ -614,9 +800,11 @@ impl Plugin for HirakuPlugin {
             .add_systems(First, input::touch_hold::update
                 .run_if(runtime_initialized)
                 .after(bevy::time::TimeSystems)
+                .after(display::DisplayAspectSync)
                 .after(input::HirakuHostInput)
                 .before(input::bridge_virtual_pointers))
             .add_systems(First, input::bridge_virtual_pointers
+                .after(display::DisplayAspectSync)
                 .after(input::HirakuHostInput)
                 .before(bevy::picking::PickingSystems::Input))
             .add_systems(First, storage::poll_runtime_storage)
@@ -1505,6 +1693,90 @@ mod tests {
         assert_eq!(config.asset_root, "example-assets");
         assert_eq!(config.settings_path, "settings.hson");
         assert_eq!(config.default_startup_script, "startup.hks");
+    }
+
+    #[test]
+    fn gpu_limit_fallback_keeps_consistent_dimensions_and_picking_logical_size() {
+        // R8: For logical 32768x7 with max_dim = 8192, short_px = 2 overflows 8192 on the long
+        // axis, so short_px must fall back to 1 with effective_scale = 1/7 (below MIN_RENDER_SCALE)
+        // and long_px = round(32768 / 7) = 4681 — keeping picking_logical_size consistent with
+        // (32768, 7) instead of restoring effective_scale = 0.25 and warping height to 4.
+        for requested_scale in [0.25_f32, 0.5, 1.0, 2.0] {
+            let logical = UVec2::new(32768, 7);
+            let (render_size, effective_scale) =
+                HirakuCanvas::resolve_render_resolution_with_limit(logical, requested_scale, 8192);
+            assert_eq!(render_size, UVec2::new(4681, 1));
+            assert!((effective_scale - (1.0 / 7.0)).abs() < 1e-6);
+            assert!(effective_scale < HirakuCanvas::MIN_RENDER_SCALE);
+
+            let canvas = HirakuCanvas {
+                image: Handle::default(),
+                size: logical,
+                render_size,
+                render_scale: effective_scale,
+            };
+            let picking = canvas.picking_logical_size();
+            assert!(
+                (picking.y - 7.0).abs() < 1e-4,
+                "picking logical height must stay 7.0 (not 4.0), got {}",
+                picking.y
+            );
+            assert!(
+                (picking.x - 32768.0).abs() <= 4.0,
+                "picking logical width must stay aligned with 32768, got {}",
+                picking.x
+            );
+            let expected_aspect = logical.x as f32 / logical.y as f32;
+            let actual_aspect = render_size.x as f32 / render_size.y as f32;
+            assert!(
+                ((actual_aspect - expected_aspect) / expected_aspect).abs() < 1e-3,
+                "aspect ratio must remain non-distorted: expected {expected_aspect}, got {actual_aspect}"
+            );
+        }
+
+        // Portrait transpose (7x32768) behaves identically.
+        let (portrait_size, portrait_scale) = HirakuCanvas::resolve_render_resolution_with_limit(
+            UVec2::new(7, 32768),
+            1.0,
+            8192,
+        );
+        assert_eq!(portrait_size, UVec2::new(1, 4681));
+        assert!((portrait_scale - (1.0 / 7.0)).abs() < 1e-6);
+
+        // Another GPU-limited edge case: 16384x5 @ 0.5x with max_dim = 8192 -> (6554, 2) @ 0.4x
+        // (picking height = 5.0, not 4.0).
+        let (size_5, scale_5) = HirakuCanvas::resolve_render_resolution_with_limit(
+            UVec2::new(16384, 5),
+            0.5,
+            8192,
+        );
+        assert_eq!(size_5, UVec2::new(6554, 2));
+        assert!((scale_5 - 0.4).abs() < 1e-6);
+        let canvas_5 = HirakuCanvas {
+            image: Handle::default(),
+            size: UVec2::new(16384, 5),
+            render_size: size_5,
+            render_scale: scale_5,
+        };
+        assert!((canvas_5.picking_logical_size().y - 5.0).abs() < 1e-4);
+
+        // Non-GPU-limited fractional case: 8192x3 @ 0.5x -> (5461, 2) @ 2/3x.
+        let (size_3, scale_3) = HirakuCanvas::resolve_render_resolution_with_limit(
+            UVec2::new(8192, 3),
+            0.5,
+            8192,
+        );
+        assert_eq!(size_3, UVec2::new(5461, 2));
+        assert!((scale_3 - (2.0 / 3.0)).abs() < 1e-6);
+
+        // Extreme aspect ratio (> limit:1) stays clamped safely without panicking.
+        let (extreme_size, extreme_scale) = HirakuCanvas::resolve_render_resolution_with_limit(
+            UVec2::new(32768, 1),
+            1.0,
+            8192,
+        );
+        assert_eq!(extreme_size, UVec2::new(8192, 1));
+        assert!((extreme_scale - 0.25).abs() < 1e-6);
     }
 
     #[test]

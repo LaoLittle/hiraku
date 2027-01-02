@@ -370,3 +370,77 @@ box {
     };
     assert_eq!(choice_col2.layout.align, Some(crate::ui::Align::Stretch));
 }
+
+#[test]
+fn preferences_render_scale_query_setter_and_reactive_dependency() {
+    use crate::storage::{PreferenceChange, UserSettings};
+
+    let mut prefs = UserSettings::default();
+    prefs.render_scale = 1.5;
+    let ctx = UiContext::default().with_preferences(prefs);
+
+    let source = r#"
+box {
+    text({ f"{preferences.renderScale()}" })
+    button { text("2x") }.onClick { preferences.setRenderScale(2.0) }
+}
+"#;
+    let screen = evaluate_ui_component_named(
+        "memory://render_scale_prefs.hks",
+        source,
+        ctx,
+        &TextureCatalog::default(),
+        &TermCatalog::default(),
+    )
+    .expect("renderScale UI screen evaluates");
+
+    let ScreenNode::Text(label) = &screen.root_children()[0] else {
+        panic!("expected text node");
+    };
+    assert_eq!(label.text, "1.5");
+    let reactive = label.reactive_text.as_ref().expect("reactive text binding");
+    assert!(
+        reactive.dependencies.contains("\0service/preferences"),
+        "preferences.renderScale() must register reactive dependency on preferences service"
+    );
+
+    let ScreenNode::Button(btn) = &screen.root_children()[1] else {
+        panic!("expected button node");
+    };
+    let (effects, _) = evaluate_ui_callback(
+        btn.on_click.as_ref().expect("onClick callback"),
+        &BTreeMap::new(),
+        &crate::ui::UiModels::default(),
+    )
+    .expect("setRenderScale(2.0) callback evaluates");
+    assert_eq!(
+        effects,
+        [crate::ui::UiEffect::SetPreference(
+            PreferenceChange::RenderScale(2.0)
+        )]
+    );
+
+    // Invalid scales must fail cleanly when invoked in UI callbacks.
+    for bad in ["0.0", "-1.0", "10.0"] {
+        let bad_src = format!(
+            "box {{ button {{ text(\"bad\") }}.onClick {{ preferences.setRenderScale({bad}) }} }}"
+        );
+        let bad_screen = evaluate_ui_component_named(
+            "memory://bad_render_scale.hks",
+            &bad_src,
+            UiContext::default(),
+            &TextureCatalog::default(),
+            &TermCatalog::default(),
+        )
+        .expect("screen with invalid setRenderScale callback compiles");
+        let ScreenNode::Button(bad_btn) = &bad_screen.root_children()[0] else {
+            panic!("expected button node");
+        };
+        let err = evaluate_ui_callback(
+            bad_btn.on_click.as_ref().expect("onClick callback"),
+            &BTreeMap::new(),
+            &crate::ui::UiModels::default(),
+        );
+        assert!(err.is_err(), "expected setRenderScale({bad}) to fail");
+    }
+}

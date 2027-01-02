@@ -747,10 +747,10 @@ mod tests {
         );
 
         // Simulate active game presentation + window/cursor/ClearColor mutations.
-        app.insert_resource(hiraku_engine::HirakuCanvas {
-            image: Handle::default(),
-            size: UVec2::new(1280, 720),
-        });
+        app.insert_resource(hiraku_engine::HirakuCanvas::new(
+            Handle::default(),
+            UVec2::new(1280, 720),
+        ));
         app.insert_resource(ClearColor(Color::srgb(0.8, 0.2, 0.1)));
         let primary = app
             .world_mut()
@@ -906,10 +906,10 @@ mod tests {
         );
 
         // Presentation re-spawns cleanly for Game B.
-        app.insert_resource(hiraku_engine::HirakuCanvas {
-            image: Handle::default(),
-            size: UVec2::new(1920, 1080),
-        });
+        app.insert_resource(hiraku_engine::HirakuCanvas::new(
+            Handle::default(),
+            UVec2::new(1920, 1080),
+        ));
         app.update();
         assert_eq!(
             app.world_mut()

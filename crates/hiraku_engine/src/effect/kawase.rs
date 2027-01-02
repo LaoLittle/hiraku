@@ -147,11 +147,11 @@ struct Plan {
 
 fn plan(size: UVec2, radius: f32) -> Plan {
     let radius = if radius.is_finite() {
-        radius.clamp(0.0, 128.0)
+        radius.clamp(0.0, super::post_process::MAX_PHYSICAL_BLUR_RADIUS)
     } else {
         0.0
     };
-    let levels = ((radius + 1.0).log2().ceil() as usize).min(8);
+    let levels = ((radius + 1.0).log2().ceil() as usize).min(10);
     let mut sizes = vec![size.max(UVec2::ONE)];
     for _ in 0..levels {
         let previous = *sizes.last().expect("base level");
@@ -556,12 +556,25 @@ mod tests {
     }
     #[test]
     fn new_levels_start_at_zero_weight() {
-        for radius in [1.0, 3.0, 7.0, 15.0, 31.0, 63.0] {
-            let previous = plan(UVec2::splat(2048), radius);
-            let next = plan(UVec2::splat(2048), radius + 0.001);
+        for radius in [1.0, 3.0, 7.0, 15.0, 31.0, 63.0, 127.0, 255.0] {
+            let previous = plan(UVec2::splat(4096), radius);
+            let next = plan(UVec2::splat(4096), radius + 0.001);
             assert_eq!(previous.blend, 1.0);
             assert_eq!(next.sizes.len(), previous.sizes.len() + 1);
             assert!(next.blend < 0.002);
         }
+    }
+
+    #[test]
+    fn physical_blur_radius_scales_above_128_without_premature_saturation() {
+        let p128 = plan(UVec2::new(3840, 2160), 128.0);
+        let p192 = plan(UVec2::new(3840, 2160), 192.0);
+        let p256 = plan(UVec2::new(3840, 2160), 256.0);
+        let p512 = plan(UVec2::new(7680, 4320), 512.0);
+        assert_eq!(p192.sizes.len(), p128.sizes.len());
+        assert!(p192.blend > p128.blend + 0.4);
+        assert!(p256.sizes.len() > p128.sizes.len());
+        assert!(p512.sizes.len() > p256.sizes.len());
+        assert_eq!(plan(UVec2::new(7680, 4320), 999.0), p512);
     }
 }

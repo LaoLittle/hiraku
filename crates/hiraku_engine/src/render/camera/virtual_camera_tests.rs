@@ -237,9 +237,7 @@ fn apply_scene_camera_uses_zero_base_z_for_orthographic_and_1000_for_perspective
     let camera = world
         .spawn((
             WorldCamera,
-            WorldCamera3d {
-                orthographic_height: 1080.0,
-            },
+            WorldCamera3d::from_logical_size(UVec2::new(1920, 1080)),
             Projection::Orthographic(OrthographicProjection::default_3d()),
             Transform::from_xyz(0.0, 0.0, 999.0),
             PostProcessSettings::default(),

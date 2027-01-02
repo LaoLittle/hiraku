@@ -544,10 +544,10 @@ mod tests {
         let mut target = new_canvas_target_image(W, H);
         target.texture_descriptor.usage |= TextureUsages::COPY_SRC;
         let target_handle = world.resource_mut::<Assets<Image>>().add(target);
-        world.insert_resource(HirakuCanvas {
-            image: target_handle.clone(),
-            size: UVec2::new(W, H),
-        });
+        world.insert_resource(HirakuCanvas::new(
+            target_handle.clone(),
+            UVec2::new(W, H),
+        ));
 
         let mut projection = OrthographicProjection::default_3d();
         projection.scaling_mode = ScalingMode::FixedVertical {

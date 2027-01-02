@@ -107,7 +107,7 @@ pub(crate) fn update_curtains(
             .with_alpha(from);
         sprite.dissolve = pending.mask.clone();
         if let Some(mask) = &mut sprite.dissolve {
-            mask.canvas_size = canvas.size.as_vec2();
+            mask.canvas_size = canvas.render_size().as_vec2();
             mask.reversed = pending.opacity < from;
         }
         if let Some(duration) = pending.duration {
@@ -243,10 +243,10 @@ mod tests {
             bevy::asset::AssetPlugin::default(),
         ))
         .init_asset::<Image>()
-        .insert_resource(crate::HirakuCanvas {
-            image: Handle::default(),
-            size: UVec2::new(1280, 720),
-        })
+        .insert_resource(crate::HirakuCanvas::new(
+            Handle::default(),
+            UVec2::new(1280, 720),
+        ))
         .add_systems(Update, update_curtains);
         let image = app.world().resource::<Assets<Image>>().reserve_handle();
         let entity = app

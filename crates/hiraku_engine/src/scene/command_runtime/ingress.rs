@@ -2207,10 +2207,10 @@ mod batch_tests {
         .init_asset::<crate::render::world_sprite::WorldSpriteMaterial>()
         .init_asset::<crate::audio::EngineAudioSource>()
         .init_asset::<hiraku_video::VideoAsset>()
-        .insert_resource(crate::HirakuCanvas {
-            image: Handle::default(),
-            size: UVec2::new(1920, 1080),
-        })
+        .insert_resource(crate::HirakuCanvas::new(
+            Handle::default(),
+            UVec2::new(1920, 1080),
+        ))
         .insert_resource(VfsResource(std::sync::Arc::new(vfs)))
         .insert_resource(textures)
         .insert_resource(audio)

@@ -74,6 +74,37 @@ impl StageProjection {
             }
         }
     }
+
+    /// Builds a projection locked to the authored design aspect ratio (`design_w / design_h`),
+    /// preventing rounded physical render targets from distorting secondary-camera framing.
+    pub fn projection_for_aspect(&self, aspect_ratio: f32) -> Projection {
+        let aspect = if aspect_ratio.is_finite() && aspect_ratio > 0.0 {
+            aspect_ratio
+        } else {
+            16.0 / 9.0
+        };
+        match *self {
+            Self::Orthographic { height, near, far } => {
+                Projection::Orthographic(OrthographicProjection {
+                    scaling_mode: bevy::camera::ScalingMode::Fixed {
+                        width: height * aspect,
+                        height,
+                    },
+                    near,
+                    far,
+                    ..OrthographicProjection::default_3d()
+                })
+            }
+            Self::Perspective { fov, near, far } => Projection::custom(
+                crate::render::camera::FixedAspectPerspective::new(
+                    fov.to_radians(),
+                    aspect,
+                    near,
+                    far,
+                ),
+            ),
+        }
+    }
     fn validate(&self) -> bool {
         match *self {
             Self::Orthographic { height, near, far } => {

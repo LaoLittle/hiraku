@@ -47,8 +47,17 @@ pub(crate) fn register(app: &mut App) {
     }
 }
 
-fn coverage(x: f32, width: f32, progress: f32) -> f32 {
-    let feather = (width * 0.2).clamp(1.0, 12.0);
+fn feather_width(width: f32, scale_factor: f32) -> f32 {
+    let scale = if scale_factor.is_finite() && scale_factor > 0.0 {
+        scale_factor
+    } else {
+        1.0
+    };
+    (width * 0.2).clamp(1.0 * scale, 12.0 * scale)
+}
+
+fn coverage(x: f32, width: f32, progress: f32, scale_factor: f32) -> f32 {
+    let feather = feather_width(width, scale_factor);
     let edge = (width + feather) * progress.clamp(0.0, 1.0) - feather * 0.5;
     let t = ((x - edge + feather * 0.5) / feather).clamp(0.0, 1.0);
     1.0 - t * t * (3.0 - 2.0 * t)
@@ -69,7 +78,12 @@ fn slice(glyph: &ExtractedGlyph, left: f32, right: f32, alpha: f32) -> Extracted
     }
 }
 
-fn wipe_glyph(glyph: &ExtractedGlyph, progress: f32, output: &mut Vec<ExtractedGlyph>) {
+fn wipe_glyph(
+    glyph: &ExtractedGlyph,
+    progress: f32,
+    scale_factor: f32,
+    output: &mut Vec<ExtractedGlyph>,
+) {
     let width = glyph.rect.width();
     if width <= 0.0 || progress <= 0.0 {
         return;
@@ -78,7 +92,7 @@ fn wipe_glyph(glyph: &ExtractedGlyph, progress: f32, output: &mut Vec<ExtractedG
         output.push(slice(glyph, 0.0, width, 1.0));
         return;
     }
-    let feather = (width * 0.2).clamp(1.0, 12.0);
+    let feather = feather_width(width, scale_factor);
     let edge = (width + feather) * progress - feather * 0.5;
     let start = (edge - feather * 0.5).clamp(0.0, width);
     let end = (edge + feather * 0.5).clamp(0.0, width);
@@ -94,14 +108,21 @@ fn wipe_glyph(glyph: &ExtractedGlyph, progress: f32, output: &mut Vec<ExtractedG
                 glyph,
                 left,
                 right,
-                coverage((left + right) * 0.5, width, progress),
+                coverage((left + right) * 0.5, width, progress, scale_factor),
             ));
         }
     }
 }
 
-fn extract_wipes(wipes: Extract<Query<(Entity, &TextWipe)>>, mut nodes: ResMut<ExtractedUiNodes>) {
-    for (entity, wipe) in &wipes {
+fn extract_wipes(
+    wipes: Extract<Query<(Entity, &TextWipe, Option<&ComputedNode>)>>,
+    mut nodes: ResMut<ExtractedUiNodes>,
+) {
+    for (entity, wipe, computed) in &wipes {
+        let scale_factor = computed
+            .map(ComputedNode::inverse_scale_factor)
+            .filter(|inv| inv.is_finite() && *inv > 0.0)
+            .map_or(1.0, |inv| 1.0 / inv);
         let entity: bevy::render::sync_world::MainEntity = entity.into();
         if !nodes.changed.contains(&entity) {
             continue;
@@ -127,7 +148,7 @@ fn extract_wipes(wipes: Extract<Query<(Entity, &TextWipe)>>, mut nodes: ResMut<E
                     .iter()
                     .find(|w| w.rect == glyph.rect && w.position == glyph.translation)
                 {
-                    wipe_glyph(&glyph, w.progress, &mut output);
+                    wipe_glyph(&glyph, w.progress, scale_factor, &mut output);
                 } else {
                     output.push(glyph);
                 }
@@ -294,7 +315,7 @@ mod tests {
             rect: Rect::new(100.0, 200.0, 120.0, 230.0),
         };
         let mut output = Vec::new();
-        wipe_glyph(&glyph, 0.5, &mut output);
+        wipe_glyph(&glyph, 0.5, 1.0, &mut output);
         assert!(
             output
                 .iter()
@@ -314,13 +335,18 @@ mod tests {
                     < 1e-5
             );
         }
-        assert_eq!(coverage(10.0, 20.0, 0.5), 0.5);
-        assert_eq!(coverage(0.0, 20.0, 0.0), 0.0);
-        assert_eq!(coverage(20.0, 20.0, 1.0), 1.0);
+        assert_eq!(coverage(10.0, 20.0, 0.5, 1.0), 0.5);
+        assert_eq!(coverage(0.0, 20.0, 0.0, 1.0), 0.0);
+        assert_eq!(coverage(20.0, 20.0, 1.0, 1.0), 1.0);
+        // Logical feather clamp scales proportionally with render_scale so a
+        // 100-logical-px glyph has the same logical feather width (12 logical px) at 1x and 2x.
+        assert!((feather_width(100.0, 1.0) - 12.0).abs() < 1e-5);
+        assert!((feather_width(200.0, 2.0) / 2.0 - 12.0).abs() < 1e-5);
+        assert!((feather_width(400.0, 4.0) / 4.0 - 12.0).abs() < 1e-5);
         output.clear();
-        wipe_glyph(&glyph, 0.0, &mut output);
+        wipe_glyph(&glyph, 0.0, 1.0, &mut output);
         assert!(output.is_empty());
-        wipe_glyph(&glyph, 1.0, &mut output);
+        wipe_glyph(&glyph, 1.0, 1.0, &mut output);
         assert_eq!(output.len(), 1);
         assert_eq!(output[0].rect, glyph.rect);
         assert_eq!(output[0].color, glyph.color);

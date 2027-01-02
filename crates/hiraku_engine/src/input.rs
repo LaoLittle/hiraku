@@ -44,6 +44,10 @@ pub enum HirakuPointerPhase {
     Press,
     Release,
     Cancel,
+    /// Presentation geometry changed while the physical contact stayed stationary.
+    /// Updates stored pointer location and rebases gesture anchors without
+    /// accumulating physical swipe or scroll displacement.
+    Reproject,
 }
 
 /// Host identities are namespaced so a finger never aliases the mouse or a
@@ -204,26 +208,66 @@ pub(crate) fn cleanup_touch_pointers(
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct VirtualPointerState {
+    uv: Vec2,
+    position: Vec2,
+    entity: Entity,
+}
+
+/// Projects a presentation-space UV (`[0, 1] x [0, 1]`) through the active UI/canvas
+/// camera transform into Bevy UI picking logical coordinates (`render_size / render_scale`).
+pub(crate) fn ui_picking_position(
+    uv: Vec2,
+    canvas: &HirakuCanvas,
+    camera_views: Option<&crate::render::camera::CameraState>,
+) -> Vec2 {
+    ui_picking_position_for_size(
+        uv,
+        canvas.logical_size().as_vec2(),
+        canvas.picking_logical_size(),
+        camera_views,
+    )
+}
+
+fn ui_picking_position_for_size(
+    uv: Vec2,
+    logical_size: Vec2,
+    picking_logical_size: Vec2,
+    camera_views: Option<&crate::render::camera::CameraState>,
+) -> Vec2 {
+    let uv = uv.clamp(Vec2::ZERO, Vec2::ONE);
+    let source_uv = camera_views.map_or(uv, |views| views.ui_source_uv(uv, logical_size));
+    source_uv * picking_logical_size
+}
+
 fn cancel_touch_pick(
     pointer: HirakuPointerId,
-    pointers: &HashMap<HirakuPointerId, (Vec2, Entity)>,
+    pointers: &HashMap<HirakuPointerId, VirtualPointerState>,
     target: &bevy::camera::NormalizedRenderTarget,
     output: &mut MessageWriter<PointerInput>,
 ) {
-    if let Some(&(position, _)) = pointers.get(&pointer) {
+    if let Some(state) = pointers.get(&pointer) {
         output.write(PointerInput::new(
-            pointer.picking_id(), Location { target: target.clone(), position }, PointerAction::Cancel,
+            pointer.picking_id(),
+            Location {
+                target: target.clone(),
+                position: state.position,
+            },
+            PointerAction::Cancel,
         ));
     }
 }
 
 fn retire_touch_pointer(
     pointer: HirakuPointerId,
-    pointers: &mut HashMap<HirakuPointerId, (Vec2, Entity)>,
+    pointers: &mut HashMap<HirakuPointerId, VirtualPointerState>,
     commands: &mut Commands,
 ) {
-    if let Some((_, entity)) = pointers.remove(&pointer) {
-        commands.entity(entity).try_insert(RetiredTouchPointer(false));
+    if let Some(state) = pointers.remove(&pointer) {
+        commands
+            .entity(state.entity)
+            .try_insert(RetiredTouchPointer(false));
     }
 }
 
@@ -237,10 +281,10 @@ mod tests {
         for pointer in [HirakuPointerId::Pointer(0), HirakuPointerId::Touch(7)] {
             let mut app = App::new();
             app.init_resource::<bevy::picking::pointer::PointerMap>();
-            app.insert_resource(HirakuCanvas {
-                image: Handle::default(),
-                size: UVec2::new(800, 600),
-            })
+            app.insert_resource(HirakuCanvas::new(
+                Handle::default(),
+                UVec2::new(800, 600),
+            ))
             .insert_resource(HirakuInputTarget(Handle::default()))
             .add_message::<HirakuPointerInput>()
             .add_message::<HirakuScrollInput>()
@@ -401,10 +445,10 @@ mod tests {
         use bevy::picking::{backend::HitData, hover::HoverMap};
         let mut app = App::new();
         app.init_resource::<bevy::picking::pointer::PointerMap>();
-        app.insert_resource(HirakuCanvas {
-            image: Handle::default(),
-            size: UVec2::new(800, 600),
-        })
+        app.insert_resource(HirakuCanvas::new(
+            Handle::default(),
+            UVec2::new(800, 600),
+        ))
         .insert_resource(HirakuInputTarget(Handle::default()))
         .init_resource::<HoverMap>()
         .add_message::<HirakuPointerInput>()
@@ -521,10 +565,10 @@ mod tests {
     fn scroll_sets_virtual_pointer_location_and_preserves_delta_units() {
         let mut app = App::new();
         app.init_resource::<bevy::picking::pointer::PointerMap>();
-        app.insert_resource(HirakuCanvas {
-            image: Handle::default(),
-            size: UVec2::new(800, 600),
-        })
+        app.insert_resource(HirakuCanvas::new(
+            Handle::default(),
+            UVec2::new(800, 600),
+        ))
         .insert_resource(HirakuInputTarget(Handle::default()))
         .add_message::<HirakuPointerInput>()
         .add_message::<HirakuScrollInput>()
@@ -565,19 +609,1669 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn pointer_mapping_and_ui_picking_are_invariant_across_render_scales() {
+        use bevy::{
+            app::HierarchyPropagatePlugin,
+            camera::{ComputedCameraValues, RenderTargetInfo},
+            picking::backend::PointerHits,
+            ui::{
+                ComputedUiRenderTargetInfo, ComputedUiTargetCamera, UiSystems,
+                picking_backend::{UiPickingSettings, ui_picking},
+                update::propagate_ui_target_cameras,
+            },
+        };
+
+        let logical = UVec2::new(1280, 720);
+        for scale in [0.5_f32, 1.0, 2.0] {
+            let mut app = App::new();
+            app.add_plugins((
+                HierarchyPropagatePlugin::<ComputedUiTargetCamera>::new(PostUpdate),
+                HierarchyPropagatePlugin::<ComputedUiRenderTargetInfo>::new(PostUpdate),
+            ))
+            .init_resource::<bevy::picking::pointer::PointerMap>()
+            .init_resource::<bevy::ui::UiScale>()
+            .init_resource::<bevy::ui::UiStack>()
+            .init_resource::<bevy::ui::ui_surface::UiSurface>()
+            .init_resource::<bevy::text::FontCx>()
+            .init_resource::<bevy::text::RemSize>()
+            .init_resource::<UiPickingSettings>()
+            .add_message::<HirakuPointerInput>()
+            .add_message::<HirakuScrollInput>()
+            .add_message::<PointerInput>()
+            .add_message::<PointerScroll>()
+            .add_message::<PointerHits>()
+            .configure_sets(
+                PostUpdate,
+                (
+                    UiSystems::Prepare,
+                    UiSystems::Propagate,
+                    UiSystems::Content,
+                    UiSystems::Layout,
+                )
+                    .chain(),
+            )
+            .configure_sets(
+                PostUpdate,
+                (
+                    bevy::app::PropagateSet::<ComputedUiTargetCamera>::default(),
+                    bevy::app::PropagateSet::<ComputedUiRenderTargetInfo>::default(),
+                )
+                    .in_set(UiSystems::Propagate),
+            )
+            .add_systems(First, bridge_virtual_pointers)
+            .add_systems(PreUpdate, ui_picking)
+            .add_systems(
+                PostUpdate,
+                (
+                    propagate_ui_target_cameras.in_set(UiSystems::Prepare),
+                    bevy::ui::ui_layout_system.in_set(UiSystems::Layout),
+                ),
+            );
+
+            let image_handle = Handle::<Image>::default();
+            let canvas = HirakuCanvas::with_render_scale(image_handle.clone(), logical, scale);
+            let physical = canvas.render_size();
+            let render_target = RenderTarget::Image(canvas.image_render_target());
+            app.insert_resource(canvas)
+                .insert_resource(HirakuInputTarget(image_handle));
+
+            app.world_mut().spawn((
+                Camera2d,
+                IsDefaultUiCamera,
+                render_target,
+                Camera {
+                    computed: ComputedCameraValues {
+                        target_info: Some(RenderTargetInfo {
+                            physical_size: physical,
+                            scale_factor: scale,
+                        }),
+                        ..default()
+                    },
+                    ..default()
+                },
+            ));
+
+            // Full-viewport root with authored child rect: x in [100, 300], y in [50, 150].
+            let root = app
+                .world_mut()
+                .spawn((
+                    Node {
+                        width: percent(100.0),
+                        height: percent(100.0),
+                        ..default()
+                    },
+                    Pickable::IGNORE,
+                    InheritedVisibility::VISIBLE,
+                ))
+                .id();
+            let button = app
+                .world_mut()
+                .spawn((
+                    Node {
+                        position_type: PositionType::Absolute,
+                        left: px(100.0),
+                        top: px(50.0),
+                        width: px(200.0),
+                        height: px(100.0),
+                        ..default()
+                    },
+                    Pickable::default(),
+                    InheritedVisibility::VISIBLE,
+                    ChildOf(root),
+                ))
+                .id();
+            {
+                let mut stack = app.world_mut().resource_mut::<bevy::ui::UiStack>();
+                stack.uinodes.extend([root, button]);
+                stack.partition.push(0..2);
+            }
+
+            // Run layout & stack computation first.
+            app.update();
+            let computed = app.world().get::<ComputedNode>(button).unwrap();
+            assert_eq!(
+                computed.size(),
+                Vec2::new(200.0 * scale, 100.0 * scale),
+                "button physical size must scale cleanly at {scale}x"
+            );
+            assert!(
+                (computed.inverse_scale_factor() - scale.recip()).abs() < 1e-6,
+                "button inverse_scale_factor mismatch at {scale}x"
+            );
+            let global_tf = app.world().get::<UiGlobalTransform>(button).unwrap();
+            assert!(
+                (global_tf.translation - Vec2::new(200.0 * scale, 100.0 * scale)).length() < 1e-3,
+                "button physical center must be (200*scale, 100*scale) at {scale}x, got {:?}",
+                global_tf.translation
+            );
+
+            // Sample inside the button (logical (200, 100) -> UV (200/1280, 100/720)).
+            let inside_uv = Vec2::new(200.0 / 1280.0, 100.0 / 720.0);
+            app.world_mut().write_message(HirakuPointerInput {
+                pointer: HirakuPointerId::Pointer(0),
+                uv: inside_uv,
+                phase: HirakuPointerPhase::Move,
+            });
+            app.update();
+            let inputs: Vec<_> = app
+                .world_mut()
+                .resource_mut::<Messages<PointerInput>>()
+                .drain()
+                .collect();
+            assert_eq!(inputs.len(), 1);
+            assert!(
+                (inputs[0].location.position - Vec2::new(200.0, 100.0)).length() < 1e-4,
+                "virtual pointer position must stay in logical coords at {scale}x"
+            );
+            let ptr_entity = app
+                .world_mut()
+                .query_filtered::<Entity, With<PointerId>>()
+                .single(app.world())
+                .unwrap();
+            app.world_mut()
+                .entity_mut(ptr_entity)
+                .insert(bevy::picking::pointer::PointerLocation::new(
+                    inputs[0].location.clone(),
+                ));
+            app.update();
+            let hits: Vec<_> = app
+                .world_mut()
+                .resource_mut::<Messages<PointerHits>>()
+                .drain()
+                .collect();
+            assert!(
+                hits.iter()
+                    .any(|h| h.picks.iter().any(|(entity, _)| *entity == button)),
+                "expected ui_picking to hit button at logical (200, 100) under {scale}x render scale"
+            );
+
+            // Sample just outside the button's left edge (logical (99, 100)) and right edge (logical (301, 100)).
+            for (label, outside_logical) in [
+                ("left", Vec2::new(99.0, 100.0)),
+                ("right", Vec2::new(301.0, 100.0)),
+                ("top", Vec2::new(200.0, 49.0)),
+                ("bottom", Vec2::new(200.0, 151.0)),
+            ] {
+                let outside_uv = outside_logical / logical.as_vec2();
+                app.world_mut().write_message(HirakuPointerInput {
+                    pointer: HirakuPointerId::Pointer(0),
+                    uv: outside_uv,
+                    phase: HirakuPointerPhase::Move,
+                });
+                app.update();
+                let inputs: Vec<_> = app
+                    .world_mut()
+                    .resource_mut::<Messages<PointerInput>>()
+                    .drain()
+                    .collect();
+                app.world_mut()
+                    .entity_mut(ptr_entity)
+                    .insert(bevy::picking::pointer::PointerLocation::new(
+                        inputs[0].location.clone(),
+                    ));
+                // Clear any PointerHits emitted during the previous update before PointerLocation moved.
+                app.world_mut()
+                    .resource_mut::<Messages<PointerHits>>()
+                    .clear();
+                app.update();
+                let hits: Vec<_> = app
+                    .world_mut()
+                    .resource_mut::<Messages<PointerHits>>()
+                    .drain()
+                    .collect();
+                assert!(
+                    !hits
+                        .iter()
+                        .any(|h| h.picks.iter().any(|(entity, _)| *entity == button)),
+                    "expected ui_picking to miss button {label} edge at logical {outside_logical:?} under {scale}x render scale"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn stationary_virtual_pointer_updates_target_scale_when_render_scale_changes() {
+        let mut app = App::new();
+        let image = Handle::<Image>::default();
+        app.init_resource::<bevy::picking::pointer::PointerMap>()
+            .insert_resource(HirakuCanvas::with_render_scale(
+            image.clone(),
+            UVec2::new(1280, 720),
+            1.0,
+        ))
+        .insert_resource(HirakuInputTarget(image.clone()))
+        .add_message::<HirakuPointerInput>()
+        .add_message::<HirakuScrollInput>()
+        .add_message::<PointerInput>()
+        .add_message::<PointerScroll>()
+        .add_systems(Update, bridge_virtual_pointers);
+
+        app.world_mut().write_message(HirakuPointerInput {
+            pointer: HirakuPointerId::Pointer(0),
+            uv: Vec2::splat(0.5),
+            phase: HirakuPointerPhase::Move,
+        });
+        app.update();
+        let first_loc = app
+            .world_mut()
+            .resource_mut::<Messages<PointerInput>>()
+            .drain()
+            .next()
+            .unwrap()
+            .location;
+        let ptr_entity = app
+            .world_mut()
+            .query_filtered::<Entity, With<PointerId>>()
+            .single(app.world())
+            .unwrap();
+        app.world_mut()
+            .entity_mut(ptr_entity)
+            .insert(bevy::picking::pointer::PointerLocation::new(first_loc));
+
+        // Change render_scale to 2.0 without sending any new pointer motion.
+        *app.world_mut().resource_mut::<HirakuCanvas>() =
+            HirakuCanvas::with_render_scale(image.clone(), UVec2::new(1280, 720), 2.0);
+        app.update();
+
+        let loc = app
+            .world()
+            .get::<bevy::picking::pointer::PointerLocation>(ptr_entity)
+            .unwrap()
+            .location()
+            .unwrap();
+        let bevy::camera::NormalizedRenderTarget::Image(rt) = &loc.target else {
+            panic!("expected image render target");
+        };
+        assert_eq!(rt.handle, image);
+        assert!((rt.scale_factor - 2.0).abs() < 1e-6);
+
+        // R9: Switch aspect 1280x720 -> 1280x960 (4:3) with stationary pointer at UV (0.5, 0.5).
+        // Cached PointerLocation must reproject to (640, 480) and the next sample at UV (0.5, 0.5)
+        // must produce zero artificial delta!
+        *app.world_mut().resource_mut::<HirakuCanvas>() =
+            HirakuCanvas::with_render_scale(image.clone(), UVec2::new(1280, 960), 2.0);
+        app.update();
+        let loc_after_aspect = app
+            .world()
+            .get::<bevy::picking::pointer::PointerLocation>(ptr_entity)
+            .unwrap()
+            .location()
+            .unwrap();
+        assert!(
+            loc_after_aspect.position.distance(Vec2::new(640.0, 480.0)) < 1e-3,
+            "stationary pointer must reproject to new center (640, 480), got {:?}",
+            loc_after_aspect.position
+        );
+
+        app.world_mut().resource_mut::<Messages<PointerInput>>().clear();
+        app.world_mut().write_message(HirakuPointerInput {
+            pointer: HirakuPointerId::Pointer(0),
+            uv: Vec2::splat(0.5),
+            phase: HirakuPointerPhase::Move,
+        });
+        app.update();
+        let next_input = app
+            .world_mut()
+            .resource_mut::<Messages<PointerInput>>()
+            .drain()
+            .next()
+            .expect("pointer move input");
+        assert!(
+            matches!(next_input.action, PointerAction::Move { delta } if delta.length() < 1e-3),
+            "rebasing after aspect change must prevent artificial delta, got {:?}",
+            next_input.action
+        );
+    }
+
+    #[test]
+    fn virtual_pointer_waits_for_committed_ui_camera_geometry_and_wakes_next_frame() {
+        use bevy::{
+            camera::RenderTargetInfo,
+            ecs::message::MessageCursor,
+            window::RequestRedraw,
+        };
+
+        let mut app = App::new();
+        app.init_resource::<bevy::picking::pointer::PointerMap>()
+            .insert_resource(HirakuCanvas::new(Handle::default(), UVec2::new(1280, 720)))
+            .insert_resource(HirakuInputTarget(Handle::default()))
+            .add_message::<HirakuPointerInput>()
+            .add_message::<HirakuScrollInput>()
+            .add_message::<HirakuActionInput>()
+            .add_message::<HirakuTextInput>()
+            .add_message::<PointerInput>()
+            .add_message::<PointerScroll>()
+            .add_message::<RequestRedraw>()
+            .add_systems(First, bridge_virtual_pointers);
+
+        let mut cam = Camera::default();
+        cam.computed.target_info = Some(RenderTargetInfo {
+            physical_size: UVec2::new(1280, 720),
+            scale_factor: 1.0,
+        });
+        let initial_rt = app
+            .world()
+            .resource::<HirakuCanvas>()
+            .image_render_target();
+        let cam_entity = app
+            .world_mut()
+            .spawn((
+                cam,
+                IsDefaultUiCamera,
+                RenderTarget::Image(initial_rt.clone()),
+            ))
+            .id();
+
+        app.world_mut().write_message(HirakuPointerInput {
+            pointer: HirakuPointerId::Pointer(0),
+            uv: Vec2::splat(0.5),
+            phase: HirakuPointerPhase::Move,
+        });
+        app.update();
+        let ptr_entity = app
+            .world_mut()
+            .query_filtered::<Entity, With<PointerId>>()
+            .single(app.world())
+            .expect("spawned virtual pointer");
+        app.world_mut()
+            .entity_mut(ptr_entity)
+            .insert(bevy::picking::pointer::PointerLocation::new(Location {
+                target: RenderTarget::Image(initial_rt).normalize(None).unwrap(),
+                position: Vec2::new(640.0, 360.0),
+            }));
+
+        // Simulate `update_aspect` changing HirakuCanvas in `First` to 4:3 (1280x960 @ 1x)
+        // BEFORE `PostUpdate` has updated `Camera::computed.target_info`!
+        {
+            let mut canvas = app.world_mut().resource_mut::<HirakuCanvas>();
+            canvas.size = UVec2::new(1280, 960);
+            canvas.render_size = UVec2::new(1280, 960);
+        }
+        let mut redraws = MessageCursor::<RequestRedraw>::default();
+        let _ = redraws
+            .read(app.world().resource::<Messages<RequestRedraw>>())
+            .count();
+
+        app.update();
+        // On the uncommitted frame, pointer stays aligned with committed 1280x720 camera
+        // geometry AND requests a redraw so the post-PostUpdate frame reprojects it.
+        let loc_uncommitted = app
+            .world()
+            .get::<bevy::picking::pointer::PointerLocation>(ptr_entity)
+            .unwrap()
+            .location()
+            .unwrap();
+        assert!(
+            loc_uncommitted.position.distance(Vec2::new(640.0, 360.0)) < 1e-3,
+            "uncommitted frame must stay aligned with committed camera geometry, got {:?}",
+            loc_uncommitted.position
+        );
+        assert!(
+            redraws
+                .read(app.world().resource::<Messages<RequestRedraw>>())
+                .count()
+                > 0,
+            "mismatched committed camera geometry must request a redraw"
+        );
+
+        // Now `PostUpdate` commits `Camera::computed.target_info` to 1280x960 @ 1.0x.
+        app.world_mut()
+            .get_mut::<Camera>(cam_entity)
+            .unwrap()
+            .computed
+            .target_info = Some(RenderTargetInfo {
+            physical_size: UVec2::new(1280, 960),
+            scale_factor: 1.0,
+        });
+        app.update();
+        let loc_committed = app
+            .world()
+            .get::<bevy::picking::pointer::PointerLocation>(ptr_entity)
+            .unwrap()
+            .location()
+            .unwrap();
+        assert!(
+            loc_committed.position.distance(Vec2::new(640.0, 480.0)) < 1e-3,
+            "once camera geometry commits, stationary pointer must reproject to (640, 480), got {:?}",
+            loc_committed.position
+        );
+    }
+
+    #[test]
+    fn stationary_reprojection_rebases_gestures_without_triggering_swipe_or_scroll() {
+        use crate::scene::widgets::{UiCallbackKind, UiCallbackRequest};
+        use crate::script::ui::{UiContext, evaluate_ui_component_named_with_args};
+        use crate::ui::{OverlayUiState, ScreenUiState};
+        use bevy::picking::{backend::HitData, hover::HoverMap};
+
+        // 1. Swipe guard: large UV jump via Reproject must NOT trigger an on_swipe callback,
+        //    and subsequent physical movement must be measured only from the rebased position.
+        {
+            let spec = evaluate_ui_component_named_with_args(
+                "memory://reproject_gesture.hks",
+                "box {}.onSwipeLeft {}.onSwipeRight {}.onSwipeUp {}.onSwipeDown {}",
+                UiContext::default(),
+                &Default::default(),
+                &Default::default(),
+                &[crate::state::StoredValue::Map(Default::default())],
+            )
+            .expect("swipe gesture screen");
+            let mut app = App::new();
+            let image = Handle::<Image>::default();
+            app.init_resource::<bevy::picking::pointer::PointerMap>()
+                .init_resource::<ScreenUiState>()
+                .init_resource::<OverlayUiState>()
+                .insert_resource(HirakuCanvas::new(image.clone(), UVec2::new(1280, 720)))
+                .insert_resource(HirakuInputTarget(image))
+                .add_message::<HirakuPointerInput>()
+                .add_message::<HirakuScrollInput>()
+                .add_message::<PointerInput>()
+                .add_message::<PointerScroll>()
+                .add_message::<UiCallbackRequest>()
+                .add_systems(Update, bridge_virtual_pointers);
+
+            let root = app.world_mut().spawn_empty().id();
+            {
+                let mut cmds = app.world_mut().commands();
+                multi_touch::mount(&mut cmds, root, &spec);
+            }
+            app.world_mut().flush();
+            app.world_mut().resource_mut::<ScreenUiState>().active_root = Some(root);
+
+            let finger = HirakuPointerId::Touch(1);
+            app.world_mut().write_message(HirakuPointerInput {
+                pointer: finger,
+                uv: Vec2::new(0.125, 0.5),
+                phase: HirakuPointerPhase::Press,
+            });
+            app.update();
+
+            // Simulate window/aspect reprojection shifting stationary contact by 640px horizontally.
+            app.world_mut().write_message(HirakuPointerInput {
+                pointer: finger,
+                uv: Vec2::new(0.625, 0.5),
+                phase: HirakuPointerPhase::Reproject,
+            });
+            app.update();
+            app.world_mut().write_message(HirakuPointerInput {
+                pointer: finger,
+                uv: Vec2::new(0.625, 0.5),
+                phase: HirakuPointerPhase::Release,
+            });
+            app.update();
+
+            let callbacks: Vec<_> = app
+                .world_mut()
+                .resource_mut::<Messages<UiCallbackRequest>>()
+                .drain()
+                .filter(|r| r.kind == UiCallbackKind::Input)
+                .collect();
+            assert!(
+                callbacks.is_empty(),
+                "stationary Reproject must never trigger swipe callbacks, got {}",
+                callbacks.len()
+            );
+        }
+
+        // 2. Scroll guard: large UV jump via Reproject over a ScrollPosition node must NOT
+        //    start dragging or emit PointerScroll, and must rebase origin/last cleanly.
+        {
+            let mut app = App::new();
+            let image = Handle::<Image>::default();
+            app.init_resource::<bevy::picking::pointer::PointerMap>()
+                .init_resource::<HoverMap>()
+                .insert_resource(HirakuCanvas::new(image.clone(), UVec2::new(1280, 720)))
+                .insert_resource(HirakuInputTarget(image))
+                .add_message::<HirakuPointerInput>()
+                .add_message::<HirakuScrollInput>()
+                .add_message::<PointerInput>()
+                .add_message::<PointerScroll>()
+                .add_systems(Update, bridge_virtual_pointers);
+
+            let scroller = app
+                .world_mut()
+                .spawn((
+                    Node {
+                        overflow: Overflow::scroll_y(),
+                        ..default()
+                    },
+                    ScrollPosition::default(),
+                ))
+                .id();
+            let finger = HirakuPointerId::Touch(2);
+            app.world_mut()
+                .resource_mut::<HoverMap>()
+                .0
+                .entry(finger.picking_id())
+                .or_default()
+                .insert(scroller, HitData::new(scroller, 0.0, None, None));
+
+            app.world_mut().write_message(HirakuPointerInput {
+                pointer: finger,
+                uv: Vec2::new(0.5, 0.2),
+                phase: HirakuPointerPhase::Press,
+            });
+            app.update();
+            app.world_mut().resource_mut::<Messages<PointerInput>>().clear();
+            app.world_mut().resource_mut::<Messages<PointerScroll>>().clear();
+
+            // Reproject stationary finger across 432px vertically (way past 8px scroll threshold).
+            app.world_mut().write_message(HirakuPointerInput {
+                pointer: finger,
+                uv: Vec2::new(0.5, 0.8),
+                phase: HirakuPointerPhase::Reproject,
+            });
+            app.update();
+            assert!(
+                app.world().resource::<Messages<PointerScroll>>().is_empty(),
+                "stationary Reproject must not emit PointerScroll"
+            );
+            assert!(
+                app.world().resource::<Messages<PointerInput>>().is_empty(),
+                "stationary Reproject must not emit Move or Cancel when not dragging"
+            );
+
+            // A tiny 2px physical move after reprojection must stay below the 8px scroll threshold
+            // (proving gesture.origin was rebased to 0.8, not left at 0.2!).
+            app.world_mut().write_message(HirakuPointerInput {
+                pointer: finger,
+                uv: Vec2::new(0.5, 0.8 + 2.0 / 720.0),
+                phase: HirakuPointerPhase::Move,
+            });
+            app.update();
+            assert!(
+                app.world().resource::<Messages<PointerScroll>>().is_empty(),
+                "2px physical move after Reproject must stay below scroll threshold"
+            );
+
+            // Real 20px physical drag from rebased origin triggers scroll with only the real delta.
+            app.world_mut().write_message(HirakuPointerInput {
+                pointer: finger,
+                uv: Vec2::new(0.5, 0.8 + 20.0 / 720.0),
+                phase: HirakuPointerPhase::Move,
+            });
+            app.update();
+            let scrolls: Vec<_> = app
+                .world_mut()
+                .resource_mut::<Messages<PointerScroll>>()
+                .drain()
+                .collect();
+            assert_eq!(scrolls.len(), 1);
+            assert!(
+                (scrolls[0].y - 18.0).abs() < 1e-3,
+                "expected physical delta ~18px after rebased 2px step, got {}",
+                scrolls[0].y
+            );
+
+            // Out-of-bounds Reproject cancels and retires the contact.
+            app.world_mut().resource_mut::<Messages<PointerInput>>().clear();
+            app.world_mut().write_message(HirakuPointerInput {
+                pointer: finger,
+                uv: Vec2::new(-0.05, 0.5),
+                phase: HirakuPointerPhase::Reproject,
+            });
+            app.update();
+            let inputs: Vec<_> = app
+                .world_mut()
+                .resource_mut::<Messages<PointerInput>>()
+                .drain()
+                .collect();
+            assert!(
+                inputs
+                    .iter()
+                    .any(|p| matches!(p.action, PointerAction::Cancel)),
+                "out-of-bounds Reproject must cancel the touch pick"
+            );
+        }
+    }
+
+    #[test]
+    fn aspect_switch_camera_replacement_defers_pointer_input_until_committed() {
+        use bevy::{
+            camera::{ComputedCameraValues, RenderTargetInfo, ScalingMode},
+            ecs::message::MessageCursor,
+            picking::backend::PointerHits,
+            ui::{
+                ComputedUiRenderTargetInfo, ComputedUiTargetCamera, UiGlobalTransform, UiSystems,
+                picking_backend::{UiPickingSettings, ui_picking},
+                update::propagate_ui_target_cameras,
+            },
+            window::RequestRedraw,
+        };
+
+        let mut app = App::new();
+        app.init_resource::<Assets<Image>>()
+            .init_resource::<bevy::picking::pointer::PointerMap>()
+            .init_resource::<bevy::ui::UiStack>()
+            .init_resource::<bevy::ui::ui_surface::UiSurface>()
+            .init_resource::<bevy::ui::UiScale>()
+            .init_resource::<bevy::text::FontCx>()
+            .init_resource::<bevy::text::RemSize>()
+            .init_resource::<UiPickingSettings>()
+            .init_resource::<crate::storage::UserSettings>()
+            .init_resource::<crate::script::story::ScriptRuntimeState>()
+            .init_resource::<crate::effect::stage_composition::CompositionGpu>()
+            .add_message::<HirakuPointerInput>()
+            .add_message::<HirakuScrollInput>()
+            .add_message::<HirakuActionInput>()
+            .add_message::<HirakuTextInput>()
+            .add_message::<PointerInput>()
+            .add_message::<PointerScroll>()
+            .add_message::<PointerHits>()
+            .add_message::<RequestRedraw>()
+            .add_plugins((
+                bevy::app::HierarchyPropagatePlugin::<ComputedUiTargetCamera>::new(PostUpdate),
+                bevy::app::HierarchyPropagatePlugin::<ComputedUiRenderTargetInfo>::new(PostUpdate),
+            ))
+            .configure_sets(
+                PostUpdate,
+                (
+                    UiSystems::Prepare,
+                    UiSystems::Propagate,
+                    UiSystems::Content,
+                    UiSystems::Layout,
+                )
+                    .chain(),
+            )
+            .configure_sets(
+                PostUpdate,
+                (
+                    bevy::app::PropagateSet::<ComputedUiTargetCamera>::default(),
+                    bevy::app::PropagateSet::<ComputedUiRenderTargetInfo>::default(),
+                )
+                    .in_set(UiSystems::Propagate),
+            )
+            .add_systems(
+                First,
+                bridge_virtual_pointers.after(crate::display::DisplayAspectSync),
+            )
+            .add_systems(PreUpdate, ui_picking)
+            .add_systems(
+                PostUpdate,
+                (
+                    propagate_ui_target_cameras.in_set(UiSystems::Prepare),
+                    bevy::ui::ui_layout_system.in_set(UiSystems::Layout),
+                ),
+            );
+        crate::display::install(&mut app);
+
+        let logical_16_9 = UVec2::new(1280, 720);
+        let output_image = app.world_mut().resource_mut::<Assets<Image>>().add(
+            crate::render::camera::new_canvas_target_image(logical_16_9.x, logical_16_9.y),
+        );
+        let canvas = HirakuCanvas::new(output_image.clone(), logical_16_9);
+        let initial_rt = RenderTarget::Image(canvas.image_render_target());
+        app.insert_resource(canvas)
+            .insert_resource(crate::display::DesignCanvasSize(logical_16_9))
+            .insert_resource(HirakuInputTarget(output_image));
+
+        let world_cam = app
+            .world_mut()
+            .spawn((
+                crate::render::camera::WorldCamera,
+                IsDefaultUiCamera,
+                initial_rt,
+                Projection::Orthographic(OrthographicProjection {
+                    scaling_mode: ScalingMode::Fixed {
+                        width: logical_16_9.x as f32,
+                        height: logical_16_9.y as f32,
+                    },
+                    ..OrthographicProjection::default_3d()
+                }),
+                Camera {
+                    order: -1,
+                    computed: ComputedCameraValues {
+                        target_info: Some(RenderTargetInfo {
+                            physical_size: logical_16_9,
+                            scale_factor: 1.0,
+                        }),
+                        ..default()
+                    },
+                    ..default()
+                },
+            ))
+            .id();
+
+        // Bottom-anchored button at bottom: 20px, height: 80px (y in [620, 700] for 16:9,
+        // and y in [860, 940] for 4:3 -> UV y = 0.9375 in 4:3 vs 0.9167 in 16:9!).
+        let root = app
+            .world_mut()
+            .spawn((
+                Node {
+                    width: percent(100.0),
+                    height: percent(100.0),
+                    ..default()
+                },
+                Pickable::IGNORE,
+                InheritedVisibility::VISIBLE,
+            ))
+            .id();
+        let button = app
+            .world_mut()
+            .spawn((
+                Node {
+                    position_type: PositionType::Absolute,
+                    left: px(100.0),
+                    bottom: px(20.0),
+                    width: px(200.0),
+                    height: px(80.0),
+                    ..default()
+                },
+                Pickable::default(),
+                InheritedVisibility::VISIBLE,
+                ChildOf(root),
+            ))
+            .id();
+        {
+            let mut stack = app.world_mut().resource_mut::<bevy::ui::UiStack>();
+            stack.uinodes.extend([root, button]);
+            stack.partition.push(0..2);
+        }
+
+        // Baseline 16:9 frame: commits layout & ComputedUiTargetCamera to `world_cam`.
+        app.update();
+        assert_eq!(
+            app.world()
+                .get::<ComputedUiTargetCamera>(button)
+                .and_then(|c| c.get()),
+            Some(world_cam)
+        );
+
+        let mut redraws = MessageCursor::<RequestRedraw>::default();
+        let _ = redraws
+            .read(app.world().resource::<Messages<RequestRedraw>>())
+            .count();
+
+        // --- Transition 1: 16:9 -> 4:3 (replaces IsDefaultUiCamera with new CompositeCamera) ---
+        app.world_mut()
+            .resource_mut::<crate::storage::UserSettings>()
+            .four_three = true;
+        // Send a click on the bottom button's 4:3 coordinates (logical (200, 900) -> UV (200/1280, 900/960))
+        // on the EXACT frame `display::update_aspect` spawns the new CompositeCamera with `target_info: None`.
+        let button_uv_4_3 = Vec2::new(200.0 / 1280.0, 900.0 / 960.0);
+        app.world_mut().write_message(HirakuPointerInput {
+            pointer: HirakuPointerId::Pointer(0),
+            uv: button_uv_4_3,
+            phase: HirakuPointerPhase::Press,
+        });
+        app.update();
+
+        let composite_cam = app
+            .world_mut()
+            .query_filtered::<Entity, With<IsDefaultUiCamera>>()
+            .single(app.world())
+            .expect("replacement default UI camera");
+        assert_ne!(composite_cam, world_cam);
+        assert!(
+            app.world().resource::<Messages<PointerInput>>().is_empty(),
+            "pointer input arriving on camera-replacement frame before target_info commits must be deferred"
+        );
+        assert!(
+            redraws
+                .read(app.world().resource::<Messages<RequestRedraw>>())
+                .count()
+                > 0,
+            "camera replacement must request a redraw"
+        );
+
+        // Simulate Bevy's camera_system committing `composite_cam.computed.target_info` to 1280x960
+        // and run PostUpdate so UI layout commits to `composite_cam` (1280x960).
+        app.world_mut()
+            .get_mut::<Camera>(composite_cam)
+            .unwrap()
+            .computed
+            .target_info = Some(RenderTargetInfo {
+            physical_size: UVec2::new(1280, 960),
+            scale_factor: 1.0,
+        });
+        // Run frame: `bridge_virtual_pointers` drains the deferred Press with committed 4:3 coords!
+        app.update();
+        let replayed: Vec<_> = app
+            .world_mut()
+            .resource_mut::<Messages<PointerInput>>()
+            .drain()
+            .collect();
+        assert!(
+            replayed
+                .iter()
+                .any(|p| matches!(p.action, PointerAction::Press(PointerButton::Primary))
+                    && (p.location.position - Vec2::new(200.0, 900.0)).length() < 1e-3),
+            "deferred Press must replay cleanly at committed 4:3 logical coords (200, 900), got {:?}",
+            replayed
+        );
+        // Verify ui_picking hits the button at the replayed location on the committed 4:3 layout.
+        let ptr_entity = app
+            .world_mut()
+            .query_filtered::<Entity, With<PointerId>>()
+            .single(app.world())
+            .unwrap();
+        let press_loc = replayed
+            .iter()
+            .find(|p| matches!(p.action, PointerAction::Press(_)))
+            .unwrap()
+            .location
+            .clone();
+        app.world_mut()
+            .entity_mut(ptr_entity)
+            .insert(bevy::picking::pointer::PointerLocation::new(press_loc));
+        app.world_mut().resource_mut::<Messages<PointerHits>>().clear();
+        app.update();
+        let hits: Vec<_> = app
+            .world_mut()
+            .resource_mut::<Messages<PointerHits>>()
+            .drain()
+            .collect();
+        assert!(
+            hits.iter()
+                .any(|h| h.picks.iter().any(|(e, _)| *e == button)),
+            "replayed 4:3 click must hit button in committed 4:3 layout"
+        );
+        assert_eq!(
+            app.world()
+                .get::<ComputedUiTargetCamera>(button)
+                .and_then(|c| c.get()),
+            Some(composite_cam)
+        );
+
+        // --- Transition 2: 4:3 -> 16:9 (despawns CompositeCamera, restores world_cam whose
+        //     target_info already matches 1280x720 while UI nodes still reference despawned composite_cam!) ---
+        app.world_mut()
+            .resource_mut::<crate::storage::UserSettings>()
+            .four_three = false;
+        let button_uv_16_9 = Vec2::new(200.0 / 1280.0, 660.0 / 720.0);
+        app.world_mut().write_message(HirakuPointerInput {
+            pointer: HirakuPointerId::Pointer(0),
+            uv: button_uv_16_9,
+            phase: HirakuPointerPhase::Press,
+        });
+        app.update();
+
+        // On the switch frame, UI nodes still referenced the despawned composite_cam during `First`,
+        // so the Press must have been deferred rather than dropped into a stale PreUpdate picking pass!
+        assert!(
+            app.world().resource::<Messages<PointerInput>>().is_empty(),
+            "pointer input on 4:3 -> 16:9 switch frame must defer until UI target camera commits"
+        );
+        // By the end of that frame's PostUpdate, UI nodes committed back to `world_cam`.
+        assert_eq!(
+            app.world()
+                .get::<ComputedUiTargetCamera>(button)
+                .and_then(|c| c.get()),
+            Some(world_cam)
+        );
+
+        // Next frame: deferred Press replays against committed 16:9 world_cam & layout!
+        app.update();
+        let replayed_16_9: Vec<_> = app
+            .world_mut()
+            .resource_mut::<Messages<PointerInput>>()
+            .drain()
+            .collect();
+        assert!(
+            replayed_16_9
+                .iter()
+                .any(|p| matches!(p.action, PointerAction::Press(PointerButton::Primary))
+                    && (p.location.position - Vec2::new(200.0, 660.0)).length() < 1e-3),
+            "deferred 16:9 Press must replay cleanly at (200, 660), got {:?}",
+            replayed_16_9
+        );
+        let press_loc_16_9 = replayed_16_9
+            .iter()
+            .find(|p| matches!(p.action, PointerAction::Press(_)))
+            .unwrap()
+            .location
+            .clone();
+        app.world_mut()
+            .entity_mut(ptr_entity)
+            .insert(bevy::picking::pointer::PointerLocation::new(press_loc_16_9));
+        app.world_mut().resource_mut::<Messages<PointerHits>>().clear();
+        app.update();
+        let hits_16_9: Vec<_> = app
+            .world_mut()
+            .resource_mut::<Messages<PointerHits>>()
+            .drain()
+            .collect();
+        assert!(
+            hits_16_9
+                .iter()
+                .any(|h| h.picks.iter().any(|(e, _)| *e == button)),
+            "replayed 16:9 click must hit button in committed 16:9 layout"
+        );
+        let _ = app.world().get::<UiGlobalTransform>(button);
+    }
+
+    #[test]
+    fn explicit_ui_target_camera_subtrees_do_not_defer_pointer_input_or_loop_redraws() {
+        use bevy::{
+            camera::{ComputedCameraValues, RenderTargetInfo, ScalingMode},
+            ecs::message::MessageCursor,
+            ui::{
+                ComputedUiRenderTargetInfo, ComputedUiTargetCamera, UiSystems,
+                picking_backend::{UiPickingSettings, ui_picking},
+                update::propagate_ui_target_cameras,
+            },
+            window::RequestRedraw,
+        };
+
+        let mut app = App::new();
+        app.init_resource::<Assets<Image>>()
+            .init_resource::<bevy::picking::pointer::PointerMap>()
+            .init_resource::<bevy::ui::UiStack>()
+            .init_resource::<bevy::ui::ui_surface::UiSurface>()
+            .init_resource::<bevy::ui::UiScale>()
+            .init_resource::<bevy::text::FontCx>()
+            .init_resource::<bevy::text::RemSize>()
+            .init_resource::<UiPickingSettings>()
+            .init_resource::<crate::storage::UserSettings>()
+            .init_resource::<crate::script::story::ScriptRuntimeState>()
+            .init_resource::<crate::effect::stage_composition::CompositionGpu>()
+            .add_message::<HirakuPointerInput>()
+            .add_message::<HirakuScrollInput>()
+            .add_message::<HirakuActionInput>()
+            .add_message::<HirakuTextInput>()
+            .add_message::<PointerInput>()
+            .add_message::<PointerScroll>()
+            .add_message::<bevy::picking::backend::PointerHits>()
+            .add_message::<RequestRedraw>()
+            .add_plugins((
+                bevy::app::HierarchyPropagatePlugin::<ComputedUiTargetCamera>::new(PostUpdate),
+                bevy::app::HierarchyPropagatePlugin::<ComputedUiRenderTargetInfo>::new(PostUpdate),
+            ))
+            .configure_sets(
+                PostUpdate,
+                (
+                    UiSystems::Prepare,
+                    UiSystems::Propagate,
+                    UiSystems::Content,
+                    UiSystems::Layout,
+                )
+                    .chain(),
+            )
+            .configure_sets(
+                PostUpdate,
+                (
+                    bevy::app::PropagateSet::<ComputedUiTargetCamera>::default(),
+                    bevy::app::PropagateSet::<ComputedUiRenderTargetInfo>::default(),
+                )
+                    .in_set(UiSystems::Propagate),
+            )
+            .add_systems(
+                First,
+                bridge_virtual_pointers.after(crate::display::DisplayAspectSync),
+            )
+            .add_systems(PreUpdate, ui_picking)
+            .add_systems(
+                PostUpdate,
+                (
+                    propagate_ui_target_cameras.in_set(UiSystems::Prepare),
+                    bevy::ui::ui_layout_system.in_set(UiSystems::Layout),
+                ),
+            );
+        crate::display::install(&mut app);
+
+        let logical_16_9 = UVec2::new(1280, 720);
+        let output_image = app.world_mut().resource_mut::<Assets<Image>>().add(
+            crate::render::camera::new_canvas_target_image(logical_16_9.x, logical_16_9.y),
+        );
+        let editor_image = app.world_mut().resource_mut::<Assets<Image>>().add(
+            crate::render::camera::new_canvas_target_image(1920, 1080),
+        );
+        let canvas = HirakuCanvas::new(output_image.clone(), logical_16_9);
+        let initial_rt = RenderTarget::Image(canvas.image_render_target());
+        app.insert_resource(canvas)
+            .insert_resource(crate::display::DesignCanvasSize(logical_16_9))
+            .insert_resource(HirakuInputTarget(output_image));
+
+        let world_cam = app
+            .world_mut()
+            .spawn((
+                crate::render::camera::WorldCamera,
+                IsDefaultUiCamera,
+                initial_rt,
+                Projection::Orthographic(OrthographicProjection {
+                    scaling_mode: ScalingMode::Fixed {
+                        width: logical_16_9.x as f32,
+                        height: logical_16_9.y as f32,
+                    },
+                    ..OrthographicProjection::default_3d()
+                }),
+                Camera {
+                    order: -1,
+                    computed: ComputedCameraValues {
+                        target_info: Some(RenderTargetInfo {
+                            physical_size: logical_16_9,
+                            scale_factor: 1.0,
+                        }),
+                        ..default()
+                    },
+                    ..default()
+                },
+            ))
+            .id();
+
+        // Separate host/editor UI camera (like `EditorCamera` in in-process WASM editor).
+        let editor_cam = app
+            .world_mut()
+            .spawn((
+                Camera2d,
+                RenderTarget::Image(editor_image.into()),
+                Camera {
+                    order: 10,
+                    computed: ComputedCameraValues {
+                        target_info: Some(RenderTargetInfo {
+                            physical_size: UVec2::new(1920, 1080),
+                            scale_factor: 1.0,
+                        }),
+                        ..default()
+                    },
+                    ..default()
+                },
+            ))
+            .id();
+
+        // Default-camera game UI subtree (no explicit `UiTargetCamera`).
+        let game_root = app
+            .world_mut()
+            .spawn((
+                Node {
+                    width: percent(100.0),
+                    height: percent(100.0),
+                    ..default()
+                },
+                Pickable::IGNORE,
+                InheritedVisibility::VISIBLE,
+            ))
+            .id();
+        let game_button = app
+            .world_mut()
+            .spawn((
+                Node {
+                    width: px(200.0),
+                    height: px(80.0),
+                    ..default()
+                },
+                Pickable::default(),
+                InheritedVisibility::VISIBLE,
+                ChildOf(game_root),
+            ))
+            .id();
+
+        // Explicitly targeted editor UI subtrees: `UiTargetCamera(editor_cam)` is placed ONLY
+        // on the roots while nested `ChildOf` descendants carry NO `UiTargetCamera` component.
+        let editor_root = app
+            .world_mut()
+            .spawn((
+                Node {
+                    width: percent(100.0),
+                    height: percent(100.0),
+                    ..default()
+                },
+                UiTargetCamera(editor_cam),
+                InheritedVisibility::VISIBLE,
+            ))
+            .id();
+        let editor_workbench = app
+            .world_mut()
+            .spawn((Node::default(), ChildOf(editor_root)))
+            .id();
+        let editor_toolbar = app
+            .world_mut()
+            .spawn((Node::default(), ChildOf(editor_workbench)))
+            .id();
+        let editor_leaf = app
+            .world_mut()
+            .spawn((Node::default(), ChildOf(editor_toolbar)))
+            .id();
+
+        let tooltip_root = app
+            .world_mut()
+            .spawn((Node::default(), UiTargetCamera(editor_cam)))
+            .id();
+        let tooltip_label = app
+            .world_mut()
+            .spawn((Node::default(), ChildOf(tooltip_root)))
+            .id();
+
+        // Initial PostUpdate propagates `world_cam` to `game_*` and `editor_cam` to `editor_*`/`tooltip_*`.
+        app.update();
+        assert_eq!(
+            app.world()
+                .get::<ComputedUiTargetCamera>(game_button)
+                .and_then(|c| c.get()),
+            Some(world_cam)
+        );
+        for descendant in [editor_workbench, editor_toolbar, editor_leaf, tooltip_label] {
+            assert!(
+                app.world().get::<UiTargetCamera>(descendant).is_none(),
+                "descendants must not carry explicit UiTargetCamera"
+            );
+            assert_eq!(
+                app.world()
+                    .get::<ComputedUiTargetCamera>(descendant)
+                    .and_then(|c| c.get()),
+                Some(editor_cam),
+                "descendants must inherit ComputedUiTargetCamera(editor_cam)"
+            );
+        }
+
+        // 1. Steady state: pointer input dispatches immediately without deferral, and subsequent
+        //    idle frames emit zero RequestRedraw messages.
+        app.world_mut().write_message(HirakuPointerInput {
+            pointer: HirakuPointerId::Pointer(0),
+            uv: Vec2::new(0.25, 0.5),
+            phase: HirakuPointerPhase::Press,
+        });
+        app.update();
+        let immediate: Vec<_> = app
+            .world_mut()
+            .resource_mut::<Messages<PointerInput>>()
+            .drain()
+            .collect();
+        assert!(
+            immediate
+                .iter()
+                .any(|p| matches!(p.action, PointerAction::Press(PointerButton::Primary))),
+            "pointer Press must NOT be deferred when explicit UiTargetCamera subtrees exist"
+        );
+
+        let mut redraws = MessageCursor::<RequestRedraw>::default();
+        let _ = redraws
+            .read(app.world().resource::<Messages<RequestRedraw>>())
+            .count();
+        app.update();
+        assert_eq!(
+            redraws
+                .read(app.world().resource::<Messages<RequestRedraw>>())
+                .count(),
+            0,
+            "explicit UiTargetCamera descendants must not trigger an endless redraw loop"
+        );
+
+        // 2. Replace `IsDefaultUiCamera` (16:9 -> 4:3): input defers on the uncommitted switch
+        //    frame, then replays immediately once the default UI camera subtree commits.
+        app.world_mut()
+            .resource_mut::<crate::storage::UserSettings>()
+            .four_three = true;
+        app.world_mut().write_message(HirakuPointerInput {
+            pointer: HirakuPointerId::Pointer(0),
+            uv: Vec2::new(0.5, 0.75),
+            phase: HirakuPointerPhase::Release,
+        });
+        app.update();
+        assert!(
+            app.world().resource::<Messages<PointerInput>>().is_empty(),
+            "input on uncommitted camera-replacement frame must still defer for 1 frame"
+        );
+
+        let composite_cam = app
+            .world_mut()
+            .query_filtered::<Entity, With<IsDefaultUiCamera>>()
+            .single(app.world())
+            .expect("replacement composite camera");
+        app.world_mut()
+            .get_mut::<Camera>(composite_cam)
+            .unwrap()
+            .computed
+            .target_info = Some(RenderTargetInfo {
+            physical_size: UVec2::new(1280, 960),
+            scale_factor: 1.0,
+        });
+
+        // Next frame: default-camera subtree committed to `composite_cam` while editor descendants
+        // still target `editor_cam` -> deferred Release must replay immediately!
+        app.update();
+        assert_eq!(
+            app.world()
+                .get::<ComputedUiTargetCamera>(editor_leaf)
+                .and_then(|c| c.get()),
+            Some(editor_cam)
+        );
+        let replayed: Vec<_> = app
+            .world_mut()
+            .resource_mut::<Messages<PointerInput>>()
+            .drain()
+            .collect();
+        assert!(
+            replayed
+                .iter()
+                .any(|p| matches!(p.action, PointerAction::Release(PointerButton::Primary))
+                    && (p.location.position - Vec2::new(640.0, 720.0)).length() < 1e-3),
+            "deferred Release must replay at 4:3 logical (640, 720) despite editor subtree, got {:?}",
+            replayed
+        );
+
+        // Following idle frame must emit zero redraw requests.
+        let _ = redraws
+            .read(app.world().resource::<Messages<RequestRedraw>>())
+            .count();
+        app.update();
+        assert_eq!(
+            redraws
+                .read(app.world().resource::<Messages<RequestRedraw>>())
+                .count(),
+            0,
+            "idle frame after camera replacement commit must not request redraws"
+        );
+    }
+
+    #[test]
+    fn pointer_deferral_window_is_bounded_and_flushes_safely_when_camera_cannot_commit() {
+        use bevy::{
+            camera::{ComputedCameraValues, RenderTargetInfo},
+            ecs::message::MessageCursor,
+            window::RequestRedraw,
+        };
+
+        let mut app = App::new();
+        let image = Handle::<Image>::default();
+        let canvas = HirakuCanvas::new(image.clone(), UVec2::new(1280, 720));
+        let rt = RenderTarget::Image(canvas.image_render_target());
+        app.init_resource::<bevy::picking::pointer::PointerMap>()
+            .insert_resource(canvas)
+            .insert_resource(HirakuInputTarget(image))
+            .add_message::<HirakuPointerInput>()
+            .add_message::<HirakuScrollInput>()
+            .add_message::<PointerInput>()
+            .add_message::<PointerScroll>()
+            .add_message::<RequestRedraw>()
+            .add_systems(First, bridge_virtual_pointers);
+
+        let initial_cam = app
+            .world_mut()
+            .spawn((
+                IsDefaultUiCamera,
+                rt.clone(),
+                Camera {
+                    computed: ComputedCameraValues {
+                        target_info: Some(RenderTargetInfo {
+                            physical_size: UVec2::new(1280, 720),
+                            scale_factor: 1.0,
+                        }),
+                        ..default()
+                    },
+                    ..default()
+                },
+            ))
+            .id();
+        app.update();
+
+        // Replace `IsDefaultUiCamera` with a camera whose `computed.target_info` never commits,
+        // and pump more than `MAX_DEFERRED_INPUT_SAMPLES` events across the deferral window.
+        app.world_mut().entity_mut(initial_cam).despawn();
+        app.world_mut()
+            .spawn((IsDefaultUiCamera, rt, Camera::default()));
+
+        for i in 0..(MAX_DEFERRED_INPUT_SAMPLES + 32) {
+            let u = (i as f32 + 1.0) / (MAX_DEFERRED_INPUT_SAMPLES as f32 + 64.0);
+            app.world_mut().write_message(HirakuPointerInput {
+                pointer: HirakuPointerId::Pointer(0),
+                uv: Vec2::new(u, 0.5),
+                phase: HirakuPointerPhase::Move,
+            });
+        }
+        app.world_mut().write_message(HirakuPointerInput {
+            pointer: HirakuPointerId::Pointer(0),
+            uv: Vec2::new(0.5, 0.5),
+            phase: HirakuPointerPhase::Press,
+        });
+        for i in 0..(MAX_DEFERRED_INPUT_SAMPLES + 16) {
+            app.world_mut().write_message(HirakuScrollInput {
+                pointer: HirakuPointerId::Pointer(0),
+                uv: Vec2::new(0.5, 0.5),
+                delta: Vec2::new(0.0, i as f32 + 1.0),
+                unit: HirakuScrollUnit::Pixel,
+            });
+        }
+
+        for frame in 0..MAX_DEFERRED_PRESENTATION_FRAMES {
+            app.update();
+            assert!(
+                app.world().resource::<Messages<PointerInput>>().is_empty(),
+                "frame {frame} within bounded deferral window should defer"
+            );
+        }
+
+        // Next update hits the fail-safe bound: queued pointer and scroll events flush
+        // (each capped at MAX_DEFERRED_INPUT_SAMPLES) against the canvas fallback geometry.
+        app.update();
+        let flushed: Vec<_> = app
+            .world_mut()
+            .resource_mut::<Messages<PointerInput>>()
+            .drain()
+            .collect();
+        let press_count = flushed
+            .iter()
+            .filter(|p| matches!(p.action, PointerAction::Press(PointerButton::Primary)))
+            .count();
+        let scroll_count = flushed
+            .iter()
+            .filter(|p| matches!(p.action, PointerAction::Scroll { .. }))
+            .count();
+        assert_eq!(
+            press_count, 1,
+            "most recent Press must survive bounded queue cap"
+        );
+        assert_eq!(
+            scroll_count, MAX_DEFERRED_INPUT_SAMPLES,
+            "deferred scrolls must be capped at MAX_DEFERRED_INPUT_SAMPLES"
+        );
+        // Overflowing Move samples coalesce per pointer instead of evicting lifecycle events:
+        // the latest hover position survives and far fewer than the raw count replay.
+        let expected_last_u = (MAX_DEFERRED_INPUT_SAMPLES as f32 + 32.0)
+            / (MAX_DEFERRED_INPUT_SAMPLES as f32 + 64.0);
+        let press_index = flushed
+            .iter()
+            .position(|p| matches!(p.action, PointerAction::Press(PointerButton::Primary)))
+            .expect("deferred Press flushed");
+        // Scroll replay emits its own location Moves after pointer samples; count only the
+        // pointer Moves replayed before the Press.
+        let moves: Vec<_> = flushed[..press_index]
+            .iter()
+            .filter(|p| matches!(p.action, PointerAction::Move { .. }))
+            .collect();
+        assert!(
+            moves.len() <= MAX_DEFERRED_INPUT_SAMPLES,
+            "deferred moves must stay bounded, got {}",
+            moves.len()
+        );
+        assert!(
+            moves
+                .iter()
+                .any(|p| (p.location.position.x - expected_last_u * 1280.0).abs() < 1e-2),
+            "latest deferred Move position must survive coalescing"
+        );
+        assert!(
+            flushed
+                .iter()
+                .any(|p| matches!(p.action, PointerAction::Press(PointerButton::Primary))
+                    && (p.location.position - Vec2::new(640.0, 360.0)).length() < 1e-3),
+            "most recent Press must flush cleanly at (640, 360)"
+        );
+
+        // Subsequent idle frames must NOT keep requesting redraws forever, and new input
+        // must dispatch immediately on the frame it arrives.
+        let mut redraws = MessageCursor::<RequestRedraw>::default();
+        let _ = redraws
+            .read(app.world().resource::<Messages<RequestRedraw>>())
+            .count();
+        app.update();
+        assert_eq!(
+            redraws
+                .read(app.world().resource::<Messages<RequestRedraw>>())
+                .count(),
+            0,
+            "fail-safe must stop requesting endless deferral redraws"
+        );
+
+        app.world_mut().write_message(HirakuPointerInput {
+            pointer: HirakuPointerId::Pointer(0),
+            uv: Vec2::new(0.5, 0.5),
+            phase: HirakuPointerPhase::Release,
+        });
+        app.update();
+        let post_failsafe: Vec<_> = app
+            .world_mut()
+            .resource_mut::<Messages<PointerInput>>()
+            .drain()
+            .collect();
+        assert!(
+            post_failsafe
+                .iter()
+                .any(|p| matches!(p.action, PointerAction::Release(PointerButton::Primary))),
+            "subsequent pointer input after fail-safe must dispatch immediately"
+        );
+    }
+
+    #[test]
+    fn replacing_default_ui_camera_every_frame_cannot_defer_input_past_deadline() {
+        use bevy::{
+            camera::{ComputedCameraValues, RenderTargetInfo},
+            ecs::message::MessageCursor,
+            window::RequestRedraw,
+        };
+
+        let mut app = App::new();
+        let image = Handle::<Image>::default();
+        let canvas = HirakuCanvas::new(image.clone(), UVec2::new(1280, 720));
+        let rt = RenderTarget::Image(canvas.image_render_target());
+        app.init_resource::<bevy::picking::pointer::PointerMap>()
+            .insert_resource(canvas)
+            .insert_resource(HirakuInputTarget(image))
+            .add_message::<HirakuPointerInput>()
+            .add_message::<HirakuScrollInput>()
+            .add_message::<PointerInput>()
+            .add_message::<PointerScroll>()
+            .add_message::<RequestRedraw>()
+            .add_systems(First, bridge_virtual_pointers);
+        let committed_camera = || Camera {
+            computed: ComputedCameraValues {
+                target_info: Some(RenderTargetInfo {
+                    physical_size: UVec2::new(1280, 720),
+                    scale_factor: 1.0,
+                }),
+                ..default()
+            },
+            ..default()
+        };
+        let mut cam = app
+            .world_mut()
+            .spawn((IsDefaultUiCamera, rt.clone(), committed_camera()))
+            .id();
+        app.update();
+        let mut replace_camera = |app: &mut App| {
+            app.world_mut().entity_mut(cam).despawn();
+            cam = app
+                .world_mut()
+                .spawn((IsDefaultUiCamera, rt.clone(), committed_camera()))
+                .id();
+        };
+        let drain = |app: &mut App| -> Vec<PointerInput> {
+            app.world_mut()
+                .resource_mut::<Messages<PointerInput>>()
+                .drain()
+                .collect()
+        };
+
+        app.world_mut().write_message(HirakuPointerInput {
+            pointer: HirakuPointerId::Pointer(0),
+            uv: Vec2::new(0.5, 0.5),
+            phase: HirakuPointerPhase::Press,
+        });
+        let mut dispatched_at = None;
+        for frame in 0..=MAX_DEFERRED_PRESENTATION_FRAMES as usize {
+            replace_camera(&mut app);
+            app.update();
+            if drain(&mut app)
+                .iter()
+                .any(|p| matches!(p.action, PointerAction::Press(PointerButton::Primary)))
+            {
+                dispatched_at = Some(frame);
+                break;
+            }
+        }
+        assert_eq!(
+            dispatched_at,
+            Some(MAX_DEFERRED_PRESENTATION_FRAMES as usize),
+            "camera identity churn must not reset the deferral deadline"
+        );
+
+        // Camera keeps being replaced every frame: no further deferral redraw requests, and
+        // new input dispatches on the frame it arrives.
+        let mut redraws = MessageCursor::<RequestRedraw>::default();
+        let _ = redraws
+            .read(app.world().resource::<Messages<RequestRedraw>>())
+            .count();
+        for _ in 0..3 {
+            replace_camera(&mut app);
+            app.update();
+        }
+        assert_eq!(
+            redraws
+                .read(app.world().resource::<Messages<RequestRedraw>>())
+                .count(),
+            0,
+            "repeated camera replacement must stop requesting deferral redraws after the deadline"
+        );
+        app.world_mut().write_message(HirakuPointerInput {
+            pointer: HirakuPointerId::Pointer(0),
+            uv: Vec2::new(0.5, 0.5),
+            phase: HirakuPointerPhase::Release,
+        });
+        replace_camera(&mut app);
+        app.update();
+        assert!(
+            drain(&mut app)
+                .iter()
+                .any(|p| matches!(p.action, PointerAction::Release(PointerButton::Primary))),
+            "input after the deadline must dispatch immediately despite continued camera churn"
+        );
+    }
+}
+
+/// Maximum consecutive frames `bridge_virtual_pointers` may defer incoming host
+/// pointer/scroll samples while waiting for a default UI camera replacement or
+/// UI target-camera propagation to commit.
+const MAX_DEFERRED_PRESENTATION_FRAMES: u8 = 8;
+
+/// Hard upper bound on queued pointer/scroll events retained across a transient
+/// camera-commit deferral window.
+const MAX_DEFERRED_INPUT_SAMPLES: usize = 512;
+
+#[derive(Default)]
+pub(crate) struct PointerPresentationState {
+    last_presentation: Option<(UVec2, UVec2, u32, Option<(UVec2, u32)>)>,
+    last_ui_camera: Option<Entity>,
+    awaiting_camera_commit: Option<Entity>,
+    /// Consecutive frames host input has been deferred. Deliberately NOT reset when the
+    /// default UI camera identity changes, so replacing it every frame cannot defer forever;
+    /// only a frame that dispatches without needing a commit (or a full state reset) clears it.
+    deferred_frames: u8,
+    mismatch_redraw_frames: u8,
+    deferred_pointers: Vec<HirakuPointerInput>,
+    deferred_scrolls: std::collections::VecDeque<HirakuScrollInput>,
+    /// Pointers whose deferred lifecycle samples had to be discarded because the queue
+    /// overflowed with nothing left to coalesce. They are cancelled before replay.
+    overflow_cancel: DeferredOverflow,
+}
+
+#[derive(Default)]
+struct DeferredOverflow {
+    pointers: Vec<HirakuPointerId>,
+    /// Too many distinct pointers to track individually: cancel every active pointer.
+    all: bool,
+}
+
+impl DeferredOverflow {
+    fn mark(&mut self, pointer: HirakuPointerId) {
+        if self.all || self.pointers.contains(&pointer) {
+            return;
+        }
+        if self.pointers.len() >= MAX_DEFERRED_INPUT_SAMPLES {
+            self.all = true;
+            self.pointers.clear();
+        } else {
+            self.pointers.push(pointer);
+        }
+    }
+
+    fn affects(&self, pointer: HirakuPointerId) -> bool {
+        self.all || self.pointers.contains(&pointer)
+    }
+
+    fn is_empty(&self) -> bool {
+        !self.all && self.pointers.is_empty()
+    }
+}
+
+impl PointerPresentationState {
+    /// Drops samples whose effect is fully superseded by a later sample of the same pointer:
+    /// a `Move` immediately followed (for that pointer) by another `Move`, or a `Reproject`
+    /// followed by another `Reproject`. Press/Release/Cancel and their relative order are
+    /// never touched, and the latest position of every pointer between lifecycle events is kept.
+    fn coalesce_superseded(queue: &mut Vec<HirakuPointerInput>) {
+        let mut next_phase: HashMap<HirakuPointerId, HirakuPointerPhase> = HashMap::new();
+        let mut keep = vec![true; queue.len()];
+        for (index, sample) in queue.iter().enumerate().rev() {
+            let superseded = matches!(
+                (sample.phase, next_phase.get(&sample.pointer)),
+                (HirakuPointerPhase::Move, Some(HirakuPointerPhase::Move))
+                    | (HirakuPointerPhase::Reproject, Some(HirakuPointerPhase::Reproject))
+            );
+            if superseded {
+                keep[index] = false;
+            } else {
+                next_phase.insert(sample.pointer, sample.phase);
+            }
+        }
+        let mut keep = keep.into_iter();
+        queue.retain(|_| keep.next().unwrap_or(true));
+    }
+
+    /// Bounded insertion: when full, coalesce superseded motion first; if the queue still
+    /// consists solely of lifecycle events (faithful replay impossible), discard it and mark
+    /// every pointer it referenced for an explicit cancel before the remaining input replays.
+    fn queue_pointer(&mut self, sample: HirakuPointerInput) {
+        if self.deferred_pointers.len() >= MAX_DEFERRED_INPUT_SAMPLES {
+            Self::coalesce_superseded(&mut self.deferred_pointers);
+        }
+        if self.deferred_pointers.len() >= MAX_DEFERRED_INPUT_SAMPLES {
+            for discarded in self.deferred_pointers.drain(..) {
+                self.overflow_cancel.mark(discarded.pointer);
+            }
+        }
+        self.deferred_pointers.push(sample);
+    }
+
+    fn queue_deferred(
+        &mut self,
+        pointers: impl IntoIterator<Item = HirakuPointerInput>,
+        scrolls: impl IntoIterator<Item = HirakuScrollInput>,
+    ) {
+        for sample in pointers {
+            self.queue_pointer(sample);
+        }
+        for scroll in scrolls {
+            if self.deferred_scrolls.len() >= MAX_DEFERRED_INPUT_SAMPLES {
+                self.deferred_scrolls.pop_front();
+            }
+            self.deferred_scrolls.push_back(scroll);
+        }
+    }
+}
+
+fn inherits_default_ui_camera(
+    entity: Entity,
+    parents: &Query<&ChildOf>,
+    explicit_ui_targets: &Query<(), With<UiTargetCamera>>,
+) -> bool {
+    !explicit_ui_targets.contains(entity)
+        && !parents
+            .iter_ancestors(entity)
+            .any(|ancestor| explicit_ui_targets.contains(ancestor))
 }
 
 pub(crate) fn bridge_virtual_pointers(
     mut redraw: crate::redraw::Redraw,
     mut commands: Commands,
-    canvas: Option<Res<HirakuCanvas>>,
-    target: Option<Res<HirakuInputTarget>>,
-    camera_views: Option<Res<crate::render::camera::CameraState>>,
+    (canvas, target, camera_views): (
+        Option<Res<HirakuCanvas>>,
+        Option<Res<HirakuInputTarget>>,
+        Option<Res<crate::render::camera::CameraState>>,
+    ),
     mut input: MessageReader<HirakuPointerInput>,
     mut scrolls: MessageReader<HirakuScrollInput>,
     mut output: MessageWriter<PointerInput>,
-    mut pointers: Local<HashMap<HirakuPointerId, (Vec2, Entity)>>,
-    retired: Query<(Entity, &PointerId), With<RetiredTouchPointer>>,
+    mut pointers: Local<HashMap<HirakuPointerId, VirtualPointerState>>,
+    mut presentation: Local<PointerPresentationState>,
+    (retired, mut pointer_locations, ui_cameras, ui_nodes, explicit_ui_targets): (
+        Query<(Entity, &PointerId), With<RetiredTouchPointer>>,
+        Query<&mut bevy::picking::pointer::PointerLocation, Without<RetiredTouchPointer>>,
+        Query<(Entity, &Camera, &RenderTarget), With<IsDefaultUiCamera>>,
+        Query<(Entity, &bevy::ui::ComputedUiTargetCamera), (With<Node>, Without<UiTargetCamera>)>,
+        Query<(), With<UiTargetCamera>>,
+    ),
     hover: Option<Res<bevy::picking::hover::HoverMap>>,
     parents: Query<&ChildOf>,
     scroll_nodes: Query<&Node, With<ScrollPosition>>,
@@ -592,29 +2286,236 @@ pub(crate) fn bridge_virtual_pointers(
             retire_touch_pointer(pointer, &mut pointers, &mut commands);
             gestures.remove(&pointer);
         });
-        for (_, (_, entity)) in pointers.drain() {
-            commands.entity(entity).try_insert(RetiredTouchPointer(false));
+        for (_, state) in pointers.drain() {
+            commands.entity(state.entity).try_insert(RetiredTouchPointer(false));
         }
+        *presentation = PointerPresentationState::default();
         gestures.clear();
         input.clear();
         scrolls.clear();
         return;
     };
-    let Some(target) = RenderTarget::Image(target.0.clone().into()).normalize(None) else {
+    let ui_camera_count = ui_cameras.iter().count();
+    if ui_camera_count > 1 || (ui_camera_count == 0 && presentation.last_ui_camera.is_some()) {
+        // Transient gap or duplicate `IsDefaultUiCamera` while replacing the default UI camera:
+        // queue host input until the replacement camera and UI layout commit, bounded by
+        // `MAX_DEFERRED_PRESENTATION_FRAMES` so an unresolved camera state cannot wedge input.
+        if presentation.deferred_frames < MAX_DEFERRED_PRESENTATION_FRAMES {
+            presentation.deferred_frames += 1;
+            redraw.request();
+            presentation.queue_deferred(input.read().copied(), scrolls.read().copied());
+            return;
+        }
+        if ui_camera_count == 0 {
+            presentation.last_ui_camera = None;
+        }
+        presentation.awaiting_camera_commit = None;
+    }
+    let committed_camera = if ui_camera_count == 1 {
+        ui_cameras.single().ok()
+    } else {
+        ui_cameras.iter().next()
+    };
+    let committed_camera_geometry = committed_camera.and_then(|(_, cam, _)| {
+        let phys = cam.physical_viewport_size()?;
+        let scale = cam.target_scaling_factor()?;
+        (phys.x > 0 && phys.y > 0 && scale.is_finite() && scale > 0.0)
+            .then_some((phys, scale))
+    });
+    // `display::update_aspect` mutates `HirakuCanvas` and can replace the `IsDefaultUiCamera`
+    // entity in `First`, whereas Bevy's `camera_system`, `propagate_ui_target_cameras`, and
+    // `ui_layout_system` commit `Camera::computed`, `ComputedUiTargetCamera`, and `ComputedNode`
+    // in `PostUpdate`.
+    // - Across an `IsDefaultUiCamera` replacement (or when a newly spawned camera lacks committed
+    //   `target_info`, or default-targeted UI nodes still reference a previous camera), defer
+    //   incoming host pointer/scroll events so they replay cleanly once UI layout commits.
+    // - Subtrees rooted at an explicit `UiTargetCamera` (e.g. in-process editor UI) never
+    //   target `IsDefaultUiCamera` and are excluded by walking `ChildOf` ancestors.
+    // - For same-camera resizes/scale updates, keep picking aligned with committed camera
+    //   geometry on this frame and wake the next frame so stationary pointers reproject.
+    let committed_matches_canvas = committed_camera_geometry.is_none_or(|(phys, scale)| {
+        phys == canvas.render_size() && (scale - canvas.render_scale()).abs() <= 1e-6
+    });
+    if ui_camera_count == 1
+        && let Some((cam_entity, _, _)) = committed_camera
+    {
+        let camera_replaced = presentation
+            .last_ui_camera
+            .is_some_and(|prev| prev != cam_entity);
+        presentation.last_ui_camera = Some(cam_entity);
+        let ui_nodes_stale = ui_nodes.iter().any(|(entity, target_cam)| {
+            target_cam.get().is_some_and(|e| e != cam_entity)
+                && inherits_default_ui_camera(entity, &parents, &explicit_ui_targets)
+        });
+        let needs_commit = camera_replaced || committed_camera_geometry.is_none() || ui_nodes_stale;
+        if needs_commit && presentation.deferred_frames < MAX_DEFERRED_PRESENTATION_FRAMES {
+            presentation.awaiting_camera_commit = Some(cam_entity);
+        }
+        if presentation.awaiting_camera_commit.is_some() {
+            let ready = !camera_replaced
+                && committed_camera_geometry.is_some()
+                && committed_matches_canvas
+                && !ui_nodes_stale;
+            if ready {
+                presentation.awaiting_camera_commit = None;
+                presentation.deferred_frames = 0;
+            } else if presentation.deferred_frames < MAX_DEFERRED_PRESENTATION_FRAMES {
+                presentation.deferred_frames += 1;
+                redraw.request();
+                presentation.queue_deferred(input.read().copied(), scrolls.read().copied());
+                return;
+            } else {
+                presentation.awaiting_camera_commit = None;
+            }
+        } else if !needs_commit {
+            presentation.deferred_frames = 0;
+        }
+    } else if ui_camera_count == 0 {
+        presentation.deferred_frames = 0;
+    }
+    if !committed_matches_canvas {
+        if presentation.mismatch_redraw_frames < MAX_DEFERRED_PRESENTATION_FRAMES {
+            presentation.mismatch_redraw_frames += 1;
+            redraw.request();
+        }
+    } else {
+        presentation.mismatch_redraw_frames = 0;
+    }
+    let active_picking_logical_size = committed_camera_geometry
+        .map(|(phys, scale)| phys.as_vec2() / scale)
+        .unwrap_or_else(|| canvas.picking_logical_size());
+    let Some(target) = committed_camera
+        .and_then(|(_, _, rt)| rt.normalize(None))
+        .or_else(|| {
+            RenderTarget::Image(bevy::camera::ImageRenderTarget {
+                handle: target.0.clone(),
+                scale_factor: canvas.render_scale(),
+            })
+            .normalize(None)
+        })
+    else {
+        presentation.deferred_pointers.clear();
+        presentation.deferred_scrolls.clear();
         return;
     };
+    let presentation_key = (
+        canvas.logical_size(),
+        canvas.render_size(),
+        canvas.render_scale().to_bits(),
+        committed_camera_geometry.map(|(phys, scale)| (phys, scale.to_bits())),
+    );
+    let presentation_changed = presentation
+        .last_presentation
+        .is_some_and(|prev| prev != presentation_key);
+    presentation.last_presentation = Some(presentation_key);
+
+    // Keep stationary virtual pointers synchronized when render_scale, aspect,
+    // committed camera/layout geometry, or UI/canvas camera views change: reproject
+    // from retained presentation UV and rebase cached positions so the next input
+    // sample produces no artificial delta.
+    for (pointer_id, state) in pointers.iter_mut() {
+        let reprojected = ui_picking_position_for_size(
+            state.uv,
+            canvas.logical_size().as_vec2(),
+            active_picking_logical_size,
+            camera_views.as_deref(),
+        );
+        let position_changed = (reprojected - state.position).length_squared() > 1e-6;
+        let mut target_changed = false;
+        if let Ok(mut loc) = pointer_locations.get_mut(state.entity) {
+            if let Some(current) = loc.location.as_mut() {
+                if current.target != target {
+                    current.target = target.clone();
+                    target_changed = true;
+                }
+                if position_changed || target_changed {
+                    current.position = reprojected;
+                }
+            }
+        }
+        if position_changed || target_changed || presentation_changed {
+            state.position = reprojected;
+            let cancel_gesture = gestures
+                .get(pointer_id)
+                .is_some_and(|gesture| {
+                    presentation_changed && (gesture.dragging || gesture.stroke.captured)
+                });
+            if cancel_gesture {
+                output.write(PointerInput::new(
+                    pointer_id.picking_id(),
+                    Location {
+                        target: target.clone(),
+                        position: reprojected,
+                    },
+                    PointerAction::Cancel,
+                ));
+                gestures.remove(pointer_id);
+            } else if let Some(gesture) = gestures.get_mut(pointer_id) {
+                gesture.origin = reprojected;
+                gesture.last = reprojected;
+            }
+        }
+    }
     multi_touch.synchronize(|finger| {
         let pointer = HirakuPointerId::Touch(finger);
         cancel_touch_pick(pointer, &pointers, &target, &mut output);
         retire_touch_pointer(pointer, &mut pointers, &mut commands);
         gestures.remove(&pointer);
     });
-    for sample in input.read() {
+    // Deferred-queue overflow discarded lifecycle samples: explicitly cancel every affected
+    // pointer that is still active so no contact stays stranded in multi-touch recognition,
+    // picking press/capture, or a touch scroll gesture. Remaining samples replay afterwards.
+    let overflow = std::mem::take(&mut presentation.overflow_cancel);
+    if !overflow.is_empty() {
+        let mut affected: Vec<HirakuPointerId> = multi_touch
+            .active_ids()
+            .iter()
+            .map(|&finger| HirakuPointerId::Touch(finger))
+            .chain(pointers.keys().copied())
+            .filter(|&pointer| overflow.affects(pointer))
+            .collect();
+        affected.sort_by_key(|pointer| match *pointer {
+            HirakuPointerId::Pointer(id) => (0, id),
+            HirakuPointerId::Touch(id) => (1, id),
+        });
+        affected.dedup();
+        for pointer in affected {
+            if let HirakuPointerId::Touch(finger) = pointer {
+                if multi_touch.active_ids().contains(&finger) {
+                    let uv = pointers.get(&pointer).map_or(Vec2::ZERO, |state| state.uv);
+                    let _ = multi_touch.sample(
+                        &HirakuPointerInput {
+                            pointer,
+                            uv,
+                            phase: HirakuPointerPhase::Cancel,
+                        },
+                        &mut commands,
+                    );
+                }
+                cancel_touch_pick(pointer, &pointers, &target, &mut output);
+                retire_touch_pointer(pointer, &mut pointers, &mut commands);
+            } else {
+                cancel_touch_pick(pointer, &pointers, &target, &mut output);
+            }
+            gestures.remove(&pointer);
+        }
+    }
+    let pointer_samples: Vec<HirakuPointerInput> = presentation
+        .deferred_pointers
+        .drain(..)
+        .chain(input.read().copied())
+        .collect();
+    let scroll_samples: Vec<HirakuScrollInput> = presentation
+        .deferred_scrolls
+        .drain(..)
+        .chain(scrolls.read().copied())
+        .collect();
+    for sample in pointer_samples {
         if !sample.uv.is_finite() {
             continue;
         }
         redraw.request();
-        let decision = multi_touch.sample(sample, &mut commands);
+        let decision = multi_touch.sample(&sample, &mut commands);
         if sample.phase == HirakuPointerPhase::Press && multi_touch.active_ids().len() > 1 {
             for gesture in gestures.values_mut() { gesture.stroke.cancel(); }
         }
@@ -645,15 +2546,42 @@ pub(crate) fn bridge_virtual_pointers(
             }
         }
         let uv = sample.uv.clamp(Vec2::ZERO, Vec2::ONE);
-        let position = camera_views
-            .as_ref()
-            .map_or(uv, |views| views.ui_source_uv(uv, canvas.size.as_vec2()))
-            * canvas.size.as_vec2();
+        let position = ui_picking_position_for_size(
+            uv,
+            canvas.logical_size().as_vec2(),
+            active_picking_logical_size,
+            camera_views.as_deref(),
+        );
         let location = Location {
             target: target.clone(),
             position,
         };
         let id = sample.pointer.picking_id();
+        if sample.phase == HirakuPointerPhase::Reproject {
+            // Presentation geometry shifted underneath a stationary contact: update stored
+            // UV/location and rebase gesture anchors without accumulating swipe or scroll motion.
+            let Some(pointer_state) = pointers.get_mut(&sample.pointer) else {
+                continue;
+            };
+            pointer_state.uv = uv;
+            pointer_state.position = position;
+            if let Ok(mut loc) = pointer_locations.get_mut(pointer_state.entity)
+                && let Some(current) = loc.location.as_mut()
+            {
+                current.target = target.clone();
+                current.position = position;
+            }
+            if let Some(gesture) = gestures.get_mut(&sample.pointer) {
+                if gesture.dragging || gesture.stroke.captured {
+                    output.write(PointerInput::new(id, location, PointerAction::Cancel));
+                    gestures.remove(&sample.pointer);
+                } else {
+                    gesture.origin = position;
+                    gesture.last = position;
+                }
+            }
+            continue;
+        }
         if holds
             .as_ref()
             .is_some_and(|holds| holds.consumed(sample.pointer))
@@ -708,7 +2636,7 @@ pub(crate) fn bridge_virtual_pointers(
                 }
                 if gesture.target.is_none() {
                     let was_captured = gesture.stroke.captured;
-                    gesture.stroke.update(position - gesture.last, canvas.size.y);
+                    gesture.stroke.update(position - gesture.last, canvas.logical_size().y);
                     if !was_captured && gesture.stroke.captured {
                         output.write(PointerInput::new(id, location.clone(), PointerAction::Cancel));
                     }
@@ -795,9 +2723,13 @@ pub(crate) fn bridge_virtual_pointers(
                 } else {
                     commands.spawn(id).id()
                 };
-                (position, entity)
+                VirtualPointerState {
+                    uv,
+                    position,
+                    entity,
+                }
             })
-            .0;
+            .position;
         if sample.phase != HirakuPointerPhase::Move && (is_new || last != position) {
             output.write(PointerInput::new(
                 id,
@@ -807,10 +2739,11 @@ pub(crate) fn bridge_virtual_pointers(
                 },
             ));
         }
-        pointers
+        let pointer_state = pointers
             .get_mut(&sample.pointer)
-            .expect("virtual pointer was inserted")
-            .0 = position;
+            .expect("virtual pointer was inserted");
+        pointer_state.uv = uv;
+        pointer_state.position = position;
         let action = match sample.phase {
             HirakuPointerPhase::Move => PointerAction::Move {
                 delta: position - last,
@@ -818,6 +2751,7 @@ pub(crate) fn bridge_virtual_pointers(
             HirakuPointerPhase::Press => PointerAction::Press(PointerButton::Primary),
             HirakuPointerPhase::Release => PointerAction::Release(PointerButton::Primary),
             HirakuPointerPhase::Cancel => PointerAction::Cancel,
+            HirakuPointerPhase::Reproject => unreachable!("Reproject handled before PointerAction"),
         };
         output.write(PointerInput::new(id, location.clone(), action));
         if matches!(sample.pointer, HirakuPointerId::Touch(_))
@@ -832,26 +2766,33 @@ pub(crate) fn bridge_virtual_pointers(
             retire_touch_pointer(sample.pointer, &mut pointers, &mut commands);
         }
     }
-    for scroll in scrolls.read() {
+    for scroll in scroll_samples {
         if !scroll.uv.is_finite() || !scroll.delta.is_finite() {
             continue;
         }
         redraw.request();
         let uv = scroll.uv.clamp(Vec2::ZERO, Vec2::ONE);
-        let position = camera_views
-            .as_ref()
-            .map_or(uv, |views| views.ui_source_uv(uv, canvas.size.as_vec2()))
-            * canvas.size.as_vec2();
+        let position = ui_picking_position_for_size(
+            uv,
+            canvas.logical_size().as_vec2(),
+            active_picking_logical_size,
+            camera_views.as_deref(),
+        );
         let location = Location {
             target: target.clone(),
             position,
         };
         let id = scroll.pointer.picking_id();
-        let state = pointers
-            .entry(scroll.pointer)
-            .or_insert_with(|| (position, commands.spawn(id).id()));
-        let previous = state.0;
-        state.0 = position;
+        let state = pointers.entry(scroll.pointer).or_insert_with(|| {
+            VirtualPointerState {
+                uv,
+                position,
+                entity: commands.spawn(id).id(),
+            }
+        });
+        let previous = state.position;
+        state.uv = uv;
+        state.position = position;
         // A scroll can be the first sample, or follow layout movement with no
         // physical pointer motion. Set its location before picking the target.
         output.write(PointerInput::new(

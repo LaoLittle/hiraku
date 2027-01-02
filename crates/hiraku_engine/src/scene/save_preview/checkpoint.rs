@@ -13,7 +13,7 @@ use bevy::{
 
 enum Thumbnail {
     Prepared(Vec<u8>),
-    Canvas(Handle<Image>),
+    Canvas(bevy::camera::ImageRenderTarget),
 }
 
 pub(super) struct SnapshotRequest {
@@ -72,7 +72,7 @@ pub(crate) fn request_story_save(
         String::new(),
         runtime,
         Some(done),
-        Thumbnail::Canvas(canvas.image.clone()),
+        Thumbnail::Canvas(canvas.image_render_target()),
     )
 }
 
@@ -139,7 +139,7 @@ pub(crate) fn capture_snapshots(
             Thumbnail::Prepared(png) if png.is_empty()
                 && runtime.story().and_then(|story| story.suspend_slot()) == Some(capture.slot.as_str()) =>
                 match canvas.as_deref() {
-                    Some(canvas) => Thumbnail::Canvas(canvas.image.clone()),
+                    Some(canvas) => Thumbnail::Canvas(canvas.image_render_target()),
                     None => Thumbnail::Prepared(png),
                 },
             other => other,
@@ -149,10 +149,16 @@ pub(crate) fn capture_snapshots(
                 data.thumbnail_png = png;
                 capture.input = Some(MutationInput::Save(data));
             }
-            Thumbnail::Canvas(image) => {
+            Thumbnail::Canvas(target) => {
                 capture.input = Some(MutationInput::Save(data));
+                let screenshot_target = canvas
+                    .as_deref()
+                    .filter(|current| current.image == target.handle)
+                    .map_or(target, crate::HirakuCanvas::image_render_target);
                 let screenshot = commands
-                    .spawn(Screenshot::image(image))
+                    .spawn(Screenshot(bevy::camera::RenderTarget::Image(
+                        screenshot_target,
+                    )))
                     .observe(
                         move |event: On<ScreenshotCaptured>,
                               mut captures: Query<&mut PendingSlotMutation>,

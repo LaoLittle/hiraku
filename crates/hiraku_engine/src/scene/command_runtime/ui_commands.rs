@@ -273,7 +273,7 @@ mod tests {
             let mut queue = bevy::ecs::world::CommandQueue::default();
             dispatch_ui_command(command, &mut Commands::new(&mut queue, world), &assets, &Assets::default(), None,
                 &UiFonts { regular: Handle::default(), _fonts: vec![] }, &UiStyle::default(),
-                &mut screens, &mut overlays, &crate::HirakuCanvas { image: Handle::default(), size: UVec2::ONE },
+                &mut screens, &mut overlays, &crate::HirakuCanvas::new(Handle::default(), UVec2::ONE),
                 &mut Default::default(), None, &mut scene);
             world.insert_resource(screens);
             world.insert_resource(overlays);
@@ -520,10 +520,7 @@ mod tests {
         let mut screen_state = ScreenUiState::default();
         let mut preview = crate::scene::save_preview::SavePreview::default();
         let mut scene = SceneSharedState::default();
-        let canvas = crate::HirakuCanvas {
-            image: Handle::default(),
-            size: UVec2::new(1920, 1080),
-        };
+        let canvas = crate::HirakuCanvas::new(Handle::default(), UVec2::new(1920, 1080));
 
         // Mount quickmenu FIRST, then mount DIALOGUE_OVERLAY AFTER it.
         {

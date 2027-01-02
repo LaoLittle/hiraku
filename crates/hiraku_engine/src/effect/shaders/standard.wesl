@@ -29,7 +29,12 @@ fn fragment(input: VertexOutput) -> FragmentOutput {
     if settings.view_transform.w > 0.0 && (any(local_uv < vec2<f32>(0.0)) || any(local_uv > vec2<f32>(1.0))) {
         return finish(input, vec4<f32>(0.0));
     }
-    sample.uv += (local_uv - sample.local_uv) * (sample.high - sample.low);
+    @if(HIRAKU_MATERIAL) {
+        sample.uv += (local_uv - sample.local_uv) * (sample.high - sample.low);
+    }
+    @if(!HIRAKU_MATERIAL) {
+        sample.uv = local_uv;
+    }
     sample.local_uv = local_uv;
     return finish(input, grade(sampleColor(sample, sample.uv), local_uv,
         settings.exposure, settings.saturation, settings.tint, settings.grayscale_gamma, settings.vignette));

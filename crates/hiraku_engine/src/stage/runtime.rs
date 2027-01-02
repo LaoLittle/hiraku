@@ -603,8 +603,9 @@ pub(super) fn sync(
     if let (Some(canvas), Ok((mut transform, mut projection))) = (canvas.get(), camera.single_mut()) {
         transform.set_if_neq(Transform::from_xyz(0.0, 0.0, 0.0));
         let mut lens = OrthographicProjection::default_3d();
-        lens.scaling_mode = bevy::camera::ScalingMode::FixedVertical {
-            viewport_height: canvas.size.y as f32,
+        lens.scaling_mode = bevy::camera::ScalingMode::Fixed {
+            width: canvas.size.x as f32,
+            height: canvas.size.y as f32,
         };
         lens.near = -2000.0;
         lens.far = 2000.0;
@@ -846,22 +847,22 @@ pub(crate) fn prepare_surfaces(
     }
 }
 
-pub(super) fn projection_kind_values(p: &Projection) -> (u8, f32, f32, f32, f32) {
+pub(super) fn projection_kind_values(p: &Projection) -> (u8, f32, f32, f32, f32, f32) {
     // Compare authored framing, including ADV zoom. Exclude target-derived
     // aspect/area so Bevy's camera update does not cause a reset every frame.
     match p {
-        Projection::Perspective(p) => (0, p.fov, p.near, p.far, 1.0),
-        Projection::Orthographic(p) => (
-            1,
-            match p.scaling_mode {
-                bevy::camera::ScalingMode::FixedVertical { viewport_height } => viewport_height,
-                _ => 0.0,
-            },
-            p.near,
-            p.far,
-            p.scale,
-        ),
-        _ => (2, 0.0, 0.0, 0.0, 1.0),
+        Projection::Perspective(p) => (0, p.fov, 0.0, p.near, p.far, 1.0),
+        Projection::Orthographic(p) => {
+            let (width, height) = match p.scaling_mode {
+                bevy::camera::ScalingMode::Fixed { width, height } => (width, height),
+                bevy::camera::ScalingMode::FixedVertical { viewport_height } => {
+                    (0.0, viewport_height)
+                }
+                _ => (0.0, 0.0),
+            };
+            (1, height, width, p.near, p.far, p.scale)
+        }
+        _ => (2, 0.0, 0.0, 0.0, 0.0, 1.0),
     }
 }
 
@@ -1000,10 +1001,10 @@ mod tests {
             .init_resource::<crate::state::SceneSharedState>()
             .init_resource::<StageRuntime>()
             .init_resource::<crate::stage::views::StageViews>()
-            .insert_resource(crate::HirakuCanvas {
-                image: Handle::default(),
-                size: UVec2::new(320, 180),
-            })
+            .insert_resource(crate::HirakuCanvas::new(
+                Handle::default(),
+                UVec2::new(320, 180),
+            ))
             .add_systems(Update, crate::stage::views::sync);
         // Use the actual primary-camera setup to avoid depending on its private fields.
         let mut images = app

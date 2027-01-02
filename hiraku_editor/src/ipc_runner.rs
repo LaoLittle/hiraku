@@ -702,6 +702,8 @@ impl RenderIpcBridge {
 #[derive(Resource, Default, Clone)]
 struct ExtractedCanvasTarget {
     image_id: Option<AssetId<Image>>,
+    logical_size: UVec2,
+    render_scale: f32,
     project_epoch: u64,
     applied_request_id: u64,
     should_publish: bool,
@@ -1181,6 +1183,7 @@ fn drain_host_messages(
                         IpcPointerPhase::Press => HirakuPointerPhase::Press,
                         IpcPointerPhase::Release => HirakuPointerPhase::Release,
                         IpcPointerPhase::Cancel => HirakuPointerPhase::Cancel,
+                        IpcPointerPhase::Reproject => HirakuPointerPhase::Reproject,
                     },
                 });
                 runner.force_render_frames = runner.force_render_frames.max(2);
@@ -1399,6 +1402,7 @@ fn convert_stage_element_to_ipc(elem: &StageInspectElement) -> IpcStageInspectEl
         stage_asset_path: elem.stage_asset_path.clone(),
         camera_id: elem.camera_id.clone(),
         gizmo_pivot_3d: elem.gizmo_pivot_3d,
+        drag_2d_inv_basis: elem.drag_2d_inv_basis,
     }
 }
 
@@ -1420,6 +1424,8 @@ fn convert_stage_inspect_snapshot(
         project_epoch,
         control_request_id,
         canvas_size: snap.canvas_size,
+        stage_uv_rect: snap.stage_uv_rect,
+        camera_2d_inv_basis: snap.camera_2d_inv_basis,
         elements: snap
             .elements
             .iter()
@@ -1772,7 +1778,11 @@ fn publish_runtime_status_and_exit(
             settle_wait_reason: status.settle_wait_reason.clone(),
             canvas_size: canvas
                 .as_deref()
-                .map_or([0, 0], |c| [c.size.x, c.size.y]),
+                .map_or([0, 0], |c| [c.logical_size().x, c.logical_size().y]),
+            render_size: canvas
+                .as_deref()
+                .map_or([0, 0], |c| [c.render_size().x, c.render_size().y]),
+            render_scale: canvas.as_deref().map_or(1.0, HirakuCanvas::render_scale),
             paused: runner.user_paused,
             pending_count: 0,
         };
@@ -1961,12 +1971,16 @@ fn extract_canvas_target(
     extracted.recreate_attempts = runner.recreate_attempts;
     if let Some(canvas) = canvas.as_ref() {
         extracted.image_id = Some(canvas.image.id());
+        extracted.logical_size = canvas.logical_size();
+        extracted.render_scale = canvas.render_scale();
         extracted.should_publish = !runner.effective_paused
             || runner.stepping_this_frame
             || runner.force_render_frames > 0
             || runner.is_presentation_dirty();
     } else {
         extracted.image_id = None;
+        extracted.logical_size = UVec2::ZERO;
+        extracted.render_scale = 1.0;
         extracted.should_publish = false;
     }
 }
@@ -2048,10 +2062,22 @@ fn export_canvas_to_shared_surface(
                     .max(min_failed_gen)
                     .wrapping_add(1)
                     .max(1);
+                let logical_size = if extracted.logical_size.x > 0 && extracted.logical_size.y > 0 {
+                    [extracted.logical_size.x, extracted.logical_size.y]
+                } else {
+                    [width, height]
+                };
+                let render_scale = if extracted.render_scale.is_finite() && extracted.render_scale > 0.0 {
+                    extracted.render_scale
+                } else {
+                    1.0
+                };
                 let msg = RunnerToHost::SurfaceSet {
                     generation: next_gen,
                     width,
                     height,
+                    logical_size,
+                    render_scale,
                     format: SharedPixelFormat::Rgba8UnormSrgb,
                     slots: std::array::from_fn(|i| triple[i].handle().clone()),
                 };
@@ -2125,11 +2151,23 @@ fn export_canvas_to_shared_surface(
 
     let next_frame_seq = state.frame_seq.wrapping_add(1).max(1);
     let slot = back_slot as u8;
+    let logical_size = if extracted.logical_size.x > 0 && extracted.logical_size.y > 0 {
+        [extracted.logical_size.x, extracted.logical_size.y]
+    } else {
+        [width, height]
+    };
+    let render_scale = if extracted.render_scale.is_finite() && extracted.render_scale > 0.0 {
+        extracted.render_scale
+    } else {
+        1.0
+    };
     let frame = RunnerToHost::FrameReady {
         generation: state.generation,
         slot,
         width,
         height,
+        logical_size,
+        render_scale,
         frame_seq: next_frame_seq,
         project_epoch: extracted.project_epoch.max(1),
         applied_request_id: extracted.applied_request_id,
@@ -2351,6 +2389,8 @@ mod tests {
             slot,
             width: 2560,
             height: 1440,
+            logical_size: [1280, 720],
+            render_scale: 2.0,
             frame_seq,
             project_epoch: 1,
             applied_request_id: 0,
@@ -2942,6 +2982,7 @@ mod tests {
                             height,
                             format,
                             slots,
+                            ..
                         }) => {
                             surfaces.insert(generation, (width, height, format, slots));
                         }
@@ -3288,6 +3329,7 @@ mod tests {
                     height,
                     format,
                     slots,
+                    ..
                 }) => {
                     surfaces.insert(generation, (width, height, format, slots));
                 }
@@ -3433,6 +3475,7 @@ mod tests {
                     height,
                     format,
                     slots,
+                    ..
                 }) => {
                     assert!(generation > gen_before_fallback);
                     assert_eq!(
@@ -4017,6 +4060,7 @@ mod tests {
                         height,
                         format,
                         slots,
+                        ..
                     }) => {
                         surfaces.insert(generation, (width, height, format, slots));
                     }

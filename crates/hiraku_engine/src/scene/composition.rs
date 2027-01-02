@@ -54,6 +54,17 @@ pub(crate) fn skip_bypass_active(
 impl CompositionState {
     pub(crate) fn active(&self) -> bool { !matches!(self, Self::Idle) }
 
+    /// Returns `true` whenever a GPU `FrozenStage` capture, hold, or active reveal
+    /// owns or expects a fixed-dimension stage render target.
+    pub(crate) fn uses_gpu_freeze(&self) -> bool {
+        matches!(
+            self,
+            Self::Capture { .. }
+                | Self::Held(_)
+                | Self::Reveal { bypassed: false, .. }
+        )
+    }
+
     pub(crate) fn is_held(&self) -> bool {
         matches!(self, Self::Held(_) | Self::HeldBypassed(_))
     }
@@ -538,7 +549,10 @@ pub(crate) fn update(
         }
     };
     match result {
-        Ok(Some(request)) => { responses.write(ScriptResponseMessage { request, response: ScriptResponse::Continue }); }
+        Ok(Some(request)) => {
+            responses.write(ScriptResponseMessage { request, response: ScriptResponse::Continue });
+            redraw.request();
+        }
         Ok(None) => (),
         Err(error) => {
             if let Some(gpu) = gpu.as_deref_mut() { gpu.clear(); }

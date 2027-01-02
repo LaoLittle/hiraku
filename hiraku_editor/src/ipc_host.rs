@@ -317,10 +317,10 @@ impl Plugin for EngineIpcHostPlugin {
         let (initial_blend_space, initial_rendering_settings) =
             load_host_visual_settings(&self.config.project_root);
 
-        app.insert_resource(HirakuCanvas {
-            image: initial_canvas_image.clone(),
-            size: UVec2::new(1920, 1080),
-        })
+        app.insert_resource(HirakuCanvas::new(
+            initial_canvas_image.clone(),
+            UVec2::new(1920, 1080),
+        ))
         .init_resource::<RuntimeControlStatus>()
         .init_resource::<EnginePresentedFrameStatus>()
         .init_resource::<Time<SceneClock>>()
@@ -1213,12 +1213,52 @@ impl SlotLease {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct CanvasSurfaceMeta {
+    logical_size: UVec2,
+    render_size: UVec2,
+    render_scale: f32,
+}
+
+impl CanvasSurfaceMeta {
+    fn resolve(physical_w: u32, physical_h: u32, logical: [u32; 2], scale: f32) -> Self {
+        let render_size = UVec2::new(physical_w.max(1), physical_h.max(1));
+        let logical_size = if logical[0] > 0 && logical[1] > 0 {
+            UVec2::new(logical[0], logical[1])
+        } else {
+            render_size
+        };
+        let render_scale = if scale.is_finite() && scale > 0.0 {
+            scale
+        } else {
+            1.0
+        };
+        Self {
+            logical_size,
+            render_size,
+            render_scale,
+        }
+    }
+
+    fn apply_to(self, canvas: &mut HirakuCanvas) {
+        canvas.size = self.logical_size.max(UVec2::ONE);
+        canvas.render_size = self.render_size.max(UVec2::ONE);
+        canvas.render_scale = if self.render_scale.is_finite() && self.render_scale > 0.0 {
+            self.render_scale
+        } else {
+            1.0
+        };
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PendingFrame {
     generation: u64,
     slot: u8,
     width: u32,
     height: u32,
+    logical_size: [u32; 2],
+    render_scale_bits: u32,
     frame_seq: u64,
     project_epoch: u64,
     applied_request_id: u64,
@@ -1231,6 +1271,25 @@ impl PendingFrame {
             slot: self.slot,
             frame_seq: self.frame_seq,
         }
+    }
+
+    fn canvas_meta(self, fallback: Option<CanvasSurfaceMeta>) -> CanvasSurfaceMeta {
+        let scale = f32::from_bits(self.render_scale_bits);
+        let logical = if self.logical_size[0] > 0 && self.logical_size[1] > 0 {
+            self.logical_size
+        } else if let Some(fb) = fallback {
+            [fb.logical_size.x, fb.logical_size.y]
+        } else {
+            [self.width.max(1), self.height.max(1)]
+        };
+        let effective_scale = if scale.is_finite() && scale > 0.0 {
+            scale
+        } else if let Some(fb) = fallback {
+            fb.render_scale
+        } else {
+            1.0
+        };
+        CanvasSurfaceMeta::resolve(self.width, self.height, logical, effective_scale)
     }
 }
 
@@ -1516,6 +1575,8 @@ pub(crate) struct EngineIpcHostState {
     has_render_app: bool,
     session: Option<ActiveRunnerSession>,
     generations: HashMap<u64, SurfaceGenerationEntry>,
+    generation_meta: HashMap<u64, [CanvasSurfaceMeta; SHARED_SURFACE_SLOTS]>,
+    pending_status_canvas_meta: Option<CanvasSurfaceMeta>,
     frame_acks: HostFrameAckTracker,
     observed_seek_active_during_freeze: bool,
     prev_awaiting_seek_finish: bool,
@@ -1567,6 +1628,8 @@ impl EngineIpcHostState {
             has_render_app,
             session: None,
             generations: HashMap::new(),
+            generation_meta: HashMap::new(),
+            pending_status_canvas_meta: None,
             frame_acks: HostFrameAckTracker::default(),
             observed_seek_active_during_freeze: false,
             prev_awaiting_seek_finish: false,
@@ -1669,6 +1732,7 @@ impl EngineIpcHostState {
     fn clear_surface_state(&mut self) {
         let retired: Vec<u64> = self.generations.keys().copied().collect();
         self.generations.clear();
+        self.generation_meta.clear();
         self.frame_acks.clear();
         self.observed_seek_active_during_freeze = false;
         self.prev_awaiting_seek_finish = false;
@@ -1736,6 +1800,7 @@ impl EngineIpcHostState {
         if !retired.is_empty() {
             for g in &retired {
                 self.generations.remove(g);
+                self.generation_meta.remove(g);
             }
             if self.has_render_app {
                 self.retired_generations.extend(retired);
@@ -2092,7 +2157,12 @@ fn poll_engine_process_and_ipc(
                     status.current_script = Some(entry_script);
                 }
                 if canvas_size[0] > 0 && canvas_size[1] > 0 {
-                    canvas.size = UVec2::new(canvas_size[0], canvas_size[1]);
+                    host.pending_status_canvas_meta = Some(CanvasSurfaceMeta::resolve(
+                        canvas_size[0],
+                        canvas_size[1],
+                        canvas_size,
+                        1.0,
+                    ));
                 }
                 redraw.write(RequestRedraw);
             }
@@ -2185,6 +2255,8 @@ fn poll_engine_process_and_ipc(
                 generation,
                 width,
                 height,
+                logical_size,
+                render_scale,
                 format,
                 slots,
             } => {
@@ -2207,6 +2279,8 @@ fn poll_engine_process_and_ipc(
                 let slot_ids = std::array::from_fn(|i| handles[i].id());
                 let imported_ready = Arc::new(AtomicBool::new(false));
                 let import_error = Arc::new(OnceLock::new());
+                let default_meta =
+                    CanvasSurfaceMeta::resolve(width, height, logical_size, render_scale);
 
                 host.generations.insert(
                     generation,
@@ -2220,6 +2294,8 @@ fn poll_engine_process_and_ipc(
                         import_failure_reported: false,
                     },
                 );
+                host.generation_meta
+                    .insert(generation, [default_meta; SHARED_SURFACE_SLOTS]);
 
                 if host.has_render_app {
                     host.pending_imports.push(PendingSurfaceImport {
@@ -2241,6 +2317,8 @@ fn poll_engine_process_and_ipc(
                 slot,
                 width,
                 height,
+                logical_size,
+                render_scale,
                 frame_seq,
                 project_epoch,
                 applied_request_id,
@@ -2292,6 +2370,8 @@ fn poll_engine_process_and_ipc(
                         slot,
                         width,
                         height,
+                        logical_size,
+                        render_scale_bits: render_scale.to_bits(),
                         frame_seq,
                         project_epoch: effective_epoch,
                         applied_request_id,
@@ -2313,6 +2393,30 @@ fn poll_engine_process_and_ipc(
                     && let Some(ref surf_err) = host.persistent_surface_error
                 {
                     ipc_status.last_error = Some(surf_err.clone());
+                }
+                // Record incoming status canvas metadata separately without overwriting the
+                // currently displayed/pinned `HirakuCanvas` geometry. `(image, logical_size,
+                // render_size, render_scale)` are committed atomically ONLY on frame presentation
+                // or pinned-frame restoration so two different `(logical_size, render_scale)`
+                // pairs sharing physical dimensions (e.g. 1920x1080@2x vs 1280x720@3x) never
+                // corrupt a displayed or frozen frame.
+                if ipc_status.canvas_size[0] > 0 && ipc_status.canvas_size[1] > 0 {
+                    let render_w = if ipc_status.render_size[0] > 0 {
+                        ipc_status.render_size[0]
+                    } else {
+                        ipc_status.canvas_size[0]
+                    };
+                    let render_h = if ipc_status.render_size[1] > 0 {
+                        ipc_status.render_size[1]
+                    } else {
+                        ipc_status.canvas_size[1]
+                    };
+                    host.pending_status_canvas_meta = Some(CanvasSurfaceMeta::resolve(
+                        render_w,
+                        render_h,
+                        ipc_status.canvas_size,
+                        ipc_status.render_scale,
+                    ));
                 }
                 if ipc_status_differs(&status, &ipc_status) {
                     apply_ipc_status_update(&mut status, ipc_status);
@@ -2563,7 +2667,14 @@ fn apply_pending_presented_frame(
         && let Some(entry) = host.generations.get(&pinned.generation)
     {
         canvas.image = entry.handles[pinned.slot as usize].clone();
-        canvas.size = UVec2::new(entry.width.max(1), entry.height.max(1));
+        let meta = host
+            .generation_meta
+            .get(&pinned.generation)
+            .map(|slots| slots[pinned.slot as usize])
+            .unwrap_or_else(|| {
+                CanvasSurfaceMeta::resolve(entry.width, entry.height, [entry.width, entry.height], 1.0)
+            });
+        meta.apply_to(&mut canvas);
     }
 
     if host.has_pending_gpu_acks() {
@@ -2620,8 +2731,23 @@ fn apply_pending_presented_frame(
         presented.project_epoch
     };
 
+    let fallback_meta = host
+        .generation_meta
+        .get(&presented.generation)
+        .map(|slots| slots[presented.slot as usize])
+        .or_else(|| {
+            host.pending_status_canvas_meta.filter(|m| {
+                m.render_size == UVec2::new(presented.width.max(1), presented.height.max(1))
+            })
+        });
+    let presented_meta = presented.canvas_meta(fallback_meta);
+    host.generation_meta
+        .entry(presented.generation)
+        .or_insert([presented_meta; SHARED_SURFACE_SLOTS])[presented.slot as usize] =
+        presented_meta;
+
     canvas.image = new_handle;
-    canvas.size = UVec2::new(presented.width.max(1), presented.height.max(1));
+    presented_meta.apply_to(&mut canvas);
 
     // When `ShmFallback` is active in a real `RenderApp`, only advance `presented_project_epoch` /
     // `presented_frame_seq` / `presented_request_id` AFTER `RenderApp` completes `sync_from_shared_memory`!
@@ -2887,6 +3013,7 @@ fn forward_host_inputs_and_controls(
             HirakuPointerPhase::Press => IpcPointerPhase::Press,
             HirakuPointerPhase::Release => IpcPointerPhase::Release,
             HirakuPointerPhase::Cancel => IpcPointerPhase::Cancel,
+            HirakuPointerPhase::Reproject => IpcPointerPhase::Reproject,
         };
         host.send(HostToRunner::PointerInput {
             id,
@@ -3155,6 +3282,7 @@ fn convert_ipc_stage_element(elem: IpcStageInspectElement) -> StageInspectElemen
         stage_asset_path: elem.stage_asset_path,
         camera_id: elem.camera_id,
         gizmo_pivot_3d: elem.gizmo_pivot_3d,
+        drag_2d_inv_basis: elem.drag_2d_inv_basis,
     }
 }
 
@@ -3170,6 +3298,8 @@ fn convert_ipc_stage_inspect_snapshot(snap: IpcStageInspectSnapshot) -> StageIns
     StageInspectSnapshot {
         revision: snap.revision,
         canvas_size: snap.canvas_size,
+        stage_uv_rect: snap.stage_uv_rect,
+        camera_2d_inv_basis: snap.camera_2d_inv_basis,
         elements: snap
             .elements
             .into_iter()
@@ -3366,6 +3496,8 @@ mod tests {
             settling: false,
             settle_wait_reason: None,
             canvas_size: [1920, 1080],
+            render_size: [1920, 1080],
+            render_scale: 1.0,
             paused: false,
             pending_count: 0,
         };
@@ -3704,6 +3836,8 @@ mod tests {
             slot: 0,
             width: 1280,
             height: 720,
+            logical_size: [1280, 720],
+            render_scale_bits: 1.0_f32.to_bits(),
             frame_seq: 1,
             project_epoch: 1,
             applied_request_id: 1,
@@ -3713,6 +3847,8 @@ mod tests {
             slot: 1,
             width: 1280,
             height: 720,
+            logical_size: [1280, 720],
+            render_scale_bits: 1.0_f32.to_bits(),
             frame_seq: 2,
             project_epoch: 1,
             applied_request_id: 2,
@@ -3749,6 +3885,8 @@ mod tests {
             slot,
             width: 1920,
             height: 1080,
+            logical_size: [1920, 1080],
+            render_scale_bits: 1.0_f32.to_bits(),
             frame_seq,
             project_epoch: 1,
             applied_request_id: 0,
@@ -3935,6 +4073,8 @@ mod tests {
             slot,
             width: 1920,
             height: 1080,
+            logical_size: [1920, 1080],
+            render_scale_bits: 1.0_f32.to_bits(),
             frame_seq,
             project_epoch: 1,
             applied_request_id: 0,
@@ -4030,6 +4170,8 @@ mod tests {
             slot,
             width: 1920,
             height: 1080,
+            logical_size: [1920, 1080],
+            render_scale_bits: 1.0_f32.to_bits(),
             frame_seq,
             project_epoch: 1,
             applied_request_id: 0,
@@ -4209,6 +4351,8 @@ mod tests {
                     slot: 0,
                     width: 640,
                     height: 360,
+                    logical_size: [640, 360],
+                    render_scale: 1.0,
                     frame_seq: 7,
                     project_epoch: 1,
                     applied_request_id: 2,
@@ -4324,6 +4468,8 @@ mod tests {
                     slot: 2,
                     width: 1280,
                     height: 720,
+                    logical_size: [1280, 720],
+                    render_scale_bits: 1.0_f32.to_bits(),
                     frame_seq: 1,
                     project_epoch: 1,
                     applied_request_id: 1,
@@ -4353,6 +4499,8 @@ mod tests {
             slot,
             width: 1920,
             height: 1080,
+            logical_size: [1920, 1080],
+            render_scale_bits: 1.0_f32.to_bits(),
             frame_seq,
             project_epoch: 1,
             applied_request_id: 0,
@@ -4505,6 +4653,8 @@ mod tests {
             project_epoch: 2,
             control_request_id: 9,
             canvas_size: [1920, 1080],
+            stage_uv_rect: [0.0, 0.0, 1.0, 0.75],
+            camera_2d_inv_basis: [[0.5, 0.0], [0.0, 0.5]],
             elements: vec![IpcStageInspectElement {
                 target: IpcStageInspectTarget::Picture { id: "cg1".into() },
                 label: "Picture (cg1)".into(),
@@ -4535,6 +4685,7 @@ mod tests {
                 stage_asset_path: Some("stages/room.stage.hson".into()),
                 camera_id: Some("mainCam".into()),
                 gizmo_pivot_3d: Some([0.0, 1.6, 1.5]),
+                drag_2d_inv_basis: Some([[1.0, 0.0], [0.0, 1.0]]),
             }],
             camera_3d: Some(IpcStageCamera3dSnapshot {
                 view_proj: [
@@ -4550,6 +4701,8 @@ mod tests {
         let host_snap = convert_ipc_stage_inspect_snapshot(ipc_snap);
         assert_eq!(host_snap.revision, 7);
         assert_eq!(host_snap.canvas_size, [1920, 1080]);
+        assert_eq!(host_snap.stage_uv_rect, [0.0, 0.0, 1.0, 0.75]);
+        assert_eq!(host_snap.camera_2d_inv_basis, [[0.5, 0.0], [0.0, 0.5]]);
         assert!(host_snap.active_modal_ui);
         assert!(host_snap.has_interactive_screen);
         assert!(host_snap.has_editable_stage_elements);
@@ -4559,6 +4712,10 @@ mod tests {
             Some("stages/room.stage.hson")
         );
         assert_eq!(host_snap.elements[0].camera_id.as_deref(), Some("mainCam"));
+        assert_eq!(
+            host_snap.elements[0].drag_2d_inv_basis,
+            Some([[1.0, 0.0], [0.0, 1.0]])
+        );
         assert_eq!(
             host_snap.elements[0]
                 .provenance
@@ -4703,6 +4860,8 @@ mod tests {
                     slot: 0,
                     width: 1920,
                     height: 1080,
+                    logical_size: [1920, 1080],
+                    render_scale: 1.0,
                     frame_seq: 1,
                     project_epoch: 1,
                     applied_request_id: 0,
@@ -4771,6 +4930,8 @@ mod tests {
                     slot: 1,
                     width: 1920,
                     height: 1080,
+                    logical_size: [1920, 1080],
+                    render_scale: 1.0,
                     frame_seq: 2,
                     project_epoch: 1,
                     applied_request_id: 0,
@@ -4794,6 +4955,8 @@ mod tests {
                     settling: false,
                     settle_wait_reason: None,
                     canvas_size: [1920, 1080],
+                    render_size: [1920, 1080],
+                    render_scale: 1.0,
                     paused: true,
                     pending_count: 0,
                 }),
@@ -4807,6 +4970,8 @@ mod tests {
                     project_epoch: 1,
                     control_request_id: 0,
                     canvas_size: [1920, 1080],
+                    stage_uv_rect: [0.0, 0.0, 1.0, 1.0],
+                    camera_2d_inv_basis: [[1.0, 0.0], [0.0, 1.0]],
                     elements: Vec::new(),
                     camera_3d: None,
                     active_modal_ui: false,
@@ -4885,6 +5050,8 @@ mod tests {
                     slot: 1,
                     width: 1920,
                     height: 1080,
+                    logical_size: [1920, 1080],
+                    render_scale: 1.0,
                     frame_seq: 3,
                     project_epoch: 2,
                     applied_request_id: 1,
@@ -5093,6 +5260,8 @@ mod tests {
                     slot: 0,
                     width: 1920,
                     height: 1080,
+                    logical_size: [1920, 1080],
+                    render_scale: 1.0,
                     frame_seq: 9,
                     project_epoch: 1,
                     applied_request_id: 0,
@@ -5122,6 +5291,8 @@ mod tests {
                     settling: false,
                     settle_wait_reason: None,
                     canvas_size: [1920, 1080],
+                    render_size: [1920, 1080],
+                    render_scale: 1.0,
                     paused: true,
                     pending_count: 0,
                 }),
@@ -5135,6 +5306,8 @@ mod tests {
                     project_epoch: 1,
                     control_request_id: 0,
                     canvas_size: [1920, 1080],
+                    stage_uv_rect: [0.0, 0.0, 1.0, 1.0],
+                    camera_2d_inv_basis: [[1.0, 0.0], [0.0, 1.0]],
                     elements: Vec::new(),
                     camera_3d: None,
                     active_modal_ui: false,
@@ -5366,6 +5539,8 @@ mod tests {
                     slot: 0,
                     width: 640,
                     height: 360,
+                    logical_size: [640, 360],
+                    render_scale: 1.0,
                     frame_seq: 1,
                     project_epoch: 1,
                     applied_request_id: 0,
@@ -5418,6 +5593,8 @@ mod tests {
                     slot: 0,
                     width: 640,
                     height: 360,
+                    logical_size: [640, 360],
+                    render_scale: 1.0,
                     frame_seq: 2,
                     project_epoch: 1,
                     applied_request_id: 0,
@@ -5507,6 +5684,8 @@ mod tests {
                     settling: false,
                     settle_wait_reason: None,
                     canvas_size: [640, 360],
+                    render_size: [640, 360],
+                    render_scale: 1.0,
                     paused: true,
                     pending_count: 0,
                 }),
@@ -5616,5 +5795,188 @@ mod tests {
         assert_eq!(*app.world().resource::<BlendSpace>(), BlendSpace::Srgb);
 
         drop(mock._child_stdin.take());
+    }
+
+    #[test]
+    fn scaled_surface_preserves_logical_render_size_and_scale_including_pinned_restore() {
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, bevy::asset::AssetPlugin::default()))
+            .init_asset::<Image>()
+            .init_resource::<RuntimeControlStatus>()
+            .init_resource::<EnginePresentedFrameStatus>()
+            .init_resource::<EngineProcessState>()
+            .init_resource::<StageInspectSnapshot>()
+            .init_resource::<ViewportSeekFreezeState>()
+            .add_message::<StagePickResult>()
+            .add_message::<RuntimeExitRequested>()
+            .add_message::<RequestRedraw>();
+
+        let fallback = app
+            .world_mut()
+            .resource_mut::<Assets<Image>>()
+            .add(make_placeholder_canvas_image());
+        let s0 = app
+            .world_mut()
+            .resource_mut::<Assets<Image>>()
+            .add(make_placeholder_canvas_image());
+        let s1 = app
+            .world_mut()
+            .resource_mut::<Assets<Image>>()
+            .add(make_placeholder_canvas_image());
+        let s2 = app
+            .world_mut()
+            .resource_mut::<Assets<Image>>()
+            .add(make_placeholder_canvas_image());
+
+        app.insert_resource(HirakuCanvas::new(fallback.clone(), UVec2::new(1920, 1080)));
+        let (_tx, rx) = crossbeam_channel::unbounded();
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let poller = HostGpuFencePoller::new(Arc::clone(&in_flight));
+        let mut host = EngineIpcHostState::new(
+            EngineIpcHostConfig::new(PathBuf::from("/tmp/r10_proj"), None, true),
+            fallback,
+            rx,
+            in_flight,
+            poller,
+            Arc::new(OnceLock::new()),
+            false,
+        );
+        let mock = attach_mock_runner_session(&mut host);
+        host.generations.insert(
+            1,
+            SurfaceGenerationEntry {
+                backend: SharedSurfaceBackend::ShmFallback,
+                width: 3840,
+                height: 2160,
+                handles: [s0.clone(), s1.clone(), s2],
+                imported_ready: Arc::new(AtomicBool::new(true)),
+                import_error: Arc::new(OnceLock::new()),
+                import_failure_reported: false,
+            },
+        );
+        app.insert_resource(host);
+        app.add_systems(
+            Update,
+            (poll_engine_process_and_ipc, apply_pending_presented_frame).chain(),
+        );
+
+        // Present 2.0x frame on slot 0 (physical 3840x2160, logical 1920x1080).
+        mock.inbound_tx
+            .send(IncomingIpcEvent::Message(
+                RunnerToHost::FrameReady {
+                    generation: 1,
+                    slot: 0,
+                    width: 3840,
+                    height: 2160,
+                    logical_size: [1920, 1080],
+                    render_scale: 2.0,
+                    frame_seq: 1,
+                    project_epoch: 1,
+                    applied_request_id: 1,
+                },
+                ImportedFds::default(),
+            ))
+            .unwrap();
+        app.update();
+
+        let canvas = app.world().resource::<HirakuCanvas>();
+        assert_eq!(canvas.image, s0);
+        assert_eq!(canvas.logical_size(), UVec2::new(1920, 1080));
+        assert_eq!(canvas.render_size(), UVec2::new(3840, 2160));
+        assert!((canvas.render_scale() - 2.0).abs() < 1e-6);
+
+        // Pin slot 0 during seek settle, present slot 1 (1.5x logical 1280x720 -> physical 1920x1080),
+        // then trigger rapid re-seek restoring pinned slot 0 -> MUST restore slot 0's (logical, render, scale)!
+        {
+            let mut freeze = app.world_mut().resource_mut::<ViewportSeekFreezeState>();
+            freeze.frozen_frame = Some(s0.clone());
+            freeze.awaiting_seek_finish = false;
+            freeze.unfreeze_countdown = 2;
+        }
+        mock.inbound_tx
+            .send(IncomingIpcEvent::Message(
+                RunnerToHost::FrameReady {
+                    generation: 1,
+                    slot: 1,
+                    width: 3840,
+                    height: 2160,
+                    logical_size: [1280, 720],
+                    render_scale: 3.0,
+                    frame_seq: 2,
+                    project_epoch: 1,
+                    applied_request_id: 2,
+                },
+                ImportedFds::default(),
+            ))
+            .unwrap();
+        app.update();
+        assert_eq!(app.world().resource::<HirakuCanvas>().image, s1);
+        assert_eq!(
+            app.world().resource::<HirakuCanvas>().logical_size(),
+            UVec2::new(1280, 720)
+        );
+
+        // Rapid re-seek restores pinned slot 0!
+        app.world_mut()
+            .resource_mut::<ViewportSeekFreezeState>()
+            .awaiting_seek_finish = true;
+        app.update();
+        let restored = app.world().resource::<HirakuCanvas>();
+        assert_eq!(restored.image, s0);
+        assert_eq!(restored.logical_size(), UVec2::new(1920, 1080));
+        assert_eq!(restored.render_size(), UVec2::new(3840, 2160));
+        assert!((restored.render_scale() - 2.0).abs() < 1e-6);
+
+        // R10: StatusUpdate with identical physical dimensions (3840x2160) but different
+        // logical/scale (1280x720 @ 3.0x) MUST NOT overwrite the displayed/pinned frame's
+        // HirakuCanvas metadata!
+        mock.inbound_tx
+            .send(IncomingIpcEvent::Message(
+                RunnerToHost::StatusUpdate(hiraku_ipc::IpcRuntimeStatus {
+                    ready: true,
+                    project_epoch: 1,
+                    control_request_id: 3,
+                    canvas_size: [1280, 720],
+                    render_size: [3840, 2160],
+                    render_scale: 3.0,
+                    ..Default::default()
+                }),
+                ImportedFds::default(),
+            ))
+            .unwrap();
+        app.update();
+        let after_status = app.world().resource::<HirakuCanvas>();
+        assert_eq!(after_status.image, s0);
+        assert_eq!(
+            after_status.logical_size(),
+            UVec2::new(1920, 1080),
+            "StatusUpdate must not overwrite displayed/pinned logical_size even when render_size matches"
+        );
+        assert_eq!(after_status.render_size(), UVec2::new(3840, 2160));
+        assert!((after_status.render_scale() - 2.0).abs() < 1e-6);
+
+        // R10: ProjectApplied must not partially mutate canvas.size without a presented frame.
+        mock.inbound_tx
+            .send(IncomingIpcEvent::Message(
+                RunnerToHost::ProjectApplied {
+                    request_id: 4,
+                    project_epoch: 1,
+                    active_root: PathBuf::from("/tmp/r10_proj"),
+                    storage_root: None,
+                    entry_script: "startup.hks".into(),
+                    canvas_size: [1280, 960],
+                },
+                ImportedFds::default(),
+            ))
+            .unwrap();
+        app.update();
+        let after_applied = app.world().resource::<HirakuCanvas>();
+        assert_eq!(
+            after_applied.logical_size(),
+            UVec2::new(1920, 1080),
+            "ProjectApplied must not split canvas.size from displayed render_size/render_scale"
+        );
+        assert_eq!(after_applied.render_size(), UVec2::new(3840, 2160));
+        assert!((after_applied.render_scale() - 2.0).abs() < 1e-6);
     }
 }

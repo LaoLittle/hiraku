@@ -199,8 +199,10 @@ fn protocol_serialization_roundtrip() {
         },
         RunnerToHost::SurfaceSet {
             generation: 1,
-            width: 1920,
-            height: 1080,
+            width: 3840,
+            height: 2160,
+            logical_size: [1920, 1080],
+            render_scale: 2.0,
             format: SharedPixelFormat::Rgba8UnormSrgb,
             slots: [
                 SharedSurfaceHandle::MacOsIoSurface {
@@ -220,8 +222,10 @@ fn protocol_serialization_roundtrip() {
         RunnerToHost::FrameReady {
             generation: 1,
             slot: 0,
-            width: 1920,
-            height: 1080,
+            width: 3840,
+            height: 2160,
+            logical_size: [1920, 1080],
+            render_scale: 2.0,
             frame_seq: 7,
             project_epoch: 2,
             applied_request_id: 5,
@@ -246,6 +250,8 @@ fn protocol_serialization_roundtrip() {
             settling: true,
             settle_wait_reason: Some("waiting_for_assets".into()),
             canvas_size: [1920, 1080],
+            render_size: [3840, 2160],
+            render_scale: 2.0,
             paused: false,
             pending_count: 1,
         }),
@@ -254,6 +260,8 @@ fn protocol_serialization_roundtrip() {
             project_epoch: 2,
             control_request_id: 5,
             canvas_size: [1920, 1080],
+            stage_uv_rect: [0.0, 0.0, 1.0, 1.0],
+            camera_2d_inv_basis: [[0.5, 0.0], [0.0, 0.5]],
             elements: vec![IpcStageInspectElement {
                 target: IpcStageInspectTarget::Character {
                     id: "alice".into(),
@@ -291,6 +299,7 @@ fn protocol_serialization_roundtrip() {
                 stage_asset_path: Some("stages/room.stage.hson".into()),
                 camera_id: Some("closeUp".into()),
                 gizmo_pivot_3d: Some([0.0, 1.6, 1.5]),
+                drag_2d_inv_basis: Some([[1.0, 0.0], [0.0, 1.0]]),
             }],
             camera_3d: Some(IpcStageCamera3dSnapshot {
                 view_proj: [
@@ -538,6 +547,8 @@ fn accept_timeout_and_full_duplex_clone() {
                     slot: (seq % SHARED_SURFACE_SLOTS as u64) as u8,
                     width: 64,
                     height: 64,
+                    logical_size: [64, 64],
+                    render_scale: 1.0,
                     frame_seq: seq,
                     project_epoch: 1,
                     applied_request_id: 0,
@@ -561,6 +572,8 @@ fn accept_timeout_and_full_duplex_clone() {
                     slot: (seq % SHARED_SURFACE_SLOTS as u64) as u8,
                     width: 64,
                     height: 64,
+                    logical_size: [64, 64],
+                    render_scale: 1.0,
                     frame_seq: seq,
                     project_epoch: 1,
                     applied_request_id: 0,
@@ -607,6 +620,8 @@ fn unix_scm_rights_fd_passing_roundtrip() {
             generation: 9,
             width: 64,
             height: 64,
+            logical_size: [64, 64],
+            render_scale: 1.0,
             format: SharedPixelFormat::Rgba8UnormSrgb,
             slots: [
                 SharedSurfaceHandle::LinuxVulkanExternalFd {

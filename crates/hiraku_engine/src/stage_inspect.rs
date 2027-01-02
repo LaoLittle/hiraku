@@ -9,7 +9,7 @@ use hiraku_sprite3d::Sprite3d;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    HirakuCanvas, RuntimeLaunchConfig,
+    RuntimeLaunchConfig,
     render::{
         camera::{CameraState, WorldCamera, WorldCamera3d},
         world_sprite::{ WorldSprite, fit_background_size },
@@ -129,6 +129,29 @@ pub struct StageInspectElement {
     /// `clip.w > 0` at screen center while `world_pos` remains the true camera eye position.
     #[serde(default)]
     pub gizmo_pivot_3d: Option<[f32; 3]>,
+    /// Per-element column-major 2×2 inverse projection (`[col_x, col_y]`) mapping a displacement in
+    /// stage screen UV (`[0..1]` within `stage_uv_rect`) into a displacement in this element's
+    /// authored `position_norm`, accounting for `PictureCoordinateSpace::Screen` camera
+    /// compensation and `CameraEffectScope::Background` view transforms.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drag_2d_inv_basis: Option<[[f32; 2]; 2]>,
+}
+
+fn validate_2d_inv_basis(b: [[f32; 2]; 2]) -> Option<[[f32; 2]; 2]> {
+    let all_finite = b[0][0].is_finite()
+        && b[0][1].is_finite()
+        && b[1][0].is_finite()
+        && b[1][1].is_finite();
+    let det = b[0][0] * b[1][1] - b[1][0] * b[0][1];
+    (all_finite && det.is_finite() && det.abs() > 1e-6).then_some(b)
+}
+
+impl StageInspectElement {
+    /// Returns this element's validated invertible 2×2 stage-UV-to-`position_norm` basis if present.
+    #[inline]
+    pub fn effective_drag_2d_inv_basis(&self) -> Option<[[f32; 2]; 2]> {
+        self.drag_2d_inv_basis.and_then(validate_2d_inv_basis)
+    }
 }
 
 /// Active 3D spatial stage camera projection and eye position snapshot.
@@ -142,11 +165,29 @@ pub struct StageCamera3dSnapshot {
     pub fov_deg: f32,
 }
 
+fn default_stage_uv_rect() -> [f32; 4] {
+    [0.0, 0.0, 1.0, 1.0]
+}
+
+fn default_camera_2d_inv_basis() -> [[f32; 2]; 2] {
+    [[1.0, 0.0], [0.0, 1.0]]
+}
+
 /// Complete live stage inspection snapshot updated by the engine and mirrored over IPC.
-#[derive(Resource, Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Resource, Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StageInspectSnapshot {
     pub revision: u64,
     pub canvas_size: [u32; 2],
+    /// Normalized `[u_min, v_min, u_max, v_max]` rect of the authored stage canvas inside the
+    /// public output canvas. Top-aligned (`[0.0, 0.0, 1.0, 0.75]`) in 4:3 extended mode;
+    /// `[0.0, 0.0, 1.0, 1.0]` otherwise.
+    #[serde(default = "default_stage_uv_rect")]
+    pub stage_uv_rect: [f32; 4],
+    /// Column-major 2×2 linear inverse projection (`[col_x, col_y]`) mapping a displacement in
+    /// stage screen UV (`[0..1]` within `stage_uv_rect`) to a displacement in authored stage
+    /// `position_norm`, accounting for active 2D `WorldCamera` zoom and rotation.
+    #[serde(default = "default_camera_2d_inv_basis")]
+    pub camera_2d_inv_basis: [[f32; 2]; 2],
     pub elements: Vec<StageInspectElement>,
     pub camera_3d: Option<StageCamera3dSnapshot>,
     /// True while a modal `ScreenUi` (`ui.open(...)`) or story `choice` prompt is active.
@@ -160,10 +201,56 @@ pub struct StageInspectSnapshot {
     pub has_editable_stage_elements: bool,
 }
 
+impl Default for StageInspectSnapshot {
+    fn default() -> Self {
+        Self {
+            revision: 0,
+            canvas_size: [0, 0],
+            stage_uv_rect: default_stage_uv_rect(),
+            camera_2d_inv_basis: default_camera_2d_inv_basis(),
+            elements: Vec::new(),
+            camera_3d: None,
+            active_modal_ui: false,
+            has_interactive_screen: false,
+            has_editable_stage_elements: false,
+        }
+    }
+}
+
 impl StageInspectSnapshot {
     /// Looks up the snapshot entry for `target`.
     pub fn find(&self, target: &StageInspectTarget) -> Option<&StageInspectElement> {
         self.elements.iter().find(|elem| &elem.target == target)
+    }
+
+    /// Returns a validated `[u_min, v_min, u_max, v_max]` stage rect inside output UV,
+    /// falling back to `[0.0, 0.0, 1.0, 1.0]` if invalid or zero-area.
+    #[inline]
+    pub fn effective_stage_uv_rect(&self) -> [f32; 4] {
+        let r = self.stage_uv_rect;
+        if r.iter().all(|v| v.is_finite()) && (r[2] - r[0]) > 1e-6 && (r[3] - r[1]) > 1e-6 {
+            r
+        } else {
+            default_stage_uv_rect()
+        }
+    }
+
+    /// Returns a validated invertible column-major 2×2 inverse basis mapping stage-UV
+    /// displacement into authored stage `position_norm` displacement, falling back to
+    /// identity if non-finite or singular.
+    #[inline]
+    pub fn effective_camera_2d_inv_basis(&self) -> [[f32; 2]; 2] {
+        validate_2d_inv_basis(self.camera_2d_inv_basis).unwrap_or_else(default_camera_2d_inv_basis)
+    }
+
+    /// Resolves the effective 2×2 stage-UV-to-`position_norm` inverse basis for `target`,
+    /// preferring the element's own `drag_2d_inv_basis` and falling back to
+    /// [`Self::effective_camera_2d_inv_basis`] when `None` or non-finite/degenerate.
+    #[inline]
+    pub fn effective_element_2d_inv_basis(&self, target: &StageInspectTarget) -> [[f32; 2]; 2] {
+        self.find(target)
+            .and_then(StageInspectElement::effective_drag_2d_inv_basis)
+            .unwrap_or_else(|| self.effective_camera_2d_inv_basis())
     }
 }
 
@@ -686,7 +773,8 @@ fn apply_picture_and_camera_overrides(
     }
 
     let canvas_vec = canvas
-        .output_size()
+        .get()
+        .map(|c| c.logical_size())
         .unwrap_or(UVec2::new(1920, 1080))
         .max(UVec2::ONE)
         .as_vec2();
@@ -790,7 +878,8 @@ fn apply_post_compose_overrides(
         return;
     }
     let canvas_u32 = canvas
-        .output_size()
+        .get()
+        .map(|c| c.logical_size())
         .unwrap_or(UVec2::new(1920, 1080))
         .max(UVec2::ONE);
 
@@ -916,55 +1005,156 @@ struct World2dLens {
     cam_inv: Mat4,
     cam_world: Mat4,
     half_extents: Vec2,
+    /// Normalized `[u_min, v_min, u_max, v_max]` rect of the stage inside the
+    /// public output canvas (e.g. `[0, 0, 1, 0.75]` in 4:3 extended mode).
+    stage_uv_rect: [f32; 4],
 }
 
 impl World2dLens {
+    #[cfg(test)]
     fn from_camera(
         canvas_u32: UVec2,
         camera: Option<(&Transform, &Projection)>,
     ) -> Self {
-        let canvas = canvas_u32.max(UVec2::ONE).as_vec2();
+        Self::from_camera_in_rect(canvas_u32, [0.0, 0.0, 1.0, 1.0], camera)
+    }
+
+    fn from_camera_in_rect(
+        stage_canvas_u32: UVec2,
+        stage_uv_rect: [f32; 4],
+        camera: Option<(&Transform, &Projection)>,
+    ) -> Self {
+        let canvas = stage_canvas_u32.max(UVec2::ONE).as_vec2();
         let aspect = canvas.x / canvas.y;
         if let Some((cam_tf, cam_proj)) = camera {
             let cam_world = cam_tf.to_matrix();
             let cam_inv = cam_world.inverse();
-            let half_h = match cam_proj {
+            let half_extents = match cam_proj {
                 Projection::Orthographic(ortho) => match ortho.scaling_mode {
+                    bevy::camera::ScalingMode::Fixed { width, height } => Vec2::new(
+                        (width * ortho.scale * 0.5).max(0.5),
+                        (height * ortho.scale * 0.5).max(0.5),
+                    ),
                     bevy::camera::ScalingMode::FixedVertical { viewport_height } => {
-                        viewport_height * ortho.scale * 0.5
+                        let half_h = (viewport_height * ortho.scale * 0.5).max(0.5);
+                        Vec2::new(half_h * aspect, half_h)
                     }
-                    _ => canvas.y * ortho.scale * 0.5,
+                    _ => {
+                        let half_h = (canvas.y * ortho.scale * 0.5).max(0.5);
+                        Vec2::new(half_h * aspect, half_h)
+                    }
                 },
-                _ => canvas.y * 0.5,
-            }
-            .max(0.5);
+                Projection::Perspective(persp) => {
+                    let dist = cam_tf.translation.z.abs().max(1.0);
+                    let half_h = (dist * (persp.fov * 0.5).tan()).max(0.5);
+                    Vec2::new(half_h * persp.aspect_ratio.max(1e-3), half_h)
+                }
+                Projection::Custom(custom) => {
+                    if let Some(persp) =
+                        custom.get::<crate::render::camera::FixedAspectPerspective>()
+                    {
+                        let dist = cam_tf.translation.z.abs().max(1.0);
+                        let half_h = (dist * (persp.fov * 0.5).tan()).max(0.5);
+                        Vec2::new(half_h * persp.aspect_ratio.max(1e-3), half_h)
+                    } else {
+                        canvas * 0.5
+                    }
+                }
+            };
             Self {
                 cam_inv,
                 cam_world,
-                half_extents: Vec2::new(half_h * aspect, half_h),
+                half_extents,
+                stage_uv_rect,
             }
         } else {
             Self {
                 cam_inv: Mat4::IDENTITY,
                 cam_world: Mat4::IDENTITY,
                 half_extents: canvas * 0.5,
+                stage_uv_rect,
             }
         }
+    }
+
+    fn contains_output_uv(&self, uv: [f32; 2]) -> bool {
+        let [u0, v0, u1, v1] = self.stage_uv_rect;
+        uv[0] >= u0 && uv[0] <= u1 && uv[1] >= v0 && uv[1] <= v1
     }
 
     fn world_to_uv(&self, world_xy: Vec2) -> [f32; 2] {
         let view_p = self.cam_inv.transform_point3(world_xy.extend(0.0));
         let ndc_x = view_p.x / self.half_extents.x;
         let ndc_y = view_p.y / self.half_extents.y;
-        [(ndc_x + 1.0) * 0.5, (1.0 - ndc_y) * 0.5]
+        let stage_u = (ndc_x + 1.0) * 0.5;
+        let stage_v = (1.0 - ndc_y) * 0.5;
+        let [u0, v0, u1, v1] = self.stage_uv_rect;
+        [u0 + stage_u * (u1 - u0), v0 + stage_v * (v1 - v0)]
     }
 
     fn uv_to_world(&self, uv: [f32; 2]) -> Vec2 {
-        let ndc_x = uv[0] * 2.0 - 1.0;
-        let ndc_y = 1.0 - uv[1] * 2.0;
+        let [u0, v0, u1, v1] = self.stage_uv_rect;
+        let stage_u = (uv[0] - u0) / (u1 - u0).max(1e-6);
+        let stage_v = (uv[1] - v0) / (v1 - v0).max(1e-6);
+        let ndc_x = stage_u * 2.0 - 1.0;
+        let ndc_y = 1.0 - stage_v * 2.0;
         let view_p = Vec3::new(ndc_x * self.half_extents.x, ndc_y * self.half_extents.y, 0.0);
         self.cam_world.transform_point3(view_p).truncate()
     }
+
+    /// Column-major 2×2 Jacobian (`[col_x, col_y]`) mapping a displacement in stage screen UV
+    /// (`[0..1]` within `stage_uv_rect`, top-left origin) into a displacement in authored stage
+    /// `position_norm` (`[0..1]` over `stage_canvas_u32`, top-left origin).
+    fn stage_uv_to_pos_norm_basis(&self, stage_canvas_u32: UVec2) -> [[f32; 2]; 2] {
+        let canvas = stage_canvas_u32.max(UVec2::ONE).as_vec2();
+        let dx_world = self
+            .cam_world
+            .transform_vector3(Vec3::new(2.0 * self.half_extents.x, 0.0, 0.0));
+        let dy_world = self
+            .cam_world
+            .transform_vector3(Vec3::new(0.0, -2.0 * self.half_extents.y, 0.0));
+        [
+            [dx_world.x / canvas.x, -dx_world.y / canvas.y],
+            [dy_world.x / canvas.x, -dy_world.y / canvas.y],
+        ]
+    }
+}
+
+/// Computes the per-element column-major 2×2 inverse basis mapping a displacement in stage screen
+/// UV (`[0..1]` within `stage_uv_rect`) into a displacement in authored `position_norm` (`[0..1]`
+/// over `stage_canvas_u32`), incorporating `screen_picture_transform` camera compensation
+/// (`screen_space == true`) and `CameraEffectScope::Background` view transforms (`background_view`).
+fn compute_element_2d_inv_basis(
+    stage_canvas_u32: UVec2,
+    camera_2d_inv_basis: [[f32; 2]; 2],
+    screen_space: bool,
+    has_world_camera: bool,
+    background_view: Option<&crate::render::camera::CameraView>,
+) -> [[f32; 2]; 2] {
+    let view_to_stage = if screen_space && has_world_camera {
+        Mat2::IDENTITY
+    } else {
+        validate_2d_inv_basis(camera_2d_inv_basis)
+            .map_or(Mat2::IDENTITY, |b| Mat2::from_cols_array_2d(&b))
+    };
+
+    let Some(bg) = background_view else {
+        return view_to_stage.to_cols_array_2d();
+    };
+    let zoom = bg.zoom;
+    if !zoom.is_finite() || zoom.abs() <= 1e-6 || !bg.rotation.z.is_finite() {
+        return view_to_stage.to_cols_array_2d();
+    }
+    let canvas = stage_canvas_u32.max(UVec2::ONE).as_vec2();
+    let w = canvas.x;
+    let h = canvas.y;
+    let inv_zoom = 1.0 / zoom;
+    let (sin_t, cos_t) = bg.rotation.z.to_radians().sin_cos();
+    let bg_inv_norm = Mat2::from_cols(
+        Vec2::new(inv_zoom * cos_t, -inv_zoom * (w / h) * sin_t),
+        Vec2::new(inv_zoom * (h / w) * sin_t, inv_zoom * cos_t),
+    );
+    (bg_inv_norm * view_to_stage).to_cols_array_2d()
 }
 
 /// Computes `(pivot_uv, bounds_uv, unrotated_bounds_uv, quad_corners_uv)` for a 2D quad
@@ -1048,7 +1238,8 @@ fn orthographic_rh_zo(left: f32, right: f32, bottom: f32, top: f32, near: f32, f
 }
 
 fn build_camera_3d_snapshot_with_pivot(
-    canvas_u32: UVec2,
+    stage_canvas_u32: UVec2,
+    stage_uv_rect: [f32; 4],
     shared: Option<&SceneSharedState>,
     spatial: Option<&StageRuntime>,
     camera_state: Option<&CameraState>,
@@ -1104,7 +1295,7 @@ fn build_camera_3d_snapshot_with_pivot(
         pose = ovr.apply_to(pose);
     }
 
-    let aspect = (canvas_u32.x.max(1) as f32) / (canvas_u32.y.max(1) as f32);
+    let aspect = (stage_canvas_u32.x.max(1) as f32) / (stage_canvas_u32.y.max(1) as f32);
     let (proj_mat, fov_deg, near_plane, far_plane) = match projection {
         StageProjection::Perspective { fov, near, far } => {
             let eff_near = near.max(0.01);
@@ -1139,7 +1330,18 @@ fn build_camera_3d_snapshot_with_pivot(
     };
     let gizmo_pivot = (pose.translation + forward * pivot_distance).to_array();
     let view_mat = pose.to_matrix().inverse();
-    let view_proj = (proj_mat * view_mat).to_cols_array();
+    let [u0, v0, u1, v1] = stage_uv_rect;
+    let sx = (u1 - u0).max(1e-6);
+    let sy = (v1 - v0).max(1e-6);
+    let tx = u0 + u1 - 1.0;
+    let ty = 1.0 - (v0 + v1);
+    let stage_to_output_ndc = Mat4::from_cols(
+        Vec4::new(sx, 0.0, 0.0, 0.0),
+        Vec4::new(0.0, sy, 0.0, 0.0),
+        Vec4::Z,
+        Vec4::new(tx, ty, 0.0, 1.0),
+    );
+    let view_proj = (stage_to_output_ndc * proj_mat * view_mat).to_cols_array();
     Some((
         StageCamera3dSnapshot {
             view_proj,
@@ -1156,7 +1358,7 @@ fn build_camera_3d_snapshot_with_pivot(
 
 #[derive(SystemParam)]
 struct StageInspectContext<'w, 's> {
-    canvas: Option<Res<'w, HirakuCanvas>>,
+    canvas: crate::display::SceneCanvas<'w>,
     launch_config: Option<Res<'w, RuntimeLaunchConfig>>,
     shared: Option<Res<'w, SceneSharedState>>,
     stage: Option<Res<'w, StageState>>,
@@ -1378,17 +1580,30 @@ fn sync_stage_inspect_snapshot(
 
     let canvas_u32 = ctx
         .canvas
-        .as_ref()
-        .map(|c| c.size)
+        .get()
+        .map(|c| c.logical_size())
         .or_else(|| ctx.launch_config.as_ref().map(|c| c.canvas_size))
         .unwrap_or(UVec2::new(1920, 1080))
         .max(UVec2::ONE);
+    let stage_uv_rect = ctx.canvas.stage_uv_rect_in_output();
     let canvas_arr = [canvas_u32.x, canvas_u32.y];
     let canvas_vec = canvas_u32.as_vec2();
-    let lens = World2dLens::from_camera(canvas_u32, ctx.world_cameras.single().ok());
+    let world_cam_pose = ctx.world_cameras.single().ok();
+    let spatial_stage_active = ctx
+        .shared
+        .as_ref()
+        .is_some_and(|s| s.0.spatial_stage.is_some());
+    let bg_view = ctx
+        .camera_state
+        .as_ref()
+        .map(|c| c.view(CameraEffectScope::Background));
+    let lens = World2dLens::from_camera_in_rect(canvas_u32, stage_uv_rect, world_cam_pose);
+    let screen_lens = World2dLens::from_camera_in_rect(canvas_u32, stage_uv_rect, None);
+    let camera_2d_inv_basis = lens.stage_uv_to_pos_norm_basis(canvas_u32);
 
     let camera_3d_with_pivot = build_camera_3d_snapshot_with_pivot(
         canvas_u32,
+        stage_uv_rect,
         ctx.shared.as_deref(),
         ctx.spatial.as_deref(),
         ctx.camera_state.as_deref(),
@@ -1419,6 +1634,8 @@ fn sync_stage_inspect_snapshot(
                 pic.clone()
             };
 
+            let viewed_tf =
+                crate::scene::pictures::viewed_picture_transform(&effective_pic, canvas_vec, bg_view);
             let (natural_size, rendered_tf) = if let Some((sprite, tf)) = pic_sprites.get(id) {
                 (
                     resolve_sprite_natural_size(sprite, ctx.images.as_deref(), false, canvas_vec),
@@ -1431,26 +1648,37 @@ fn sync_stage_inspect_snapshot(
                     .or_else(|| pic.rect.map(|r| Vec2::new(r[2], r[3])))
                     .unwrap_or(canvas_vec)
                     .max(Vec2::ONE);
-                let bg_view = ctx
-                    .camera_state
-                    .as_ref()
-                    .map(|c| c.view(CameraEffectScope::Background));
-                (
-                    sz,
-                    crate::scene::pictures::viewed_picture_transform(&effective_pic, canvas_vec, bg_view),
-                )
+                let tf = if effective_pic.screen_space
+                    && let Some((cam_tf, cam_proj)) = world_cam_pose
+                {
+                    crate::scene::pictures::screen_picture_transform(
+                        viewed_tf,
+                        canvas_vec,
+                        cam_tf,
+                        cam_proj,
+                        spatial_stage_active,
+                    )
+                } else {
+                    viewed_tf
+                };
+                (sz, tf)
             };
 
             let pivot_bl = Vec2::from_array(effective_pic.pivot);
             let local_min = -pivot_bl * natural_size;
             let local_max = (Vec2::ONE - pivot_bl) * natural_size;
-            let scale_xy = rendered_tf.scale.truncate();
-            let rot_deg = rendered_tf.rotation.to_euler(EulerRot::XYZ).2.to_degrees();
-            let pivot_world = rendered_tf.translation.truncate();
+            let (quad_lens, quad_tf) = if effective_pic.screen_space && world_cam_pose.is_some() {
+                (&screen_lens, viewed_tf)
+            } else {
+                (&lens, rendered_tf)
+            };
+            let scale_xy = quad_tf.scale.truncate();
+            let rot_deg = quad_tf.rotation.to_euler(EulerRot::XYZ).2.to_degrees();
+            let pivot_world = quad_tf.translation.truncate();
 
             let (pivot_uv, bounds_uv, unrotated_bounds_uv, quad_corners_uv) =
                 compute_quad_2d_uv_bounds(
-                    &lens,
+                    quad_lens,
                     pivot_world,
                     local_min,
                     local_max,
@@ -1471,6 +1699,16 @@ fn sync_stage_inspect_snapshot(
                 effective_pic.layer
             };
             let visible = effective_pic.alpha > 0.001 && effective_pic.tint[3] > 0.001;
+            let pic_bg_view = (effective_pic.view == PictureView::Background)
+                .then_some(bg_view)
+                .flatten();
+            let elem_inv_basis = compute_element_2d_inv_basis(
+                canvas_u32,
+                camera_2d_inv_basis,
+                effective_pic.screen_space,
+                world_cam_pose.is_some(),
+                pic_bg_view,
+            );
 
             elements.push(StageInspectElement {
                 label: target.display_label(),
@@ -1497,6 +1735,7 @@ fn sync_stage_inspect_snapshot(
                 stage_asset_path: None,
                 camera_id: None,
                 gizmo_pivot_3d: None,
+                drag_2d_inv_basis: Some(elem_inv_basis),
             });
         }
     }
@@ -1526,6 +1765,13 @@ fn sync_stage_inspect_snapshot(
         let offset_px = ovr_2d.and_then(|o| o.offset_px).unwrap_or([0.0, 0.0]);
         let stage_pos_px = norm_uv_to_stage_pos_px(position_norm, canvas_arr);
         let stage_rel_pct = norm_uv_to_stage_rel_pct(position_norm);
+        let bg_inv_basis = compute_element_2d_inv_basis(
+            canvas_u32,
+            camera_2d_inv_basis,
+            false,
+            world_cam_pose.is_some(),
+            bg_view,
+        );
 
         elements.push(StageInspectElement {
             label: target.display_label(),
@@ -1552,6 +1798,7 @@ fn sync_stage_inspect_snapshot(
             stage_asset_path: None,
             camera_id: None,
             gizmo_pivot_3d: None,
+            drag_2d_inv_basis: Some(bg_inv_basis),
         });
     }
 
@@ -1644,6 +1891,7 @@ fn sync_stage_inspect_snapshot(
                 stage_asset_path: active_stage_path,
                 camera_id: None,
                 gizmo_pivot_3d: None,
+                drag_2d_inv_basis: None,
             });
             continue;
         }
@@ -1749,6 +1997,7 @@ fn sync_stage_inspect_snapshot(
             stage_asset_path: None,
             camera_id: None,
             gizmo_pivot_3d: None,
+            drag_2d_inv_basis: Some(camera_2d_inv_basis),
         });
     }
 
@@ -1763,17 +2012,21 @@ fn sync_stage_inspect_snapshot(
             };
             let has_override = overrides.has_override(&target);
             let world_tf = overrides.effective_anchor_transform(anchor_id, pose.transform());
+            let [su0, sv0, su1, sv1] = stage_uv_rect;
+            let sw = (su1 - su0).max(1e-6);
+            let sh = (sv1 - sv0).max(1e-6);
+            let stage_center_uv = [su0 + 0.5 * sw, sv0 + 0.5 * sh];
             let pivot_uv = camera_3d
                 .as_ref()
                 .and_then(|cam| {
                     project_world_to_viewport_uv(&cam.view_proj, world_tf.translation.to_array())
                 })
-                .map_or([0.5, 0.5], |(uv, _)| uv);
+                .map_or(stage_center_uv, |(uv, _)| uv);
             let bounds_uv = [
-                pivot_uv[0] - 0.02,
-                pivot_uv[1] - 0.02,
-                pivot_uv[0] + 0.02,
-                pivot_uv[1] + 0.02,
+                pivot_uv[0] - 0.02 * sw,
+                pivot_uv[1] - 0.02 * sh,
+                pivot_uv[0] + 0.02 * sw,
+                pivot_uv[1] + 0.02 * sh,
             ];
             let corners = [
                 [bounds_uv[0], bounds_uv[1]],
@@ -1806,6 +2059,7 @@ fn sync_stage_inspect_snapshot(
                 stage_asset_path: Some(stage_state.path.clone()),
                 camera_id: None,
                 gizmo_pivot_3d: None,
+                drag_2d_inv_basis: None,
             });
         }
 
@@ -1832,7 +2086,16 @@ fn sync_stage_inspect_snapshot(
             let cam_label = main_view
                 .and_then(|v| v.camera_name.as_deref())
                 .unwrap_or(&def.default_camera);
-            let bounds_uv = [0.48, 0.48, 0.52, 0.52];
+            let [su0, sv0, su1, sv1] = stage_uv_rect;
+            let sw = (su1 - su0).max(1e-6);
+            let sh = (sv1 - sv0).max(1e-6);
+            let cam_center_uv = [su0 + 0.5 * sw, sv0 + 0.5 * sh];
+            let bounds_uv = [
+                cam_center_uv[0] - 0.02 * sw,
+                cam_center_uv[1] - 0.02 * sh,
+                cam_center_uv[0] + 0.02 * sw,
+                cam_center_uv[1] + 0.02 * sh,
+            ];
             elements.push(StageInspectElement {
                 label: format!("Stage Camera ({cam_label})"),
                 provenance: ctx.provenance.get(&target).cloned(),
@@ -1845,7 +2108,7 @@ fn sync_stage_inspect_snapshot(
                 stage_pos_px: [0.0, 0.0],
                 stage_rel_pct: [50.0, 50.0],
                 offset_px: [0.0, 0.0],
-                pivot_uv: [0.5, 0.5],
+                pivot_uv: cam_center_uv,
                 bounds_uv,
                 unrotated_bounds_uv: bounds_uv,
                 quad_corners_uv: [
@@ -1863,6 +2126,7 @@ fn sync_stage_inspect_snapshot(
                 stage_asset_path: Some(stage_state.path.clone()),
                 camera_id: Some(cam_label.to_owned()),
                 gizmo_pivot_3d: camera_gizmo_pivot_3d,
+                drag_2d_inv_basis: None,
             });
         }
     }
@@ -1913,6 +2177,8 @@ fn sync_stage_inspect_snapshot(
 
     if snapshot.revision == 0
         || snapshot.canvas_size != canvas_arr
+        || snapshot.stage_uv_rect != stage_uv_rect
+        || snapshot.camera_2d_inv_basis != camera_2d_inv_basis
         || snapshot.camera_3d != camera_3d
         || snapshot.elements != elements
         || snapshot.active_modal_ui != active_modal_ui
@@ -1921,6 +2187,8 @@ fn sync_stage_inspect_snapshot(
     {
         snapshot.revision = snapshot.revision.wrapping_add(1).max(1);
         snapshot.canvas_size = canvas_arr;
+        snapshot.stage_uv_rect = stage_uv_rect;
+        snapshot.camera_2d_inv_basis = camera_2d_inv_basis;
         snapshot.camera_3d = camera_3d;
         snapshot.elements = elements;
         snapshot.active_modal_ui = active_modal_ui;
@@ -2010,16 +2278,18 @@ fn hit_test_2d_element(
     click_world: Vec2,
     ctx: &StageInspectContext,
 ) -> bool {
-    let canvas_vec = Vec2::new(
-        ctx.canvas
-            .as_ref()
-            .map_or(1920.0, |c| c.size.x.max(1) as f32),
-        ctx.canvas
-            .as_ref()
-            .map_or(1080.0, |c| c.size.y.max(1) as f32),
-    );
+    let canvas_vec = ctx
+        .canvas
+        .get()
+        .map_or(Vec2::new(1920.0, 1080.0), |c| c.logical_size().max(UVec2::ONE).as_vec2());
     let pivot_world = Vec2::new(elem.world_pos[0], elem.world_pos[1]);
-    let inv_rot = Vec2::from_angle(-elem.rotation_deg.to_radians());
+    let world_q = Quat::from_array(elem.world_rot_quat);
+    let eff_world_rot_rad = if world_q.is_finite() && world_q.length_squared() > 0.5 {
+        world_q.normalize().to_euler(EulerRot::XYZ).2
+    } else {
+        elem.rotation_deg.to_radians()
+    };
+    let inv_rot = Vec2::from_angle(-eff_world_rot_rad);
     let unrotated_delta = inv_rot.rotate(click_world - pivot_world);
 
     match &elem.target {
@@ -2228,17 +2498,37 @@ fn answer_pending_stage_picks(
     }
     let cur_epoch = status.as_deref().map_or(0, |s| s.project_epoch);
     let requests = std::mem::take(&mut overrides.pending_picks);
-    let canvas_u32 = UVec2::new(
-        snapshot.canvas_size[0].max(1),
-        snapshot.canvas_size[1].max(1),
+    let canvas_u32 = ctx
+        .canvas
+        .get()
+        .map(|c| c.logical_size())
+        .unwrap_or_else(|| UVec2::new(snapshot.canvas_size[0].max(1), snapshot.canvas_size[1].max(1)))
+        .max(UVec2::ONE);
+    let stage_uv_rect = if ctx.canvas.output_size().is_some() {
+        ctx.canvas.stage_uv_rect_in_output()
+    } else {
+        snapshot.effective_stage_uv_rect()
+    };
+    let output_size_vec = ctx
+        .canvas
+        .output_size()
+        .map(|s| s.max(UVec2::ONE).as_vec2())
+        .unwrap_or_else(|| {
+            let sw = (stage_uv_rect[2] - stage_uv_rect[0]).max(1e-6);
+            let sh = (stage_uv_rect[3] - stage_uv_rect[1]).max(1e-6);
+            Vec2::new(canvas_u32.x as f32 / sw, canvas_u32.y as f32 / sh)
+        });
+    let lens = World2dLens::from_camera_in_rect(
+        canvas_u32,
+        stage_uv_rect,
+        ctx.world_cameras.single().ok(),
     );
-    let lens = World2dLens::from_camera(canvas_u32, ctx.world_cameras.single().ok());
 
     for (request_id, uv, pick_epoch) in requests {
         if pick_epoch != 0 && cur_epoch != 0 && pick_epoch != cur_epoch {
             continue;
         }
-        if !uv.iter().all(|v| v.is_finite()) {
+        if !uv.iter().all(|v| v.is_finite()) || !lens.contains_output_uv(uv) {
             results.write(StagePickResult {
                 request_id,
                 hit: None,
@@ -2308,8 +2598,8 @@ fn answer_pending_stage_picks(
                             if !flags.show_3d_anchors {
                                 return None;
                             }
-                            let dx = (uv[0] - elem.pivot_uv[0]) * canvas_u32.x as f32;
-                            let dy = (uv[1] - elem.pivot_uv[1]) * canvas_u32.y as f32;
+                            let dx = (uv[0] - elem.pivot_uv[0]) * output_size_vec.x;
+                            let dy = (uv[1] - elem.pivot_uv[1]) * output_size_vec.y;
                             (dx * dx + dy * dy <= 18.0 * 18.0)
                                 .then(|| (pos - ray_origin).length())
                         })
@@ -2327,8 +2617,8 @@ fn answer_pending_stage_picks(
                             )
                         }).flatten();
                         obb_hit.or_else(|| {
-                            let dx = (uv[0] - elem.pivot_uv[0]) * canvas_u32.x as f32;
-                            let dy = (uv[1] - elem.pivot_uv[1]) * canvas_u32.y as f32;
+                            let dx = (uv[0] - elem.pivot_uv[0]) * output_size_vec.x;
+                            let dy = (uv[1] - elem.pivot_uv[1]) * output_size_vec.y;
                             (dx * dx + dy * dy <= 18.0 * 18.0).then_some(1.0e5)
                         })
                     }
@@ -2459,6 +2749,7 @@ fn draw_3d_stage_edit_gizmos(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::HirakuCanvas;
     use bevy::asset::RenderAssetUsages;
     use bevy::ecs::message::MessageCursor;
     use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
@@ -2572,10 +2863,10 @@ mod tests {
             .init_asset::<Image>()
             .init_asset::<AtlasSource>()
             .add_message::<bevy::window::RequestRedraw>()
-            .insert_resource(HirakuCanvas {
-                image: Handle::default(),
-                size: UVec2::new(1920, 1080),
-            })
+            .insert_resource(HirakuCanvas::new(
+                Handle::default(),
+                UVec2::new(1920, 1080),
+            ))
             .init_resource::<SceneSharedState>()
             .init_resource::<StageState>();
         install(&mut app);
@@ -2937,10 +3228,10 @@ mod tests {
             .init_asset::<Image>()
             .init_asset::<AtlasSource>()
             .add_message::<bevy::window::RequestRedraw>()
-            .insert_resource(HirakuCanvas {
-                image: Handle::default(),
-                size: UVec2::new(1920, 1080),
-            })
+            .insert_resource(HirakuCanvas::new(
+                Handle::default(),
+                UVec2::new(1920, 1080),
+            ))
             .init_resource::<SceneSharedState>()
             .init_resource::<StageState>()
             .init_resource::<StageRuntime>();
@@ -3065,10 +3356,10 @@ mod tests {
             .init_asset::<Image>()
             .init_asset::<AtlasSource>()
             .add_message::<bevy::window::RequestRedraw>()
-            .insert_resource(HirakuCanvas {
-                image: Handle::default(),
-                size: UVec2::new(1920, 1080),
-            })
+            .insert_resource(HirakuCanvas::new(
+                Handle::default(),
+                UVec2::new(1920, 1080),
+            ))
             .init_resource::<SceneSharedState>()
             .init_resource::<StageState>()
             .init_resource::<StageRuntime>()
@@ -3386,10 +3677,10 @@ mod tests {
             .init_asset::<Image>()
             .init_asset::<AtlasSource>()
             .add_message::<bevy::window::RequestRedraw>()
-            .insert_resource(HirakuCanvas {
-                image: Handle::default(),
-                size: UVec2::new(1920, 1080),
-            })
+            .insert_resource(HirakuCanvas::new(
+                Handle::default(),
+                UVec2::new(1920, 1080),
+            ))
             .init_resource::<SceneSharedState>()
             .init_resource::<StageState>();
         install(&mut app);
@@ -3573,5 +3864,595 @@ mod tests {
                 .unwrap();
             assert!((elem.position_norm[0] - 0.6).abs() < 1e-4);
         }
+    }
+
+    #[test]
+    fn four_three_stage_lens_maps_stage_rect_and_rejects_outside_output_uvs() {
+        let stage_size = UVec2::new(1280, 720);
+        // 1280x720 top-aligned inside 1280x960 occupies v in [0.0, 0.75].
+        let rect = [0.0, 0.0, 1.0, 720.0 / 960.0];
+        let proj = Projection::Orthographic(OrthographicProjection {
+            scaling_mode: bevy::camera::ScalingMode::Fixed {
+                width: stage_size.x as f32,
+                height: stage_size.y as f32,
+            },
+            ..OrthographicProjection::default_3d()
+        });
+        let tf = Transform::IDENTITY;
+        let lens = World2dLens::from_camera_in_rect(stage_size, rect, Some((&tf, &proj)));
+
+        // Stage world center (0, 0) maps to output UV (0.5, 0.375), NOT (0.5, 0.5).
+        let center_uv = lens.world_to_uv(Vec2::ZERO);
+        assert!((center_uv[0] - 0.5).abs() < 1e-5);
+        assert!((center_uv[1] - 0.375).abs() < 1e-5);
+
+        // Stage bottom edge (0, -360) maps to output UV (0.5, 0.75).
+        let bottom_uv = lens.world_to_uv(Vec2::new(0.0, -360.0));
+        assert!((bottom_uv[0] - 0.5).abs() < 1e-5);
+        assert!((bottom_uv[1] - 0.75).abs() < 1e-5);
+
+        // Stage right edge (+640, 0) maps to output UV (1.0, 0.375) (half-width is 640, not 480).
+        let right_uv = lens.world_to_uv(Vec2::new(640.0, 0.0));
+        assert!((right_uv[0] - 1.0).abs() < 1e-5);
+        assert!((right_uv[1] - 0.375).abs() < 1e-5);
+
+        // Inverse maps output UV (0.5, 0.375) back to world (0, 0).
+        let back = lens.uv_to_world([0.5, 0.375]);
+        assert!(back.distance(Vec2::ZERO) < 1e-4);
+
+        // Clicks inside the stage rect are accepted; clicks in the lower 4:3 UI band are rejected.
+        assert!(lens.contains_output_uv([0.5, 0.375]));
+        assert!(lens.contains_output_uv([0.5, 0.75]));
+        assert!(!lens.contains_output_uv([0.5, 0.85]));
+    }
+
+    #[test]
+    fn four_three_camera_marker_centers_in_stage_rect_and_picks_with_output_dimensions() {
+        use bevy::ecs::message::MessageCursor;
+
+        let mut app = App::new();
+        app.init_resource::<Assets<Image>>()
+            .init_resource::<Assets<AtlasSource>>()
+            .add_message::<bevy::window::RequestRedraw>()
+            .init_resource::<SceneSharedState>()
+            .init_resource::<StageRuntime>()
+            .init_resource::<StageState>();
+        install(&mut app);
+
+        // 1280x720 authored stage inside 1280x960 4:3 output (`stage_uv_rect = [0, 0, 1, 0.75]`).
+        let stage_size = UVec2::new(1280, 720);
+        let output_size = UVec2::new(1280, 960);
+        let output_img = app.world_mut().resource_mut::<Assets<Image>>().add(Image::default());
+        let source_img = app.world_mut().resource_mut::<Assets<Image>>().add(Image::default());
+        app.insert_resource(crate::HirakuCanvas::new(output_img, output_size));
+        app.insert_resource(crate::display::ExtendedCanvas::for_test(
+            crate::HirakuCanvas::new(source_img, stage_size),
+            Entity::PLACEHOLDER,
+            Entity::PLACEHOLDER,
+        ));
+
+        let stage_def: crate::stage::StageDefinition = hiraku_script::hson::from_str(
+            r#".{
+                defaultCamera: "main",
+                cameras: .{
+                    main: .{
+                        pose: .{ position: (0.0, 1.5, 5.0), rotation: (0.0, 0.0, 0.0) },
+                        projection: .{ kind: "perspective", fov: 45.0, near: 0.1, far: 100.0 },
+                    },
+                },
+            }"#,
+        )
+        .expect("parse stage def");
+        let preset = stage_def.cameras.get("main").unwrap().clone();
+        let mut views = BTreeMap::new();
+        views.insert(
+            "main".to_string(),
+            crate::stage::runtime::StageViewSnapshot {
+                camera: Some(preset),
+                camera_name: Some("main".to_string()),
+                alpha: 1.0,
+                order: 0,
+                ..default()
+            },
+        );
+        let stage_snap = crate::stage::runtime::StageSnapshot {
+            id: 1,
+            path: "stages/room.stage.hson".to_string(),
+            views,
+            actors: BTreeMap::new(),
+            light_colors: BTreeMap::new(),
+            effects: BTreeMap::new(),
+            animation: None,
+        };
+        app.world_mut()
+            .resource_mut::<SceneSharedState>()
+            .0
+            .spatial_stage = Some(stage_snap.clone());
+        app.world_mut()
+            .resource_mut::<StageRuntime>()
+            .set_test_ready(stage_snap.id, &stage_snap.path, stage_def);
+
+        app.update();
+        let snap = app.world().resource::<StageInspectSnapshot>();
+        assert_eq!(snap.canvas_size, [1280, 720]);
+        assert!((snap.stage_uv_rect[3] - 0.75).abs() < 1e-6);
+        let cam_elem = snap
+            .find(&StageInspectTarget::StageCamera)
+            .expect("StageCamera element");
+        assert!(
+            (cam_elem.pivot_uv[0] - 0.5).abs() < 1e-5 && (cam_elem.pivot_uv[1] - 0.375).abs() < 1e-5,
+            "camera marker must center at 4:3 stage rect center [0.5, 0.375], got {:?}",
+            cam_elem.pivot_uv
+        );
+
+        // Picking 17 output pixels below [0.5, 0.375] (dy_uv = 17/960) MUST hit StageCamera;
+        // picking 20 output pixels below (dy_uv = 20/960, which would falsely pass <=18px if scaled
+        // by stage height 720 -> 15px!) MUST miss!
+        app.world_mut().write_message(StageEditCommand::PickAt {
+            request_id: 1,
+            uv: [0.5, 0.375 + 17.0 / 960.0],
+        });
+        app.world_mut().write_message(StageEditCommand::PickAt {
+            request_id: 2,
+            uv: [0.5, 0.375 + 20.0 / 960.0],
+        });
+        app.update();
+
+        let mut cursor = MessageCursor::<StagePickResult>::default();
+        let picks: Vec<StagePickResult> = cursor
+            .read(app.world().resource::<Messages<StagePickResult>>())
+            .cloned()
+            .collect();
+        assert_eq!(
+            picks,
+            vec![
+                StagePickResult {
+                    request_id: 1,
+                    hit: Some(StageInspectTarget::StageCamera),
+                },
+                StagePickResult {
+                    request_id: 2,
+                    hit: None,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn snapshot_exports_2d_camera_inv_basis_for_zoom_and_rotation_in_16_9_and_4_3() {
+        let stage_size = UVec2::new(1280, 720);
+
+        for (label, output_size, expected_rect) in [
+            ("16:9", UVec2::new(1280, 720), [0.0, 0.0, 1.0, 1.0]),
+            ("4:3", UVec2::new(1280, 960), [0.0, 0.0, 1.0, 0.75]),
+        ] {
+            for (zoom, rot_deg) in [(2.0_f32, 0.0_f32), (1.0, 90.0), (2.0, 37.0)] {
+                let mut app = App::new();
+                app.init_resource::<Assets<Image>>()
+                    .init_resource::<Assets<AtlasSource>>()
+                    .add_message::<bevy::window::RequestRedraw>()
+                    .init_resource::<SceneSharedState>()
+                    .init_resource::<StageRuntime>()
+                    .init_resource::<StageState>();
+                install(&mut app);
+
+                let output_img = app.world_mut().resource_mut::<Assets<Image>>().add(Image::default());
+                app.insert_resource(crate::HirakuCanvas::new(output_img, output_size));
+                if output_size != stage_size {
+                    let source_img = app.world_mut().resource_mut::<Assets<Image>>().add(Image::default());
+                    app.insert_resource(crate::display::ExtendedCanvas::for_test(
+                        crate::HirakuCanvas::new(source_img, stage_size),
+                        Entity::PLACEHOLDER,
+                        Entity::PLACEHOLDER,
+                    ));
+                }
+
+                let mut ortho = OrthographicProjection::default_3d();
+                ortho.scaling_mode = bevy::camera::ScalingMode::Fixed {
+                    width: stage_size.x as f32,
+                    height: stage_size.y as f32,
+                };
+                ortho.scale = 1.0 / zoom;
+                let cam_tf = Transform::from_xyz(80.0, -45.0, 0.0)
+                    .with_rotation(Quat::from_rotation_z(rot_deg.to_radians()));
+                let cam_proj = Projection::Orthographic(ortho);
+                app.world_mut().spawn((
+                    WorldCamera,
+                    WorldCamera3d::from_logical_size(stage_size),
+                    cam_tf,
+                    cam_proj.clone(),
+                ));
+
+                app.update();
+                let snap = app.world().resource::<StageInspectSnapshot>();
+                assert_eq!(snap.canvas_size, [1280, 720]);
+                for i in 0..4 {
+                    assert!(
+                        (snap.stage_uv_rect[i] - expected_rect[i]).abs() < 1e-6,
+                        "{label} stage_uv_rect mismatch"
+                    );
+                }
+
+                // Verify roundtrip: transforming any output-UV cursor drag through
+                // `stage_uv_rect` + `camera_2d_inv_basis` into authored `position_norm`
+                // and projecting back through `World2dLens::world_to_uv` reproduces the
+                // exact cursor displacement on screen!
+                let lens = World2dLens::from_camera_in_rect(
+                    stage_size,
+                    snap.stage_uv_rect,
+                    Some((&cam_tf, &cam_proj)),
+                );
+                let inv_basis = Mat2::from_cols_array_2d(&snap.effective_camera_2d_inv_basis());
+                let start_pos_norm = Vec2::new(0.42, 0.61);
+                let start_world = Vec2::from_array(norm_uv_to_stage_pos_px(
+                    start_pos_norm.to_array(),
+                    snap.canvas_size,
+                ));
+                let start_uv = Vec2::from_array(lens.world_to_uv(start_world));
+
+                let delta_px = Vec2::new(48.0, 72.0);
+                let delta_out_uv = delta_px / output_size.as_vec2();
+                let stage_extent = Vec2::new(
+                    expected_rect[2] - expected_rect[0],
+                    expected_rect[3] - expected_rect[1],
+                );
+                let delta_pos_norm = inv_basis * (delta_out_uv / stage_extent);
+                let next_pos_norm = start_pos_norm + delta_pos_norm;
+                let next_world = Vec2::from_array(norm_uv_to_stage_pos_px(
+                    next_pos_norm.to_array(),
+                    snap.canvas_size,
+                ));
+                let next_uv = Vec2::from_array(lens.world_to_uv(next_world));
+                assert!(
+                    ((next_uv - start_uv) - delta_out_uv).length() < 1e-5,
+                    "{label} zoom={zoom} rot={rot_deg}: projected UV delta {:?} != cursor UV delta {:?}",
+                    next_uv - start_uv,
+                    delta_out_uv
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn world_space_picture_exports_per_element_2d_inv_basis_matching_zoomed_rotated_world_camera() {
+        let stage_size = UVec2::new(1280, 720);
+        let mut app = App::new();
+        app.init_resource::<Assets<Image>>()
+            .init_resource::<Assets<AtlasSource>>()
+            .add_message::<bevy::window::RequestRedraw>()
+            .init_resource::<SceneSharedState>()
+            .init_resource::<StageRuntime>()
+            .init_resource::<StageState>();
+        install(&mut app);
+
+        let output_img = app.world_mut().resource_mut::<Assets<Image>>().add(Image::default());
+        app.insert_resource(crate::HirakuCanvas::new(output_img, stage_size));
+
+        let mut ortho = OrthographicProjection::default_3d();
+        ortho.scaling_mode = bevy::camera::ScalingMode::Fixed {
+            width: stage_size.x as f32,
+            height: stage_size.y as f32,
+        };
+        ortho.scale = 0.5; // 2x world zoom
+        bevy::camera::CameraProjection::update(&mut ortho, stage_size.x as f32, stage_size.y as f32);
+        let cam_tf = Transform::from_xyz(60.0, -30.0, 0.0)
+            .with_rotation(Quat::from_rotation_z(35.0_f32.to_radians()));
+        app.world_mut().spawn((
+            WorldCamera,
+            WorldCamera3d::from_logical_size(stage_size),
+            cam_tf,
+            Projection::Orthographic(ortho),
+        ));
+
+        crate::scene::pictures::apply_picture_command(
+            &mut app.world_mut().resource_mut::<SceneSharedState>().0.pictures,
+            crate::scene::pictures::PictureCommand::Show {
+                ease: Default::default(),
+                view: PictureView::Scene,
+                dissolve: None,
+                post_process: None,
+                blend_mode: Default::default(),
+                shader: None,
+                video: None,
+                replace: false,
+                screen_space: false,
+                size: Some([300.0, 200.0]),
+                slice: None,
+                color: None,
+                id: "world_prop".into(),
+                path: "prop.png".into(),
+                rect: None,
+                position: [50.0, 50.0],
+                scale: [1.0, 1.0],
+                rotation: 0.0,
+                layer: 5.0,
+                seconds: 0.0,
+            },
+        )
+        .unwrap();
+
+        app.update();
+        let target = StageInspectTarget::Picture {
+            id: "world_prop".into(),
+        };
+        let (start_pos, start_pivot, inv_basis) = {
+            let snap = app.world().resource::<StageInspectSnapshot>();
+            let elem = snap.find(&target).expect("world_prop element");
+            assert_eq!(elem.drag_2d_inv_basis, Some(snap.camera_2d_inv_basis));
+            (
+                Vec2::from_array(elem.position_norm),
+                Vec2::from_array(elem.pivot_uv),
+                Mat2::from_cols_array_2d(&snap.effective_element_2d_inv_basis(&target)),
+            )
+        };
+
+        // Dragging 100px right and 40px down on screen must re-project to that exact screen UV delta.
+        let delta_uv = Vec2::new(100.0, 40.0) / stage_size.as_vec2();
+        let next_pos = start_pos + inv_basis * delta_uv;
+        app.world_mut()
+            .write_message(StageEditCommand::SetTransform2dOverride {
+                target: target.clone(),
+                position_norm: Some(next_pos.to_array()),
+                offset_px: None,
+                scale: None,
+                rotation_deg: None,
+            });
+        app.update();
+
+        let next_pivot = Vec2::from_array(
+            app.world()
+                .resource::<StageInspectSnapshot>()
+                .find(&target)
+                .unwrap()
+                .pivot_uv,
+        );
+        assert!(
+            ((next_pivot - start_pivot) - delta_uv).length() < 1e-5,
+            "world picture screen pivot delta {:?} must match cursor delta {:?}",
+            next_pivot - start_pivot,
+            delta_uv
+        );
+    }
+
+    #[test]
+    fn screen_space_picture_exports_camera_compensated_2d_inv_basis_under_zoom_and_rotation() {
+        let stage_size = UVec2::new(1280, 720);
+        let output_size = UVec2::new(1280, 960); // 4:3 extended output (`stage_uv_rect = [0, 0, 1, 0.75]`)
+        let mut app = App::new();
+        app.init_resource::<Assets<Image>>()
+            .init_resource::<Assets<AtlasSource>>()
+            .add_message::<bevy::window::RequestRedraw>()
+            .init_resource::<SceneSharedState>()
+            .init_resource::<StageRuntime>()
+            .init_resource::<StageState>();
+        install(&mut app);
+
+        let output_img = app.world_mut().resource_mut::<Assets<Image>>().add(Image::default());
+        let source_img = app.world_mut().resource_mut::<Assets<Image>>().add(Image::default());
+        app.insert_resource(crate::HirakuCanvas::new(output_img, output_size));
+        app.insert_resource(crate::display::ExtendedCanvas::for_test(
+            crate::HirakuCanvas::new(source_img, stage_size),
+            Entity::PLACEHOLDER,
+            Entity::PLACEHOLDER,
+        ));
+
+        // 2x zoom + 45 deg world camera roll + pan: screen-space picture MUST compensate completely!
+        let mut ortho = OrthographicProjection::default_3d();
+        ortho.scaling_mode = bevy::camera::ScalingMode::Fixed {
+            width: stage_size.x as f32,
+            height: stage_size.y as f32,
+        };
+        ortho.scale = 0.5;
+        bevy::camera::CameraProjection::update(&mut ortho, stage_size.x as f32, stage_size.y as f32);
+        let cam_tf = Transform::from_xyz(120.0, -80.0, 0.0)
+            .with_rotation(Quat::from_rotation_z(45.0_f32.to_radians()));
+        app.world_mut().spawn((
+            WorldCamera,
+            WorldCamera3d::from_logical_size(stage_size),
+            cam_tf,
+            Projection::Orthographic(ortho),
+        ));
+
+        crate::scene::pictures::apply_picture_command(
+            &mut app.world_mut().resource_mut::<SceneSharedState>().0.pictures,
+            crate::scene::pictures::PictureCommand::Show {
+                ease: Default::default(),
+                view: PictureView::Scene,
+                dissolve: None,
+                post_process: None,
+                blend_mode: Default::default(),
+                shader: None,
+                video: None,
+                replace: false,
+                screen_space: true,
+                size: Some([240.0, 120.0]),
+                slice: None,
+                color: None,
+                id: "hud_badge".into(),
+                path: "hud.png".into(),
+                rect: None,
+                position: [50.0, 50.0],
+                scale: [1.0, 1.0],
+                rotation: 0.0,
+                layer: 12.0,
+                seconds: 0.0,
+            },
+        )
+        .unwrap();
+
+        app.update();
+        let target = StageInspectTarget::Picture {
+            id: "hud_badge".into(),
+        };
+        let (start_pos, start_pivot, inv_basis, stage_rect) = {
+            let snap = app.world().resource::<StageInspectSnapshot>();
+            let elem = snap.find(&target).expect("hud_badge element");
+            assert_eq!(
+                elem.drag_2d_inv_basis,
+                Some([[1.0, 0.0], [0.0, 1.0]]),
+                "screen-space picture must export identity stage-UV-to-position_norm basis under 2x zoomed rotated world camera"
+            );
+            assert_ne!(snap.camera_2d_inv_basis, [[1.0, 0.0], [0.0, 1.0]]);
+            (
+                Vec2::from_array(elem.position_norm),
+                Vec2::from_array(elem.pivot_uv),
+                Mat2::from_cols_array_2d(&snap.effective_element_2d_inv_basis(&target)),
+                snap.effective_stage_uv_rect(),
+            )
+        };
+
+        // Dragging 100 screen pixels horizontally and 72 screen pixels vertically in 1280x960 output
+        // must move authored position by exactly (100/1280, 72/720) — NOT halved by the 2x world zoom!
+        let delta_out_uv = Vec2::new(100.0, 72.0) / output_size.as_vec2();
+        let stage_extent = Vec2::new(stage_rect[2] - stage_rect[0], stage_rect[3] - stage_rect[1]);
+        let delta_pos = inv_basis * (delta_out_uv / stage_extent);
+        assert!((delta_pos.x - 100.0 / 1280.0).abs() < 1e-6);
+        assert!((delta_pos.y - 72.0 / 720.0).abs() < 1e-6);
+
+        let next_pos = start_pos + delta_pos;
+        app.world_mut()
+            .write_message(StageEditCommand::SetTransform2dOverride {
+                target: target.clone(),
+                position_norm: Some(next_pos.to_array()),
+                offset_px: None,
+                scale: None,
+                rotation_deg: None,
+            });
+        app.update();
+
+        let next_pivot = Vec2::from_array(
+            app.world()
+                .resource::<StageInspectSnapshot>()
+                .find(&target)
+                .unwrap()
+                .pivot_uv,
+        );
+        assert!(
+            ((next_pivot - start_pivot) - delta_out_uv).length() < 1e-5,
+            "screen-space picture output pivot delta {:?} must match cursor delta {:?}",
+            next_pivot - start_pivot,
+            delta_out_uv
+        );
+    }
+
+    #[test]
+    fn background_picture_exports_composed_background_and_world_2d_inv_basis() {
+        let stage_size = UVec2::new(1280, 720);
+        let mut app = App::new();
+        app.init_resource::<Assets<Image>>()
+            .init_resource::<Assets<AtlasSource>>()
+            .add_message::<bevy::window::RequestRedraw>()
+            .init_resource::<SceneSharedState>()
+            .init_resource::<StageRuntime>()
+            .init_resource::<StageState>();
+        install(&mut app);
+
+        let output_img = app.world_mut().resource_mut::<Assets<Image>>().add(Image::default());
+        app.insert_resource(crate::HirakuCanvas::new(output_img, stage_size));
+
+        // Configure BOTH a zoomed/rotated WorldCamera (2x, +25 deg) AND a zoomed/rotated
+        // CameraEffectScope::Background view (1.5x, +40 deg, offset [50, -30])!
+        let mut ortho = OrthographicProjection::default_3d();
+        ortho.scaling_mode = bevy::camera::ScalingMode::Fixed {
+            width: stage_size.x as f32,
+            height: stage_size.y as f32,
+        };
+        ortho.scale = 0.5;
+        bevy::camera::CameraProjection::update(&mut ortho, stage_size.x as f32, stage_size.y as f32);
+        let cam_tf = Transform::from_xyz(40.0, -25.0, 0.0)
+            .with_rotation(Quat::from_rotation_z(25.0_f32.to_radians()));
+        app.world_mut().spawn((
+            WorldCamera,
+            WorldCamera3d::from_logical_size(stage_size),
+            cam_tf,
+            Projection::Orthographic(ortho),
+        ));
+
+        let mut cam_state = CameraState::default();
+        let mut tweens = crate::render::camera::CameraTweenState::default();
+        let mut anims = crate::scene::AnimationState::default();
+        crate::render::camera::start_camera_tween(
+            &mut cam_state,
+            &mut tweens,
+            None,
+            Some(1.5),
+            false,
+            Some(Vec3::new(50.0, -30.0, 0.0)),
+            Some(Vec3::new(0.0, 0.0, 40.0)),
+            None,
+            CameraEffectScope::Background,
+            std::time::Duration::ZERO,
+            crate::script::story::CharacterEase::Linear,
+            None,
+            &mut anims,
+        );
+        app.insert_resource(cam_state);
+
+        crate::scene::pictures::apply_picture_command(
+            &mut app.world_mut().resource_mut::<SceneSharedState>().0.pictures,
+            crate::scene::pictures::PictureCommand::Show {
+                ease: Default::default(),
+                view: PictureView::Background,
+                dissolve: None,
+                post_process: None,
+                blend_mode: Default::default(),
+                shader: None,
+                video: None,
+                replace: false,
+                screen_space: false,
+                size: Some([1280.0, 720.0]),
+                slice: None,
+                color: None,
+                id: "Backgrounds".into(),
+                path: "bg.png".into(),
+                rect: None,
+                position: [50.0, 50.0],
+                scale: [1.0, 1.0],
+                rotation: 0.0,
+                layer: 0.0,
+                seconds: 0.0,
+            },
+        )
+        .unwrap();
+
+        app.update();
+        let target = StageInspectTarget::Background;
+        let (start_pos, start_pivot, inv_basis) = {
+            let snap = app.world().resource::<StageInspectSnapshot>();
+            let elem = snap.find(&target).expect("Background element");
+            assert!(elem.drag_2d_inv_basis.is_some());
+            assert_ne!(elem.drag_2d_inv_basis, Some(snap.camera_2d_inv_basis));
+            (
+                Vec2::from_array(elem.position_norm),
+                Vec2::from_array(elem.pivot_uv),
+                Mat2::from_cols_array_2d(&snap.effective_element_2d_inv_basis(&target)),
+            )
+        };
+
+        let delta_uv = Vec2::new(96.0, -54.0) / stage_size.as_vec2();
+        let next_pos = start_pos + inv_basis * delta_uv;
+        app.world_mut()
+            .write_message(StageEditCommand::SetTransform2dOverride {
+                target: target.clone(),
+                position_norm: Some(next_pos.to_array()),
+                offset_px: None,
+                scale: None,
+                rotation_deg: None,
+            });
+        app.update();
+
+        let next_pivot = Vec2::from_array(
+            app.world()
+                .resource::<StageInspectSnapshot>()
+                .find(&target)
+                .unwrap()
+                .pivot_uv,
+        );
+        assert!(
+            ((next_pivot - start_pivot) - delta_uv).length() < 1e-5,
+            "background picture screen pivot delta {:?} must match cursor delta {:?}",
+            next_pivot - start_pivot,
+            delta_uv
+        );
     }
 }

@@ -57,6 +57,12 @@ impl Default for EffectParameters {
     }
 }
 
+/// Maximum authored blur radius in logical canvas pixels.
+pub(crate) const MAX_AUTHORED_BLUR_RADIUS: f32 = 128.0;
+/// Maximum physical blur radius in GPU texture pixels (supports up to `MAX_RENDER_SCALE = 4.0`).
+pub(crate) const MAX_PHYSICAL_BLUR_RADIUS: f32 =
+    MAX_AUTHORED_BLUR_RADIUS * crate::HirakuCanvas::MAX_RENDER_SCALE;
+
 impl EffectParameters {
     pub fn is_enabled(&self) -> bool {
         *self != Self::default()
@@ -69,7 +75,7 @@ impl EffectParameters {
             || !self.grayscale_gamma.is_finite()
             || !self.vignette.is_finite()
             || !self.view_transform.is_finite()
-            || !(0.0..=128.0).contains(&self.blur_radius)
+            || !(0.0..=MAX_AUTHORED_BLUR_RADIUS).contains(&self.blur_radius)
             || self.zoom <= 0.0
             || !(-16.0..=16.0).contains(&self.exposure)
             || !(0.0..=8.0).contains(&self.saturation)
@@ -386,9 +392,21 @@ impl EffectPipeline {
     }
 }
 
+pub(super) fn extracted_camera_scale(camera: &ExtractedCamera) -> f32 {
+    match camera.target.as_ref() {
+        Some(bevy::camera::NormalizedRenderTarget::Image(target))
+            if target.scale_factor.is_finite() && target.scale_factor > 0.0 =>
+        {
+            target.scale_factor
+        }
+        _ => 1.0,
+    }
+}
+
 fn scene_pass(
     view: ViewQuery<(
         &ViewTarget,
+        &ExtractedCamera,
         &PostProcessSettings,
         Option<&LayerEffectShaders>,
     )>,
@@ -399,11 +417,12 @@ fn scene_pass(
     mut blur_work: Local<BlurWorkspace>,
     mut ctx: RenderContext,
 ) {
-    let (target, settings, programs) = view.into_inner();
+    let (target, camera, settings, programs) = view.into_inner();
     if settings.scene.is_enabled() || programs.is_some_and(|p| p.scene.is_some()) {
         apply_effect(
             target,
             &settings.scene,
+            extracted_camera_scale(camera),
             0,
             programs,
             None,
@@ -423,6 +442,7 @@ fn scene_pass(
 fn canvas_pass(
     view: ViewQuery<(
         &ViewTarget,
+        &ExtractedCamera,
         &PostProcessSettings,
         Option<&LayerEffectShaders>,
     ), Without<crate::display::ExtendedStage>>,
@@ -433,11 +453,12 @@ fn canvas_pass(
     mut blur_work: Local<BlurWorkspace>,
     mut ctx: RenderContext,
 ) {
-    let (target, settings, programs) = view.into_inner();
+    let (target, camera, settings, programs) = view.into_inner();
     if settings.canvas.is_enabled() || programs.is_some_and(|p| p.canvas.is_some()) {
         apply_effect(
             target,
             &settings.canvas,
+            extracted_camera_scale(camera),
             2,
             programs,
             None,
@@ -582,6 +603,7 @@ fn draw_isolated_ui(
     apply_effect(
         target,
         &settings.ui,
+        extracted_camera_scale(camera),
         1,
         programs,
         Some(&texture.view),
@@ -626,6 +648,7 @@ pub(super) struct EffectInput<'a> {
 pub(super) fn apply_effect(
     target: &ViewTarget,
     settings: &EffectParameters,
+    target_scale: f32,
     stage: u32,
     programs: Option<&LayerEffectShaders>,
     ui: Option<&TextureView>,
@@ -689,6 +712,8 @@ pub(super) fn apply_effect(
     let blurred = if use_blur {
         let device = ctx.render_device().clone();
         let size = input.size;
+        let scaled_radius =
+            (settings.blur_radius * target_scale).clamp(0.0, MAX_PHYSICAL_BLUR_RADIUS);
         Some(
             blur.render(
                 &device,
@@ -699,7 +724,7 @@ pub(super) fn apply_effect(
                 Vec4::new(0.0, 0.0, size.x as f32, size.y as f32),
                 0,
                 true,
-                settings.blur_radius,
+                scaled_radius,
                 blur_work,
             )
             .expect("blur pipelines ready"),

@@ -96,6 +96,7 @@ pub enum IpcPointerPhase {
     Press,
     Release,
     Cancel,
+    Reproject,
 }
 
 /// Scroll delta unit matching `hiraku_engine::input::HirakuScrollUnit`.
@@ -150,6 +151,10 @@ pub enum RunnerToHost {
         generation: u64,
         width: u32,
         height: u32,
+        #[serde(default)]
+        logical_size: [u32; 2],
+        #[serde(default)]
+        render_scale: f32,
         format: SharedPixelFormat,
         slots: [SharedSurfaceHandle; SHARED_SURFACE_SLOTS],
     },
@@ -159,6 +164,10 @@ pub enum RunnerToHost {
         slot: u8,
         width: u32,
         height: u32,
+        #[serde(default)]
+        logical_size: [u32; 2],
+        #[serde(default)]
+        render_scale: f32,
         frame_seq: u64,
         #[serde(default)]
         project_epoch: u64,
@@ -233,6 +242,8 @@ pub struct IpcStageInspectElement {
     pub camera_id: Option<String>,
     #[serde(default)]
     pub gizmo_pivot_3d: Option<[f32; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drag_2d_inv_basis: Option<[[f32; 2]; 2]>,
 }
 
 /// Serializable counterpart to `hiraku_engine::stage_inspect::StageCamera3dSnapshot`.
@@ -243,8 +254,16 @@ pub struct IpcStageCamera3dSnapshot {
     pub fov_deg: f32,
 }
 
+fn default_stage_uv_rect() -> [f32; 4] {
+    [0.0, 0.0, 1.0, 1.0]
+}
+
+fn default_camera_2d_inv_basis() -> [[f32; 2]; 2] {
+    [[1.0, 0.0], [0.0, 1.0]]
+}
+
 /// Serializable counterpart to `hiraku_engine::stage_inspect::StageInspectSnapshot`.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct IpcStageInspectSnapshot {
     pub revision: u64,
     #[serde(default)]
@@ -252,6 +271,10 @@ pub struct IpcStageInspectSnapshot {
     #[serde(default)]
     pub control_request_id: u64,
     pub canvas_size: [u32; 2],
+    #[serde(default = "default_stage_uv_rect")]
+    pub stage_uv_rect: [f32; 4],
+    #[serde(default = "default_camera_2d_inv_basis")]
+    pub camera_2d_inv_basis: [[f32; 2]; 2],
     pub elements: Vec<IpcStageInspectElement>,
     pub camera_3d: Option<IpcStageCamera3dSnapshot>,
     #[serde(default)]
@@ -260,6 +283,24 @@ pub struct IpcStageInspectSnapshot {
     pub has_interactive_screen: bool,
     #[serde(default)]
     pub has_editable_stage_elements: bool,
+}
+
+impl Default for IpcStageInspectSnapshot {
+    fn default() -> Self {
+        Self {
+            revision: 0,
+            project_epoch: 0,
+            control_request_id: 0,
+            canvas_size: [0, 0],
+            stage_uv_rect: default_stage_uv_rect(),
+            camera_2d_inv_basis: default_camera_2d_inv_basis(),
+            elements: Vec::new(),
+            camera_3d: None,
+            active_modal_ui: false,
+            has_interactive_screen: false,
+            has_editable_stage_elements: false,
+        }
+    }
 }
 
 /// Serializable counterpart to `hiraku_engine::stage_inspect::StageEditCommand`.
@@ -335,7 +376,7 @@ pub struct IpcRuntimeDiagnostic {
 }
 
 /// Mirror of `hiraku_engine::runtime_control::RuntimeControlStatus` plus viewport metadata.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct IpcRuntimeStatus {
     #[serde(default)]
     pub project_epoch: u64,
@@ -357,6 +398,10 @@ pub struct IpcRuntimeStatus {
     #[serde(default)]
     pub settle_wait_reason: Option<String>,
     pub canvas_size: [u32; 2],
+    #[serde(default)]
+    pub render_size: [u32; 2],
+    #[serde(default)]
+    pub render_scale: f32,
     pub paused: bool,
     pub pending_count: usize,
 }

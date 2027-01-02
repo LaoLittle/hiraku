@@ -18,7 +18,7 @@ use bevy::{
 use hiraku_video::VideoPlayer;
 type AudioPlayer = bevy::audio::AudioPlayer<AudioSource>;
 
-use crate::{audio::{AudioCatalog, PreludeLoopAudio, load_audio_catalog}, character::{CharacterBlendMode, CharacterCatalog, CharacterMaskKind, CharacterPartDefinition, load_character_catalog}, effect::{custom::{CustomScreenEffectMaterial, CustomScreenEffectPlayer}, transition::{RuleTransitionMaterial, RuleTransitionPlayer}}, glossary::{TermCatalog, load_term_catalog}, movie::{MovieCatalog, load_movie_catalog}, render::{camera::{CameraShakeState, CameraState, CameraTweenState, WorldCamera, focus_layer, scene_layer, setup_stage_cameras, start_camera_tween, ui_layer}, character_part::{AlphaMaskMaterial, CharacterPartVisual, MultiplyMaterial}, world_sprite::{WorldSprite, WorldSpriteMaterial, world_sprite_render_components}}, script::story::{AnimationCommand, AudioCommand, CameraCommand, CharacterCommand, CharacterEase, DialogueCommand, ResolvedCharacterKeyframe, RuntimeCommand, ScriptCommand, ScriptRequestId, ScriptResponse, ScriptResponseMessage, ScriptRuntimeState, SettingsCommand, StageCommand, StoryRuntime}, state::{AudioSnapshot, ChoiceOption, DialogueSnapshot, ImageLayerSnapshot, SceneSharedState, SceneSnapshot, SpriteSnapshot, StoredValue, TextEffectSnapshot}, storage::{UserSettings, load_save_data, read_user_settings, write_user_settings}, texture::TextureCatalog, ui::{BarNode, ButtonNode, ContainerNode, OverlayUiState, ScreenImageButtonNode, ScreenImageNode, ScreenLayout, ScreenNode, ScreenSpec, ScreenUiButton, ScreenUiButtonText, ScreenUiImageButton, ScreenUiNode, ScreenUiRoot, ScreenUiScrollable, ScreenUiState, ScreenUiToggle, SpacerNode, StaleScreenRoot, TextNode, UiAnimationPlayer, UiEnabledBinding, UiModels, UiProgressBinding, UiReactiveEnabledBinding, UiReactiveProgressBinding, UiReactiveTextBinding, UiReactiveVisibilityBinding, UiTextBinding, UiVisibilityBinding, color_from_rgba}, vfs::VfsResource};
+use crate::{audio::{AudioCatalog, PreludeLoopAudio, load_audio_catalog}, character::{CharacterBlendMode, CharacterCatalog, CharacterMaskKind, CharacterPartDefinition, load_character_catalog}, effect::{custom::{CustomScreenEffectMaterial, CustomScreenEffectPlayer}, transition::{RuleTransitionMaterial, RuleTransitionPlayer}}, glossary::{TermCatalog, load_term_catalog}, movie::{MovieCatalog, load_movie_catalog}, render::{camera::{CameraShakeState, CameraState, CameraTweenState, WorldCamera, focus_layer, scene_layer, start_camera_tween, ui_layer}, character_part::{AlphaMaskMaterial, CharacterPartVisual, MultiplyMaterial}, world_sprite::{WorldSprite, WorldSpriteMaterial, world_sprite_render_components}}, script::story::{AnimationCommand, AudioCommand, CameraCommand, CharacterCommand, CharacterEase, DialogueCommand, ResolvedCharacterKeyframe, RuntimeCommand, ScriptCommand, ScriptRequestId, ScriptResponse, ScriptResponseMessage, ScriptRuntimeState, SettingsCommand, StageCommand, StoryRuntime}, state::{AudioSnapshot, ChoiceOption, DialogueSnapshot, ImageLayerSnapshot, SceneSharedState, SceneSnapshot, SpriteSnapshot, StoredValue, TextEffectSnapshot}, storage::{UserSettings, load_save_data, read_user_settings, write_user_settings}, texture::TextureCatalog, ui::{BarNode, ButtonNode, ContainerNode, OverlayUiState, ScreenImageButtonNode, ScreenImageNode, ScreenLayout, ScreenNode, ScreenSpec, ScreenUiButton, ScreenUiButtonText, ScreenUiImageButton, ScreenUiNode, ScreenUiRoot, ScreenUiScrollable, ScreenUiState, ScreenUiToggle, SpacerNode, StaleScreenRoot, TextNode, UiAnimationPlayer, UiEnabledBinding, UiModels, UiProgressBinding, UiReactiveEnabledBinding, UiReactiveProgressBinding, UiReactiveTextBinding, UiReactiveVisibilityBinding, UiTextBinding, UiVisibilityBinding, color_from_rgba}, vfs::VfsResource};
 
 pub(crate) mod actor_dispatch;
 pub(crate) mod actor_gltf;
@@ -301,9 +301,27 @@ pub(crate) fn setup_stage(
     mut images: ResMut<Assets<Image>>,
     mut world_sprite_materials: ResMut<Assets<WorldSpriteMaterial>>,
     config: Res<crate::RuntimeLaunchConfig>,
+    user_settings: Option<Res<UserSettings>>,
+    render_device: Option<Res<bevy::render::renderer::RenderDevice>>,
     mut shared_state: ResMut<SceneSharedState>,
 ) {
-    setup_stage_cameras(&mut commands, &mut images, &config);
+    let render_scale = user_settings.as_deref().map_or(1.0, |s| s.render_scale);
+    let max_dim = render_device.as_deref().map_or(
+        crate::HirakuCanvas::MAX_RENDER_DIMENSION,
+        |device| {
+            device
+                .limits()
+                .max_texture_dimension_2d
+                .min(crate::HirakuCanvas::MAX_RENDER_DIMENSION)
+        },
+    );
+    crate::render::camera::setup_stage_cameras_with_render_scale(
+        &mut commands,
+        &mut images,
+        &config,
+        render_scale,
+        max_dim,
+    );
 
     let overlay_sprite =
         WorldSprite::from_color(Color::BLACK.with_alpha(0.0), Vec2::new(6000.0, 6000.0));

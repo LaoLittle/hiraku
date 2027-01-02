@@ -60,6 +60,9 @@ pub struct UserSettings {
     pub window_width: u32,
     pub window_height: u32,
     pub four_three: bool,
+    /// Internal physical-to-logical render scale factor (e.g. `0.5`, `1.0`, `1.5`, `2.0`).
+    /// Decouples offscreen render resolution from authored logical design `canvasSize`.
+    pub render_scale: f32,
     pub screen_effects: bool,
     pub always_on_top: bool,
     pub cursor_hide_seconds: u32,
@@ -116,6 +119,7 @@ impl Default for UserSettings {
             window_width: 1600,
             window_height: 900,
             four_three: false,
+            render_scale: 1.0,
             screen_effects: true,
             always_on_top: false,
             cursor_hide_seconds: 0,
@@ -164,6 +168,7 @@ pub enum PreferenceChange {
     Fullscreen(bool),
     Resolution { width: u32, height: u32 },
     FourThree(bool),
+    RenderScale(f32),
     ScreenEffects(bool),
     AlwaysOnTop(bool),
     CursorHideSeconds(u32),
@@ -214,6 +219,13 @@ impl UserSettings {
     pub fn apply(&mut self, change: &PreferenceChange) -> Result<(), String> {
         match *change {
             PreferenceChange::FourThree(value) => self.four_three = value,
+            PreferenceChange::RenderScale(value) => {
+                self.render_scale = bounded(
+                    value,
+                    crate::HirakuCanvas::MIN_RENDER_SCALE,
+                    crate::HirakuCanvas::MAX_RENDER_SCALE,
+                )?;
+            }
             PreferenceChange::ScreenEffects(value) => self.screen_effects = value,
             PreferenceChange::AlwaysOnTop(value) => self.always_on_top = value,
             PreferenceChange::CursorHideSeconds(value) => self.cursor_hide_seconds = value,
@@ -312,6 +324,11 @@ impl UserSettings {
         bounded(self.voice_speed, 1.0, 3.0)?;
         bounded(self.text_interval, 0.0, 10.0)?;
         bounded(self.auto_delay, 0.0, 10.0)?;
+        bounded(
+            self.render_scale,
+            crate::HirakuCanvas::MIN_RENDER_SCALE,
+            crate::HirakuCanvas::MAX_RENDER_SCALE,
+        )?;
         let mut checked = self.clone();
         checked.apply(&PreferenceChange::Resolution {
             width: self.window_width,
@@ -451,5 +468,42 @@ mod tests {
         assert!(settings.apply(&PreferenceChange::AutoDelay(-1.0)).is_err());
         assert_eq!(settings.text_interval, 1.0 / UserSettings::DEFAULT_TEXT_CPS);
         assert_eq!(settings.auto_delay, 2.0);
+    }
+
+    #[test]
+    fn render_scale_persists_defaults_on_legacy_configs_and_rejects_invalid_values() {
+        // Legacy hiraku.hson omitting `renderScale` must default cleanly to 1.0.
+        let legacy: UserSettings =
+            hson::from_str(".{ bgmVolume: 0.6, fourThree: true }").expect("legacy settings");
+        assert_eq!(legacy.render_scale, 1.0);
+        legacy.validate().expect("legacy settings validate");
+
+        let mut settings = UserSettings::default();
+        assert_eq!(settings.render_scale, 1.0);
+        for valid in [0.25, 0.5, 1.0, 1.5, 2.0, 4.0] {
+            settings
+                .apply(&PreferenceChange::RenderScale(valid))
+                .expect("valid render scale");
+            assert_eq!(settings.render_scale, valid);
+        }
+        settings
+            .apply(&PreferenceChange::RenderScale(1.5))
+            .expect("valid render scale");
+        let encoded = hson::to_string(&settings).expect("serialize settings");
+        assert!(encoded.contains("renderScale"));
+        let decoded: UserSettings = hson::from_str(&encoded).expect("deserialize settings");
+        assert_eq!(decoded.render_scale, 1.5);
+        decoded.validate().expect("roundtrip validates");
+
+        for invalid in [0.0, -1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.1, 8.0] {
+            assert!(
+                settings.apply(&PreferenceChange::RenderScale(invalid)).is_err(),
+                "expected invalid render scale {invalid} to be rejected"
+            );
+            assert_eq!(
+                settings.render_scale, 1.5,
+                "rejected render scale {invalid} must not mutate existing value"
+            );
+        }
     }
 }

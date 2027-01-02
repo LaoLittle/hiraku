@@ -235,6 +235,11 @@ impl CompositionGpu {
             .map_or(CompositionGpuStatus::Idle, |r| r.receipt.load())
     }
 
+    /// Returns `true` while a GPU capture, hold, or reveal request is live.
+    pub(crate) fn is_active(&self) -> bool {
+        self.request.is_some()
+    }
+
     pub(crate) fn clear(&mut self) {
         self.request = None;
         self.destination_ready = true;

@@ -195,6 +195,7 @@ pub struct ActiveGizmoDrag {
     pub start_rot_deg_2d: f32,
     pub start_pivot_dist_px: f32,
     pub start_angle_screen_rad: f32,
+    pub start_2d_inv_basis: Option<[[f32; 2]; 2]>,
     // 3D baseline at drag start
     pub start_world_pos: Vec3,
     pub start_world_rot: Quat,
@@ -697,6 +698,110 @@ pub fn snap_2d_position(
             guides,
         }
     }
+}
+
+/// Pure 2D move drag calculation mapping viewport-frame pixel displacement through
+/// `stage_uv_rect` (`[u_min, v_min, u_max, v_max]` of the authored stage inside the
+/// output canvas) and `camera_2d_inv_basis` (column-major 2×2 inverse projection from
+/// stage screen UV displacement to authored stage `position_norm` displacement) so
+/// authored `position_norm` moves accurately under camera zoom/rotation while `pivot_uv`,
+/// `bounds_uv`, and `guides` remain in output UV space.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_2d_move_drag(
+    start_pos_norm: Vec2,
+    start_pivot_uv: Vec2,
+    start_bounds_uv: [f32; 4],
+    delta_frame: Vec2,
+    output_canvas_size_px: Vec2,
+    stage_uv_rect: [f32; 4],
+    camera_2d_inv_basis: [[f32; 2]; 2],
+    shift_held: bool,
+) -> (Vec2, Vec2, [f32; 4], Vec<SnapGuideLine>) {
+    let [u0, v0, u1, v1] = if stage_uv_rect.iter().all(|v| v.is_finite())
+        && (stage_uv_rect[2] - stage_uv_rect[0]) > 1e-6
+        && (stage_uv_rect[3] - stage_uv_rect[1]) > 1e-6
+    {
+        stage_uv_rect
+    } else {
+        [0.0, 0.0, 1.0, 1.0]
+    };
+    let inv_basis = {
+        let b = camera_2d_inv_basis;
+        let all_finite = b[0][0].is_finite()
+            && b[0][1].is_finite()
+            && b[1][0].is_finite()
+            && b[1][1].is_finite();
+        let det = b[0][0] * b[1][1] - b[1][0] * b[0][1];
+        if all_finite && det.is_finite() && det.abs() > 1e-6 {
+            Mat2::from_cols_array_2d(&b)
+        } else {
+            Mat2::IDENTITY
+        }
+    };
+    let fwd_basis = inv_basis.inverse();
+    let stage_extent = Vec2::new(u1 - u0, v1 - v0);
+    let delta_output_uv = delta_frame / output_canvas_size_px.max(Vec2::ONE);
+    let delta_stage_uv = delta_output_uv / stage_extent;
+    let delta_stage_pos = inv_basis * delta_stage_uv;
+    let raw_stage_pos = start_pos_norm + delta_stage_pos;
+    let snapped = snap_2d_position(
+        start_pos_norm,
+        raw_stage_pos,
+        shift_held,
+        CENTER_SNAP_THRESHOLD_UV,
+    );
+    let applied_stage_delta = snapped.uv - start_pos_norm;
+    let applied_output_delta = (fwd_basis * applied_stage_delta) * stage_extent;
+    let next_pivot = start_pivot_uv + applied_output_delta;
+    let next_bounds = [
+        start_bounds_uv[0] + applied_output_delta.x,
+        start_bounds_uv[1] + applied_output_delta.y,
+        start_bounds_uv[2] + applied_output_delta.x,
+        start_bounds_uv[3] + applied_output_delta.y,
+    ];
+    let axis_aligned = fwd_basis.x_axis.y.abs() < 1e-4 && fwd_basis.y_axis.x.abs() < 1e-4;
+    let swapped_axes = fwd_basis.x_axis.x.abs() < 1e-4 && fwd_basis.y_axis.y.abs() < 1e-4;
+    let guides = snapped
+        .guides
+        .into_iter()
+        .filter_map(|g| match g {
+            SnapGuideLine::Vertical { x_uv, is_center } => {
+                if axis_aligned {
+                    Some(SnapGuideLine::Vertical {
+                        x_uv: start_pivot_uv.x
+                            + (x_uv - start_pos_norm.x) * fwd_basis.x_axis.x * stage_extent.x,
+                        is_center,
+                    })
+                } else if swapped_axes {
+                    Some(SnapGuideLine::Horizontal {
+                        y_uv: start_pivot_uv.y
+                            + (x_uv - start_pos_norm.x) * fwd_basis.x_axis.y * stage_extent.y,
+                        is_center,
+                    })
+                } else {
+                    None
+                }
+            }
+            SnapGuideLine::Horizontal { y_uv, is_center } => {
+                if axis_aligned {
+                    Some(SnapGuideLine::Horizontal {
+                        y_uv: start_pivot_uv.y
+                            + (y_uv - start_pos_norm.y) * fwd_basis.y_axis.y * stage_extent.y,
+                        is_center,
+                    })
+                } else if swapped_axes {
+                    Some(SnapGuideLine::Vertical {
+                        x_uv: start_pivot_uv.x
+                            + (y_uv - start_pos_norm.y) * fwd_basis.y_axis.x * stage_extent.x,
+                        is_center,
+                    })
+                } else {
+                    None
+                }
+            }
+        })
+        .collect();
+    (snapped.uv, next_pivot, next_bounds, guides)
 }
 
 /// Snaps 2D/3D rotation angle in degrees to `15°` increments when `shift_held` is true.
@@ -2462,6 +2567,7 @@ fn begin_gizmo_drag(
         start_rot_deg_2d: rot_deg_2d,
         start_pivot_dist_px,
         start_angle_screen_rad,
+        start_2d_inv_basis: el.effective_drag_2d_inv_basis(),
         start_world_pos,
         start_world_rot,
         start_world_scale,
@@ -2588,9 +2694,12 @@ fn resolve_live_mapping(
         .map(|c| c.size)
         .filter(|s| s.x > 0 && s.y > 0)
         .unwrap_or_else(|| {
+            let [u0, v0, u1, v1] = snapshot.effective_stage_uv_rect();
+            let sw = (u1 - u0).max(1e-6);
+            let sh = (v1 - v0).max(1e-6);
             UVec2::new(
-                snapshot.canvas_size[0].max(16),
-                snapshot.canvas_size[1].max(9),
+                ((snapshot.canvas_size[0].max(16) as f32) / sw).round().max(16.0) as u32,
+                ((snapshot.canvas_size[1].max(9) as f32) / sh).round().max(9.0) as u32,
             )
         });
     Some(CanvasViewportMapping::from_frame_and_resolution(f_size, 4.0, res))
@@ -2652,23 +2761,25 @@ fn drive_active_gizmo_drag(
 
         match drag.handle {
             GizmoHandleKind::Move2d => {
-                let delta_uv = (cursor_frame - drag.start_cursor_frame)
-                    / mapping.canvas_size.max(Vec2::ONE);
-                let raw_pos = drag.start_pos_norm + delta_uv;
-                let snapped =
-                    snap_2d_position(drag.start_pos_norm, raw_pos, shift_held, CENTER_SNAP_THRESHOLD_UV);
-                let applied_delta = snapped.uv - drag.start_pos_norm;
-                gizmo.active_snap_guides = snapped.guides;
-                let next_pivot = drag.start_pivot_uv + applied_delta;
-                let next_bounds = [
-                    drag.start_bounds_uv[0] + applied_delta.x,
-                    drag.start_bounds_uv[1] + applied_delta.y,
-                    drag.start_bounds_uv[2] + applied_delta.x,
-                    drag.start_bounds_uv[3] + applied_delta.y,
-                ];
+                let elem_inv_basis = snapshot
+                    .find(&drag.target)
+                    .and_then(StageInspectElement::effective_drag_2d_inv_basis)
+                    .or(drag.start_2d_inv_basis)
+                    .unwrap_or_else(|| snapshot.effective_camera_2d_inv_basis());
+                let (snapped_pos, next_pivot, next_bounds, guides) = compute_2d_move_drag(
+                    drag.start_pos_norm,
+                    drag.start_pivot_uv,
+                    drag.start_bounds_uv,
+                    cursor_frame - drag.start_cursor_frame,
+                    mapping.canvas_size,
+                    snapshot.effective_stage_uv_rect(),
+                    elem_inv_basis,
+                    shift_held,
+                );
+                gizmo.active_snap_guides = guides;
                 gizmo.live_2d = Some(Live2dOverride {
                     target: drag.target.clone(),
-                    position_norm: snapped.uv.to_array(),
+                    position_norm: snapped_pos.to_array(),
                     pivot_uv: next_pivot.to_array(),
                     bounds_uv: next_bounds,
                     scale: drag.start_scale_2d,
@@ -2677,7 +2788,7 @@ fn drive_active_gizmo_drag(
                 gizmo.dirty_unapplied = true;
                 stage_cmds.write(StageEditCommand::SetTransform2dOverride {
                     target: drag.target.clone(),
-                    position_norm: Some(snapped.uv.to_array()),
+                    position_norm: Some(snapped_pos.to_array()),
                     offset_px: None,
                     scale: Some(drag.start_scale_2d),
                     rotation_deg: Some(drag.start_rot_deg_2d),
@@ -4564,6 +4675,8 @@ mod tests {
         let modal_with_bg_snap = StageInspectSnapshot {
             revision: 5,
             canvas_size: [1920, 1080],
+            stage_uv_rect: [0.0, 0.0, 1.0, 1.0],
+            camera_2d_inv_basis: [[1.0, 0.0], [0.0, 1.0]],
             elements: vec![bg_elem.clone(), hidden_actor.clone()],
             camera_3d: Some(StageCamera3dSnapshot {
                 view_proj: Mat4::IDENTITY.to_cols_array(),
@@ -4725,6 +4838,8 @@ mod tests {
         let non_modal_interactive_snap = StageInspectSnapshot {
             revision: 6,
             canvas_size: [1920, 1080],
+            stage_uv_rect: [0.0, 0.0, 1.0, 1.0],
+            camera_2d_inv_basis: [[1.0, 0.0], [0.0, 1.0]],
             elements: vec![bg_elem, left_actor],
             camera_3d: None,
             active_modal_ui: false,
@@ -4783,6 +4898,8 @@ mod tests {
         app.world_mut().insert_resource(StageInspectSnapshot {
             revision: 7,
             canvas_size: [1920, 1080],
+            stage_uv_rect: [0.0, 0.0, 1.0, 1.0],
+            camera_2d_inv_basis: [[1.0, 0.0], [0.0, 1.0]],
             elements: Vec::new(),
             camera_3d: None,
             active_modal_ui: false,
@@ -5374,6 +5491,8 @@ mod tests {
         let snap = StageInspectSnapshot {
             revision: 9,
             canvas_size: [1920, 1080],
+            stage_uv_rect: [0.0, 0.0, 1.0, 1.0],
+            camera_2d_inv_basis: [[1.0, 0.0], [0.0, 1.0]],
             elements: vec![guide.clone(), npc],
             camera_3d: None,
             active_modal_ui: false,
@@ -5447,5 +5566,419 @@ mod tests {
         assert_eq!(forwarded.len(), 2, "Move + Press must reach the interactive UI");
         assert_eq!(forwarded[1].phase, HirakuPointerPhase::Press);
         assert!((forwarded[1].uv - Vec2::new(0.8, 0.5)).length() < 1e-4);
+    }
+
+    #[test]
+    fn four_three_2d_gizmo_drag_converts_stage_delta_pivot_bounds_and_guides() {
+        // 1280x720 authored stage inside 1280x960 4:3 output -> stage_uv_rect = [0, 0, 1, 0.75].
+        let stage_uv_rect = [0.0, 0.0, 1.0, 0.75];
+        let output_px = Vec2::new(1280.0, 960.0);
+        // Element starts at stage center (0.5, 0.5) -> output pivot (0.5, 0.375).
+        let start_pos_norm = Vec2::new(0.5, 0.5);
+        let start_pivot_uv = Vec2::new(0.5, 0.375);
+        let start_bounds_uv = [0.4, 0.3, 0.6, 0.45];
+
+        // Dragging 96px vertically in the 1280x960 viewport MUST write 96px stage displacement
+        // (96 / 720 = 0.13333... in stage position_norm), NOT 72px (96 / 960 = 0.10), while
+        // moving the displayed pivot/bounds by 0.10 in output UV so the gizmo tracks the cursor.
+        let identity_basis = [[1.0, 0.0], [0.0, 1.0]];
+        let (next_pos, next_pivot, next_bounds, guides) = compute_2d_move_drag(
+            start_pos_norm,
+            start_pivot_uv,
+            start_bounds_uv,
+            Vec2::new(0.0, 96.0),
+            output_px,
+            stage_uv_rect,
+            identity_basis,
+            false,
+        );
+        assert!(guides.is_empty());
+        assert!((next_pos.x - 0.5).abs() < 1e-5);
+        assert!(
+            (next_pos.y - (0.5 + 96.0 / 720.0)).abs() < 1e-5,
+            "96px vertical drag must produce 96/720 stage delta, got {}",
+            next_pos.y - 0.5
+        );
+        assert!((next_pivot.x - 0.5).abs() < 1e-5);
+        assert!((next_pivot.y - (0.375 + 96.0 / 960.0)).abs() < 1e-5);
+        assert!((next_bounds[1] - (0.3 + 0.1)).abs() < 1e-5);
+        assert!((next_bounds[3] - (0.45 + 0.1)).abs() < 1e-5);
+
+        // Shift-snapping to stage center (0.5, 0.5) must place the horizontal center guide
+        // at output UV y = 0.375 (stage center) and move pivot back to (0.5, 0.375).
+        let (snapped_pos, snapped_pivot, _, snap_guides) = compute_2d_move_drag(
+            Vec2::new(0.51, 0.51),
+            Vec2::new(0.51, 0.51 * 0.75),
+            [0.41, 0.31, 0.61, 0.46],
+            Vec2::new(-5.0, -5.0),
+            output_px,
+            stage_uv_rect,
+            identity_basis,
+            true,
+        );
+        assert!((snapped_pos - Vec2::splat(0.5)).length() < 1e-5);
+        assert!((snapped_pivot - Vec2::new(0.5, 0.375)).length() < 1e-5);
+        assert!(snap_guides.iter().any(|g| matches!(
+            g,
+            SnapGuideLine::Horizontal { y_uv, is_center: true } if (*y_uv - 0.375).abs() < 1e-5
+        )));
+    }
+
+    #[test]
+    fn transformed_camera_2d_gizmo_drag_handles_zoom_and_rotation_in_16_9_and_4_3() {
+        let stage_px = Vec2::new(1280.0, 720.0);
+
+        // Helper reproducing engine `World2dLens::stage_uv_to_pos_norm_basis` for an
+        // orthographic 2D camera with `zoom` and Z rotation `rot_deg`.
+        let make_inv_basis = |zoom: f32, rot_deg: f32| -> [[f32; 2]; 2] {
+            let cam_world = Mat4::from_rotation_z(rot_deg.to_radians());
+            let half = stage_px * (0.5 / zoom);
+            let dx_world = cam_world.transform_vector3(Vec3::new(2.0 * half.x, 0.0, 0.0));
+            let dy_world = cam_world.transform_vector3(Vec3::new(0.0, -2.0 * half.y, 0.0));
+            [
+                [dx_world.x / stage_px.x, -dx_world.y / stage_px.y],
+                [dy_world.x / stage_px.x, -dy_world.y / stage_px.y],
+            ]
+        };
+
+        for (mode, output_px, stage_uv_rect) in [
+            ("16:9", Vec2::new(1280.0, 720.0), [0.0, 0.0, 1.0, 1.0]),
+            ("4:3", Vec2::new(1280.0, 960.0), [0.0, 0.0, 1.0, 0.75]),
+        ] {
+            let stage_extent = Vec2::new(
+                stage_uv_rect[2] - stage_uv_rect[0],
+                stage_uv_rect[3] - stage_uv_rect[1],
+            );
+            let start_pos_norm = Vec2::new(0.5, 0.5);
+            let start_pivot_uv = Vec2::new(0.5, 0.5 * stage_extent.y);
+            let start_bounds_uv = [0.4, 0.3, 0.6, 0.45];
+
+            // 1. 2x orthographic zoom: dragging 72px vertically on screen must move authored
+            //    stage position by 36px (36/720 = 0.05), NOT 72px (which would render as 144px!).
+            let zoom_basis = make_inv_basis(2.0, 0.0);
+            let (pos_zoom, pivot_zoom, _, _) = compute_2d_move_drag(
+                start_pos_norm,
+                start_pivot_uv,
+                start_bounds_uv,
+                Vec2::new(0.0, 72.0),
+                output_px,
+                stage_uv_rect,
+                zoom_basis,
+                false,
+            );
+            assert!(
+                (pos_zoom.x - 0.5).abs() < 1e-5,
+                "{mode} 2x zoom: X must stay 0.5, got {}",
+                pos_zoom.x
+            );
+            assert!(
+                (pos_zoom.y - (0.5 + 36.0 / 720.0)).abs() < 1e-5,
+                "{mode} 2x zoom: 72px screen drag must produce 36/720 authored delta, got {}",
+                pos_zoom.y - 0.5
+            );
+            assert!(
+                (pivot_zoom - (start_pivot_uv + Vec2::new(0.0, 72.0 / output_px.y))).length()
+                    < 1e-5,
+                "{mode} 2x zoom: displayed pivot must track cursor 1:1"
+            );
+
+            // 2. 90° CCW camera rotation (1x zoom): dragging 72px RIGHT on screen moves along
+            //    camera +X == authored world +Y (up), i.e. position_norm.y decreases by 72/720 = 0.1
+            //    while position_norm.x stays 0.5!
+            let rot90_basis = make_inv_basis(1.0, 90.0);
+            let (pos_rot90, pivot_rot90, _, _) = compute_2d_move_drag(
+                start_pos_norm,
+                start_pivot_uv,
+                start_bounds_uv,
+                Vec2::new(72.0, 0.0),
+                output_px,
+                stage_uv_rect,
+                rot90_basis,
+                false,
+            );
+            assert!(
+                (pos_rot90.x - 0.5).abs() < 1e-5,
+                "{mode} 90deg rot: X must stay 0.5, got {}",
+                pos_rot90.x
+            );
+            assert!(
+                (pos_rot90.y - (0.5 - 72.0 / 720.0)).abs() < 1e-5,
+                "{mode} 90deg rot: 72px right drag must move authored Y by -72/720, got {}",
+                pos_rot90.y - 0.5
+            );
+            assert!(
+                (pivot_rot90 - (start_pivot_uv + Vec2::new(72.0 / output_px.x, 0.0))).length()
+                    < 1e-5,
+                "{mode} 90deg rot: displayed pivot must track cursor 1:1"
+            );
+
+            // 3. Arbitrary rotation (37°) + 2x zoom: forward-projecting the resulting authored
+            //    world displacement back through the rotated/zoomed camera must match cursor delta!
+            let arb_basis = make_inv_basis(2.0, 37.0);
+            let delta_px = Vec2::new(64.0, -48.0);
+            let (pos_arb, pivot_arb, _, _) = compute_2d_move_drag(
+                start_pos_norm,
+                start_pivot_uv,
+                start_bounds_uv,
+                delta_px,
+                output_px,
+                stage_uv_rect,
+                arb_basis,
+                false,
+            );
+            let delta_world = Vec2::new(
+                (pos_arb.x - start_pos_norm.x) * stage_px.x,
+                -(pos_arb.y - start_pos_norm.y) * stage_px.y,
+            );
+            let cam_inv = Mat4::from_rotation_z(37.0_f32.to_radians()).inverse();
+            let view_delta = cam_inv.transform_vector3(delta_world.extend(0.0));
+            let half = stage_px * (0.5 / 2.0);
+            let stage_uv_delta = Vec2::new(
+                view_delta.x / (2.0 * half.x),
+                -view_delta.y / (2.0 * half.y),
+            );
+            let projected_output_uv_delta = stage_uv_delta * stage_extent;
+            let expected_output_uv_delta = delta_px / output_px;
+            assert!(
+                (projected_output_uv_delta - expected_output_uv_delta).length() < 1e-5,
+                "{mode} 37deg+2x: reprojected output UV delta {:?} != cursor UV delta {:?}",
+                projected_output_uv_delta,
+                expected_output_uv_delta
+            );
+            assert!(
+                ((pivot_arb - start_pivot_uv) - expected_output_uv_delta).length() < 1e-5,
+                "{mode} 37deg+2x: pivot UV delta must match cursor UV delta"
+            );
+        }
+    }
+
+    fn setup_2d_element_drag_app(
+        stage_px: UVec2,
+        camera_2d_inv_basis: [[f32; 2]; 2],
+        el: StageInspectElement,
+        cursor_pos: Vec2,
+    ) -> App {
+        use bevy::math::Affine2;
+        use bevy::window::PrimaryWindow;
+
+        let mut app = App::new();
+        let mut mouse = ButtonInput::<MouseButton>::default();
+        mouse.press(MouseButton::Left);
+
+        let mapping = CanvasViewportMapping::from_frame_and_resolution(
+            stage_px.as_vec2(),
+            0.0,
+            stage_px,
+        );
+        let mut gizmo = ViewportGizmoState {
+            selected: Some(el.target.clone()),
+            ..Default::default()
+        };
+        begin_gizmo_drag(
+            &el,
+            GizmoHandleKind::Move2d,
+            Vec2::new(stage_px.x as f32 * 0.5, stage_px.y as f32 * 0.5),
+            &mapping,
+            None,
+            &mut gizmo,
+        );
+
+        let snap = StageInspectSnapshot {
+            revision: 1,
+            canvas_size: [stage_px.x, stage_px.y],
+            stage_uv_rect: [0.0, 0.0, 1.0, 1.0],
+            camera_2d_inv_basis,
+            elements: vec![el],
+            camera_3d: None,
+            active_modal_ui: false,
+            has_interactive_screen: false,
+            has_editable_stage_elements: true,
+        };
+
+        app.insert_resource(mouse)
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<crate::ui::multi_window::MultiWindowManager>()
+            .insert_resource(ViewportPlaybackState {
+                paused: true,
+                focused: true,
+                hovered: true,
+            })
+            .insert_resource(snap)
+            .insert_resource(EditorProject::load_embedded_demo())
+            .insert_resource(gizmo)
+            .add_message::<StageEditCommand>()
+            .add_message::<RequestRedraw>()
+            .add_systems(Update, drive_active_gizmo_drag);
+
+        let mut win = Window::default();
+        win.set_physical_cursor_position(Some(cursor_pos.as_dvec2()));
+        app.world_mut().spawn((win, PrimaryWindow));
+
+        let mut comp = ComputedNode::default();
+        comp.size = stage_px.as_vec2();
+        let tf = UiGlobalTransform::from(Affine2::from_translation(stage_px.as_vec2() * 0.5));
+        app.world_mut().spawn((GameViewportFrame, comp.clone(), tf));
+        app.world_mut().spawn((GameViewportImage, comp, tf));
+        app
+    }
+
+    #[test]
+    fn world_space_element_drag_uses_world_camera_basis_and_falls_back_when_degenerate() {
+        let stage_px = UVec2::new(1280, 720);
+        // 2x world zoom + 90 deg CCW camera roll:
+        // dx_world = R_z(90) * (1280/2, 0) = (0, 640) -> col0 = [0, -640/720]
+        // dy_world = R_z(90) * (0, -720/2) = (360, 0) -> col1 = [360/1280, 0]
+        let world_basis = [[0.0, -640.0 / 720.0], [360.0 / 1280.0, 0.0]];
+
+        // Degenerate/singular per-element basis must safely fall back to snapshot world basis!
+        let actor = StageInspectElement {
+            target: StageInspectTarget::Character {
+                id: "alice".into(),
+            },
+            visible: true,
+            position_norm: [0.5, 0.5],
+            pivot_uv: [0.5, 0.5],
+            bounds_uv: [0.4, 0.3, 0.6, 0.7],
+            unrotated_bounds_uv: [0.4, 0.3, 0.6, 0.7],
+            scale: 1.0,
+            drag_2d_inv_basis: Some([[0.0, 0.0], [0.0, 0.0]]),
+            ..Default::default()
+        };
+
+        // Drag 144px RIGHT from center (640, 360) -> (784, 360).
+        let mut app = setup_2d_element_drag_app(
+            stage_px,
+            world_basis,
+            actor,
+            Vec2::new(640.0 + 144.0, 360.0),
+        );
+        app.update();
+
+        let cmds: Vec<StageEditCommand> = app
+            .world_mut()
+            .resource_mut::<Messages<StageEditCommand>>()
+            .drain()
+            .collect();
+        let Some(StageEditCommand::SetTransform2dOverride {
+            position_norm: Some(pos),
+            ..
+        }) = cmds.last()
+        else {
+            panic!("expected SetTransform2dOverride, got {cmds:?}");
+        };
+        // delta_stage_uv = (144 / 1280, 0); world_basis * delta_stage_uv = (0, -(640/720)*(144/1280)) = (0, -72/720) = (0, -0.1).
+        assert!((pos[0] - 0.5).abs() < 1e-5, "got {pos:?}");
+        assert!((pos[1] - 0.4).abs() < 1e-5, "got {pos:?}");
+    }
+
+    #[test]
+    fn screen_space_picture_drag_ignores_zoomed_rotated_world_camera_basis() {
+        let stage_px = UVec2::new(1280, 720);
+        // Active 2D world camera is zoomed 2x and rotated 90 deg CCW:
+        let zoomed_rotated_world_basis = [[0.0, -640.0 / 720.0], [360.0 / 1280.0, 0.0]];
+
+        // Screen-space picture carries identity `drag_2d_inv_basis` (`[[1, 0], [0, 1]]`).
+        let screen_pic = StageInspectElement {
+            target: StageInspectTarget::Picture {
+                id: "hud_frame".into(),
+            },
+            visible: true,
+            position_norm: [0.25, 0.25],
+            pivot_uv: [0.25, 0.25],
+            bounds_uv: [0.15, 0.15, 0.35, 0.35],
+            unrotated_bounds_uv: [0.15, 0.15, 0.35, 0.35],
+            scale: 1.0,
+            drag_2d_inv_basis: Some([[1.0, 0.0], [0.0, 1.0]]),
+            ..Default::default()
+        };
+
+        // Dragging 100 screen pixels RIGHT and 72 screen pixels DOWN must move authored position
+        // by the full (100/1280, 72/720) — NOT 50px or rotated axes from the world camera!
+        let mut app = setup_2d_element_drag_app(
+            stage_px,
+            zoomed_rotated_world_basis,
+            screen_pic,
+            Vec2::new(640.0 + 100.0, 360.0 + 72.0),
+        );
+        app.update();
+
+        let cmds: Vec<StageEditCommand> = app
+            .world_mut()
+            .resource_mut::<Messages<StageEditCommand>>()
+            .drain()
+            .collect();
+        let Some(StageEditCommand::SetTransform2dOverride {
+            position_norm: Some(pos),
+            ..
+        }) = cmds.last()
+        else {
+            panic!("expected SetTransform2dOverride, got {cmds:?}");
+        };
+        assert!(
+            (pos[0] - (0.25 + 100.0 / 1280.0)).abs() < 1e-5,
+            "100px drag must move screen-space picture by 100/1280, got {}",
+            pos[0] - 0.25
+        );
+        assert!(
+            (pos[1] - (0.25 + 72.0 / 720.0)).abs() < 1e-5,
+            "72px drag must move screen-space picture by 72/720, got {}",
+            pos[1] - 0.25
+        );
+    }
+
+    #[test]
+    fn background_picture_drag_uses_per_element_background_view_basis() {
+        let stage_px = UVec2::new(1280, 720);
+        // World camera is at 1x identity, while Background view has 2x zoom and +90 deg rotation:
+        // bg_inv_norm: col0 = [0, -0.5 * (1280/720)], col1 = [0.5 * (720/1280), 0].
+        let world_identity = [[1.0, 0.0], [0.0, 1.0]];
+        let bg_basis = [
+            [0.0, -0.5 * (1280.0 / 720.0)],
+            [0.5 * (720.0 / 1280.0), 0.0],
+        ];
+        let bg_pic = StageInspectElement {
+            target: StageInspectTarget::Background,
+            visible: true,
+            position_norm: [0.3, 0.4],
+            pivot_uv: [0.3, 0.4],
+            bounds_uv: [0.0, 0.0, 1.0, 1.0],
+            unrotated_bounds_uv: [0.0, 0.0, 1.0, 1.0],
+            scale: 1.0,
+            drag_2d_inv_basis: Some(bg_basis),
+            ..Default::default()
+        };
+
+        // Dragging 72px DOWN on screen (`delta_stage_uv = (0, 72/720)`) must transform through
+        // `bg_basis` into `delta_pos_norm = (+36/1280, 0)` (not `(0, +72/720)`!).
+        let mut app = setup_2d_element_drag_app(
+            stage_px,
+            world_identity,
+            bg_pic,
+            Vec2::new(640.0, 360.0 + 72.0),
+        );
+        app.update();
+
+        let cmds: Vec<StageEditCommand> = app
+            .world_mut()
+            .resource_mut::<Messages<StageEditCommand>>()
+            .drain()
+            .collect();
+        let Some(StageEditCommand::SetTransform2dOverride {
+            position_norm: Some(pos),
+            ..
+        }) = cmds.last()
+        else {
+            panic!("expected SetTransform2dOverride, got {cmds:?}");
+        };
+        assert!(
+            (pos[0] - (0.3 + 36.0 / 1280.0)).abs() < 1e-5,
+            "background X must advance by +36/1280, got {}",
+            pos[0] - 0.3
+        );
+        assert!(
+            (pos[1] - 0.4).abs() < 1e-5,
+            "background Y must remain 0.4, got {}",
+            pos[1]
+        );
     }
 }

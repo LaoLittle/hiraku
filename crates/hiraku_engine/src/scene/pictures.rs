@@ -1131,9 +1131,10 @@ pub(crate) fn sync_pictures(
             != picture
                 .dissolve
                 .as_ref()
-                .map(|mask| (mask.path.as_str(), mask.softness, canvas.size.as_vec2()))
+                .map(|mask| (mask.path.as_str(), mask.softness, canvas.render_size().as_vec2()))
         {
-            sprite.dissolve = picture_dissolve_mask(picture, &assets, canvas.size.as_vec2());
+            sprite.dissolve =
+                picture_dissolve_mask(picture, &assets, canvas.render_size().as_vec2());
         }
         let noise = picture
             .noise
@@ -1195,7 +1196,7 @@ pub(crate) fn sync_pictures(
             let shaders = shaders.as_deref_mut()?;
             catalog.instantiate(state, canvas.size.as_vec2(), shaders)
         });
-        sprite.dissolve = picture_dissolve_mask(picture, &assets, canvas.size.as_vec2());
+        sprite.dissolve = picture_dissolve_mask(picture, &assets, canvas.render_size().as_vec2());
         sprite.noise = picture
             .noise
             .as_ref()
@@ -1910,10 +1911,10 @@ mod tests {
             .init_resource::<hiraku_video::VideoPlayer>()
             .init_resource::<Time<crate::scene::clock::SceneClock>>()
             .init_resource::<SceneSharedState>()
-            .insert_resource(crate::HirakuCanvas {
-                image: Handle::default(),
-                size: UVec2::new(640, 360),
-            })
+            .insert_resource(crate::HirakuCanvas::new(
+                Handle::default(),
+                UVec2::new(640, 360),
+            ))
             .add_systems(
                 Update,
                 (

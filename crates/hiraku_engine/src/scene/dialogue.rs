@@ -1719,10 +1719,10 @@ mod preference_tests {
             .init_asset::<crate::render::character_part::AlphaMaskMaterial>()
             .init_asset::<crate::render::character_part::MultiplyMaterial>()
             .init_asset::<crate::render::world_sprite::WorldSpriteMaterial>()
-            .insert_resource(crate::HirakuCanvas {
-                image: Handle::default(),
-                size: UVec2::new(1920, 1080),
-            })
+            .insert_resource(crate::HirakuCanvas::new(
+                Handle::default(),
+                UVec2::new(1920, 1080),
+            ))
             .init_resource::<crate::stage::runtime::StageRuntime>()
             .init_resource::<Time>()
             .init_resource::<Time<crate::scene::clock::SceneClock>>()

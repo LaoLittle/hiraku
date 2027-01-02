@@ -285,6 +285,7 @@ fn draw_background(
     let processed = apply_effect(
         target,
         &settings.background,
+        super::post_process::extracted_camera_scale(camera),
         3,
         programs,
         None,

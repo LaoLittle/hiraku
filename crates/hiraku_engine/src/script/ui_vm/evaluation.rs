@@ -2072,6 +2072,7 @@ fn ui_native_service(name: &str, capability: Option<&str>) -> Option<&'static st
         | "preferences.autoDelay"
         | "preferences.fullscreen"
         | "preferences.displayAvailable"
+        | "preferences.renderScale"
         | "audio.bgmVolume"
         | "audio.voiceVolume"
         | "audio.sfxVolume"

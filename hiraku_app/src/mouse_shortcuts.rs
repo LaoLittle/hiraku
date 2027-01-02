@@ -32,7 +32,7 @@ pub(super) struct Mouse<'w, 's> {
 }
 
 fn position(hit: &HitData, transform: &GlobalTransform, canvas: &HirakuCanvas) -> Option<Vec2> {
-    let size = canvas.size.as_vec2();
+    let size = canvas.logical_size().as_vec2();
     canvas_uv(hit, transform, size).map(|uv| uv * size)
 }
 
@@ -57,8 +57,8 @@ pub(super) fn motion(event: On<PointerMove>, mut mouse: Mouse) {
     let Ok((transform, mut captures)) = mouse.surfaces.get_mut(event.event_target()) else { return };
     if captures.right.is_none() && captures.middle.is_none() { return; }
     let Some(position) = position(&event.hit, transform, canvas) else { return };
-    if let Some(press) = &mut captures.right { press.moved(position, canvas.size.y); }
-    if let Some(press) = &mut captures.middle { press.moved(position, canvas.size.y); }
+    if let Some(press) = &mut captures.right { press.moved(position, canvas.logical_size().y); }
+    if let Some(press) = &mut captures.middle { press.moved(position, canvas.logical_size().y); }
 }
 
 pub(super) fn release(event: On<PointerRelease>, mut mouse: Mouse, mut commands: Commands) {
@@ -72,7 +72,7 @@ pub(super) fn release(event: On<PointerRelease>, mut mouse: Mouse, mut commands:
     };
     let Some(mut press) = press else { return };
     let Some(position) = position(&event.hit, transform, canvas) else { return };
-    press.moved(position, canvas.size.y);
+    press.moved(position, canvas.logical_size().y);
     let (index, key) = if !press.path.moved() {
         (0, if event.button == PointerButton::Middle { ShortcutKey::MouseMiddle } else { ShortcutKey::MouseRight })
     } else if event.button == PointerButton::Secondary && let Some(direction) = press.path.direction() {

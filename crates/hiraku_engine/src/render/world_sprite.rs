@@ -359,7 +359,19 @@ pub(crate) fn sync_world_sprites(
         Without<crate::scene::character_composite::LogicalCharacterPart>,
     >,
 ) {
+    let live_render_size = canvas.get().map(|c| c.render_size().as_vec2());
     for (entity, mut sprite, mesh, material_handle, background) in &mut sprites {
+        // Keep active dissolve masks synchronized with the current physical
+        // offscreen render target dimensions (covers curtains, pictures, etc.).
+        if let Some(render_size) = live_render_size
+            && sprite
+                .dissolve
+                .as_ref()
+                .is_some_and(|mask| mask.canvas_size != render_size)
+            && let Some(mask) = sprite.dissolve.as_mut()
+        {
+            mask.canvas_size = render_size;
+        }
         let size = sprite.custom_size.or_else(|| {
             sprite
                 .rect
@@ -536,10 +548,10 @@ mod tests {
         app.init_resource::<Assets<Image>>()
             .init_resource::<Assets<Mesh>>()
             .init_resource::<Assets<WorldSpriteMaterial>>()
-            .insert_resource(crate::HirakuCanvas {
-                image: Handle::default(),
-                size: UVec2::new(1920, 1080),
-            })
+            .insert_resource(crate::HirakuCanvas::new(
+                Handle::default(),
+                UVec2::new(1920, 1080),
+            ))
             .add_systems(Update, sync_world_sprites);
         let source =
             WorldSprite::from_image(Handle::default()).with_rect(Some([0.0, 0.0, 4096.0, 2048.0]));
@@ -603,6 +615,52 @@ mod tests {
                 .resolved_size,
             Some(Vec2::new(960.0, 480.0))
         );
+    }
+
+    #[test]
+    fn active_curtain_dissolve_refreshes_physical_canvas_size_when_render_scale_changes() {
+        let mut app = App::new();
+        app.init_resource::<Assets<Image>>()
+            .init_resource::<Assets<Mesh>>()
+            .init_resource::<Assets<WorldSpriteMaterial>>()
+            .insert_resource(crate::HirakuCanvas::with_render_scale(
+                Handle::default(),
+                UVec2::new(1280, 720),
+                1.0,
+            ))
+            .add_systems(Update, sync_world_sprites);
+        let mut curtain = WorldSprite::from_color(Color::BLACK, Vec2::new(1280.0, 720.0));
+        curtain.dissolve = Some(DissolveMask {
+            path: "rules/fade.png".into(),
+            image: Handle::default(),
+            softness: 0.25,
+            canvas_size: Vec2::new(1280.0, 720.0),
+            reversed: false,
+        });
+        let entity = app.world_mut().spawn(curtain).id();
+        app.update();
+
+        // Dynamically switch render scale 1x -> 2x mid-dissolve.
+        *app.world_mut().resource_mut::<crate::HirakuCanvas>() =
+            crate::HirakuCanvas::with_render_scale(Handle::default(), UVec2::new(1280, 720), 2.0);
+        app.update();
+
+        let sprite = app.world().get::<WorldSprite>(entity).unwrap();
+        assert_eq!(
+            sprite.dissolve.as_ref().unwrap().canvas_size,
+            Vec2::new(2560.0, 1440.0)
+        );
+        let mat_handle = app
+            .world()
+            .get::<MeshMaterial3d<WorldSpriteMaterial>>(entity)
+            .unwrap();
+        let mat = app
+            .world()
+            .resource::<Assets<WorldSpriteMaterial>>()
+            .get(&mat_handle.0)
+            .unwrap();
+        assert_eq!(mat.dissolve.z, 2560.0);
+        assert_eq!(mat.dissolve.w, 1440.0);
     }
 }
 

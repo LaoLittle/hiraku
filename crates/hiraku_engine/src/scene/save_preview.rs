@@ -1,7 +1,7 @@
 //! Capture the canvas, prepare immutable bytes off-thread, publish in request order.
 use bevy::{
     prelude::*,
-    render::view::screenshot::{Screenshot, ScreenshotCaptured},
+    render::view::screenshot::ScreenshotCaptured,
 };
 use crate::storage::{PreparedSlotMutation, Publication, StorageError, StorageTask};
 
@@ -64,7 +64,7 @@ pub(crate) fn capture(commands: &mut Commands, canvas: &crate::HirakuCanvas, pre
         Ok(activity) => activity,
         Err(error) => { warn!("failed to prepare save thumbnail: {error}"); return; }
     };
-    let entity = commands.spawn(Screenshot::image(canvas.image.clone())).observe(
+    let entity = commands.spawn(canvas.screenshot()).observe(
         |event: On<ScreenshotCaptured>, mut preview: ResMut<SavePreview>| {
             if preview.capture != Some(event.entity)
                 || preview.activity.as_ref().is_none_or(|activity| !activity.is_current())

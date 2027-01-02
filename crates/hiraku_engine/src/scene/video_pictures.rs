@@ -329,10 +329,10 @@ mod tests {
             .init_resource::<VideoPlayer>()
             .init_resource::<Time<crate::scene::clock::SceneClock>>()
             .init_resource::<crate::state::SceneSharedState>()
-            .insert_resource(crate::HirakuCanvas {
-                image: Handle::default(),
-                size: UVec2::new(640, 360),
-            })
+            .insert_resource(crate::HirakuCanvas::new(
+                Handle::default(),
+                UVec2::new(640, 360),
+            ))
             .add_systems(Update, crate::scene::pictures::sync_pictures);
         let mut shared = app
             .world_mut()

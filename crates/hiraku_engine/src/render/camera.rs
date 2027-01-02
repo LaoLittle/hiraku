@@ -66,17 +66,97 @@ pub struct World3dObject {
     pub layer: World3dLayer,
 }
 
+/// Perspective projection locked to an explicit authored design aspect ratio so
+/// rounded physical offscreen render targets (e.g. non-integer fractional `render_scale`)
+/// never distort camera framing when Bevy runs `CameraProjection::update`.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct FixedAspectPerspective {
+    pub fov: f32,
+    pub aspect_ratio: f32,
+    pub near: f32,
+    pub far: f32,
+}
+
+impl FixedAspectPerspective {
+    #[inline]
+    pub(crate) fn new(fov: f32, aspect_ratio: f32, near: f32, far: f32) -> Self {
+        let aspect_ratio = if aspect_ratio.is_finite() && aspect_ratio > 0.0 {
+            aspect_ratio
+        } else {
+            16.0 / 9.0
+        };
+        Self {
+            fov,
+            aspect_ratio,
+            near,
+            far,
+        }
+    }
+
+    #[inline]
+    fn as_perspective(&self) -> PerspectiveProjection {
+        PerspectiveProjection {
+            fov: self.fov,
+            aspect_ratio: self.aspect_ratio,
+            near: self.near,
+            far: self.far,
+            ..default()
+        }
+    }
+}
+
+impl bevy::camera::CameraProjection for FixedAspectPerspective {
+    fn get_clip_from_view(&self) -> Mat4 {
+        self.as_perspective().get_clip_from_view()
+    }
+
+    fn get_clip_from_view_for_sub(&self, sub_view: &bevy::camera::SubCameraView) -> Mat4 {
+        self.as_perspective().get_clip_from_view_for_sub(sub_view)
+    }
+
+    fn update(&mut self, _width: f32, _height: f32) {
+        // Intentionally preserve authored `self.aspect_ratio` regardless of rounded
+        // physical render-target dimensions.
+    }
+
+    fn far(&self) -> f32 {
+        self.far
+    }
+
+    fn get_frustum_corners(&self, z_near: f32, z_far: f32) -> [bevy::math::Vec3A; 8] {
+        self.as_perspective().get_frustum_corners(z_near, z_far)
+    }
+}
+
 /// The single primary 3D camera owned by Hiraku.
 #[derive(Component)]
 pub struct WorldCamera3d {
-    orthographic_height: f32,
+    orthographic_size: Vec2,
+}
+
+impl WorldCamera3d {
+    pub(crate) fn from_logical_size(size: UVec2) -> Self {
+        Self {
+            orthographic_size: size.max(UVec2::ONE).as_vec2(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn logical_size(&self) -> Vec2 {
+        self.orthographic_size
+    }
+
+    #[inline]
+    pub(crate) fn set_logical_size(&mut self, size: UVec2) {
+        self.orthographic_size = size.max(UVec2::ONE).as_vec2();
+    }
 }
 
 #[cfg(test)]
 impl WorldCamera3d {
     pub(crate) fn test_marker() -> Self {
         Self {
-            orthographic_height: 1080.0,
+            orthographic_size: Vec2::new(1920.0, 1080.0),
         }
     }
 }
@@ -366,17 +446,44 @@ pub fn setup_stage_cameras(
     images: &mut Assets<Image>,
     config: &RuntimeLaunchConfig,
 ) {
-    let canvas_size = config.canvas_size.max(UVec2::ONE);
-    let canvas_image = images.add(new_canvas_target_image(canvas_size.x, canvas_size.y));
-    commands.insert_resource(HirakuCanvas {
+    setup_stage_cameras_with_render_scale(
+        commands,
+        images,
+        config,
+        1.0,
+        HirakuCanvas::MAX_RENDER_DIMENSION,
+    );
+}
+
+pub(crate) fn setup_stage_cameras_with_render_scale(
+    commands: &mut Commands,
+    images: &mut Assets<Image>,
+    config: &RuntimeLaunchConfig,
+    requested_render_scale: f32,
+    max_dimension: u32,
+) {
+    let logical_size = config.canvas_size.max(UVec2::ONE);
+    let (render_size, render_scale) = HirakuCanvas::resolve_render_resolution_with_limit(
+        logical_size,
+        requested_render_scale,
+        max_dimension,
+    );
+    let canvas_image = images.add(new_canvas_target_image(render_size.x, render_size.y));
+    let canvas = HirakuCanvas {
         image: canvas_image.clone(),
-        size: canvas_size,
-    });
-    commands.insert_resource(crate::HirakuInputTarget(canvas_image.clone()));
+        size: logical_size,
+        render_size,
+        render_scale,
+    };
+    let render_target = RenderTarget::Image(canvas.image_render_target());
+    commands.insert_resource(canvas);
+    commands.insert_resource(crate::display::DesignCanvasSize(logical_size));
+    commands.insert_resource(crate::HirakuInputTarget(canvas_image));
 
     let mut projection = OrthographicProjection::default_3d();
-    projection.scaling_mode = ScalingMode::FixedVertical {
-        viewport_height: canvas_size.y as f32,
+    projection.scaling_mode = ScalingMode::Fixed {
+        width: logical_size.x as f32,
+        height: logical_size.y as f32,
     };
     projection.near = -2000.0;
     projection.far = 2000.0;
@@ -398,42 +505,99 @@ pub fn setup_stage_cameras(
             clear_color: config.camera_clear_color.clone(),
             ..default()
         },
-        RenderTarget::Image(canvas_image.into()),
+        render_target,
         RenderLayers::from_layers(&[BACKGROUND_LAYER, SCENE_LAYER, FOCUS_LAYER]),
         WorldCamera,
-        WorldCamera3d {
-            orthographic_height: canvas_size.y as f32,
-        },
+        WorldCamera3d::from_logical_size(logical_size),
     ));
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn resize_stage_canvas(
+    commands: &mut Commands,
     new_size: UVec2,
+    four_three: bool,
+    requested_render_scale: f32,
+    max_dimension: u32,
     canvas: &mut HirakuCanvas,
+    extended: Option<&mut crate::display::ExtendedCanvas>,
+    design_size: Option<&mut crate::display::DesignCanvasSize>,
     config: &mut RuntimeLaunchConfig,
     images: &mut Assets<Image>,
-    world_cameras: &mut Query<(&mut Projection, &mut WorldCamera3d), With<WorldCamera>>,
+    world_cameras: &mut Query<
+        (
+            Entity,
+            &mut Projection,
+            &mut WorldCamera3d,
+            &mut RenderTarget,
+            &mut Camera,
+        ),
+        (With<WorldCamera>, Without<crate::display::CompositeCamera>),
+    >,
+    composites: &mut Query<
+        (&mut RenderTarget, &mut Projection),
+        (With<crate::display::CompositeCamera>, Without<WorldCamera>),
+    >,
+    sprites: &mut Query<
+        (&mut Sprite, &mut Transform),
+        (Without<WorldCamera>, Without<crate::display::CompositeCamera>),
+    >,
 ) {
-    let target_size = new_size.max(UVec2::ONE);
-    config.canvas_size = target_size;
-    if canvas.size == target_size {
+    let target_logical = new_size.max(UVec2::ONE);
+    config.canvas_size = target_logical;
+    if let Some(design) = design_size {
+        design.0 = target_logical;
+    } else {
+        commands.insert_resource(crate::display::DesignCanvasSize(target_logical));
+    }
+
+    if let Ok((world_entity, projection, mut cam3d, mut render_target, mut camera)) =
+        world_cameras.single_mut()
+    {
+        crate::display::reconcile_canvas_for_design_size(
+            commands,
+            target_logical,
+            four_three,
+            requested_render_scale,
+            max_dimension,
+            canvas,
+            extended,
+            images,
+            world_entity,
+            &mut render_target,
+            &mut camera,
+            Some(projection),
+            Some(&mut cam3d),
+            composites,
+            sprites,
+        );
         return;
     }
-    if let Some(mut image) = images.get_mut(&canvas.image) {
+
+    // Fallback when no WorldCamera exists yet (e.g. headless tests without a camera).
+    let height = crate::display::extended_height(target_logical);
+    let enabled = four_three && height > target_logical.y;
+    let output_logical = if enabled {
+        UVec2::new(target_logical.x, height)
+    } else {
+        target_logical
+    };
+    let (target_render, effective_scale) = HirakuCanvas::resolve_render_resolution_with_limit(
+        output_logical,
+        requested_render_scale,
+        max_dimension,
+    );
+    if let Some(mut image) = images.get_mut(&canvas.image)
+        && image.size() != target_render
+    {
         let mut extent = image.texture_descriptor.size;
-        extent.width = target_size.x;
-        extent.height = target_size.y;
+        extent.width = target_render.x;
+        extent.height = target_render.y;
         image.resize(extent);
     }
-    canvas.size = target_size;
-    for (mut projection, mut cam3d) in world_cameras.iter_mut() {
-        if let Projection::Orthographic(ortho) = projection.as_mut() {
-            ortho.scaling_mode = ScalingMode::FixedVertical {
-                viewport_height: target_size.y as f32,
-            };
-        }
-        cam3d.orthographic_height = target_size.y as f32;
-    }
+    canvas.size = output_logical;
+    canvas.render_size = target_render;
+    canvas.render_scale = effective_scale;
 }
 /// Assigns engine visual entities to their semantic render layer.
 ///
@@ -863,8 +1027,9 @@ fn apply_scene_camera(
             CameraProjectionMode::Orthographic => {
                 if !matches!(*projection, Projection::Orthographic(_)) {
                     let mut orthographic = OrthographicProjection::default_3d();
-                    orthographic.scaling_mode = ScalingMode::FixedVertical {
-                        viewport_height: camera.orthographic_height,
+                    orthographic.scaling_mode = ScalingMode::Fixed {
+                        width: camera.orthographic_size.x,
+                        height: camera.orthographic_size.y,
                     };
                     orthographic.near = -2000.0;
                     orthographic.far = 2000.0;
@@ -875,12 +1040,26 @@ fn apply_scene_camera(
                 }
             }
             CameraProjectionMode::Perspective => {
-                if !matches!(*projection, Projection::Perspective(_)) {
-                    *projection = Projection::Perspective(PerspectiveProjection::default());
+                let fov = (60.0_f32.to_radians() / zoom)
+                    .clamp(5.0_f32.to_radians(), 170.0_f32.to_radians());
+                let aspect = camera.orthographic_size.x.max(1.0)
+                    / camera.orthographic_size.y.max(1.0);
+                let mut updated = false;
+                if let Projection::Custom(custom) = projection.as_mut()
+                    && let Some(persp) = custom.get_mut::<FixedAspectPerspective>()
+                {
+                    persp.fov = fov;
+                    persp.aspect_ratio = aspect;
+                    updated = true;
                 }
-                if let Projection::Perspective(perspective) = projection.as_mut() {
-                    perspective.fov = (60.0_f32.to_radians() / zoom)
-                        .clamp(5.0_f32.to_radians(), 170.0_f32.to_radians());
+                if !updated {
+                    let defaults = PerspectiveProjection::default();
+                    *projection = Projection::custom(FixedAspectPerspective::new(
+                        fov,
+                        aspect,
+                        defaults.near,
+                        defaults.far,
+                    ));
                 }
             }
         }

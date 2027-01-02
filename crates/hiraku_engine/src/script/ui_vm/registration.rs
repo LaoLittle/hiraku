@@ -2384,6 +2384,28 @@ mod preference_actions {
     fn display_available(context: &mut UiVmContext) -> Result<bool, NativeError> {
         Ok(context.values.preferences().display_available)
     }
+    #[hks(name = "renderScale", effect = query)]
+    fn render_scale(context: &mut UiVmContext) -> Result<f64, NativeError> {
+        Ok(f64::from(context.values.preferences().render_scale))
+    }
+    #[hks(name = "setRenderScale")]
+    fn set_render_scale(
+        context: &mut UiVmContext,
+        #[hks(
+            label = "Render Scale",
+            subtype = "multiplier",
+            range(0.25, 4.0, step = 0.25, soft_min = 0.5, soft_max = 2.0, decimals = 2),
+            seed = 1.0
+        )]
+        scale: f64,
+    ) -> Result<UiEffectHandle, NativeError> {
+        if !scale.is_finite() {
+            return Err(NativeError::message(
+                "render scale must be a finite positive number",
+            ));
+        }
+        change(context, PreferenceChange::RenderScale(scale as f32))
+    }
     #[hks(name = "setMasterVolume")]
     fn set_master_volume(
         context: &mut UiVmContext,

@@ -409,6 +409,7 @@ fn advance_group_fades(
 pub(crate) fn compose_groups(
     mut commands: Commands,
     mut redraw: crate::redraw::Redraw,
+    canvas: crate::display::SceneCanvas,
     shared: Res<super::SceneSharedState>,
     stage: Res<StageState>,
     spatial: Option<Res<crate::stage::runtime::StageRuntime>>,
@@ -625,6 +626,16 @@ pub(crate) fn compose_groups(
             .actor_color_grades
             .get(&identity.actor_id)
             .map_or_else(Default::default, |grade| grade.grade.to_sprite_color_grade());
+        let live_render_size = canvas.get().map(|c| c.render_size().as_vec2());
+        if let Some(render_size) = live_render_size
+            && group
+                .dissolve
+                .as_ref()
+                .is_some_and(|mask| mask.canvas_size != render_size)
+            && let Some(mask) = group.dissolve.as_mut()
+        {
+            mask.canvas_size = render_size;
+        }
         let sprite = Sprite3d {
             blur,
             color_grade,
@@ -638,6 +649,7 @@ pub(crate) fn compose_groups(
             }),
             dissolve: group.dissolve.as_ref().map(|mask| SpriteDissolve {
                 progress: group.alpha,
+                canvas_size: live_render_size.unwrap_or(mask.canvas_size),
                 ..mask.clone()
             }),
             image: Some(image),

@@ -1342,7 +1342,7 @@ pub(crate) fn process_script_commands(mut redraw: crate::redraw::Redraw, mut ctx
                         placement_animation,
                         placement_animation_id,
                         dissolve.map(|(path, softness)| {
-                            (path, softness, render_assets.canvas.size.as_vec2())
+                            (path, softness, render_assets.canvas.render_size().as_vec2())
                         }),
                         reveal_from_exit,
                         false,
@@ -1391,7 +1391,7 @@ pub(crate) fn process_script_commands(mut redraw: crate::redraw::Redraw, mut ctx
                     placement_animation,
                     placement_animation_id,
                     dissolve.map(|(path, softness)| {
-                        (path, softness, render_assets.canvas.size.as_vec2())
+                        (path, softness, render_assets.canvas.render_size().as_vec2())
                     }),
                     reveal_from_exit,
                 );

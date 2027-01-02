@@ -62,7 +62,7 @@ struct ExtractedFrame {
     materials: Vec<bevy::asset::UntypedAssetId>,
     surfaces_ready: bool,
     visible_entities: Vec<Entity>,
-    cameras: Vec<Entity>,
+    cameras: Vec<(Entity, Option<UVec2>)>,
 }
 
 fn extract(
@@ -70,7 +70,10 @@ fn extract(
     pending: Extract<Res<PendingFrame>>,
     shared: Extract<Res<crate::state::SceneSharedState>>,
     stage: Extract<Res<super::runtime::StageRuntime>>,
-    cameras: Extract<Query<(Entity, &Camera), With<super::views::ViewCamera>>>,
+    images: Extract<Res<Assets<Image>>>,
+    cameras: Extract<
+        Query<(Entity, &Camera, Option<&bevy::camera::RenderTarget>), With<super::views::ViewCamera>>,
+    >,
     surfaces: Extract<
         Query<
             (
@@ -103,8 +106,16 @@ fn extract(
     let mut visible_entities = Vec::new();
     let cameras = cameras
         .iter()
-        .filter(|(_, camera)| camera.is_active)
-        .map(|(entity, _)| entity)
+        .filter(|(_, camera, _)| camera.is_active)
+        .map(|(entity, _, target)| {
+            let expected_size = match target {
+                Some(bevy::camera::RenderTarget::Image(image_target)) => {
+                    images.get(&image_target.handle).map(Image::size)
+                }
+                _ => None,
+            };
+            (entity, expected_size)
+        })
         .collect::<Vec<_>>();
     if pending.pending() {
         // Instantiation, view creation and GPU targets become ready in different
@@ -180,14 +191,20 @@ fn acknowledge(
     meshes: Option<Res<RenderAssets<RenderMesh>>>,
     materials: Option<Res<ErasedRenderAssets<bevy::pbr::PreparedMaterial>>>,
     specialized: Option<Res<bevy::pbr::SpecializedMaterialPipelineCache>>,
-    targets: Query<&bevy::render::sync_world::MainEntity, With<bevy::render::view::ViewTarget>>,
+    targets: Query<(&bevy::render::sync_world::MainEntity, &bevy::render::view::ViewTarget)>,
 ) {
     let Some(frame) = frame else { return };
     if !frame.surfaces_ready
-        || !camera_targets_ready(&frame.cameras, |entity| {
-            targets
-                .iter()
-                .any(|main| *main == bevy::render::sync_world::MainEntity::from(entity))
+        || !camera_targets_ready(&frame.cameras, |entity, expected_size| {
+            targets.iter().any(|(main, target)| {
+                if *main != bevy::render::sync_world::MainEntity::from(entity) {
+                    return false;
+                }
+                let size = target.main_texture().size();
+                expected_size.is_none_or(|expected| {
+                    size.width == expected.x && size.height == expected.y
+                })
+            })
         })
         || pipelines.waiting_pipelines().next().is_some()
         || frame.meshes.iter().any(|id| {
@@ -234,8 +251,14 @@ fn draws_ready(
     })
 }
 
-fn camera_targets_ready(cameras: &[Entity], ready: impl Fn(Entity) -> bool) -> bool {
-    cameras.iter().copied().all(ready)
+fn camera_targets_ready(
+    cameras: &[(Entity, Option<UVec2>)],
+    ready: impl Fn(Entity, Option<UVec2>) -> bool,
+) -> bool {
+    cameras
+        .iter()
+        .copied()
+        .all(|(entity, expected_size)| ready(entity, expected_size))
 }
 
 fn keep_awake(pending: Res<PendingFrame>, mut redraw: crate::redraw::Redraw) {
@@ -264,9 +287,20 @@ mod tests {
     fn stage_frame_waits_for_every_offscreen_camera_target() {
         let first = Entity::from_bits(42);
         let second = Entity::from_bits(43);
-        assert!(!camera_targets_ready(&[first, second], |entity| entity == first));
-        assert!(camera_targets_ready(&[first, second], |_| true));
-        assert!(camera_targets_ready(&[], |_| false));
+        let expected = Some(UVec2::new(2560, 1440));
+        assert!(!camera_targets_ready(
+            &[(first, expected), (second, expected)],
+            |entity, _| entity == first
+        ));
+        assert!(!camera_targets_ready(
+            &[(first, expected)],
+            |_, size| size == Some(UVec2::new(1280, 720))
+        ));
+        assert!(camera_targets_ready(
+            &[(first, expected), (second, expected)],
+            |_, size| size == expected
+        ));
+        assert!(camera_targets_ready(&[], |_, _| false));
     }
     #[test]
     fn prepared_assets_are_not_enough_until_draw_pipeline_is_ready() {

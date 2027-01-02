@@ -1663,8 +1663,37 @@ struct ReloadWorldContext<'w, 's> {
     dynamic_root: Option<Res<'w, crate::vfs::DynamicAssetRoot>>,
     config: Option<ResMut<'w, RuntimeLaunchConfig>>,
     canvas: Option<ResMut<'w, HirakuCanvas>>,
+    extended: Option<ResMut<'w, crate::display::ExtendedCanvas>>,
+    design_size: Option<ResMut<'w, crate::display::DesignCanvasSize>>,
     images: Option<ResMut<'w, Assets<Image>>>,
-    world_cameras: Query<'w, 's, (&'static mut Projection, &'static mut WorldCamera3d), With<WorldCamera>>,
+    render_device: Option<Res<'w, bevy::render::renderer::RenderDevice>>,
+    world_cameras: Query<
+        'w,
+        's,
+        (
+            Entity,
+            &'static mut Projection,
+            &'static mut WorldCamera3d,
+            &'static mut bevy::camera::RenderTarget,
+            &'static mut Camera,
+        ),
+        (With<WorldCamera>, Without<crate::display::CompositeCamera>),
+    >,
+    composite_cameras: Query<
+        'w,
+        's,
+        (
+            &'static mut bevy::camera::RenderTarget,
+            &'static mut Projection,
+        ),
+        (With<crate::display::CompositeCamera>, Without<WorldCamera>),
+    >,
+    composite_sprites: Query<
+        'w,
+        's,
+        (&'static mut Sprite, &'static mut Transform),
+        (Without<WorldCamera>, Without<crate::display::CompositeCamera>),
+    >,
     frontend_state: Option<ResMut<'w, FrontendState>>,
     preview_cache: Option<ResMut<'w, crate::scene::save_preview::SavePreviewCache>>,
     models: Option<ResMut<'w, crate::ui::UiModels>>,
@@ -2043,7 +2072,15 @@ fn process_control(
         prev_canvas_size: existing_rollback
             .as_ref()
             .and_then(|rb| rb.prev_canvas_size)
-            .or_else(|| reload.canvas.as_deref().map(|c| c.size)),
+            .or_else(|| {
+                reload
+                    .design_size
+                    .as_deref()
+                    .map(|d| d.0)
+                    .or_else(|| reload.extended.as_deref().map(|e| e.source.logical_size()))
+                    .or_else(|| reload.config.as_deref().map(|c| c.canvas_size))
+                    .or_else(|| reload.canvas.as_deref().map(|c| c.logical_size()))
+            }),
         prev_runtime: existing_rollback
             .as_ref()
             .map_or_else(
@@ -2069,7 +2106,25 @@ fn process_control(
             let applied_canvas = world_data
                 .presentation
                 .canvas_size
-                .or_else(|| reload.canvas.as_deref().map(|c| [c.size.x, c.size.y]))
+                .or_else(|| {
+                    reload
+                        .design_size
+                        .as_deref()
+                        .map(|d| [d.0.x, d.0.y])
+                        .or_else(|| {
+                            reload
+                                .extended
+                                .as_deref()
+                                .map(|e| [e.source.size.x, e.source.size.y])
+                        })
+                        .or_else(|| {
+                            reload
+                                .config
+                                .as_deref()
+                                .map(|c| [c.canvas_size.x, c.canvas_size.y])
+                        })
+                        .or_else(|| reload.canvas.as_deref().map(|c| [c.size.x, c.size.y]))
+                })
                 .unwrap_or([1920, 1080]);
             let switched = world_data.new_root.is_some()
                 || completed.desired_switch.is_some()
@@ -2658,12 +2713,33 @@ fn apply_reloaded_world(
             ctx.images.as_deref_mut(),
         )
     {
+        let (four_three, render_scale) = ctx
+            .user_settings
+            .as_deref()
+            .map_or((false, 1.0), |s| (s.four_three, s.render_scale));
+        let max_dim = ctx.render_device.as_deref().map_or(
+            HirakuCanvas::MAX_RENDER_DIMENSION,
+            |device| {
+                device
+                    .limits()
+                    .max_texture_dimension_2d
+                    .min(HirakuCanvas::MAX_RENDER_DIMENSION)
+            },
+        );
         crate::render::camera::resize_stage_canvas(
+            &mut ctx.commands,
             UVec2::new(width, height),
+            four_three,
+            render_scale,
+            max_dim,
             canvas,
+            ctx.extended.as_deref_mut(),
+            ctx.design_size.as_deref_mut(),
             config,
             images,
             &mut ctx.world_cameras,
+            &mut ctx.composite_cameras,
+            &mut ctx.composite_sprites,
         );
     }
     if let Some(snap) = ctx.stage_snapshot.as_deref_mut() {
@@ -5647,10 +5723,10 @@ mod tests {
                 startup_script: "startup.hks".into(),
                 ..Default::default()
             })
-            .insert_resource(HirakuCanvas {
-                image: Handle::default(),
-                size: UVec2::new(1280, 720),
-            })
+            .insert_resource(HirakuCanvas::new(
+                Handle::default(),
+                UVec2::new(1280, 720),
+            ))
             .insert_resource(UiFonts {
                 regular: Handle::default(),
                 _fonts: Vec::new(),
