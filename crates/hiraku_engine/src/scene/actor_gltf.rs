@@ -759,6 +759,7 @@ impl GltfActorRuntime {
         actor_id: &str,
         root: Entity,
         model_path: &str,
+        completed: &mut Vec<AnimationId>,
         camera_spec: GltfCameraSpec,
         shading: crate::toon::GltfShadingConfig,
         scale: f32,
@@ -771,8 +772,7 @@ impl GltfActorRuntime {
             .get(actor_id)
             .is_some_and(|existing| existing.model_path != model_path);
         if model_changed {
-            let mut dummy_anims = AnimationState::default();
-            self.remove_actor(actor_id, commands, layer_pool, stage, &mut dummy_anims);
+            self.remove_actor(actor_id, commands, layer_pool, stage, completed);
         }
 
         if !self.actors.contains_key(actor_id) {
@@ -986,7 +986,7 @@ impl GltfActorRuntime {
         commands: &mut Commands,
         layer_pool: &mut OffscreenLayerPool,
         stage: &mut StageState,
-        animations: &mut AnimationState,
+        owners: &mut impl Extend<AnimationId>,
     ) {
         let Some(mut entry) = self.actors.remove(actor_id) else {
             return;
@@ -1001,10 +1001,8 @@ impl GltfActorRuntime {
             None,
             &mut completed,
         );
-        for id in completed {
-            complete_missing_animation(animations, Some(id));
-        }
-        complete_missing_animation(animations, entry.pending_reveal_animation.take());
+        owners.extend(completed);
+        owners.extend(entry.pending_reveal_animation.take());
         commands.entity(entry.offscreen_root).try_despawn();
         if stage.sprites.get(&entry.surface_part_id) == Some(&entry.surface_part) {
             stage.sprites.remove(&entry.surface_part_id);
@@ -1022,7 +1020,7 @@ impl GltfActorRuntime {
     ) {
         let ids: Vec<String> = self.actors.keys().cloned().collect();
         for id in ids {
-            self.remove_actor(&id, commands, layer_pool, stage, animations);
+            self.remove_actor(&id, commands, layer_pool, stage, &mut animations.completed);
         }
     }
 }
@@ -1173,7 +1171,7 @@ pub(crate) fn sync_gltf_actors(
             &mut commands,
             &mut layer_pool,
             &mut stage,
-            &mut animations,
+            &mut animations.completed,
         );
     }
 
@@ -1676,6 +1674,34 @@ mod tests {
     use crate::script::story::ScriptRequestId;
 
     #[test]
+    fn replacing_a_loading_model_returns_its_reveal_owner() {
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, bevy::asset::AssetPlugin::default()))
+            .init_asset::<Gltf>();
+        let root = app.world_mut().spawn_empty().id();
+        let assets = app.world().resource::<AssetServer>().clone();
+        let mut images = Assets::<Image>::default();
+        let mut layers = OffscreenLayerPool::default();
+        let mut stage = StageState::default();
+        let mut runtime = GltfActorRuntime::default();
+        let mut completed = Vec::new();
+        let old = AnimationId::new(ScriptRequestId(42));
+        for path in ["first.glb", "second.glb"] {
+            let entry = runtime.ensure_actor(
+                &mut app.world_mut().commands(), &assets, &mut images, &mut layers, &mut stage,
+                "actor", root, path, &mut completed, GltfCameraSpec::default(),
+                crate::toon::GltfShadingConfig::default(), 1.0, Vec2::ZERO, false, -1,
+            );
+            assert!(entry.pending_reveal_animation.is_none());
+            if path == "first.glb" {
+                entry.pending_reveal_animation = Some(old);
+            }
+            app.world_mut().flush();
+        }
+        assert_eq!(completed, [old]);
+    }
+
+    #[test]
     fn multi_slot_pose_composition_and_smooth_morph_interpolation() {
         let mut poses = BTreeMap::new();
         poses.insert(
@@ -1961,6 +1987,7 @@ mod tests {
                                 "hero",
                                 root,
                                 "models/synthetic_actor.glb",
+                                &mut Vec::new(),
                                 GltfCameraSpec::default(),
                                 crate::toon::GltfShadingConfig::default(),
                                 1.0,

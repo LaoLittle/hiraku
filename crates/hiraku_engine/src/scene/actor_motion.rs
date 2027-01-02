@@ -20,6 +20,9 @@ pub(super) fn start(
     let (origin, jitter) = if let Some(previous) = motions.get_mut(&actor) {
         // Restored task effects reattach, rather than restarting at frame zero.
         if previous.revision == revision {
+            if previous.animation_id != completion {
+                complete_missing_animation(animations, previous.animation_id.take());
+            }
             if previous.finished {
                 complete_missing_animation(animations, completion);
             } else {
@@ -335,6 +338,9 @@ mod tests {
 
     #[test]
     fn restored_completion_reattaches_and_retarget_completes_old_request() {
+        use crate::script::story::{AnimationId, ScriptRequestId};
+        let old = AnimationId::new(ScriptRequestId(2));
+        let new = AnimationId::new(ScriptRequestId(3));
         let mut motions = BTreeMap::new();
         let mut animations = AnimationState::default();
         let transition = ActorOffset {
@@ -348,7 +354,7 @@ mod tests {
             "alice".into(),
             1,
             transition,
-            Some(crate::script::story::AnimationId::new(crate::script::story::ScriptRequestId(2))),
+            Some(old),
         );
         motions
             .get_mut("alice")
@@ -360,9 +366,11 @@ mod tests {
             "alice".into(),
             1,
             transition,
-            Some(crate::script::story::AnimationId::new(crate::script::story::ScriptRequestId(3))),
+            Some(new),
         );
         assert_eq!(motions["alice"].elapsed, 0.5);
+        assert!(animations.completed.contains(&old));
+        assert!(!animations.completed.contains(&new));
         start(
             &mut motions,
             &mut animations,
@@ -371,7 +379,7 @@ mod tests {
             transition,
             None,
         );
-        assert!(animations.completed.contains(&crate::script::story::AnimationId::new(crate::script::story::ScriptRequestId(3))));
+        assert!(animations.completed.contains(&new));
         assert_eq!(motions["alice"].origin, [0.0, 4.0]);
     }
 }

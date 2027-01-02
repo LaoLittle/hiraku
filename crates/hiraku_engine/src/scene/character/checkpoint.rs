@@ -37,7 +37,8 @@ impl ActorPlacement {
 
 pub(super) fn install_exit(world: &mut World, root: Entity, exit: ActorExitSnapshot) {
     let Some(mut group) = world.get_mut::<CharacterGroup>(root) else { return };
-    group.restore_exit(&exit);
+    let previous = group.restore_exit(&exit);
+    super::complete_missing_animation(&mut world.resource_mut::<super::AnimationState>(), previous);
     let placement = exit.placement;
     let current = placement.current.into();
     let trajectory = placement.trajectory.map(|segment| {

@@ -61,32 +61,28 @@ pub(super) fn hide_character_entities(
 /// Hide once at the visual endpoint. The root owns the placement wait; the
 /// projected child trajectories have no independent placement completions.
 pub(super) fn finish_hidden_parts(world: &mut World, root: Entity) {
-    world.resource_scope(|world, mut animations: Mut<AnimationState>| {
-        let Ok(mut root_entity) = world.get_entity_mut(root) else { return };
-        if let Some(tween) = root_entity.take::<ActorPlacement>().and_then(|p| p.trajectory) {
-            animations.completed.extend(tween.animation_ids);
+    let Ok(mut root_entity) = world.get_entity_mut(root) else { return };
+    root_entity.remove::<ActorPlacement>();
+    let count = root_entity.get::<Children>().map_or(0, |children| children.len());
+    for i in 0..count {
+        // Only components change here; the cached child list remains stable.
+        let child = world.get::<Children>(root).unwrap()[i];
+        let mut part = world.entity_mut(child);
+        if !part.contains::<super::character_composite::LogicalCharacterPart>() {
+            continue;
         }
-        let count = root_entity.get::<Children>().map_or(0, |children| children.len());
-        for i in 0..count {
-            // Only components change here; the cached child list remains stable.
-            let child = world.get::<Children>(root).unwrap()[i];
-            let mut part = world.entity_mut(child);
-            if !part.contains::<super::character_composite::LogicalCharacterPart>() {
-                continue;
-            }
-            for owner in [
-                part.take::<VisualTween>().and_then(|t| t.animation_id),
-                part.take::<CharacterJumpEffect>().and_then(|t| t.animation_id),
-                part.take::<CharacterShakeEffect>().and_then(|t| t.animation_id),
-                part.take::<CharacterTimelineEffect>().and_then(|t| t.animation_id),
-            ] {
-                complete_missing_animation(&mut animations, owner);
-            }
-            part.remove::<(CharacterPlacementTween, HideAfterTween, super::character_composite::ReplacementFadeIn)>()
-                .insert(Visibility::Hidden);
-        }
-    });
+        let owners = [
+            part.take::<CharacterJumpEffect>().and_then(|t| t.animation_id),
+            part.take::<CharacterShakeEffect>().and_then(|t| t.animation_id),
+            part.take::<CharacterTimelineEffect>().and_then(|t| t.animation_id),
+        ];
+        part.remove::<(CharacterPlacementTween, PartFade)>()
+            .insert(Visibility::Hidden);
+        world.resource_mut::<AnimationState>().completed.extend(owners.into_iter().flatten());
+    }
 }
+
+type PartFade = (VisualTween, HideAfterTween, super::character_composite::ReplacementFadeIn);
 
 pub(crate) fn reconcile_restored_characters(
     mut commands: Commands,
@@ -298,16 +294,12 @@ fn reconcile_group_reveal(world: &mut World, root: Entity, desired: &HashSet<Ent
         if world.get::<LogicalCharacterPart>(child).is_none() {
             continue;
         }
-        let animation = world
-            .get_mut::<VisualTween>(child)
-            .and_then(|mut tween| tween.animation_id.take());
         if let Ok(mut part) = world.get_entity_mut(child) {
-            part.remove::<(VisualTween, HideAfterTween)>();
+            part.remove::<PartFade>();
             if !desired.contains(&child) {
                 part.insert(Visibility::Hidden);
             }
         }
-        complete_missing_animation(&mut world.resource_mut::<AnimationState>(), animation);
     }
 }
 
@@ -323,9 +315,21 @@ pub(crate) struct CharacterPlacementTween {
 
 /// Authoritative placement survives replacement of every expression part.
 #[derive(Component, Clone)]
+#[component(on_discard = finish_discarded_placement)]
 pub(crate) struct ActorPlacement {
     pub(crate) current: Transform,
     trajectory: Option<CharacterPlacementTween>,
+}
+
+fn finish_discarded_placement(
+    mut world: bevy::ecs::world::DeferredWorld,
+    context: bevy::ecs::lifecycle::HookContext,
+) {
+    if let Some(tween) = world.get_mut::<ActorPlacement>(context.entity)
+        .and_then(|mut placement| placement.trajectory.take())
+    {
+        world.resource_mut::<AnimationState>().completed.extend(tween.animation_ids);
+    }
 }
 
 impl ActorPlacement {
@@ -378,9 +382,11 @@ pub(super) fn update_actor_placement_with_animation(
     let target = Transform::from_translation(position.extend(0.0))
         .with_scale(Vec3::splat(scale))
         .with_rotation(rotation);
+    // Transfer ownership before reinserting the placement. A repeated target
+    // keeps the original trajectory and all its waiters until the endpoint.
     let source = world
-        .get::<ActorPlacement>(root)
-        .map(|placement| (placement.current, placement.trajectory.clone()))
+        .get_mut::<ActorPlacement>(root)
+        .map(|mut placement| (placement.current, placement.trajectory.take()))
         .or_else(|| {
             reference.and_then(|entity| {
                 let offset = world.get::<LogicalCharacterPart>(entity)?.0.offset;
@@ -754,6 +760,9 @@ pub(crate) fn poll_pending_character_shows(
                 visuals.get_mut(entity)
             {
                 *visibility = Visibility::Visible;
+                if !whole_actor {
+                    commands.entity(entity).try_remove::<PartFade>();
+                }
                 if whole_actor {
                     set_character_part_alpha(
                         visual,
@@ -825,6 +834,7 @@ pub(crate) fn poll_pending_character_shows(
                 continue;
             }
             if let Some(fade) = effective_fade {
+                commands.entity(entity).try_remove::<super::character_composite::ReplacementFadeIn>();
                 let replaced = part_definitions
                     .get(entity)
                     .ok()
@@ -865,13 +875,12 @@ pub(crate) fn poll_pending_character_shows(
                 commands
                     .entity(entity)
                     .try_insert(Visibility::Hidden)
-                    .try_remove::<HideAfterTween>();
+                    .try_remove::<PartFade>();
             }
         }
 
-        if effective_fade.is_none() {
-            complete_missing_animation(&mut animations, pending_animation);
-        }
+        // A missing root or part may have left the request without a tween.
+        complete_missing_animation(&mut animations, pending_animation);
     }
 }
 
@@ -899,6 +908,22 @@ fn set_character_part_alpha(
     }
 }
 
+/// Register the root synchronously so a hide in the same command batch
+/// can target it before deferred part or media setup runs.
+pub(super) fn character_root(commands: &mut Commands, stage: &mut StageState, actor: &str) -> Entity {
+    if let Some(&root) = stage.character_roots.get(actor) {
+        return root;
+    }
+    let root = commands.spawn((
+        CharacterRoot { actor_id: actor.to_owned() },
+        super::character_composite::CharacterGroup::default(),
+        Transform::default(),
+        Visibility::Inherited,
+    )).id();
+    stage.character_roots.insert(actor.to_owned(), root);
+    root
+}
+
 pub(super) fn queue_character_show(
     commands: &mut Commands,
     asset_server: &AssetServer,
@@ -924,24 +949,7 @@ pub(super) fn queue_character_show(
 
     // Re-entry resets placement below, but opacity still transitions normally.
     let fade = fade.or(Some(DEFAULT_CHARACTER_FADE));
-    let root = stage
-        .character_roots
-        .get(&actor_id)
-        .copied()
-        .unwrap_or_else(|| {
-            let root = commands
-                .spawn((
-                    CharacterRoot {
-                        actor_id: actor_id.clone(),
-                    },
-                    super::character_composite::CharacterGroup::default(),
-                    Transform::default(),
-                    Visibility::Inherited,
-                ))
-                .id();
-            stage.character_roots.insert(actor_id.clone(), root);
-            root
-        });
+    let root = character_root(commands, stage, &actor_id);
     let dissolve = dissolve.map(
         |(path, softness, canvas_size)| hiraku_sprite3d::SpriteDissolve {
             image: asset_server
@@ -1090,11 +1098,13 @@ pub(super) fn queue_character_show(
         if outgoing_fade.is_zero() {
             commands
                 .entity(entity)
-                .try_remove::<(VisualTween, HideAfterTween)>()
+                .try_remove::<PartFade>()
                 .try_insert(Visibility::Hidden);
             complete_missing_animation(animations, pending_animation.take());
         } else {
-            commands.entity(entity).try_insert((
+            let mut part = commands.entity(entity);
+            part.try_remove::<super::character_composite::ReplacementFadeIn>();
+            part.try_insert((
                 HideAfterTween,
                 VisualTween {
                     from_alpha: Some(1.0),
@@ -1130,19 +1140,8 @@ pub(super) fn queue_character_show(
             if !reveal_from_exit && active_ids.contains(&sprite_id) {
                 continue;
             }
-            entity_commands.try_remove::<HideAfterTween>();
-            entity_commands.try_remove::<super::character_composite::ReplacementFadeIn>();
-            // Cancel an interrupted fade-out before reusing the cached part.
-            // Removing only HideAfterTween would leave a tween driving alpha to 0.
-            commands.queue(move |world: &mut World| {
-                let old = world
-                    .get_mut::<VisualTween>(entity)
-                    .and_then(|mut tween| tween.animation_id.take());
-                if let Ok(mut part) = world.get_entity_mut(entity) {
-                    part.remove::<VisualTween>();
-                }
-                complete_missing_animation(&mut world.resource_mut::<AnimationState>(), old);
-            });
+            // Stop the old fade-out while the cached part waits for readiness.
+            entity_commands.try_remove::<PartFade>();
             entities.push(entity);
             entity_ids.push(sprite_id);
             handles.push(load_part_source(asset_server, part));
@@ -1472,6 +1471,25 @@ mod tests {
                 .expect("placement")
                 .is_animating()
         );
+    }
+
+    #[test]
+    fn placement_reentry_releases_all_shared_waiters_only_on_removal() {
+        use crate::script::story::{AnimationId, ScriptRequestId};
+        let mut world = World::new();
+        world.init_resource::<AnimationState>();
+        let root = world.spawn_empty().id();
+        update_actor_placement(&mut world, root, None, Vec2::ZERO, 1.0);
+        let ids = [1, 2].map(|n| AnimationId::new(ScriptRequestId(n)).placement());
+        for id in ids {
+            update_actor_placement_with_animation(
+                &mut world, root, None, Vec2::X, 1.0, Quat::IDENTITY, None, Some(id),
+            );
+        }
+        assert!(world.resource::<AnimationState>().completed.is_empty());
+        world.commands().entity(root).try_remove::<ActorPlacement>();
+        world.flush();
+        assert_eq!(world.resource::<AnimationState>().completed, HashSet::from(ids));
     }
 
     #[test]

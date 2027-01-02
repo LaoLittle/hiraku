@@ -587,6 +587,9 @@ pub(super) fn restore_scene_snapshot(
 }
 
 #[cfg(test)]
+pub(super) use tests::restore_for_test;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use bevy::ecs::system::RunSystemOnce;
@@ -633,6 +636,11 @@ mod tests {
     #[derive(Resource)]
     struct RestoreScene(SceneSnapshot);
 
+    pub(crate) fn restore_for_test(app: &mut App, snapshot: SceneSnapshot) {
+        app.insert_resource(RestoreScene(snapshot));
+        app.world_mut().run_system_once(restore).unwrap();
+    }
+
     fn restore(
         mut commands: Commands,
         assets: Res<AssetServer>,
@@ -669,8 +677,7 @@ mod tests {
         assert_eq!(app.world().resource::<SceneSharedState>().0.sprites[0].x, 99.0);
         let encoded = hiraku_script::hson::to_string(&checkpoint.scene).unwrap();
         let restored: SceneSnapshot = hiraku_script::hson::from_str(&encoded).unwrap();
-        app.insert_resource(RestoreScene(restored));
-        app.world_mut().run_system_once(restore).unwrap();
+        restore_for_test(&mut app, restored);
         app.update();
         let live = &app.world().resource::<SceneSharedState>().0;
         assert_eq!(live.sprites[0].x, 12.0);

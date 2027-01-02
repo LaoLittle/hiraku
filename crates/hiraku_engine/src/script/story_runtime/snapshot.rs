@@ -183,6 +183,21 @@ impl StoryEntrySnapshot {
 }
 
 impl StoryRuntime {
+    /// A show can be waiting for its first asset with no saved sprites. The
+    /// host records visibility on commit, even after a hide's receipt is gone.
+    pub(crate) fn restored_actor_is_hidden(&self, display: &str) -> bool {
+        !self.host.context.actors.presentations.values().any(|actor| {
+            actor.display_instance == display && actor.visible
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_character_shows(&self) -> usize {
+        self.active_task_effects.values().flat_map(|effects| effects.values())
+            .filter(|effect| matches!(effect, StoryEffect::ShowCharacter { .. }))
+            .count()
+    }
+
     pub(crate) fn suspend_slot(&self) -> Option<&str> {
         self.host.context.suspend_slot.as_deref().map(String::as_str)
     }

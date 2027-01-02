@@ -13,7 +13,7 @@ use crate::{
     movie::MovieCatalog,
     render::camera::WorldCamera3d,
     scene::{
-        AnimationState, CharacterRoot, PendingCharacterShows, SceneSharedState, SpriteActor,
+        AnimationState, PendingCharacterShows, SceneSharedState, SpriteActor,
         StageState,
         actor_gltf::{
             ComposedGltfPose, DEFAULT_GLTF_ENTRY_FADE, GltfActorRuntime, GltfCameraSpec,
@@ -27,7 +27,7 @@ use crate::{
             VideoTransitionSpec,
         },
         character::{
-            ActorPlacement, checkpoint, queue_character_show, update_actor_placement_with_animation,
+            ActorPlacement, character_root, checkpoint, queue_character_show, update_actor_placement_with_animation,
         },
         character_composite::CharacterGroup,
         complete_missing_animation,
@@ -132,38 +132,14 @@ fn gltf_camera_spec(character: &CharacterDefinition) -> GltfCameraSpec {
     }
 }
 
-fn ensure_character_root(
+fn prepare_character_root(
     world: &mut World,
+    root: Entity,
     actor_id: &str,
     was_active: bool,
     dissolve: Option<(String, f32, Vec2)>,
     reveal_from_exit: bool,
-) -> Entity {
-    let root = if let Some(existing) = world
-        .resource::<StageState>()
-        .character_roots
-        .get(actor_id)
-        .copied()
-    {
-        existing
-    } else {
-        let root = world
-            .spawn((
-                CharacterRoot {
-                    actor_id: actor_id.to_owned(),
-                },
-                CharacterGroup::default(),
-                Transform::default(),
-                Visibility::Inherited,
-            ))
-            .id();
-        world
-            .resource_mut::<StageState>()
-            .character_roots
-            .insert(actor_id.to_owned(), root);
-        root
-    };
-
+) {
     let dissolve = dissolve.and_then(|(path, softness, canvas_size)| {
         let asset_server = world.get_resource::<AssetServer>()?;
         Some(hiraku_sprite3d::SpriteDissolve {
@@ -218,8 +194,6 @@ fn ensure_character_root(
             entity.remove::<ActorPlacement>();
         }
     }
-
-    root
 }
 
 /// Show or update a `Video` or `Gltf` character (or kick off `default_motion` on
@@ -276,17 +250,20 @@ pub(in crate::scene) fn show_multi_mode_character(
                 });
             }
         }
-        CharacterKind::Video => {
-            let was_active = stage.character_active_parts.contains_key(&actor_id);
-            let placeholder_id = format!("character::{actor_id}::slot-000-__video_in");
-            stage
-                .character_active_parts
-                .entry(actor_id.clone())
-                .or_insert_with(|| HashSet::from([placeholder_id]));
+        CharacterKind::Video | CharacterKind::Gltf => {
+            let root = character_root(commands, stage, &actor_id);
+            let video = character.kind == CharacterKind::Video;
+            let part = if video { "__video_in" } else { "__gltf_surface" };
+            let show = if video { show_video_character_world } else { show_gltf_character_world };
+            let placeholder_id = format!("character::{actor_id}::slot-000-{part}");
+            let was_active = stage.character_active_parts
+                .insert(actor_id.clone(), HashSet::from([placeholder_id])).is_some();
 
             commands.queue(move |world: &mut World| {
-                show_video_character_world(
+                prepare_character_root(world, root, &actor_id, was_active, dissolve, reveal_from_exit);
+                show(
                     world,
+                    root,
                     character,
                     actor_id,
                     expressions,
@@ -298,36 +275,6 @@ pub(in crate::scene) fn show_multi_mode_character(
                     animation_id,
                     placement_animation,
                     placement_animation_id,
-                    dissolve,
-                    reveal_from_exit,
-                    was_active,
-                    is_restore,
-                );
-            });
-        }
-        CharacterKind::Gltf => {
-            let was_active = stage.character_active_parts.contains_key(&actor_id);
-            let placeholder_id = format!("character::{actor_id}::slot-000-__gltf_surface");
-            stage
-                .character_active_parts
-                .entry(actor_id.clone())
-                .or_insert_with(|| HashSet::from([placeholder_id]));
-
-            commands.queue(move |world: &mut World| {
-                show_gltf_character_world(
-                    world,
-                    character,
-                    actor_id,
-                    expressions,
-                    position,
-                    scale,
-                    rotation,
-                    focused,
-                    fade,
-                    animation_id,
-                    placement_animation,
-                    placement_animation_id,
-                    dissolve,
                     reveal_from_exit,
                     was_active,
                     is_restore,
@@ -340,6 +287,7 @@ pub(in crate::scene) fn show_multi_mode_character(
 #[allow(clippy::too_many_arguments)]
 fn show_video_character_world(
     world: &mut World,
+    root: Entity,
     character: CharacterDefinition,
     actor_id: String,
     expressions: Vec<String>,
@@ -351,13 +299,10 @@ fn show_video_character_world(
     animation_id: Option<AnimationId>,
     placement_animation: Option<AnimationSpec>,
     placement_animation_id: Option<AnimationId>,
-    dissolve: Option<(String, f32, Vec2)>,
     reveal_from_exit: bool,
     was_active: bool,
     is_restore: bool,
 ) {
-    let root = ensure_character_root(world, &actor_id, was_active, dissolve, reveal_from_exit);
-
     let video_cfg = character.video.as_ref();
     let effective_scale = scale * video_cfg.map_or(1.0, |v| v.scale);
     let offset = video_cfg.map_or(Vec2::ZERO, |v| v.offset);
@@ -436,11 +381,10 @@ fn show_video_character_world(
         .get_resource::<Time<super::clock::SceneClock>>()
         .is_some_and(|c| c.context().paused);
 
-    let (incoming_part, incoming_part_id, completed) = {
+    let (incoming_part, completed) = {
         let mut completed = Vec::new();
         let mut command_queue = bevy::ecs::world::CommandQueue::default();
         let mut incoming_part_entity = Entity::PLACEHOLDER;
-        let mut incoming_id = String::new();
 
         world.resource_scope(|world, mut video_rt: Mut<VideoActorRuntime>| {
             world.resource_scope(|world, mut images: Mut<Assets<Image>>| {
@@ -464,7 +408,6 @@ fn show_video_character_world(
                                 primary_order,
                             );
                             incoming_part_entity = entry.incoming_part;
-                            incoming_id = entry.incoming_part_id.clone();
 
                             let is_initial_reveal = !was_active || reveal_from_exit || !entry.revealed;
                             let reveal_fade = fade.or(Some(character.default_fade));
@@ -527,13 +470,12 @@ fn show_video_character_world(
                                         paused_clock,
                                     );
                                 }
-                            } else if !is_initial_reveal && let Some(id) = animation_id {
-                                completed.push(id);
+                            } else if !is_initial_reveal {
+                                completed.extend(animation_id);
+                            } else if entry.machine.current_motion().is_none() {
+                                // No clip can produce a first frame for this reveal.
+                                completed.extend(entry.pending_reveal_animation.take());
                             }
-
-                            stage
-                                .character_active_parts
-                                .insert(actor_id.clone(), HashSet::from([incoming_id.clone()]));
                         });
                     });
                 });
@@ -541,14 +483,13 @@ fn show_video_character_world(
         });
 
         command_queue.apply(world);
-        (incoming_part_entity, incoming_id, completed)
+        (incoming_part_entity, completed)
     };
 
     if let Some(mut sprite_actor) = world.get_mut::<SpriteActor>(incoming_part) {
         sprite_actor.path = encode_pose_path(VIDEO_POSE_PATH_PREFIX, &expressions);
     }
 
-    let _ = incoming_part_id;
     let rot_quat = Quat::from_rotation_z(rotation.to_radians());
     update_actor_placement_with_animation(
         world,
@@ -571,6 +512,7 @@ fn show_video_character_world(
 #[allow(clippy::too_many_arguments)]
 fn show_gltf_character_world(
     world: &mut World,
+    root: Entity,
     character: CharacterDefinition,
     actor_id: String,
     expressions: Vec<String>,
@@ -582,7 +524,6 @@ fn show_gltf_character_world(
     animation_id: Option<AnimationId>,
     placement_animation: Option<AnimationSpec>,
     placement_animation_id: Option<AnimationId>,
-    dissolve: Option<(String, f32, Vec2)>,
     reveal_from_exit: bool,
     was_active: bool,
     is_restore: bool,
@@ -614,7 +555,6 @@ fn show_gltf_character_world(
         node_visibility,
     };
 
-    let root = ensure_character_root(world, &actor_id, was_active, dissolve, reveal_from_exit);
     let cam_spec = gltf_camera_spec(&character);
     let effective_scale = scale * gltf_cfg.scale;
 
@@ -654,6 +594,7 @@ fn show_gltf_character_world(
                             &actor_id,
                             root,
                             &gltf_cfg.model,
+                            &mut completed,
                             cam_spec,
                             gltf_cfg.shading.clone(),
                             effective_scale,
@@ -662,7 +603,6 @@ fn show_gltf_character_world(
                             primary_order,
                         );
                         surface_part_entity = entry.surface_part;
-                        let surface_id = entry.surface_part_id.clone();
 
                         let is_initial_reveal = !was_active || reveal_from_exit || !entry.revealed;
                         let reveal_fade = fade.or(Some(character.default_fade));
@@ -725,10 +665,6 @@ fn show_gltf_character_world(
                                 );
                             }
                         }
-
-                        stage
-                            .character_active_parts
-                            .insert(actor_id.clone(), HashSet::from([surface_id]));
                     });
                 });
             });

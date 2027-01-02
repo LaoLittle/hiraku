@@ -1574,11 +1574,14 @@ pub(crate) fn drive_story_runtime(
                             })
                         }
                         ScriptCommand::Character(CharacterCommand::Show { actor_id, .. })
-                            if reissued && runtime.story().is_some_and(|s| s.restoring_later_hide(actor_id))
+                            if reissued && runtime.story().is_some_and(|s|
+                                s.restoring_later_hide(actor_id) || s.restored_actor_is_hidden(actor_id))
                                 && !shared_state.0.actor_exits.contains_key(actor_id)
                                 && !shared_state.0.sprites.iter().any(|s|
                                     crate::scene::character::restored_character_actor_id(&s.id) == Some(actor_id.as_str())) =>
                         {
+                            // Older saves can retain superseded shows long after the
+                            // hide completed. Retire their VM waits without rendering.
                             dispatch = false;
                             ScriptCommand::Animation(AnimationCommand::Complete { done: request })
                         }
@@ -2689,27 +2692,18 @@ mod batch_tests {
         );
     }
 
-    #[test]
-    fn character_show_short_circuits_during_instant_skip_and_preserves_final_pose() {
+    mod character_tests;
+
+    fn register_alice(app: &mut App) {
         use crate::character::{
             CharacterBlendMode, CharacterDefinition, CharacterKind, CharacterPartDefinition,
         };
-        let fixture = TempFixtureDir::new("char_show_skip");
-        let source = r#"
-            let alice = char("alice")
-            alice.pose("happy").at(.pos(-120, 0)).show().time(300ms).await()
-            alice.pose("sad").at(.pos(40, 10)).show().time(250ms).await()
-            alice.pose("surprised").at(.pos(180, -20)).show().time(200ms).await()
-            "Alice": "Final pose reached in one frame!"
-        "#;
-        let mut app = build_visual_chain_app(&fixture.0, "char_show.hks", source);
-
         // Register layered character `alice` with 3 distinct expression parts.
         use crate::character::CharacterExpressionDefinition;
         let make_part = |id: &str, layer: f32| CharacterPartDefinition {
             id: id.into(),
             slot: Some(if layer == 0.0 { 0 } else { 1 }),
-            path: format!("characters/alice/{id}.png"),
+            path: "textures/room.png".into(),
             pack_source: false,
             offset: Vec2::ZERO,
             layer,
@@ -2754,7 +2748,21 @@ mod batch_tests {
             .resource_mut::<crate::character::CharacterCatalog>()
             .characters
             .insert("alice".into(), def);
+    }
 
+    #[test]
+    fn character_show_short_circuits_during_instant_skip_and_preserves_final_pose() {
+        let fixture = TempFixtureDir::new("char_show_skip");
+        let source = r#"
+            let alice = char("alice")
+            alice.pose("happy").at(.pos(-120, 0)).show().time(300ms).await()
+            alice.pose("sad").at(.pos(40, 10)).show().time(250ms).await()
+            alice.pose("surprised").at(.pos(180, -20)).show().time(200ms).await()
+            "Alice": "Final pose reached in one frame!"
+        "#;
+        let mut app = build_visual_chain_app(&fixture.0, "char_show.hks", source);
+
+        register_alice(&mut app);
         app.insert_resource(crate::scene::playback::FastForward {
             active: true,
             duration_scale: 0.0,

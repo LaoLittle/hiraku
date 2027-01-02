@@ -168,6 +168,7 @@ pub(crate) struct PendingAnimationWait {
 }
 
 #[derive(Component)]
+#[component(on_discard = finish_discarded_tween)]
 pub(crate) struct VisualTween {
     pub(crate) from_alpha: Option<f32>,
     pub(crate) to_alpha: Option<f32>,
@@ -178,6 +179,17 @@ pub(crate) struct VisualTween {
     pub(crate) timer: Timer,
     pub(crate) animation_id: Option<crate::script::story::AnimationId>,
     pub(crate) despawn_on_finish: bool,
+}
+
+// Deferred inserts can replace a tween queued earlier in the same frame.
+// At discard time we see its actual owner, even on removal or despawn.
+fn finish_discarded_tween(
+    mut world: bevy::ecs::world::DeferredWorld,
+    context: bevy::ecs::lifecycle::HookContext,
+) {
+    if let Some(id) = world.get::<VisualTween>(context.entity).and_then(|t| t.animation_id) {
+        world.resource_mut::<AnimationState>().completed.insert(id);
+    }
 }
 
 pub(crate) fn tick_pending_waits(

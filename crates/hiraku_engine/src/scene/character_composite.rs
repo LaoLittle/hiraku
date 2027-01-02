@@ -83,7 +83,9 @@ impl CharacterGroup {
         Some((tween.from, tween.timer.elapsed(), tween.timer.duration(), tween.easing))
     }
 
-    pub(super) fn restore_exit(&mut self, exit: &crate::state::ActorExitSnapshot) {
+    pub(super) fn restore_exit(
+        &mut self, exit: &crate::state::ActorExitSnapshot,
+    ) -> Option<crate::script::story::AnimationId> {
         let mut timer = Timer::new(exit.duration, TimerMode::Once);
         timer.set_elapsed(exit.elapsed);
         timer.pause();
@@ -91,7 +93,7 @@ impl CharacterGroup {
             from: exit.from_alpha, to: 0.0, timer, easing: exit.easing, animation_id: None,
         };
         self.alpha = tween.alpha();
-        self.tween = Some(tween);
+        self.tween.replace(tween).and_then(|previous| previous.animation_id)
     }
 
     pub(super) fn resume_exit(&mut self) {
@@ -312,6 +314,16 @@ pub(super) fn fade_group(
     animation_id: Option<crate::script::story::AnimationId>,
 ) {
     commands.queue(move |world: &mut World| {
+        // A video frame or model can become ready after hide was dispatched.
+        // Its initial reveal must not replace a running or restored exit.
+        if target == 1.0 && world.get::<CharacterRoot>(root).is_some_and(|actor|
+            world.get_resource::<StageState>().is_some_and(|stage|
+                stage.character_exiting.contains(&actor.actor_id)))
+        {
+            super::character::checkpoint::resume_exit(world, root);
+            complete_missing_animation(&mut world.resource_mut::<AnimationState>(), animation_id);
+            return;
+        }
         let loading_exit = target == 0.0 && world.get::<super::character::checkpoint::LoadingExit>(root).is_some();
         let Some(mut group) = world.get_mut::<CharacterGroup>(root) else {
             complete_missing_animation(&mut world.resource_mut::<AnimationState>(), animation_id);
@@ -341,7 +353,7 @@ pub(super) fn fade_group(
         }
     });
 }
-fn advance_group_fades(
+pub(super) fn advance_group_fades(
     mut redraw: crate::redraw::Redraw,
     mut commands: Commands,
     time: crate::scene::playback::StoryTime,
